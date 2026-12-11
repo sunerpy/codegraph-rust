@@ -4067,11 +4067,10 @@ pub fn rust_step_below_a_module_converges_as_it_globs_its_parent_with_an_undecla
         .edge_after("function go", "calls", "function w @src/p/r.rs")
 }
 
-/// `crate::p::m::helper()` in `src/o.rs`, outside the module: a lookup of
-/// a path's last segment sees the module's private glob.
-/// The glob it gains is `pub`: a path from outside a module reads none of
-/// its private imports, as Rust keeps them to the module and those inside
-/// it.
+/// `crate::p::m::helper()` in `src/o.rs`, outside the module: a lookup of a
+/// path's last segment sees the module's `pub` glob. The glob it gains is
+/// `pub`: a path from outside a module reads none of its private imports, as
+/// Rust keeps them to the module and those inside it.
 pub fn rust_path_outside_a_module_converges_as_it_gains_a_glob_bringing_an_item() -> Case {
     rust_inner_glob(RUST_P_MOD, RUST_M_MOD)
         .file("src/p/m/c.rs", "pub fn idle() {}\n")
@@ -5476,11 +5475,11 @@ pub fn rust_path_into_a_bound_modules_file_module_converges_beside_other_modules
 // inside a module sees all of it. As a `use` that binds such a module, or a
 // glob that brings it in, comes or goes, what such a path finds there moves.
 
-/// `src/m.rs` gains `pub use crate::a as aa;`; `src/a.rs` holds the private
-/// glob `pub use crate::e::*;`, and `src/a/r.rs` and `src/o.rs` call
-/// `crate::m::aa::x()`, which finds `e`'s `x` through it.
-/// Its glob is `pub`: a path from outside a module reads none of its
-/// private imports, as Rust keeps them to the module and those inside it.
+/// `src/m.rs` gains `pub use crate::a as aa;`; `src/a.rs` holds the glob `pub
+/// use crate::e::*;`, and `src/a/r.rs` and `src/o.rs` call `crate::m::aa::x()`,
+/// which finds `e`'s `x` through it. Its glob is `pub`: a path from outside a
+/// module reads none of its private imports, as Rust keeps them to the module
+/// and those inside it.
 pub fn rust_path_reading_a_bound_modules_private_glob_converges_as_the_use_comes() -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
         .file("Cargo.toml", RUST_APP_2021_MANIFEST)
@@ -5501,11 +5500,11 @@ pub fn rust_path_reading_a_bound_modules_private_glob_converges_as_the_use_comes
         .edge_after("function go2", "calls", "function x @src/e.rs")
 }
 
-/// `src/m.rs` loses `pub use crate::a as aa;`; `src/a.rs` holds the private
-/// glob `pub use crate::e::*;`, and `src/a/r.rs` and `src/o.rs` call
-/// `crate::m::aa::x()`, which finds `e`'s `x` through it.
-/// Its glob is `pub`: a path from outside a module reads none of its
-/// private imports, as Rust keeps them to the module and those inside it.
+/// `src/m.rs` loses `pub use crate::a as aa;`; `src/a.rs` holds the glob `pub
+/// use crate::e::*;`, and `src/a/r.rs` and `src/o.rs` call `crate::m::aa::x()`,
+/// which finds `e`'s `x` through it. Its glob is `pub`: a path from outside a
+/// module reads none of its private imports, as Rust keeps them to the module
+/// and those inside it.
 pub fn rust_path_reading_a_bound_modules_private_glob_converges_as_the_use_goes() -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
         .file("Cargo.toml", RUST_APP_2021_MANIFEST)
@@ -5526,10 +5525,10 @@ pub fn rust_path_reading_a_bound_modules_private_glob_converges_as_the_use_goes(
         .no_edge_after("function go2", "calls", "function x @src/e.rs")
 }
 
-/// `src/m.rs` gains `pub use crate::a;`; `src/a.rs` holds the private glob `use
+/// `src/m.rs` gains `pub use crate::a;`; `src/a.rs` holds the glob `pub use
 /// crate::e::*;`, read by `crate::m::a::x()` in `src/a/r.rs` and `src/o.rs`.
-/// Its glob is `pub`: a path from outside a module reads none of its
-/// private imports, as Rust keeps them to the module and those inside it.
+/// Its glob is `pub`: a path from outside a module reads none of its private
+/// imports, as Rust keeps them to the module and those inside it.
 pub fn rust_path_reading_a_passed_on_modules_private_glob_converges_as_the_use_comes() -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
         .file("Cargo.toml", RUST_APP_2021_MANIFEST)
@@ -5550,10 +5549,10 @@ pub fn rust_path_reading_a_passed_on_modules_private_glob_converges_as_the_use_c
         .edge_after("function go2", "calls", "function x @src/e.rs")
 }
 
-/// `src/m.rs` loses `pub use crate::a;`; `src/a.rs` holds the private glob `use
+/// `src/m.rs` loses `pub use crate::a;`; `src/a.rs` holds the glob `pub use
 /// crate::e::*;`, read by `crate::m::a::x()` in `src/a/r.rs` and `src/o.rs`.
-/// Its glob is `pub`: a path from outside a module reads none of its
-/// private imports, as Rust keeps them to the module and those inside it.
+/// Its glob is `pub`: a path from outside a module reads none of its private
+/// imports, as Rust keeps them to the module and those inside it.
 pub fn rust_path_reading_a_passed_on_modules_private_glob_converges_as_the_use_goes() -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
         .file("Cargo.toml", RUST_APP_2021_MANIFEST)
@@ -5574,10 +5573,10 @@ pub fn rust_path_reading_a_passed_on_modules_private_glob_converges_as_the_use_g
         .no_edge_after("function go2", "calls", "function x @src/e.rs")
 }
 
-/// `src/m.rs` gains `pub use crate::a as aa;`; `src/a.rs` holds the private
-/// `pub use crate::e::x;`, read by `crate::m::aa::x()`.
-/// Its `use` is `pub`: a path from outside a module reads none of its
-/// private imports, as Rust keeps them to the module and those inside it.
+/// `src/m.rs` gains `pub use crate::a as aa;`; `src/a.rs` holds the `pub use
+/// crate::e::x;`, read by `crate::m::aa::x()`. Its `use` is `pub`: a path from
+/// outside a module reads none of its private imports, as Rust keeps them to
+/// the module and those inside it.
 pub fn rust_path_reading_a_bound_modules_private_use_converges_as_the_use_comes() -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
         .file("Cargo.toml", RUST_APP_2021_MANIFEST)
@@ -5598,10 +5597,10 @@ pub fn rust_path_reading_a_bound_modules_private_use_converges_as_the_use_comes(
         .edge_after("function go2", "calls", "function x @src/e.rs")
 }
 
-/// `src/m.rs` loses `pub use crate::a as aa;`; `src/a.rs` holds the private
-/// `pub use crate::e::x;`, read by `crate::m::aa::x()`.
-/// Its `use` is `pub`: a path from outside a module reads none of its
-/// private imports, as Rust keeps them to the module and those inside it.
+/// `src/m.rs` loses `pub use crate::a as aa;`; `src/a.rs` holds the `pub use
+/// crate::e::x;`, read by `crate::m::aa::x()`. Its `use` is `pub`: a path from
+/// outside a module reads none of its private imports, as Rust keeps them to
+/// the module and those inside it.
 pub fn rust_path_reading_a_bound_modules_private_use_converges_as_the_use_goes() -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
         .file("Cargo.toml", RUST_APP_2021_MANIFEST)
@@ -5623,10 +5622,10 @@ pub fn rust_path_reading_a_bound_modules_private_use_converges_as_the_use_goes()
 }
 
 /// `src/p/m.rs` gains `use super::*;`, which brings `a` in; `src/p/a/r.rs`
-/// holds the private glob `pub use crate::e::*;`, and `src/p/m/k.rs` calls
-/// `super::a::r::x()`.
-/// Its glob is `pub`: a path from outside a module reads none of its
-/// private imports, as Rust keeps them to the module and those inside it.
+/// holds the glob `pub use crate::e::*;`, and `src/p/m/k.rs` calls
+/// `super::a::r::x()`. Its glob is `pub`: a path from outside a module reads
+/// none of its private imports, as Rust keeps them to the module and those
+/// inside it.
 pub fn rust_path_below_reading_a_brought_modules_file_modules_private_glob_converges_as_the_glob_comes()
 -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
@@ -5648,10 +5647,10 @@ pub fn rust_path_below_reading_a_brought_modules_file_modules_private_glob_conve
 }
 
 /// `src/p/m.rs` loses `use super::*;`, which brings `a` in; `src/p/a/r.rs`
-/// holds the private glob `pub use crate::e::*;`, and `src/p/m/k.rs` calls
-/// `super::a::r::x()`.
-/// Its glob is `pub`: a path from outside a module reads none of its
-/// private imports, as Rust keeps them to the module and those inside it.
+/// holds the glob `pub use crate::e::*;`, and `src/p/m/k.rs` calls
+/// `super::a::r::x()`. Its glob is `pub`: a path from outside a module reads
+/// none of its private imports, as Rust keeps them to the module and those
+/// inside it.
 pub fn rust_path_below_reading_a_brought_modules_file_modules_private_glob_converges_as_the_glob_goes()
 -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
@@ -5717,10 +5716,10 @@ pub fn rust_path_reading_a_brought_ancestors_private_glob_through_a_glob_inside_
 }
 
 /// `src/p/m/mod.rs` gains `use super::*;`, which brings `q` in; its child `c`
-/// writes `pub use super::q;`, `q` holds the private glob `pub use crate::e::*;`,
-/// and `src/o.rs` calls `crate::p::m::c::q::x()`.
-/// Its glob is `pub`: a path from outside a module reads none of its
-/// private imports, as Rust keeps them to the module and those inside it.
+/// writes `pub use super::q;`, `q` holds the glob `pub use crate::e::*;`, and
+/// `src/o.rs` calls `crate::p::m::c::q::x()`. Its glob is `pub`: a path from
+/// outside a module reads none of its private imports, as Rust keeps them to
+/// the module and those inside it.
 pub fn rust_path_reading_the_private_glob_of_a_brought_module_a_child_passes_on_converges_as_the_glob_comes()
 -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
@@ -5748,10 +5747,10 @@ pub fn rust_path_reading_the_private_glob_of_a_brought_module_a_child_passes_on_
 }
 
 /// `src/p/m/mod.rs` loses `use super::*;`, which brings `q` in; its child `c`
-/// writes `pub use super::q;`, `q` holds the private glob `pub use crate::e::*;`,
-/// and `src/o.rs` calls `crate::p::m::c::q::x()`.
-/// Its glob is `pub`: a path from outside a module reads none of its
-/// private imports, as Rust keeps them to the module and those inside it.
+/// writes `pub use super::q;`, `q` holds the glob `pub use crate::e::*;`, and
+/// `src/o.rs` calls `crate::p::m::c::q::x()`. Its glob is `pub`: a path from
+/// outside a module reads none of its private imports, as Rust keeps them to
+/// the module and those inside it.
 pub fn rust_path_reading_the_private_glob_of_a_brought_module_a_child_passes_on_converges_as_the_glob_goes()
 -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
@@ -5778,9 +5777,8 @@ pub fn rust_path_reading_the_private_glob_of_a_brought_module_a_child_passes_on_
         .no_edge_after("function go", "calls", "function x @src/e.rs")
 }
 
-/// The same with `q`'s private `pub use crate::e::x;`, as `src/p/m/mod.rs` gains
-/// the glob.
-/// Its `use` is `pub`: a path from outside a module reads none of its
+/// The same with `q`'s `pub use crate::e::x;`, as `src/p/m/mod.rs` gains the
+/// glob. Its `use` is `pub`: a path from outside a module reads none of its
 /// private imports, as Rust keeps them to the module and those inside it.
 pub fn rust_path_reading_the_private_use_of_a_brought_module_a_child_passes_on_converges_as_the_glob_comes()
 -> Case {
@@ -5808,9 +5806,8 @@ pub fn rust_path_reading_the_private_use_of_a_brought_module_a_child_passes_on_c
         .edge_after("function go", "calls", "function x @src/e.rs")
 }
 
-/// The same with `q`'s private `pub use crate::e::x;`, as `src/p/m/mod.rs` loses
-/// the glob.
-/// Its `use` is `pub`: a path from outside a module reads none of its
+/// The same with `q`'s `pub use crate::e::x;`, as `src/p/m/mod.rs` loses the
+/// glob. Its `use` is `pub`: a path from outside a module reads none of its
 /// private imports, as Rust keeps them to the module and those inside it.
 pub fn rust_path_reading_the_private_use_of_a_brought_module_a_child_passes_on_converges_as_the_glob_goes()
 -> Case {
@@ -5895,10 +5892,10 @@ pub fn rust_path_walking_a_bound_modules_private_module_use_converges_as_the_use
 }
 
 /// `src/m.rs` gains `pub use crate::a as aa;`; `a`'s inline module `inner`
-/// holds the private glob `pub use crate::zz::*;`, and `src/a/r.rs` calls
-/// `crate::m::aa::inner::w()`.
-/// Its glob is `pub`: a path from outside a module reads none of its
-/// private imports, as Rust keeps them to the module and those inside it.
+/// holds the glob `pub use crate::zz::*;`, and `src/a/r.rs` calls
+/// `crate::m::aa::inner::w()`. Its glob is `pub`: a path from outside a module
+/// reads none of its private imports, as Rust keeps them to the module and
+/// those inside it.
 pub fn rust_path_reading_a_bound_modules_inline_private_glob_converges_as_the_use_comes() -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
         .file("Cargo.toml", RUST_APP_2021_MANIFEST)
@@ -5927,10 +5924,10 @@ pub fn rust_path_reading_a_bound_modules_inline_private_glob_converges_as_the_us
 }
 
 /// `src/m.rs` loses `pub use crate::a as aa;`; `a`'s inline module `inner`
-/// holds the private glob `pub use crate::zz::*;`, and `src/a/r.rs` calls
-/// `crate::m::aa::inner::w()`.
-/// Its glob is `pub`: a path from outside a module reads none of its
-/// private imports, as Rust keeps them to the module and those inside it.
+/// holds the glob `pub use crate::zz::*;`, and `src/a/r.rs` calls
+/// `crate::m::aa::inner::w()`. Its glob is `pub`: a path from outside a module
+/// reads none of its private imports, as Rust keeps them to the module and
+/// those inside it.
 pub fn rust_path_reading_a_bound_modules_inline_private_glob_converges_as_the_use_goes() -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
         .file("Cargo.toml", RUST_APP_2021_MANIFEST)
@@ -5998,9 +5995,9 @@ pub fn rust_path_below_reading_a_brought_modules_private_glob_converges_as_the_g
 }
 
 /// `src/p/m.rs` gains `use crate::p::*;`, which brings `q` in; `q` holds the
-/// private `pub use crate::e2::x;`, and `src/p/m/k.rs` calls `super::q::x()`.
-/// Its `use` is `pub`: a path from outside a module reads none of its
-/// private imports, as Rust keeps them to the module and those inside it.
+/// `pub use crate::e2::x;`, and `src/p/m/k.rs` calls `super::q::x()`. Its `use`
+/// is `pub`: a path from outside a module reads none of its private imports, as
+/// Rust keeps them to the module and those inside it.
 pub fn rust_path_below_reading_a_brought_modules_private_use_converges_as_the_glob_comes() -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
         .file("Cargo.toml", RUST_APP_2021_MANIFEST)
@@ -6016,9 +6013,9 @@ pub fn rust_path_below_reading_a_brought_modules_private_use_converges_as_the_gl
 }
 
 /// `src/p/m.rs` loses `use crate::p::*;`, which brings `q` in; `q` holds the
-/// private `pub use crate::e2::x;`, and `src/p/m/k.rs` calls `super::q::x()`.
-/// Its `use` is `pub`: a path from outside a module reads none of its
-/// private imports, as Rust keeps them to the module and those inside it.
+/// `pub use crate::e2::x;`, and `src/p/m/k.rs` calls `super::q::x()`. Its `use`
+/// is `pub`: a path from outside a module reads none of its private imports, as
+/// Rust keeps them to the module and those inside it.
 pub fn rust_path_below_reading_a_brought_modules_private_use_converges_as_the_glob_goes() -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
         .file("Cargo.toml", RUST_APP_2021_MANIFEST)
@@ -6034,10 +6031,10 @@ pub fn rust_path_below_reading_a_brought_modules_private_use_converges_as_the_gl
 }
 
 /// `src/p/m.rs` gains `use super::q;`, which its child `c` passes on by `pub
-/// use super::q;`; `q` holds the private `pub use crate::zz;`, and `src/o.rs` calls
-/// `crate::p::m::c::q::zz::w()`.
-/// Its `use` is `pub`: a path from outside a module reads none of its
-/// private imports, as Rust keeps them to the module and those inside it.
+/// use super::q;`; `q` holds the `pub use crate::zz;`, and `src/o.rs` calls
+/// `crate::p::m::c::q::zz::w()`. Its `use` is `pub`: a path from outside a
+/// module reads none of its private imports, as Rust keeps them to the module
+/// and those inside it.
 pub fn rust_path_walking_the_private_module_use_of_a_bound_module_a_child_passes_on_converges_as_the_use_comes()
 -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
@@ -6058,10 +6055,10 @@ pub fn rust_path_walking_the_private_module_use_of_a_bound_module_a_child_passes
 }
 
 /// `src/p/m.rs` loses `use super::q;`, which its child `c` passes on by `pub
-/// use super::q;`; `q` holds the private `pub use crate::zz;`, and `src/o.rs` calls
-/// `crate::p::m::c::q::zz::w()`.
-/// Its `use` is `pub`: a path from outside a module reads none of its
-/// private imports, as Rust keeps them to the module and those inside it.
+/// use super::q;`; `q` holds the `pub use crate::zz;`, and `src/o.rs` calls
+/// `crate::p::m::c::q::zz::w()`. Its `use` is `pub`: a path from outside a
+/// module reads none of its private imports, as Rust keeps them to the module
+/// and those inside it.
 pub fn rust_path_walking_the_private_module_use_of_a_bound_module_a_child_passes_on_converges_as_the_use_goes()
 -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
@@ -6126,10 +6123,10 @@ pub fn rust_path_inside_a_brought_module_walking_its_private_module_use_converge
 }
 
 /// `src/p/m.rs`, which writes `pub use q as qq;`, gains `use super::*;`, which
-/// brings `q` in; `q` holds the private `pub use crate::zz;`, and `src/o.rs` calls
-/// `crate::p::m::qq::zz::w()`.
-/// Its `use` is `pub`: a path from outside a module reads none of its
-/// private imports, as Rust keeps them to the module and those inside it.
+/// brings `q` in; `q` holds the `pub use crate::zz;`, and `src/o.rs` calls
+/// `crate::p::m::qq::zz::w()`. Its `use` is `pub`: a path from outside a module
+/// reads none of its private imports, as Rust keeps them to the module and
+/// those inside it.
 pub fn rust_path_walking_a_renamed_brought_modules_private_module_use_converges_as_the_glob_comes()
 -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
@@ -6149,10 +6146,10 @@ pub fn rust_path_walking_a_renamed_brought_modules_private_module_use_converges_
 }
 
 /// `src/p/m.rs`, which writes `pub use q as qq;`, loses `use super::*;`, which
-/// brings `q` in; `q` holds the private `pub use crate::zz;`, and `src/o.rs` calls
-/// `crate::p::m::qq::zz::w()`.
-/// Its `use` is `pub`: a path from outside a module reads none of its
-/// private imports, as Rust keeps them to the module and those inside it.
+/// brings `q` in; `q` holds the `pub use crate::zz;`, and `src/o.rs` calls
+/// `crate::p::m::qq::zz::w()`. Its `use` is `pub`: a path from outside a module
+/// reads none of its private imports, as Rust keeps them to the module and
+/// those inside it.
 pub fn rust_path_walking_a_renamed_brought_modules_private_module_use_converges_as_the_glob_goes()
 -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
@@ -6171,10 +6168,10 @@ pub fn rust_path_walking_a_renamed_brought_modules_private_module_use_converges_
         .no_edge_after("function go_o", "calls", "function w @src/zz.rs")
 }
 
-/// `src/m.rs` gains `pub use crate::a as aa;`; `src/a.rs` holds the private
-/// `pub use crate::e2::x;`, and `src/o.rs` reads `use crate::m::aa::x; x();`.
-/// Its `use` is `pub`: a path from outside a module reads none of its
-/// private imports, as Rust keeps them to the module and those inside it.
+/// `src/m.rs` gains `pub use crate::a as aa;`; `src/a.rs` holds the `pub use
+/// crate::e2::x;`, and `src/o.rs` reads `use crate::m::aa::x; x();`. Its `use`
+/// is `pub`: a path from outside a module reads none of its private imports, as
+/// Rust keeps them to the module and those inside it.
 pub fn rust_use_reading_a_bound_modules_private_use_converges_as_the_use_comes() -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
         .file("Cargo.toml", RUST_APP_2021_MANIFEST)
@@ -6196,10 +6193,10 @@ pub fn rust_use_reading_a_bound_modules_private_use_converges_as_the_use_comes()
         .edge_after("function go_o", "calls", "function x @src/e2.rs")
 }
 
-/// `src/m.rs` loses `pub use crate::a as aa;`; `src/a.rs` holds the private
-/// `pub use crate::e2::x;`, and `src/o.rs` reads `use crate::m::aa::x; x();`.
-/// Its `use` is `pub`: a path from outside a module reads none of its
-/// private imports, as Rust keeps them to the module and those inside it.
+/// `src/m.rs` loses `pub use crate::a as aa;`; `src/a.rs` holds the `pub use
+/// crate::e2::x;`, and `src/o.rs` reads `use crate::m::aa::x; x();`. Its `use`
+/// is `pub`: a path from outside a module reads none of its private imports, as
+/// Rust keeps them to the module and those inside it.
 pub fn rust_use_reading_a_bound_modules_private_use_converges_as_the_use_goes() -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
         .file("Cargo.toml", RUST_APP_2021_MANIFEST)
@@ -6263,10 +6260,10 @@ pub fn rust_use_inside_reading_a_passed_on_modules_private_group_use_converges_a
         .no_edge_after("function go_r", "calls", "function x @src/e2.rs")
 }
 
-/// `src/m.rs` gains `pub use super::a as aa;`; `src/a.rs` holds the private
-/// `pub use crate::zz;`, and `src/o.rs` calls `crate::m::aa::zz::w()`.
-/// Its `use` is `pub`: a path from outside a module reads none of its
-/// private imports, as Rust keeps them to the module and those inside it.
+/// `src/m.rs` gains `pub use super::a as aa;`; `src/a.rs` holds the `pub use
+/// crate::zz;`, and `src/o.rs` calls `crate::m::aa::zz::w()`. Its `use` is
+/// `pub`: a path from outside a module reads none of its private imports, as
+/// Rust keeps them to the module and those inside it.
 pub fn rust_path_walking_a_super_bound_modules_private_module_use_converges_as_the_use_comes()
 -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
@@ -6287,10 +6284,10 @@ pub fn rust_path_walking_a_super_bound_modules_private_module_use_converges_as_t
         .edge_after("function go_o", "calls", "function w @src/zz.rs")
 }
 
-/// `src/m.rs` loses `pub use super::a as aa;`; `src/a.rs` holds the private
-/// `pub use crate::zz;`, and `src/o.rs` calls `crate::m::aa::zz::w()`.
-/// Its `use` is `pub`: a path from outside a module reads none of its
-/// private imports, as Rust keeps them to the module and those inside it.
+/// `src/m.rs` loses `pub use super::a as aa;`; `src/a.rs` holds the `pub use
+/// crate::zz;`, and `src/o.rs` calls `crate::m::aa::zz::w()`. Its `use` is
+/// `pub`: a path from outside a module reads none of its private imports, as
+/// Rust keeps them to the module and those inside it.
 pub fn rust_path_walking_a_super_bound_modules_private_module_use_converges_as_the_use_goes() -> Case
 {
     Case::new(Change::ReexportEdit, &[Language::Rust])
@@ -6418,10 +6415,10 @@ pub fn rust_path_through_a_childs_pub_glob_of_a_brought_modules_private_glob_con
 // `pub` glob or a `pub use` that passes a module on in a file below it.
 
 /// `src/p/m.rs` gains `use crate::e::*;`, whose `pub use crate::p::q as qq;` it
-/// brings in; `q` holds the private `pub use crate::e2::x;`, and `src/p/m/k.rs`
-/// calls `super::qq::x()`.
-/// Its `use` is `pub`: a path from outside a module reads none of its
-/// private imports, as Rust keeps them to the module and those inside it.
+/// brings in; `q` holds the `pub use crate::e2::x;`, and `src/p/m/k.rs` calls
+/// `super::qq::x()`. Its `use` is `pub`: a path from outside a module reads
+/// none of its private imports, as Rust keeps them to the module and those
+/// inside it.
 pub fn rust_path_below_reading_the_private_use_of_a_module_a_glob_brings_by_a_use_converges_as_the_glob_comes()
 -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
@@ -6439,10 +6436,10 @@ pub fn rust_path_below_reading_the_private_use_of_a_module_a_glob_brings_by_a_us
 }
 
 /// `src/p/m.rs` loses `use crate::e::*;`, whose `pub use crate::p::q as qq;` it
-/// brings in; `q` holds the private `pub use crate::e2::x;`, and `src/p/m/k.rs`
-/// calls `super::qq::x()`.
-/// Its `use` is `pub`: a path from outside a module reads none of its
-/// private imports, as Rust keeps them to the module and those inside it.
+/// brings in; `q` holds the `pub use crate::e2::x;`, and `src/p/m/k.rs` calls
+/// `super::qq::x()`. Its `use` is `pub`: a path from outside a module reads
+/// none of its private imports, as Rust keeps them to the module and those
+/// inside it.
 pub fn rust_path_below_reading_the_private_use_of_a_module_a_glob_brings_by_a_use_converges_as_the_glob_goes()
 -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
@@ -9202,10 +9199,9 @@ pub fn rust_bare_call_linked_to_a_workspace_crate_root_converges_as_a_function_o
 // private `use`s give too.
 
 /// The crate root gains `pub mod a { … }`, inline, in place of `src/a.rs`,
-/// which holds the private `pub use crate::e::x;`; `src/o.rs` calls
-/// `crate::a::x()`.
-/// Its `use` is `pub`: a path from outside a module reads none of its
-/// private imports, as Rust keeps them to the module and those inside it.
+/// which holds the `pub use crate::e::x;`; `src/o.rs` calls `crate::a::x()`.
+/// Its `use` is `pub`: a path from outside a module reads none of its private
+/// imports, as Rust keeps them to the module and those inside it.
 pub fn rust_path_reading_a_file_modules_private_use_converges_as_an_inline_module_shadows_it_comes()
 -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
@@ -9227,9 +9223,9 @@ pub fn rust_path_reading_a_file_modules_private_use_converges_as_an_inline_modul
 }
 
 /// The crate root loses `pub mod a { … }`, inline, for `src/a.rs`, which holds
-/// the private `pub use crate::e::x;`; `src/o.rs` calls `crate::a::x()`.
-/// Its `use` is `pub`: a path from outside a module reads none of its
-/// private imports, as Rust keeps them to the module and those inside it.
+/// the `pub use crate::e::x;`; `src/o.rs` calls `crate::a::x()`. Its `use` is
+/// `pub`: a path from outside a module reads none of its private imports, as
+/// Rust keeps them to the module and those inside it.
 pub fn rust_path_reading_a_file_modules_private_use_converges_as_an_inline_module_shadows_it_goes()
 -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
@@ -9251,10 +9247,10 @@ pub fn rust_path_reading_a_file_modules_private_use_converges_as_an_inline_modul
 }
 
 /// `src/p/m.rs`, which globs `super`, gains an inline `mod q { … }` that
-/// shadows the `q` the glob brings in, which holds the private `use
-/// crate::e::x;`; `src/p/m/k.rs` calls `super::q::x()`.
-/// Its `use` is `pub`: a path from outside a module reads none of its
-/// private imports, as Rust keeps them to the module and those inside it.
+/// shadows the `q` the glob brings in, which holds the `pub use crate::e::x;`;
+/// `src/p/m/k.rs` calls `super::q::x()`. Its `use` is `pub`: a path from
+/// outside a module reads none of its private imports, as Rust keeps them to
+/// the module and those inside it.
 pub fn rust_path_below_reading_a_brought_modules_private_use_converges_as_a_module_shadows_it_comes()
 -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
@@ -9275,10 +9271,10 @@ pub fn rust_path_below_reading_a_brought_modules_private_use_converges_as_a_modu
 }
 
 /// `src/p/m.rs`, which globs `super`, loses an inline `mod q { … }` that
-/// shadows the `q` the glob brings in, which holds the private `use
-/// crate::e::x;`; `src/p/m/k.rs` calls `super::q::x()`.
-/// Its `use` is `pub`: a path from outside a module reads none of its
-/// private imports, as Rust keeps them to the module and those inside it.
+/// shadows the `q` the glob brings in, which holds the `pub use crate::e::x;`;
+/// `src/p/m/k.rs` calls `super::q::x()`. Its `use` is `pub`: a path from
+/// outside a module reads none of its private imports, as Rust keeps them to
+/// the module and those inside it.
 pub fn rust_path_below_reading_a_brought_modules_private_use_converges_as_a_module_shadows_it_goes()
 -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
@@ -9299,9 +9295,9 @@ pub fn rust_path_below_reading_a_brought_modules_private_use_converges_as_a_modu
 }
 
 /// The binary root `src/bin/tool/main.rs` gains `mod helper;`, whose file holds
-/// the private `pub use app::e::x;`; its module `other` calls `crate::helper::x()`.
-/// Its `use` is `pub`: a path from outside a module reads none of its
-/// private imports, as Rust keeps them to the module and those inside it.
+/// the `pub use app::e::x;`; its module `other` calls `crate::helper::x()`. Its
+/// `use` is `pub`: a path from outside a module reads none of its private
+/// imports, as Rust keeps them to the module and those inside it.
 pub fn rust_path_in_a_binary_reading_a_modules_private_use_converges_as_its_mod_line_comes() -> Case
 {
     Case::new(Change::ReexportEdit, &[Language::Rust])
@@ -9327,9 +9323,9 @@ pub fn rust_path_in_a_binary_reading_a_modules_private_use_converges_as_its_mod_
 }
 
 /// The binary root `src/bin/tool/main.rs` loses `mod helper;`, whose file holds
-/// the private `pub use app::e::x;`; its module `other` calls `crate::helper::x()`.
-/// Its `use` is `pub`: a path from outside a module reads none of its
-/// private imports, as Rust keeps them to the module and those inside it.
+/// the `pub use app::e::x;`; its module `other` calls `crate::helper::x()`. Its
+/// `use` is `pub`: a path from outside a module reads none of its private
+/// imports, as Rust keeps them to the module and those inside it.
 pub fn rust_path_in_a_binary_reading_a_modules_private_use_converges_as_its_mod_line_goes() -> Case
 {
     Case::new(Change::ReexportEdit, &[Language::Rust])
@@ -9355,10 +9351,10 @@ pub fn rust_path_in_a_binary_reading_a_modules_private_use_converges_as_its_mod_
 }
 
 /// `src/t.rs` turns `mod q;` into `pub mod q;`, so the glob `use crate::t::*;`
-/// in `src/o.rs` brings `q` in, or no longer; `q` holds the private `use
-/// crate::e::x;`, and `src/o.rs` calls `q::x()`.
-/// Its `use` is `pub`: a path from outside a module reads none of its
-/// private imports, as Rust keeps them to the module and those inside it.
+/// in `src/o.rs` brings `q` in, or no longer; `q` holds the `pub use
+/// crate::e::x;`, and `src/o.rs` calls `q::x()`. Its `use` is `pub`: a path
+/// from outside a module reads none of its private imports, as Rust keeps them
+/// to the module and those inside it.
 pub fn rust_glob_reading_a_modules_private_use_converges_as_its_mod_line_turns_pub() -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
         .file("Cargo.toml", RUST_APP_2021_MANIFEST)
@@ -9380,10 +9376,10 @@ pub fn rust_glob_reading_a_modules_private_use_converges_as_its_mod_line_turns_p
 }
 
 /// `src/t.rs` turns `pub mod q;` back into `mod q;`, so the glob `use
-/// crate::t::*;` in `src/o.rs` brings `q` in, or no longer; `q` holds the
-/// private `pub use crate::e::x;`, and `src/o.rs` calls `q::x()`.
-/// Its `use` is `pub`: a path from outside a module reads none of its
-/// private imports, as Rust keeps them to the module and those inside it.
+/// crate::t::*;` in `src/o.rs` brings `q` in, or no longer; `q` holds the `pub
+/// use crate::e::x;`, and `src/o.rs` calls `q::x()`. Its `use` is `pub`: a path
+/// from outside a module reads none of its private imports, as Rust keeps them
+/// to the module and those inside it.
 pub fn rust_glob_reading_a_modules_private_use_converges_as_its_mod_line_turns_private() -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
         .file("Cargo.toml", RUST_APP_2021_MANIFEST)
@@ -9405,9 +9401,9 @@ pub fn rust_glob_reading_a_modules_private_use_converges_as_its_mod_line_turns_p
 }
 
 /// `src/a.rs` (`pub mod r;`) comes, which `crate::a::r::x()` in `src/o.rs`
-/// walks through into `src/a/r.rs`, whose private `pub use crate::e::x;` gives `x`.
-/// Its `use` is `pub`: a path from outside a module reads none of its
-/// private imports, as Rust keeps them to the module and those inside it.
+/// walks through into `src/a/r.rs`, whose `pub use crate::e::x;` gives `x`. Its
+/// `use` is `pub`: a path from outside a module reads none of its private
+/// imports, as Rust keeps them to the module and those inside it.
 pub fn rust_path_reading_a_child_files_private_use_converges_as_its_parent_file_comes() -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
         .file("Cargo.toml", RUST_APP_2021_MANIFEST)
@@ -9425,9 +9421,9 @@ pub fn rust_path_reading_a_child_files_private_use_converges_as_its_parent_file_
 }
 
 /// `src/a.rs` (`pub mod r;`) goes, which `crate::a::r::x()` in `src/o.rs` walks
-/// through into `src/a/r.rs`, whose private `pub use crate::e::x;` gives `x`.
-/// Its `use` is `pub`: a path from outside a module reads none of its
-/// private imports, as Rust keeps them to the module and those inside it.
+/// through into `src/a/r.rs`, whose `pub use crate::e::x;` gives `x`. Its `use`
+/// is `pub`: a path from outside a module reads none of its private imports, as
+/// Rust keeps them to the module and those inside it.
 pub fn rust_path_reading_a_child_files_private_use_converges_as_its_parent_file_goes() -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
         .file("Cargo.toml", RUST_APP_2021_MANIFEST)
@@ -9446,9 +9442,9 @@ pub fn rust_path_reading_a_child_files_private_use_converges_as_its_parent_file_
 }
 
 /// `src/a.rs` (`mod r;`, private) comes, which `crate::a::r::x()` in `src/o.rs`
-/// walks through into `src/a/r.rs`, whose private `pub use crate::e::x;` gives `x`.
-/// Its `use` is `pub`: a path from outside a module reads none of its
-/// private imports, as Rust keeps them to the module and those inside it.
+/// walks through into `src/a/r.rs`, whose `pub use crate::e::x;` gives `x`. Its
+/// `use` is `pub`: a path from outside a module reads none of its private
+/// imports, as Rust keeps them to the module and those inside it.
 pub fn rust_path_reading_a_private_child_files_private_use_converges_as_its_parent_file_comes()
 -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
@@ -9467,9 +9463,9 @@ pub fn rust_path_reading_a_private_child_files_private_use_converges_as_its_pare
 }
 
 /// `src/a.rs` (`mod r;`, private) goes, which `crate::a::r::x()` in `src/o.rs`
-/// walks through into `src/a/r.rs`, whose private `pub use crate::e::x;` gives `x`.
-/// Its `use` is `pub`: a path from outside a module reads none of its
-/// private imports, as Rust keeps them to the module and those inside it.
+/// walks through into `src/a/r.rs`, whose `pub use crate::e::x;` gives `x`. Its
+/// `use` is `pub`: a path from outside a module reads none of its private
+/// imports, as Rust keeps them to the module and those inside it.
 pub fn rust_path_reading_a_private_child_files_private_use_converges_as_its_parent_file_goes()
 -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
@@ -9490,10 +9486,10 @@ pub fn rust_path_reading_a_private_child_files_private_use_converges_as_its_pare
 
 /// `src/p/m.rs`, which globs `super`, gains an inline `mod q { … }` that
 /// shadows the `q` the glob brings in by `src/p.rs`'s `pub use crate::w::q;`,
-/// which holds the private `pub use crate::e::x;`; `src/p/m/k.rs` calls
-/// `super::q::x()`.
-/// Its `use` is `pub`: a path from outside a module reads none of its
-/// private imports, as Rust keeps them to the module and those inside it.
+/// which holds the `pub use crate::e::x;`; `src/p/m/k.rs` calls
+/// `super::q::x()`. Its `use` is `pub`: a path from outside a module reads none
+/// of its private imports, as Rust keeps them to the module and those inside
+/// it.
 pub fn rust_path_below_reading_a_use_bound_brought_modules_private_use_converges_as_a_module_shadows_it_comes()
 -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
@@ -9519,10 +9515,10 @@ pub fn rust_path_below_reading_a_use_bound_brought_modules_private_use_converges
 
 /// `src/p/m.rs`, which globs `super`, loses an inline `mod q { … }` that
 /// shadows the `q` the glob brings in by `src/p.rs`'s `pub use crate::w::q;`,
-/// which holds the private `pub use crate::e::x;`; `src/p/m/k.rs` calls
-/// `super::q::x()`.
-/// Its `use` is `pub`: a path from outside a module reads none of its
-/// private imports, as Rust keeps them to the module and those inside it.
+/// which holds the `pub use crate::e::x;`; `src/p/m/k.rs` calls
+/// `super::q::x()`. Its `use` is `pub`: a path from outside a module reads none
+/// of its private imports, as Rust keeps them to the module and those inside
+/// it.
 pub fn rust_path_below_reading_a_use_bound_brought_modules_private_use_converges_as_a_module_shadows_it_goes()
 -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
