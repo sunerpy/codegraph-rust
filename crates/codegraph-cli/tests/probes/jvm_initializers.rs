@@ -6,6 +6,9 @@
 //! a field's lambda or anonymous class calls it. And a Java read of a
 //! constant through a qualifier is this file's only through `this` or the
 //! class declaring it (`java-value-reads.test.ts`, `c3443661` #3189).
+//! What a Kotlin property's code declares (an object expression's member, a
+//! function in an accessor, a class in a lambda) is reached by name only
+//! from the property's own lines.
 //!
 //! Upstream reads the extractor's unresolved references; here each upstream
 //! snippet is a file of an indexed project, and the owners of a name are the
@@ -599,5 +602,180 @@ fn a_comment_after_a_kotlin_property_s_eq_is_no_initializer() {
         ["field:held"],
         "{}",
         graph.report()
+    );
+}
+
+/// Upstream's torture fixture (`torture.kt`, `461a5d87`): a class property
+/// and a top-level property each hold an object expression, and the file's
+/// `run { helper() }` is the standard library's scope function. The graph
+/// files the object's members under the property (`held::run`), which
+/// builds no anonymous class for them.
+const KOTLIN_HELD_OBJECTS: &str = "package torture
+
+fun helper() {
+}
+
+fun caller() {
+    run { helper() }
+}
+
+class ObjectExpressions {
+    val held = object : Runnable {
+        fun on() {
+            run()
+        }
+        override fun run() {
+            helper()
+        }
+    }
+}
+
+val initObject = object : Runnable {
+    override fun run() {
+        caller()
+    }
+}
+";
+
+/// A member of an object expression a property holds is the property's: a
+/// bare `run` elsewhere in the file is not it, while the object's own code
+/// still reaches it and calls out of it.
+#[test]
+fn a_kotlin_property_s_object_member_is_no_bare_call_elsewhere_in_its_file() {
+    let project = Project::new()
+        .file("torture/torture.kt", KOTLIN_HELD_OBJECTS)
+        .index();
+    let graph = project.graph();
+    super::support::assert_no_edge!(
+        graph,
+        "function torture::caller" => calls => "function torture::ObjectExpressions::held::run"
+    );
+    super::support::assert_no_edge!(
+        graph,
+        "function torture::caller" => calls => "function torture::initObject::run"
+    );
+    super::support::assert_unresolved!(graph, "function torture::caller" => calls => "run");
+    super::support::assert_edge!(
+        graph,
+        "function torture::ObjectExpressions::held::on" => calls => "function torture::ObjectExpressions::held::run"
+    );
+    super::support::assert_edge!(
+        graph,
+        "function torture::ObjectExpressions::held::run" => calls => "function torture::helper"
+    );
+    super::support::assert_edge!(
+        graph,
+        "function torture::initObject::run" => calls => "function torture::caller"
+    );
+}
+
+const KOTLIN_HELD_TASKS: &str = "package a
+
+class Tasks {
+    val job = object : Runnable {
+        override fun run() {
+            println(\"job\")
+        }
+    }
+    val cmp = object : Comparator<String> {
+        override fun compare(x: String, y: String): Int = x.length - y.length
+    }
+}
+";
+
+const KOTLIN_HELD_TASKS_USE: &str = "package b
+
+fun work(): Int {
+    val n = run { 1 + 2 }
+    return n
+}
+
+class Sorter {
+    fun pick(a: String, b: String): Int = compare(a, b)
+}
+";
+
+/// Another package's bare `run { … }` and `compare(a, b)`, with no import,
+/// never reach the members of object expressions a class's properties hold.
+#[test]
+fn a_kotlin_property_s_object_member_is_no_bare_call_of_another_package() {
+    let project = Project::new()
+        .file("src/a/Tasks.kt", KOTLIN_HELD_TASKS)
+        .file("src/b/Use.kt", KOTLIN_HELD_TASKS_USE)
+        .index();
+    let graph = project.graph();
+    super::support::assert_no_edge!(
+        graph,
+        "function b::work" => calls => "function a::Tasks::job::run"
+    );
+    super::support::assert_unresolved!(graph, "function b::work" => calls => "run");
+    super::support::assert_no_edge!(
+        graph,
+        "method b::Sorter::pick" => calls => "function a::Tasks::cmp::compare"
+    );
+    super::support::assert_unresolved!(graph, "method b::Sorter::pick" => calls => "compare");
+}
+
+const KOTLIN_HELD_LOCALS: &str = "package a
+
+class Holders {
+    val lazyCmp by lazy {
+        object : Comparator<Int> {
+            override fun compare(x: Int, y: Int): Int = x - y
+        }
+    }
+    val computed: Int
+        get() {
+            fun localHelper(): Int = 1
+            return localHelper()
+        }
+    val built = listOf(1).map {
+        class Local {
+            fun inner(): Int = 1
+        }
+        Local().inner()
+    }
+}
+";
+
+const KOTLIN_HELD_LOCALS_USE: &str = "package b
+
+fun work(): Int = compare(1, 2) + localHelper()
+
+fun make() = Local()
+";
+
+/// A member of the object a `by lazy { … }` delegate builds, a function
+/// declared in a getter and a class declared in an initializer's lambda are
+/// the property's: another package's bare name never reaches them, while
+/// the getter's own call of its local function does.
+#[test]
+fn a_kotlin_property_s_delegate_accessor_and_lambda_declarations_are_its_own() {
+    let project = Project::new()
+        .file("src/a/Holders.kt", KOTLIN_HELD_LOCALS)
+        .file("src/b/Use.kt", KOTLIN_HELD_LOCALS_USE)
+        .index();
+    let graph = project.graph();
+    super::support::assert_no_edge!(
+        graph,
+        "function b::work" => calls => "function a::Holders::lazyCmp::compare"
+    );
+    super::support::assert_unresolved!(graph, "function b::work" => calls => "compare");
+    super::support::assert_no_edge!(
+        graph,
+        "function b::work" => calls => "function a::Holders::computed::localHelper"
+    );
+    super::support::assert_unresolved!(graph, "function b::work" => calls => "localHelper");
+    super::support::assert_edge!(
+        graph,
+        "field a::Holders::computed" => calls => "function a::Holders::computed::localHelper"
+    );
+    super::support::assert_no_edge!(
+        graph,
+        "function b::make" => instantiates => "class a::Holders::built::Local"
+    );
+    super::support::assert_edge!(
+        graph,
+        "field a::Holders::built" => instantiates => "class a::Holders::built::Local"
     );
 }

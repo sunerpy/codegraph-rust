@@ -1054,6 +1054,41 @@ pub fn kotlin_lazy_delegate_call_moves() -> Case {
         .no_edge_after("field app::Repo::cache", "calls", "function app::a")
 }
 
+const KOTLIN_PING_USE: &str = "package app\n\nfun work(): Int = ping()\n";
+const KOTLIN_PING_TOP: &str = "package app\n\nfun ping(): Int = 1\n\nclass Tasks {\n    val job = object : Runnable {\n        override fun run() {\n        }\n    }\n}\n";
+const KOTLIN_PING_HELD: &str = "package app\n\nclass Tasks {\n    val job = object : Runnable {\n        override fun run() {\n        }\n        fun ping(): Int = 1\n    }\n}\n";
+
+/// A top-level function moves into an object expression a property holds:
+/// an unchanged file's bare call of it no longer reaches it, the object's
+/// member being the property's alone.
+pub fn kotlin_function_moves_into_a_property_s_object() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Kotlin])
+        .file("src/app/Use.kt", KOTLIN_PING_USE)
+        .file("src/app/Tasks.kt", KOTLIN_PING_TOP)
+        .write("src/app/Tasks.kt", KOTLIN_PING_HELD)
+        .edge_before("function app::work", "calls", "function app::ping")
+        .no_edge_after(
+            "function app::work",
+            "calls",
+            "function app::Tasks::job::ping",
+        )
+}
+
+/// The reverse move: the unchanged file's bare call reaches the function
+/// once it is top-level.
+pub fn kotlin_function_moves_out_of_a_property_s_object() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Kotlin])
+        .file("src/app/Use.kt", KOTLIN_PING_USE)
+        .file("src/app/Tasks.kt", KOTLIN_PING_HELD)
+        .write("src/app/Tasks.kt", KOTLIN_PING_TOP)
+        .no_edge_before(
+            "function app::work",
+            "calls",
+            "function app::Tasks::job::ping",
+        )
+        .edge_after("function app::work", "calls", "function app::ping")
+}
+
 /// Upstream #1802: a Scala `val`'s initializer call is the value's, and
 /// moves with it.
 pub fn scala_val_initializer_call_moves() -> Case {

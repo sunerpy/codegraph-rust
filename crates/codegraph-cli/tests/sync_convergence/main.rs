@@ -1813,6 +1813,8 @@ matrix! {
     java_field_initializer_call_moves,
     java_field_initializer_call_moves_and_back,
     kotlin_lazy_delegate_call_moves,
+    kotlin_function_moves_into_a_property_s_object,
+    kotlin_function_moves_out_of_a_property_s_object,
     scala_val_initializer_call_moves,
     java_record_component_added_reaches_typed_caller,
     java_record_component_added_and_removed,
