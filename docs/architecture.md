@@ -1355,7 +1355,9 @@ not, as the resolver reads it; a root of another target holds only those its `mo
 the namesakes of those names the module's other globs bring in, and those the other globs of a
 module that sees what the glob brings in through a glob of its own bring in there (one whose glob
 may name the module, from inside it, or from anywhere where what it sees passes on by `pub`, in
-turn), which two of one name leave to name matching, are touched; where the lane can't read a
+turn), or of a module that binds one of those modules by a `use` through the glob's module (`use
+super::q;`, in turn through a module that passes it on), which two of one name leave to name
+matching and a `use` takes ahead of a glob, are touched; where the lane can't read a
 module the glob may name (a glob path from
 `std` or an outside crate, through a `#[path]` module, through a step that names no module of the
 project, or whose head the module binds by such a `use`; no module the lane knows by the path's last
@@ -1380,7 +1382,7 @@ in turn the one its own globs and its `use`s of the name bring in) is touched, a
 path finds in the namesakes the other globs bring in of a module that reaches it otherwise (one
 whose glob may name the module it comes or goes in, from inside or outside, in turn one whose glob
 may name such a one, or one whose `use` path ends in the name past a path that may name that
-module), which it shadows there or no longer does; with no other module of the name in the project
+module, in turn through those that pass it on), which it shadows there or no longer does; with no other module of the name in the project
 (a file, an inline module, a module a `use` renames to the name), none is read; where a crate's bare `use` paths start (its root in a Rust 2015 crate, the `use`'s
 module from 2018 on) is its manifest's `edition`, or its workspace root's for one that inherits
 it, and a manifest is a Rust control input, whose change re-resolves every Rust file (below);

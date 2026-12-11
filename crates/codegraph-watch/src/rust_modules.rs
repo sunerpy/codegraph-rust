@@ -43,7 +43,10 @@
 //!   those the other globs of a module that sees what the glob brings in
 //!   through a glob of its own bring in there (one whose glob may name the
 //!   module, from inside it, or from anywhere where what it sees passes on
-//!   by `pub`, in turn), which two of one name leave to name matching.
+//!   by `pub`, in turn), or of a module that binds one of those modules by
+//!   a `use` through the glob's module (`use super::q;`, in turn through a
+//!   module that passes it on), which two of one name leave to name
+//!   matching and a `use` takes ahead of a glob.
 //!   Where the lane can't
 //!   read a module the glob may name, a path through it may fall back to
 //!   name matching for any name, so the files below the glob's module
@@ -76,7 +79,8 @@
 //!   namesake: one whose glob may name the module it came or went in, from
 //!   inside or outside (in turn, one whose glob may name such a one), or one
 //!   whose `use` path ends in the name past a path that may name that module
-//!   (`use crate::c::q;`, `use super::q;`, by the `use`'s name). With no other
+//!   (`use crate::c::q;`, `use super::q;`, by the `use`'s name), in turn
+//!   through those that pass it on. With no other
 //!   module of its name in the project (a file, an inline module, a module a
 //!   `use` renames to the name), no glob brings in a namesake, and none of
 //!   these is read;
@@ -661,8 +665,9 @@ impl Rows {
     /// other than through `target`'s own globs, each with the name it
     /// knows that module by there: a module whose `use` path ends in it
     /// (`use crate::c::q;`, `use super::q;`, by the `use`'s own name), and
-    /// every module whose glob may name `target`, or in turn one of these,
-    /// which passes it on. A module of that name that comes or goes in
+    /// every module whose glob may name `target`, and in turn every module
+    /// whose `use` path ends in it past a path that may name one of these,
+    /// or whose glob may name one, which passes it on. A module of that name that comes or goes in
     /// `target` shadows, or no longer shadows, there the module of the
     /// name that their other globs bring in. With no other module of the
     /// name in the project (a file named so elsewhere, an inline module
@@ -692,43 +697,51 @@ impl Rows {
         if !namesake {
             return Vec::new();
         }
-        let mut uses = Vec::new();
-        for path in &self.files {
-            for row in self.of(path) {
-                for (_, block, segs, local) in row.use_entries() {
-                    if let Some(local) = local
-                        && segs.len() >= 2
-                        && segs.last() == Some(&name)
-                    {
-                        uses.push((
-                            Target {
-                                file: path.clone(),
-                                block: block.to_string(),
-                            },
-                            segs[..segs.len() - 1]
-                                .iter()
-                                .map(|seg| (*seg).to_string())
-                                .collect::<Vec<_>>(),
-                            local.to_string(),
-                        ));
+        // The `use`s whose path ends in one of `known`, by module, path
+        // before the last segment, last segment and name.
+        let mut known: BTreeSet<String> = BTreeSet::new();
+        let mut uses: Vec<(Target, Vec<String>, String, String)> = Vec::new();
+        let mut out: Vec<(Target, String)> = Vec::new();
+        let mut at: Vec<(Target, String)> = vec![(target.clone(), name.to_string())];
+        for _ in 0..=MAX_GLOB_DEPTH {
+            for (_, known_as) in &at {
+                if known.insert(known_as.clone()) {
+                    for path in &self.files {
+                        for row in self.of(path) {
+                            for (_, block, segs, local) in row.use_entries() {
+                                if let Some(local) = local
+                                    && segs.len() >= 2
+                                    && segs.last() == Some(&known_as.as_str())
+                                {
+                                    uses.push((
+                                        Target {
+                                            file: path.clone(),
+                                            block: block.to_string(),
+                                        },
+                                        segs[..segs.len() - 1]
+                                            .iter()
+                                            .map(|seg| (*seg).to_string())
+                                            .collect::<Vec<_>>(),
+                                        known_as.clone(),
+                                        local.to_string(),
+                                    ));
+                                }
+                            }
+                        }
                     }
                 }
             }
-        }
-        let mut out: Vec<(Target, String)> = Vec::new();
-        let mut at: Vec<(Target, String)> = vec![(target.clone(), name.to_string())];
-        for (module, prefix, local) in uses {
-            if self.may_name(&module, &prefix, target, project_root) {
-                let reacher = (module, local);
-                if !out.contains(&reacher) {
-                    out.push(reacher.clone());
-                    at.push(reacher);
-                }
-            }
-        }
-        for _ in 0..=MAX_GLOB_DEPTH {
             let mut next = Vec::new();
             for (module, known_as) in &at {
+                for (user, prefix, last, local) in &uses {
+                    if last == known_as && self.may_name(user, prefix, module, project_root) {
+                        let reacher = (user.clone(), local.clone());
+                        if !out.contains(&reacher) {
+                            out.push(reacher.clone());
+                            next.push(reacher);
+                        }
+                    }
+                }
                 for globber in self.globbers_of(module, project_root) {
                     let reacher = (globber, known_as.clone());
                     if !out.contains(&reacher) {
@@ -1416,6 +1429,17 @@ fn seeds(
                             &viewer.file,
                             &viewer.block,
                             &name,
+                            project_root,
+                            names,
+                        );
+                    }
+                    // And so does a module that binds one of those modules by
+                    // a `use` through the glob's module, beside its own globs.
+                    for (reacher, known_as) in rows.reachers(&module, &name, project_root) {
+                        rows.shadowed_names(
+                            &reacher.file,
+                            &reacher.block,
+                            &known_as,
                             project_root,
                             names,
                         );
