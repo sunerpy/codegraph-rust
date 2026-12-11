@@ -1170,6 +1170,166 @@ pub fn scala_class_moves_out_of_a_val_s_block() -> Case {
         .edge_after("method Use::make", "instantiates", "class Loc")
 }
 
+const KOTLIN_HOLDER_PROPERTY: &str = "package a\n\nobject Holders {\n    val built = run {\n        class Local { class Deep }\n        Local()\n    }\n}\n";
+const KOTLIN_HOLDER_FUNCTION: &str = "package a\n\nobject Holders {\n    fun built(): Any = run {\n        class Local { class Deep }\n        Local()\n    }\n}\n";
+const KOTLIN_HOLDER_OBJECT: &str = "package a\n\nobject Holders {\n    object built {\n        class Local { class Deep }\n        val o = Local()\n    }\n}\n";
+const KOTLIN_HOLDER_IMPORT_USE: &str = "package c\n\nimport a.Holders.built.Local\n\nfun use(): Any = Local()\nfun use2(): Any = Local.Deep()\n";
+const KOTLIN_HOLDER_BARE_USE: &str =
+    "package b\n\nfun use(): Any = Local()\nfun use2(): Any = Deep()\n";
+
+/// A Kotlin property becomes an `object` of the same name at the same
+/// lines: the class its initializer declared keeps its node and qualified
+/// name, and an unchanged file's import of it now reaches it, as on a fresh
+/// index.
+pub fn kotlin_property_becomes_an_object_whose_class_an_import_names() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Kotlin])
+        .file("src/c/U.kt", KOTLIN_HOLDER_IMPORT_USE)
+        .file("src/a/N.kt", KOTLIN_HOLDER_PROPERTY)
+        .write("src/a/N.kt", KOTLIN_HOLDER_OBJECT)
+        .no_edge_before(
+            "function c::use",
+            "instantiates",
+            "class a::Holders::built::Local",
+        )
+        .edge_after(
+            "function c::use",
+            "instantiates",
+            "class a::Holders::built::Local",
+        )
+}
+
+/// The reverse change: the class is the property's again, and the unchanged
+/// file's import no longer reaches it.
+pub fn kotlin_object_becomes_a_property_whose_class_an_import_names() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Kotlin])
+        .file("src/c/U.kt", KOTLIN_HOLDER_IMPORT_USE)
+        .file("src/a/N.kt", KOTLIN_HOLDER_OBJECT)
+        .write("src/a/N.kt", KOTLIN_HOLDER_PROPERTY)
+        .edge_before(
+            "function c::use",
+            "instantiates",
+            "class a::Holders::built::Local",
+        )
+        .no_edge_after(
+            "function c::use",
+            "instantiates",
+            "class a::Holders::built::Local",
+        )
+}
+
+/// The property becomes an `object` under another package's bare calls: a
+/// class nested in the initializer's class is reached too, as on a fresh
+/// index.
+pub fn kotlin_property_becomes_an_object_whose_nested_class_a_bare_call_reaches() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Kotlin])
+        .file("src/b/U.kt", KOTLIN_HOLDER_BARE_USE)
+        .file("src/a/N.kt", KOTLIN_HOLDER_PROPERTY)
+        .write("src/a/N.kt", KOTLIN_HOLDER_OBJECT)
+        .no_edge_before(
+            "function b::use2",
+            "instantiates",
+            "class a::Holders::built::Local::Deep",
+        )
+        .edge_after(
+            "function b::use",
+            "instantiates",
+            "class a::Holders::built::Local",
+        )
+        .edge_after(
+            "function b::use2",
+            "instantiates",
+            "class a::Holders::built::Local::Deep",
+        )
+}
+
+/// A Kotlin function becomes an `object` of the same name: the class its
+/// body declared is reached through an unchanged file's import, as on a
+/// fresh index.
+pub fn kotlin_function_becomes_an_object_whose_class_an_import_names() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Kotlin])
+        .file("src/c/U.kt", KOTLIN_HOLDER_IMPORT_USE)
+        .file("src/a/N.kt", KOTLIN_HOLDER_FUNCTION)
+        .write("src/a/N.kt", KOTLIN_HOLDER_OBJECT)
+        .no_edge_before(
+            "function c::use",
+            "instantiates",
+            "class a::Holders::built::Local",
+        )
+        .edge_after(
+            "function c::use",
+            "instantiates",
+            "class a::Holders::built::Local",
+        )
+}
+
+/// The function becomes an `object` under another package's bare calls,
+/// the nested class included.
+pub fn kotlin_function_becomes_an_object_whose_nested_class_a_bare_call_reaches() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Kotlin])
+        .file("src/b/U.kt", KOTLIN_HOLDER_BARE_USE)
+        .file("src/a/N.kt", KOTLIN_HOLDER_FUNCTION)
+        .write("src/a/N.kt", KOTLIN_HOLDER_OBJECT)
+        .no_edge_before(
+            "function b::use2",
+            "instantiates",
+            "class a::Holders::built::Local::Deep",
+        )
+        .edge_after(
+            "function b::use",
+            "instantiates",
+            "class a::Holders::built::Local",
+        )
+        .edge_after(
+            "function b::use2",
+            "instantiates",
+            "class a::Holders::built::Local::Deep",
+        )
+}
+
+const SCALA_HOLDER_VAL: &str =
+    "package p\n\nobject V {\n  val built = {\n    class Loc\n    new Loc()\n  }\n}\n";
+const SCALA_HOLDER_DEF: &str =
+    "package p\n\nobject V {\n  def built(): Any = {\n    class Loc\n    new Loc()\n  }\n}\n";
+const SCALA_HOLDER_OBJECT: &str =
+    "package p\n\nobject V {\n  object built {\n    class Loc\n    val o = new Loc()\n  }\n}\n";
+const SCALA_HOLDER_IMPORT_USE: &str =
+    "package q\n\nimport p.V.built.Loc\n\nobject W {\n  def a(): Any = new Loc()\n}\n";
+
+/// A Scala `val` becomes an `object` of the same name at the same lines:
+/// the class its block declared keeps its node and qualified name, and an
+/// unchanged file's import of it now reaches it, as on a fresh index.
+pub fn scala_val_becomes_an_object_whose_class_an_import_names() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Scala])
+        .file("src/q/W.scala", SCALA_HOLDER_IMPORT_USE)
+        .file("src/p/V.scala", SCALA_HOLDER_VAL)
+        .write("src/p/V.scala", SCALA_HOLDER_OBJECT)
+        .no_edge_before("method W::a", "instantiates", "class V::built::Loc")
+        .edge_after("method W::a", "instantiates", "class V::built::Loc")
+}
+
+/// The reverse change: the class is the value's again, and the unchanged
+/// file's import no longer reaches it.
+pub fn scala_object_becomes_a_val_whose_class_an_import_names() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Scala])
+        .file("src/q/W.scala", SCALA_HOLDER_IMPORT_USE)
+        .file("src/p/V.scala", SCALA_HOLDER_OBJECT)
+        .write("src/p/V.scala", SCALA_HOLDER_VAL)
+        .edge_before("method W::a", "instantiates", "class V::built::Loc")
+        .no_edge_after("method W::a", "instantiates", "class V::built::Loc")
+}
+
+/// A Scala `def` becomes an `object` of the same name: the class its body
+/// declared is reached through an unchanged file's import, as on a fresh
+/// index.
+pub fn scala_def_becomes_an_object_whose_class_an_import_names() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Scala])
+        .file("src/q/W.scala", SCALA_HOLDER_IMPORT_USE)
+        .file("src/p/V.scala", SCALA_HOLDER_DEF)
+        .write("src/p/V.scala", SCALA_HOLDER_OBJECT)
+        .no_edge_before("method W::a", "instantiates", "class V::built::Loc")
+        .edge_after("method W::a", "instantiates", "class V::built::Loc")
+}
+
 /// Upstream #1802: a Scala `val`'s initializer call is the value's, and
 /// moves with it.
 pub fn scala_val_initializer_call_moves() -> Case {
