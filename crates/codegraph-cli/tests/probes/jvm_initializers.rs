@@ -779,3 +779,42 @@ fn a_kotlin_property_s_delegate_accessor_and_lambda_declarations_are_its_own() {
         "field a::Holders::built" => instantiates => "class a::Holders::built::Local"
     );
 }
+
+const KOTLIN_HELD_VARS: &str = "package vars
+
+var current = object : Runnable {
+    override fun run() {
+    }
+}
+
+object Slots {
+    var next = object : Comparator<Int> {
+        override fun compare(x: Int, y: Int): Int = x - y
+    }
+}
+
+fun caller(): Int {
+    run { 1 }
+    return compare(1, 2)
+}
+";
+
+/// A `var` at the top level or in an `object` is a variable, and the
+/// members of an object expression it holds are its own as a `val`'s are.
+#[test]
+fn a_kotlin_var_s_object_member_is_no_bare_call_elsewhere_in_its_file() {
+    let project = Project::new()
+        .file("vars/Vars.kt", KOTLIN_HELD_VARS)
+        .index();
+    let graph = project.graph();
+    super::support::assert_no_edge!(
+        graph,
+        "function vars::caller" => calls => "function vars::current::run"
+    );
+    super::support::assert_unresolved!(graph, "function vars::caller" => calls => "run");
+    super::support::assert_no_edge!(
+        graph,
+        "function vars::caller" => calls => "function vars::Slots::next::compare"
+    );
+    super::support::assert_unresolved!(graph, "function vars::caller" => calls => "compare");
+}
