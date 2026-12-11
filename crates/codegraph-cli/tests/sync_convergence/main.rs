@@ -3042,6 +3042,12 @@ matrix! {
     rust_path_reading_a_brought_ancestors_pub_glob_through_a_glob_inside_it_converges_as_the_glob_goes,
     rust_path_through_a_childs_pub_glob_of_a_brought_modules_private_glob_converges_as_the_glob_comes,
     rust_path_through_a_childs_pub_glob_of_a_brought_modules_private_glob_converges_as_the_glob_goes,
+    rust_path_below_reading_the_private_use_of_a_module_a_glob_brings_by_a_use_converges_as_the_glob_comes,
+    rust_path_below_reading_the_private_use_of_a_module_a_glob_brings_by_a_use_converges_as_the_glob_goes,
+    rust_path_below_through_a_pub_glob_below_a_brought_module_converges_as_the_glob_comes,
+    rust_path_below_through_a_pub_glob_below_a_brought_module_converges_as_the_glob_goes,
+    rust_path_below_through_a_pub_use_below_a_brought_module_converges_as_the_glob_comes,
+    rust_path_below_through_a_pub_use_below_a_brought_module_converges_as_the_glob_goes,
     #[ignore = "B-RS2: a walk through a #[path] or cfg_attr-path module that a use, a glob or a cut use elsewhere reaches; closed by porting upstream #3064 and #3184"]
     rust_block_use_converges_as_a_glob_through_a_path_module_goes,
     #[ignore = "B-RS2: a walk through a #[path] or cfg_attr-path module that a use, a glob or a cut use elsewhere reaches; closed by porting upstream #3064 and #3184"]
