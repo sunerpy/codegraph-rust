@@ -18420,6 +18420,51 @@ mod tests {
         );
     }
 
+    /// A file node the cluster holds spans the whole file, so a window cut
+    /// past every symbol ends inside it; that is no body to name, as upstream
+    /// keeps no whole-file envelope among a cluster's members.
+    #[test]
+    fn a_cut_note_never_names_the_file_itself() {
+        let engine = test_engine();
+        let file = "src/run.ts";
+        let owned = w725c_lines(400, 55);
+        let file_lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        // The file node merges the two entry points, a hundred lines apart,
+        // into one cluster too long for the room, so the head window ends
+        // between them, inside nothing but the file.
+        let whole = node("run.ts", file, 1, 400, NodeKind::File);
+        let start = node("runAll", file, 1, 50, NodeKind::Function);
+        let finish = node("finishAll", file, 151, 250, NodeKind::Function);
+        let sg = subgraph_with(
+            vec![whole, start.clone(), finish.clone()],
+            vec![start.id.clone(), finish.id.clone()],
+        );
+        let budget = crate::explore_budget::get_explore_output_budget(3);
+        let rendered = engine.render_explore_file(
+            &sg,
+            file,
+            &file_lines,
+            "typescript",
+            &render_ctx(&budget, &[]),
+        );
+        assert!(rendered.clipped, "{}", rendered.section);
+        assert!(
+            w725c_rendered(&rendered.section, 60),
+            "{}",
+            rendered.section
+        );
+        assert!(
+            !w725c_rendered(&rendered.section, 150),
+            "{}",
+            rendered.section
+        );
+        assert!(
+            !rendered.section.contains("of `run.ts` elided"),
+            "{}",
+            rendered.section
+        );
+    }
+
     // === W7-25d: the per-symbol view =========================================
 
     /// `class {class} implements Interceptor` in `file` with `methods`
