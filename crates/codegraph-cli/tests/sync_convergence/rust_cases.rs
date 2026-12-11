@@ -9322,3 +9322,96 @@ pub fn rust_path_reading_a_child_files_private_use_converges_as_its_parent_file_
         .edge_before("function go", "calls", "function x @src/e.rs")
         .no_edge_after("function go", "calls", "function x @src/e.rs")
 }
+
+/// `src/a.rs` (`mod r;`, private) comes, which `crate::a::r::x()` in `src/o.rs`
+/// walks through into `src/a/r.rs`, whose private `use crate::e::x;` gives `x`.
+pub fn rust_path_reading_a_private_child_files_private_use_converges_as_its_parent_file_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/a/r.rs", "use crate::e::x;\npub fn keep() {}\n")
+        .file("src/e.rs", "pub fn x() {}\n")
+        .file("src/f.rs", "pub fn x() {}\n")
+        .file(
+            "src/lib.rs",
+            "pub mod e;\npub mod f;\npub mod a;\npub mod o;\n",
+        )
+        .file("src/o.rs", "pub fn go() {\n    crate::a::r::x();\n}\n")
+        .write("src/a.rs", "mod r;\n")
+        .no_edge_before("function go", "calls", "function x @src/e.rs")
+        .edge_after("function go", "calls", "function x @src/e.rs")
+}
+
+/// `src/a.rs` (`mod r;`, private) goes, which `crate::a::r::x()` in `src/o.rs`
+/// walks through into `src/a/r.rs`, whose private `use crate::e::x;` gives `x`.
+pub fn rust_path_reading_a_private_child_files_private_use_converges_as_its_parent_file_goes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/a.rs", "mod r;\n")
+        .file("src/a/r.rs", "use crate::e::x;\npub fn keep() {}\n")
+        .file("src/e.rs", "pub fn x() {}\n")
+        .file("src/f.rs", "pub fn x() {}\n")
+        .file(
+            "src/lib.rs",
+            "pub mod e;\npub mod f;\npub mod a;\npub mod o;\n",
+        )
+        .file("src/o.rs", "pub fn go() {\n    crate::a::r::x();\n}\n")
+        .remove("src/a.rs")
+        .edge_before("function go", "calls", "function x @src/e.rs")
+        .no_edge_after("function go", "calls", "function x @src/e.rs")
+}
+
+/// `src/p/m.rs`, which globs `super`, gains an inline `mod q { … }` that
+/// shadows the `q` the glob brings in by `src/p.rs`'s `pub use crate::w::q;`,
+/// which holds the private `use crate::e::x;`; `src/p/m/k.rs` calls
+/// `super::q::x()`.
+pub fn rust_path_below_reading_a_use_bound_brought_modules_private_use_converges_as_a_module_shadows_it_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/e.rs", "pub fn x() {}\n")
+        .file("src/f.rs", "pub fn x() {}\n")
+        .file(
+            "src/lib.rs",
+            "pub mod e;\npub mod f;\npub mod p;\npub mod w;\n",
+        )
+        .file("src/p.rs", "pub mod m;\npub use crate::w::q;\n")
+        .file("src/p/m.rs", "pub mod k;\nuse super::*;\n")
+        .file("src/p/m/k.rs", "pub fn go() {\n    super::q::x();\n}\n")
+        .file("src/w.rs", "pub mod q;\n")
+        .file("src/w/q.rs", "use crate::e::x;\npub fn keep() {}\n")
+        .write(
+            "src/p/m.rs",
+            "pub mod k;\nuse super::*;\nmod q {\n    pub fn keep() {}\n}\n",
+        )
+        .edge_before("function go", "calls", "function x @src/e.rs")
+        .no_edge_after("function go", "calls", "function x @src/e.rs")
+}
+
+/// `src/p/m.rs`, which globs `super`, loses an inline `mod q { … }` that
+/// shadows the `q` the glob brings in by `src/p.rs`'s `pub use crate::w::q;`,
+/// which holds the private `use crate::e::x;`; `src/p/m/k.rs` calls
+/// `super::q::x()`.
+pub fn rust_path_below_reading_a_use_bound_brought_modules_private_use_converges_as_a_module_shadows_it_goes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/e.rs", "pub fn x() {}\n")
+        .file("src/f.rs", "pub fn x() {}\n")
+        .file(
+            "src/lib.rs",
+            "pub mod e;\npub mod f;\npub mod p;\npub mod w;\n",
+        )
+        .file("src/p.rs", "pub mod m;\npub use crate::w::q;\n")
+        .file(
+            "src/p/m.rs",
+            "pub mod k;\nuse super::*;\nmod q {\n    pub fn keep() {}\n}\n",
+        )
+        .file("src/p/m/k.rs", "pub fn go() {\n    super::q::x();\n}\n")
+        .file("src/w.rs", "pub mod q;\n")
+        .file("src/w/q.rs", "use crate::e::x;\npub fn keep() {}\n")
+        .write("src/p/m.rs", "pub mod k;\nuse super::*;\n")
+        .no_edge_before("function go", "calls", "function x @src/e.rs")
+        .edge_after("function go", "calls", "function x @src/e.rs")
+}
