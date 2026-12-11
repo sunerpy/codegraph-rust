@@ -6240,3 +6240,105 @@ pub fn rust_path_walking_a_super_bound_modules_private_module_use_converges_as_t
         .edge_before("function go_o", "calls", "function w @src/zz.rs")
         .no_edge_after("function go_o", "calls", "function w @src/zz.rs")
 }
+
+// Two shapes beside them that converge already: a glob of the ancestor's
+// `pub` glob, and a child's `pub` glob of the brought module, which from
+// outside it sees only what the module passes on.
+
+/// `src/a/p/m.rs`, which writes `pub use a::*;`, gains `use crate::*;`, which
+/// brings in its ancestor `a`, whose glob `pub use crate::e::*;` passes `x` on;
+/// `src/a/r.rs` calls `crate::a::p::m::x()`.
+pub fn rust_path_reading_a_brought_ancestors_pub_glob_through_a_glob_inside_it_converges_as_the_glob_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/a.rs", "pub mod p;\npub mod r;\npub use crate::e::*;\n")
+        .file("src/a/p.rs", "pub mod m;\n")
+        .file("src/a/p/m.rs", "pub use a::*;\npub fn keep() {}\n")
+        .file("src/a/r.rs", "pub fn go() {\n    crate::a::p::m::x();\n}\n")
+        .file("src/e.rs", "pub fn x() {}\n")
+        .file("src/f.rs", "pub fn x() {}\n")
+        .file("src/lib.rs", "pub mod a;\npub mod e;\npub mod f;\n")
+        .write(
+            "src/a/p/m.rs",
+            "use crate::*;\npub use a::*;\npub fn keep() {}\n",
+        )
+        .no_edge_before("function go", "calls", "function x @src/e.rs")
+        .edge_after("function go", "calls", "function x @src/e.rs")
+}
+
+/// `src/a/p/m.rs`, which writes `pub use a::*;`, loses `use crate::*;`, which
+/// brings in its ancestor `a`, whose glob `pub use crate::e::*;` passes `x` on;
+/// `src/a/r.rs` calls `crate::a::p::m::x()`.
+pub fn rust_path_reading_a_brought_ancestors_pub_glob_through_a_glob_inside_it_converges_as_the_glob_goes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/a.rs", "pub mod p;\npub mod r;\npub use crate::e::*;\n")
+        .file("src/a/p.rs", "pub mod m;\n")
+        .file(
+            "src/a/p/m.rs",
+            "use crate::*;\npub use a::*;\npub fn keep() {}\n",
+        )
+        .file("src/a/r.rs", "pub fn go() {\n    crate::a::p::m::x();\n}\n")
+        .file("src/e.rs", "pub fn x() {}\n")
+        .file("src/f.rs", "pub fn x() {}\n")
+        .file("src/lib.rs", "pub mod a;\npub mod e;\npub mod f;\n")
+        .write("src/a/p/m.rs", "pub use a::*;\npub fn keep() {}\n")
+        .edge_before("function go", "calls", "function x @src/e.rs")
+        .no_edge_after("function go", "calls", "function x @src/e.rs")
+}
+
+/// `src/p/m/mod.rs` gains `use super::*;`, which brings `q` in; its child `c`
+/// writes `pub use super::q::*;`, which from outside `q` sees only what `q`
+/// passes on, not its private glob `use crate::e::*;`: `crate::p::m::c::x()`
+/// in `src/o.rs` links `x` in neither state.
+pub fn rust_path_through_a_childs_pub_glob_of_a_brought_modules_private_glob_converges_as_the_glob_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/e.rs", "pub fn x() {}\n")
+        .file("src/f.rs", "pub fn x() {}\n")
+        .file(
+            "src/lib.rs",
+            "pub mod p;\npub mod e;\npub mod f;\npub mod o;\n",
+        )
+        .file("src/o.rs", "pub fn go() {\n    crate::p::m::c::x();\n}\n")
+        .file("src/p.rs", "pub mod m;\npub mod q;\n")
+        .file("src/p/m/c.rs", "pub use super::q::*;\n")
+        .file("src/p/m/mod.rs", "pub mod c;\npub fn keep() {}\n")
+        .file("src/p/q.rs", "use crate::e::*;\npub fn keep() {}\n")
+        .write(
+            "src/p/m/mod.rs",
+            "pub mod c;\nuse super::*;\npub fn keep() {}\n",
+        )
+        .no_edge_before("function go", "calls", "function x")
+        .no_edge_after("function go", "calls", "function x")
+}
+
+/// `src/p/m/mod.rs` loses `use super::*;`, which brings `q` in; its child `c`
+/// writes `pub use super::q::*;`, which from outside `q` sees only what `q`
+/// passes on, not its private glob `use crate::e::*;`: `crate::p::m::c::x()`
+/// in `src/o.rs` links `x` in neither state.
+pub fn rust_path_through_a_childs_pub_glob_of_a_brought_modules_private_glob_converges_as_the_glob_goes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/e.rs", "pub fn x() {}\n")
+        .file("src/f.rs", "pub fn x() {}\n")
+        .file(
+            "src/lib.rs",
+            "pub mod p;\npub mod e;\npub mod f;\npub mod o;\n",
+        )
+        .file("src/o.rs", "pub fn go() {\n    crate::p::m::c::x();\n}\n")
+        .file("src/p.rs", "pub mod m;\npub mod q;\n")
+        .file("src/p/m/c.rs", "pub use super::q::*;\n")
+        .file(
+            "src/p/m/mod.rs",
+            "pub mod c;\nuse super::*;\npub fn keep() {}\n",
+        )
+        .file("src/p/q.rs", "use crate::e::*;\npub fn keep() {}\n")
+        .write("src/p/m/mod.rs", "pub mod c;\npub fn keep() {}\n")
+        .no_edge_before("function go", "calls", "function x")
+        .no_edge_after("function go", "calls", "function x")
+}

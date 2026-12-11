@@ -3038,6 +3038,10 @@ matrix! {
     rust_use_inside_reading_a_passed_on_modules_private_group_use_converges_as_the_use_goes,
     rust_path_walking_a_super_bound_modules_private_module_use_converges_as_the_use_comes,
     rust_path_walking_a_super_bound_modules_private_module_use_converges_as_the_use_goes,
+    rust_path_reading_a_brought_ancestors_pub_glob_through_a_glob_inside_it_converges_as_the_glob_comes,
+    rust_path_reading_a_brought_ancestors_pub_glob_through_a_glob_inside_it_converges_as_the_glob_goes,
+    rust_path_through_a_childs_pub_glob_of_a_brought_modules_private_glob_converges_as_the_glob_comes,
+    rust_path_through_a_childs_pub_glob_of_a_brought_modules_private_glob_converges_as_the_glob_goes,
     #[ignore = "B-RS2: a walk through a #[path] or cfg_attr-path module that a use, a glob or a cut use elsewhere reaches; closed by porting upstream #3064 and #3184"]
     rust_block_use_converges_as_a_glob_through_a_path_module_goes,
     #[ignore = "B-RS2: a walk through a #[path] or cfg_attr-path module that a use, a glob or a cut use elsewhere reaches; closed by porting upstream #3064 and #3184"]
