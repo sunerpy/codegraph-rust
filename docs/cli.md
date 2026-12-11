@@ -998,30 +998,37 @@ fuzzy search instead of silently substituting the highest-ranked result.
 `--strict` retains its separate contract: after an exact match, an empty result
 also exits non-zero.
 
-A qualified name (one holding `::`, `.` or `/`) is matched as the MCP tools
-match it ([Tool Usage Notes](mcp.md#tool-usage-notes)). It must end a
-definition's qualified name on a scope boundary, so `callers Format.Price`
-selects `Format::Price` and never `LegacyFormat::Price`; in Rust, Python, Go
-and Lua the leading qualifiers may name the definition's folders or file
-(`callers kong.request.get_raw_path`); a Go name may lead with its package
-(`uyuni.Discovery.refresh`, or `gin.Context.Next` for a module's root
-package); a definition the search ranks below its top 50 hits is still found
-by its name; and a lower-case dotted name that Nix nodes answer
+A qualified name (one holding `::`, `.`, `/` or a single colon) is matched as
+the MCP tools match it ([Tool Usage Notes](mcp.md#tool-usage-notes)). It must
+end a definition's qualified name on a scope boundary, so `callers Format.Price`
+selects `Format::Price` and never `LegacyFormat::Price`; a single colon is a
+separator on an Erlang, Lua or Luau definition, so `callers Account:deposit`
+selects the Lua method `Account::deposit` and never `OldAccount::deposit`, and
+`callers my_server:start` the Erlang `my_server::start/0`, while an Objective-C
+selector keeps its colons; in Rust, Python, Go, Lua and Luau the leading
+qualifiers may name the definition's folders or file
+(`callers kong.request.get_raw_path`, `callers net.http.fetch`); a Go name may
+lead with its package (`uyuni.Discovery.refresh`, or `gin.Context.Next` for a
+module's root package); a definition the search ranks below its top 50 hits is
+still found by its name; and a lower-case dotted name that Nix nodes answer
 (`launchd.user.agents`) names the option's declaration and write sites. Before
 that matcher, a GDScript `Class.member` whose `Class` is a `class_name` names
-the member in that class's file alone, written `Class.member`, unless a node
-is named the whole query. When the matcher names nothing, a qualified name is
-tried as a bare name is, so a Godot resource path (`scenes/main.tscn`) still
-resolves. A bare name selects the search's top 50 hits that are named exactly
-so, whose qualified name is the name, or whose name ends with `.<name>` or
-`::<name>`; MCP `codegraph_node` takes every definition of a bare name, so for
-a name defined more than 50 times the CLI can list fewer. An Erlang
-`my_server:start/0` is qualified by its arity and resolves; `my_server:start`
-holds no `::`, `.` or `/`, so it is a bare name, which no definition has. The
-CLI reads a Go file's `package` clause only from a file inside the project,
-through its links, whose size and modification time are the ones it was
-indexed with; after editing or checking out a Go file, run `codegraph sync`
-before naming a symbol by its root package.
+the member in that class's file alone, written `Class.member`, unless a node is
+named the whole query. When that file defines no such member, or the name is
+written `Class::member`, the name goes to the matcher, which reads a folder
+named for the class as a path qualifier, as the MCP tools do: with
+`class_name Goblin` in `enemies/Goblin/goblin.gd`, `callers Goblin.think`
+selects the `think` of the helper script `enemies/Goblin/goblin_ai.gd`, and
+`callers Goblin::attack` both files' `attack`. When the matcher names nothing, a
+qualified name is tried as a bare name is, so a Godot resource path
+(`scenes/main.tscn`) still resolves. A bare name selects the search's top 50
+hits that are named exactly so, whose qualified name is the name, or whose name
+ends with `.<name>` or `::<name>`; MCP `codegraph_node` takes every definition
+of a bare name, so for a name defined more than 50 times the CLI can list fewer.
+The CLI reads a Go file's `package` clause only from a file inside the project,
+through its links, whose size and modification time are the ones it was indexed
+with; after editing or checking out a Go file, run `codegraph sync` before
+naming a symbol by its root package.
 
 | Case                           | Default                              | `--strict` |
 | ------------------------------ | ------------------------------------ | ---------- |

@@ -391,37 +391,58 @@ differences:
   by a checkout (for the CLI), unreadable or linked out of the project
   declares no package, so `gin.Context.Next` for a root package resolves only
   after `codegraph sync`, and a package qualifier is judged by the path.
-- **A Lua member is named by its module's file and folders** (KEEP-RUST).
-  colby's matcher lets a path qualifier name a type member only in Rust,
-  Python and Go, or when the qualifier is the member's own type. A Lua module
-  is a file returning a table under a local name, so Kong's
-  `function _M.get_raw_path()` in `kong/pdk/request.lua` is the method
-  `_M::get_raw_path`, and colby's matcher names nothing for
-  `kong.request.get_raw_path`, `request.get_raw_path` or
-  `http.validate_http_token`. The port reads Lua as it reads those three, so
-  these names resolve as they did before the port, when the path named a
-  member in every language.
-- **An Erlang `module:function` reads its colon as a scope** on an Erlang
-  definition, and the last part of a name written with an arity splits at a
-  single colon (KEEP-RUST: the MCP engine's own matcher read it so before the
-  port). colby's matcher reads a single colon as part of the name. An
-  Objective-C selector keeps its colons. A tool finds the definition only
-  when the name reaches the matcher: `codegraph_node`, `codegraph_callers`,
-  `codegraph_callees` and `codegraph_impact` find `my_server:start/0` and
-  `my_server:start`, which the full-text search reads as its two words; the
-  CLI's `callers`, `callees` and `impact` find `my_server:start/0`, but read
-  `my_server:start`, which holds no `::`, `.` or `/`, as a bare name that no
-  definition has, and answer "not found".
-- **The CLI keeps two rules of its own around the matcher**, which colby's
-  CLI lookup (`lookupSymbolNodes`) has neither of. A GDScript `Class.member`
-  whose `Class` is a `class_name` names the member in that class's file
-  alone, written `Class.member`, before the matcher runs, unless a node is
-  named the whole query: the matcher reads a folder named for the class
+- **A Lua or Luau member is named by its module's file and folders**
+  (KEEP-RUST). colby's matcher lets a path qualifier name a type member only
+  in Rust, Python and Go (`PATH_MODULE_LANGUAGES`,
+  `src/graph/symbol-lookup.ts:64` and `:137` at `461a5d87`), or when the
+  qualifier is the member's own type. A Lua or Luau module is a file
+  returning a table under a local name, so Kong's `function _M.get_raw_path()`
+  in `kong/pdk/request.lua` is the method `_M::get_raw_path`, and
+  `function M.fetch()` in `src/net/http.luau` is `M::fetch`; colby's matcher
+  names nothing for `kong.request.get_raw_path`, `request.get_raw_path`,
+  `http.validate_http_token`, `net.http.fetch` or `http.fetch`, since the
+  table's local name is never the file's. The port reads Lua and Luau as it
+  reads those three, so their module-table functions are named by the file
+  and folders their users import them by, as they were by the MCP engine's
+  own matcher before this port, which let a path name a member in every
+  language.
+- **A single colon reads as a scope on an Erlang, Lua or Luau definition**
+  (KEEP-RUST). colby reads a single colon as part of the name: a name holding
+  no `::`, `.` or `/` is not qualified (`isQualifiedSymbol`,
+  `src/graph/symbol-lookup.ts:34-35`), and the matcher splits on `::`, `.` and
+  `/` only (`:98`). Erlang writes a remote call `my_server:start/0`, and Lua
+  and Luau define and call a method `Account:deposit`, which the extractor
+  stores as `my_server::start/0` and `Account::deposit`; the MCP engine's own
+  matcher before this port split every colon, with a substring test that also
+  took `OldAccount::deposit` for `Account:deposit`. The port rewrites a single
+  colon to `::` on an Erlang, Lua or Luau definition and then applies the
+  scope-boundary rule, so `Account:deposit` names `Account::deposit` and never
+  `OldAccount::deposit`; behind a written arity the last part of a name splits
+  at a single colon. `codegraph_node`, `codegraph_callers`,
+  `codegraph_callees`, `codegraph_impact` and the CLI's `callers`, `callees`
+  and `impact` take a name holding a single colon to the matcher, so they find
+  `my_server:start/0`, `my_server:start`, `Account:deposit` and a Luau
+  `M:close` (the CLI read `my_server:start` and `Account:deposit` as bare
+  names before this port, and answered "not found"). Such a name is looked up
+  among the full-text search's top 50 hits only: the exact-name fallback
+  keys on the whole written name, so Kong's `Schema:validate`, which the
+  search ranks below that cut, is not found where `Schema.validate` is. On
+  every other language's definition the colon stays part of the name, as in
+  an Objective-C selector (`View.initWithFrame:style:`).
+- **The CLI keeps two rules of its own around the matcher**, which colby's CLI
+  lookup (`lookupSymbolNodes`) has neither of. A GDScript `Class.member` whose
+  `Class` is a `class_name` names the member in that class's file alone,
+  written `Class.member`, before the matcher runs, unless a node is named the
+  whole query: the matcher reads a folder named for the class
   (`enemies/Goblin/`) as a path qualifier and would also take a helper
-  script's member of the same name beside it. When the matcher names nothing
-  for a qualified name, `callers`, `callees` and `impact` keep the search's
-  hits named exactly so, whose qualified name is the query, or whose name
-  ends with `.<query>` or `::<query>`, and read a Godot resource path as
+  script's member of the same name beside it. When the class's file defines no
+  such member, or the name is written `Goblin::attack`, the name goes to the
+  matcher, which can then take the helper script's function, as the MCP tools
+  do (`Goblin.think` names the `think` of `enemies/Goblin/goblin_ai.gd`, where
+  the CLI answered "not found" before this port). When the matcher names
+  nothing for a qualified name, `callers`, `callees` and `impact` keep the
+  search's hits named exactly so, whose qualified name is the query, or whose
+  name ends with `.<query>` or `::<query>`, and read a Godot resource path as
   before (`symbol_matches` and `exact_or_top_matches`).
 - **A bare name in callers, callees, impact and the CLI comes from the
   search's top 50 hits.** colby's `findAllSymbols` and `lookupSymbolNodes`

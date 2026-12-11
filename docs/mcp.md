@@ -707,40 +707,48 @@ to widen `limit` (up to 100).
 
 **Which definitions a written name selects.** `codegraph_node`,
 `codegraph_callers`, `codegraph_callees`, `codegraph_impact`, explore's named
-symbols, exact targets and Flow, and the CLI's `callers`, `callees` and
-`impact` read a qualified name through one matcher. A bare name is matched by
-its name alone, from one of two candidate lists: `codegraph_node` and
-explore's named symbols and Flow take every definition of that name
-(`codegraph_node` falls back to the search's top hit when no definition has
-it), while `codegraph_callers`, `codegraph_callees`, `codegraph_impact` and
-the CLI take the search's top 50 hits and keep those of that name (the CLI
-also keeps a few name endings, see
-[Symbol lookup failures](cli.md#symbol-lookup-failures-and---strict)), so a
-name defined more than 50 times is answered from the definitions the search
-ranks first. A qualified name (`Format.Price`, `Format::Price`, `stage_apply::run`,
-`Billing\Format::price`, an Erlang `my_server:start/0`) must end a
-definition's qualified name on a scope boundary, with `::`, `.`, `/` and `\`
-read as one separator and an Erlang arity compared on its own: `Format.Price`
-selects `Format::Price` and never `LegacyFormat::Price`. In Rust, Python, Go
-and Lua, whose modules live in paths, the leading qualifiers may name the
+symbols, exact targets and Flow, and the CLI's `callers`, `callees` and `impact`
+read a qualified name through one matcher. A bare name is matched by its name
+alone, from one of two candidate lists: `codegraph_node` and explore's named
+symbols and Flow take every definition of that name (`codegraph_node` falls back
+to the search's top hit when no definition has it), while `codegraph_callers`,
+`codegraph_callees`, `codegraph_impact` and the CLI take the search's top 50
+hits and keep those of that name (the CLI also keeps a few name endings, see
+[Symbol lookup failures](cli.md#symbol-lookup-failures-and---strict)), so a name
+defined more than 50 times is answered from the definitions the search ranks
+first. A qualified name (`Format.Price`, `Format::Price`, `stage_apply::run`,
+`Billing\Format::price`, an Erlang `my_server:start/0`) must end a definition's
+qualified name on a scope boundary, with `::`, `.`, `/` and `\` read as one
+separator and an Erlang arity compared on its own: `Format.Price` selects
+`Format::Price` and never `LegacyFormat::Price`. In `codegraph_node`,
+`codegraph_callers`, `codegraph_callees`, `codegraph_impact` and the CLI, a
+single colon is a separator too on an Erlang, Lua or Luau definition: an Erlang
+`my_server:start` names `my_server::start/0`, and a Lua or Luau method written
+`Account:deposit` names `Account::deposit` and never `OldAccount::deposit`. On
+other languages' definitions the colon stays part of the name, as in an
+Objective-C selector (`initWithFrame:style:`). In Rust, Python, Go, Lua and
+Luau, whose modules live in paths, the leading qualifiers may name the
 definition's folders or file instead (`format.price`, `app.models.Model.save`,
-or `kong.request.get_raw_path` for the module-table function
-`_M::get_raw_path` in `kong/pdk/request.lua`), and a function outside any type
-is named by its file or folder in every language (`utils.formatDate`);
-elsewhere a file named for one type does not stand for another type it holds. A Go name may lead with its
+`kong.request.get_raw_path` for the module-table function `_M::get_raw_path` in
+`kong/pdk/request.lua`, or `net.http.fetch` for `M::fetch` in
+`src/net/http.luau`), and a function outside any type is named by its file or
+folder in every language (`utils.formatDate`); elsewhere a file named for one
+type does not stand for another type it holds. A Go name may lead with its
 package: `uyuni.Discovery.refresh` is method `refresh` of type `Discovery` in
-package `uyuni`, and a module's root package, which has no folder of its own,
-is the one its files' `package` clause declares (`gin.Context.Next`). The
-clause is read from the first 8 KiB of a Go file, only where it decides the
-match, and only when the file is inside the project through its links and
-proven the same as the index holds; any other file is judged by its path. A
-qualified name is looked up among the search's top 50 hits and, when none of
-them matches, among every definition named like its last part, so a definition
-the search ranks below that cut (`binding.Default`) is still found. In
+package `uyuni`, and a module's root package, which has no folder of its own, is
+the one its files' `package` clause declares (`gin.Context.Next`). The clause is
+read from the first 8 KiB of a Go file, only where it decides the match, and
+only when the file is inside the project through its links and proven the same
+as the index holds; any other file is judged by its path. A qualified name is
+looked up among the search's top 50 hits and, when none of them matches, among
+every definition named like its last part, so a definition the search ranks
+below that cut (`binding.Default`) is still found; a name whose only separator
+is a single colon is looked up among the search's hits alone (in Kong,
+`Schema.validate` is found and `Schema:validate` is not). In
 `codegraph_callers`, `codegraph_callees`, `codegraph_impact`, explore and the
 CLI, a lower-case dotted name that Nix nodes answer (`launchd.user.agents`)
-names the option: the `options.<path>` declaration, the node of that name and
-at most 12 write sites that extend the path, at most ten Nix nodes in all.
+names the option: the `options.<path>` declaration, the node of that name and at
+most 12 write sites that extend the path, at most ten Nix nodes in all.
 
 **`codegraph_impact`** returns the transitive incoming dependency set — every
 symbol that would break if the queried symbol changed. Use it before a refactor
