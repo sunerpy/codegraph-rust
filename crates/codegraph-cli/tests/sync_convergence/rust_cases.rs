@@ -3973,3 +3973,221 @@ pub fn rust_path_outside_a_module_converges_as_a_glob_brings_a_namesake_a_child_
         .write("src/p/m/mod.rs", "pub mod c;\nuse super::*;\n")
         .edge_before("function go", "calls", "function y @src/e.rs")
 }
+
+// A glob comes or goes in `src/p/m/mod.rs`, below the crate root:
+// `use super::*;` brings in `p`'s items and modules, `q` (holding `x`)
+// among them. A path below the module, or one that reaches it otherwise,
+// finds them through it, or no longer does.
+
+const RUST_P_MOD: &str = "pub mod m;\npub mod q;\npub fn helper() {}\n";
+const RUST_M_MOD: &str = "pub mod c;\n";
+const RUST_M_MOD_GLOBBED: &str = "pub mod c;\nuse super::*;\n";
+
+fn rust_inner_glob(p_mod: &'static str, m_mod: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod e;\npub mod o;\npub mod p;\n")
+        .file("src/e.rs", RUST_E_Q_HOLDS_Y)
+        .file("src/p/mod.rs", p_mod)
+        .file("src/p/q.rs", "pub fn x() {}\n")
+        .file("src/p/m/mod.rs", m_mod)
+}
+
+/// `super::q::x()` in `src/p/m/c.rs` as its parent gains `use super::*;`.
+pub fn rust_path_below_a_module_converges_as_it_gains_a_glob_of_its_parent() -> Case {
+    rust_inner_glob(RUST_P_MOD, RUST_M_MOD)
+        .file("src/p/m/c.rs", "pub fn go() {\n    super::q::x();\n}\n")
+        .write("src/p/m/mod.rs", RUST_M_MOD_GLOBBED)
+        .no_edge_before("function go", "calls", "function x")
+        .edge_after("function go", "calls", "function x @src/p/q.rs")
+}
+
+/// And as it loses it.
+pub fn rust_path_below_a_module_converges_as_it_loses_its_glob_of_its_parent() -> Case {
+    rust_inner_glob(RUST_P_MOD, RUST_M_MOD_GLOBBED)
+        .file("src/p/m/c.rs", "pub fn go() {\n    super::q::x();\n}\n")
+        .write("src/p/m/mod.rs", RUST_M_MOD)
+        .edge_before("function go", "calls", "function x @src/p/q.rs")
+        .no_edge_after("function go", "calls", "function x")
+}
+
+/// `q::x()` under `src/p/m/c.rs`'s own `use super::*;`.
+pub fn rust_path_under_a_childs_glob_converges_as_its_parent_gains_a_glob() -> Case {
+    rust_inner_glob(RUST_P_MOD, RUST_M_MOD)
+        .file(
+            "src/p/m/c.rs",
+            "use super::*;\n\npub fn go() {\n    q::x();\n}\n",
+        )
+        .write("src/p/m/mod.rs", RUST_M_MOD_GLOBBED)
+        .edge_after("function go", "calls", "function x @src/p/q.rs")
+}
+
+/// `q::x()` in `src/p/m/c/g.rs`, under its glob of `c`, which globs the
+/// module that loses `use super::*;`.
+pub fn rust_path_two_below_a_module_converges_as_it_loses_its_glob_of_its_parent() -> Case {
+    rust_inner_glob(RUST_P_MOD, RUST_M_MOD_GLOBBED)
+        .file("src/p/m/c.rs", "pub mod g;\nuse super::*;\n")
+        .file(
+            "src/p/m/c/g.rs",
+            "use super::*;\n\npub fn go() {\n    q::x();\n}\n",
+        )
+        .write("src/p/m/mod.rs", RUST_M_MOD)
+        .edge_before("function go", "calls", "function x @src/p/q.rs")
+}
+
+/// The glob is `use crate::p::*;`.
+pub fn rust_path_below_a_module_converges_as_it_gains_a_crate_glob_of_its_parent() -> Case {
+    rust_inner_glob(RUST_P_MOD, RUST_M_MOD)
+        .file("src/p/m/c.rs", "pub fn go() {\n    super::q::x();\n}\n")
+        .write("src/p/m/mod.rs", "pub mod c;\nuse crate::p::*;\n")
+        .edge_after("function go", "calls", "function x @src/p/q.rs")
+}
+
+/// The glob is `use self::s::*;`, of a module `s` that declares its own
+/// `q`.
+pub fn rust_path_below_a_module_converges_as_it_gains_a_self_glob_of_its_child() -> Case {
+    rust_inner_glob(RUST_P_MOD, "pub mod c;\npub mod s;\n")
+        .file("src/p/m/s.rs", "pub mod q;\n")
+        .file("src/p/m/s/q.rs", "pub fn x() {}\n")
+        .file("src/p/m/c.rs", "pub fn go() {\n    super::q::x();\n}\n")
+        .write(
+            "src/p/m/mod.rs",
+            "pub mod c;\npub mod s;\nuse self::s::*;\n",
+        )
+        .edge_after("function go", "calls", "function x @src/p/m/s/q.rs")
+}
+
+/// `super::r::w()`, where `src/p/r.rs` is a module of `p` by its file
+/// alone.
+pub fn rust_step_below_a_module_converges_as_it_globs_its_parent_with_an_undeclared_file() -> Case {
+    rust_inner_glob(RUST_P_MOD, RUST_M_MOD)
+        .file("src/p/r.rs", "pub fn w() {}\n")
+        .file("src/p/m/c.rs", "pub fn go() {\n    super::r::w();\n}\n")
+        .write("src/p/m/mod.rs", RUST_M_MOD_GLOBBED)
+        .edge_after("function go", "calls", "function w @src/p/r.rs")
+}
+
+/// `crate::p::m::helper()` in `src/o.rs`, outside the module: a lookup of
+/// a path's last segment sees the module's private glob.
+pub fn rust_path_outside_a_module_converges_as_it_gains_a_glob_bringing_an_item() -> Case {
+    rust_inner_glob(RUST_P_MOD, RUST_M_MOD)
+        .file("src/p/m/c.rs", "pub fn idle() {}\n")
+        .file("src/o.rs", "pub fn go() {\n    crate::p::m::helper();\n}\n")
+        .write("src/p/m/mod.rs", RUST_M_MOD_GLOBBED)
+        .edge_after("function go", "calls", "function helper @src/p/mod.rs")
+}
+
+/// `let f = super::q::x; f();` in `src/p/m/c.rs`.
+pub fn rust_held_path_below_a_module_converges_as_it_gains_a_glob_of_its_parent() -> Case {
+    rust_inner_glob(RUST_P_MOD, RUST_M_MOD)
+        .file(
+            "src/p/m/c.rs",
+            "pub fn go() {\n    let f = super::q::x;\n    f();\n}\n",
+        )
+        .write("src/p/m/mod.rs", RUST_M_MOD_GLOBBED)
+        .edge_after("function go", "calls", "function x @src/p/q.rs")
+}
+
+/// `super::k::w()` in `src/p/m/c.rs` reaches its own `w` through `p`'s
+/// module `k`, which passes it on.
+pub fn rust_path_to_its_own_file_below_a_module_converges_as_it_loses_a_glob_of_its_parent() -> Case
+{
+    rust_inner_glob(RUST_P_MOD, RUST_M_MOD_GLOBBED)
+        .file("src/p/k.rs", "pub use crate::p::m::c::w;\n")
+        .file(
+            "src/p/m/c.rs",
+            "pub fn w() {}\n\npub fn go() {\n    super::k::w();\n}\n",
+        )
+        .write("src/p/m/mod.rs", RUST_M_MOD)
+        .edge_before("function go", "calls", "function w @src/p/m/c.rs")
+        .no_edge_after("function go", "calls", "function w")
+}
+
+/// The module globs `crate::e` already: `super::q::y()`, which reached
+/// `e`'s `q`, meets two modules `q`.
+pub fn rust_path_below_a_module_converges_as_its_glob_of_its_parent_meets_its_own_namesake() -> Case
+{
+    rust_inner_glob(RUST_P_MOD, "pub mod c;\nuse crate::e::*;\n")
+        .file("src/p/m/c.rs", "pub fn go() {\n    super::q::y();\n}\n")
+        .write(
+            "src/p/m/mod.rs",
+            "pub mod c;\nuse crate::e::*;\nuse super::*;\n",
+        )
+        .edge_before("function go", "calls", "function y @src/e.rs")
+        .no_edge_after("function go", "calls", "function y")
+}
+
+/// The module's own `pub use q::x;` finds `q` through the glob it gains;
+/// `src/o.rs` calls `crate::p::m::x()`.
+pub fn rust_path_outside_a_module_converges_as_a_glob_brings_the_head_of_its_use() -> Case {
+    rust_inner_glob(RUST_P_MOD, "pub mod c;\npub use q::x;\n")
+        .file("src/p/m/c.rs", "pub fn idle() {}\n")
+        .file("src/o.rs", "pub fn go() {\n    crate::p::m::x();\n}\n")
+        .write(
+            "src/p/m/mod.rs",
+            "pub mod c;\npub use q::x;\nuse super::*;\n",
+        )
+        .edge_after("function go", "calls", "function x @src/p/q.rs")
+}
+
+/// `src/p/m/c.rs`'s `pub use super::q::x;`; `src/o.rs` calls
+/// `crate::p::m::c::x()`.
+pub fn rust_path_outside_a_module_converges_as_a_glob_brings_a_childs_use_its_step() -> Case {
+    rust_inner_glob(RUST_P_MOD, RUST_M_MOD)
+        .file("src/p/m/c.rs", "pub use super::q::x;\n")
+        .file("src/o.rs", "pub fn go() {\n    crate::p::m::c::x();\n}\n")
+        .write("src/p/m/mod.rs", RUST_M_MOD_GLOBBED)
+        .edge_after("function go", "calls", "function x @src/p/q.rs")
+}
+
+/// `src/p/m/c.rs`'s `pub use super::q;`; `src/o.rs` calls
+/// `crate::p::m::c::q::x()`.
+pub fn rust_path_outside_a_module_converges_as_a_glob_brings_a_childs_module_use_its_step() -> Case
+{
+    rust_inner_glob(RUST_P_MOD, RUST_M_MOD)
+        .file("src/p/m/c.rs", "pub use super::q;\n")
+        .file(
+            "src/o.rs",
+            "pub fn go() {\n    crate::p::m::c::q::x();\n}\n",
+        )
+        .write("src/p/m/mod.rs", RUST_M_MOD_GLOBBED)
+        .edge_after("function go", "calls", "function x @src/p/q.rs")
+}
+
+/// `src/p/m/c.rs`'s `pub use super::*;` passes on what the module's glob
+/// brings in; `src/o.rs` calls `crate::p::m::c::q::x()`.
+pub fn rust_path_outside_a_module_converges_as_a_glob_reaches_a_childs_pub_glob() -> Case {
+    rust_inner_glob(RUST_P_MOD, RUST_M_MOD)
+        .file("src/p/m/c.rs", "pub use super::*;\n")
+        .file(
+            "src/o.rs",
+            "pub fn go() {\n    crate::p::m::c::q::x();\n}\n",
+        )
+        .write("src/p/m/mod.rs", RUST_M_MOD_GLOBBED)
+        .edge_after("function go", "calls", "function x @src/p/q.rs")
+}
+
+/// And through `src/p/m/c/g.rs`'s `pub use super::*;` of `c`, which globs
+/// its parent privately.
+pub fn rust_path_outside_a_module_converges_as_a_glob_reaches_a_grandchilds_pub_glob() -> Case {
+    rust_inner_glob(RUST_P_MOD, RUST_M_MOD)
+        .file("src/p/m/c.rs", "pub mod g;\nuse super::*;\n")
+        .file("src/p/m/c/g.rs", "pub use super::*;\n")
+        .file(
+            "src/o.rs",
+            "pub fn go() {\n    crate::p::m::c::g::q::x();\n}\n",
+        )
+        .write("src/p/m/mod.rs", RUST_M_MOD_GLOBBED)
+        .edge_after("function go", "calls", "function x @src/p/q.rs")
+}
+
+/// `use super::q::x as z; z();` in `src/p/m/c.rs`.
+pub fn rust_renamed_use_below_a_module_converges_as_it_gains_a_glob_of_its_parent() -> Case {
+    rust_inner_glob(RUST_P_MOD, RUST_M_MOD)
+        .file(
+            "src/p/m/c.rs",
+            "use super::q::x as z;\n\npub fn go() {\n    z();\n}\n",
+        )
+        .write("src/p/m/mod.rs", RUST_M_MOD_GLOBBED)
+        .edge_after("function go", "calls", "function x @src/p/q.rs")
+}
