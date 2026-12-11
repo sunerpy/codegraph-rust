@@ -1447,3 +1447,149 @@ fn a_nearer_path_re_expands_a_node_first_expanded_deeper() {
         impact.nodes.keys()
     );
 }
+
+// ---- call sites (#2909) ------------------------------------------------------
+
+const LOG: &str = "method:log";
+const BUILD: &str = "method:build";
+const ONCE: &str = "function:once";
+const WALK: &str = "method:walk";
+const WIRE: &str = "function:wire";
+
+/// Upstream `callers-call-sites.test.ts`, library half: `build` calls `log`
+/// on lines 9 and 10, `once` on line 4, `wire` calls it on line 20 and passes
+/// it on line 21, and `walk` calls itself on line 18.
+fn call_site_store(test_name: &str) -> Store {
+    let mut store = Store::open(&temp_db_path(test_name)).expect("open store");
+    let at = |id: &str, kind: NodeKind, name: &str, line: i64| {
+        node(
+            id,
+            kind,
+            name,
+            name,
+            "src/report.ts",
+            Language::TypeScript,
+            line,
+            line + 2,
+        )
+    };
+    store
+        .upsert_nodes(&[
+            at(LOG, NodeKind::Method, "log", 2),
+            at(BUILD, NodeKind::Method, "build", 8),
+            at(ONCE, NodeKind::Function, "once", 3),
+            at(WALK, NodeKind::Method, "walk", 17),
+            at(WIRE, NodeKind::Function, "wire", 19),
+        ])
+        .expect("insert nodes");
+    store
+        .insert_edges(&[
+            edge(BUILD, LOG, EdgeKind::Calls, Some(9), Some(4)),
+            edge(BUILD, LOG, EdgeKind::Calls, Some(10), Some(4)),
+            edge(ONCE, LOG, EdgeKind::Calls, Some(4), Some(2)),
+            edge(WIRE, LOG, EdgeKind::Calls, Some(20), Some(2)),
+            edge(WIRE, LOG, EdgeKind::References, Some(21), Some(8)),
+            edge(WALK, WALK, EdgeKind::Calls, Some(18), Some(4)),
+        ])
+        .expect("insert edges");
+    store
+}
+
+#[test]
+fn call_sites_keep_one_row_per_caller_with_every_site() {
+    use codegraph_graph::graph::{CallSiteDirection, call_site_lines};
+    let store = call_site_store("call-sites-rows");
+    let traverser = GraphTraverser::new(&store);
+    let rows = traverser
+        .get_call_sites(LOG, CallSiteDirection::Callers)
+        .expect("call sites");
+    let summary: Vec<(&str, Vec<i64>, bool)> = rows
+        .iter()
+        .map(|row| {
+            (
+                row.node.id.as_str(),
+                call_site_lines(&row.edges),
+                row.recursive,
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            (BUILD, vec![9, 10], false),
+            (ONCE, vec![4], false),
+            (WIRE, vec![20, 21], false),
+        ]
+    );
+    // A caller joined by two kinds is one row holding both edges.
+    let wire = rows.iter().find(|row| row.node.id == WIRE).unwrap();
+    let kinds: Vec<EdgeKind> = wire.edges.iter().map(|edge| edge.kind).collect();
+    assert_eq!(kinds, [EdgeKind::Calls, EdgeKind::References]);
+
+    // A symbol that calls itself is its own caller and callee, once.
+    for direction in [CallSiteDirection::Callers, CallSiteDirection::Callees] {
+        let rows = traverser
+            .get_call_sites(WALK, direction)
+            .expect("call sites");
+        assert_eq!(rows.len(), 1, "{direction:?}");
+        assert!(rows[0].recursive, "{direction:?}");
+        assert_eq!(call_site_lines(&rows[0].edges), [18], "{direction:?}");
+    }
+}
+
+/// `get_callers` and `get_callees` read as they did, and each call-site row is
+/// the neighbour they report, in their order, with the edge they report first
+/// for it (upstream's "leaves getCallers and getCallees as they were"). Rust's
+/// `get_callers` lists a symbol that calls itself among its callers already,
+/// so the recursive row is compared too.
+#[test]
+fn call_sites_list_neighbours_as_get_callers_and_get_callees_first_report_them() {
+    use codegraph_graph::graph::CallSiteDirection;
+    type Site = (String, String, String, EdgeKind, Option<i64>, Option<i64>);
+    let site = |node: &str, edge: &Edge| -> Site {
+        (
+            node.to_string(),
+            edge.source.clone(),
+            edge.target.clone(),
+            edge.kind,
+            edge.line,
+            edge.col,
+        )
+    };
+    for (name, store, ids) in [
+        (
+            "mini",
+            mini_store("call-sites-mini"),
+            mini_nodes().into_iter().map(|n| n.id).collect::<Vec<_>>(),
+        ),
+        (
+            "report",
+            call_site_store("call-sites-report"),
+            [LOG, BUILD, ONCE, WALK, WIRE].map(str::to_string).to_vec(),
+        ),
+    ] {
+        let traverser = GraphTraverser::new(&store);
+        for id in &ids {
+            for direction in [CallSiteDirection::Callers, CallSiteDirection::Callees] {
+                let before = match direction {
+                    CallSiteDirection::Callers => traverser.get_callers(id, 1),
+                    CallSiteDirection::Callees => traverser.get_callees(id, 1),
+                }
+                .expect("one hop");
+                let mut seen = std::collections::HashSet::new();
+                let before: Vec<Site> = before
+                    .iter()
+                    .filter(|entry| seen.insert(entry.node.id.clone()))
+                    .map(|entry| site(&entry.node.id, &entry.edge))
+                    .collect();
+                let now: Vec<Site> = traverser
+                    .get_call_sites(id, direction)
+                    .expect("call sites")
+                    .iter()
+                    .map(|row| site(&row.node.id, &row.edges[0]))
+                    .collect();
+                assert_eq!(now, before, "{name} {id} {direction:?}");
+            }
+        }
+    }
+}

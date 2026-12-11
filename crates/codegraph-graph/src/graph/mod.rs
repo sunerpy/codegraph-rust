@@ -15,6 +15,23 @@ use codegraph_core::types::{Edge, EdgeKind, Language, Node, NodeKind};
 use codegraph_store::Store;
 use serde::Serialize;
 
+mod call_site_rows;
+
+pub use call_site_rows::{
+    CALL_SITES_SHOWN, CallSiteDirection, CallSiteRow, EdgeSite, call_site_lines, edge_site,
+    format_call_site_lines,
+};
+
+/// The edge kinds `get_callers`, `get_callees` and `get_call_sites` read: a
+/// call, a reference, an import, an instantiation and a navigation.
+const CALL_EDGE_KINDS: [EdgeKind; 5] = [
+    EdgeKind::Calls,
+    EdgeKind::References,
+    EdgeKind::Imports,
+    EdgeKind::Instantiates,
+    EdgeKind::Navigates,
+];
+
 // upstream graph/traversal.ts:506 — container kinds whose `contains`
 // children are pulled into the impact set at the same depth as the container.
 const CONTAINER_KINDS: [NodeKind; 8] = [
@@ -407,16 +424,7 @@ impl<'store> GraphTraverser<'store> {
             return Ok(());
         }
 
-        let incoming = self.incoming_edges_kinds(
-            node_id,
-            &[
-                EdgeKind::Calls,
-                EdgeKind::References,
-                EdgeKind::Imports,
-                EdgeKind::Instantiates,
-                EdgeKind::Navigates,
-            ],
-        )?;
+        let incoming = self.incoming_edges_kinds(node_id, &CALL_EDGE_KINDS)?;
         if incoming.is_empty() {
             return Ok(());
         }
@@ -562,16 +570,7 @@ impl<'store> GraphTraverser<'store> {
             return Ok(());
         }
 
-        let outgoing = self.outgoing_edges_kinds(
-            node_id,
-            &[
-                EdgeKind::Calls,
-                EdgeKind::References,
-                EdgeKind::Imports,
-                EdgeKind::Instantiates,
-                EdgeKind::Navigates,
-            ],
-        )?;
+        let outgoing = self.outgoing_edges_kinds(node_id, &CALL_EDGE_KINDS)?;
         if outgoing.is_empty() {
             return Ok(());
         }

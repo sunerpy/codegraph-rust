@@ -28,7 +28,10 @@ use codegraph_core::root_guard::{self, Refused, RootRefusal};
 use codegraph_core::types::{Edge, ExtractionResult, FileRecord, Language, Node, NodeKind};
 use codegraph_daemon::{InProcessWriter, READ_ONLY_SESSION_NOTICE, UNPROVEN_RENDEZVOUS_NOTICE};
 use codegraph_extract::{ExtractOptions, detect_language_of};
-use codegraph_graph::graph::{GodotReach, GraphTraverser, group_definitions};
+use codegraph_graph::graph::{
+    CALL_SITES_SHOWN, CallSiteDirection, GodotReach, GraphTraverser, call_site_lines, edge_site,
+    format_call_site_lines, group_definitions,
+};
 use codegraph_graph::query::{SearchOptions, search_nodes};
 use codegraph_graph::{segment_match, segments};
 use codegraph_mcp::{McpServer, RunUntilAdoption};
@@ -9522,7 +9525,10 @@ fn unreadable_warning(paths: &[String]) -> Option<String> {
 struct RelatedDefinitionReport {
     roots: Vec<Node>,
     nodes: Vec<Node>,
+    /// Every edge between the roots and `nodes`, once per site (#2909).
     edges: Vec<Edge>,
+    /// The ids among `nodes` that are the definition itself: it calls itself.
+    recursive: HashSet<String>,
 }
 
 #[derive(Debug)]
@@ -9629,31 +9635,34 @@ fn related_report_for_symbol(
     let mut definitions = Vec::new();
     let mut union = Vec::new();
     let mut union_seen = HashSet::new();
+    // Every site of each neighbour (#2909): a caller that calls the symbol
+    // on two lines has both, and a symbol that calls itself is a row of its
+    // own.
+    let direction = match related {
+        Related::Callers => CallSiteDirection::Callers,
+        Related::Callees => CallSiteDirection::Callees,
+    };
     for roots in grouped.groups {
         let mut nodes = Vec::new();
         let mut edges = Vec::new();
+        let mut recursive = HashSet::new();
         let mut node_seen = HashSet::new();
         let mut edge_seen = HashSet::new();
         for root in &roots {
-            let related_edges = match related {
-                Related::Callers => traverser.get_callers(&root.id, 1)?,
-                Related::Callees => traverser.get_callees(&root.id, 1)?,
-            };
-            for entry in related_edges {
-                if node_seen.insert(entry.node.id.clone()) {
-                    if union_seen.insert(entry.node.id.clone()) {
-                        union.push(entry.node.clone());
-                    }
-                    nodes.push(entry.node);
+            for row in traverser.get_call_sites(&root.id, direction)? {
+                if row.recursive {
+                    recursive.insert(row.node.id.clone());
                 }
-                let key = format!(
-                    "{}\0{}\0{}",
-                    entry.edge.source,
-                    entry.edge.target,
-                    entry.edge.kind.as_str()
-                );
-                if edge_seen.insert(key) {
-                    edges.push(entry.edge);
+                for edge in row.edges {
+                    if edge_seen.insert(edge_site(&edge)) {
+                        edges.push(edge);
+                    }
+                }
+                if node_seen.insert(row.node.id.clone()) {
+                    if union_seen.insert(row.node.id.clone()) {
+                        union.push(row.node.clone());
+                    }
+                    nodes.push(row.node);
                 }
             }
         }
@@ -9661,6 +9670,7 @@ fn related_report_for_symbol(
             roots,
             nodes,
             edges,
+            recursive,
         });
     }
     let total = union.len();
@@ -9738,6 +9748,14 @@ fn related_definitions_json(
                                 "relationships".to_string(),
                                 json!(relationships(node, &definition.edges, related)),
                             );
+                            object.insert(
+                                "lines".to_string(),
+                                json!(own_call_site_lines(node, &definition.edges, related)),
+                            );
+                            object.insert(
+                                "recursive".to_string(),
+                                json!(definition.recursive.contains(&node.id)),
+                            );
                             changed.marked(value)
                         })
                         .collect(),
@@ -9781,8 +9799,26 @@ fn relationships(node: &Node, edges: &[Edge], related: Related) -> Vec<&'static 
     kinds
 }
 
-/// The legacy union list with each node's relationships across every
-/// definition.
+/// The lines `node`'s own edges in `edges` sit on, ascending, once each: for
+/// a caller the lines its calls sit on, for a callee the lines the symbol
+/// calls it from (#2909).
+fn own_call_site_lines(node: &Node, edges: &[Edge], related: Related) -> Vec<i64> {
+    let own = edges
+        .iter()
+        .filter(|edge| {
+            let end = match related {
+                Related::Callers => &edge.source,
+                Related::Callees => &edge.target,
+            };
+            end == &node.id
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    call_site_lines(&own)
+}
+
+/// The legacy union list with each node's relationships, lines and recursion
+/// across every definition.
 fn related_union_json(
     report: &RelatedReport,
     related: Related,
@@ -9799,13 +9835,24 @@ fn related_union_json(
         .map(|node| {
             let mut value =
                 serde_json::to_value(NodeSummary::from(node)).expect("node summary serializes");
-            value
-                .as_object_mut()
-                .expect("node summary is object")
-                .insert(
-                    "relationships".to_string(),
-                    json!(relationships(node, &edges, related)),
-                );
+            let object = value.as_object_mut().expect("node summary is object");
+            object.insert(
+                "relationships".to_string(),
+                json!(relationships(node, &edges, related)),
+            );
+            object.insert(
+                "lines".to_string(),
+                json!(own_call_site_lines(node, &edges, related)),
+            );
+            object.insert(
+                "recursive".to_string(),
+                json!(
+                    report
+                        .definitions
+                        .iter()
+                        .any(|definition| definition.recursive.contains(&node.id))
+                ),
+            );
             changed.marked(value)
         })
         .collect()
@@ -11273,8 +11320,24 @@ fn print_related_report(
             } else {
                 format!(" [{}]", kinds.join(", "))
             };
-            println!("{:<12}{}{relation}", node.kind, node_name(node));
-            println!("  {}:{}\n", escape_name(&node.file_path), node.start_line);
+            let itself = if definition.recursive.contains(&node.id) {
+                " (calls itself)"
+            } else {
+                ""
+            };
+            // A caller is listed at the lines its calls sit on, the lines to
+            // edit; a callee at its own declaration, where a call leads.
+            let sites = match related {
+                Related::Callers => own_call_site_lines(node, &definition.edges, related),
+                Related::Callees => Vec::new(),
+            };
+            let at = if sites.is_empty() {
+                node.start_line.to_string()
+            } else {
+                format_call_site_lines(&sites, CALL_SITES_SHOWN)
+            };
+            println!("{:<12}{}{itself}{relation}", node.kind, node_name(node));
+            println!("  {}:{at}\n", escape_name(&node.file_path));
         }
         if definition.nodes.len() > report.limit {
             println!(

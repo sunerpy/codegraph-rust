@@ -19,7 +19,10 @@ use codegraph_core::display::{escape_name, node_name, node_qualified_name, path_
 use codegraph_core::file_class::{is_generated_file, is_test_file};
 use codegraph_core::types::{Edge, EdgeKind, FileRecord, Node, NodeKind};
 use codegraph_graph::branch_guards::{guard_label, guards_at, supports_branch_guards};
-use codegraph_graph::graph::{GodotReach, GraphTraverser, NodeEdge, group_definitions};
+use codegraph_graph::graph::{
+    CALL_SITES_SHOWN, CallSiteDirection, CallSiteRow, GodotReach, GraphTraverser, call_site_lines,
+    format_call_site_lines, group_definitions,
+};
 use codegraph_graph::named_symbol_flow::{
     FlowStep, NamedSymbolFlow, NamedSymbolFlowOptions, resolve_named_symbol_flow_in,
 };
@@ -60,6 +63,10 @@ const CALL_DEPTH: usize = 1;
 
 /// `TRAIL_CAP` from `tools.ts` — max callees/callers shown in a node trail.
 const TRAIL_CAP: usize = 8;
+
+/// Call-site lines the `codegraph_node` trail shows per caller, so one busy
+/// caller cannot crowd the trail (upstream `TRAIL_CALL_SITES`).
+const TRAIL_CALL_SITES: usize = 3;
 
 /// `Read`-tool cap mirrored by file-mode `codegraph_node` (`tools.ts:489`).
 const FILE_MODE_MAX_LINES: usize = 2000;
@@ -673,21 +680,24 @@ impl CodeGraphEngine {
             String::new()
         };
         let traverser = GraphTraverser::new(&self.store);
-        let collect = |roots: &[Node]| -> anyhow::Result<Vec<Node>> {
-            let mut related = Vec::new();
-            let mut seen = HashSet::new();
+        // Every site of each neighbour (#2909): one row per caller, at the
+        // lines its calls sit on, and the symbol itself when it calls itself.
+        // The rows of same-file overloads merge.
+        let collect = |roots: &[Node]| -> anyhow::Result<Vec<CallSiteRow>> {
+            let mut related: Vec<CallSiteRow> = Vec::new();
+            let mut row_of: HashMap<String, usize> = HashMap::new();
             for node in roots {
-                let edges: Vec<NodeEdge> = match dir {
-                    CallDir::Callers => traverser.get_callers(&node.id, CALL_DEPTH)?,
-                    CallDir::Callees => traverser.get_callees(&node.id, CALL_DEPTH)?,
-                };
-                for entry in edges {
-                    if seen.insert(entry.node.id.clone()) {
-                        related.push(entry.node);
+                for row in traverser.get_call_sites(&node.id, dir.call_sites())? {
+                    match row_of.get(&row.node.id) {
+                        Some(&at) => related[at].edges.extend(row.edges),
+                        None => {
+                            row_of.insert(row.node.id.clone(), related.len());
+                            related.push(row);
+                        }
                     }
                 }
             }
-            self.mark_answer_files(&related);
+            self.mark_answer_files(related.iter().map(|row| &row.node));
             Ok(related)
         };
         let selected = grouped.groups.iter().flatten().cloned().collect::<Vec<_>>();
@@ -733,7 +743,7 @@ impl CodeGraphEngine {
             };
             let formatted = format!(
                 "{}{}{}{}{}",
-                format_node_list(&format!("{title} of {symbol}"), &related[..shown]),
+                format_call_list(&format!("{title} of {symbol}"), &related[..shown], dir),
                 cut.as_deref().unwrap_or_default(),
                 note,
                 filter_note,
@@ -768,19 +778,8 @@ impl CodeGraphEngine {
                 continue;
             }
             any = true;
-            for node in related.iter().take(limit) {
-                let location = if node.start_line == 0 {
-                    String::new()
-                } else {
-                    format!(":{}", node.start_line)
-                };
-                lines.push(format!(
-                    "- {} ({}) - {}{}",
-                    node_name(node),
-                    node.kind.as_str(),
-                    escape_name(&node.file_path),
-                    location
-                ));
+            for row in related.iter().take(limit) {
+                lines.push(call_list_entry(row, dir));
             }
             if related.len() > limit {
                 lines.push(format!(
@@ -1146,34 +1145,52 @@ impl CodeGraphEngine {
         Ok(lines.join("\n"))
     }
 
-    /// `formatTrail` (`tools.ts:2830-2858`): `Calls →` / `Called by ←` lines.
+    /// `formatTrail` (`tools.ts:8669-8705` at v1.6.4): `Calls →` / `Called by ←`
+    /// lines. A callee reads at its declaration, where following it leads. A
+    /// caller reads at the lines its calls sit on, the first
+    /// [`TRAIL_CALL_SITES`], every one a line to edit when this symbol changes
+    /// (#2909); a symbol that calls itself is among its own callers, once.
     fn format_trail(&self, node: &Node) -> anyhow::Result<String> {
         let traverser = GraphTraverser::new(&self.store);
-        let callees = traverser.get_callees(&node.id, CALL_DEPTH)?;
-        let callers = traverser.get_callers(&node.id, CALL_DEPTH)?;
+        let callees: Vec<CallSiteRow> = traverser
+            .get_call_sites(&node.id, CallSiteDirection::Callees)?
+            .into_iter()
+            .filter(|row| !row.recursive)
+            .collect();
+        let callers = traverser.get_call_sites(&node.id, CallSiteDirection::Callers)?;
         if callees.is_empty() && callers.is_empty() {
             return Ok(String::new());
         }
         // A synthesized hop carries its tag, so it never reads as a plain
         // call (upstream `formatTrail`, #2428).
-        let fmt = |e: &NodeEdge| -> String {
+        let fmt = |row: &CallSiteRow, at: String| -> String {
             let base = format!(
-                "{} ({}:{})",
-                node_name(&e.node),
-                escape_name(&e.node.file_path),
-                e.node.start_line
+                "{} ({}:{at})",
+                node_name(&row.node),
+                escape_name(&row.node.file_path),
             );
-            match synth_edge_note(&e.edge) {
+            match row.edges.first().and_then(synth_edge_note) {
                 Some(tag) => format!("{base} [{tag}]"),
                 None => base,
             }
+        };
+        let callee = |row: &CallSiteRow| fmt(row, row.node.start_line.to_string());
+        let caller = |row: &CallSiteRow| {
+            let sites = call_site_lines(&row.edges);
+            let at = if sites.is_empty() {
+                row.node.start_line.to_string()
+            } else {
+                format_call_site_lines(&sites, TRAIL_CALL_SITES)
+            };
+            let itself = if row.recursive { ", calls itself" } else { "" };
+            fmt(row, format!("{at}{itself}"))
         };
         let mut lines = vec![
             String::new(),
             "### Trail — codegraph_node any of these to follow it (no Read needed)".to_string(),
         ];
         if !callees.is_empty() {
-            let shown: Vec<String> = callees.iter().take(TRAIL_CAP).map(fmt).collect();
+            let shown: Vec<String> = callees.iter().take(TRAIL_CAP).map(callee).collect();
             let more = if callees.len() > TRAIL_CAP {
                 format!(", +{} more", callees.len() - TRAIL_CAP)
             } else {
@@ -1182,7 +1199,7 @@ impl CodeGraphEngine {
             lines.push(format!("**Calls →** {}{}", shown.join(", "), more));
         }
         if !callers.is_empty() {
-            let shown: Vec<String> = callers.iter().take(TRAIL_CAP).map(fmt).collect();
+            let shown: Vec<String> = callers.iter().take(TRAIL_CAP).map(caller).collect();
             let more = if callers.len() > TRAIL_CAP {
                 format!(", +{} more", callers.len() - TRAIL_CAP)
             } else {
@@ -5240,6 +5257,15 @@ enum CallDir {
     Callees,
 }
 
+impl CallDir {
+    fn call_sites(self) -> CallSiteDirection {
+        match self {
+            Self::Callers => CallSiteDirection::Callers,
+            Self::Callees => CallSiteDirection::Callees,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct AllSymbols {
     nodes: Vec<Node>,
@@ -6325,24 +6351,42 @@ fn format_search_results(nodes: &[Node]) -> String {
     lines.join("\n")
 }
 
-/// `formatNodeList` (`tools.ts:3340-3350`).
-fn format_node_list(title: &str, nodes: &[Node]) -> String {
-    let mut lines = vec![format!("## {title} ({} found)", nodes.len()), String::new()];
-    for node in nodes {
-        let location = if node.start_line != 0 {
-            format!(":{}", node.start_line)
-        } else {
-            String::new()
-        };
-        lines.push(format!(
-            "- {} ({}) - {}{}",
-            node_name(node),
-            node.kind.as_str(),
-            escape_name(&node.file_path),
-            location
-        ));
-    }
+/// `formatNodeList` (`tools.ts:9180-9190` at v1.6.4).
+fn format_call_list(title: &str, rows: &[CallSiteRow], dir: CallDir) -> String {
+    let mut lines = vec![format!("## {title} ({} found)", rows.len()), String::new()];
+    lines.extend(rows.iter().map(|row| call_list_entry(row, dir)));
     lines.join("\n")
+}
+
+/// One callers/callees entry (upstream `formatNodeListEntry`, #2909): name,
+/// kind and location, and whether the symbol calls itself. A caller reads at
+/// the lines its calls sit on, the first [`CALL_SITES_SHOWN`], the lines to
+/// edit when the symbol changes; a callee at its own declaration, where a call
+/// leads. A caller whose edges carry no line reads at its declaration.
+fn call_list_entry(row: &CallSiteRow, dir: CallDir) -> String {
+    let node = &row.node;
+    let sites = match dir {
+        CallDir::Callers => call_site_lines(&row.edges),
+        CallDir::Callees => Vec::new(),
+    };
+    let location = if !sites.is_empty() {
+        format!(":{}", format_call_site_lines(&sites, CALL_SITES_SHOWN))
+    } else if node.start_line != 0 {
+        format!(":{}", node.start_line)
+    } else {
+        String::new()
+    };
+    let itself = if row.recursive {
+        " — calls itself"
+    } else {
+        ""
+    };
+    format!(
+        "- {} ({}) - {}{location}{itself}",
+        node_name(node),
+        node.kind.as_str(),
+        escape_name(&node.file_path),
+    )
 }
 
 /// `formatImpact` (`tools.ts:3352-3378`): group by file (insertion order).
