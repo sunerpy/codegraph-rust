@@ -10,10 +10,11 @@
 //! name on a scope boundary; for languages whose hierarchy lives in the path
 //! (Rust and Lua modules, Python and Go packages) the path may name the
 //! module; and last, a package may lead the scope inside it
-//! (`gin.Context.Next`). A Go package qualifier also matches the package the
-//! file's `package` clause declares ([`GoPackages`]), which the caller reads
-//! only from a file it has proven inside the project and unchanged since it
-//! was indexed.
+//! (`gin.Context.Next`). On an Erlang, Lua or Luau definition a lone colon is
+//! a scope separator too (`my_server:start/0`, `Account:deposit`). A Go
+//! package qualifier also matches the package the file's `package` clause
+//! declares ([`GoPackages`]), which the caller reads only from a file it has
+//! proven inside the project and unchanged since it was indexed.
 //!
 //! The MCP tools, the CLI's `callers`, `callees` and `impact`, explore and the
 //! viewer's flow search all resolve a written name through this module.
@@ -61,10 +62,26 @@ fn scope_parts(symbol: &str) -> Vec<&str> {
         .collect()
 }
 
-/// Erlang writes a remote call `module:function` with one colon
-/// (`my_server:start/0`): every colon that is not half of a `::` rewritten to
-/// `::`, the extractor's separator. `None` when there is none.
-fn erlang_scope(symbol: &str) -> Option<String> {
+/// Languages that write a scope with one colon: an Erlang remote call
+/// `module:function` (`my_server:start/0`) and a Lua or Luau method
+/// `Class:method` (`function Account:deposit(v)`, extracted as
+/// `Account::deposit`). Elsewhere a lone colon is part of the name, as in an
+/// Objective-C selector (`initWithFrame:style:`).
+fn reads_colon_as_scope(language: Language) -> bool {
+    matches!(language, Language::Erlang | Language::Lua | Language::Luau)
+}
+
+/// Does `symbol` hold a colon that is not half of a `::`? Such a name can be
+/// an Erlang `module:function` or a Lua `Class:method`, which the matcher
+/// reads as qualified on a node of those languages.
+pub fn has_lone_colon(symbol: &str) -> bool {
+    colon_scope(symbol).is_some()
+}
+
+/// `symbol` with every colon that is not half of a `::` rewritten to `::`,
+/// the extractor's separator, for a language that writes a scope with one
+/// colon ([`reads_colon_as_scope`]). `None` when there is none.
+fn colon_scope(symbol: &str) -> Option<String> {
     let chars: Vec<char> = symbol.chars().collect();
     let mut out = String::with_capacity(symbol.len() + 2);
     let mut changed = false;
@@ -218,17 +235,19 @@ pub fn matches_symbol(node: &Node, symbol: &str) -> bool {
 /// [`matches_symbol`], reading a Go package qualifier also against the
 /// package the node's file declares, when `go_packages` is given.
 ///
-/// Bare queries match the name. Qualified queries are checked against the
-/// qualified name under one canonical separator, then — for languages whose
-/// hierarchy lives in the file path rather than the name — against the path,
-/// and last as a package followed by the scope inside it.
+/// Bare queries match the name. On an Erlang, Lua or Luau node a lone colon
+/// reads as `::` first, so `my_server:start/0` and `Account:deposit` are
+/// qualified there. Qualified queries are checked against the qualified name
+/// under one canonical separator, then — for languages whose hierarchy lives
+/// in the file path rather than the name — against the path, and last as a
+/// package followed by the scope inside it.
 pub fn matches_symbol_in(node: &Node, symbol: &str, go_packages: Option<&GoPackages<'_>>) -> bool {
-    let erlang = if node.language == Language::Erlang {
-        erlang_scope(symbol)
+    let colon = if reads_colon_as_scope(node.language) {
+        colon_scope(symbol)
     } else {
         None
     };
-    let mut symbol = erlang.as_deref().unwrap_or(symbol);
+    let mut symbol = colon.as_deref().unwrap_or(symbol);
     // Erlang arity spelling: when the node's qualified name carries an arity
     // (#1610) the written arity must match, and the rest runs arity-less.
     if let Some((base, arity)) = split_arity(symbol)

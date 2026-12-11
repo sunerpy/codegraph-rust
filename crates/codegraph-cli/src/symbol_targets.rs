@@ -3,7 +3,8 @@
 //!
 //! A bare name keeps the search's exact matches, as before. A Nix option path
 //! (`launchd.user.agents`) names the option's declaration and write sites,
-//! when Nix nodes answer it. A qualified name goes through the lookup the MCP
+//! when Nix nodes answer it. A qualified name, or one holding a lone colon
+//! (`my_server:start`, `Account:deposit`), goes through the lookup the MCP
 //! tools share (`codegraph_graph::symbol_lookup`): the qualified-name matcher
 //! over the full-text search's hits and then over the exact-name index of the
 //! last part, so `Format.Price` names `Format::Price` and not
@@ -29,7 +30,7 @@ use codegraph_core::freshness::stat_matches;
 use codegraph_core::project_path::join_within_root;
 use codegraph_core::types::Node;
 use codegraph_graph::symbol_lookup::{
-    GO_PACKAGE_HEAD_BYTES, GoPackages, is_qualified_symbol, nix_option_nodes,
+    GO_PACKAGE_HEAD_BYTES, GoPackages, has_lone_colon, is_qualified_symbol, nix_option_nodes,
     qualified_symbol_matches,
 };
 use codegraph_store::Store;
@@ -47,7 +48,10 @@ pub(crate) fn lookup_symbol_targets(
     project: &Path,
     symbol: &str,
 ) -> Result<SymbolTargets> {
-    if is_qualified_symbol(symbol) {
+    // A lone colon may write a scope: an Erlang `module:function` or a Lua
+    // or Luau `Class:method`, which the matcher reads so on those languages'
+    // definitions.
+    if is_qualified_symbol(symbol) || has_lone_colon(symbol) {
         let nix = nix_option_nodes(store, symbol)?;
         if !nix.is_empty() {
             return Ok(SymbolTargets {
