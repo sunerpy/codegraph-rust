@@ -1089,6 +1089,87 @@ pub fn kotlin_function_moves_out_of_a_property_s_object() -> Case {
         .edge_after("function app::work", "calls", "function app::ping")
 }
 
+const JAVA_LOCAL_USE: &str = "package app;\n\npublic class Use {\n    Object make() {\n        return new Helper();\n    }\n}\n";
+const JAVA_LOCAL_TOP: &str = "package app;\n\nclass Helper {\n}\n\npublic class Holder {\n    private final Runnable r = () -> {\n    };\n}\n";
+const JAVA_LOCAL_HELD: &str = "package app;\n\npublic class Holder {\n    private final Runnable r = () -> {\n        class Helper {\n        }\n        new Helper();\n    };\n}\n";
+
+/// A package-private class moves into a Java field's lambda: an unchanged
+/// file's `new Helper()` no longer reaches it, the local class being the
+/// field's alone.
+pub fn java_class_moves_into_a_field_s_lambda() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Java])
+        .file("src/app/Use.java", JAVA_LOCAL_USE)
+        .file("src/app/Holder.java", JAVA_LOCAL_TOP)
+        .write("src/app/Holder.java", JAVA_LOCAL_HELD)
+        .edge_before("method app::Use::make", "instantiates", "class app::Helper")
+        .no_edge_after(
+            "method app::Use::make",
+            "instantiates",
+            "class app::Holder::r::Helper",
+        )
+        .edge_after(
+            "field app::Holder::r",
+            "instantiates",
+            "class app::Holder::r::Helper",
+        )
+}
+
+/// The reverse move: the unchanged file's `new Helper()` reaches the class
+/// once it is top-level.
+pub fn java_class_moves_out_of_a_field_s_lambda() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Java])
+        .file("src/app/Use.java", JAVA_LOCAL_USE)
+        .file("src/app/Holder.java", JAVA_LOCAL_HELD)
+        .write("src/app/Holder.java", JAVA_LOCAL_TOP)
+        .no_edge_before(
+            "method app::Use::make",
+            "instantiates",
+            "class app::Holder::r::Helper",
+        )
+        .edge_after("method app::Use::make", "instantiates", "class app::Helper")
+}
+
+const SCALA_LOCAL_USE: &str = "package p\n\nobject Use {\n  def make(): Any = new Loc()\n}\n";
+const SCALA_LOCAL_TOP: &str =
+    "package p\n\nclass Loc\n\nobject Holder {\n  val built = {\n    1\n  }\n}\n";
+const SCALA_LOCAL_HELD: &str =
+    "package p\n\nobject Holder {\n  val built = {\n    class Loc\n    new Loc()\n  }\n}\n";
+
+/// A top-level Scala class moves into a `val`'s block: an unchanged file's
+/// `new Loc()` no longer reaches it.
+pub fn scala_class_moves_into_a_val_s_block() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Scala])
+        .file("src/p/Use.scala", SCALA_LOCAL_USE)
+        .file("src/p/Holder.scala", SCALA_LOCAL_TOP)
+        .write("src/p/Holder.scala", SCALA_LOCAL_HELD)
+        .edge_before("method Use::make", "instantiates", "class Loc")
+        .no_edge_after(
+            "method Use::make",
+            "instantiates",
+            "class Holder::built::Loc",
+        )
+        .edge_after(
+            "constant Holder::built",
+            "instantiates",
+            "class Holder::built::Loc",
+        )
+}
+
+/// The reverse move: the unchanged file's `new Loc()` reaches the class
+/// once it is top-level.
+pub fn scala_class_moves_out_of_a_val_s_block() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Scala])
+        .file("src/p/Use.scala", SCALA_LOCAL_USE)
+        .file("src/p/Holder.scala", SCALA_LOCAL_HELD)
+        .write("src/p/Holder.scala", SCALA_LOCAL_TOP)
+        .no_edge_before(
+            "method Use::make",
+            "instantiates",
+            "class Holder::built::Loc",
+        )
+        .edge_after("method Use::make", "instantiates", "class Loc")
+}
+
 /// Upstream #1802: a Scala `val`'s initializer call is the value's, and
 /// moves with it.
 pub fn scala_val_initializer_call_moves() -> Case {

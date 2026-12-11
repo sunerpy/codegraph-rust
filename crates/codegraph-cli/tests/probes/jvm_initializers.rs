@@ -8,7 +8,8 @@
 //! class declaring it (`java-value-reads.test.ts`, `c3443661` #3189).
 //! What a Kotlin property's code declares (an object expression's member, a
 //! function in an accessor, a class in a lambda) is reached by name only
-//! from the property's own lines.
+//! from the property's own lines, as is a class or record a Java field's or
+//! a Scala `val`'s initializer declares, and a class nested in one of them.
 //!
 //! Upstream reads the extractor's unresolved references; here each upstream
 //! snippet is a file of an indexed project, and the owners of a name are the
@@ -817,4 +818,382 @@ fn a_kotlin_var_s_object_member_is_no_bare_call_elsewhere_in_its_file() {
         "function vars::caller" => calls => "function vars::Slots::next::compare"
     );
     super::support::assert_unresolved!(graph, "function vars::caller" => calls => "compare");
+}
+
+const JAVA_FIELD_HELPER: &str = "package p;
+
+public class F {
+    private final Runnable r = () -> {
+        class Helper {
+            void help() { }
+        }
+        new Helper().help();
+    };
+    void elsewhere() {
+        new Helper();
+    }
+}
+";
+
+const JAVA_FIELD_HELPER_PACKAGE: &str = "package p;
+
+public class G {
+    void use() {
+        new Helper();
+    }
+}
+";
+
+const JAVA_FIELD_HELPER_OTHER: &str = "package q;
+
+public class H {
+    Object use() { return new Helper(); }
+}
+";
+
+const JAVA_METHOD_HELPER: &str = "package p;
+
+public class M {
+    void m() {
+        Runnable r = () -> {
+            class Helper2 { }
+            new Helper2();
+        };
+    }
+    void other() { new Helper2(); }
+}
+";
+
+/// A class a Java field's lambda declares is the field's: the rest of its
+/// file, its package and another package never reach it by name, while the
+/// field's own initializer does, as a method's lambda keeps its class.
+#[test]
+fn a_java_field_lambda_s_local_class_is_reached_only_from_the_field() {
+    let project = Project::new()
+        .file("src/p/F.java", JAVA_FIELD_HELPER)
+        .file("src/p/G.java", JAVA_FIELD_HELPER_PACKAGE)
+        .file("src/q/H.java", JAVA_FIELD_HELPER_OTHER)
+        .file("src/p/M.java", JAVA_METHOD_HELPER)
+        .index();
+    let graph = project.graph();
+    for caller in [
+        "method p::F::elsewhere",
+        "method p::G::use",
+        "method q::H::use",
+    ] {
+        super::support::assert_no_edge!(
+            graph,
+            caller => instantiates => "class p::F::r::Helper"
+        );
+        super::support::assert_unresolved!(graph, caller => instantiates => "Helper");
+    }
+    super::support::assert_edge!(
+        graph,
+        "field p::F::r" => instantiates => "class p::F::r::Helper"
+    );
+    super::support::assert_edge!(
+        graph,
+        "method p::M::m" => instantiates => "class p::M::m::Helper2"
+    );
+    super::support::assert_unresolved!(graph, "method p::M::other" => instantiates => "Helper2");
+}
+
+const JAVA_FIELD_TYPES: &str = "package p;
+
+class Helper3 { }
+
+public class T {
+    private final Runnable lam = () -> {
+        record Rec(int v) { }
+        new Rec(1);
+    };
+    static final Runnable SHARED = () -> {
+        class Kept { }
+        new Kept();
+    };
+}
+";
+
+const JAVA_FIELD_TYPES_PACKAGE: &str = "package p;
+
+public class S {
+    Object c() { return new Rec(3); }
+    Object k() { return new Kept(); }
+}
+";
+
+const JAVA_FIELD_TYPES_OTHER: &str = "package q;
+
+public class U {
+    Object a() { return new Helper3(); }
+    Object c() { return new Rec(2); }
+    Object k() { return new Kept(); }
+}
+";
+
+/// A record a field's lambda declares and a class a constant's lambda
+/// declares are theirs alone: neither the package nor another package
+/// reaches them, as another package never reaches a package-private class.
+#[test]
+fn a_java_field_s_local_record_and_a_constant_s_local_class_are_their_own() {
+    let project = Project::new()
+        .file("src/p/T.java", JAVA_FIELD_TYPES)
+        .file("src/p/S.java", JAVA_FIELD_TYPES_PACKAGE)
+        .file("src/q/U.java", JAVA_FIELD_TYPES_OTHER)
+        .index();
+    let graph = project.graph();
+    for caller in ["method p::S::c", "method q::U::c"] {
+        super::support::assert_no_edge!(
+            graph,
+            caller => instantiates => "class p::T::lam::Rec"
+        );
+        super::support::assert_unresolved!(graph, caller => instantiates => "Rec");
+    }
+    for caller in ["method p::S::k", "method q::U::k"] {
+        super::support::assert_no_edge!(
+            graph,
+            caller => instantiates => "class p::T::SHARED::Kept"
+        );
+        super::support::assert_unresolved!(graph, caller => instantiates => "Kept");
+    }
+    super::support::assert_edge!(
+        graph,
+        "field p::T::lam" => instantiates => "class p::T::lam::Rec"
+    );
+    super::support::assert_edge!(
+        graph,
+        "constant p::T::SHARED" => instantiates => "class p::T::SHARED::Kept"
+    );
+    super::support::assert_unresolved!(graph, "method q::U::a" => instantiates => "Helper3");
+}
+
+const JAVA_NESTED_FIELDS: &str = "package p;
+
+public class K {
+    private final Runnable outer = () -> {
+        class Shell {
+            private final Runnable inner = () -> {
+                class Core { }
+                new Core();
+            };
+            Object m() { return new Core(); }
+        }
+        new Shell();
+    };
+}
+";
+
+const JAVA_NESTED_FIELDS_OTHER: &str = "package q;
+
+public class Use {
+    Object b() { return new Core(); }
+}
+";
+
+/// A class declared in the lambda of a field of a class that another
+/// field's lambda declares is the inner field's: the local class's own
+/// method, outside that field, does not reach it, nor does another package.
+#[test]
+fn a_class_in_a_nested_java_field_s_lambda_is_the_inner_field_s() {
+    let project = Project::new()
+        .file("src/p/K.java", JAVA_NESTED_FIELDS)
+        .file("src/q/Use.java", JAVA_NESTED_FIELDS_OTHER)
+        .index();
+    let graph = project.graph();
+    for caller in ["method p::K::outer::Shell::m", "method q::Use::b"] {
+        super::support::assert_no_edge!(
+            graph,
+            caller => instantiates => "class p::K::outer::Shell::inner::Core"
+        );
+        super::support::assert_unresolved!(graph, caller => instantiates => "Core");
+    }
+    super::support::assert_edge!(
+        graph,
+        "field p::K::outer::Shell::inner" => instantiates => "class p::K::outer::Shell::inner::Core"
+    );
+    super::support::assert_edge!(
+        graph,
+        "field p::K::outer" => instantiates => "class p::K::outer::Shell"
+    );
+}
+
+const JAVA_TWIN: &str = "package p;
+
+public class K {
+    static final int Twin = 1;
+    static class Twin {
+        int twinValue() { return 2; }
+    }
+}
+";
+
+const JAVA_TWIN_USE: &str = "package q;
+
+import p.K;
+
+public class Use {
+    int c(K.Twin t) { return t.twinValue(); }
+}
+";
+
+/// A nested class named like a constant of its class is not that
+/// constant's: its method lies outside the constant's line and is still
+/// reached through a typed receiver.
+#[test]
+fn a_java_nested_class_named_like_a_constant_is_not_the_constant_s() {
+    let project = Project::new()
+        .file("src/p/K.java", JAVA_TWIN)
+        .file("src/q/Use.java", JAVA_TWIN_USE)
+        .index();
+    let graph = project.graph();
+    super::support::assert_edge!(
+        graph,
+        "method q::Use::c" => calls => "method p::K::Twin::twinValue"
+    );
+}
+
+const SCALA_VAL_TYPES: &str = "package p
+
+object V {
+  val built = {
+    class Loc { def f(): Int = 1 }
+    new Loc().f()
+  }
+  val fn = () => {
+    case class Inner(n: Int)
+    Inner(1)
+  }
+  var slot = {
+    class Held
+    new Held()
+  }
+  def made(): Any = {
+    class InDef
+    new InDef()
+  }
+  def elsewhere(): Any = new Loc()
+}
+
+class C {
+  val inClass = {
+    class InClass
+    new InClass()
+  }
+}
+";
+
+const SCALA_VAL_TYPES_OTHER: &str = "package q
+
+object W {
+  def a(): Any = new Loc()
+  def b(): Any = Inner(2)
+  def c(): Any = new Held()
+  def d(): Any = new InClass()
+  def e(): Any = new InDef()
+}
+";
+
+/// A class a Scala `val`'s block or lambda declares, a `var`'s and a class
+/// `val`'s, is the declaration's: the rest of the object and another
+/// package never reach it by name, as a `def`'s block keeps its class.
+#[test]
+fn a_scala_val_s_block_and_lambda_classes_are_its_own() {
+    let project = Project::new()
+        .file("src/p/V.scala", SCALA_VAL_TYPES)
+        .file("src/q/W.scala", SCALA_VAL_TYPES_OTHER)
+        .index();
+    let graph = project.graph();
+    for caller in ["method V::elsewhere", "method W::a"] {
+        super::support::assert_no_edge!(
+            graph,
+            caller => instantiates => "class V::built::Loc"
+        );
+        super::support::assert_unresolved!(graph, caller => instantiates => "Loc");
+    }
+    super::support::assert_no_edge!(
+        graph,
+        "method W::b" => instantiates => "class V::fn::Inner"
+    );
+    super::support::assert_unresolved!(graph, "method W::b" => calls => "Inner");
+    super::support::assert_no_edge!(
+        graph,
+        "method W::c" => instantiates => "class V::slot::Held"
+    );
+    super::support::assert_unresolved!(graph, "method W::c" => instantiates => "Held");
+    super::support::assert_no_edge!(
+        graph,
+        "method W::d" => instantiates => "class C::inClass::InClass"
+    );
+    super::support::assert_unresolved!(graph, "method W::d" => instantiates => "InClass");
+    super::support::assert_unresolved!(graph, "method W::e" => instantiates => "InDef");
+    super::support::assert_edge!(
+        graph,
+        "constant V::built" => instantiates => "class V::built::Loc"
+    );
+    super::support::assert_edge!(
+        graph,
+        "constant V::built" => calls => "method V::built::Loc::f"
+    );
+    super::support::assert_edge!(
+        graph,
+        "constant V::fn" => instantiates => "class V::fn::Inner"
+    );
+    super::support::assert_edge!(
+        graph,
+        "variable V::slot" => instantiates => "class V::slot::Held"
+    );
+    super::support::assert_edge!(
+        graph,
+        "field C::inClass" => instantiates => "class C::inClass::InClass"
+    );
+    super::support::assert_edge!(
+        graph,
+        "method V::made" => instantiates => "class V::made::InDef"
+    );
+}
+
+const KOTLIN_NESTED_LOCAL: &str = "package a
+
+object Holders {
+    val built = run {
+        class Local {
+            class Deep { fun d(): Int = 1 }
+            fun go(): Int = Deep().d()
+        }
+        Local().go()
+    }
+    fun elsewhere(): Any = Deep()
+}
+";
+
+const KOTLIN_NESTED_LOCAL_USE: &str = "package b
+
+fun use(): Any = Deep()
+";
+
+/// A class nested in a class a Kotlin property's lambda declares is the
+/// property's too: the rest of the object and another package never reach
+/// it by name, while the local class's own code does.
+#[test]
+fn a_class_nested_in_a_kotlin_property_s_local_class_is_the_property_s() {
+    let project = Project::new()
+        .file("src/a/N.kt", KOTLIN_NESTED_LOCAL)
+        .file("src/b/U.kt", KOTLIN_NESTED_LOCAL_USE)
+        .index();
+    let graph = project.graph();
+    for caller in ["method a::Holders::elsewhere", "function b::use"] {
+        super::support::assert_no_edge!(
+            graph,
+            caller => instantiates => "class a::Holders::built::Local::Deep"
+        );
+        super::support::assert_unresolved!(graph, caller => calls => "Deep");
+    }
+    super::support::assert_edge!(
+        graph,
+        "method a::Holders::built::Local::go" => instantiates => "class a::Holders::built::Local::Deep"
+    );
+    super::support::assert_edge!(
+        graph,
+        "constant a::Holders::built" => instantiates => "class a::Holders::built::Local"
+    );
 }
