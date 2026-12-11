@@ -1197,3 +1197,81 @@ fn a_class_nested_in_a_kotlin_property_s_local_class_is_the_property_s() {
         "constant a::Holders::built" => instantiates => "class a::Holders::built::Local"
     );
 }
+
+const JAVA_TWIN_PART: &str = "package p;
+
+public class K {
+    static final int Twin = 1;
+    static class Twin {
+        static class Part { }
+    }
+    Object make() { return new Part(); }
+}
+";
+
+const JAVA_TWIN_PART_USE: &str = "package p;
+
+public class L {
+    Object make() { return new K.Twin.Part(); }
+    Object bare() { return new Part(); }
+}
+";
+
+/// A class nested in a class named like a constant of the same class is
+/// not filed under the constant, whose one line does not hold it: its
+/// instantiations elsewhere in the file and in the package still reach it.
+#[test]
+fn a_class_nested_in_a_java_class_named_like_a_constant_is_reached_by_name() {
+    let project = Project::new()
+        .file("src/p/K.java", JAVA_TWIN_PART)
+        .file("src/p/L.java", JAVA_TWIN_PART_USE)
+        .index();
+    let graph = project.graph();
+    for caller in [
+        "method p::K::make",
+        "method p::L::make",
+        "method p::L::bare",
+    ] {
+        super::support::assert_edge!(
+            graph,
+            caller => instantiates => "class p::K::Twin::Part"
+        );
+    }
+}
+
+const SCALA_VALUE_ELSEWHERE: &str = "package a
+
+object V {
+  val built = {
+    1
+  }
+}
+";
+
+const SCALA_OBJECT_NAMED_LIKE_IT: &str = "package b
+
+object V {
+  object built {
+    class Loc2
+  }
+
+
+  def mk(): Any = new Loc2()
+}
+";
+
+/// Scala qualified names carry no package, so another file's `val` can
+/// share the qualified name of an object holding a class: its lines,
+/// though they span the class's, are not that class's scope.
+#[test]
+fn a_scala_value_of_another_file_is_no_scope_of_a_same_named_object_s_class() {
+    let project = Project::new()
+        .file("src/a/V.scala", SCALA_VALUE_ELSEWHERE)
+        .file("src/b/V.scala", SCALA_OBJECT_NAMED_LIKE_IT)
+        .index();
+    let graph = project.graph();
+    super::support::assert_edge!(
+        graph,
+        "method V::mk" => instantiates => "class V::built::Loc2"
+    );
+}
