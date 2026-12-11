@@ -121,6 +121,10 @@ pub(crate) struct UsePath {
     /// How far its `pub` reaches: a glob over its module passes it on to
     /// the modules it reaches.
     pub(crate) reach: Reach,
+    /// Whether a `pub` of any form is written before it, `pub(self)` too:
+    /// a path or a glob from outside its module reads it, as one from
+    /// inside reads every `use` ([`UsePath::seen`]).
+    pub(crate) marked: bool,
     /// The braces of the block it is written in, where alone it binds its
     /// name; `None` for a `use` of the module itself.
     pub(crate) scope: Option<(usize, usize)>,
@@ -132,10 +136,29 @@ impl UsePath {
         self.reach.is_pub()
     }
 
+    /// How a module row writes its reach ([`Reach::tag`]), `self` for a
+    /// `pub(self)`, which no glob from outside sees but a path does.
+    fn tag(&self) -> String {
+        if self.marked && !self.is_pub() {
+            "self".to_string()
+        } else {
+            self.reach.tag()
+        }
+    }
+
     fn is_std(&self) -> bool {
         self.segs
             .first()
             .is_some_and(|root| STD_ROOTS.contains(&root.as_str()))
+    }
+
+    /// Whether a lookup through its module sees it, from inside the module
+    /// (`inside`: the module itself or one declared in it) or not, as Rust
+    /// reads an import's privacy: a `use` or a glob with no `pub` only from
+    /// inside, one with a `pub` of any form (`pub(crate)`, `pub(super)`,
+    /// `pub(self)`, `pub(in path)` too) from anywhere.
+    pub(crate) fn seen(&self, inside: bool) -> bool {
+        inside || self.marked
     }
 }
 
@@ -546,12 +569,14 @@ impl RustLayout {
         layout.impl_bodies = impl_bodies(bytes, &braces);
         // The `use` items, each with the block it binds its names in.
         let mut items: Vec<(usize, usize, String, Reach)> = Vec::new();
+        let mut marks: Vec<bool> = Vec::new();
         for captures in use_pattern().captures_iter(&code) {
             let (Some(whole), Some(tree)) = (captures.get(0), captures.get(1)) else {
                 continue;
             };
             let keyword = whole.start() + whole.as_str().find("use").unwrap_or(0);
             let reach = Reach::before(&code, keyword);
+            marks.push(pub_before_pattern().is_match(tail_before(&code, keyword, 160)));
             // A tree whose braces don't pair before its `;` can't be read.
             if !use_tree_braces_pair(tree.as_str()) {
                 layout.uses_read = false;
@@ -567,6 +592,7 @@ impl RustLayout {
         let scopes = use_scopes(bytes, &items, &braces, &module_opens);
         for (index, (at, _, tree, reach)) in items.into_iter().enumerate() {
             let scope = scopes.as_ref().and_then(|scopes| scopes[index]);
+            let marked = marks[index];
             for (segs, local) in use_tree_bindings(&tree) {
                 // A macro's own `use $crate::…` names no module of this file's.
                 if segs.first().is_none_or(|first| first.starts_with('$')) {
@@ -579,6 +605,7 @@ impl RustLayout {
                     local,
                     at,
                     reach: reach.clone(),
+                    marked,
                     scope,
                 });
             }
@@ -1448,10 +1475,11 @@ struct View {
     /// reaches that one — the modules it declares `pub` so far, its `use`s
     /// and globs of such a `pub` ([`Modules::reaches`]).
     outside: Option<RustModule>,
-    /// Whether its private globs count: they do for a path's head, which is
-    /// looked up in the module the path is written in, past the head only
-    /// for a path written inside the module, and for a glob from inside it.
-    private_globs: bool,
+    /// Whether its private `use`s and globs count ([`UsePath::seen`]): they
+    /// do for a path's head, which is looked up in the module the path is
+    /// written in, past the head only for a path written inside the module,
+    /// and for a glob from inside it.
+    inside: bool,
 }
 
 impl View {
@@ -1459,14 +1487,14 @@ impl View {
     /// crate's root).
     const HEAD: Self = Self {
         outside: None,
-        private_globs: true,
+        inside: true,
     };
 
     /// A step past a path's head, written inside the module or not.
     fn past_head(writer_inside: bool) -> Self {
         Self {
             outside: None,
-            private_globs: writer_inside,
+            inside: writer_inside,
         }
     }
 
@@ -1474,7 +1502,7 @@ impl View {
     fn of_glob(inside: bool, glober: &RustModule) -> Self {
         Self {
             outside: (!inside).then(|| glober.clone()),
-            private_globs: inside,
+            inside,
         }
     }
 }
@@ -1507,6 +1535,10 @@ impl<T> Lookup<T> {
 
 /// The ids a lookup found, in the order found.
 type Ids = Arc<Vec<String>>;
+
+/// The module lookups under way, as module, name, and whether from a glob
+/// outside the module and from inside it ([`Modules::module_items`]).
+type OpenLookups = HashSet<(String, Option<usize>, String, (bool, bool))>;
 
 type ScopedKey = (String, i64, i64, String, String);
 
@@ -1817,7 +1849,7 @@ impl Modules<'_> {
         &self,
         segs: &[String],
         written_in: &RustModule,
-        seen: &mut HashSet<(String, Option<usize>, String, bool)>,
+        seen: &mut OpenLookups,
         through: bool,
     ) -> Lookup<Vec<Arc<Node>>> {
         match self.use_origin(segs, written_in) {
@@ -1973,7 +2005,9 @@ impl Modules<'_> {
     /// ([`Stopped::Outside`] there) brings in no module of the project.
     /// [`Stopped::Unfollowed`] when a `use` takes it through a step that
     /// can't be followed, when two globs bring in two modules of the name,
-    /// and when a glob can't be followed.
+    /// and when a glob can't be followed. A `use` or a glob with no `pub`
+    /// counts only where `view` is from inside `m` ([`UsePath::seen`]): a
+    /// path written outside `m` doesn't step through `m`'s private imports.
     fn passed_on(
         &self,
         m: &RustModule,
@@ -1987,6 +2021,7 @@ impl Modules<'_> {
             |path: &UsePath| path.scope.is_none() && block_at(&layout.blocks, path.at) == m.block;
         let seen = |path: &UsePath| {
             here(path)
+                && path.seen(view.inside)
                 && view
                     .outside
                     .as_ref()
@@ -2019,10 +2054,7 @@ impl Modules<'_> {
         // brings in nothing.
         let mut brought: Option<RustModule> = None;
         let mut outside = false;
-        for glob in layout
-            .globs()
-            .filter(|path| seen(path) && (path.is_pub() || view.private_globs))
-        {
+        for glob in layout.globs().filter(|path| seen(path)) {
             let walked = self
                 .use_origin(&glob.segs, m)
                 .and_then(|from| self.walk_open(&glob.segs, &from, m, depth + 1, open));
@@ -2224,7 +2256,11 @@ impl Modules<'_> {
     /// reaches can't be and none finds an item or can't be followed;
     /// [`Lookup::Unfollowed`] when one of them can't be followed.
     /// `outside` is the module of a glob from outside `m`, which sees only
-    /// what reaches it. `through` is a lookup through `m` from outside it (a
+    /// what reaches it. `reader` is the module the path or the glob that
+    /// looks the name up is written in: from outside `m`, a `use` or a glob
+    /// of `m` with no `pub` brings in nothing ([`UsePath::seen`]), as Rust
+    /// keeps a private import to its module and the modules inside it.
+    /// `through` is a lookup through `m` from outside it (a
     /// path or a glob written outside `m`, or one that a lookup under way
     /// from outside another module goes through): there a `use` or a glob of
     /// `m` whose path leaves
@@ -2236,11 +2272,18 @@ impl Modules<'_> {
         &self,
         m: &RustModule,
         name: &str,
-        seen: &mut HashSet<(String, Option<usize>, String, bool)>,
+        seen: &mut OpenLookups,
+        reader: &RustModule,
         outside: Option<&RustModule>,
         through: bool,
     ) -> Lookup<Vec<Arc<Node>>> {
-        let key = (m.file.clone(), m.block, name.to_string(), outside.is_some());
+        let inside = self.module_within(reader, m);
+        let key = (
+            m.file.clone(),
+            m.block,
+            name.to_string(),
+            (outside.is_some(), inside),
+        );
         if seen.contains(&key) {
             return Lookup::Found(Vec::new());
         }
@@ -2260,7 +2303,8 @@ impl Modules<'_> {
                 return Lookup::Found(declared);
             }
             let here = |path: &UsePath| {
-                outside.is_none_or(|glober| self.reaches(&path.reach, m, glober))
+                path.seen(inside)
+                    && outside.is_none_or(|glober| self.reaches(&path.reach, m, glober))
                     && path.scope.is_none()
                     && block_at(&layout.blocks, path.at) == m.block
             };
@@ -2299,7 +2343,7 @@ impl Modules<'_> {
         globs: &[UsePath],
         from_of: &dyn Fn(&UsePath) -> RustModule,
         name: &str,
-        seen: &mut HashSet<(String, Option<usize>, String, bool)>,
+        seen: &mut OpenLookups,
         through: bool,
     ) -> Lookup<Vec<Arc<Node>>> {
         let mut found = Vec::new();
@@ -2322,6 +2366,7 @@ impl Modules<'_> {
                         &module,
                         name,
                         seen,
+                        &from,
                         outside,
                         through || outside.is_some(),
                     ) {
@@ -2381,7 +2426,7 @@ impl Modules<'_> {
         segs: &[String],
         from: &RustModule,
         writer: &RustModule,
-        seen: &mut HashSet<(String, Option<usize>, String, bool)>,
+        seen: &mut OpenLookups,
         through: bool,
     ) -> Lookup<Vec<Arc<Node>>> {
         if segs.len() < 2 {
@@ -2396,7 +2441,7 @@ impl Modules<'_> {
             Ok(Walked::Outside) => return Lookup::Found(Vec::new()),
             Ok(Walked::Module(module)) => {
                 let through = through_of(&module);
-                return self.module_items(&module, last, seen, None, through);
+                return self.module_items(&module, last, seen, writer, None, through);
             }
             Err(Stopped::Nowhere) => Lookup::Found(Vec::new()),
             Err(Stopped::Outside) if through => Lookup::Found(Vec::new()),
@@ -2419,6 +2464,7 @@ impl Modules<'_> {
                 &owner,
                 &segs[segs.len() - 2],
                 seen,
+                writer,
                 None,
                 through_of(&owner),
             )
@@ -3201,7 +3247,8 @@ pub fn module_row_key(path: &str) -> String {
 pub struct ModuleRow {
     /// Each module-level `use` binding: `reach|block path|segments|local`,
     /// a glob's local `*`; the reach `1` for `pub`, `0` for none, else
-    /// `crate`, `super` or `in:<path>`.
+    /// `crate`, `super`, `in:<path>` or `self` (`pub(self)`, which a path
+    /// from outside the module reads as it reads any `pub`).
     pub uses: BTreeSet<String>,
     /// Each `(leaf, local)` a `use` anywhere in the file renames.
     pub renames: BTreeSet<(String, String)>,
@@ -3272,7 +3319,7 @@ impl ModuleRow {
             if path.scope.is_none() {
                 row.uses.insert(format!(
                     "{}|{}|{}|{}",
-                    path.reach.tag(),
+                    path.tag(),
                     block_path(block_at(&layout.blocks, path.at)),
                     path.segs.join("::"),
                     path.local.as_deref().unwrap_or("*")
@@ -3331,8 +3378,9 @@ impl ModuleRow {
         serde_json::from_str(value).ok()
     }
 
-    /// Each module-level `use` binding: whether it is `pub`, its block
-    /// path, its segments and the name it binds (`None` for a glob).
+    /// Each module-level `use` binding: whether it writes a `pub` of any
+    /// form (`pub(self)` too), its block path, its segments and the name it
+    /// binds (`None` for a glob).
     pub fn use_entries(&self) -> impl Iterator<Item = (bool, &str, Vec<&str>, Option<&str>)> {
         self.uses.iter().filter_map(|entry| {
             let mut parts = entry.splitn(4, '|');
@@ -3546,6 +3594,52 @@ fn reuse() {}
         assert_eq!(graph.crates["bin"].bins, ["bin/crates/core/main.rs"]);
         assert_eq!(graph.crate_dir_of("app/tests/x.rs"), Some("app"));
         assert_eq!(graph.crate_dir_of("appx/src/x.rs"), None);
+    }
+
+    /// A `pub` of any form written before a `use` marks it, `pub(self)` too,
+    /// which reaches no further than no `pub` does; a module row writes
+    /// `pub(self)`'s reach `self`, and its entries read it as a `pub`.
+    #[test]
+    fn a_use_is_marked_by_any_pub_written_before_it() {
+        let text = "use a::b;\npub(self) use c::d;\npub(crate) use e::f;\npub use g::*;\n";
+        let layout = RustLayout::read(text);
+        let marks: Vec<(String, Reach, bool)> = layout
+            .uses
+            .iter()
+            .map(|path| (path.segs.join("::"), path.reach.clone(), path.marked))
+            .collect();
+        assert_eq!(
+            marks,
+            [
+                ("a::b".to_string(), Reach::Private, false),
+                ("c::d".to_string(), Reach::Private, true),
+                ("e::f".to_string(), Reach::Crate, true),
+                ("g".to_string(), Reach::Pub, true),
+            ]
+        );
+        let row = ModuleRow::of(text, &[]);
+        assert_eq!(
+            row.uses,
+            BTreeSet::from([
+                "0||a::b|b".to_string(),
+                "self||c::d|d".to_string(),
+                "crate||e::f|f".to_string(),
+                "1||g|*".to_string(),
+            ])
+        );
+        let entries: Vec<(bool, String)> = row
+            .use_entries()
+            .map(|(is_pub, _, segs, _)| (is_pub, segs.join("::")))
+            .collect();
+        assert_eq!(
+            entries,
+            [
+                (false, "a::b".to_string()),
+                (true, "g".to_string()),
+                (true, "e::f".to_string()),
+                (true, "c::d".to_string()),
+            ]
+        );
     }
 
     /// A name's bindings come back in source order, a rename's under the

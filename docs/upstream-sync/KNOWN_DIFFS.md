@@ -1406,9 +1406,10 @@ to match.
   `pub` reach no further than their module); from outside, a module whose
   declaration doesn't reach is none and a file is a module only where the
   module declares it so. colby reads globs for a path's
-  head alone; here a step past the head reads a `pub` glob of its module
-  too, and a private one for a path written inside that module, as Rust's
-  privacy does (`crate::net::gzip::write()` through net's `pub use
+  head alone; here a step past the head reads a glob of its module with a
+  `pub` of any form (`pub(self)` too) as well, and one with none for a path
+  written inside that module, as the entry on a module's private imports
+  says (`crate::net::gzip::write()` through net's `pub use
   crate::store::*;`). colby walks a glob's own path without globs; here
   that walk reads them as any step does, and the steps under way end a
   cycle. Beside a glob that reaches an outside crate, a module a glob of
@@ -1459,6 +1460,28 @@ to match.
   crate::m::q::x;` links `c::q`'s `x`, as 76bca39a does. Where the outside
   crate does export a module `q`, that edge is wrong: Rust binds the named
   `use` ahead of the glob, so `crate::m::q` is the outside crate's.
+- **A Rust module's private imports (OD-C120).** A path, a `use` or a glob
+  written outside a Rust module reads only the module's `use`s and globs
+  that write a `pub` of any form (`pub(crate)`, `pub(super)`, `pub(in
+  path)`, `pub(self)` too: the restricted ones are read as far as `pub`
+  reaches, wider than Rust lets them); a `use`, a rename, a group `use` or a
+  glob with none is read only by one written in the module or a module
+  inside it, as Rust keeps a private import there. So `crate::m::x()`,
+  `crate::m::zz::w()` and `use crate::m::x as mx;` outside `src/m.rs`
+  reach nothing through its `use crate::a::x;`, `use crate::a::zz;` or `use
+  crate::a::*;`, where colby links `a`'s items. colby reads them from
+  anywhere but through a glob: in `src/resolution/name-matcher.ts` at
+  `v1.6.4` (`461a5d87`), `rustModuleItems` (line 11820) skips a `use` or a
+  glob with no `pub` only for `publicOnly`, a glob's view from outside the
+  module (`rustGlobbedItems`, line 11882), so the last segment of a `use`
+  path or a module path (`rustUsePathItems`, line 11922) reads the module's
+  private `use`s and globs, and `rustSubmodule` (line 11656), which a step
+  past a path's head calls without `publicOnly` (`rustWalkModules`, line
+  11760), reads its private named `use`s; upstream `main` at `73c6cff6`
+  reads them the same (lines 11870, 11706). Its `pub` is any `pub` written,
+  `pub(self)` too (line 11069), as the port's is. The bare-name fallback
+  over a file's own `use`s and globs, of any of its inline modules, reads
+  them as colby does (`rust_modules.rs`).
 - **A Rust walk through a `#[path]` module that a glob elsewhere reaches
   (known gap, unreleased).** A walk that reaches a module whose file a
   `#[path]` attribute or a `cfg_attr` path sets can't be followed, whether
