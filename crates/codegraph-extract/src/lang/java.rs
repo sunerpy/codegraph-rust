@@ -304,6 +304,61 @@ mod tests {
         assert_eq!(lombok_getter_name("état", false), "getÉtat");
     }
 
+    /// `(kind, qualified name, static)` of each node of `source` that is no
+    /// file, namespace or import node, sorted.
+    fn kinds(source: &str) -> Vec<(codegraph_core::types::NodeKind, String, bool)> {
+        use codegraph_core::types::NodeKind;
+        let mut out: Vec<_> =
+            crate::engine::extract_source("p/A.java", source, Some(Language::Java))
+                .nodes
+                .into_iter()
+                .filter(|node| {
+                    !matches!(
+                        node.kind,
+                        NodeKind::File | NodeKind::Namespace | NodeKind::Import
+                    )
+                })
+                .map(|node| (node.kind, node.qualified_name, node.is_static))
+                .collect();
+        out.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.as_str().cmp(b.0.as_str())));
+        out
+    }
+
+    /// Upstream `3a93f57a`: a record is a class, its compact constructor a
+    /// method, each component a field and an accessor method.
+    #[test]
+    fn a_record_is_a_class_with_component_members() {
+        use codegraph_core::types::NodeKind;
+        let found = kinds("package p;\npublic record P(int x) {\n    public P {}\n}\n");
+        assert_eq!(
+            found,
+            [
+                (NodeKind::Class, "p::P".to_string(), false),
+                (NodeKind::Method, "p::P::P".to_string(), false),
+                (NodeKind::Field, "p::P::x".to_string(), false),
+                (NodeKind::Method, "p::P::x".to_string(), false),
+            ]
+        );
+    }
+
+    /// Upstream `bc9291af`: an interface's `constant_declaration` is a
+    /// constant, implicitly static, one per declarator.
+    #[test]
+    fn an_interface_constant_is_a_static_constant() {
+        use codegraph_core::types::NodeKind;
+        let found =
+            kinds("package p;\npublic interface I {\n    int A = 1, B = 2;\n    void m();\n}\n");
+        assert_eq!(
+            found,
+            [
+                (NodeKind::Interface, "p::I".to_string(), false),
+                (NodeKind::Constant, "p::I::A".to_string(), true),
+                (NodeKind::Constant, "p::I::B".to_string(), true),
+                (NodeKind::Method, "p::I::m".to_string(), false),
+            ]
+        );
+    }
+
     #[test]
     fn has_word_matches_whole_words_only() {
         assert!(has_word("private static final", "static"));

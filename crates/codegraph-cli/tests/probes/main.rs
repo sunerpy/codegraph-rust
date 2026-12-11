@@ -10,6 +10,7 @@
 
 mod exact_name_confidence;
 mod grammar_upgrades;
+mod java_records;
 mod jest_manual_mocks;
 mod js_workspaces;
 mod jsx_components;

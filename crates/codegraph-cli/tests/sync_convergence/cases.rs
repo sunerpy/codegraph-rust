@@ -1075,6 +1075,58 @@ pub fn scala_val_initializer_call_moves() -> Case {
         .no_edge_after("field Config::eager", "calls", "method Util::compute")
 }
 
+const JAVA_RECORD_READER: &str = "package app;\n\npublic class Reader {\n    int read(Point p) {\n        return p.y();\n    }\n}\n";
+const JAVA_RECORD_X: &str = "package app;\n\npublic record Point(int x) {}\n";
+const JAVA_RECORD_XY: &str = "package app;\n\npublic record Point(int x, int y) {}\n";
+
+/// Upstream `3a93f57a`: a record gains a component, and an unchanged file's
+/// call of its accessor through a typed receiver links it.
+pub fn java_record_component_added_reaches_typed_caller() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Java])
+        .file("src/app/Reader.java", JAVA_RECORD_READER)
+        .file("src/app/Point.java", JAVA_RECORD_X)
+        .write("src/app/Point.java", JAVA_RECORD_XY)
+        .edge_after("method app::Reader::read", "calls", "method app::Point::y")
+}
+
+/// The same edit, synced, then undone and synced again: the call is
+/// unresolved again, as on a fresh index.
+pub fn java_record_component_added_and_removed() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Java])
+        .file("src/app/Reader.java", JAVA_RECORD_READER)
+        .file("src/app/Point.java", JAVA_RECORD_X)
+        .write("src/app/Point.java", JAVA_RECORD_XY)
+        .then()
+        .write("src/app/Point.java", JAVA_RECORD_X)
+        .named_after("class", "Point")
+        .named_after("method", "x")
+}
+
+/// Upstream `bc9291af`: an interface's constant is renamed; the constant
+/// reading it in the same interface follows, and an unchanged file reads it
+/// through the interface.
+pub fn java_interface_constant_renamed() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Java])
+        .file(
+            "src/app/Use.java",
+            "package app;\n\npublic class Use {\n    int read() {\n        return Consts.MAX;\n    }\n}\n",
+        )
+        .file(
+            "src/app/Consts.java",
+            "package app;\n\npublic interface Consts {\n    int OLD = 10;\n    int TWICE = OLD * 2;\n}\n",
+        )
+        .write(
+            "src/app/Consts.java",
+            "package app;\n\npublic interface Consts {\n    int MAX = 10;\n    int TWICE = MAX * 2;\n}\n",
+        )
+        .named_after("constant", "MAX")
+        .edge_after(
+            "constant app::Consts::TWICE",
+            "references",
+            "constant app::Consts::MAX",
+        )
+}
+
 /// Upstream #2415: in a React app, a Python call never reaches a React hook
 /// by the React resolver's rules, before or after its body changes; the
 /// app's own call still does.
