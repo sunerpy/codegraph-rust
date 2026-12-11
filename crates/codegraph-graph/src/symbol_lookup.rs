@@ -434,15 +434,17 @@ pub fn nix_option_nodes(store: &Store, symbol: &str) -> rusqlite::Result<Vec<Nod
 /// gin's `binding.Default` it returned the `binding/default_validator*.go`
 /// files and not the function. The exact-name index is complete. A name
 /// holding a lone colon is looked up as written, and when that selects
-/// nothing, with its lone colons read as `::` ([`spellings`]).
+/// nothing, with its lone colons read as `::` ([`spellings`]), whose last
+/// part is the one after the last colon: Kong's `Schema:validate` is found by
+/// the name `validate` where the search ranks it below its cut.
 pub fn qualified_symbol_matches(
     store: &Store,
     symbol: &str,
     project_name_tokens: &HashSet<String>,
     go_packages: Option<&GoPackages<'_>>,
 ) -> rusqlite::Result<Vec<Node>> {
-    let tail = last_qualifier_part(symbol);
     for spelling in spellings(symbol) {
+        let tail = last_qualifier_part(&spelling);
         let found = spelling_matches(store, &spelling, tail, project_name_tokens, go_packages)?;
         if !found.is_empty() {
             return Ok(found);
