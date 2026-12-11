@@ -5115,6 +5115,9 @@ pub fn rust_path_into_a_bound_modules_file_module_converges_without_a_namesake_a
 
 /// `src/m.rs` gains a private `use crate::a as aa;`; its child `src/m/k.rs`
 /// calls `super::aa::r::fr()` and `src/o.rs` calls `crate::m::aa::r::fr()`.
+/// `go` is outside `src/m.rs` and reads none of its private imports, as
+/// Rust keeps them to the module and those inside it: it links `fr` in
+/// neither state.
 pub fn rust_path_into_a_privately_bound_modules_file_module_converges_as_the_use_comes() -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
         .file("Cargo.toml", RUST_APP_2021_MANIFEST)
@@ -5135,11 +5138,14 @@ pub fn rust_path_into_a_privately_bound_modules_file_module_converges_as_the_use
         .no_edge_before("function gk", "calls", "function fr @src/a/r.rs")
         .edge_after("function gk", "calls", "function fr @src/a/r.rs")
         .no_edge_before("function go", "calls", "function fr @src/a/r.rs")
-        .edge_after("function go", "calls", "function fr @src/a/r.rs")
+        .no_edge_after("function go", "calls", "function fr @src/a/r.rs")
 }
 
 /// `src/m.rs` loses a private `use crate::a as aa;`; its child `src/m/k.rs`
 /// calls `super::aa::r::fr()` and `src/o.rs` calls `crate::m::aa::r::fr()`.
+/// `go` is outside `src/m.rs` and reads none of its private imports, as
+/// Rust keeps them to the module and those inside it: it links `fr` in
+/// neither state.
 pub fn rust_path_into_a_privately_bound_modules_file_module_converges_as_the_use_goes() -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
         .file("Cargo.toml", RUST_APP_2021_MANIFEST)
@@ -5159,7 +5165,7 @@ pub fn rust_path_into_a_privately_bound_modules_file_module_converges_as_the_use
         .write("src/m.rs", "pub mod k;\npub fn keep() {}\n")
         .edge_before("function gk", "calls", "function fr @src/a/r.rs")
         .no_edge_after("function gk", "calls", "function fr @src/a/r.rs")
-        .edge_before("function go", "calls", "function fr @src/a/r.rs")
+        .no_edge_before("function go", "calls", "function fr @src/a/r.rs")
         .no_edge_after("function go", "calls", "function fr @src/a/r.rs")
 }
 
@@ -9540,4 +9546,237 @@ pub fn rust_path_below_reading_a_use_bound_brought_modules_private_use_converges
         .write("src/p/m.rs", "pub mod k;\nuse super::*;\n")
         .no_edge_before("function go", "calls", "function x @src/e.rs")
         .edge_after("function go", "calls", "function x @src/e.rs")
+}
+
+// A path written outside a module that would walk on through that
+// module's `use` with no `pub` of a module (`use crate::zz;` in
+// `src/p/q.rs`, `super::q::zz::w()` in `src/p/m/k.rs`): Rust keeps the
+// `use` to `q` and the modules inside it, so the path names nothing in
+// either state, however the glob that brings `q` in comes or goes.
+
+/// `src/p/m.rs` gains `use super::*;`, which brings `q` in; `q` holds `use
+/// crate::zz;`, and `src/p/m/k.rs`, outside `q`, calls `super::q::zz::w()`.
+pub fn rust_path_below_a_glob_through_a_brought_modules_private_module_use_links_nothing_as_the_glob_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod p;\npub mod zz;\n")
+        .file("src/p.rs", "pub mod m;\npub mod q;\n")
+        .file("src/p/m.rs", "pub mod k;\n")
+        .file(
+            "src/p/m/k.rs",
+            "pub fn go_k() {\n    super::q::zz::w();\n}\n",
+        )
+        .file("src/p/q.rs", "use crate::zz;\npub fn keep() {}\n")
+        .file("src/zz.rs", "pub fn w() {}\n")
+        .write("src/p/m.rs", "pub mod k;\nuse super::*;\n")
+        .no_edge_before("function go_k", "calls", "function w @src/zz.rs")
+        .no_edge_after("function go_k", "calls", "function w @src/zz.rs")
+}
+
+/// And as it loses it.
+pub fn rust_path_below_a_glob_through_a_brought_modules_private_module_use_links_nothing_as_the_glob_goes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod p;\npub mod zz;\n")
+        .file("src/p.rs", "pub mod m;\npub mod q;\n")
+        .file("src/p/m.rs", "pub mod k;\nuse super::*;\n")
+        .file(
+            "src/p/m/k.rs",
+            "pub fn go_k() {\n    super::q::zz::w();\n}\n",
+        )
+        .file("src/p/q.rs", "use crate::zz;\npub fn keep() {}\n")
+        .file("src/zz.rs", "pub fn w() {}\n")
+        .write("src/p/m.rs", "pub mod k;\n")
+        .no_edge_before("function go_k", "calls", "function w @src/zz.rs")
+        .no_edge_after("function go_k", "calls", "function w @src/zz.rs")
+}
+
+/// `src/p/m.rs` gains `use crate::e::*;`, which brings `qq` in by `src/e.rs`'s
+/// `pub use crate::p::q as qq;`; `q` holds `use crate::zz;`, and
+/// `src/p/m/k.rs`, outside `q`, calls `super::qq::zz::w()`.
+pub fn rust_path_below_a_glob_through_a_use_bound_modules_private_module_use_links_nothing_as_the_glob_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/e.rs", "pub use crate::p::q as qq;\n")
+        .file("src/lib.rs", "pub mod e;\npub mod p;\npub mod zz;\n")
+        .file("src/p.rs", "pub mod m;\npub mod q;\n")
+        .file("src/p/m.rs", "pub mod k;\n")
+        .file(
+            "src/p/m/k.rs",
+            "pub fn go_k() {\n    super::qq::zz::w();\n}\n",
+        )
+        .file("src/p/q.rs", "use crate::zz;\npub fn keep() {}\n")
+        .file("src/zz.rs", "pub fn w() {}\n")
+        .write("src/p/m.rs", "pub mod k;\nuse crate::e::*;\n")
+        .no_edge_before("function go_k", "calls", "function w @src/zz.rs")
+        .no_edge_after("function go_k", "calls", "function w @src/zz.rs")
+}
+
+/// And as it loses it.
+pub fn rust_path_below_a_glob_through_a_use_bound_modules_private_module_use_links_nothing_as_the_glob_goes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/e.rs", "pub use crate::p::q as qq;\n")
+        .file("src/lib.rs", "pub mod e;\npub mod p;\npub mod zz;\n")
+        .file("src/p.rs", "pub mod m;\npub mod q;\n")
+        .file("src/p/m.rs", "pub mod k;\nuse crate::e::*;\n")
+        .file(
+            "src/p/m/k.rs",
+            "pub fn go_k() {\n    super::qq::zz::w();\n}\n",
+        )
+        .file("src/p/q.rs", "use crate::zz;\npub fn keep() {}\n")
+        .file("src/zz.rs", "pub fn w() {}\n")
+        .write("src/p/m.rs", "pub mod k;\n")
+        .no_edge_before("function go_k", "calls", "function w @src/zz.rs")
+        .no_edge_after("function go_k", "calls", "function w @src/zz.rs")
+}
+
+/// A 2018 crate: `src/p/m.rs` gains `use crate::p::*;`, which brings `q` in;
+/// `q` holds `use crate::zz;`, and `src/p/m/k.rs`, outside `q`, calls
+/// `super::q::zz::w()`; `src/f.rs` holds a namesake `w`.
+pub fn rust_path_below_a_crate_path_glob_through_a_brought_modules_private_module_use_links_nothing_as_the_glob_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2018\"\n",
+        )
+        .file(
+            "src/e.rs",
+            "pub mod q {\n    pub fn x() {}\n    pub fn y() {}\n}\npub fn x() {}\n",
+        )
+        .file("src/e2.rs", "pub fn x() {}\npub fn y() {}\n")
+        .file("src/f.rs", "pub fn x() {}\npub fn y() {}\npub fn w() {}\n")
+        .file(
+            "src/lib.rs",
+            "pub mod e2;\npub mod e;\npub mod o;\npub mod p;\npub mod zz;\npub mod f;\n",
+        )
+        .file("src/o.rs", "pub fn of() {}\n")
+        .file("src/p.rs", "pub mod m;\npub mod q;\n")
+        .file("src/p/m.rs", "pub mod c;\npub mod k;\n")
+        .file("src/p/m/c.rs", "pub fn cf() {}\n")
+        .file(
+            "src/p/m/k.rs",
+            "pub fn go_k() {\n    super::q::zz::w();\n}\n",
+        )
+        .file("src/p/q.rs", "use crate::zz;\npub fn keep() {}\n")
+        .file("src/zz.rs", "pub fn w() {}\n")
+        .write("src/p/m.rs", "pub mod c;\npub mod k;\nuse crate::p::*;\n")
+        .no_edge_before("function go_k", "calls", "function w @src/zz.rs")
+        .no_edge_after("function go_k", "calls", "function w @src/zz.rs")
+}
+
+/// And as it loses it.
+pub fn rust_path_below_a_crate_path_glob_through_a_brought_modules_private_module_use_links_nothing_as_the_glob_goes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2018\"\n",
+        )
+        .file(
+            "src/e.rs",
+            "pub mod q {\n    pub fn x() {}\n    pub fn y() {}\n}\npub fn x() {}\n",
+        )
+        .file("src/e2.rs", "pub fn x() {}\npub fn y() {}\n")
+        .file("src/f.rs", "pub fn x() {}\npub fn y() {}\npub fn w() {}\n")
+        .file(
+            "src/lib.rs",
+            "pub mod e2;\npub mod e;\npub mod o;\npub mod p;\npub mod zz;\npub mod f;\n",
+        )
+        .file("src/o.rs", "pub fn of() {}\n")
+        .file("src/p.rs", "pub mod m;\npub mod q;\n")
+        .file("src/p/m.rs", "pub mod c;\npub mod k;\nuse crate::p::*;\n")
+        .file("src/p/m/c.rs", "pub fn cf() {}\n")
+        .file(
+            "src/p/m/k.rs",
+            "pub fn go_k() {\n    super::q::zz::w();\n}\n",
+        )
+        .file("src/p/q.rs", "use crate::zz;\npub fn keep() {}\n")
+        .file("src/zz.rs", "pub fn w() {}\n")
+        .write("src/p/m.rs", "pub mod c;\npub mod k;\n")
+        .no_edge_before("function go_k", "calls", "function w @src/zz.rs")
+        .no_edge_after("function go_k", "calls", "function w @src/zz.rs")
+}
+
+/// A 2015 crate whose modules are read by their files alone (`src/lib.rs`
+/// and `src/p.rs` empty): `src/p/m.rs` gains `use super::*;`; `src/p/q.rs`
+/// holds `use crate::zz;`, and `src/p/m/k.rs` calls `super::q::zz::w()`.
+pub fn rust_path_from_a_child_through_a_siblings_private_module_use_links_nothing_as_a_super_glob_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "")
+        .file("src/p.rs", "")
+        .file("src/p/m.rs", "")
+        .file(
+            "src/p/m/k.rs",
+            "pub fn go_k() {\n    super::q::zz::w();\n}\n",
+        )
+        .file("src/p/q.rs", "use crate::zz;\n")
+        .file("src/zz.rs", "pub fn w() {}\n")
+        .write("src/p/m.rs", "use super::*;\n")
+        .no_edge_before("function go_k", "calls", "function w @src/zz.rs")
+        .no_edge_after("function go_k", "calls", "function w @src/zz.rs")
+}
+
+/// And as it loses it.
+pub fn rust_path_from_a_child_through_a_siblings_private_module_use_links_nothing_as_a_super_glob_goes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "")
+        .file("src/p.rs", "")
+        .file("src/p/m.rs", "use super::*;\n")
+        .file(
+            "src/p/m/k.rs",
+            "pub fn go_k() {\n    super::q::zz::w();\n}\n",
+        )
+        .file("src/p/q.rs", "use crate::zz;\n")
+        .file("src/zz.rs", "pub fn w() {}\n")
+        .write("src/p/m.rs", "")
+        .no_edge_before("function go_k", "calls", "function w @src/zz.rs")
+        .no_edge_after("function go_k", "calls", "function w @src/zz.rs")
+}
+
+/// The same as `src/p/m.rs` gains `use crate::p::*;`.
+pub fn rust_path_from_a_child_through_a_siblings_private_module_use_links_nothing_as_a_crate_glob_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "")
+        .file("src/p.rs", "")
+        .file("src/p/m.rs", "")
+        .file(
+            "src/p/m/k.rs",
+            "pub fn go_k() {\n    super::q::zz::w();\n}\n",
+        )
+        .file("src/p/q.rs", "use crate::zz;\n")
+        .file("src/zz.rs", "pub fn w() {}\n")
+        .write("src/p/m.rs", "use crate::p::*;\n")
+        .no_edge_before("function go_k", "calls", "function w @src/zz.rs")
+        .no_edge_after("function go_k", "calls", "function w @src/zz.rs")
+}
+
+/// And as it loses it.
+pub fn rust_path_from_a_child_through_a_siblings_private_module_use_links_nothing_as_a_crate_glob_goes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "")
+        .file("src/p.rs", "")
+        .file("src/p/m.rs", "use crate::p::*;\n")
+        .file(
+            "src/p/m/k.rs",
+            "pub fn go_k() {\n    super::q::zz::w();\n}\n",
+        )
+        .file("src/p/q.rs", "use crate::zz;\n")
+        .file("src/zz.rs", "pub fn w() {}\n")
+        .write("src/p/m.rs", "")
+        .no_edge_before("function go_k", "calls", "function w @src/zz.rs")
+        .no_edge_after("function go_k", "calls", "function w @src/zz.rs")
 }

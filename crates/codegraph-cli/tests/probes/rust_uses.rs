@@ -3828,3 +3828,83 @@ fn a_crate_wide_pub_reaches_no_other_crate_through_a_glob() {
         graph.report()
     );
 }
+
+/// `src/m.rs` imports from `src/a.rs` as `imports` says; `src/m/child.rs`,
+/// inside `m`, and `src/r.rs`, outside it, each call `x`, `y` and
+/// `zz::w` through `m`, and `r` binds `crate::m::x` by a `use` of its own.
+fn import_privacy_project(imports: &str) -> Indexed {
+    index(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        ("src/lib.rs", "pub mod a;\npub mod m;\npub mod r;\n"),
+        (
+            "src/a.rs",
+            "pub fn x() {}\npub mod zz {\n    pub fn w() {}\n}\n",
+        ),
+        ("src/m.rs", &format!("{imports}pub mod child;\n")),
+        (
+            "src/m/child.rs",
+            "pub fn inside() {\n    super::x();\n    super::y();\n    super::zz::w();\n    \
+             crate::m::x();\n}\n",
+        ),
+        (
+            "src/r.rs",
+            "use crate::m::x as mx;\n\npub fn outside() {\n    crate::m::x();\n    crate::m::y();\n    \
+             crate::m::zz::w();\n    mx();\n}\n",
+        ),
+    ])
+}
+
+/// What `inside` and `outside` call, each once.
+fn import_privacy_calls(imports: &str) -> (Vec<String>, Vec<String>) {
+    let project = import_privacy_project(imports);
+    let graph = project.graph();
+    let mut inside = calls(graph, "src/m/child.rs", "inside");
+    inside.dedup();
+    let mut outside = calls(graph, "src/r.rs", "outside");
+    outside.dedup();
+    (inside, outside)
+}
+
+/// A `use`, a rename and a glob with no `pub` are `m`'s own, as Rust
+/// keeps a private import to its module and the modules inside it: a path
+/// from `m`'s child reads them, one from outside `m` none — neither its
+/// last segment, a step through a module the `use` binds, nor a `use` of
+/// its own through `m`.
+#[test]
+fn a_path_from_outside_a_module_reads_none_of_its_private_imports() {
+    let x = "function x src/a.rs:1";
+    let w = "function zz::w src/a.rs:3";
+    for (imports, inside) in [
+        ("use crate::a::x;\n", vec![x]),
+        ("use crate::a::x as y;\n", vec![x]),
+        ("use crate::a::zz;\n", vec![w]),
+        ("use crate::a::*;\n", vec![x, w]),
+        ("use crate::a::{x, zz};\n", vec![x, w]),
+    ] {
+        let (found_inside, found_outside) = import_privacy_calls(imports);
+        assert_eq!(
+            (found_inside, found_outside),
+            (strings(&inside), Vec::<String>::new()),
+            "{imports}{}",
+            import_privacy_project(imports).graph().report()
+        );
+    }
+}
+
+/// A `pub(self)` glob is read as a `pub` one is: a step from outside `m`
+/// through the module it brings in walks on.
+#[test]
+fn a_pub_self_glob_brings_a_module_in_for_a_step_from_outside() {
+    let (_, outside) = import_privacy_calls("pub(self) use crate::a::*;\n");
+    assert_eq!(
+        outside,
+        strings(&["function x src/a.rs:1", "function zz::w src/a.rs:3"]),
+        "{}",
+        import_privacy_project("pub(self) use crate::a::*;\n")
+            .graph()
+            .report()
+    );
+}
