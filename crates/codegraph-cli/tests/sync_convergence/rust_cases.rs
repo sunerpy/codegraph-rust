@@ -9887,3 +9887,133 @@ pub fn rust_path_inside_a_brought_module_through_its_private_module_use_converge
         .edge_before("function go_r", "calls", "function w @src/zz.rs")
         .no_edge_after("function go_r", "calls", "function w @src/zz.rs")
 }
+
+// A path written inside a module that a `use` or a glob reaches walks on
+// through a `use` with no `pub` of that module or of one around it: the
+// sync follows it for the readers inside.
+
+/// `src/p/m.rs` gains `use crate::*;`, which brings `p` in; `p` holds `use
+/// crate::zz as z2;`, and `src/p/m/k.rs`, inside `p` and `m`, calls
+/// `super::p::z2::w()`.
+pub fn rust_path_inside_a_brought_ancestor_through_its_private_module_use_converges_as_a_glob_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/f.rs", "pub fn w() {}\n")
+        .file("src/lib.rs", "pub mod f;\npub mod p;\npub mod zz;\n")
+        .file("src/p.rs", "pub mod m;\nuse crate::zz as z2;\n")
+        .file("src/p/m.rs", "pub mod k;\n")
+        .file(
+            "src/p/m/k.rs",
+            "pub fn go_k() {\n    super::p::z2::w();\n}\n",
+        )
+        .file("src/zz.rs", "pub fn w() {}\n")
+        .write("src/p/m.rs", "pub mod k;\nuse crate::*;\n")
+        .no_edge_before("function go_k", "calls", "function w @src/zz.rs")
+        .edge_after("function go_k", "calls", "function w @src/zz.rs")
+}
+
+/// And as it loses it.
+pub fn rust_path_inside_a_brought_ancestor_through_its_private_module_use_converges_as_a_glob_goes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/f.rs", "pub fn w() {}\n")
+        .file("src/lib.rs", "pub mod f;\npub mod p;\npub mod zz;\n")
+        .file("src/p.rs", "pub mod m;\nuse crate::zz as z2;\n")
+        .file("src/p/m.rs", "pub mod k;\nuse crate::*;\n")
+        .file(
+            "src/p/m/k.rs",
+            "pub fn go_k() {\n    super::p::z2::w();\n}\n",
+        )
+        .file("src/zz.rs", "pub fn w() {}\n")
+        .write("src/p/m.rs", "pub mod k;\n")
+        .edge_before("function go_k", "calls", "function w @src/zz.rs")
+        .no_edge_after("function go_k", "calls", "function w @src/zz.rs")
+}
+
+/// `src/p/q/r.rs` gains `use crate::p::q as qq;`, which binds the module
+/// `q` it is inside; `q` holds `use crate::zz;`, and `src/p/q/r/t.rs`,
+/// inside `r` and `q`, calls `super::qq::zz::w()`.
+pub fn rust_path_through_a_use_binding_an_ancestor_converges_as_the_use_comes() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/f.rs", "pub fn w() {}\n")
+        .file("src/lib.rs", "pub mod f;\npub mod p;\npub mod zz;\n")
+        .file("src/p.rs", "pub mod q;\n")
+        .file("src/p/q.rs", "use crate::zz;\npub mod r;\n")
+        .file("src/p/q/r.rs", "pub mod t;\n")
+        .file(
+            "src/p/q/r/t.rs",
+            "pub fn go_t() {\n    super::qq::zz::w();\n}\n",
+        )
+        .file("src/zz.rs", "pub fn w() {}\n")
+        .write("src/p/q/r.rs", "pub mod t;\nuse crate::p::q as qq;\n")
+        .no_edge_before("function go_t", "calls", "function w @src/zz.rs")
+        .edge_after("function go_t", "calls", "function w @src/zz.rs")
+}
+
+/// And as it loses it.
+pub fn rust_path_through_a_use_binding_an_ancestor_converges_as_the_use_goes() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/f.rs", "pub fn w() {}\n")
+        .file("src/lib.rs", "pub mod f;\npub mod p;\npub mod zz;\n")
+        .file("src/p.rs", "pub mod q;\n")
+        .file("src/p/q.rs", "use crate::zz;\npub mod r;\n")
+        .file("src/p/q/r.rs", "pub mod t;\nuse crate::p::q as qq;\n")
+        .file(
+            "src/p/q/r/t.rs",
+            "pub fn go_t() {\n    super::qq::zz::w();\n}\n",
+        )
+        .file("src/zz.rs", "pub fn w() {}\n")
+        .write("src/p/q/r.rs", "pub mod t;\n")
+        .edge_before("function go_t", "calls", "function w @src/zz.rs")
+        .no_edge_after("function go_t", "calls", "function w @src/zz.rs")
+}
+
+/// `src/p/q/r.rs` gains `pub use crate::p::q as qq;`; `q` holds `use
+/// crate::zz;`, and `src/p/q/s.rs`, inside `q` though not `r`, calls
+/// `crate::p::q::r::qq::zz::w()`.
+pub fn rust_path_inside_a_module_a_pub_use_binds_converges_as_the_use_comes() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/f.rs", "pub fn w() {}\n")
+        .file("src/lib.rs", "pub mod f;\npub mod p;\npub mod zz;\n")
+        .file("src/p.rs", "pub mod q;\n")
+        .file("src/p/q.rs", "use crate::zz;\npub mod r;\npub mod s;\n")
+        .file("src/p/q/r.rs", "pub fn keep() {}\n")
+        .file(
+            "src/p/q/s.rs",
+            "pub fn go_s() {\n    crate::p::q::r::qq::zz::w();\n}\n",
+        )
+        .file("src/zz.rs", "pub fn w() {}\n")
+        .write(
+            "src/p/q/r.rs",
+            "pub fn keep() {}\npub use crate::p::q as qq;\n",
+        )
+        .no_edge_before("function go_s", "calls", "function w @src/zz.rs")
+        .edge_after("function go_s", "calls", "function w @src/zz.rs")
+}
+
+/// And as it loses it.
+pub fn rust_path_inside_a_module_a_pub_use_binds_converges_as_the_use_goes() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/f.rs", "pub fn w() {}\n")
+        .file("src/lib.rs", "pub mod f;\npub mod p;\npub mod zz;\n")
+        .file("src/p.rs", "pub mod q;\n")
+        .file("src/p/q.rs", "use crate::zz;\npub mod r;\npub mod s;\n")
+        .file(
+            "src/p/q/r.rs",
+            "pub fn keep() {}\npub use crate::p::q as qq;\n",
+        )
+        .file(
+            "src/p/q/s.rs",
+            "pub fn go_s() {\n    crate::p::q::r::qq::zz::w();\n}\n",
+        )
+        .file("src/zz.rs", "pub fn w() {}\n")
+        .write("src/p/q/r.rs", "pub fn keep() {}\n")
+        .edge_before("function go_s", "calls", "function w @src/zz.rs")
+        .no_edge_after("function go_s", "calls", "function w @src/zz.rs")
+}
