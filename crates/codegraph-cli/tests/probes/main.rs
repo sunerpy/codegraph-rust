@@ -46969,15 +46969,18 @@ mod explore_spine {
     //! on upstream's `shrinkCluster` member rule (KNOWN_DIFFS). The fixture
     //! tree `tests/fixtures/explore_tail_render_ts/` is upstream's
     //! `__tests__/fixtures/tail-render-ts` without its README, byte for byte.
+    //! `explore-queried-oversize-symbol` (#2486) is ported from upstream at
+    //! `461a5d87`, its fixtures written out the same way.
     //! Upstream reads
     //! its CG-4 diagnostic sidecar for a file's render mode and clipping; Rust
     //! has none, so these read the section itself: a clustered section is one
     //! that sends fewer lines than the file has, a clipped one ends with the
     //! `... (gap) ...` marker.
     use std::collections::BTreeSet;
+    use std::ffi::OsStr;
     use std::path::Path;
 
-    use super::support::{Indexed, Project, codegraph};
+    use super::support::{Indexed, Project, codegraph, codegraph_env};
 
     /// The hard ceiling of the response (upstream `hardCeiling`).
     const HARD_CEILING: usize = 25_000;
@@ -47776,6 +47779,288 @@ mod explore_spine {
             Vec::<String>::new(),
             "{text}"
         );
+    }
+
+    // --- explore-queried-oversize-symbol (#2486) ---------------------------
+    //
+    // A symbol the query asks for renders even when it is too long for its
+    // file's share of the answer, and the block says where a window cut it.
+    // Upstream's cases at `461a5d87`, one test each, on its three fixtures.
+
+    const STATEMENTS: usize = 200;
+    const BUILD_REPORT_DEF: &str = "def build_report(output_path: str = 'reports/report.pdf'):";
+    /// Upstream's inline cap for one response.
+    const INLINE_CAP: usize = 25_000;
+
+    /// The issue's own reproducer, line for line: one 200-statement function
+    /// and, after it, the one line that calls it.
+    fn report_source() -> String {
+        let mut lines = vec![
+            "\"\"\"Generate the phase-1 validation report as PDF.\"\"\"".to_string(),
+            "from reportlab.platypus import SimpleDocTemplate".to_string(),
+            String::new(),
+            String::new(),
+            BUILD_REPORT_DEF.to_string(),
+            "    \"\"\"Build the phase-1 validation report as a PDF.\"\"\"".to_string(),
+            "    doc = SimpleDocTemplate(output_path)".to_string(),
+            "    story = []".to_string(),
+        ];
+        lines.extend((0..STATEMENTS).map(|i| {
+            format!("    story.append(Paragraph(f'section {i} of the report', styles['BodyText']))")
+        }));
+        lines.extend(
+            [
+                "    doc.build(story)",
+                "    return output_path",
+                "",
+                "",
+                "if __name__ == '__main__':",
+                "    path = build_report()",
+                "    print(path)",
+                "",
+            ]
+            .map(String::from),
+        );
+        lines.join("\n")
+    }
+
+    /// The long function, then a 27-line function the search matches only
+    /// through its docstring: not a fragment, so only rank decides which of
+    /// the two the cluster keeps.
+    fn publish_source() -> String {
+        let mut lines = vec![
+            "\"\"\"Report generation.\"\"\"".to_string(),
+            String::new(),
+            String::new(),
+            BUILD_REPORT_DEF.to_string(),
+            "    \"\"\"Build the phase-1 validation report as a PDF.\"\"\"".to_string(),
+            "    story = []".to_string(),
+        ];
+        lines.extend((0..260).map(|i| {
+            format!(
+                "    story.append(Paragraph(f'section {i} of the report body', styles['BodyText']))"
+            )
+        }));
+        lines.extend(
+            [
+                "    return output_path",
+                "",
+                "",
+                "def publish():",
+                "    \"\"\"Run build_report and copy the result where readers find it.\"\"\"",
+                "    target = build_report()",
+            ]
+            .map(String::from),
+        );
+        lines.extend(
+            (0..24).map(|i| {
+                format!("    print('publishing step {i} of the release checklist', target)")
+            }),
+        );
+        lines.extend(["    return target", ""].map(String::from));
+        lines.join("\n")
+    }
+
+    /// A constant the query can name, right above a long function that has
+    /// nothing to do with it.
+    fn limits_source() -> String {
+        let mut lines = vec![
+            "\"\"\"Limits for the report.\"\"\"".to_string(),
+            String::new(),
+            "MAX_SECTIONS = 5".to_string(),
+            String::new(),
+            "def render_everything(doc):".to_string(),
+        ];
+        lines.extend((0..STATEMENTS).map(|i| {
+            format!(
+                "    doc.write(f'unrelated statement number {i} of the long neighbour function')"
+            )
+        }));
+        lines.extend(["    return doc", ""].map(String::from));
+        lines.join("\n")
+    }
+
+    fn report_project() -> Indexed {
+        Project::new()
+            .file("report_gen.py", &report_source())
+            .index()
+    }
+
+    /// The `<n>\t<line>` form explore renders a source line in.
+    fn rendered_at(n: usize, line: &str) -> String {
+        format!("{n}\t{line}")
+    }
+
+    /// The `(from, to, follow-up query)` of the first cut note for `name` in
+    /// `text`: `… lines X-Y of `name` elided — codegraph_explore `F` returns
+    /// them`.
+    fn cut_note(text: &str, name: &str) -> Option<(usize, usize, String)> {
+        let head = "… lines ";
+        let mut rest = text;
+        while let Some(at) = rest.find(head) {
+            let after = &rest[at + head.len()..];
+            rest = after;
+            let Some((range, tail)) = after.split_once(' ') else {
+                continue;
+            };
+            let Some((from, to)) = range.split_once('-') else {
+                continue;
+            };
+            let (Ok(from), Ok(to)) = (from.parse::<usize>(), to.parse::<usize>()) else {
+                continue;
+            };
+            let Some(tail) =
+                tail.strip_prefix(&format!("of `{name}` elided — codegraph_explore `"))
+            else {
+                continue;
+            };
+            let Some((query, tail)) = tail.split_once('`') else {
+                continue;
+            };
+            if !tail.starts_with(" returns them") {
+                continue;
+            }
+            return Some((from, to, query.to_string()));
+        }
+        None
+    }
+
+    #[test]
+    fn oversize_queried_fixture_shape() {
+        let project = report_project();
+        assert_eq!(
+            span_of(&project, "report_gen.py", "build_report"),
+            (5, STATEMENTS as i64 + 10)
+        );
+        assert!(report_source().len() > 13_000);
+        // The search matches the variable through its signature,
+        // `= build_report()`.
+        let (start, end) = span_of(&project, "report_gen.py", "path");
+        assert_eq!(start, end);
+        assert!(start - (STATEMENTS as i64 + 10) < 7);
+    }
+
+    #[test]
+    fn oversize_queried_renders_the_definition_and_its_head_not_the_tail() {
+        let project = report_project();
+        let text = explore(project.root(), "build_report");
+        assert!(text.contains(&rendered_at(5, BUILD_REPORT_DEF)), "{text}");
+        assert!(text.contains("section 0 of the report'"), "{text}");
+        assert!(text.len() <= 19_500, "{} chars", text.len());
+    }
+
+    #[test]
+    fn oversize_queried_says_where_the_body_was_cut_and_how_to_get_the_rest() {
+        let project = report_project();
+        let text = explore(project.root(), "build_report");
+        let tail = &text[text.len().saturating_sub(1500)..];
+        let (from, to, follow_up) =
+            cut_note(&text, "build_report").unwrap_or_else(|| panic!("no cut note in:\n{tail}"));
+        assert_eq!(to, STATEMENTS + 10, "{tail}");
+        assert_eq!(follow_up, format!("report_gen.py:{from}-{to}"), "{tail}");
+        // The note sits right after the last line shown.
+        assert!(text.contains(&format!("{}\t", from - 1)), "{tail}");
+        assert!(!text.contains(&format!("\n{from}\t")), "{tail}");
+        assert!(text.len() <= INLINE_CAP, "{} chars", text.len());
+        let rest = explore(project.root(), &follow_up);
+        assert!(
+            rest.contains(&rendered_at(
+                from,
+                &format!(
+                    "    story.append(Paragraph(f'section {} of the report', styles['BodyText']))",
+                    from - 9
+                )
+            )),
+            "{rest}"
+        );
+        assert!(
+            rest.contains(&rendered_at(STATEMENTS + 10, "    return output_path")),
+            "{rest}"
+        );
+    }
+
+    /// Upstream asserts `codegraph_node` goes unnamed because its default
+    /// surface does not list it. Rust's does (explore, node, search,
+    /// callers), so the same promise reads: every tool the answer names is
+    /// one the default surface lists.
+    #[test]
+    fn oversize_queried_names_no_follow_up_tool_the_default_surface_does_not_list() {
+        let project = report_project();
+        let text = explore(project.root(), "build_report");
+        assert!(
+            text.contains("Some file sections were trimmed for size"),
+            "{text}"
+        );
+        let listed = ["explore", "node", "search", "callers"];
+        let mut rest = text.as_str();
+        while let Some(at) = rest.find("codegraph_") {
+            let name: String = rest[at + "codegraph_".len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_lowercase() || *c == '_')
+                .collect();
+            assert!(
+                listed.contains(&name.as_str()),
+                "names `codegraph_{name}`, not on the default surface\n{text}"
+            );
+            rest = &rest[at + 1..];
+        }
+    }
+
+    #[test]
+    fn oversize_queried_a_file_asked_for_by_path_renders_from_its_first_definition() {
+        let project = report_project();
+        let text = explore(project.root(), "report_gen.py");
+        assert!(text.contains(&rendered_at(5, BUILD_REPORT_DEF)), "{text}");
+        assert!(text.contains("section 0 of the report'"), "{text}");
+        assert!(
+            text.contains("of `build_report` elided — codegraph_explore `report_gen.py:"),
+            "{}",
+            &text[text.len().saturating_sub(1500)..]
+        );
+        assert!(text.len() <= 19_500, "{} chars", text.len());
+    }
+
+    #[test]
+    fn oversize_queried_a_query_naming_the_one_liner_too_still_renders_the_function() {
+        let project = report_project();
+        let text = explore(project.root(), "build_report path");
+        assert!(text.contains(&rendered_at(5, BUILD_REPORT_DEF)), "{text}");
+        assert!(text.contains("section 0 of the report'"), "{text}");
+    }
+
+    #[test]
+    fn oversize_queried_still_names_codegraph_node_when_the_tool_is_served() {
+        let project = report_project();
+        let output = codegraph_env(
+            project.root(),
+            ["explore", "build_report", "-p", "."],
+            &[("CODEGRAPH_MCP_TOOLS", OsStr::new("explore,node"))],
+        );
+        let text = String::from_utf8(output.stdout).expect("explore prints UTF-8");
+        assert!(text.contains("(or `codegraph_node`)"), "{text}");
+    }
+
+    #[test]
+    fn oversize_queried_a_named_name_outranks_a_search_hit_of_the_same_importance() {
+        let project = Project::new()
+            .file("report_gen.py", &publish_source())
+            .index();
+        let text = explore(project.root(), "build_report");
+        assert!(text.contains(&rendered_at(4, BUILD_REPORT_DEF)), "{text}");
+        assert!(text.contains("section 0 of the report body'"), "{text}");
+        assert!(
+            text.contains("of `build_report` elided — codegraph_explore `report_gen.py:"),
+            "{}",
+            &text[text.len().saturating_sub(1500)..]
+        );
+    }
+
+    #[test]
+    fn oversize_queried_a_one_line_constant_renders_without_the_long_function_beside_it() {
+        let project = Project::new().file("limits.py", &limits_source()).index();
+        let text = explore(project.root(), "MAX_SECTIONS");
+        assert!(text.contains(&rendered_at(3, "MAX_SECTIONS = 5")), "{text}");
+        assert!(!text.contains("unrelated statement number 100"), "{text}");
     }
 }
 

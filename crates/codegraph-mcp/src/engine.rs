@@ -17973,6 +17973,85 @@ mod tests {
         );
     }
 
+    /// An exact cluster in a 300-line file: `first` over lines 1-60, the
+    /// exact one-liner method `title` at 63-64, and `second` over 67-106, all
+    /// one cluster. The room holds the exact method beside one of the two
+    /// long members but not beside both.
+    fn member_order_fixture() -> (Vec<String>, Node, Node, Node) {
+        let file = "src/report.ts";
+        let lines = w725c_lines(300, 55);
+        let first = node("buildReport", file, 1, 60, NodeKind::Function);
+        let title = node("title", file, 63, 64, NodeKind::Method);
+        let second = node("path", file, 67, 106, NodeKind::Function);
+        (lines, first, title, second)
+    }
+
+    /// #2486 rule 1: among members of one importance, the definition the
+    /// query named goes ahead of a search hit it only matched, before the
+    /// shorter span wins (upstream `byImportance`, v1.6.4 `tools.ts`
+    /// 7207-7213). Both are entry points here; the shorter `path` used to take
+    /// the room beside the exact method and price out `buildReport`.
+    #[test]
+    fn an_exact_cluster_keeps_a_named_member_before_a_shorter_search_hit() {
+        let engine = test_engine();
+        let (owned, named, title, hit) = member_order_fixture();
+        let file_lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let mut sg = subgraph_with(
+            vec![named.clone(), title.clone(), hit.clone()],
+            vec![hit.id.clone(), named.id.clone()],
+        );
+        sg.exact_ids.push(title.id.clone());
+        sg.named_seed_ids.push(named.id.clone());
+        let budget = crate::explore_budget::get_explore_output_budget(3);
+        let section = engine
+            .render_explore_file(
+                &sg,
+                "src/report.ts",
+                &file_lines,
+                "typescript",
+                &render_ctx(&budget, &[]),
+            )
+            .section;
+        assert!(w725c_rendered(&section, 63), "{section}");
+        assert!(
+            (1..=60).all(|line| w725c_rendered(&section, line)),
+            "the named member renders whole\n{section}"
+        );
+    }
+
+    /// The order's spine key (upstream `byImportance`): a member on the
+    /// Flow's spine goes ahead of a more important one off it, so the exact
+    /// cluster's room beside its target goes to the call path.
+    #[test]
+    fn an_exact_cluster_keeps_a_spine_member_before_a_more_important_one() {
+        let engine = test_engine();
+        let (owned, spine, title, hit) = member_order_fixture();
+        let file_lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let mut sg = subgraph_with(
+            vec![spine.clone(), title.clone(), hit.clone()],
+            vec![hit.id.clone()],
+        );
+        sg.exact_ids.push(title.id.clone());
+        let flow = FlowSection {
+            path_node_ids: [spine.id.clone()].into_iter().collect(),
+            path_files: ["src/report.ts".to_string()].into_iter().collect(),
+            ..FlowSection::default()
+        };
+        let budget = crate::explore_budget::get_explore_output_budget(3);
+        let ctx = RenderCtx {
+            flow: &flow,
+            ..render_ctx(&budget, &[])
+        };
+        let section = engine
+            .render_explore_file(&sg, "src/report.ts", &file_lines, "typescript", &ctx)
+            .section;
+        assert!(w725c_rendered(&section, 63), "{section}");
+        assert!(
+            (1..=60).all(|line| w725c_rendered(&section, line)),
+            "the spine member renders whole\n{section}"
+        );
+    }
+
     // === W7-25d: the per-symbol view =========================================
 
     /// `class {class} implements Interceptor` in `file` with `methods`
