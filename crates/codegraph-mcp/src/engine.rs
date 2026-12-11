@@ -49,7 +49,8 @@ use crate::outside_root::{
 };
 use crate::protocol::ToolResult;
 use crate::query_paths::{
-    QueryLineAnchor, extract_query_paths_with_probes, query_might_contain_paths,
+    PathTable, QueryLineAnchor, extract_query_paths_with_probes, query_might_contain_paths,
+    query_reads_back,
 };
 
 /// Default caller/callee recursion depth for callers/callees tools. The upstream
@@ -191,6 +192,11 @@ pub struct CodeGraphEngine {
     /// seeds look up the same qualified tokens, and on a large index each
     /// lookup can scan every node. `execute` clears it before every tool call.
     symbol_memo: RefCell<HashMap<String, AllSymbols>>,
+    /// The file table an explore call reads a cut note's follow-up against
+    /// ([`Self::cut_note_reads_back`]): the one its own query's paths were
+    /// read against, or else the store's, read when the first note is about
+    /// to be written. `handle_explore` clears it before it starts.
+    note_paths: RefCell<Option<PathTable>>,
 }
 
 impl CodeGraphEngine {
@@ -237,6 +243,7 @@ impl CodeGraphEngine {
             source_citations: RefCell::new(HashSet::new()),
             answer_files: RefCell::new(BTreeSet::new()),
             symbol_memo: RefCell::new(HashMap::new()),
+            note_paths: RefCell::new(None),
         })
     }
 
@@ -1396,6 +1403,7 @@ impl CodeGraphEngine {
     /// sibling renders symbol by symbol ([`Self::render_per_symbol`]). The
     /// differences of mechanism are in KNOWN_DIFFS.md.
     fn handle_explore(&self, args: &Value) -> anyhow::Result<ToolResult> {
+        *self.note_paths.borrow_mut() = None;
         let query = match require_string(args, "query") {
             Ok(q) => q,
             Err(msg) => return Ok(ToolResult::error(msg)),
@@ -1419,23 +1427,27 @@ impl CodeGraphEngine {
             .clamp(1, 20);
 
         let path_extraction = if query_might_contain_paths(&query) {
-            let indexed_paths = self
-                .store
-                .all_files()?
-                .into_iter()
-                .map(|file| file.path)
-                .collect::<Vec<_>>();
-            extract_query_paths_with_probes(
+            let table = PathTable::new(
+                self.store
+                    .all_files()?
+                    .into_iter()
+                    .map(|file| file.path)
+                    .collect(),
+            );
+            let extraction = extract_query_paths_with_probes(
                 &query,
-                &indexed_paths,
+                &table,
                 max_files.min(8),
                 Some(&|relative| project_regular_file_exists(&self.project_root, relative)),
                 Some(&|symbol| self.files_defining_symbol(symbol)),
-            )
+            );
+            // A cut note's follow-up is read against the same table.
+            *self.note_paths.borrow_mut() = Some(table);
+            extraction
         } else {
             extract_query_paths_with_probes(
                 &query,
-                &[],
+                &PathTable::default(),
                 max_files.min(8),
                 Some(&|relative| project_regular_file_exists(&self.project_root, relative)),
                 None,
@@ -2278,6 +2290,34 @@ impl CodeGraphEngine {
         diagnostics
     }
 
+    /// Whether explore reads the follow-up a note on lines `from..=to` of
+    /// `file_path` names back as exactly that file and those lines
+    /// ([`query_reads_back`]), against this call's file table. A path explore
+    /// cannot read back that way (one a case-only twin answers, a root path
+    /// under four characters, one whose opening quote a query strips beside
+    /// another file of its basename, or one holding whitespace text output
+    /// writes as it is) gets no note; its hole keeps the bare gap marker. A
+    /// table the store cannot list is empty, so no note is written.
+    fn cut_note_reads_back(
+        &self,
+        file_path: &str,
+        from: usize,
+        to: usize,
+        budget: &ExploreOutputBudget,
+    ) -> bool {
+        let mut cell = self.note_paths.borrow_mut();
+        let table =
+            cell.get_or_insert_with(|| PathTable::new(self.store.file_paths().unwrap_or_default()));
+        query_reads_back(
+            &cut_note_query(file_path, from, to),
+            table,
+            follow_up_max_pins(budget),
+            file_path,
+            from,
+            to,
+        )
+    }
+
     /// Upstream's per-symbol view (`tools.ts` b635dd46 6039-6288), for a file
     /// that is one of many interchangeable implementations or that the spine
     /// runs through among off-path named methods: the methods the question is
@@ -2519,7 +2559,7 @@ impl CodeGraphEngine {
                     let hole_end = windows.get(k + 1).map_or(end + 1, |next| next.0 + 1) - 1;
                     let mut text = number_source_lines_at(&file_lines[lo..hi], lo + 1);
                     if hole_end > hi {
-                        if query_can_name_path(file_path) {
+                        if self.cut_note_reads_back(file_path, hi + 1, hole_end, ctx.budget) {
                             text.push_str(&elided_body_note(file_path, &n.name, hi + 1, hole_end));
                         } else {
                             text.push_str("\n\n... (gap) ...");
@@ -3401,10 +3441,19 @@ impl CodeGraphEngine {
                         definitions: &cluster.definitions,
                         focus,
                     };
+                    let reads_back = |from: usize, to: usize| {
+                        self.cut_note_reads_back(file_path, from, to, ctx.budget)
+                    };
                     parts.extend(
-                        note_cut_windows(file_lines, file_path, &rendered.windows, &cut)
-                            .into_iter()
-                            .map(|(lo, hi, note)| (lo + 1, hi, render_range(lo, hi) + &note)),
+                        note_cut_windows(
+                            file_lines,
+                            file_path,
+                            &rendered.windows,
+                            &cut,
+                            &reads_back,
+                        )
+                        .into_iter()
+                        .map(|(lo, hi, note)| (lo + 1, hi, render_range(lo, hi) + &note)),
                     );
                 }
                 None => parts.extend(
@@ -5842,17 +5891,21 @@ fn window_to_ceiling(
 /// (upstream `elidedBodyNote`, #2486).
 fn elided_body_note(file_path: &str, name: &str, from: usize, to: usize) -> String {
     format!(
-        "\n… lines {from}-{to} of `{name}` elided — codegraph_explore `{}:{from}-{to}` returns them",
-        escape_name(file_path)
+        "\n… lines {from}-{to} of `{name}` elided — codegraph_explore `{}` returns them",
+        cut_note_query(file_path, from, to)
     )
 }
 
-/// Whether a query can name `file_path` for [`elided_body_note`]'s
-/// follow-up. explore splits a query on whitespace (`query_paths`), so a path
-/// holding any is never one of its words and the line range would return
-/// nothing; such a hole keeps its bare `... (gap) ...` marker instead.
-fn query_can_name_path(file_path: &str) -> bool {
-    !file_path.chars().any(char::is_whitespace)
+/// The follow-up [`elided_body_note`] names: the path as text output writes
+/// it, then the line range.
+fn cut_note_query(file_path: &str, from: usize, to: usize) -> String {
+    format!("{}:{from}-{to}", escape_name(file_path))
+}
+
+/// What a follow-up explore call pins at most: its `maxFiles` default, as
+/// `handle_explore` caps it for path pins.
+fn follow_up_max_pins(budget: &ExploreOutputBudget) -> usize {
+    budget.default_max_files.clamp(1, 20).min(8)
 }
 
 /// What [`note_cut_windows`] needs of the cluster a ceiling window cut.
@@ -5879,20 +5932,16 @@ struct CeilingCut<'a> {
 /// focus line, a line of the window's first [`MIN_WINDOW_LINES`], or a line
 /// of a member the window shows whole. So a note costs a line or two of the
 /// body it is cut from and nothing anywhere else; a window that cannot pay
-/// goes out as it was, without a note. So does every window of a file whose
-/// path no query can name ([`query_can_name_path`]).
+/// goes out as it was, without a note. So does one whose note's follow-up
+/// `reads_back(from, to)` says explore would not read back as this file and
+/// those lines ([`CodeGraphEngine::cut_note_reads_back`]).
 fn note_cut_windows(
     file_lines: &[&str],
     file_path: &str,
     windows: &[(usize, usize)],
     cut: &CeilingCut<'_>,
+    reads_back: &dyn Fn(usize, usize) -> bool,
 ) -> Vec<(usize, usize, String)> {
-    if !query_can_name_path(file_path) {
-        return windows
-            .iter()
-            .map(|&(lo, hi)| (lo, hi, String::new()))
-            .collect();
-    }
     windows
         .iter()
         .enumerate()
@@ -5931,6 +5980,11 @@ fn note_cut_windows(
                     String::new()
                 };
                 if cost + note.len() <= original {
+                    // Whether the follow-up reads back turns on the path, not
+                    // on where the window ends, so asking once is enough.
+                    if !note.is_empty() && !reads_back(end + 1, hole_end) {
+                        return unchanged;
+                    }
                     return (lo, end, note);
                 }
                 // Give up line `end`: its number, tab, text and separator.
@@ -8167,6 +8221,7 @@ mod tests {
                 source_citations: RefCell::new(HashSet::new()),
                 answer_files: RefCell::new(BTreeSet::new()),
                 symbol_memo: RefCell::new(HashMap::new()),
+                note_paths: RefCell::new(None),
             }),
             root: base,
         }
@@ -18296,12 +18351,29 @@ mod tests {
         }
     }
 
+    /// [`note_cut_windows`] for `path` in a project whose indexed files are
+    /// `paths`, the follow-up read back as `handle_explore` reads it.
+    fn notes_among(
+        paths: &[&str],
+        file_lines: &[&str],
+        path: &str,
+        windows: &[(usize, usize)],
+        cut: &CeilingCut<'_>,
+    ) -> Vec<(usize, usize, String)> {
+        let table = PathTable::new(paths.iter().map(|p| (*p).to_string()).collect());
+        let reads_back = |from: usize, to: usize| {
+            query_reads_back(&cut_note_query(path, from, to), &table, 8, path, from, to)
+        };
+        note_cut_windows(file_lines, path, windows, cut, &reads_back)
+    }
+
     #[test]
     fn a_cut_note_names_the_lines_left_out_and_is_paid_by_the_window() {
         let owned = cut_lines();
         let file_lines: Vec<&str> = owned.iter().map(String::as_str).collect();
         let defs = vec![(5, 180, "build".to_string())];
-        let out = note_cut_windows(
+        let out = notes_among(
+            &["src/a.ts"],
             &file_lines,
             "src/a.ts",
             &[(0, 100)],
@@ -18327,7 +18399,8 @@ mod tests {
         let owned = cut_lines();
         let file_lines: Vec<&str> = owned.iter().map(String::as_str).collect();
         let defs = vec![(5, 190, "build".to_string())];
-        let out = note_cut_windows(
+        let out = notes_among(
+            &["src/a.ts"],
             &file_lines,
             "src/a.ts",
             &[(0, 100), (150, 193)],
@@ -18343,7 +18416,8 @@ mod tests {
         let file_lines: Vec<&str> = owned.iter().map(String::as_str).collect();
         // A spine method's definition can run past the cluster it sits in.
         let defs = vec![(5, 199, "build".to_string())];
-        let out = note_cut_windows(
+        let out = notes_among(
+            &["src/a.ts"],
             &file_lines,
             "src/a.ts",
             &[(0, 100)],
@@ -18360,7 +18434,8 @@ mod tests {
             (1, 190, "Report".to_string()),
             (20, 150, "build".to_string()),
         ];
-        let out = note_cut_windows(
+        let out = notes_among(
+            &["src/a.ts"],
             &file_lines,
             "src/a.ts",
             &[(0, 100)],
@@ -18375,7 +18450,8 @@ mod tests {
         let owned = cut_lines();
         let file_lines: Vec<&str> = owned.iter().map(String::as_str).collect();
         let defs = vec![(5, 180, "build".to_string())];
-        let out = note_cut_windows(
+        let out = notes_among(
+            &["src/a.ts"],
             &file_lines,
             "src/a.ts",
             &[(0, 100)],
@@ -18389,7 +18465,8 @@ mod tests {
         let owned = cut_lines();
         let file_lines: Vec<&str> = owned.iter().map(String::as_str).collect();
         let defs = vec![(5, 180, "build".to_string()), (60, 99, "step".to_string())];
-        let out = note_cut_windows(
+        let out = notes_among(
+            &["src/a.ts"],
             &file_lines,
             "src/a.ts",
             &[(0, 100)],
@@ -18403,7 +18480,8 @@ mod tests {
         let owned = cut_lines();
         let file_lines: Vec<&str> = owned.iter().map(String::as_str).collect();
         let defs = vec![(99, 180, "build".to_string())];
-        let out = note_cut_windows(
+        let out = notes_among(
+            &["src/a.ts"],
             &file_lines,
             "src/a.ts",
             &[(0, 100)],
@@ -18418,7 +18496,8 @@ mod tests {
         let file_lines: Vec<&str> = owned.iter().map(String::as_str).collect();
         let defs = vec![(1, 180, "build".to_string())];
         let short = MIN_WINDOW_LINES - 1;
-        let out = note_cut_windows(
+        let out = notes_among(
+            &["src/a.ts"],
             &file_lines,
             "src/a.ts",
             &[(0, short)],
@@ -18433,6 +18512,7 @@ mod tests {
     fn an_exact_body_cut_by_the_ceiling_says_where() {
         let engine = test_engine();
         let file = "src/run.ts";
+        put_file(&engine, &file_rec(file, Language::TypeScript, 1));
         let owned = w725c_lines(400, 55);
         let file_lines: Vec<&str> = owned.iter().map(String::as_str).collect();
         let run = node("runAll", file, 10, 300, NodeKind::Method);
@@ -18501,8 +18581,10 @@ mod tests {
     }
 
     /// explore splits a query on whitespace, so a note naming a path that
-    /// holds any would send the reader to a query that returns nothing: such
-    /// a window goes out as it was, as one that cannot pay for its note does.
+    /// text output writes with whitespace would send the reader to words
+    /// that are not that file: such a window goes out as it was, as one that
+    /// cannot pay for its note does. A tab or a line separator is written as
+    /// an escape, which reads back, so its window keeps the note.
     #[test]
     fn a_window_of_a_path_holding_whitespace_goes_out_without_a_note() {
         let owned = cut_lines();
@@ -18511,12 +18593,98 @@ mod tests {
         for path in [
             "my dir/a.ts",
             "src/a b.ts",
-            "src/a\tb.ts",
+            "src/a\u{00A0}b.ts",
             "src/a\u{3000}b.ts",
         ] {
-            let out = note_cut_windows(&file_lines, path, &[(0, 100)], &cut_of(190, &defs, &[]));
+            let out = notes_among(
+                &[path],
+                &file_lines,
+                path,
+                &[(0, 100)],
+                &cut_of(190, &defs, &[]),
+            );
             assert_eq!(out, vec![(0, 100, String::new())], "{path:?}");
         }
+        for (path, printed) in [
+            ("src/a\tb.ts", "src/a\\u{0009}b.ts"),
+            ("src/a\u{2028}b.ts", "src/a\\u{2028}b.ts"),
+        ] {
+            let out = notes_among(
+                &[path],
+                &file_lines,
+                path,
+                &[(0, 100)],
+                &cut_of(190, &defs, &[]),
+            );
+            let (_, hi, note) = &out[0];
+            assert!(*hi < 100, "{path:?}");
+            assert!(
+                note.ends_with(&format!(
+                    "codegraph_explore `{printed}:{}-180` returns them",
+                    hi + 1
+                )),
+                "{note}"
+            );
+        }
+    }
+
+    /// A note is written only where explore reads its follow-up back as this
+    /// file and these lines; a path some other file answers, or one no query
+    /// word can name, keeps its window as it was.
+    #[test]
+    fn a_window_whose_follow_up_explore_reads_as_another_file_goes_out_without_a_note() {
+        let owned = cut_lines();
+        let file_lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let defs = vec![(5, 180, "build".to_string())];
+        let noted = |paths: &[&str], path: &str| {
+            let out = notes_among(
+                paths,
+                &file_lines,
+                path,
+                &[(0, 100)],
+                &cut_of(190, &defs, &[]),
+            );
+            out[0] != (0, 100, String::new())
+        };
+        // Spelled alike but for case: the later path answers both spellings.
+        assert!(!noted(&["src/A.ts", "src/a.ts"], "src/A.ts"));
+        assert!(noted(&["src/A.ts", "src/a.ts"], "src/a.ts"));
+        // A root path under four characters is no query word explore reads.
+        assert!(!noted(&["a.c"], "a.c"));
+        assert!(noted(&["ab.c"], "ab.c"));
+        // An opening quote is stripped, so the rest of the path is matched
+        // as a suffix: alone it reads back, beside a namesake it pins both.
+        assert!(noted(&["'q/a.ts"], "'q/a.ts"));
+        assert!(!noted(&["'q/a.ts", "src/a.ts"], "'q/a.ts"));
+        // The last word of a path holding a space can name the file alone,
+        // but the words before it are left over, and the follow-up searches
+        // them too.
+        assert!(!noted(&["my dir/a.ts"], "my dir/a.ts"));
+    }
+
+    /// `runAll` (lines 10-300, an exact target on the Flow's spine) beside a
+    /// uniquely named `helper` in `file`: a god file, rendered symbol by
+    /// symbol, its `runAll` body windowed.
+    fn per_symbol_section(engine: &CodeGraphEngine, file: &str) -> String {
+        let owned = w725c_lines(400, 55);
+        let file_lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let budget = crate::explore_budget::get_explore_output_budget(3);
+        let run = node("runAll", file, 10, 300, NodeKind::Function);
+        let helper = node("helper", file, 320, 325, NodeKind::Function);
+        let mut sg = subgraph_with(vec![run.clone(), helper.clone()], vec![run.id.clone()]);
+        sg.exact_ids.push(run.id.clone());
+        let flow = FlowSection {
+            path_node_ids: [run.id.clone()].into_iter().collect(),
+            unique_named_node_ids: [helper.id].into_iter().collect(),
+            ..FlowSection::default()
+        };
+        let ctx = RenderCtx {
+            flow: &flow,
+            ..render_ctx(&budget, &[])
+        };
+        engine
+            .render_explore_file(&sg, file, &file_lines, "typescript", &ctx)
+            .section
     }
 
     /// The per-symbol view windows a body too long for its file and names
@@ -18525,40 +18693,41 @@ mod tests {
     #[test]
     fn a_per_symbol_window_names_no_query_for_a_path_holding_whitespace() {
         let engine = test_engine();
-        let owned = w725c_lines(400, 55);
-        let file_lines: Vec<&str> = owned.iter().map(String::as_str).collect();
-        let budget = crate::explore_budget::get_explore_output_budget(3);
-        let render = |file: &str| {
-            let run = node("runAll", file, 10, 300, NodeKind::Function);
-            let helper = node("helper", file, 320, 325, NodeKind::Function);
-            let mut sg = subgraph_with(vec![run.clone(), helper.clone()], vec![run.id.clone()]);
-            sg.exact_ids.push(run.id.clone());
-            // On the Flow's spine, beside a uniquely named callable: a god
-            // file, rendered symbol by symbol.
-            let flow = FlowSection {
-                path_node_ids: [run.id.clone()].into_iter().collect(),
-                unique_named_node_ids: [helper.id].into_iter().collect(),
-                ..FlowSection::default()
-            };
-            let ctx = RenderCtx {
-                flow: &flow,
-                ..render_ctx(&budget, &[])
-            };
-            engine
-                .render_explore_file(&sg, file, &file_lines, "typescript", &ctx)
-                .section
-        };
-        let plain = render("src/run.ts");
+        for file in ["src/run.ts", "my dir/run all.ts"] {
+            put_file(&engine, &file_rec(file, Language::TypeScript, 2));
+        }
+        let plain = per_symbol_section(&engine, "src/run.ts");
         assert!(plain.contains("· focused"), "{plain}");
         assert!(
             plain.contains("-300 of `runAll` elided — codegraph_explore `src/run.ts:"),
             "{plain}"
         );
-        let spaced = render("my dir/run all.ts");
+        let spaced = per_symbol_section(&engine, "my dir/run all.ts");
         assert!(spaced.contains("· focused"), "{spaced}");
         assert!(w725c_rendered(&spaced, 10), "{spaced}");
         assert!(!spaced.contains("elided — codegraph_explore"), "{spaced}");
         assert!(spaced.contains("\n... (gap) ..."), "{spaced}");
+    }
+
+    /// The per-symbol view reads a note's follow-up back as the cluster
+    /// windows do: of two paths spelled alike but for case, the earlier one's
+    /// follow-up returns the other file, so its hole keeps a bare gap marker.
+    #[test]
+    fn a_per_symbol_window_names_no_query_explore_reads_as_another_file() {
+        let engine = test_engine();
+        for file in ["src/Run.ts", "src/run.ts"] {
+            put_file(&engine, &file_rec(file, Language::TypeScript, 2));
+        }
+        let earlier = per_symbol_section(&engine, "src/Run.ts");
+        assert!(earlier.contains("· focused"), "{earlier}");
+        assert!(w725c_rendered(&earlier, 10), "{earlier}");
+        assert!(!earlier.contains("elided — codegraph_explore"), "{earlier}");
+        assert!(earlier.contains("\n... (gap) ..."), "{earlier}");
+        let later = per_symbol_section(&engine, "src/run.ts");
+        assert!(
+            later.contains("-300 of `runAll` elided — codegraph_explore `src/run.ts:"),
+            "{later}"
+        );
     }
 
     // === W7-25d: the per-symbol view =========================================

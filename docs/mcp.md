@@ -539,9 +539,15 @@ line, one of the window's first 12 lines or a line of a definition the window
 shows whole, so the note never makes its window longer; the bytes it frees go to
 gap names and to the files rendered after it, within the same per-file ceiling.
 A window that cannot pay goes out without one; the `... (gap) ...` marker after
-it still says lines were left out. A file whose path holds whitespace gets no
-note either: explore splits a query on whitespace, so no query can name that
-path, and its windows go out as they were, with the bare marker.
+it still says lines were left out. Nor is a note written unless explore, sent
+its follow-up, would read it back as this file and exactly this line range, with
+no other word left over; such a window goes out as it was, with the bare marker.
+That leaves out the first in path order of two paths that differ only in case
+(the second answers both), a root path under four characters (no shorter query
+word is read as a path), a path opening with a quote or bracket explore strips
+when what is left also names another file, and a path holding whitespace that
+text output writes as it is, since explore splits a query there. A tab or a line
+separator is written as an escape, which reads back.
 
 **What explore gathers.** The entry points are the search's eight best matches
 among functions, methods, classes and the other declaration kinds, variables
@@ -658,9 +664,9 @@ its full body; do NOT Read)` when no body is kept, else with `· focused (the
 methods you named in full, the rest as signatures — codegraph_explore a
 signature by name for its body; do NOT Read)`. A windowed body names each hole
 with the same ``… lines X-Y of `name` elided`` note, or with a bare
-`... (gap) ...` in a file whose path holds whitespace, and signatures past a cap
-end in `… +N more (signatures elided)`. `CODEGRAPH_ADAPTIVE_EXPLORE=0` (or
-`false`) turns the view off.
+`... (gap) ...` where that note's follow-up would not read back, and signatures
+past a cap end in `… +N more (signatures elided)`. `CODEGRAPH_ADAPTIVE_EXPLORE=0`
+(or `false`) turns the view off.
 
 Explore also resolves prose and camelCase query segments against indexed symbol
 names, then merges the resulting callable, Variable, and Constant names as

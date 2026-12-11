@@ -323,11 +323,16 @@ confined to `codegraph_explore` and `codegraph_status`.
     the named function and the file asked for by path render, as colby's
     tests for the rule expect, without it. The rule becomes reachable with the
     `shrinkCluster` member rule below and is left for that round.
-  - **A file whose path holds whitespace gets no cut note (#2783's third
+  - **A cut note is written only where its follow-up reads back (#2783's third
     rule).** colby's note names the file's path whatever it holds, in its
-    per-symbol view too. The port's explore splits a query on whitespace, so
-    the line range the note names cannot reach such a file; the port writes
-    no note there, and the hole keeps a bare `... (gap) ...` marker.
+    per-symbol view too. The port writes it only when its own explore, sent the
+    follow-up, would read it back as that file and exactly that line range, with
+    no other word left over; elsewhere the hole keeps a bare `... (gap) ...`
+    marker. That leaves out the first in path order of two paths that differ
+    only in case, a root path under four characters, a path opening with a quote
+    or bracket explore strips when what is left also names another file, and a
+    path holding whitespace that text output writes as it is, since the port's
+    explore splits a query there.
   - Within a `#### <file> — <symbols>` source header, the symbol list ordering
     can differ (the port sorts by start line; colby uses subgraph insertion
     order). Same symbols, same set.
