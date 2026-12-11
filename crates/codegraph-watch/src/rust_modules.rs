@@ -510,10 +510,12 @@ struct Rows {
     /// with no `pub` that a rule's other readers don't see: the files each
     /// holds re-resolve whole ([`Seen::Inside`]).
     whole_modules: BTreeSet<Target>,
-    /// [`Self::exposed`]'s answers for a binding, and each module's own
-    /// imports and those of the modules inside it, read once.
+    /// [`Self::exposed`]'s answers for a binding, each module's own imports
+    /// and those of the modules inside it, and the modules that glob it from
+    /// inside ([`Self::glob_viewers`]), read once.
     exposed_memo: BTreeMap<(Target, String), bool>,
     held_uses: BTreeMap<Target, std::rc::Rc<Vec<HeldUse>>>,
+    inner_viewers: BTreeMap<Target, std::rc::Rc<Vec<(Target, bool)>>>,
 }
 
 /// An import written in a module or one inside it: the module it is written
@@ -571,6 +573,7 @@ impl Rows {
             whole_modules: BTreeSet::new(),
             exposed_memo: BTreeMap::new(),
             held_uses: BTreeMap::new(),
+            inner_viewers: BTreeMap::new(),
         })
     }
 
@@ -1156,10 +1159,18 @@ impl Rows {
         if !seen.insert(key.clone()) {
             return false;
         }
-        let viewers = self.glob_viewers(module, false, project_root);
+        let viewers = match self.inner_viewers.get(module) {
+            Some(known) => std::rc::Rc::clone(known),
+            None => {
+                let found = std::rc::Rc::new(self.glob_viewers(module, false, project_root));
+                self.inner_viewers
+                    .insert(module.clone(), std::rc::Rc::clone(&found));
+                found
+            }
+        };
         let mut answer = viewers.iter().any(|(_, passes)| *passes);
         let mut seeing = vec![module.clone()];
-        seeing.extend(viewers.into_iter().map(|(viewer, _)| viewer));
+        seeing.extend(viewers.iter().map(|(viewer, _)| viewer.clone()));
         let found = self.held_uses(module);
         for (writer, segs, local, is_pub) in found.iter() {
             if answer {
