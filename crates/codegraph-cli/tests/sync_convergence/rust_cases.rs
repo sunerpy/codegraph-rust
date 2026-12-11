@@ -4346,3 +4346,22 @@ pub fn rust_path_outside_a_module_converges_as_a_glob_of_a_std_user_brings_a_ren
     .no_edge_before("function go", "calls", "function y")
     .edge_after("function go", "calls", "function y @src/e.rs")
 }
+
+/// `p` globs its module `k`, which passes on `fmt` by `pub use
+/// std::fmt;`, before it passes `e`'s `q` on as `eq`.
+pub fn rust_path_outside_a_module_converges_as_a_glob_brings_a_renamed_module_past_a_std_users_glob()
+-> Case {
+    rust_inner_glob(
+        "pub mod k;\npub mod m;\npub mod q;\nuse crate::p::k::*;\npub use crate::e::q as eq;\n",
+        RUST_M_MOD,
+    )
+    .file("src/p/k.rs", "pub use std::fmt;\n")
+    .file("src/p/m/c.rs", "pub use super::eq;\n")
+    .file(
+        "src/o.rs",
+        "pub fn go() {\n    crate::p::m::c::eq::y();\n}\n",
+    )
+    .write("src/p/m/mod.rs", RUST_M_MOD_GLOBBED)
+    .no_edge_before("function go", "calls", "function y")
+    .edge_after("function go", "calls", "function y @src/e.rs")
+}
