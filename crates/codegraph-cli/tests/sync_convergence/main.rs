@@ -3128,6 +3128,8 @@ matrix! {
     rust_path_in_a_binary_reading_a_modules_private_use_converges_as_its_mod_line_goes,
     rust_glob_reading_a_modules_private_use_converges_as_its_mod_line_turns_pub,
     rust_glob_reading_a_modules_private_use_converges_as_its_mod_line_turns_private,
+    rust_path_reading_a_child_files_private_use_converges_as_its_parent_file_comes,
+    rust_path_reading_a_child_files_private_use_converges_as_its_parent_file_goes,
     #[ignore = "B-RS2: a walk through a #[path] or cfg_attr-path module that a use, a glob or a cut use elsewhere reaches; closed by porting upstream #3064 and #3184"]
     rust_block_use_converges_as_a_glob_through_a_path_module_goes,
     #[ignore = "B-RS2: a walk through a #[path] or cfg_attr-path module that a use, a glob or a cut use elsewhere reaches; closed by porting upstream #3064 and #3184"]

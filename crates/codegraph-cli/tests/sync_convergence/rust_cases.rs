@@ -9285,3 +9285,40 @@ pub fn rust_glob_reading_a_modules_private_use_converges_as_its_mod_line_turns_p
         .edge_before("function go", "calls", "function x @src/e.rs")
         .no_edge_after("function go", "calls", "function x @src/e.rs")
 }
+
+/// `src/a.rs` (`pub mod r;`) comes, which `crate::a::r::x()` in `src/o.rs`
+/// walks through into `src/a/r.rs`, whose private `use crate::e::x;` gives `x`.
+pub fn rust_path_reading_a_child_files_private_use_converges_as_its_parent_file_comes() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/a/r.rs", "use crate::e::x;\npub fn keep() {}\n")
+        .file("src/e.rs", "pub fn x() {}\n")
+        .file("src/f.rs", "pub fn x() {}\n")
+        .file(
+            "src/lib.rs",
+            "pub mod e;\npub mod f;\npub mod a;\npub mod o;\n",
+        )
+        .file("src/o.rs", "pub fn go() {\n    crate::a::r::x();\n}\n")
+        .write("src/a.rs", "pub mod r;\n")
+        .no_edge_before("function go", "calls", "function x @src/e.rs")
+        .edge_after("function go", "calls", "function x @src/e.rs")
+}
+
+/// `src/a.rs` (`pub mod r;`) goes, which `crate::a::r::x()` in `src/o.rs` walks
+/// through into `src/a/r.rs`, whose private `use crate::e::x;` gives `x`.
+pub fn rust_path_reading_a_child_files_private_use_converges_as_its_parent_file_goes() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/a.rs", "pub mod r;\n")
+        .file("src/a/r.rs", "use crate::e::x;\npub fn keep() {}\n")
+        .file("src/e.rs", "pub fn x() {}\n")
+        .file("src/f.rs", "pub fn x() {}\n")
+        .file(
+            "src/lib.rs",
+            "pub mod e;\npub mod f;\npub mod a;\npub mod o;\n",
+        )
+        .file("src/o.rs", "pub fn go() {\n    crate::a::r::x();\n}\n")
+        .remove("src/a.rs")
+        .edge_before("function go", "calls", "function x @src/e.rs")
+        .no_edge_after("function go", "calls", "function x @src/e.rs")
+}
