@@ -1436,6 +1436,11 @@ to match.
   none. A Swift property's type annotation is a reference too (W2-03c), which in
   `extension Socket.Option { static let none: Option = … }` reaches
   `Socket::Option`, an edge colby's graph lacks.
+- **Java record accessors (`3a93f57a`).** A record component's implicit
+  accessor carries a `record` decorator beside colby's docstring
+  `Implicit record component accessor`, as a Lombok member carries `lombok`;
+  the name-only gate reads both (`walker.rs`, `java_records.rs`). colby's
+  accessor has no decorator.
 - **Kotlin property initializers (#1802).** A comment between a property's
   `=` and its initializer is skipped, so the initializer is walked; colby
   takes the comment for the initializer and walks nothing (`walker.rs`).
