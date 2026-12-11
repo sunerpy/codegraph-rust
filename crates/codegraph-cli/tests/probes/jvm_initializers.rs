@@ -581,3 +581,23 @@ fn a_java_local_shadowing_a_constant_is_no_read_of_it() {
         graph.report()
     );
 }
+
+/// A comment between a Kotlin property's `=` and its initializer is no
+/// initializer: the call after it is still the property's (upstream takes
+/// the comment for the initializer and walks nothing; KEEP-RUST).
+#[test]
+fn a_comment_after_a_kotlin_property_s_eq_is_no_initializer() {
+    let project = Project::new()
+        .file(
+            "c/Commented.kt",
+            "package c\n\nclass Commented {\n    private val held = // built eagerly\n        build()\n    private fun build(): Int = 1\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    assert_eq!(
+        owners(graph, "c/Commented.kt", "build", true),
+        ["field:held"],
+        "{}",
+        graph.report()
+    );
+}
