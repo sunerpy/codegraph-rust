@@ -811,10 +811,13 @@ How the answer is built:
   seeds), with no score floor. Unlike explore, `context` keeps any path the
   task names as words of the query.
 - **Subgraph:** explore's walk from the entry points, at context's limits:
-  each class-like entry point's type hierarchy, one hop over every edge kind
-  onto the high-value kinds, the node budget, at most `max(5, ⌈0.2·N⌉)` nodes
-  of one file, at most `max(3, ⌈0.15·N⌉)` nodes of test, example or fixture
-  files unless the task mentions `test` or `spec`, then the `calls`,
+  each class-like entry point's type hierarchy (its supertypes and its
+  subtypes, past the one hop too, then the hierarchies of the types that
+  brings in, at most `⌈N/4⌉` nodes and only the edges between the nodes it
+  keeps), one hop over every edge kind onto the high-value kinds, the node
+  budget, at most `max(5, ⌈0.2·N⌉)` nodes of one file, at most
+  `max(3, ⌈0.15·N⌉)` nodes of test, example or fixture files unless the task
+  mentions `test` or `spec`, then the `calls`,
   `extends`, `implements`, `references`, `overrides` and `navigates` edges
   among the kept nodes.
 - **Code blocks:** the entry points, then the other functions and methods,

@@ -595,9 +595,12 @@ it adds the symbols those words match to the entry points instead of narrowing
 them. A `kind:` filter does not narrow them either, unlike in search: it adds
 its kind to the kinds explore and `codegraph context` take entry points from.
 From the entry points explore walks the graph
-the way upstream's `findRelevantContext` does: the supertypes of a type entry
-point, then three hops in both directions from each entry point, which shares a
-200-node budget evenly with the others, keeping at most 40 nodes from one file
+the way upstream's `findRelevantContext` does: the type hierarchy of a class,
+interface, struct, union, trait or protocol entry point (its supertypes and its
+subtypes, each direction walked to the end, then the hierarchies of the types
+that brings in), adding at most a quarter of the 200-node budget and only the
+edges between nodes it keeps; then three hops in both directions from each
+entry point, which shares the 200-node budget evenly with the others, keeping at most 40 nodes from one file
 and 30 from test and other non-production files unless the query mentions
 tests or specs, and then the edges among what was kept. The entry
 points' callers and callees in the files already gathered join, and so does
@@ -613,7 +616,9 @@ written name selects** paragraph under `codegraph_node` below describes.
 **How explore orders the files.** Each file scores by how its symbols reached
 the subgraph (named by the query, an entry point, one edge from one, or
 around them), weighted by kind: a function or class outweighs a field, and a
-variable or constant nothing uses counts as a name collision. Generated files,
+variable or constant nothing uses counts as a name collision. A `references`
+edge between two type declarations, such as a Go alias and the struct it
+names, is not that one edge in either direction. Generated files,
 declaration-only shims and test, example, icon and translation files are
 damped, and the test, example, icon and translation files leave the ranking
 unless the query is about tests. Tests and examples are the engine's wide
@@ -627,8 +632,9 @@ files have `icon`, `icons` or `i18n` as a whole word in their path, so
 `lexicon.ts` is none. A floor
 relative to the best file's score drops the weak files, and backfills to three
 when it leaves fewer. Graph relevance is a random walk with restart from the
-entry points over the subgraph's call, reference, type and import edges; a
-file stays when it holds a meaningful share of the top file's walk mass,
+entry points over the subgraph's call, reference, type and import edges,
+except the `references` edges of a C, C++ or Objective-C type declaration (to
+a member's type, or what an alias names); a file stays when it holds a meaningful share of the top file's walk mass,
 holds an entry point, is one of the one or two most central files that match
 a query word, or matches two query words. A named callable's signature type
 is added when its file has next to no walk mass and matches fewer than two
