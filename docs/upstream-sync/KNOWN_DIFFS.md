@@ -309,8 +309,9 @@ confined to `codegraph_explore` and `codegraph_status`.
     edge's line (6909-6913), is N/A: the port clusters a file's source by its
     symbols' line ranges and opens no window at an edge's line. Such edges
     come today from a Go alias or defined type, a TypeScript or Swift type
-    alias, a Swift class or struct to its properties' types and a Dart class
-    to its fields' types; the C-family edges come with the extractor change
+    alias, a Swift class or struct to its properties' types, a Dart class or
+    enum to its fields' types and a Dart extension to its `on` type; the
+    C-family edges come with the extractor change
     that adds them.
   - Left for the next round: #2789, and the dominant file's directory boost
     (#2575, #2785). `getTopRouteFile` is N/A: nothing in explore reads it.
