@@ -1719,7 +1719,12 @@ macro_rules! matrix {
         )*
 
         fn registered() -> Vec<(&'static str, Option<&'static str>, Case)> {
-            vec![$((stringify!($name), gap!($($gap)?), cases::$name()),)*]
+            // Each case is built as the list is collected: a literal of all
+            // of them builds every case in one stack frame, which a debug
+            // test thread's stack no longer holds.
+            let cases: &[(&'static str, Option<&'static str>, fn() -> Case)] =
+                &[$((stringify!($name), gap!($($gap)?), cases::$name as fn() -> Case),)*];
+            cases.iter().map(|(name, gap, case)| (*name, *gap, case())).collect()
         }
     };
 }
