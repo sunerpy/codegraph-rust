@@ -3173,6 +3173,12 @@ matrix! {
     rust_path_through_a_pub_use_of_a_private_use_of_a_glob_converges_as_the_glob_goes,
     rust_path_through_a_pub_glob_of_a_private_glob_converges_as_the_glob_comes,
     rust_path_through_a_pub_glob_of_a_private_glob_converges_as_the_glob_goes,
+    rust_path_through_a_pub_use_of_a_private_rename_of_a_private_use_converges_as_the_use_comes,
+    rust_path_through_a_pub_use_of_a_private_rename_of_a_private_use_converges_as_the_use_goes,
+    rust_path_through_a_pub_rename_beside_a_private_glob_of_a_private_use_converges_as_the_use_comes,
+    rust_path_through_a_pub_rename_beside_a_private_glob_of_a_private_use_converges_as_the_use_goes,
+    rust_path_through_a_pub_glob_of_a_private_module_use_converges_as_the_use_comes,
+    rust_path_through_a_pub_glob_of_a_private_module_use_converges_as_the_use_goes,
     #[ignore = "B-RS2: a walk through a #[path] or cfg_attr-path module that a use, a glob or a cut use elsewhere reaches; closed by porting upstream #3064 and #3184"]
     rust_block_use_converges_as_a_glob_through_a_path_module_goes,
     #[ignore = "B-RS2: a walk through a #[path] or cfg_attr-path module that a use, a glob or a cut use elsewhere reaches; closed by porting upstream #3064 and #3184"]
