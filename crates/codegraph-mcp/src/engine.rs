@@ -17626,19 +17626,255 @@ mod tests {
         );
     }
 
-    /// W7-25a: past `maxNodes` (200) the subgraph is trimmed, the entry point
-    /// and its neighbours first (`context/index.ts` 1197-1233).
+    /// Upstream `context.test.ts` (43a4f5b9, #2833): a widely implemented
+    /// interface's hierarchy step adds some of its implementors, and at most
+    /// `⌈maxNodes / 4⌉` of them: at 12 nodes and no traversal, 1 to 3 of 15.
     #[test]
-    fn w725a_explore_trims_the_subgraph_to_two_hundred_nodes() {
+    fn the_hierarchy_step_adds_an_interface_s_implementors_within_its_budget() {
         let mut engine = test_engine();
-        let chain: Vec<Node> = (0..250)
-            .map(|i| w725_class(&format!("Tier{i}Kind"), &format!("src/t{i}.ts")))
+        let disposable = node_lang(
+            "IDisposable",
+            "IDisposable",
+            "src/lifecycle.ts",
+            1,
+            3,
+            NodeKind::Interface,
+            Language::TypeScript,
+        );
+        let implementors: Vec<Node> = (0..15)
+            .map(|i| w725_class(&format!("Impl{i}"), &format!("src/impl{i}.ts")))
+            .collect();
+        put_nodes(&mut engine, std::slice::from_ref(&disposable));
+        put_nodes(&mut engine, &implementors);
+        let edges: Vec<Edge> = implementors
+            .iter()
+            .map(|class| mk_edge(&class.id, &disposable.id, EdgeKind::Implements))
+            .collect();
+        put_edges(&mut engine, &edges);
+        let walk = explore_gather::walk(
+            &engine.store,
+            std::slice::from_ref(&disposable),
+            false,
+            explore_gather::WalkLimits {
+                max_nodes: 12,
+                depth: 0,
+            },
+        )
+        .unwrap();
+        let added = walk
+            .gathered
+            .nodes
+            .iter()
+            .filter(|n| n.name.starts_with("Impl"))
+            .count();
+        assert!(
+            (1..=3).contains(&added),
+            "{added} implementors: {:?}",
+            w901a_ids(&walk.gathered.nodes)
+        );
+        assert!(
+            walk.gathered
+                .edges
+                .iter()
+                .all(|e| walk.gathered.contains(&e.source) && walk.gathered.contains(&e.target)),
+            "{:?}",
+            walk.gathered.edges
+        );
+    }
+
+    /// 43a4f5b9: the hierarchy step keeps only the edges whose two ends it
+    /// kept. At 7 nodes it keeps two of `Rook`'s three ancestors; the walk
+    /// later reaches the third, `Tower`, three hops up, and the trim puts the
+    /// entry points' neighbours first. An edge to `Tower` kept from the
+    /// hierarchy step would have ranked it ahead of the functions one call
+    /// from the entry point `craneStep`, and cost one of them its place.
+    #[test]
+    fn the_hierarchy_step_keeps_no_edge_to_a_type_past_its_budget() {
+        let mut engine = test_engine();
+        let rook = w725_class("Rook", "src/rook.ts");
+        let ancestors: Vec<Node> = ["Keep", "Wall", "Tower"]
+            .iter()
+            .map(|name| w725_class(name, &format!("src/{}.ts", name.to_lowercase())))
+            .collect();
+        let crane = w725_fn("craneStep", "src/crane.ts", 1);
+        let lifts: Vec<Node> = ["liftOne", "liftTwo", "liftThree"]
+            .iter()
+            .map(|name| w725_fn(name, &format!("src/{name}.ts"), 1))
+            .collect();
+        put_nodes(&mut engine, &[rook.clone(), crane.clone()]);
+        put_nodes(&mut engine, &ancestors);
+        put_nodes(&mut engine, &lifts);
+        let mut edges = vec![mk_edge(&rook.id, &ancestors[0].id, EdgeKind::Extends)];
+        edges.extend(
+            ancestors
+                .windows(2)
+                .map(|pair| mk_edge(&pair[0].id, &pair[1].id, EdgeKind::Extends)),
+        );
+        edges.extend(
+            lifts
+                .iter()
+                .map(|lift| mk_edge(&crane.id, &lift.id, EdgeKind::Calls)),
+        );
+        put_edges(&mut engine, &edges);
+        let walk = explore_gather::walk(
+            &engine.store,
+            &[crane.clone(), rook.clone()],
+            false,
+            explore_gather::WalkLimits {
+                max_nodes: 7,
+                depth: 3,
+            },
+        )
+        .unwrap();
+        let mut kept: Vec<&str> = walk
+            .gathered
+            .nodes
+            .iter()
+            .map(|n| n.name.as_str())
+            .collect();
+        kept.sort_unstable();
+        assert_eq!(
+            kept,
+            [
+                "Keep",
+                "Rook",
+                "Wall",
+                "craneStep",
+                "liftOne",
+                "liftThree",
+                "liftTwo"
+            ]
+        );
+    }
+
+    /// Set to `1` in the child's environment: run the deep chain case itself.
+    const DEEP_CHAIN_CHILD: &str = "CODEGRAPH_TEST_DEEP_TYPE_CHAIN_CHILD";
+
+    /// What the child prints once every query of the deep chain answered.
+    const DEEP_CHAIN_DONE: &str = "deep type chain child: explore and context answered";
+
+    /// What explore and `codegraph context` give for each end of an `extends`
+    /// chain of `levels` classes (`Origin`, `Rung1` … `Terminus`, each class
+    /// extending the one before, each in its own file), `Origin` first:
+    /// explore's subgraph and the context's nodes as chain distances from the
+    /// queried type, in the order they come, and whether the explore tool
+    /// answered without an error.
+    fn deep_chain_answers(levels: usize) -> Vec<(Vec<usize>, Vec<usize>, bool)> {
+        let mut engine = test_engine();
+        let name = |i: usize| match i {
+            0 => "Origin".to_string(),
+            i if i + 1 == levels => "Terminus".to_string(),
+            i => format!("Rung{i}"),
+        };
+        let chain: Vec<Node> = (0..levels)
+            .map(|i| w725_class(&name(i), &format!("src/rung{i}.ts")))
             .collect();
         put_nodes(&mut engine, &chain);
         let edges: Vec<Edge> = chain
             .windows(2)
+            .map(|pair| mk_edge(&pair[1].id, &pair[0].id, EdgeKind::Extends))
+            .collect();
+        put_edges(&mut engine, &edges);
+        let level: HashMap<String, usize> = chain
+            .iter()
+            .enumerate()
+            .map(|(i, node)| (node.name.clone(), i))
+            .collect();
+        let mut answers = Vec::new();
+        for (query, from_origin) in [("Origin", true), ("Terminus", false)] {
+            let distance = |name: &str| {
+                let i = level[name];
+                if from_origin { i } else { levels - 1 - i }
+            };
+            let sub = engine.find_relevant_context(query).unwrap();
+            let explore: Vec<usize> = sub.nodes.iter().map(|n| distance(&n.name)).collect();
+            let (json, _) = w901_json(&engine, query, ContextOptions::default());
+            let context: Vec<usize> = w901_names(&json["nodes"])
+                .into_iter()
+                .map(distance)
+                .collect();
+            let tool = engine.execute("codegraph_explore", &serde_json::json!({"query": query}));
+            answers.push((explore, context, tool.is_error != Some(true)));
+        }
+        answers
+    }
+
+    /// A type at either end of a 3,000-level `extends` chain: explore and
+    /// `codegraph context` answer on a 2 MiB thread, the stack of a tokio
+    /// worker that runs the MCP server's tools, with the types a 60-level
+    /// chain gives at the same distances. The hierarchy step walks the whole
+    /// tree before it keeps its budget's worth (`⌈200 / 4⌉` = 50 for explore,
+    /// `⌈20 / 4⌉` = 5 for context), so a walk that recursed once per level
+    /// ran out of stack, from the root's subtypes and from the leaf's
+    /// supertypes alike. An overflow aborts the whole process, so the case
+    /// runs in a child.
+    #[test]
+    fn a_type_at_either_end_of_a_deep_chain_answers_on_a_small_stack() {
+        if std::env::var(DEEP_CHAIN_CHILD).as_deref() == Ok("1") {
+            let [short, deep] = std::thread::Builder::new()
+                .name("deep-type-chain".to_string())
+                .stack_size(2 * 1024 * 1024)
+                .spawn(|| [60, 3_000].map(deep_chain_answers))
+                .expect("spawn a 2 MiB thread")
+                .join()
+                .expect("the deep chain queries return");
+            let explore_budget: Vec<usize> = (0..=50).collect();
+            let context_budget: Vec<usize> = (0..=5).collect();
+            for (end, (explore, context, answered)) in ["Origin", "Terminus"].iter().zip(&short) {
+                assert_eq!(explore, &explore_budget, "explore from {end}");
+                assert_eq!(context, &context_budget, "context from {end}");
+                assert!(answered, "the explore tool from {end}");
+            }
+            assert_eq!(deep, short, "3,000 levels against 60");
+            println!("{DEEP_CHAIN_DONE}");
+            return;
+        }
+        let output = std::process::Command::new(
+            std::env::current_exe().expect("the path of this test binary"),
+        )
+        .args([
+            "engine::tests::a_type_at_either_end_of_a_deep_chain_answers_on_a_small_stack",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(DEEP_CHAIN_CHILD, "1")
+        .output()
+        .expect("run this test binary as a child");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains(DEEP_CHAIN_DONE),
+            "the child run failed ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status
+        );
+    }
+
+    /// W7-25a: past `maxNodes` (200) the subgraph is trimmed, the entry point
+    /// and its neighbours first (`context/index.ts` 1197-1233). The type
+    /// hierarchy brings at most `⌈200 / 4⌉` = 50 of the entry's 60 ancestors
+    /// (43a4f5b9) and the walk up to 200 nodes, most of them the 220 functions
+    /// that build the entry, so together they hold more than 200.
+    #[test]
+    fn w725a_explore_trims_the_subgraph_to_two_hundred_nodes() {
+        let mut engine = test_engine();
+        let chain: Vec<Node> = (0..61)
+            .map(|i| w725_class(&format!("Tier{i}Kind"), &format!("src/t{i}.ts")))
+            .collect();
+        let builders: Vec<Node> = (0..220)
+            .map(|i| w725_fn(&format!("assemble{i}Step"), &format!("src/b{i}.ts"), 1))
+            .collect();
+        put_nodes(&mut engine, &chain);
+        put_nodes(&mut engine, &builders);
+        let mut edges: Vec<Edge> = chain
+            .windows(2)
             .map(|pair| mk_edge(&pair[0].id, &pair[1].id, EdgeKind::Extends))
             .collect();
+        edges.extend(
+            builders
+                .iter()
+                .map(|builder| mk_edge(&builder.id, &chain[0].id, EdgeKind::Instantiates)),
+        );
         put_edges(&mut engine, &edges);
         let sub = engine.find_relevant_context("Tier0Kind").unwrap();
         assert_eq!(sub.nodes.len(), 200, "the subgraph holds at most 200 nodes");

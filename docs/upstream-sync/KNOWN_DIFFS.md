@@ -301,9 +301,20 @@ confined to `codegraph_explore` and `codegraph_status`.
     neither follows the path to `other.rs`. It reads only item lists, the
     file's and each inline module's, so a `#[cfg(test)] mod` inside a
     function body is not read, where colby's line scan finds it.
-  - Left for the next round: #2655 and #2789, and the dominant file's
-    directory boost (#2575, #2785). `getTopRouteFile` is N/A: nothing in
-    explore reads it.
+  - #2655's ranking rules (`tools.ts` v1.6.4 4995-5009 and 5292-5296) are
+    ported: a `references` edge between two type declarations connects
+    neither end to an entry point, and the graph relevance walk leaves out a
+    C, C++ or Objective-C type declaration's `references` edges. Its third
+    site, which skips such an edge when colby opens a source window at an
+    edge's line (6909-6913), is N/A: the port clusters a file's source by its
+    symbols' line ranges and opens no window at an edge's line. Such edges
+    come today from a Go alias or defined type, a TypeScript or Swift type
+    alias, a Swift class or struct to its properties' types, a Dart class or
+    enum to its fields' types and a Dart extension to its `on` type; the
+    C-family edges come with the extractor change
+    that adds them.
+  - Left for the next round: #2789, and the dominant file's directory boost
+    (#2575, #2785). `getTopRouteFile` is N/A: nothing in explore reads it.
   - **N/A: naming `codegraph_node` only when it is served (#2783's fourth
     rule).** colby's trim footer and dynamic-dispatch note name
     `codegraph_node` only when `tools/list` shows it, because its default

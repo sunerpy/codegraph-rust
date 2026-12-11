@@ -46958,6 +46958,41 @@ mod explore_ranking {
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
+
+    /// Upstream #2655 (`tools.ts` v1.6.4 4995-5009): the struct a Go type
+    /// alias names is structure, not a hop of the question's flow (the
+    /// synthesis corpus's `type Alias = MemStore`). Asked about the alias,
+    /// the code that builds one ranks ahead of the struct: the two files
+    /// carry the same graph mass, and only the code is one edge from the
+    /// entry point.
+    #[test]
+    fn pr2655_the_struct_a_go_alias_names_ranks_after_the_code_using_it() {
+        let project = Project::new()
+            .file("go.mod", "module example.com/books\n\ngo 1.22\n")
+            .file(
+                "books/ledger.go",
+                "package books\n\ntype Ledger struct {\n\tentries []int\n}\n",
+            )
+            .file("books/draft.go", "package books\n\ntype Draft = Ledger\n")
+            .file(
+                "books/tally.go",
+                "package books\n\nfunc Tally() int {\n\treturn len(Draft{}.entries)\n}\n",
+            )
+            .index();
+        let text = explore(project.root(), "Draft");
+        let files = sourced(&text);
+        let at = |file: &str| {
+            files
+                .iter()
+                .position(|f| f == file)
+                .unwrap_or_else(|| panic!("{file} is in the answer: {files:?}\n{text}"))
+        };
+        assert_eq!(at("books/draft.go"), 0, "{files:?}");
+        assert!(
+            at("books/tally.go") < at("books/ledger.go"),
+            "the alias's struct outranks the code using the alias: {files:?}\n{text}"
+        );
+    }
 }
 
 mod explore_spine {
