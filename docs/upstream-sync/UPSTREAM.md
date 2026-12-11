@@ -117,12 +117,11 @@
     call not owned by the name it assigns;
   - skipping `addons` only in Godot projects (OD-B17);
   - explore's engine-wide test predicate, #2557 (OD-B23), the dominant file's
-    boost, #2575 and #2785 (OD-B55), and #2655, #2750, #2783 and #2789, which
-    W7-25 names (OD-A1);
+    boost, #2575 and #2785 (OD-B55), and #2655, #2783 and #2789, which W7-25
+    names (OD-A1);
   - the single-candidate shortcut counted before the scope filters (#211), with
     the Expo exception of `has_bridge_evidence` and the boundary of a partial
     qualified-name match (OD-B29);
-  - Nix's MCP option-path lookup (OD-B47);
   - upstream's `shrinkCluster` member rule, CG-27 (OD-B60);
   - React's Pattern 1 taking a same-directory namesake before the file's own
     declaration, in `.tsx`, `.jsx` and `.js` alike (OD-B67);
@@ -373,6 +372,39 @@ below remain immutable historical evidence.
 > that records colby parity — do not infer it from `Cargo.toml`.
 
 ## Sync log
+
+### 2026-12-11 — `f5dfa21f` (#2750) and `38dc3741` (#3024) PORTED, and the Nix option-path lookup of `7f325134` completed: a symbol written with its package resolves, and a qualified name ends on a scope boundary
+
+The 2026-10-22 audit recorded `f5dfa21f` (row 88) as `PORT`, in
+[`POST_V1_6_2_MAIN_2026-10-22.md`](POST_V1_6_2_MAIN_2026-10-22.md); the v1.6.4
+audit recorded `38dc3741` (row 98) as `PORT`, in
+[`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md). The Nix lookup of
+`7f325134` had reached explore's named symbols only, and OD-B47 left the rest
+to the next round. This change ports the two commits and the rest of the Nix
+lookup; the audit rows stay as recorded. It is on the branch and unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `38dc3741` scope boundary | **PORT** | `matchesSymbol` stages 1 and 2 (`src/graph/symbol-lookup.ts` @ `461a5d87`): the canonical boundary suffix with `\` as a separator and the arity dropped, and a path qualifier for a type member only in Rust, Python and Go or when it is the type's own name; `__tests__/qualified-lookup-boundary.test.ts` | `matches_symbol_in` (`crates/codegraph-graph/src/symbol_lookup.rs`); the MCP engine's own copy of the matcher is deleted and `codegraph_node`, `codegraph_callers`, `codegraph_callees`, `codegraph_impact` and explore call the shared one (`crates/codegraph-mcp/src/engine.rs`); the CLI's `callers`, `callees` and `impact` through `lookup_symbol_targets` (`crates/codegraph-cli/src/symbol_targets.rs`) | which definitions a qualified name selects ([`mcp.md`](../mcp.md#tool-usage-notes), [`cli.md`](../cli.md#symbol-lookup-failures-and---strict)); query-time only, no graph or schema change; MCP goldens unchanged | the five matcher cases and the CLI and `codegraph_node` repro as `a_qualifier_names_a_whole_scope_not_the_end_of_a_longer_name`, `a_file_named_for_one_type_does_not_stand_for_another_type_it_holds`, `a_path_names_the_module_where_the_language_keeps_it_there`, `a_php_namespace_written_with_backslashes_reads_as_scopes`, `an_erlang_name_reads_past_its_arity` (`symbol_lookup::tests`), `callers_of_a_dotted_member_name_one_definition_and_its_callers` and `codegraph_node_on_a_qualified_member_returns_that_member_alone` (`crates/codegraph-cli/tests/c_late_cli/qualified_lookup.rs`); the Rust additions `a_lua_module_table_function_is_named_by_its_file_and_folders`, `a_luau_module_table_function_is_named_by_its_file_and_folders`, `a_lua_method_written_with_its_colon_reads_it_as_a_scope`, `a_lone_colon_reads_as_a_scope_in_every_language`, `a_name_holding_a_colon_is_matched_as_written_first`, `a_colon_spelling_the_search_leaves_out_is_found_by_the_name_after_its_colon` and `a_node_whose_qualified_name_is_the_query_is_named_as_written` (`symbol_lookup::tests`), `a_lua_module_function_is_named_by_its_module_path_on_every_surface`, `a_luau_module_function_is_named_by_its_module_path_on_every_surface`, `a_lua_method_written_with_its_colon_resolves_on_the_mcp_tools_and_the_cli`, `a_single_colon_reads_as_a_scope_in_every_language_on_the_mcp_tools_and_the_cli`, `a_name_holding_a_colon_is_matched_as_written_first_on_the_mcp_tools_and_the_cli`, `a_colon_spelling_the_search_leaves_out_is_found_by_the_name_after_its_colon`, `a_route_is_named_by_its_qualified_name_on_the_mcp_tools_and_the_cli`, `an_erlang_remote_call_names_its_module_function_on_the_mcp_tools_and_the_cli` and `a_gdscript_class_member_names_the_member_of_its_class_name_file` (`qualified_lookup.rs`) |
+| `f5dfa21f` package then scope | **PORT** | `matchesSymbol` stage 3 and its Go clause step, `goPackageClause` and `goPackageReader` (`src/graph/go-package.ts`), `qualifiedSymbolMatches`' exact-name fallback; `__tests__/symbol-lookup-go-packages.test.ts` | stage 3 and `GoPackages` (`symbol_lookup.rs`), `qualified_symbol_matches`; the readers: the MCP engine's `go_packages` over `fresh_source`, the CLI's over `codegraph_core::containment` and `freshness::stat_matches`; explore's Flow through `resolve_named_symbol_flow_in` (`named_symbol_flow.rs`) | as above; a Go file's first 8 KiB read at query time, only where the clause decides the match | `a_package_then_the_scope_inside_it`, `the_package_and_the_type_both_stay_part_of_the_name`, `a_go_root_package_is_named_by_its_package_clause`, `the_package_clause_is_read_only_where_it_can_decide`, `a_go_package_clause_is_read_past_comments_and_build_constraints`, `a_package_qualified_name_finds_each_package_own_symbol`, `a_definition_the_search_leaves_out_is_found_by_its_name` (`symbol_lookup::tests`); `a_go_root_package_is_named_by_its_package_clause`, `explore_flow_names_a_root_package_symbol_by_its_package_clause` and the guards `a_package_clause_is_read_only_from_the_file_the_index_holds`, `a_package_clause_behind_a_link_out_of_the_project_is_not_read` (Unix) and `a_package_clause_behind_a_junction_out_of_the_project_is_not_read` (Windows) (`engine.rs`); `a_go_name_written_with_its_package_resolves_on_the_cli_and_the_mcp_tools` and the CLI guards of the same three kinds (`qualified_lookup.rs`) |
+| `7f325134` Nix option paths in callers, callees, impact and exact targets (OD-B47) | **PORT** | `findAllSymbols`' Nix branch (`src/graph/named-symbol-flow.ts` @ `461a5d87`) | `nix_option_nodes` (`symbol_lookup.rs`), first in the MCP engine's `find_all_symbols` and in the CLI's `lookup_symbol_targets` | `codegraph_callers`, `codegraph_callees`, `codegraph_impact` and explore's exact targets name the option's Nix nodes; the CLI's targets are the same nodes, where colby's CLI has no Nix branch ([`KNOWN_DIFFS.md`](KNOWN_DIFFS.md#nix-option-paths-in-symbol-lookups)) | `x14_an_option_path_names_its_nix_nodes_in_callers_and_impact` (`crates/codegraph-cli/tests/probes/main.rs`), `only_a_lower_case_dotted_path_reads_as_a_nix_option` (`symbol_lookup::tests`) |
+
+Differences remain, listed under qualified symbol lookups in
+[`KNOWN_DIFFS.md`](KNOWN_DIFFS.md#qualified-symbol-lookups). The port reads a Go
+file's `package` clause only from a file inside the project that matches the
+index, where colby reads the current disk, so an edited or unreadable file is
+judged by its path. A name holding a single colon is matched as written first,
+and when that selects nothing its single colons read as `::` in every language
+(`my_server:start/0`, `Account:deposit`, `pkg.mod:main`), where colby reads a
+single colon as part of the name in every language; the MCP tools and the CLI
+take such a name to the matcher as they take a qualified one. A Lua or Luau
+member is also named by its module's file and folders, where colby lets a path
+name a type member only in Rust, Python and Go. As written, a node whose
+qualified name is the whole query is selected too (an Express or Go route, a
+file by its path), which colby's matcher never selects. The CLI names a GDScript
+`Class.member` by its `class_name` file before the matcher runs. The resolver's
+partial qualified-name match (`name_matcher.rs`, OD-B29) is a separate rule and
+still takes any ending.
 
 ### 2026-12-10 — `f67eafcb` (#3069) and `57dc7ae4` (#3018) PORTED, `89cd08fa` (#2804) PARTIAL: a pasted call finds its names, `path:` and `name:` find their match at any limit, and a long explore query searches a bounded number of words
 

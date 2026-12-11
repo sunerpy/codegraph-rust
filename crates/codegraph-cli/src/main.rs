@@ -52,6 +52,7 @@ mod line_drift;
 #[cfg(unix)]
 mod sigpipe;
 mod structural_gate;
+mod symbol_targets;
 mod viewer_gate;
 
 /// musl's allocator serializes threads, so the static Linux release builds got
@@ -7083,8 +7084,8 @@ fn cmd_impact(
     let project = resolve_required_project(path)?;
     let store = open_store(&project)?;
     let depth = depth.clamp(1, 10);
-    let matches = symbol_matches(&store, &project, &symbol)?;
-    if matches.is_empty() {
+    let targets = symbol_targets::lookup_symbol_targets(&store, &project, &symbol)?;
+    if targets.searched_nothing {
         let message = lookup_symbol_not_found_message(&symbol);
         println!("{message}");
         if strict {
@@ -7092,12 +7093,10 @@ fn cmd_impact(
         }
         bail!(message);
     }
-    let exact_matches = exact_or_top_matches(&matches, &symbol);
-    if exact_matches.is_empty() {
+    if targets.nodes.is_empty() {
         bail!(lookup_symbol_not_found_message(&symbol));
     }
-    let owned = exact_matches.into_iter().cloned().collect::<Vec<_>>();
-    let grouped = group_definitions(&owned, file.as_deref());
+    let grouped = group_definitions(&targets.nodes, file.as_deref());
     let note = grouped.filtered_out.then(|| {
         format!(
             "no definition of \"{symbol}\" matches file \"{}\" - showing all definitions instead",
@@ -9615,13 +9614,11 @@ fn related_report_for_symbol(
     related: Related,
     file: Option<&str>,
 ) -> Result<RelatedReport> {
-    let matches = symbol_matches(store, project, symbol)?;
-    let exact_matches = exact_or_top_matches(&matches, symbol);
-    if exact_matches.is_empty() {
+    let targets = symbol_targets::lookup_symbol_targets(store, project, symbol)?.nodes;
+    if targets.is_empty() {
         bail!(lookup_symbol_not_found_message(symbol));
     }
-    let owned = exact_matches.into_iter().cloned().collect::<Vec<_>>();
-    let grouped = group_definitions(&owned, file);
+    let grouped = group_definitions(&targets, file);
     let note = grouped.filtered_out.then(|| {
         format!(
             "no definition of \"{symbol}\" matches file \"{}\" - showing all definitions instead",
@@ -9918,16 +9915,14 @@ fn godot_honesty_for_symbol(
     project: &Path,
     symbol: &str,
 ) -> Result<GodotHonestySummary> {
-    let matches = symbol_matches(store, project, symbol)?;
+    let targets = symbol_targets::lookup_symbol_targets(store, project, symbol)?.nodes;
     let mut summary = GodotHonestySummary::default();
-    let exact_matches = exact_or_top_matches(&matches, symbol);
-    if exact_matches.is_empty() {
+    if targets.is_empty() {
         bail!(lookup_symbol_not_found_message(symbol));
     }
     let traverser = GraphTraverser::new(store);
     let mut seen = HashSet::new();
-    for node in exact_matches {
-        let reach = traverser.godot_dynamic_reachability(node)?;
+    for reach in traverser.godot_dynamic_reachability_of(&targets)? {
         for r in &reach.reached_by {
             match r {
                 GodotReach::SceneOrResourceLink => summary.reached_via_scene = true,
@@ -9956,24 +9951,31 @@ fn symbol_matches(store: &Store, project: &Path, symbol: &str) -> Result<Vec<Nod
     )?;
     let nodes: Vec<Node> = results.into_iter().map(|r| r.node).collect();
     // GDScript `ClassName.member` qualified-name fallback: when the normal
-    // search found no node whose exact `name` equals the queried `symbol` and
-    // `symbol` is shaped `<Recv>.<member>`, try to resolve the dotted form to
-    // the same `Function` node the short name resolves to. GDScript
-    // `class_name X` globals are NOT pushed on the extractor's node stack, so
-    // a class method stores `name == qualified_name == <member>` and no dotted
-    // node exists — this mirrors the committed T2 resolver
-    // (`godot::resolve_class_member`). Returns the resolved nodes directly so
-    // callers/impact/query all resolve the dotted form to the exact target.
+    // search found no node whose exact `name` equals the queried `symbol`,
+    // resolve the dotted form through the class's file.
     if nodes.iter().all(|n| n.name != symbol)
-        && let Some(mut resolved) = resolve_gdscript_class_member(store, symbol)?
-        && !resolved.is_empty()
+        && let Some(resolved) = gdscript_class_member_targets(store, symbol)?
     {
-        for node in &mut resolved {
-            node.qualified_name = symbol.to_string();
-        }
         return Ok(resolved);
     }
     Ok(nodes)
+}
+
+/// The `Function` nodes a GDScript `<Recv>.<member>` names, each written as
+/// `symbol`, or `None` when `<Recv>` is no GDScript `class_name` with such a
+/// member ([`resolve_gdscript_class_member`]). GDScript `class_name X` globals
+/// are NOT pushed on the extractor's node stack, so a class method stores
+/// `name == qualified_name == <member>` and no dotted node exists — this
+/// mirrors the committed T2 resolver (`godot::resolve_class_member`), so
+/// callers/impact/query all resolve the dotted form to the exact target.
+fn gdscript_class_member_targets(store: &Store, symbol: &str) -> Result<Option<Vec<Node>>> {
+    let Some(mut resolved) = resolve_gdscript_class_member(store, symbol)? else {
+        return Ok(None);
+    };
+    for node in &mut resolved {
+        node.qualified_name = symbol.to_string();
+    }
+    Ok(Some(resolved))
 }
 
 /// Resolve a GDScript `<Recv>.<member>` symbol to the `Function` node(s) named

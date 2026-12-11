@@ -342,7 +342,7 @@ These are Tier-2 text-formatting differences (identical input schemas; equal
 output structure), not Tier-3 allowlist rules: they do not change a value the
 oracle compares on the SQLite golden surfaces.
 
-## Nix option paths in symbol lookups (deferred, OD-B47)
+## Nix option paths in symbol lookups
 
 colby's `findAllSymbols` (`src/graph/named-symbol-flow.ts` at `e8ddc4e2`, added
 with the Nix support of `7f325134`, #1190) reads a dotted lower-case token such
@@ -354,29 +354,145 @@ distinct Nix nodes among them, and falls through to its ordinary lookup when
 there is none. colby's callers, callees and impact tools and explore's exact
 targets for a dotted token use it (`tools.ts` at `e8ddc4e2`).
 
-The port reads the convention only for `codegraph_explore`'s named symbols
-(`find_all_symbol_nodes` in `crates/codegraph-graph/src/symbol_lookup.rs`, over
-`Store::nodes_by_name_prefix`). `codegraph_callers`, `codegraph_callees`,
-`codegraph_impact` and explore's exact targets look a token up through the MCP
-engine's `find_all_symbols` (`crates/codegraph-mcp/src/engine.rs`), and the
-CLI's `callers`, `callees` and `impact` commands through `symbol_matches` and
-`exact_or_top_matches` (`crates/codegraph-cli/src/main.rs`). Neither takes
-colby's Nix branch: a write site whose path extends the token (`<token>.<name>`)
-is never among the matches, the matches are not kept to Nix nodes, and the
-`options.<token>` declaration is found only where the qualified-name match
-accepts it (the CLI's `.<token>` suffix match can, the engine's `matches_symbol`
-cannot).
-
-On `7f325134`'s first fixture (`options.launchd.user.agents` declared in
-`modules/launchd.nix`, written as `launchd.user.agents.yabai` in
-`modules/yabai.nix`), the v0.56.0 binary answers MCP `codegraph_callers` and
-`codegraph_impact` for `launchd.user.agents` with "not found"; the CLI's
-`callers` and `impact` find the declaration through the suffix match and list
-the write site only as its caller; `codegraph explore` finds all three symbols.
+The port reads the convention in the same places, through one function
+(`nix_option_nodes` in `crates/codegraph-graph/src/symbol_lookup.rs`, over
+`Store::nodes_by_name_prefix`): explore's named symbols and Flow, and
+`codegraph_callers`, `codegraph_callees`, `codegraph_impact` and explore's exact
+targets (the MCP engine's `find_all_symbols`). The CLI's `callers`, `callees`
+and `impact` take it too (`crates/codegraph-cli/src/symbol_targets.rs`), where
+colby's CLI lookup (`lookupSymbolNodes`) has no Nix branch, so the CLI names
+the same nodes as the MCP tools. `codegraph_node` reads the token as a
+qualified name, as colby's does. On `7f325134`'s first fixture
+(`options.launchd.user.agents` declared in `modules/launchd.nix`, written as
+`launchd.user.agents.yabai` in `modules/yabai.nix`), MCP `codegraph_callers`
+and `codegraph_impact` for `launchd.user.agents`, which answered "not found" up
+to v0.57.1, name the declaration and the write site, and so do the CLI's
+targets (`x14_an_option_path_names_its_nix_nodes_in_callers_and_impact`,
+`crates/codegraph-cli/tests/probes/main.rs`).
 
 The mini golden holds no Nix file, so the Task 22 tools stay byte-identical on
-it. OD-B47 leaves the lookup to the next round (`UPSTREAM.md`, "Left for the
-next round").
+it.
+
+## Qualified symbol lookups
+
+colby's matcher (`matchesSymbol`, `qualifiedSymbolMatches` and
+`goPackageReader` in `src/graph/symbol-lookup.ts` and `src/graph/go-package.ts`
+at `461a5d87`) is ported in `crates/codegraph-graph/src/symbol_lookup.rs`, and
+the MCP tools, explore and the CLI read a written name through it. The
+differences:
+
+- **A Go `package` clause is read only from a file the index still holds.**
+  colby reads the head of the file on disk now, refusing only a path that
+  leads outside the project. The port reads it only from a file inside the
+  project through its links and proven the same as the index holds: the MCP
+  engine through the source probe its views use (the same size and
+  millisecond mtime, or the same content hash), the CLI when the size and
+  mtime are the indexed ones. A Go file edited since the last sync, rewritten
+  by a checkout (for the CLI), unreadable or linked out of the project
+  declares no package, so `gin.Context.Next` for a root package resolves only
+  after `codegraph sync`, and a package qualifier is judged by the path.
+- **A Lua or Luau member is named by its module's file and folders**
+  (KEEP-RUST). colby's matcher lets a path qualifier name a type member only
+  in Rust, Python and Go (`PATH_MODULE_LANGUAGES`,
+  `src/graph/symbol-lookup.ts:64` and `:137` at `461a5d87`), or when the
+  qualifier is the member's own type. A Lua or Luau module is a file
+  returning a table under a local name, so Kong's
+  `function _REQUEST.get_raw_path()` in `kong/pdk/request.lua` (line 437) is the
+  method `_REQUEST::get_raw_path`, and
+  `function M.fetch()` in `src/net/http.luau` is `M::fetch`; colby's matcher
+  names nothing for `kong.request.get_raw_path`, `request.get_raw_path`,
+  `http.validate_http_token`, `net.http.fetch` or `http.fetch`, since the
+  table's local name is never the file's. The port reads Lua and Luau as it
+  reads those three, so their module-table functions are named by the file
+  and folders their users import them by, as they were by the MCP engine's
+  own matcher before this port, which let a path name a member in every
+  language.
+- **A single colon reads as a scope in every language, after the name as
+  written** (KEEP-RUST). colby v1.6.4 reads a single colon as part of the name
+  in every language, Erlang included: a name holding no `::`, `.` or `/` is
+  not qualified (`isQualifiedSymbol`, `src/graph/symbol-lookup.ts:34-35` at
+  `461a5d87`, and the same test in `findSymbolMatches`, `src/mcp/tools.ts:9106`,
+  and `findAllSymbols`, `src/graph/named-symbol-flow.ts:75`), and the matcher
+  and `lastQualifierPart` split on `::`, `.` and `/` only (`:41`, `:98`), so
+  the `mod:fn/3` that its arity comment names (`:80`) keeps the colon in the
+  name and matches no `mod::fn/3`. The port matches a name as written first,
+  so a name holding a colon of its own selects its definition as colby's
+  does: an Objective-C selector (`View.initWithFrame:style:`), a TypeScript
+  event key (`user:created`, not also a `created` in `src/user.ts`), or a
+  Kong admin route by its qualified name
+  (`api_routes./upstreams/:upstreams/targets/:targets::PATCH`). When the name
+  as written selects nothing, the port reads each single colon as `::` in
+  every language and applies the same scope boundary, path rules and package
+  stage, so `Account:deposit` names `Account::deposit` and never
+  `OldAccount::deposit`, and the exact-name fallback keys on the part after
+  the last colon, so Kong's `Schema:validate`, which the search ranks below
+  its top 50, is found. These are native spellings: an Erlang remote call
+  `my_server:start/0`, a Lua or Luau method `Account:deposit`, a Python entry
+  point `pkg.mod:attr` (`http.client:HTTPResponse`). The name as written is
+  tried against the whole project, every language at once: when a node of
+  any language is named exactly so, such as a TypeScript event key
+  `'user:created'`, the colon reading does not run, so a Lua or Luau
+  `function user:created()` or an Erlang `user:created` written without its
+  arity is not found by that native spelling in the same project; write
+  `user::created` or `user.created` there. The path rules hold for a colon
+  spelling as for a dotted one: outside Rust, Python, Go, Lua and Luau a file
+  or folder names no type member, so gson's
+  `JsonPrimitive.java:getAsBigInteger` (and
+  `JsonPrimitive.java.getAsBigInteger`, in colby too) names nothing, where the
+  MCP engine's matcher before this port found `JsonPrimitive::getAsBigInteger`
+  only because the `java` folder of `src/main/java/` stood for the `.java`
+  qualifier; `JsonPrimitive:getAsBigInteger` or
+  `JsonPrimitive.getAsBigInteger` names the method, and a C# or Swift
+  `File.ext:member` is written the same way. The MCP engine's own
+  matcher before this port split every colon in every language, with a
+  substring test that also took `OldAccount::deposit` for `Account:deposit`,
+  and v0.56.0 finds `pkg.cli:main`; reading the colon as colby does would lose
+  names those versions find. `codegraph_node`, `codegraph_callers`,
+  `codegraph_callees`, `codegraph_impact` and the CLI's `callers`, `callees`
+  and `impact` read a name holding a single colon so (the CLI read
+  `my_server:start` and `Account:deposit` as bare names before this port, and
+  answered "not found"). Explore's named symbols and Flow take a query's
+  words only when they are identifiers joined by `.` or `::`, as colby's do,
+  so a word holding a single colon names no symbol there.
+- **A node is named by its whole qualified name** (KEEP-RUST). colby's
+  matcher takes a qualified query only for a node whose name is the query's
+  last part (`src/graph/symbol-lookup.ts:101-102` at `461a5d87`), so a route
+  whose name is not that part is found by its name alone (`GET /login`). The
+  port's lookup also takes, as written, every node whose qualified name is the
+  query, beside the matcher's selection: an Express route
+  `examples/auth/index.js::GET:/login` (named `GET /login`), a Go route
+  `http/triv.go::route:/flags` (named `ANY /flags`), a file by its path, a
+  Java import by its stored qualified name. `codegraph_node`,
+  `codegraph_callers`, `codegraph_callees`, `codegraph_impact`, the named
+  symbols of `codegraph_explore` and the CLI find them so. Before, the MCP
+  tools answered "not found", and the CLI's fallback below found such a node
+  only when the search's top 50 hits held it.
+- **The CLI keeps two rules of its own around the matcher**, which colby's CLI
+  lookup (`lookupSymbolNodes`) has neither of. A GDScript `Class.member` whose
+  `Class` is a `class_name` names the member in that class's file alone,
+  written `Class.member`, before the matcher runs, unless a node is named the
+  whole query: the matcher reads a folder named for the class
+  (`enemies/Goblin/`) as a path qualifier and would also take a helper
+  script's member of the same name beside it. When the class's file defines no
+  such member, or the name is written `Goblin::attack`, the name goes to the
+  matcher, which can then take the helper script's function, as the MCP tools
+  do (`Goblin.think` names the `think` of `enemies/Goblin/goblin_ai.gd`, where
+  the CLI answered "not found" before this port). When the matcher names
+  nothing for a qualified name, `callers`, `callees` and `impact` keep the
+  search's hits named exactly so, whose qualified name is the query, or whose
+  name ends with `.<query>` or `::<query>`, and read a Godot resource path as
+  before (`symbol_matches` and `exact_or_top_matches`).
+- **A bare name in callers, callees, impact and the CLI comes from the
+  search's top 50 hits.** colby's `findAllSymbols` and `lookupSymbolNodes`
+  take every definition of a bare name from the exact-name index. The port's
+  `codegraph_callers`, `codegraph_callees`, `codegraph_impact` and the CLI's
+  `callers`, `callees` and `impact` keep the hits named so among the search's
+  top 50, as before the matcher was ported, so a name with more definitions
+  than that is answered from the 50 the search ranks first. `codegraph_node`
+  and explore's named symbols and Flow take every definition, as colby's do.
+- **The viewer's flow search reads no `package` clause.** `/api/flow` resolves
+  a Go name by its path alone; explore's Flow reads the clause through the
+  MCP engine's source probe.
 
 ## `codegraph context` (Tier-2 content differences)
 
@@ -1044,7 +1160,9 @@ to match.
   of the reference's own language family. W7-21's dotted qualified names
   (`<file>::<Module>.<member>`) are new endings of that kind; no reference in
   the W7-21 review corpora reaches the matcher with one. Left to the next
-  round (OD-B29, `name_matcher.rs`).
+  round (OD-B29, `name_matcher.rs`). This is the resolver's match only: the
+  symbol lookups of the MCP tools, explore and the CLI end a qualified query
+  on a scope boundary ([qualified symbol lookups](#qualified-symbol-lookups)).
 - **Dart named constructors (#2380).** A named constructor, indexed as a
   method, is reached only by a call written through its class (`Foo.value(2)`).
   A call through a value of that type (a typed parameter or local, a chain's
