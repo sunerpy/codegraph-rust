@@ -538,7 +538,9 @@ for by the window's own last lines, never its definition's first line, a focus
 line, one of the window's first 12 lines or a line of a definition the window
 shows whole, so no section grows and no other file's budget moves. A window that
 cannot pay goes out without one; the `... (gap) ...` marker after it still says
-lines were left out.
+lines were left out. A file whose path holds whitespace gets no note either:
+explore splits a query on whitespace, so no query can name that path, and its
+windows go out as they were, with the bare marker.
 
 **What explore gathers.** The entry points are the search's eight best matches
 among functions, methods, classes and the other declaration kinds, variables
@@ -654,7 +656,8 @@ header ends with `· skeleton (signatures only — codegraph_explore a name for
 its full body; do NOT Read)` when no body is kept, else with `· focused (the
 methods you named in full, the rest as signatures — codegraph_explore a
 signature by name for its body; do NOT Read)`. A windowed body names each hole
-with the same ``… lines X-Y of `name` elided`` note, and signatures past a cap
+with the same ``… lines X-Y of `name` elided`` note, or with a bare
+`... (gap) ...` in a file whose path holds whitespace, and signatures past a cap
 end in `… +N more (signatures elided)`. `CODEGRAPH_ADAPTIVE_EXPLORE=0` (or
 `false`) turns the view off.
 

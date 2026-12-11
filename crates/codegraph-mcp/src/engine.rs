@@ -2519,7 +2519,11 @@ impl CodeGraphEngine {
                     let hole_end = windows.get(k + 1).map_or(end + 1, |next| next.0 + 1) - 1;
                     let mut text = number_source_lines_at(&file_lines[lo..hi], lo + 1);
                     if hole_end > hi {
-                        text.push_str(&elided_body_note(file_path, &n.name, hi + 1, hole_end));
+                        if query_can_name_path(file_path) {
+                            text.push_str(&elided_body_note(file_path, &n.name, hi + 1, hole_end));
+                        } else {
+                            text.push_str("\n\n... (gap) ...");
+                        }
                     }
                     parts.push((lo + 1, hi, text));
                 }
@@ -5843,6 +5847,14 @@ fn elided_body_note(file_path: &str, name: &str, from: usize, to: usize) -> Stri
     )
 }
 
+/// Whether a query can name `file_path` for [`elided_body_note`]'s
+/// follow-up. explore splits a query on whitespace (`query_paths`), so a path
+/// holding any is never one of its words and the line range would return
+/// nothing; such a hole keeps its bare `... (gap) ...` marker instead.
+fn query_can_name_path(file_path: &str) -> bool {
+    !file_path.chars().any(char::is_whitespace)
+}
+
 /// What [`note_cut_windows`] needs of the cluster a ceiling window cut.
 struct CeilingCut<'a> {
     /// The cluster's padded span end, 0-based exclusive. No note runs past it,
@@ -5867,13 +5879,20 @@ struct CeilingCut<'a> {
 /// focus line, a line of the window's first [`MIN_WINDOW_LINES`], or a line
 /// of a member the window shows whole. So a note costs a line or two of the
 /// body it is cut from and nothing anywhere else; a window that cannot pay
-/// goes out as it was, without a note.
+/// goes out as it was, without a note. So does every window of a file whose
+/// path no query can name ([`query_can_name_path`]).
 fn note_cut_windows(
     file_lines: &[&str],
     file_path: &str,
     windows: &[(usize, usize)],
     cut: &CeilingCut<'_>,
 ) -> Vec<(usize, usize, String)> {
+    if !query_can_name_path(file_path) {
+        return windows
+            .iter()
+            .map(|&(lo, hi)| (lo, hi, String::new()))
+            .collect();
+    }
     windows
         .iter()
         .enumerate()
