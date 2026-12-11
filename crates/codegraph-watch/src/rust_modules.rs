@@ -126,8 +126,12 @@
 //! files below it hold, it reads what a path through the module finds
 //! there, as the resolver reads it for the paths the rule moves: for a
 //! `use` or a glob that came or went with no `pub`, the paths written in
-//! its module (or a module inside it), which alone see it; for one with a
-//! `pub` of any form and for the other rules, a path written anywhere. That
+//! its module (or a module inside it), which alone see it, unless an
+//! import with a `pub` written there reads it and passes it on (`pub use
+//! super::q;` in a child for `use super::q;`, in turn through imports with
+//! none) or a module that globs it from inside passes it on by `pub`; for
+//! one with a `pub` of any form, for one so passed on and for the other
+//! rules, a path written anywhere. That
 //! is the module's items, the names its module-level `use`s bind, what each
 //! of its globs brings in from where it is written (all of a module it is
 //! inside, the `pub` part of any other), and in turn the same of the
@@ -1096,7 +1100,13 @@ impl Rows {
             // that see it: written anywhere for a `pub` one, else inside the
             // module it is written in.
             if binds_module {
-                let readers = if is_pub {
+                let exposed = match &local {
+                    Some(local) => {
+                        self.exposed(&writer, local, project_root, 0, &mut BTreeSet::new())
+                    }
+                    None => self.writes_pub_import(&writer),
+                };
+                let readers = if is_pub || exposed {
                     Readers::ANYWHERE
                 } else {
                     Readers::inside(&writer)
@@ -1106,6 +1116,106 @@ impl Rows {
                 }
             }
         }
+    }
+
+    /// Whether a path written outside `module` may read its binding `name`
+    /// that has no `pub`: through a `use` or a glob written in `module` or a
+    /// module inside it whose path reads that binding there (its head `name`
+    /// in a module that sees it, or a step to `name` past a part that may
+    /// name one: `pub use super::q;` in a child for `use super::q;`) and has
+    /// a `pub` of any form; in turn through one with none that binds a name a
+    /// path from outside may read so, or that brings names in for a module
+    /// writing a `pub` import; or through a module that globs `module` from
+    /// inside it and passes what it sees on by `pub`.
+    fn exposed(
+        &mut self,
+        module: &Target,
+        name: &str,
+        project_root: &Path,
+        depth: usize,
+        seen: &mut BTreeSet<(Target, String)>,
+    ) -> bool {
+        if depth > MAX_GLOB_DEPTH {
+            return true;
+        }
+        if !seen.insert((module.clone(), name.to_string())) {
+            return false;
+        }
+        let viewers = self.glob_viewers(module, false, project_root);
+        if viewers.iter().any(|(_, passes)| *passes) {
+            return true;
+        }
+        let mut seeing = vec![module.clone()];
+        seeing.extend(viewers.into_iter().map(|(viewer, _)| viewer));
+        let mut found = Vec::new();
+        for file in self.held_files(module) {
+            for row in self.of(&file) {
+                for (is_pub, block, segs, local) in row.use_entries() {
+                    let writer = Target {
+                        file: file.clone(),
+                        block: block.to_string(),
+                    };
+                    if within(&writer, module) {
+                        found.push((
+                            writer,
+                            segs.iter()
+                                .map(|seg| (*seg).to_string())
+                                .collect::<Vec<_>>(),
+                            local.map(str::to_string),
+                            is_pub,
+                        ));
+                    }
+                }
+            }
+        }
+        for (writer, segs, local, is_pub) in found {
+            let mut reads =
+                segs.first().is_some_and(|head| head == name) && seeing.contains(&writer);
+            for at in 1..segs.len() {
+                if reads {
+                    break;
+                }
+                if segs[at] == name {
+                    for seen_at in &seeing {
+                        if self.may_name(&writer, &segs[..at], seen_at, project_root) {
+                            reads = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !reads {
+                continue;
+            }
+            let passes = is_pub
+                || match &local {
+                    Some(local) => self.exposed(&writer, local, project_root, depth + 1, seen),
+                    None => self.writes_pub_import(&writer),
+                };
+            if passes {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether a `use` or a glob with a `pub` of any form is written in
+    /// `module` or a module inside it.
+    fn writes_pub_import(&self, module: &Target) -> bool {
+        self.held_files(module).iter().any(|file| {
+            self.of(file).iter().any(|row| {
+                row.use_entries().any(|(is_pub, block, _, _)| {
+                    is_pub
+                        && within(
+                            &Target {
+                                file: file.clone(),
+                                block: block.to_string(),
+                            },
+                            module,
+                        )
+                })
+            })
+        })
     }
 
     /// Whether `module` holds a module `name` of its own, before and after
@@ -1475,10 +1585,13 @@ impl Rows {
             block: block.to_string(),
         };
         let mut seen = BTreeSet::new();
+        // A path looks the name up through a glob written anywhere for a
+        // `pub` one or where the module passes the name on, else inside its
+        // module.
+        let exposed = globs.iter().any(|(_, is_pub)| !is_pub)
+            && self.exposed(&module, name, project_root, 0, &mut BTreeSet::new());
         for (segs, is_pub) in globs {
-            // A path looks the name up through the glob written anywhere for
-            // a `pub` one, else inside its module.
-            let readers = if is_pub {
+            let readers = if is_pub || exposed {
                 Readers::ANYWHERE
             } else {
                 Readers::inside(&module)
@@ -1817,9 +1930,14 @@ fn seeds(
                 file: path.to_string(),
                 block: block.to_string(),
             };
+            // A module that sees what the glob brings in through a glob of
+            // its own (`use super::*;` below it) has the namesakes its other
+            // globs bring in beside those: what a path finds in them there.
+            let viewers = rows.glob_viewers(&module, is_pub != "0", project_root);
             // What the glob brings in is read by a path written inside its
-            // module, and anywhere for a `pub` one.
-            let readers = if is_pub == "0" {
+            // module, and anywhere for a `pub` one or one a module that
+            // globs it passes on by `pub`.
+            let readers = if is_pub == "0" && viewers.iter().all(|(_, passes)| !passes) {
                 Readers::inside(&module)
             } else {
                 Readers::ANYWHERE
@@ -1835,10 +1953,6 @@ fn seeds(
                 &mut reached,
                 &mut brought,
             );
-            // A module that sees what the glob brings in through a glob of
-            // its own (`use super::*;` below it) has the namesakes its other
-            // globs bring in beside those: what a path finds in them there.
-            let viewers = rows.glob_viewers(&module, is_pub != "0", project_root);
             for name in &brought {
                 rows.shadowed_names(path, block, name, project_root, &mut reached);
                 for (viewer, _) in &viewers {
@@ -1917,7 +2031,9 @@ fn seeds(
                 file: path.to_string(),
                 block: block.to_string(),
             };
-            let readers = if is_pub == "0" {
+            let readers = if is_pub == "0"
+                && !rows.exposed(&writer, local, project_root, 0, &mut BTreeSet::new())
+            {
                 Readers::inside(&writer)
             } else {
                 Readers::ANYWHERE

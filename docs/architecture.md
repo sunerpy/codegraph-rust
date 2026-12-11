@@ -1347,8 +1347,10 @@ the module's file comes or goes or its braces flip, since a walk through a modul
 does not hold finds nothing, as through an empty one or one that can't be told; wherever these rules read what a
 module passes on, or what it and the files below it hold, they read what a path through the module
 finds there, as the resolver reads it for the paths the rule moves (written in the module of a `use`
-or glob with no `pub` that came or went, anywhere for one with a `pub` of any form and for the other
-rules): the module's items, the names its module-level `use`s bind, what each of its globs brings in
+or glob with no `pub` that came or went, unless an import with a `pub` written there reads it and
+passes it on, `pub use super::q;` in a child for `use super::q;`, or a module that globs it from
+inside passes it on by `pub`; anywhere for one with a `pub` of any form, for one so passed on and for
+the other rules): the module's items, the names its module-level `use`s bind, what each of its globs brings in
 from where it is written, and in turn the same of the modules such a glob may name, of a module such a
 `use` binds (`pub use crate::z as zz;`, `use crate::zz;`, which a path through it walks on into) and of
 the files below them; a `use` or glob with no `pub` gives them only to paths written inside its
