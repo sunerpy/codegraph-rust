@@ -3830,8 +3830,9 @@ fn a_crate_wide_pub_reaches_no_other_crate_through_a_glob() {
 }
 
 /// `src/m.rs` imports from `src/a.rs` as `imports` says; `src/m/child.rs`,
-/// inside `m`, and `src/r.rs`, outside it, each call `x`, `y` and
-/// `zz::w` through `m`, and `r` binds `crate::m::x` by a `use` of its own.
+/// inside `m`, and `src/r.rs`, outside it, each call `x` and `zz::w`
+/// through `m`, and the name `y` `m` may bind by a `use` that renames it
+/// again (`use super::y as cy;`); `r` binds `crate::m::x` so too.
 fn import_privacy_project(imports: &str) -> Indexed {
     index(&[
         (
@@ -3846,18 +3847,18 @@ fn import_privacy_project(imports: &str) -> Indexed {
         ("src/m.rs", &format!("{imports}pub mod child;\n")),
         (
             "src/m/child.rs",
-            "pub fn inside() {\n    super::x();\n    super::y();\n    super::zz::w();\n    \
-             crate::m::x();\n}\n",
+            "use super::y as cy;\n\npub fn inside() {\n    super::x();\n    super::zz::w();\n    \
+             crate::m::x();\n    cy();\n}\n",
         ),
         (
             "src/r.rs",
-            "use crate::m::x as mx;\n\npub fn outside() {\n    crate::m::x();\n    crate::m::y();\n    \
-             crate::m::zz::w();\n    mx();\n}\n",
+            "use crate::m::x as mx;\nuse crate::m::y as my;\n\npub fn outside() {\n    \
+             crate::m::x();\n    crate::m::zz::w();\n    mx();\n    my();\n}\n",
         ),
     ])
 }
 
-/// What `inside` and `outside` call, each once.
+/// What `inside` and `outside` call, each target once.
 fn import_privacy_calls(imports: &str) -> (Vec<String>, Vec<String>) {
     let project = import_privacy_project(imports);
     let graph = project.graph();
