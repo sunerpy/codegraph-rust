@@ -20,8 +20,8 @@ use codegraph_core::file_class::{is_generated_file, is_test_file};
 use codegraph_core::types::{Edge, EdgeKind, FileRecord, Language, Node, NodeKind};
 use codegraph_graph::branch_guards::{guard_label, guards_at, supports_branch_guards};
 use codegraph_graph::graph::{
-    CALL_SITES_SHOWN, CallSiteDirection, CallSiteRow, GodotReach, GraphTraverser, call_site_lines,
-    format_call_site_lines, group_definitions,
+    CALL_SITES_SHOWN, CallSiteDirection, CallSiteRow, GodotReach, GraphTraverser, ImpactBudget,
+    call_site_lines, format_call_site_lines, group_definitions,
 };
 use codegraph_graph::named_symbol_flow::{
     FlowStep, NamedSymbolFlow, NamedSymbolFlowOptions, resolve_named_symbol_flow_in,
@@ -849,12 +849,16 @@ impl CodeGraphEngine {
             String::new()
         };
         let traverser = GraphTraverser::new(&self.store);
-        // Each definition's walk stops at the safety budget; the answer says
-        // when one did (#3125).
+        // The walk from each declaration stops at the safety budget, and the
+        // walks of a definition's same-file overloads merge within the same
+        // budget: past it, a later walk's new symbols and edges are left out.
+        // The answer says when either cut it (#3125, upstream `impactOf`).
+        let budget = ImpactBudget::DEFAULT;
         let impact_of =
             |roots: &[Node]| -> anyhow::Result<(Vec<String>, HashMap<String, Node>, bool)> {
                 let mut order = Vec::new();
                 let mut nodes = HashMap::new();
+                let mut edges = HashSet::new();
                 let mut truncated = false;
                 for root in roots {
                     let sub = traverser.get_impact_radius(&root.id, depth)?;
@@ -862,9 +866,27 @@ impl CodeGraphEngine {
                     for id in &sub.node_order {
                         if let Some(node) = sub.nodes.get(id) {
                             if !nodes.contains_key(id) {
+                                if nodes.len() >= budget.max_nodes {
+                                    truncated = true;
+                                    continue;
+                                }
                                 order.push(id.clone());
                             }
                             nodes.insert(id.clone(), node.clone());
+                        }
+                    }
+                    for edge in &sub.edges {
+                        if !nodes.contains_key(&edge.source) || !nodes.contains_key(&edge.target) {
+                            truncated = true;
+                            continue;
+                        }
+                        let key = (edge.source.clone(), edge.target.clone(), edge.kind);
+                        if !edges.contains(&key) {
+                            if edges.len() >= budget.max_edges {
+                                truncated = true;
+                                continue;
+                            }
+                            edges.insert(key);
                         }
                     }
                 }

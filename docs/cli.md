@@ -1151,13 +1151,16 @@ referrers under `affected`; it now reports `edgeCount: 12` with
 
 ### The safety budget
 
-Each definition's walk stops at 10,000 symbols and 50,000 edges, which is not
-configurable. Only a new symbol or a newly recorded edge spends the budget;
-re-expanding a symbol from a nearer depth is free, and `contains` edges into a
-dependent never take a slot. Each read is ordered by edge kind, dependent, line
-and column before it spends the budget, so the same graph is always cut the
-same way, and `affected` lists dependents in that order. A cut walk prints one
-line on stderr, with or without `--json`:
+The walk from each declaration stops at 10,000 symbols and 50,000 edges, which
+is not configurable. A definition with same-file overloads walks from each of
+them and merges the walks with no further cap, so its answer can hold more
+than 10,000 symbols (`codegraph_impact` holds the merged answer to the same
+budget, see [`mcp.md`](mcp.md#tool-usage-notes)). Only a new symbol or a newly
+recorded edge spends the budget; re-expanding a symbol from a nearer depth is
+free, and `contains` edges into a dependent never take a slot. Each read is
+ordered by edge kind, dependent, line and column before it spends the budget,
+so the same graph is always cut the same way, and `affected` lists dependents
+in that order. A cut walk prints one line on stderr, with or without `--json`:
 
 ```text
 warning: Result truncated at the safety limit (10000 symbols or 50000 edges per definition). Narrow it with --file or a smaller --depth.

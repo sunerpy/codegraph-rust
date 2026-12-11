@@ -850,15 +850,19 @@ path, at most ten Nix nodes in all.
 symbol that would break if the queried symbol changed. Use it before a refactor
 to understand the blast radius instead of walking callers manually.
 
-Each definition's walk stops at a safety budget of 10,000 symbols and 50,000
-edges, which is not configurable. Only a new symbol or a newly recorded edge
-spends it; re-expanding a symbol from a nearer depth is free, and `contains`
-edges into a dependent never take a slot. Each read is ordered by edge kind,
-dependent, line and column before it spends the budget, so the same graph is
-always cut the same way, and dependents are listed in that order. A cut answer
-says `affects N symbols (truncated at safety limit)` in its heading and adds
-a line saying the result was truncated and to narrow it with `file` or a
-smaller `depth`.
+The walk from each declaration stops at a safety budget of 10,000 symbols and
+50,000 edges, which is not configurable. Only a new symbol or a newly recorded
+edge spends it; re-expanding a symbol from a nearer depth is free, and
+`contains` edges into a dependent never take a slot. Each read is ordered by
+edge kind, dependent, line and column before it spends the budget, so the same
+graph is always cut the same way, and dependents are listed in that order.
+Same-file overloads are one definition with a walk from each of them, and their
+merged answer is held to the same 10,000 symbols and 50,000 distinct edges
+(source, target and kind): once it holds that many, a later walk's new symbols
+and edges are left out and the answer is cut. A cut answer says
+`affects N symbols (truncated at safety limit)` in its heading and adds a line
+saying the result was truncated and to narrow it with `file` or a smaller
+`depth`.
 
 **`codegraph_check`** returns cycles as ordered lists of file paths. It's
 additive: most projects have zero cycles; run it after a large dependency
