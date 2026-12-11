@@ -47,8 +47,23 @@
 //!   a `use` through the glob's module (`use super::q;`, in turn through a
 //!   module that passes it on), which two of one name leave to name
 //!   matching and a `use` takes ahead of a glob.
-//!   Where the lane can't
-//!   read a module the glob may name, a path through it may fall back to
+//!   For a private glob that no module passes on by `pub` (none of those
+//!   modules globs it by `pub`), a path's head or step finds the modules it
+//!   brings in only where it reads the glob's module, in the files that
+//!   module holds: what a path finds through them re-resolves at its sites
+//!   in those files alone (the edges to those names, the unresolved
+//!   references by their tails, the names a rename or a `let` written there
+//!   takes from them), and those files re-resolve whole where the lane
+//!   can't read a module the glob may name. A lookup of a path's last
+//!   segment, or of a `use`'s name, from anywhere reads the module's private
+//!   globs too: the names the glob brings in, those of its modules, and what
+//!   a `use` written in the module or below it binds whose walk reads them
+//!   (its head one of them in a module that sees them, or a step to one
+//!   past a part that may name such a module: its name, its last segment
+//!   and, for one that binds a module, what that module passes on and
+//!   holds) are touched everywhere.
+//!   For any other glob, where the lane can't read a module the glob may
+//!   name, a path through it may fall back to
 //!   name matching for any name, so the files below the glob's module
 //!   re-resolve whole as well, beside what the rest of the walk tells,
 //!   which reads on past that module: a glob path from the standard
@@ -386,6 +401,8 @@ struct Rows {
     stored: BTreeMap<String, ModuleRow>,
     changed: BTreeMap<String, Vec<ModuleRow>>,
     files: Vec<String>,
+    /// The Rust files that came or went in this sync.
+    moved: BTreeSet<String>,
     graph: Option<RustCrateGraph>,
     /// Each name a `use` renames something to → the names it renames.
     renamed: Option<BTreeMap<String, BTreeSet<String>>>,
@@ -442,6 +459,7 @@ impl Rows {
             stored,
             changed,
             files,
+            moved: BTreeSet::new(),
             graph: None,
             renamed: None,
             inline: None,
@@ -881,6 +899,123 @@ impl Rows {
             at = next;
         }
         out
+    }
+
+    /// The Rust files of `module` and of the modules inside it: its file,
+    /// and every Rust file below its directory.
+    fn held_files(&self, module: &Target) -> Vec<String> {
+        let mut files = vec![module.file.clone()];
+        for file in self.below(&module.tree_dir()) {
+            if file != module.file && module.holds(&file) {
+                files.push(file);
+            }
+        }
+        files
+    }
+
+    /// The names a `use` binds whose walk reads what a glob written in
+    /// `module` brings in (`brought`, the names of its modules): a `use`
+    /// written in `module` or in a module inside it whose path's head is
+    /// one of them in one of the modules that see them (`seeing`:
+    /// `module`, and those that glob it from inside,
+    /// [`Self::glob_viewers`]), or whose path steps to one of them past a
+    /// part that may name one of those ([`Self::may_name`]). A lookup of the
+    /// `use`'s name from anywhere walks its path where it is written: its
+    /// name, its path's last segment and, for one that binds a module,
+    /// what that module passes on and holds below it.
+    fn uses_through(
+        &mut self,
+        module: &Target,
+        seeing: &[Target],
+        brought: &BTreeSet<String>,
+        project_root: &Path,
+        out: &mut BTreeSet<String>,
+    ) {
+        let mut found = Vec::new();
+        for file in self.held_files(module) {
+            for row in self.of(&file) {
+                for (_, block, segs, local) in row.use_entries() {
+                    let Some(local) = local else {
+                        continue;
+                    };
+                    let writer = Target {
+                        file: file.clone(),
+                        block: block.to_string(),
+                    };
+                    if within(&writer, module) {
+                        found.push((
+                            writer,
+                            segs.iter()
+                                .map(|seg| (*seg).to_string())
+                                .collect::<Vec<_>>(),
+                            local.to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+        for (writer, segs, local) in found {
+            let mut reads = segs.first().is_some_and(|head| brought.contains(head))
+                && seeing.contains(&writer)
+                && !self.shadows_globs(&writer, &segs[0], project_root);
+            for at in 1..segs.len() {
+                if reads {
+                    break;
+                }
+                if brought.contains(&segs[at]) {
+                    for seen in seeing {
+                        if self.may_name(&writer, &segs[..at], seen, project_root)
+                            && !self.shadows_globs(seen, &segs[at], project_root)
+                        {
+                            reads = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !reads {
+                continue;
+            }
+            out.insert(local.clone());
+            if let Some(last) = segs.last() {
+                out.insert(last.clone());
+            }
+            if local
+                .chars()
+                .next()
+                .is_some_and(|first| !first.is_ascii_uppercase())
+            {
+                for bound in self.glob_targets(&writer.file, &writer.block, &segs, project_root) {
+                    self.passed_on(&bound.file, project_root, 0, &mut BTreeSet::new(), out);
+                    self.tree_names(&bound, project_root, out);
+                }
+            }
+        }
+    }
+
+    /// Whether `module` holds a module `name` of its own, before and after
+    /// this sync, which a step finds ahead of what its globs bring in: an
+    /// inline module, a file in its directory (in another target's root, one
+    /// its `mod` line declares), or one a `#[path]` or a `cfg_attr` path
+    /// places, which can't be followed either way.
+    fn shadows_globs(&mut self, module: &Target, name: &str, project_root: &Path) -> bool {
+        let at = join(&module.tree_dir(), name);
+        let file = [format!("{at}.rs"), join(&at, "mod.rs")]
+            .into_iter()
+            .any(|file| self.files.binary_search(&file).is_ok() && !self.moved.contains(&file));
+        let other_root = file && self.graph(project_root).is_other_root(&module.file);
+        let inline = if module.block.is_empty() {
+            name.to_string()
+        } else {
+            format!("{}/{name}", module.block)
+        };
+        let rows = self.of(&module.file);
+        !rows.is_empty()
+            && rows.iter().all(|row| {
+                row.path_mods.contains(name)
+                    || row.blocks.contains(&inline)
+                    || (file && (!other_root || row.mods.contains(name)))
+            })
     }
 
     /// The Rust files below the directory `dir`, at any depth.
@@ -1380,7 +1515,9 @@ impl Rows {
     }
 }
 
-/// The names one changed file's rows move.
+/// The names one changed file's rows move: `names` everywhere, `scoped` in
+/// the files a module holds alone ([`Rows::held_files`]).
+#[allow(clippy::too_many_arguments)]
 fn seeds(
     path: &str,
     old: &ModuleRow,
@@ -1388,6 +1525,7 @@ fn seeds(
     rows: &mut Rows,
     project_root: &Path,
     names: &mut BTreeSet<String>,
+    scoped: &mut Vec<(Target, BTreeSet<String>)>,
     whole: &mut BTreeSet<String>,
 ) {
     let dir = module_dir(path);
@@ -1413,6 +1551,7 @@ fn seeds(
             // the glob may name, the files below this module re-resolve
             // whole as well, and the rest of the walk is read past it.
             let mut brought = BTreeSet::new();
+            let mut reached = BTreeSet::new();
             let readable = rows.glob_reach_names(
                 path,
                 block,
@@ -1420,7 +1559,7 @@ fn seeds(
                 project_root,
                 0,
                 &mut BTreeSet::new(),
-                names,
+                &mut reached,
                 &mut brought,
             );
             // A module that sees what the glob brings in through a glob of
@@ -1431,26 +1570,52 @@ fn seeds(
                 block: block.to_string(),
             };
             let viewers = rows.glob_viewers(&module, is_pub != "0", project_root);
-            for name in brought {
-                rows.shadowed_names(path, block, &name, project_root, names);
+            for name in &brought {
+                rows.shadowed_names(path, block, name, project_root, &mut reached);
                 for (viewer, _) in &viewers {
-                    rows.shadowed_names(&viewer.file, &viewer.block, &name, project_root, names);
+                    rows.shadowed_names(
+                        &viewer.file,
+                        &viewer.block,
+                        name,
+                        project_root,
+                        &mut reached,
+                    );
                 }
                 // And so does a module that binds one of those modules by a
                 // `use` through the glob's module, beside its own globs.
-                for (reacher, known_as) in rows.reachers(&module, &name, project_root) {
+                for (reacher, known_as) in rows.reachers(&module, name, project_root) {
                     rows.shadowed_names(
                         &reacher.file,
                         &reacher.block,
                         &known_as,
                         project_root,
-                        names,
+                        &mut reached,
                     );
                 }
-                names.insert(name);
             }
-            if !readable {
-                whole.insert(module_block_dir(path, block));
+            names.extend(brought.iter().cloned());
+            // A private glob that no module passes on by `pub`: a step or a
+            // head finds the modules it brings in only where it reads the
+            // glob's module, in the files that module holds, so what a path
+            // finds through them re-resolves there alone (all of them, where
+            // the lane can't read a module the glob may name). A lookup of a
+            // path's last segment, or of a `use`'s name, from anywhere reads
+            // it too: the names it brings in, those of its modules and what
+            // a `use` binds whose walk reads them are touched everywhere.
+            if is_pub == "0" && viewers.iter().all(|(_, passes)| !passes) {
+                let mut seeing = vec![module.clone()];
+                seeing.extend(viewers.into_iter().map(|(viewer, _)| viewer));
+                rows.uses_through(&module, &seeing, &brought, project_root, names);
+                if readable {
+                    scoped.push((module, reached));
+                } else {
+                    whole.insert(module_block_dir(path, block));
+                }
+            } else {
+                names.extend(reached);
+                if !readable {
+                    whole.insert(module_block_dir(path, block));
+                }
             }
             // A `pub` glob (of any reach) passes those modules on to a path
             // through this module from elsewhere: what a path finds in them.
@@ -1803,12 +1968,15 @@ pub(crate) fn rust_module_refresh(
         }
     }
     let mut rows = if walks {
-        Some(Rows::load(store, changes)?)
+        let mut rows = Rows::load(store, changes)?;
+        rows.moved = came_or_went.iter().map(|file| (*file).clone()).collect();
+        Some(rows)
     } else {
         None
     };
     let mut names = BTreeSet::new();
     let mut moved_items = BTreeSet::new();
+    let mut scoped = Vec::new();
     let mut whole = BTreeSet::new();
     for (path, change) in &changes.changes {
         refresh.rows.insert(path.clone(), change.new_row.clone());
@@ -1825,7 +1993,16 @@ pub(crate) fn rust_module_refresh(
                 .map(|(_, name)| name.to_string()),
         );
         if let Some(rows) = rows.as_mut() {
-            seeds(path, old, new, rows, project_root, &mut names, &mut whole);
+            seeds(
+                path,
+                old,
+                new,
+                rows,
+                project_root,
+                &mut names,
+                &mut scoped,
+                &mut whole,
+            );
         }
         own_seeds(old, new, &mut names);
     }
@@ -1875,6 +2052,68 @@ pub(crate) fn rust_module_refresh(
                     if unchanged(&below) {
                         refresh.files.insert(below);
                     }
+                }
+            }
+        }
+    }
+    // What a private glob brings in that a path finds only where it reads
+    // the glob's module: the references to those names in the files that
+    // module holds re-resolve at their sites, the edges to them (into
+    // other files or their own) and the unresolved ones by their tails (a
+    // bare name's tail is the name), with the names a rename or a local
+    // written there takes from them.
+    if let Some(rows) = rows.as_mut() {
+        for (module, reached) in scoped {
+            let readers: BTreeSet<String> = rows
+                .held_files(&module)
+                .into_iter()
+                .filter(|file| unchanged(file))
+                .collect();
+            if readers.is_empty() {
+                continue;
+            }
+            let mut wanted = reached;
+            let mut waiting = Vec::new();
+            for file in &readers {
+                for row in rows.of(file) {
+                    for (leaf, local) in row.renames.iter().chain(&row.held) {
+                        if wanted.contains(leaf) {
+                            waiting.push(local.clone());
+                        }
+                    }
+                }
+            }
+            wanted.extend(waiting);
+            let list: Vec<String> = wanted
+                .iter()
+                .filter(|name| !names.contains(*name))
+                .cloned()
+                .collect();
+            if list.is_empty() {
+                continue;
+            }
+            for affected in store
+                .reference_sites_of_edges_to_named_targets(&list)?
+                .into_iter()
+                .chain(store.reference_sites_of_same_file_edges_to_named_targets(&list)?)
+            {
+                if readers.contains(&affected.file_path) {
+                    refresh.sites.push(affected);
+                }
+            }
+            let wanted: HashSet<&str> = list.iter().map(String::as_str).collect();
+            let files: Vec<String> = readers.iter().cloned().collect();
+            for reference in store.unresolved_refs_by_files(&files)? {
+                let name = reference.reference_name.as_str();
+                if wanted.contains(name.rsplit([':', '.']).next().unwrap_or(name)) {
+                    refresh.sites.push(FileReferenceSite {
+                        file_path: reference.file_path,
+                        site: Some(ReferenceSite {
+                            from_node_id: reference.from_node_id,
+                            line: reference.line,
+                            col: reference.col,
+                        }),
+                    });
                 }
             }
         }

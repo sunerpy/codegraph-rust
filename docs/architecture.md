@@ -1357,7 +1357,17 @@ module that sees what the glob brings in through a glob of its own bring in ther
 may name the module, from inside it, or from anywhere where what it sees passes on by `pub`, in
 turn), or of a module that binds one of those modules by a `use` through the glob's module (`use
 super::q;`, in turn through a module that passes it on), which two of one name leave to name
-matching and a `use` takes ahead of a glob, are touched; where the lane can't read a
+matching and a `use` takes ahead of a glob, are touched; for a private glob that no module
+passes on by `pub` (none of those modules globs it by `pub`), a path's head or step finds the
+modules it brings in only where it reads the glob's module, so what a path finds through them
+re-resolves at its sites in the files that module holds alone (the edges to those names, the
+unresolved references by their tails, the names a rename or a `let` written there takes from them),
+and those files re-resolve whole where the lane can't read a module the glob may name, while the
+names the glob brings in, those of its modules, and what a `use` written in the module or below it
+binds whose walk reads them (its head one of them in a module that sees them, or a step to one
+past a part that may name such a module) are touched everywhere, as a lookup of a path's last
+segment or of a `use`'s name from anywhere reads the module's private globs; for any other glob
+where the lane can't read a
 module the glob may name (a glob path from
 `std` or an outside crate, through a `#[path]` module, through a step that names no module of the
 project, or whose head the module binds by such a `use`; no module the lane knows by the path's last
