@@ -999,7 +999,11 @@ since resolution there reads declaration text no node records (a C function's
 `static`); an Erlang function that came, went or changed touches its name with
 its arity as well (`do_get/3`), the name a bare call is written and parked
 under, so a call waiting for the module it imports from or a header to declare
-the function is retried however many share it; a Python import statement that comes or goes counts the names it
+the function is retried however many share it; a qualified name whose nodes'
+kinds change (a Kotlin property, a Scala value or a function becoming an
+`object` of the same name at the same lines) touches the names of the nodes
+filed under it, though those nodes did not change, since what a node is filed
+under can keep it from a reference elsewhere; a Python import statement that comes or goes counts the names it
 can re-export as changed (what it binds, and for a star import every name the
 module offers, as deep as the re-export walk looks), since an importer's name
 then moves with no node of it changing; and a changed Python file refreshes the
