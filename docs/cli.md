@@ -926,11 +926,15 @@ cleanly). A file the index could not read has `size` `-1` and the one error
 
 `isTest` is `true` for a file named as a test (`test_foo.py`, `foo_test.go`,
 `foo.spec.ts`, `foo_unittest.cc`, `FooTest.kt`, `BarTests.swift`) or under a test
-or test-support folder (`tests/`, `__tests__/`, `spec/`, `e2e/`, `testing/`,
-`testdata/`, `fakes/`, `mocks/`, a `*-test` module). A file under a unit-test
-folder, `unittests/` or one named `<name>_unittest/`, `<name>-unittest/`,
-`<name>_unittests/` or `<name>-unittests/`, is not a test file: upstream's rule
-for those folders (#2484) is not ported yet. `codegraph node <file>` says
+or test-support folder: `test/`, `tests/`, `spec/`, `specs/` and `e2e/` at any
+depth; `__tests__/`, `testlib/` and `testing/` below another folder (a file
+directly under a top-level `__tests__/` or `testing/` is not marked, as
+upstream); and test-support folders such as `testdata/`, `fakes/`, `mocks/`,
+`__mocks__/` or a `*-test` module. A unit-test folder, `unittests/` or one named `<name>_unittest/`,
+`<name>-unittest/`, `<name>_unittests/` or `<name>-unittests/`, does not by
+itself make a file a test file: upstream's rule for those folders (#2484) is not
+ported yet. A file in one whose own name reads as a test, such as
+`unittests/foo_unittest.cc`, still is. `codegraph node <file>` says
 `· test file` after the path in the header of a test file.
 
 ### Files by package

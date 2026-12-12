@@ -393,7 +393,7 @@ both. The audit rows stay as recorded. It is on the branch and unreleased.
 The manifest reads keep project containment as colby's do: a manifest's path is
 checked lexically, then its real path must lie under the project's canonical
 root, so a manifest reached through a link out of the project is not read, the
-case colby's `validatePathWithinRoot` refuses too. Two differences of
+case colby's `validatePathWithinRoot` refuses too. Three differences of
 behavior remain, recorded in
 [`KNOWN_DIFFS.md`](KNOWN_DIFFS.md#task-22--mcp-tool-output-tier-2-text-formatting-differences):
 a file under one of #2484's unit-test folders (`unittests/`, `<name>_unittest/`,
@@ -401,8 +401,9 @@ a file under one of #2484's unit-test folders (`unittests/`, `<name>_unittest/`,
 to `files` or to the file view, where colby marks it one, since `is_test_path`
 has no rule for those folders yet; and `codegraph_files` answers a format that
 is not one of the four names, other than null or an empty string, with an
-error naming the formats, where colby lists the tree. The other differences
-are of wording:
+error naming the formats, where colby lists the tree; and `files --json`
+prints `[]` when the filters leave no file, as it did before these changes,
+where colby prints its text line. The other differences are of wording:
 the `codegraph_files` package listing is headed with `##` and `###`, as Rust's
 `grouped` listing is, where colby's v1.6.4 bolds its headings, and a package
 name or folder holding a control character is written escaped, as every stored
