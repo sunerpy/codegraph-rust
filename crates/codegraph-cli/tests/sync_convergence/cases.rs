@@ -1876,6 +1876,103 @@ pub fn java_method_class_loses_a_same_named_type_on_its_line() -> Case {
     java_local_class_beside_a_type_case(JAVA_METHOD_CLASS_TYPE_ON_ITS_LINE, JAVA_METHOD_CLASS)
 }
 
+const JAVA_ENUM_ONE_LINE_TYPE_CLASS: &str =
+    "package p;\n\npublic enum F {\n    built { }, X; interface built { class L { } }\n}\n";
+const JAVA_ENUM_TYPE_CLASS_ON_THE_CONSTANT_S_LINE: &str = "package p;\n\npublic enum F {\n    built {\n        }, X; interface built { class L { }\n    }\n}\n";
+const JAVA_ENUM_NESTED_CLASS_CLASS: &str =
+    "package p;\n\npublic enum F {\n    X; static class built {\n        class L { }\n    }\n}\n";
+
+/// `F.built.L` moves at its line between an enum constant's body and a
+/// nested type of the constant's name, under the unchanged readers of a
+/// nested type: its id, its key and what scopes it hold, and only whether
+/// its owner is a type changes. Nested in the type, a bare `new L()` from
+/// `F`'s package or from a package with no import does not reach it; a
+/// single-type import, an on-demand import and the written-out
+/// `new F.built.L()` reach it either way.
+fn java_class_changes_owner_case(
+    before: &'static str,
+    after: &'static str,
+    nested_after: bool,
+) -> Case {
+    let target = "class p::F::built::L";
+    let mut case = Case::new(Change::AddCompetitor, &[Language::Java])
+        .file("src/p/G.java", JAVA_OWNED_BARE_USE)
+        .file("src/p/H.java", JAVA_OWNED_QUALIFIED_USE)
+        .file("src/q/U.java", JAVA_SAMENAME_IMPORT_USE)
+        .file("src/r/X.java", JAVA_SAMENAME_WILDCARD_USE)
+        .file("src/s/Z.java", JAVA_OWNED_FOREIGN_USE)
+        .file("src/p/F.java", before)
+        .write("src/p/F.java", after)
+        .edge_throughout("method p::H::use", "instantiates", target)
+        .edge_throughout("method q::U::use", "instantiates", target)
+        .edge_throughout("method r::X::use", "instantiates", target);
+    for reader in ["method p::G::use", "method s::Z::use"] {
+        case = if nested_after {
+            case.no_edge_after(reader, "instantiates", target)
+        } else {
+            case.no_edge_before(reader, "instantiates", target)
+        };
+    }
+    case
+}
+
+/// On one line, the class moves from the constant's body into the
+/// interface of its name after it.
+pub fn java_one_line_enum_constant_s_class_moves_into_a_same_named_type() -> Case {
+    java_class_changes_owner_case(
+        JAVA_ENUM_ONE_LINE_BODY_CLASS_TYPE_AFTER,
+        JAVA_ENUM_ONE_LINE_TYPE_CLASS,
+        true,
+    )
+}
+
+/// On one line, the class moves back into the constant's body.
+pub fn java_one_line_same_named_type_s_class_moves_into_the_enum_constant() -> Case {
+    java_class_changes_owner_case(
+        JAVA_ENUM_ONE_LINE_TYPE_CLASS,
+        JAVA_ENUM_ONE_LINE_BODY_CLASS_TYPE_AFTER,
+        false,
+    )
+}
+
+/// The class's line holds the end of the constant's body and the head of
+/// the interface; the class moves from the body into the interface.
+pub fn java_enum_constant_s_class_moves_into_a_same_named_type_on_its_line() -> Case {
+    java_class_changes_owner_case(
+        JAVA_ENUM_BODY_CLASS_TYPE_ON_ITS_LINE,
+        JAVA_ENUM_TYPE_CLASS_ON_THE_CONSTANT_S_LINE,
+        true,
+    )
+}
+
+/// The class moves back from the interface into the constant's body.
+pub fn java_same_named_type_s_class_moves_into_the_enum_constant_on_its_line() -> Case {
+    java_class_changes_owner_case(
+        JAVA_ENUM_TYPE_CLASS_ON_THE_CONSTANT_S_LINE,
+        JAVA_ENUM_BODY_CLASS_TYPE_ON_ITS_LINE,
+        false,
+    )
+}
+
+/// The constant whose body declares the class becomes a nested class of
+/// its name declaring it, at the class's line.
+pub fn java_enum_constant_s_class_becomes_a_same_named_nested_class_s() -> Case {
+    java_class_changes_owner_case(
+        JAVA_ENUM_BODY_CLASS_ALONE,
+        JAVA_ENUM_NESTED_CLASS_CLASS,
+        true,
+    )
+}
+
+/// The nested class becomes the constant again.
+pub fn java_same_named_nested_class_s_class_becomes_an_enum_constant_s() -> Case {
+    java_class_changes_owner_case(
+        JAVA_ENUM_NESTED_CLASS_CLASS,
+        JAVA_ENUM_BODY_CLASS_ALONE,
+        false,
+    )
+}
+
 /// Upstream #1802: a Scala `val`'s initializer call is the value's, and
 /// moves with it.
 pub fn scala_val_initializer_call_moves() -> Case {
