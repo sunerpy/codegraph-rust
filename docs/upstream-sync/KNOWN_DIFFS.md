@@ -380,9 +380,20 @@ confined to `codegraph_explore` and `codegraph_status`.
 - **`codegraph_status` Database size MB can differ by rounding.** colby reports
   `fs.statSync(dbPath).size` (`reference/colby/src/db/index.ts:177-180`); the
   port reports the same on-disk file size. The byte count drifts only because
-  colby checkpointed its WAL before the capture (0.14 vs 0.15 MB). Every other
-  status line — counts, backend, journal mode, nodes-by-kind, languages — is
-  byte-identical.
+  colby checkpointed its WAL before the capture (0.14 vs 0.15 MB). The other
+  status lines of the golden — counts, backend, journal mode, nodes-by-kind,
+  languages — are byte-identical. The three version lines that follow the
+  backend (`737ee961`) name the CodeGraph and extraction version of the build
+  that runs, so the golden's comparison replaces their values with placeholders
+  and checks them against the crate and extraction version apart
+  ([`equivalence.md`](../equivalence.md)).
+- **`codegraph_status` words two coverage lines its own way (`7889da66`).**
+  colby's `**No symbols from:**` line puts `⚠` before the languages; the port's
+  names the languages right after the label. After the pending changes the port
+  also gives the warnings CLI `status` gives for files whose symbols are
+  missing, each starting with `⚠`, including files the index could not read
+  (`FilesMissingSymbols`, `crates/codegraph-graph/src/index_health.rs`); colby's
+  tool has no such lines.
 - **`codegraph_status` omits the git-worktree-mismatch warning.** This entry
   once omitted the `Pending sync:` watcher section (`tools.ts:2936-2944`) and
   the warning (`tools.ts:2889-2891`) because a static index has no live file
@@ -1978,6 +1989,19 @@ how a path is compared are in [`mcp.md`](../mcp.md#sensitive-folders).
   attaches to the daemon or starts one; a server in the session's own process
   would meet the host's requests without the `initialize` the proxy answered
   ([MCP reference](../mcp.md#when-a-stdio-session-ends)).
+
+- **No one-time warning about an older index (`737ee961`; v1.6.4 audit row
+  165).** colby opens the first successful answer of a session for each project
+  whose index an older extraction engine built with a warning that names both
+  engines and leaves `codegraph index` to the user (`formatIndexVersionWarning`,
+  `src/mcp/index-version-warning.ts` at `461a5d87`). The port never answers
+  from such an index: its read gate admits only an index the running extraction
+  version built, the session's own project is upgraded before it is served (by
+  its daemon, or by the catch-up of a session without one), and any other
+  refusal names `codegraph sync` (`state_rejected_recovery`,
+  `crates/codegraph-store/src/connection.rs`). `codegraph_status` gives colby's
+  three version lines, and `Re-index recommended` reads `no` for every index it
+  answers from ([MCP reference](../mcp.md#tool-usage-notes)).
 
 ### Reads while the index is written
 

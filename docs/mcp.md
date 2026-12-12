@@ -370,7 +370,7 @@ CODEGRAPH_MCP_TOOLS=explore,node,search,callers,impact,check codegraph serve --m
 | `codegraph_callers` | Callers of a symbol (along calls/references/imports edges).                                                                             |
 | `codegraph_callees` | Targets a symbol calls.                                                                                                                 |
 | `codegraph_impact`  | Blast radius of changing a symbol (transitive incoming deps).                                                                           |
-| `codegraph_status`  | Index status summary (files/nodes/edges/DB size/stale files).                                                                           |
+| `codegraph_status`  | Index status summary (files/nodes/edges/DB size/versions/stale files).                                                                  |
 | `codegraph_files`   | List/tree indexed files under a path.                                                                                                   |
 | `codegraph_check`   | Circular-dependency detection. Returns each cycle as `a.ts -> b.ts -> a.ts`.                                                            |
 | `codegraph_export`  | Whole-graph NetworkX node-link JSON export with optional PageRank centrality.                                                           |
@@ -886,6 +886,43 @@ and content-hash gates as whole-tree sync, and lists each added/modified/removed
 path. The check is read-only and holds the engine's existing shared index lease.
 In a git work tree it takes the same git fast path as `codegraph status`, and it
 falls back to the full inventory under the same conditions.
+
+Between `**Backend:**` and `**Journal mode:**`, `codegraph_status` names the
+engine that built the index and the one answering, as upstream does since
+737ee961:
+
+```text
+**Index built with:** CodeGraph v0.57.1 (extraction 24)
+**Running CodeGraph:** v0.57.1 (extraction 24)
+**Re-index recommended:** no
+```
+
+The first line reads `an earlier CodeGraph version (extraction <n>)` for an
+index that records no CodeGraph version. The third is `codegraph status
+--json`'s `index.reindexRecommended`, and it reads `no` for every index the tool
+answers from: the read gate admits only an index the running extraction version
+built, and an older one is upgraded before it is read or refused with
+``run `codegraph sync` to rebuild the index with the running CodeGraph version``
+([extraction-version upgrades](cli.md#extraction-version-upgrades)). No answer
+opens with upstream's one-time warning about an older index.
+
+A row under `### Languages:` gains `(N with symbols)` when not every file of the
+language yielded a symbol, and a `**No symbols from:**` line names the languages
+none of whose files did, with the exceptions `codegraph status` makes
+([files missing their symbols](cli.md#codegraph-status--files-missing-their-symbols)):
+
+```text
+- lua: 1 (0 with symbols)
+- typescript: 1
+
+**No symbols from:** lua — those files are indexed, but nothing in them can be searched or traced; Read them directly.
+```
+
+After the pending changes, it gives the warnings `codegraph status` gives for
+files whose symbols are missing, each line starting with `⚠`: rows that need
+a re-index, files whose parse failed, and files the index could not read
+([source files the index cannot read](cli.md#source-files-the-index-cannot-read)).
+Each line is absent when it would name no file.
 
 **`codegraph_export`** dumps the complete graph as NetworkX node-link JSON.
 Useful for external visualization tools, custom analysis scripts, or feeding an

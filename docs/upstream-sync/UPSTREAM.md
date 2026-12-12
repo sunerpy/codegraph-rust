@@ -378,6 +378,30 @@ below remain immutable historical evidence.
 
 ## Sync log
 
+### 2026-12-12 — `7889da66` (#3096) PORTED and `737ee961` PARTIAL: status counts the files of each language that yielded symbols, `status --strict` fails an index that is not complete, and `codegraph_status` names the engine that built the index
+
+The v1.6.4 audit recorded `7889da66` (row 147) as `PORT` and `737ee961` (row
+165) as `PARTIAL`, and `0603ad9e` (row 164) and `0410b310` (row 166) of the
+same family as `N/A`, in
+[`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md). This change ports
+the first, and of the second the status lines and the refusal's recovery; the
+other two stay `N/A`, since `sync` rebuilds an index an older engine built. The
+audit rows stay as recorded. It is on the branch and unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `7889da66` language coverage and `--strict` | **PORT** | `getParsedFileCounts` (`src/db/queries.ts`), `yieldsSymbols` (`src/extraction/grammars.ts`), `getLanguageCoverage` (`src/index.ts`), the `status` action and its `--strict` gate (`src/bin/codegraph.ts`), `handleStatus`'s language rows (`src/mcp/tools.ts`) @ `461a5d87`; `__tests__/status-language-coverage.test.ts` | `Store::parsed_file_counts` (`crates/codegraph-store/src/queries.rs`), `yields_symbols` (`crates/codegraph-extract/src/engine.rs`; also not for the three Godot kinds, which Rust tracks at file level), `LanguageCoverage` (`crates/codegraph-graph/src/index_health.rs`), `cmd_status` (`crates/codegraph-cli/src/main.rs`), `handle_status` (`crates/codegraph-mcp/src/engine.rs`) | `status` rows gain `(N with symbols)` and a warning names a language that yielded none; `status --json` adds `filesByLanguage`, `parsedFilesByLanguage` and `unparsedLanguages`, every other key unchanged; `status --strict` exits 1 for no usable index, a writer, a state other than current, a partial index, pending changes, files needing a re-index or a language without symbols, and not for parse or read errors ([`cli.md`](../cli.md#codegraph-status--files-missing-their-symbols)); `codegraph_status` annotates its rows and adds `**No symbols from:**` ([`mcp.md`](../mcp.md#tool-usage-notes)); no graph or schema change; MCP goldens unchanged by this family | `crates/codegraph-cli/tests/c_late_cli/status_coverage.rs` (the text, JSON and `--strict` cases, `codegraph_status_counts_the_files_of_a_language_that_yielded_symbols`); `parsed_file_counts_count_the_files_that_yielded_a_symbol` (`queries.rs`); `every_language_but_the_file_level_ones_xml_and_unknown_yields_symbols` (`engine.rs`); `status_debug_fields.rs` (healthy key set) |
+| `737ee961` status versions and the refusal | **PARTIAL** (the one-time warning KEEP-RUST) | `formatIndexBuildVersion`, `formatRunningVersion` (`src/mcp/index-version-warning.ts`) and the three lines of `handleStatus` (`src/mcp/tools.ts:8763-8767`) @ `461a5d87`; `__tests__/mcp-index-version-warning.test.ts` | `IndexBuild` (`index_health.rs`), which `cmd_status`'s `index` object also reads; `handle_status`; `state_rejected_recovery` (`crates/codegraph-store/src/connection.rs`) and `resolve_required_project` (`main.rs`) | `codegraph_status` gives `**Index built with:**`, `**Running CodeGraph:**` and `**Re-index recommended:**` between the backend and the journal mode, the last `no` for any index the read gate admits; a refusal of an outdated index names `codegraph sync`, from an MCP tool call and from a CLI read command (which named `codegraph index --force`); `reference/golden/mcp/codegraph_status.json` gains the three lines ([`equivalence.md`](../equivalence.md)); no graph or schema change | `status_names_the_version_that_built_the_index_and_the_one_running`, `status_names_an_index_whose_builder_did_not_record_its_version` and `status_matches_golden` (`crates/codegraph-mcp/tests/golden_mcp.rs`), the parity status branch (`tests/support/parity.rs`); `a_read_of_an_outdated_index_names_the_sync_that_upgrades_it` and `a_direct_session_names_the_sync_that_upgrades_an_outdated_index_it_is_pointed_at` (`status_coverage.rs`); `batch_m_uninit.rs` (per-state read diagnostics) |
+
+Differences remain, recorded in
+[`KNOWN_DIFFS.md`](KNOWN_DIFFS.md#mcp-sessions). The port does not open an
+answer with colby's one-time warning about an older index, since it never
+answers from one. Its `**No symbols from:**` line has no `⚠` after the label,
+and `codegraph_status` also gives CLI `status`'s warnings for files whose
+symbols are missing, files the index could not read among them, which colby's
+tool does not. The same change makes `codegraph_status` count those files at
+all: before, only CLI `status` did.
+
 ### 2026-12-12 — `a3e9e760` (#3079) PORTED and `c12a7b6a` (#3031) PARTIAL: the Flow keeps every route no other route beats, and explore's Flow, its named-symbol seeding and `codegraph context` read Chinese, Japanese and Korean names
 
 The v1.6.4 audit recorded `a3e9e760` (row 140) as `PORT` and `c12a7b6a`

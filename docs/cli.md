@@ -28,7 +28,7 @@
 | `uninit`          | Delete the project's `.codegraph/` index                                                                                      | `[path]`, `-f/--force`                                                                                                                     |
 | `index`           | (Re-)index in full                                                                                                            | `[path]`, `-f/--force`, `-q/--quiet`, `-v/--verbose`                                                                                       |
 | `sync`            | Incremental sync: re-index only changed files, drop deleted ones, re-resolve                                                  | `[path]`, `-q/--quiet`                                                                                                                     |
-| `status`          | Print index stats (files/nodes/edges/DB size/journal)                                                                         | `[path]`, `-j/--json`                                                                                                                      |
+| `status`          | Print index stats (files/nodes/edges/DB size/journal, files with symbols per language)                                        | `[path]`, `-j/--json`, `--strict`                                                                                                          |
 | `search`          | FTS5 + multi-signal scored symbol search                                                                                      | `<search>`, `-p`, `-l/--limit`, `-k/--kind`, `-j/--json`, `--strict`                                                                       |
 | `files`           | List indexed files (tree/flat/grouped)                                                                                        | `-p`, `--filter <DIR>`, `--language <LANG>`, `--pattern`, `--format`, `--max-depth`, `-j`                                                  |
 | `serve`           | Start the server; `--mcp` enters MCP stdio mode                                                                               | `-p`, `--mcp`, `--no-watch`                                                                                                                |
@@ -1669,7 +1669,59 @@ properties, Godot scenes, resources and project files) are empty on purpose and
 are counted in neither of the first two groups. When such a file could not be
 read, it counts in `filesWithReadErrors` like any other. Human output names up
 to three files of each group in a warning, and says the index is up to date only
-when all three groups are empty and no change is pending.
+when all three groups are empty and no change is pending. `codegraph_status`
+gives the same warnings ([MCP reference](mcp.md#tool-usage-notes)).
+
+A language's file count says what its files are, not whether anything came of
+them, so `status` also counts, for each language, the files that yielded a
+symbol, a node other than the file's own (upstream #3096). A row gains
+`(N with symbols)` only when the two counts differ, and a language none of whose
+files yielded a symbol gets a warning that names up to three of them, in path
+order and escaped:
+
+```text
+Files by Language:
+  lua             1  (0 with symbols)
+  typescript      1
+
+⚠ No symbols came from any lua file — fine if they hold no code, otherwise its parser isn't working: tools/x.lua
+```
+
+The warning does not change whether the index is up to date: a configuration
+file with no code in it reads the same as a parser that is not working, and the
+file names tell them apart. A file over `max_file_size` counts as a file but not
+as one that yielded a symbol. The file-level-only languages above, XML (where
+only MyBatis mappers yield symbols) and files of no known language are not
+expected to yield symbols: their rows gain no count and they get no warning.
+`status --json` adds three keys beside `languages`, and every other key keeps
+its value:
+
+- `filesByLanguage`: each language with files, and how many.
+- `parsedFilesByLanguage`: for each language expected to yield symbols, how
+  many of its files did.
+- `unparsedLanguages`: those languages none of whose files did, in name order.
+
+`status --strict` prints what `status` prints, in either output mode, and exits
+1 when the index is not complete:
+
+- no index has been built, or its state is not `current` (`outdated` among
+  them), or a database nothing may read sits in its place;
+- another process is rebuilding or syncing it (`State: rebuilding` or
+  `syncing`, [while another process writes the index](#read-commands-and-status-while-another-process-writes-the-index));
+- a resolution pass was interrupted (`index.partial`);
+- source changes are pending;
+- a file needs a re-index (`filesNeedingReindex`);
+- a language expected to yield symbols yielded none (`unparsedLanguages`).
+
+Files whose parse failed and files the index could not read do not fail it: one
+bad file should not fail a whole project. When it fails, the last line on
+stderr names each reason:
+
+```text
+Error: codegraph status --strict: the index is not complete: no symbols came from lua
+```
+
+Without `--strict`, `status` exits 0 in each of these cases.
 
 ## `codegraph status` — WAL diagnostics
 
@@ -2569,7 +2621,17 @@ equals a fresh `init`. What an older version's `uninit --force` left is not an
 index to upgrade: `status` reports it as uninitialized, as it does after this
 version's own `uninit --force`, and `sync`, `index --force` and the daemon leave
 it alone. Only `codegraph init` brings the index back, and `uninit --force` can
-finish one that was interrupted. An MCP session upgrades a complete older index
+finish one that was interrupted. A read command such as `search` or `explore`
+refuses an outdated index and names the upgrade:
+
+```text
+Error: CodeGraph index in /path/to/project is outdated (built with extraction version 23); run `codegraph sync /path/to/project` to rebuild it with this version
+```
+
+An MCP tool call refused for an outdated index, as when a session without a
+daemon names such a project in `projectPath`, ends its answer with
+``run `codegraph sync` to rebuild the index with the running CodeGraph version``.
+An MCP session upgrades a complete older index
 as well:
 in the default daemon mode the project's daemon rebuilds it the same way before it
 starts serving, and with `CODEGRAPH_NO_DAEMON=1` the session's own catch-up does.
@@ -2645,6 +2707,9 @@ their own that is absent when there are none:
 ```text
 ⚠ 1 file could not be read, so its symbols are missing: src/locked.ts — `codegraph files --json` shows the errors
 ```
+
+`codegraph_status` adds the same line to its answer. Such files do not make
+`status --strict` fail.
 
 A file that can no longer be opened is a pending change even when its size and
 modification time stay the same, as they do after a `chmod` or `chown`. A sync

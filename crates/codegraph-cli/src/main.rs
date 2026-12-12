@@ -3010,8 +3010,8 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<Vec<String>> {
     // Beside each language's file count, how many of its files yielded
     // symbols: a language can be listed in full with nothing in the graph.
     let coverage = LanguageCoverage::of(&store)?;
-    // What `--strict` fails. A grammar that cannot load stores no row and so
-    // no zero to count, only files still pending, which is why pending
+    // What `--strict` fails. A file the index has not stored yet has no row
+    // and so no zero to count, only a pending change, which is why pending
     // changes fail it as much as a language without symbols does.
     let mut incomplete = Vec::new();
     if resolution_incomplete {
