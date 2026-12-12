@@ -918,6 +918,26 @@ impl ResolutionContext for SnapshotResolutionContext {
             .collect()
     }
 
+    fn reads_superclass_nodes(&self) -> bool {
+        true
+    }
+
+    fn get_superclass_nodes(&self, id: &str) -> Vec<Arc<Node>> {
+        let Some(adjacency) = self.edges.get(id) else {
+            return Vec::new();
+        };
+        let mut edges: Vec<&AdjacentEdge> = adjacency
+            .iter()
+            .filter(|edge| edge.kind == EdgeKind::Extends)
+            .collect();
+        // In the order the clause writes them (the store context's order).
+        edges.sort_by(|a, b| (a.line, a.col, &a.target).cmp(&(b.line, b.col, &b.target)));
+        edges
+            .iter()
+            .filter_map(|edge| self.snapshot.by_id.get(&edge.target).cloned())
+            .collect()
+    }
+
     fn get_import_mappings(&self, file_path: &str, language: Language) -> Vec<ImportMapping> {
         self.caches
             .import_mappings

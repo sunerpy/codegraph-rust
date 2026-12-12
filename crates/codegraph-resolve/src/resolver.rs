@@ -2356,6 +2356,12 @@ impl ReferenceResolver {
         {
             return Some(result);
         }
+        // A TS/JS call is read where it starts, so a `this.run()` that shares
+        // its line with a `super.run()` keeps its edge (upstream #2497).
+        if crate::js_super_calls::is_js_super_call_language(reference.language) {
+            return (!crate::js_super_calls::is_js_super_call_site(reference, context))
+                .then_some(result);
+        }
         let name = &reference.reference_name;
         let name = &name[name.rfind(['.', ':']).map_or(0, |cut| cut + 1)..];
         if !crate::name_matcher::is_simple_js_identifier(name) {
@@ -2763,6 +2769,12 @@ impl ReferenceResolver {
         // asserted type, or to nothing the project declares (upstream #2444).
         if let Some(asserted) = crate::go_packages::match_go_asserted_call(reference, context) {
             return (asserted, None);
+        }
+        // A TS/JS `super.run(…)` runs the method of the class's parent or a
+        // nearer ancestor, or one outside the project: never a method found
+        // by its name alone (upstream #2497).
+        if let Some(result) = crate::js_super_calls::match_js_super_call(reference, context) {
+            return (result, None);
         }
         if self.is_built_in_or_external(reference) && !imports_its_own_built_in(reference, context)
         {

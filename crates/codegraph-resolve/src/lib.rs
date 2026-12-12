@@ -49,6 +49,7 @@ pub mod import_resolver;
 mod java_records;
 pub mod java_scope;
 mod js_store;
+mod js_super_calls;
 mod jsx_tags;
 pub mod kotlin_scope;
 pub mod lru_cache;

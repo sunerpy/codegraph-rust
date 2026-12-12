@@ -624,6 +624,22 @@ pub trait ResolutionContext {
         Vec::new()
     }
 
+    /// Whether [`Self::get_superclass_nodes`] reads the edges (upstream's
+    /// `getSuperclassNodes?` being present): a context without edge access
+    /// leaves a `super` call to the other strategies.
+    fn reads_superclass_nodes(&self) -> bool {
+        false
+    }
+
+    /// The classes the node `id` extends, through its own resolved `extends`
+    /// edges alone, in the order its clause writes them: the parent a
+    /// `super.m()` call reaches, never an interface or a class it only
+    /// implements (`getSuperclassNodes`, upstream `ab92c90a` #2497). Empty
+    /// before the edges are persisted.
+    fn get_superclass_nodes(&self, _id: &str) -> Vec<Arc<Node>> {
+        Vec::new()
+    }
+
     /// Cached import mappings for a file (`getImportMappings`).
     fn get_import_mappings(&self, file_path: &str, language: Language) -> Vec<ImportMapping>;
 

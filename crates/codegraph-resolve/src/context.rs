@@ -841,6 +841,22 @@ impl ResolutionContext for StoreResolutionContext<'_> {
             .collect()
     }
 
+    fn reads_superclass_nodes(&self) -> bool {
+        true
+    }
+
+    fn get_superclass_nodes(&self, id: &str) -> Vec<Arc<Node>> {
+        let mut edges = self
+            .store
+            .edges_by_source_kind(id, Some(EdgeKind::Extends))
+            .unwrap_or_default();
+        edges.sort_by(|a, b| (a.line, a.col, &a.target).cmp(&(b.line, b.col, &b.target)));
+        edges
+            .iter()
+            .filter_map(|edge| self.get_node_by_id_shared(&edge.target))
+            .collect()
+    }
+
     fn get_import_mappings(&self, file_path: &str, language: Language) -> Vec<ImportMapping> {
         self.get_import_mappings_shared(file_path, language)
             .as_ref()
