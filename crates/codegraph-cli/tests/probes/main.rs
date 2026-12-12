@@ -15,6 +15,7 @@ mod jest_manual_mocks;
 mod js_workspaces;
 mod jsx_components;
 mod jvm_initializers;
+mod jvm_supertypes;
 mod reference_target_kind;
 mod rust_calls;
 mod rust_uses;

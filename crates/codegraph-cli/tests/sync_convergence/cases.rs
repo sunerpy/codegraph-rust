@@ -2053,6 +2053,212 @@ pub fn java_interface_constant_renamed() -> Case {
         .edge_throughout("method app::Use::read", "references", "interface app::Consts")
 }
 
+const JAVA_DOTTED_OUTER: &str =
+    "package p;\n\npublic class Outer {\n    public static class Inner {\n    }\n}\n";
+const JAVA_DOTTED_WRAP: &str =
+    "package p;\n\npublic class Wrap {\n    public static class Inner {\n    }\n}\n";
+
+/// Upstream #3051: a dotted Java supertype names the nested type it spells;
+/// when another file renames the type the path starts at, it names nothing,
+/// never a namesake nested elsewhere.
+pub fn java_dotted_base_renamed_in_other_file() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Java])
+        .file("src/p/Outer.java", JAVA_DOTTED_OUTER)
+        .file(
+            "src/p/Shell.java",
+            "package p;\n\npublic class Shell {\n    public static class Inner {\n    }\n}\n",
+        )
+        .file(
+            "src/p/Users.java",
+            "package p;\n\nclass Named extends Outer.Inner {\n}\n",
+        )
+        .write("src/p/Outer.java", JAVA_DOTTED_WRAP)
+        .edge_before("class p::Named", "extends", "class p::Outer::Inner")
+        .no_edge_after("class p::Named", "extends", "class p::Shell::Inner")
+        .no_edge_after("class p::Named", "extends", "class p::Wrap::Inner")
+}
+
+/// The same rename, synced, then undone and synced again: the parked
+/// dotted supertype names the type again.
+pub fn java_dotted_base_renamed_in_other_file_and_back() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Java])
+        .file("src/p/Outer.java", JAVA_DOTTED_OUTER)
+        .file(
+            "src/p/Users.java",
+            "package p;\n\nclass Named extends Outer.Inner {\n}\n",
+        )
+        .write("src/p/Outer.java", JAVA_DOTTED_WRAP)
+        .then()
+        .write("src/p/Outer.java", JAVA_DOTTED_OUTER)
+        .edge_after("class p::Named", "extends", "class p::Outer::Inner")
+}
+
+/// The rename back, with more than 500 parked supertypes sharing the
+/// path's last name in another file: the parked dotted supertype is
+/// retried by its whole path, however many share its tail.
+pub fn java_dotted_base_returns_beside_many_namesake_paths() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Java])
+        .file("src/p/Outer.java", JAVA_DOTTED_WRAP)
+        .file(
+            "src/p/Users.java",
+            "package p;\n\nclass Named extends Outer.Inner {\n}\n",
+        )
+        .file("src/q/Many.java", JAVA_MANY_DOTTED_SUPERTYPES.as_str())
+        .write("src/p/Outer.java", JAVA_DOTTED_OUTER)
+        .edge_after("class p::Named", "extends", "class p::Outer::Inner")
+}
+
+/// 501 classes extending `Zed.Inner`, which names no type.
+static JAVA_MANY_DOTTED_SUPERTYPES: LazyLock<String> = LazyLock::new(|| {
+    let mut text = String::from("package q;\n\n");
+    for index in 0..501 {
+        text.push_str(&format!("class C{index} extends Zed.Inner {{}}\n"));
+    }
+    text
+});
+
+/// Upstream #3051: Kotlin joins every segment of a supertype; when another
+/// file moves the nested type under a deeper path, the written path names
+/// nothing.
+pub fn kotlin_supertype_path_changes() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Kotlin])
+        .file(
+            "src/k/Outer.kt",
+            "package k\n\nopen class KOuter {\n    open class KInner\n}\n",
+        )
+        .file(
+            "src/k/Shell.kt",
+            "package k\n\nopen class KShell {\n    open class KInner\n}\n",
+        )
+        .file("src/k/Users.kt", "package k\n\nclass KNamed : KOuter.KInner()\n")
+        .write(
+            "src/k/Outer.kt",
+            "package k\n\nopen class KOuter {\n    class Wrap {\n        open class KInner\n    }\n}\n",
+        )
+        .edge_before("class k::KNamed", "extends", "class k::KOuter::KInner")
+        .no_edge_after("class k::KNamed", "extends", "class k::KShell::KInner")
+        .no_edge_after("class k::KNamed", "extends", "class k::KOuter::Wrap::KInner")
+        .no_edge_after("class k::KNamed", "extends", "class k::KOuter")
+}
+
+/// Upstream #3051: a dotted C# base type names the nested type it spells,
+/// from a type the file's namespaces reach; when another file moves that
+/// type to a namespace the file does not use, it names nothing.
+pub fn csharp_qualified_base_moves() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::CSharp])
+        .file(
+            "src/Outer.cs",
+            "namespace Shop\n{\n    public class Outer\n    {\n        public class Inner { }\n    }\n}\n",
+        )
+        .file(
+            "src/Other.cs",
+            "namespace Other\n{\n    public class Outer\n    {\n        public class Inner { }\n    }\n}\n",
+        )
+        .file(
+            "src/Users.cs",
+            "namespace Shop\n{\n    public class Named : Outer.Inner { }\n}\n",
+        )
+        .write(
+            "src/Outer.cs",
+            "namespace Moved\n{\n    public class Outer\n    {\n        public class Inner { }\n    }\n}\n",
+        )
+        .edge_before("class Shop::Named", "extends", "class Shop::Outer::Inner")
+        .no_edge_after("class Shop::Named", "extends", "class Other::Outer::Inner")
+        .no_edge_after("class Shop::Named", "extends", "class Moved::Outer::Inner")
+}
+
+/// Upstream #3188: what a Java type inherits goes all the way up; when the
+/// middle of an eight-level chain takes another parent, the nested type at
+/// its top is out of reach.
+pub fn java_eight_level_chain_middle_changes_parent() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Java])
+        .file("src/o/L0.java", "package o;\n\npublic class L0 extends L1 {\n}\n")
+        .file("src/o/L1.java", "package o;\n\npublic class L1 extends L2 {\n}\n")
+        .file("src/o/L2.java", "package o;\n\npublic class L2 extends L3 {\n}\n")
+        .file("src/o/L3.java", "package o;\n\npublic class L3 extends L4 {\n}\n")
+        .file("src/o/L4.java", "package o;\n\npublic class L4 extends L5 {\n}\n")
+        .file("src/o/L5.java", "package o;\n\npublic class L5 extends L6 {\n}\n")
+        .file("src/o/L6.java", "package o;\n\npublic class L6 extends L7 {\n}\n")
+        .file(
+            "src/o/L7.java",
+            "package o;\n\npublic class L7 implements Writer {\n}\n",
+        )
+        .file(
+            "src/o/Writer.java",
+            "package o;\n\npublic interface Writer {\n    interface Reader<V> {\n    }\n}\n",
+        )
+        .file("src/o/Other.java", "package o;\n\npublic class Other {\n}\n")
+        .file(
+            "src/o/Deep.java",
+            "package o;\n\npublic class Deep extends L0 {\n    Reader<String> far() { return null; }\n}\n",
+        )
+        .write(
+            "src/o/L3.java",
+            "package o;\n\npublic class L3 extends Other {\n}\n",
+        )
+        .edge_before("method o::Deep::far", "references", "interface o::Writer::Reader")
+        .no_edge_after("method o::Deep::far", "references", "interface o::Writer::Reader")
+}
+
+const JAVA_REACH_X_BASE: &str = "package x;\n\npublic class Base implements Writer {\n}\n";
+const JAVA_REACH_X_WRITER: &str =
+    "package x;\n\npublic interface Writer {\n    interface Reader {\n    }\n}\n";
+const JAVA_REACH_USE: &str = "package r;\n\nimport m.Mid;\n\npublic class Use extends Mid {\n    Reader read() { return null; }\n}\n";
+
+/// Upstream #3188: a supertype's name means the types its own file has in
+/// reach; when another file's import of it changes to a namesake, what the
+/// subclass in a third file inherits changes with it, though no head does.
+pub fn java_supertype_import_changes_which_namesake_is_in_reach() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Java])
+        .file("src/x/Base.java", JAVA_REACH_X_BASE)
+        .file("src/x/Writer.java", JAVA_REACH_X_WRITER)
+        .file("src/y/Base.java", "package y;\n\npublic class Base {\n}\n")
+        .file(
+            "src/m/Mid.java",
+            "package m;\n\nimport x.Base;\n\npublic class Mid extends Base {\n}\n",
+        )
+        .file("src/r/Use.java", JAVA_REACH_USE)
+        .write(
+            "src/m/Mid.java",
+            "package m;\n\nimport y.Base;\n\npublic class Mid extends Base {\n}\n",
+        )
+        .edge_before(
+            "method r::Use::read",
+            "references",
+            "interface x::Writer::Reader",
+        )
+        .no_edge_after(
+            "method r::Use::read",
+            "references",
+            "interface x::Writer::Reader",
+        )
+}
+
+/// Upstream #3188: a namesake that appears in the supertype's own package
+/// takes the name, without a head of its own: what the subclass in a third
+/// file inherits through the other one goes.
+pub fn java_supertype_namesake_appears_in_reach() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Java])
+        .file("src/x/Base.java", JAVA_REACH_X_BASE)
+        .file("src/x/Writer.java", JAVA_REACH_X_WRITER)
+        .file(
+            "src/m/Mid.java",
+            "package m;\n\npublic class Mid extends Base {\n}\n",
+        )
+        .file("src/r/Use.java", JAVA_REACH_USE)
+        .write("src/m/Base.java", "package m;\n\npublic class Base {\n}\n")
+        .edge_before(
+            "method r::Use::read",
+            "references",
+            "interface x::Writer::Reader",
+        )
+        .no_edge_after(
+            "method r::Use::read",
+            "references",
+            "interface x::Writer::Reader",
+        )
+}
+
 /// Upstream #2415: in a React app, a Python call never reaches a React hook
 /// by the React resolver's rules, before or after its body changes; the
 /// app's own call still does.
