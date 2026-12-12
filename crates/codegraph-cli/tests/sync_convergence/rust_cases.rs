@@ -27,6 +27,23 @@ const RUST_APP_2021_CUSTOM_BIN_MANIFEST: &str = "[package]\nname = \"app\"\nvers
 /// `lib/lib.rs`.
 const RUST_APP_2021_LIB_RS_MANIFEST: &str = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\npath = \"lib/lib.rs\"\n";
 
+/// [`RUST_APP_2021_MANIFEST`] with Cargo's target discovery off and a
+/// test target its manifest places at `tests/mod.rs`, as RustCrypto's
+/// crates write it.
+const RUST_APP_2021_MOD_RS_TEST_MANIFEST: &str = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\nautotests = false\nautobenches = false\nautoexamples = false\n\n[[test]]\nname = \"mod\"\npath = \"tests/mod.rs\"\n";
+
+/// [`RUST_APP_2021_MOD_RS_TEST_MANIFEST`] with a bench target at
+/// `benches/mod.rs` instead.
+const RUST_APP_2021_MOD_RS_BENCH_MANIFEST: &str = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\nautotests = false\nautobenches = false\nautoexamples = false\n\n[[bench]]\nname = \"mod\"\npath = \"benches/mod.rs\"\n";
+
+/// [`RUST_APP_2021_MOD_RS_TEST_MANIFEST`] with an example target at
+/// `examples/ex/mod.rs` instead.
+const RUST_APP_2021_MOD_RS_EXAMPLE_MANIFEST: &str = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\nautotests = false\nautobenches = false\nautoexamples = false\n\n[[example]]\nname = \"ex\"\npath = \"examples/ex/mod.rs\"\n";
+
+/// [`RUST_APP_2021_MOD_RS_TEST_MANIFEST`] with the test target at
+/// `tests/integration/mod.rs` instead.
+const RUST_APP_2021_NESTED_MOD_RS_TEST_MANIFEST: &str = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\nautotests = false\nautobenches = false\nautoexamples = false\n\n[[test]]\nname = \"integration\"\npath = \"tests/integration/mod.rs\"\n";
+
 /// Upstream #3384: a call a sync writes into an expression macro's
 /// arguments links as a fresh index links it.
 pub fn rust_call_appears_in_a_macros_arguments() -> Case {
@@ -11302,4 +11319,401 @@ pub fn rust_path_through_a_custom_lib_root_named_as_its_own_module_converges_as_
         .write("lib/root.rs", "pub mod t;\npub fn rf() {}\n")
         .no_edge_before("function go_t", "calls", "function f @lib/root/n.rs")
         .edge_after("function go_t", "calls", "function f @lib/root/n.rs")
+}
+
+/// A test root its manifest places at `tests/mod.rs` gains the private
+/// `use self::t as bound;`; `tests/t/mod.rs` holds the private `use
+/// super::zz as q;`, and its file module `tests/t/k.rs` calls
+/// `super::super::bound::q::w()`. `super` from `tests/t/` names the module
+/// of `tests/mod.rs`, so `t` and `k` are inside that root, as they are
+/// inside `src/lib.rs`'s.
+pub fn rust_path_below_a_mod_rs_test_root_through_its_private_module_use_converges_as_the_use_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MOD_RS_TEST_MANIFEST)
+        .file("src/f.rs", "pub fn w() {}\n")
+        .file("src/lib.rs", "pub mod f;\n")
+        .file("tests/f/mod.rs", "pub fn w() {}\n")
+        .file("tests/mod.rs", "mod f;\nmod t;\nmod zz;\n")
+        .file(
+            "tests/t/k.rs",
+            "pub fn go_k() {\n    super::super::bound::q::w();\n}\n",
+        )
+        .file("tests/t/mod.rs", "pub mod k;\nuse super::zz as q;\n")
+        .file("tests/zz/mod.rs", "pub fn w() {}\n")
+        .write(
+            "tests/mod.rs",
+            "mod f;\nmod t;\nmod zz;\nuse self::t as bound;\n",
+        )
+        .no_edge_before("function go_k", "calls", "function w @tests/zz/mod.rs")
+        .edge_after("function go_k", "calls", "function w @tests/zz/mod.rs")
+}
+
+/// And as it goes.
+pub fn rust_path_below_a_mod_rs_test_root_through_its_private_module_use_converges_as_the_use_goes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MOD_RS_TEST_MANIFEST)
+        .file("src/f.rs", "pub fn w() {}\n")
+        .file("src/lib.rs", "pub mod f;\n")
+        .file("tests/f/mod.rs", "pub fn w() {}\n")
+        .file(
+            "tests/mod.rs",
+            "mod f;\nmod t;\nmod zz;\nuse self::t as bound;\n",
+        )
+        .file(
+            "tests/t/k.rs",
+            "pub fn go_k() {\n    super::super::bound::q::w();\n}\n",
+        )
+        .file("tests/t/mod.rs", "pub mod k;\nuse super::zz as q;\n")
+        .file("tests/zz/mod.rs", "pub fn w() {}\n")
+        .write("tests/mod.rs", "mod f;\nmod t;\nmod zz;\n")
+        .edge_before("function go_k", "calls", "function w @tests/zz/mod.rs")
+        .no_edge_after("function go_k", "calls", "function w @tests/zz/mod.rs")
+}
+
+/// A bench root its manifest places at `benches/mod.rs` gains the private
+/// glob `use self::t::*;`; `benches/t/mod.rs` holds `pub use super::zz as
+/// q;`, and its file module `benches/t/k.rs` calls `super::super::q::w()`.
+/// `t` and `k` are inside that root, which `super` from `benches/t/` names.
+pub fn rust_path_below_a_mod_rs_bench_root_through_its_private_glob_converges_as_the_glob_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MOD_RS_BENCH_MANIFEST)
+        .file("benches/f/mod.rs", "pub fn w() {}\n")
+        .file("benches/mod.rs", "mod f;\nmod t;\nmod zz;\n")
+        .file(
+            "benches/t/k.rs",
+            "pub fn go_k() {\n    super::super::q::w();\n}\n",
+        )
+        .file("benches/t/mod.rs", "pub mod k;\npub use super::zz as q;\n")
+        .file("benches/zz/mod.rs", "pub fn w() {}\n")
+        .file("src/f.rs", "pub fn w() {}\n")
+        .file("src/lib.rs", "pub mod f;\n")
+        .write(
+            "benches/mod.rs",
+            "mod f;\nmod t;\nmod zz;\nuse self::t::*;\n",
+        )
+        .no_edge_before("function go_k", "calls", "function w @benches/zz/mod.rs")
+        .edge_after("function go_k", "calls", "function w @benches/zz/mod.rs")
+}
+
+/// And as it goes.
+pub fn rust_path_below_a_mod_rs_bench_root_through_its_private_glob_converges_as_the_glob_goes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MOD_RS_BENCH_MANIFEST)
+        .file("benches/f/mod.rs", "pub fn w() {}\n")
+        .file(
+            "benches/mod.rs",
+            "mod f;\nmod t;\nmod zz;\nuse self::t::*;\n",
+        )
+        .file(
+            "benches/t/k.rs",
+            "pub fn go_k() {\n    super::super::q::w();\n}\n",
+        )
+        .file("benches/t/mod.rs", "pub mod k;\npub use super::zz as q;\n")
+        .file("benches/zz/mod.rs", "pub fn w() {}\n")
+        .file("src/f.rs", "pub fn w() {}\n")
+        .file("src/lib.rs", "pub mod f;\n")
+        .write("benches/mod.rs", "mod f;\nmod t;\nmod zz;\n")
+        .edge_before("function go_k", "calls", "function w @benches/zz/mod.rs")
+        .no_edge_after("function go_k", "calls", "function w @benches/zz/mod.rs")
+}
+
+/// An example root its manifest places at `examples/ex/mod.rs` gains the
+/// private glob `use self::inner::*;` of its inline module `inner`, which
+/// holds `pub use super::zz as q;`; `examples/ex/t/k.rs` calls
+/// `super::super::q::w()`. `k` is inside that root, which `super` from
+/// `examples/ex/t/` names.
+pub fn rust_path_below_a_mod_rs_example_root_through_its_private_glob_of_an_inline_module_converges_as_the_glob_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MOD_RS_EXAMPLE_MANIFEST)
+        .file("examples/ex/f/mod.rs", "pub fn w() {}\n")
+        .file("examples/ex/mod.rs", "mod f;\nmod t;\nmod zz;\nmod inner {\n    pub use super::zz as q;\n}\n")
+        .file("examples/ex/t/k.rs", "pub fn go_k() {\n    super::super::q::w();\n}\n")
+        .file("examples/ex/t/mod.rs", "pub mod k;\n")
+        .file("examples/ex/zz/mod.rs", "pub fn w() {}\n")
+        .file("src/f.rs", "pub fn w() {}\n")
+        .file("src/lib.rs", "pub mod f;\n")
+        .write("examples/ex/mod.rs", "mod f;\nmod t;\nmod zz;\nmod inner {\n    pub use super::zz as q;\n}\nuse self::inner::*;\n")
+        .no_edge_before("function go_k", "calls", "function w @examples/ex/zz/mod.rs")
+        .edge_after("function go_k", "calls", "function w @examples/ex/zz/mod.rs")
+}
+
+/// And as it goes.
+pub fn rust_path_below_a_mod_rs_example_root_through_its_private_glob_of_an_inline_module_converges_as_the_glob_goes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MOD_RS_EXAMPLE_MANIFEST)
+        .file("examples/ex/f/mod.rs", "pub fn w() {}\n")
+        .file("examples/ex/mod.rs", "mod f;\nmod t;\nmod zz;\nmod inner {\n    pub use super::zz as q;\n}\nuse self::inner::*;\n")
+        .file("examples/ex/t/k.rs", "pub fn go_k() {\n    super::super::q::w();\n}\n")
+        .file("examples/ex/t/mod.rs", "pub mod k;\n")
+        .file("examples/ex/zz/mod.rs", "pub fn w() {}\n")
+        .file("src/f.rs", "pub fn w() {}\n")
+        .file("src/lib.rs", "pub mod f;\n")
+        .write("examples/ex/mod.rs", "mod f;\nmod t;\nmod zz;\nmod inner {\n    pub use super::zz as q;\n}\n")
+        .edge_before("function go_k", "calls", "function w @examples/ex/zz/mod.rs")
+        .no_edge_after("function go_k", "calls", "function w @examples/ex/zz/mod.rs")
+}
+
+/// A test root its manifest places at `tests/integration/mod.rs` gains the
+/// private glob `use self::outer::*;`, which brings in `outer`'s `pub mod
+/// zq;`; `tests/integration/t/k.rs` calls `super::super::zq::deep::w()`.
+/// `k` is inside that root, which `super` from `tests/integration/t/`
+/// names.
+pub fn rust_path_below_a_nested_mod_rs_test_root_through_its_private_glob_of_a_module_tree_converges_as_the_glob_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_NESTED_MOD_RS_TEST_MANIFEST)
+        .file("src/f.rs", "pub fn w() {}\n")
+        .file("src/lib.rs", "pub mod f;\n")
+        .file("tests/integration/f/mod.rs", "pub fn w() {}\n")
+        .file(
+            "tests/integration/mod.rs",
+            "mod f;\nmod outer;\nmod t;\nmod zz;\n",
+        )
+        .file("tests/integration/outer/mod.rs", "pub mod zq;\n")
+        .file("tests/integration/outer/zq/deep.rs", "pub fn w() {}\n")
+        .file("tests/integration/outer/zq/mod.rs", "pub mod deep;\n")
+        .file(
+            "tests/integration/t/k.rs",
+            "pub fn go_k() {\n    super::super::zq::deep::w();\n}\n",
+        )
+        .file("tests/integration/t/mod.rs", "pub mod k;\n")
+        .file("tests/integration/zz/mod.rs", "pub fn w() {}\n")
+        .write(
+            "tests/integration/mod.rs",
+            "mod f;\nmod outer;\nmod t;\nmod zz;\nuse self::outer::*;\n",
+        )
+        .no_edge_before(
+            "function go_k",
+            "calls",
+            "function w @tests/integration/outer/zq/deep.rs",
+        )
+        .edge_after(
+            "function go_k",
+            "calls",
+            "function w @tests/integration/outer/zq/deep.rs",
+        )
+}
+
+/// And as it goes.
+pub fn rust_path_below_a_nested_mod_rs_test_root_through_its_private_glob_of_a_module_tree_converges_as_the_glob_goes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_NESTED_MOD_RS_TEST_MANIFEST)
+        .file("src/f.rs", "pub fn w() {}\n")
+        .file("src/lib.rs", "pub mod f;\n")
+        .file("tests/integration/f/mod.rs", "pub fn w() {}\n")
+        .file(
+            "tests/integration/mod.rs",
+            "mod f;\nmod outer;\nmod t;\nmod zz;\nuse self::outer::*;\n",
+        )
+        .file("tests/integration/outer/mod.rs", "pub mod zq;\n")
+        .file("tests/integration/outer/zq/deep.rs", "pub fn w() {}\n")
+        .file("tests/integration/outer/zq/mod.rs", "pub mod deep;\n")
+        .file(
+            "tests/integration/t/k.rs",
+            "pub fn go_k() {\n    super::super::zq::deep::w();\n}\n",
+        )
+        .file("tests/integration/t/mod.rs", "pub mod k;\n")
+        .file("tests/integration/zz/mod.rs", "pub fn w() {}\n")
+        .write(
+            "tests/integration/mod.rs",
+            "mod f;\nmod outer;\nmod t;\nmod zz;\n",
+        )
+        .edge_before(
+            "function go_k",
+            "calls",
+            "function w @tests/integration/outer/zq/deep.rs",
+        )
+        .no_edge_after(
+            "function go_k",
+            "calls",
+            "function w @tests/integration/outer/zq/deep.rs",
+        )
+}
+
+/// A test root its manifest places at `tests/mod.rs` gains the private
+/// glob `use app::prelude::*;` of its library's prelude, which holds `pub
+/// use crate::f;`; its helper module `tests/common/mod.rs` reads the root
+/// through `use super::*;` and calls `f::w()`, which `src/g.rs`'s `w`
+/// keeps from resolving by name alone. `common` is inside that root.
+pub fn rust_path_in_a_mod_rs_test_roots_helper_through_the_roots_private_glob_of_the_library_prelude_converges_as_the_glob_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MOD_RS_TEST_MANIFEST)
+        .file("src/f.rs", "pub fn w() {}\n")
+        .file("src/g.rs", "pub fn w() {}\n")
+        .file("src/lib.rs", "pub mod f;\npub mod g;\npub mod prelude;\n")
+        .file("src/prelude.rs", "pub use crate::f;\n")
+        .file(
+            "tests/common/mod.rs",
+            "use super::*;\n\npub fn go() {\n    f::w();\n}\n",
+        )
+        .file("tests/mod.rs", "mod common;\n")
+        .write("tests/mod.rs", "mod common;\nuse app::prelude::*;\n")
+        .no_edge_before("function go", "calls", "function w @src/f.rs")
+        .edge_after("function go", "calls", "function w @src/f.rs")
+}
+
+/// And as it goes.
+pub fn rust_path_in_a_mod_rs_test_roots_helper_through_the_roots_private_glob_of_the_library_prelude_converges_as_the_glob_goes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MOD_RS_TEST_MANIFEST)
+        .file("src/f.rs", "pub fn w() {}\n")
+        .file("src/g.rs", "pub fn w() {}\n")
+        .file("src/lib.rs", "pub mod f;\npub mod g;\npub mod prelude;\n")
+        .file("src/prelude.rs", "pub use crate::f;\n")
+        .file(
+            "tests/common/mod.rs",
+            "use super::*;\n\npub fn go() {\n    f::w();\n}\n",
+        )
+        .file("tests/mod.rs", "mod common;\nuse app::prelude::*;\n")
+        .write("tests/mod.rs", "mod common;\n")
+        .edge_before("function go", "calls", "function w @src/f.rs")
+        .no_edge_after("function go", "calls", "function w @src/f.rs")
+}
+
+/// A test root its manifest places at `tests/mod.rs` gains `mod zz;`;
+/// `tests/t/k.rs` calls `super::super::zz::w()`. As the root of a target
+/// other than the library, its modules are those its `mod` lines declare,
+/// though it is named `mod.rs`.
+pub fn rust_path_into_a_mod_rs_test_root_converges_as_its_mod_line_comes() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MOD_RS_TEST_MANIFEST)
+        .file("src/f.rs", "pub fn w() {}\n")
+        .file("src/lib.rs", "pub mod f;\n")
+        .file("tests/f/mod.rs", "pub fn w() {}\n")
+        .file("tests/mod.rs", "mod f;\nmod t;\n")
+        .file(
+            "tests/t/k.rs",
+            "pub fn go_k() {\n    super::super::zz::w();\n}\n",
+        )
+        .file("tests/t/mod.rs", "pub mod k;\n")
+        .file("tests/zz/mod.rs", "pub fn w() {}\n")
+        .write("tests/mod.rs", "mod f;\nmod t;\nmod zz;\n")
+        .no_edge_before("function go_k", "calls", "function w @tests/zz/mod.rs")
+        .edge_after("function go_k", "calls", "function w @tests/zz/mod.rs")
+}
+
+/// And as it goes.
+pub fn rust_path_into_a_mod_rs_test_root_converges_as_its_mod_line_goes() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MOD_RS_TEST_MANIFEST)
+        .file("src/f.rs", "pub fn w() {}\n")
+        .file("src/lib.rs", "pub mod f;\n")
+        .file("tests/f/mod.rs", "pub fn w() {}\n")
+        .file("tests/mod.rs", "mod f;\nmod t;\nmod zz;\n")
+        .file(
+            "tests/t/k.rs",
+            "pub fn go_k() {\n    super::super::zz::w();\n}\n",
+        )
+        .file("tests/t/mod.rs", "pub mod k;\n")
+        .file("tests/zz/mod.rs", "pub fn w() {}\n")
+        .write("tests/mod.rs", "mod f;\nmod t;\n")
+        .edge_before("function go_k", "calls", "function w @tests/zz/mod.rs")
+        .no_edge_after("function go_k", "calls", "function w @tests/zz/mod.rs")
+}
+
+/// An example root its manifest places at `examples/ex/mod.rs` gains `mod
+/// zz;`; `examples/ex/t/k.rs` calls `super::super::zz::w()`. As the root of
+/// a target other than the library, its modules are those its `mod` lines
+/// declare, though it is named `mod.rs`.
+pub fn rust_path_into_a_mod_rs_example_root_converges_as_its_mod_line_comes() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MOD_RS_EXAMPLE_MANIFEST)
+        .file("examples/ex/f/mod.rs", "pub fn w() {}\n")
+        .file("examples/ex/mod.rs", "mod f;\nmod t;\n")
+        .file(
+            "examples/ex/t/k.rs",
+            "pub fn go_k() {\n    super::super::zz::w();\n}\n",
+        )
+        .file("examples/ex/t/mod.rs", "pub mod k;\n")
+        .file("examples/ex/zz/mod.rs", "pub fn w() {}\n")
+        .file("src/f.rs", "pub fn w() {}\n")
+        .file("src/lib.rs", "pub mod f;\n")
+        .write("examples/ex/mod.rs", "mod f;\nmod t;\nmod zz;\n")
+        .no_edge_before(
+            "function go_k",
+            "calls",
+            "function w @examples/ex/zz/mod.rs",
+        )
+        .edge_after(
+            "function go_k",
+            "calls",
+            "function w @examples/ex/zz/mod.rs",
+        )
+}
+
+/// And as it goes.
+pub fn rust_path_into_a_mod_rs_example_root_converges_as_its_mod_line_goes() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MOD_RS_EXAMPLE_MANIFEST)
+        .file("examples/ex/f/mod.rs", "pub fn w() {}\n")
+        .file("examples/ex/mod.rs", "mod f;\nmod t;\nmod zz;\n")
+        .file(
+            "examples/ex/t/k.rs",
+            "pub fn go_k() {\n    super::super::zz::w();\n}\n",
+        )
+        .file("examples/ex/t/mod.rs", "pub mod k;\n")
+        .file("examples/ex/zz/mod.rs", "pub fn w() {}\n")
+        .file("src/f.rs", "pub fn w() {}\n")
+        .file("src/lib.rs", "pub mod f;\n")
+        .write("examples/ex/mod.rs", "mod f;\nmod t;\n")
+        .edge_before(
+            "function go_k",
+            "calls",
+            "function w @examples/ex/zz/mod.rs",
+        )
+        .no_edge_after(
+            "function go_k",
+            "calls",
+            "function w @examples/ex/zz/mod.rs",
+        )
+}
+
+/// The test root Cargo finds at `tests/lib.rs` gains `mod zz;`;
+/// `tests/t/k.rs` calls `super::super::zz::w()`. As the root of a target
+/// other than the library, its modules are those its `mod` lines declare,
+/// though it is named `lib.rs`.
+pub fn rust_path_into_a_lib_rs_test_root_converges_as_its_mod_line_comes() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/f.rs", "pub fn w() {}\n")
+        .file("src/lib.rs", "pub mod f;\n")
+        .file("tests/f/mod.rs", "pub fn w() {}\n")
+        .file("tests/lib.rs", "mod f;\nmod t;\n")
+        .file(
+            "tests/t/k.rs",
+            "pub fn go_k() {\n    super::super::zz::w();\n}\n",
+        )
+        .file("tests/t/mod.rs", "pub mod k;\n")
+        .file("tests/zz/mod.rs", "pub fn w() {}\n")
+        .write("tests/lib.rs", "mod f;\nmod t;\nmod zz;\n")
+        .no_edge_before("function go_k", "calls", "function w @tests/zz/mod.rs")
+        .edge_after("function go_k", "calls", "function w @tests/zz/mod.rs")
+}
+
+/// And as it goes.
+pub fn rust_path_into_a_lib_rs_test_root_converges_as_its_mod_line_goes() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/f.rs", "pub fn w() {}\n")
+        .file("src/lib.rs", "pub mod f;\n")
+        .file("tests/f/mod.rs", "pub fn w() {}\n")
+        .file("tests/lib.rs", "mod f;\nmod t;\nmod zz;\n")
+        .file(
+            "tests/t/k.rs",
+            "pub fn go_k() {\n    super::super::zz::w();\n}\n",
+        )
+        .file("tests/t/mod.rs", "pub mod k;\n")
+        .file("tests/zz/mod.rs", "pub fn w() {}\n")
+        .write("tests/lib.rs", "mod f;\nmod t;\n")
+        .edge_before("function go_k", "calls", "function w @tests/zz/mod.rs")
+        .no_edge_after("function go_k", "calls", "function w @tests/zz/mod.rs")
 }
