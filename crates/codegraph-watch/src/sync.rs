@@ -5022,10 +5022,16 @@ fn positioned_candidate_keys(nodes: &[Node]) -> BTreeMap<&str, Vec<String>> {
 /// A node as a ref in ANOTHER file sees it during resolution: every field but
 /// its id, its position and its timestamp. Two nodes with equal keys are
 /// interchangeable candidates for such a ref wherever they sit in their own
-/// file, since name matching reads a candidate's line only when the candidate
-/// shares the ref's file. What holds it can still scope it, which
-/// [`ChangedNames::note_candidates`] reads apart ([`Holders`]). A node that cannot be
-/// serialized keys by its id, so a move still counts as a change.
+/// file but for what holds them. For a ref in another file, name matching
+/// reads a candidate's lines only to find the nodes of the candidate's file
+/// whose lines hold it: the nearest function, method or JVM property, which
+/// can scope it ([`Holders`], which [`ChangedNames::note_candidates`] reads
+/// apart), and, for a nested Java type, the node of its owner's qualified name
+/// that holds it, which decides whether it is nested (`owner_in_file`,
+/// `codegraph-resolve`). Which same-named node comes first is never read. A
+/// holder changing in place between such a type and an enum constant's body
+/// moves neither key nor [`Holders`]. A node that cannot be serialized keys by
+/// its id, so a move still counts as a change.
 pub(crate) fn candidate_key(node: &Node) -> String {
     let mut key = node.clone();
     key.id.clear();
