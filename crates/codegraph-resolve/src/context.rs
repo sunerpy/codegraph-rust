@@ -123,8 +123,8 @@ struct Caches {
     /// The last few compiled pattern sets, most recent last
     /// ([`ResolutionContext::compiled_patterns`]).
     patterns: std::collections::VecDeque<CompiledPatterns>,
-    /// The last few nodes read by id, most recent last.
-    nodes_by_id: std::collections::VecDeque<(String, Option<Arc<Node>>)>,
+    /// The nodes read by id for the pass.
+    nodes_by_id: LruCache<String, Option<Arc<Node>>>,
     /// The per-name patterns compiled for the pass, by pattern
     /// ([`ResolutionContext::compiled_regex`]).
     regexes: LruCache<String, Option<regex::Regex>>,
@@ -154,8 +154,9 @@ const PATTERN_MEMO_LIMIT: usize = 8;
 const REGEX_MEMO_LIMIT: usize = 512;
 
 /// The most nodes a store context keeps by id: the gates one reference passes
-/// read its target's node in turn, each a query of its own otherwise.
-const NODE_BY_ID_MEMO_LIMIT: usize = 8;
+/// read its target's node in turn, and a file's references share their
+/// targets, each a query of its own otherwise.
+const NODE_BY_ID_MEMO_LIMIT: usize = DEFAULT_CACHE_LIMIT;
 
 /// Bound on memoized existence answers; the memo restarts past it, as upstream.
 pub(crate) const FILE_EXISTS_MEMO_LIMIT: usize = 200_000;
@@ -204,7 +205,7 @@ impl Caches {
             dart_tables: None,
             dart_libraries: None,
             patterns: std::collections::VecDeque::new(),
-            nodes_by_id: std::collections::VecDeque::new(),
+            nodes_by_id: LruCache::new(NODE_BY_ID_MEMO_LIMIT),
             regexes: LruCache::new(REGEX_MEMO_LIMIT),
             cfml_tables: None,
             swift_tables: None,
@@ -746,21 +747,14 @@ impl ResolutionContext for StoreResolutionContext<'_> {
     }
 
     fn get_node_by_id_shared(&self, id: &str) -> Option<Arc<Node>> {
-        if let Some((_, node)) = self
-            .caches
-            .borrow()
-            .nodes_by_id
-            .iter()
-            .find(|(key, _)| key == id)
-        {
-            return node.clone();
+        if let Some(node) = self.caches.borrow_mut().nodes_by_id.get(id) {
+            return node;
         }
         let node = self.store.node_by_id(id).ok().flatten().map(Arc::new);
-        let mut c = self.caches.borrow_mut();
-        if c.nodes_by_id.len() >= NODE_BY_ID_MEMO_LIMIT {
-            c.nodes_by_id.pop_front();
-        }
-        c.nodes_by_id.push_back((id.to_string(), node.clone()));
+        self.caches
+            .borrow_mut()
+            .nodes_by_id
+            .set(id.to_string(), node.clone());
         node
     }
 
@@ -1880,6 +1874,40 @@ mod tests {
         assert!(Arc::ptr_eq(&by_file[0], &by_file_cached[0]));
         assert!(ctx.known_node_names().contains(&"foo".to_string()));
         assert_eq!(ctx.get_project_root(), root.to_str().unwrap());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A pass reads each node by id once, however many other ids it reads
+    /// in between: the second read is the first's node, and an id with no
+    /// node stays `None`.
+    #[test]
+    fn a_pass_reads_each_node_by_id_once() {
+        let root = temp_root("node-by-id");
+        let mut store = open_store(&root);
+        store.upsert_file(&file_record("a.ts", 20)).unwrap();
+        let nodes: Vec<Node> = (0..20)
+            .map(|i| {
+                node(
+                    &format!("f{i}"),
+                    &format!("f{i}"),
+                    NodeKind::Function,
+                    "a.ts",
+                    i + 1,
+                    0,
+                )
+            })
+            .collect();
+        store.upsert_nodes(&nodes).unwrap();
+        let ctx = StoreResolutionContext::new(&store, root.to_str().unwrap());
+        let first: Vec<Arc<Node>> = (0..20)
+            .map(|i| ctx.get_node_by_id_shared(&format!("f{i}")).unwrap())
+            .collect();
+        for (i, node) in first.iter().enumerate() {
+            let again = ctx.get_node_by_id_shared(&format!("f{i}")).unwrap();
+            assert!(Arc::ptr_eq(node, &again), "f{i}");
+        }
+        assert!(ctx.get_node_by_id_shared("missing").is_none());
+        assert!(ctx.get_node_by_id_shared("missing").is_none());
         std::fs::remove_dir_all(&root).ok();
     }
 
