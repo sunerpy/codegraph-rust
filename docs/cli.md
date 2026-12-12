@@ -1307,8 +1307,9 @@ under `--json` that sentence is the `note` of an answer with no definitions.
 Each definition's subtypes come from the type-hierarchy walk the viewer draws:
 `extends` and `implements` edges followed inward, breadth-first, so every
 subtype at one level comes before the next level. `--depth` (1 to 6, default 1;
-a value outside is clamped) sets how many levels are listed, and 1 lists the
-direct implementors. A type that both extends and implements the one asked
+0 counts as 1 and a value above 6 as 6; a negative value, or one that is not a
+whole number, is a usage error) sets how many levels are listed, and 1 lists
+the direct implementors. A type that both extends and implements the one asked
 about is listed once, as `extends`. The walk stops at 400 subtypes or 6 levels;
 an answer it cut ends with `…the walk stops at 400 subtypes or 6 levels; more
 exist.`, and `--json` sets `bounded: true` on that definition. The text answer

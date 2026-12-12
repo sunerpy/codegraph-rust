@@ -655,7 +655,11 @@ differences:
   indexed with or, failing that, the content hash; any other file is judged
   by its path and qualified name, so a mock in a `#[cfg(test)]` module of a
   file whose content changed since the last sync is not marked until
-  `codegraph sync` runs.
+  `codegraph sync` runs. In a file it reads, the port finds a module and its
+  `cfg` as explore's blast radius does, from the syntax tree where colby
+  reads lines, with the differences listed for `codegraph_explore`'s Rust
+  test reading under
+  [Task 22](#task-22--mcp-tool-output-tier-2-text-formatting-differences).
 - **An unknown name is answered as `callers` answers it**: exit status 1 and
   ``Error: Symbol "X" not found. Run `codegraph search X` to search for fuzzy
   matches.`` on stderr. colby prints `Symbol "X" not found` with up to three
@@ -669,8 +673,10 @@ differences:
   carries `file` and `note` as `null` when they are not set, where colby leaves
   them out.
 - `--file` has no `-f` short form, as on `callers` and `impact`, and a
-  `--depth` that is not a number is a usage error (exit status 2), where colby
-  reads it as 1.
+  `--depth` that is negative or not a whole number is a usage error (exit
+  status 2), where colby reads a negative value, or one that is not a number,
+  as 1 (`-1` lists the direct implementors) and cuts a fraction to its whole
+  part.
 
 ## Custom Lua module loaders (Rust-original, #1617)
 
