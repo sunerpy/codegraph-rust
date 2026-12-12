@@ -43,9 +43,12 @@ codegraph affected src/pricing.ts -p . --filter 'tests/**'
 ```
 
 `affected` takes changed files and lists the files that depend on them, transitively, and the test files among them,
-so a pipeline can run only the tests a change can reach. `--depth` limits how far it follows dependents.
-`--filter 'tests/**'` counts the files below `tests/`, at any depth, as tests, in place of the default test-path
-rules; the [CLI reference](../../../cli.md#codegraph-affected--which-files-count-as-tests) lists what a filter matches.
+so a pipeline can run only the tests a change can reach. `--depth` limits how far it follows dependents. By default
+`affected` stops at a process boundary: a client's HTTP call to its server's route and a socket event between them do
+not count as dependencies, since a test on the other side mocks that boundary; `--cross-tier` follows them too (see the
+[CLI reference](../../../cli.md#links-across-a-process-boundary)). `--filter 'tests/**'` counts the files below
+`tests/`, at any depth, as tests, in place of the default test-path rules; the
+[CLI reference](../../../cli.md#codegraph-affected--which-files-count-as-tests) lists what a filter matches.
 
 With `CODEGRAPH_NO_DAEMON=1`, `serve --mcp` also stays in the foreground. Only one such server may keep a project's
 index up to date at a time; a second one exits and names the first. `serve --no-watch` keeps a server's first

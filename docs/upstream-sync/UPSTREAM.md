@@ -378,6 +378,25 @@ below remain immutable historical evidence.
 
 ## Sync log
 
+### 2026-12-12 — `532a3657` (#3402) PORTED: `codegraph affected` stops at a process boundary unless `--cross-tier` is given, and reads its tests with `is_test_path`
+
+The v1.6.4 audit recorded `532a3657` (row 310) as `PORT` in
+[`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md). This change ports
+it, and in the same change makes the default test reading of `affected` the
+port of the `isTestPath` that colby's `affected` reads (#1507), so the default
+result moves once. The audit row stays as recorded. It is on the branch and
+unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `532a3657` affected stops at a process boundary | **PORT** | `getDependentFilePaths(filePath, { skipTiers })` (`src/db/queries.ts`), `getFileDependents` (`src/graph/queries.ts`) and the `affected` action with `--cross-tier` (`src/bin/codegraph.ts`) @ `461a5d87`; `__tests__/cli-affected-cross-tier.test.ts` | `Store::dependent_file_paths_within_process` (`crates/codegraph-store/src/queries.rs`), which `cmd_affected` (`crates/codegraph-cli/src/main.rs`) walks unless `--cross-tier` is given; `dependent_file_paths` unchanged for the file view, dead-code detection and the viewer, and the Godot referrers unchanged | by default `affected` leaves out the edges whose metadata carries a `tier`, a client's HTTP call onto its route and a socket event in either direction, so `affectedTests`, `affectedFiles` and `totalDependentsTraversed` no longer count the files reached only through them; `--cross-tier` follows them; queue-job and in-process event edges carry no `tier` in either implementation and are followed either way, although colby's `--cross-tier` help names them; the JSON keys unchanged; without `--filter` a test is what `codegraph_core::file_class::is_test_path` names, where it was `file_class::is_test_file` ([`cli.md`](../cli.md#links-across-a-process-boundary), [`cli.md`](../cli.md#the-default-test-reading)); no graph or schema change; MCP goldens unchanged | `affected_stops_at_a_process_boundary_by_default`, `affected_cross_tier_follows_the_client_call_to_the_route`, `affected_of_the_client_selects_its_own_test_with_or_without_cross_tier`, `affected_default_lists_and_counts_only_the_files_inside_the_process` and `affected_counts_test_named_python_and_kotlin_files_as_tests` (`crates/codegraph-cli/tests/affected.rs`); `dependent_file_paths_within_process_skips_only_edges_with_a_tier` (`queries.rs`); `is_test_file_default_reads_upstream_is_test_path` (`main.rs`); `affected_filter.rs` (`--filter` unchanged) |
+
+A difference remains in the default test reading: `is_test_path` has no rule
+yet for colby's unit-test folders (#2484), `unittests/`, `<name>_unittest/`,
+`<name>-unittest/`, `<name>_unittests/` and `<name>-unittests/`, so a file
+under one whose own name does not read as a test is a test to colby's
+`affected` and not to the port's.
+
 ### 2026-12-12 — `17d5426d` (#3090) and `b6ea6179` PORTED: `codegraph files` lists files by the package that owns them, and `files --json` marks test files
 
 The v1.6.4 audit recorded `17d5426d` (row 144) and `b6ea6179` (row 167) as
