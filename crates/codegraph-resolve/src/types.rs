@@ -627,6 +627,16 @@ pub trait ResolutionContext {
     /// Cached import mappings for a file (`getImportMappings`).
     fn get_import_mappings(&self, file_path: &str, language: Language) -> Vec<ImportMapping>;
 
+    /// [`Self::get_import_mappings`], shared: a context that keeps a file's
+    /// mappings hands out the one list rather than a copy per call.
+    fn get_import_mappings_shared(
+        &self,
+        file_path: &str,
+        language: Language,
+    ) -> Arc<Vec<ImportMapping>> {
+        Arc::new(self.get_import_mappings(file_path, language))
+    }
+
     /// Project tsconfig/jsconfig path aliases (`getProjectAliases?`). `None`
     /// when the project declares none (`types.ts:96-103`).
     fn get_project_aliases(&self) -> Option<crate::path_aliases::AliasMap> {

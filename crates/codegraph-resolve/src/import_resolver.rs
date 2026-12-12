@@ -2156,7 +2156,7 @@ pub fn resolve_via_import(
         ));
     }
 
-    let imports = context.get_import_mappings(&reference.file_path, reference.language);
+    let imports = context.get_import_mappings_shared(&reference.file_path, reference.language);
     if imports.is_empty() && !context.is_file_readable(&reference.file_path) {
         return None;
     }
@@ -2243,7 +2243,7 @@ pub fn resolve_via_import(
     }
 
     // Generic: reference name matches an import (import-resolver.ts:1272-1306).
-    for imp in &imports {
+    for imp in imports.iter() {
         if imp.local_name == reference.reference_name
             || reference
                 .reference_name

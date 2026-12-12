@@ -69,7 +69,7 @@ struct Caches {
     node_cache: LruCache<String, Vec<Arc<Node>>>,
     file_cache: LruCache<String, Option<Arc<str>>>,
     source_facts_cache: LruCache<String, Option<Arc<SourceFacts>>>,
-    import_mapping_cache: LruCache<String, Vec<ImportMapping>>,
+    import_mapping_cache: LruCache<String, Arc<Vec<ImportMapping>>>,
     re_export_cache: LruCache<String, Vec<ReExport>>,
     name_cache: LruCache<String, Vec<Arc<Node>>>,
     lower_name_cache: LruCache<String, Vec<Arc<Node>>>,
@@ -842,20 +842,30 @@ impl ResolutionContext for StoreResolutionContext<'_> {
     }
 
     fn get_import_mappings(&self, file_path: &str, language: Language) -> Vec<ImportMapping> {
+        self.get_import_mappings_shared(file_path, language)
+            .as_ref()
+            .clone()
+    }
+
+    fn get_import_mappings_shared(
+        &self,
+        file_path: &str,
+        language: Language,
+    ) -> Arc<Vec<ImportMapping>> {
         let mut c = self.caches.borrow_mut();
         if let Some(cached) = c.import_mapping_cache.get(file_path) {
             return cached;
         }
         drop(c);
         let content = self.read_file(file_path);
-        let mappings = match content {
+        let mappings = Arc::new(match content {
             Some(text) => import_resolver::extract_import_mappings(&text, language),
             None => Vec::new(),
-        };
+        });
         self.caches
             .borrow_mut()
             .import_mapping_cache
-            .set(file_path.to_string(), mappings.clone());
+            .set(file_path.to_string(), Arc::clone(&mappings));
         mappings
     }
 
@@ -2228,6 +2238,32 @@ mod tests {
         );
         assert!(
             ctx.get_re_exports("gone.ts", Language::TypeScript)
+                .is_empty()
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A pass hands out one list of a file's import mappings: the shared
+    /// read is the same list each time, and the copying read equals it.
+    #[test]
+    fn a_pass_shares_a_files_import_mappings() {
+        let root = temp_root("imports-shared");
+        let store = open_store(&root);
+        std::fs::write(
+            root.join("A.java"),
+            "package p;\nimport java.util.List;\nimport java.net.URI;\nclass A {}\n",
+        )
+        .unwrap();
+        let ctx = StoreResolutionContext::new(&store, root.to_str().unwrap());
+        let first = ctx.get_import_mappings_shared("A.java", Language::Java);
+        assert_eq!(first.len(), 2);
+        assert!(Arc::ptr_eq(
+            &first,
+            &ctx.get_import_mappings_shared("A.java", Language::Java)
+        ));
+        assert_eq!(ctx.get_import_mappings("A.java", Language::Java), *first);
+        assert!(
+            ctx.get_import_mappings_shared("gone.java", Language::Java)
                 .is_empty()
         );
         std::fs::remove_dir_all(&root).ok();

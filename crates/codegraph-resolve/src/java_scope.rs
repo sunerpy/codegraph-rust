@@ -469,7 +469,7 @@ pub(crate) fn binds_an_outside_import(
         .split('.')
         .next()
         .unwrap_or_default();
-    let mappings = context.get_import_mappings(&reference.file_path, reference.language);
+    let mappings = context.get_import_mappings_shared(&reference.file_path, reference.language);
     let Some(binding) = mappings.iter().find(|mapping| mapping.local_name == head) else {
         return false;
     };
