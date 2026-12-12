@@ -22,7 +22,7 @@ use codegraph_core::types::{Edge, EdgeKind, Node, NodeKind};
 use codegraph_store::Store;
 
 use crate::graph::{GraphTraverser, NodeEdge};
-use crate::query::scoring::is_test_file;
+use crate::query::scoring::{is_query_name_token, is_test_file, split_at_cjk_switches};
 use crate::symbol_lookup::{GoPackages, find_all_symbol_nodes_in};
 
 /// Chain length ceiling, in NODES. Explore's Flow section has always used 7.
@@ -89,47 +89,23 @@ pub fn normalize_token(token: &str) -> String {
     strip_file_extension(token).trim().to_string()
 }
 
-/// `^[A-Za-z_$][\w$]*(?:(?:::|\.)[\w$]+)*$`, ASCII as in JavaScript.
-fn is_symbol_shaped(token: &str) -> bool {
-    let b = token.as_bytes();
-    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$';
-    let Some(&first) = b.first() else {
-        return false;
-    };
-    if !(first.is_ascii_alphabetic() || first == b'_' || first == b'$') {
-        return false;
-    }
-    let mut i = 1;
-    while i < b.len() && word(b[i]) {
-        i += 1;
-    }
-    while i < b.len() {
-        if b[i] == b'.' {
-            i += 1;
-        } else if b[i] == b':' && b.get(i + 1) == Some(&b':') {
-            i += 2;
-        } else {
-            return false;
-        }
-        let start = i;
-        while i < b.len() && word(b[i]) {
-            i += 1;
-        }
-        if i == start {
-            return false;
-        }
-    }
-    true
-}
-
-/// The symbol-shaped tokens of a query, deduped and capped.
+/// The name tokens of a query, deduped and capped at 16: split on spaces,
+/// commas and brackets, a source-file extension dropped (`Program.cs` names
+/// `Program`), cut where Han, kana or Hangul meets another script
+/// (`NavMeshAgent类型`), and kept when written like a plain or qualified name
+/// in any script, two characters in Han, kana or Hangul (`入口`, `로그인`) and
+/// three elsewhere (upstream `flowTokens` and explore's `exploreQueryTokens`,
+/// #1262). A name is joined only by `.` or `::`, so a word holding a single
+/// colon names nothing.
 pub fn flow_tokens(query: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for raw in query.split(|c: char| c.is_whitespace() || matches!(c, ',' | '(' | ')' | '[' | ']'))
     {
         let token = strip_file_extension(raw).trim();
-        if token.len() >= 3 && is_symbol_shaped(token) && !out.iter().any(|t| t == token) {
-            out.push(token.to_string());
+        for part in split_at_cjk_switches(token) {
+            if is_query_name_token(part) && !out.iter().any(|t| t == part) {
+                out.push(part.to_string());
+            }
         }
     }
     out.truncate(MAX_TOKENS);
@@ -434,9 +410,13 @@ struct Hop {
 /// A walk's parent map: how each reached node was reached.
 type Parent = HashMap<String, Hop>;
 
-/// What the named walk's route to a node carries.
-#[derive(Debug, Clone, Copy)]
-struct Route {
+/// One route of the named walk: the hop that ends it and what it carries.
+#[derive(Debug, Clone)]
+struct WalkStep {
+    /// The route this one extends: its index in the walk's step list.
+    prev: Option<usize>,
+    edge: Option<Edge>,
+    node: Node,
     /// Hops from the seed.
     depth: usize,
     /// Unnamed hops the route ends on, held against `max_bridge`.
@@ -445,57 +425,167 @@ struct Route {
     named: usize,
 }
 
+impl WalkStep {
+    /// Whether this route beats `other` to the same node: it got there no
+    /// later, through as many named symbols, ending on no more unnamed hops.
+    fn beats(&self, other: &WalkStep) -> bool {
+        self.depth <= other.depth && self.named >= other.named && self.streak <= other.streak
+    }
+}
+
+/// What a named walk found: every route it kept, by index, and the routes
+/// that reached a named symbol, in the order the walk visited them.
+#[derive(Debug, Default)]
+struct Walk {
+    steps: Vec<WalkStep>,
+    /// node id → the indices of the routes to it that no other route beats;
+    /// its size is the nodes reached.
+    routes: HashMap<String, Vec<usize>>,
+    reached: Vec<usize>,
+    /// The routes in the order the walk expands them, by index.
+    queue: Vec<usize>,
+    /// Where each route waits in the queue, by index.
+    slot: Vec<usize>,
+    /// Whether a later route at the same depth beat each route, by index.
+    beaten: Vec<bool>,
+}
+
+impl Walk {
+    /// Keep `step` unless a route already kept to its node beats it. The
+    /// routes it beats are ones of its own depth still waiting in the queue:
+    /// `step` takes the earliest of their places, so the walk visits nodes in
+    /// the order it reached them, whichever route won.
+    fn keep(&mut self, step: WalkStep) {
+        let kept = self.routes.get(&step.node.id).cloned().unwrap_or_default();
+        if kept.iter().any(|&other| self.steps[other].beats(&step)) {
+            return;
+        }
+        let key = self.steps.len();
+        let mut place: Option<usize> = None;
+        let mut live: Vec<usize> = Vec::with_capacity(kept.len() + 1);
+        for other in kept {
+            if !step.beats(&self.steps[other]) {
+                live.push(other);
+                continue;
+            }
+            self.beaten[other] = true;
+            let at = self.slot[other];
+            place = Some(place.map_or(at, |p| p.min(at)));
+        }
+        live.push(key);
+        self.routes.insert(step.node.id.clone(), live);
+        self.steps.push(step);
+        self.beaten.push(false);
+        match place {
+            Some(at) => {
+                self.queue[at] = key;
+                self.slot.push(at);
+            }
+            None => {
+                self.slot.push(self.queue.len());
+                self.queue.push(key);
+            }
+        }
+    }
+
+    /// Whether the route ending at `key` passes `node_id`: a walk back of at
+    /// most `max_hops` steps.
+    fn on_route(&self, key: usize, node_id: &str) -> bool {
+        let mut cur = Some(key);
+        while let Some(at) = cur {
+            if self.steps[at].node.id == node_id {
+                return true;
+            }
+            cur = self.steps[at].prev;
+        }
+        false
+    }
+
+    /// The steps of the route ending at `key`, seed first.
+    fn chain(&self, key: usize) -> Vec<FlowStep> {
+        let mut steps = Vec::new();
+        let mut cur = Some(key);
+        while let Some(at) = cur {
+            steps.push(FlowStep {
+                node: self.steps[at].node.clone(),
+                edge: self.steps[at].edge.clone(),
+            });
+            cur = self.steps[at].prev;
+        }
+        steps.reverse();
+        steps
+    }
+}
+
+/// A node's callees, read once per search however many routes or seeds
+/// reach it.
+type CalleeCache = HashMap<String, Vec<NodeEdge>>;
+
+fn cached_callees<'c>(
+    cache: &'c mut CalleeCache,
+    traverser: &GraphTraverser<'_>,
+    id: &str,
+) -> rusqlite::Result<&'c [NodeEdge]> {
+    if !cache.contains_key(id) {
+        cache.insert(id.to_string(), callees(traverser, id)?);
+    }
+    Ok(cache.get(id).map_or(&[], Vec::as_slice))
+}
+
 /// Breadth-first over `calls` edges — synthesized ones included. Every named
 /// symbol is a destination; at most `max_bridge` unnamed symbols between two.
 ///
-/// Two routes of the same length to one node are settled by the query's
-/// naming, not by the order the index lists callees in (upstream #2453): the
-/// route ending on fewer unnamed hops wins, then the one through more named
-/// symbols, else the first. An interface method calls every implementation,
-/// so a Flow went through whichever was listed first even when the query
-/// named another. A rival route comes from another node at the same depth, and
-/// every node at one depth is expanded before any at the next, so the choice
-/// is final before anything is reached through it; the expansion order and the
-/// visit cap are unchanged.
+/// A node keeps every route to it that no other route to it beats: one that
+/// got there no later, through as many named symbols, ending on no more
+/// unnamed hops (upstream #2970). One route per node lost a named symbol: in
+/// `entry → mid2 → leaf` beside `entry → mid1 → deep → leaf`, `leaf` was
+/// reached first through the unnamed `mid2`, and the longer route through
+/// the named `deep` was turned away, so a query naming all three got a Flow
+/// without `leaf`. A longer route through fewer named symbols is still turned
+/// away, so it cannot win the deepest-sink choice over a better one.
+///
+/// At one depth the same rule settles which route the query's naming
+/// prefers, not the order the index lists callees in (#2453): an interface
+/// method calls every implementation, and the route through the named one
+/// beats the others. Every route at one depth is expanded before any at the
+/// next, so a route beaten at its own depth is dropped before anything is
+/// reached through it; the better route takes its place in the queue, so the
+/// walk visits nodes in the order it reached them. A route never passes a
+/// node twice: going round a cycle counts its named symbols again and would
+/// out-rank the flow it repeats. The visit cap counts the nodes reached.
 fn walk_calls(
     traverser: &GraphTraverser<'_>,
+    cache: &mut CalleeCache,
     seed: &Node,
     named: &HashSet<String>,
     max_hops: usize,
     max_bridge: usize,
-) -> rusqlite::Result<(Parent, HashMap<String, Route>, Vec<String>)> {
-    let mut parent: Parent = HashMap::new();
-    parent.insert(
-        seed.id.clone(),
-        Hop {
-            prev: None,
-            edge: None,
-            node: seed.clone(),
-        },
-    );
-    let mut routes: HashMap<String, Route> = HashMap::new();
-    routes.insert(
-        seed.id.clone(),
-        Route {
-            depth: 0,
-            streak: 0,
-            named: usize::from(named.contains(&seed.id)),
-        },
-    );
-    let mut queue: Vec<String> = vec![seed.id.clone()];
-    let mut reached: Vec<String> = Vec::new();
+) -> rusqlite::Result<Walk> {
+    let mut walk = Walk::default();
+    walk.keep(WalkStep {
+        prev: None,
+        edge: None,
+        node: seed.clone(),
+        depth: 0,
+        streak: 0,
+        named: usize::from(named.contains(&seed.id)),
+    });
     let mut head = 0;
-    while head < queue.len() && parent.len() < NAMED_VISIT_CAP {
-        let id = queue[head].clone();
+    while head < walk.queue.len() && walk.routes.len() < NAMED_VISIT_CAP {
+        let key = walk.queue[head];
         head += 1;
-        let at = routes[&id];
-        if id != seed.id && named.contains(&id) {
-            reached.push(id.clone());
-        }
-        if at.depth + 1 >= max_hops {
+        if walk.beaten[key] {
             continue;
         }
-        for c in callees(traverser, &id)? {
+        let at = &walk.steps[key];
+        let (id, depth, at_streak, at_named) = (at.node.id.clone(), at.depth, at.streak, at.named);
+        if id != seed.id && named.contains(&id) {
+            walk.reached.push(key);
+        }
+        if depth + 1 >= max_hops {
+            continue;
+        }
+        for c in cached_callees(cache, traverser, &id)? {
             if !is_flow_edge(c.edge.kind) {
                 continue;
             }
@@ -504,43 +594,24 @@ fn walk_calls(
             let streak = if is_named {
                 0
             } else if c.node.kind == NodeKind::Route {
-                at.streak
+                at_streak
             } else {
-                at.streak + 1
+                at_streak + 1
             };
-            if streak > max_bridge {
+            if streak > max_bridge || walk.on_route(key, &c.node.id) {
                 continue;
             }
-            let route = Route {
-                depth: at.depth + 1,
+            walk.keep(WalkStep {
+                prev: Some(key),
+                edge: Some(c.edge.clone()),
+                node: c.node.clone(),
+                depth: depth + 1,
                 streak,
-                named: at.named + usize::from(is_named),
-            };
-            match routes.get(&c.node.id) {
-                // Reached already: only a better route of the same length
-                // replaces it.
-                Some(prior)
-                    if prior.depth != route.depth
-                        || route.streak > prior.streak
-                        || (route.streak == prior.streak && route.named <= prior.named) =>
-                {
-                    continue;
-                }
-                Some(_) => {}
-                None => queue.push(c.node.id.clone()),
-            }
-            routes.insert(c.node.id.clone(), route);
-            parent.insert(
-                c.node.id.clone(),
-                Hop {
-                    prev: Some(id.clone()),
-                    edge: Some(c.edge),
-                    node: c.node,
-                },
-            );
+                named: at_named + usize::from(is_named),
+            });
         }
     }
-    Ok((parent, routes, reached))
+    Ok(walk)
 }
 
 fn chain_to(parent: &Parent, target: &str) -> Vec<FlowStep> {
@@ -758,23 +829,27 @@ fn resolve_flow(
         }
     } else {
         let seeds: Vec<Node> = flow.named.values().take(MAX_SEEDS).cloned().collect();
+        let mut cache = CalleeCache::new();
         for seed in &seeds {
-            let (parent, routes, reached) =
-                walk_calls(&traverser, seed, &named_ids, max_hops, max_bridge)?;
+            let walk = walk_calls(
+                &traverser, &mut cache, seed, &named_ids, max_hops, max_bridge,
+            )?;
             // Explore's rule: the DEEPEST named sink this seed can reach; of
             // two as deep, the one whose route passes more named symbols, as
             // in the walk (#2453).
-            let mut deepest: Option<(&String, Route)> = None;
-            for id in &reached {
-                let at = routes[id];
-                if deepest.is_none_or(|(_, d)| {
+            let mut deepest: Option<&WalkStep> = None;
+            let mut deepest_key = None;
+            for &key in &walk.reached {
+                let at = &walk.steps[key];
+                if deepest.is_none_or(|d| {
                     at.depth > d.depth || (at.depth == d.depth && at.named > d.named)
                 }) {
-                    deepest = Some((id, at));
+                    deepest = Some(at);
+                    deepest_key = Some(key);
                 }
             }
-            if let Some((id, _)) = deepest {
-                found.push(chain_to(&parent, id));
+            if let Some(key) = deepest_key {
+                found.push(walk.chain(key));
             }
         }
     }
@@ -834,6 +909,313 @@ mod tests {
         // The extension is anchored at the very end, before the trim.
         assert_eq!(normalize_token(" a.ts "), "a.ts");
         assert_eq!(normalize_token("Class.method"), "Class.method");
+    }
+
+    /// Upstream `__tests__/cjk-query-tokens.test.ts` "reads names in any
+    /// script as explore and Flow tokens" (#516, #1262).
+    #[test]
+    fn flow_tokens_read_names_in_any_script() {
+        assert_eq!(flow_tokens("入口 末端"), ["入口", "末端"]);
+        assert_eq!(
+            flow_tokens("寻路服务.计算路径 로그인"),
+            ["寻路服务.计算路径", "로그인"]
+        );
+        assert_eq!(flow_tokens("NavMeshAgent类型 类"), ["NavMeshAgent", "类型"]);
+        assert_eq!(flow_tokens("auth.ts état на"), ["auth", "état"]);
+    }
+
+    /// The token filter before #1262, uncapped (upstream's reference copy
+    /// `oldNameTokens`, its regex verbatim with JavaScript's ASCII `\w`).
+    fn ascii_name_tokens(query: &str) -> Vec<String> {
+        let shaped = regex::Regex::new(r"^[A-Za-z_$][A-Za-z0-9_$]*(?:(?:::|\.)[A-Za-z0-9_$]+)*$")
+            .expect("reference regex");
+        let mut out: Vec<String> = Vec::new();
+        for raw in
+            query.split(|c: char| c.is_whitespace() || matches!(c, ',' | '(' | ')' | '[' | ']'))
+        {
+            let token = strip_file_extension(raw).trim();
+            if token.len() >= 3 && shaped.is_match(token) && !out.iter().any(|t| t == token) {
+                out.push(token.to_string());
+            }
+        }
+        out
+    }
+
+    /// The words of upstream's ASCII corpus (`cjk-query-tokens.test.ts`), and
+    /// four spellings that put a separator in the wrong place.
+    const ASCII_WORDS: &[&str] = &[
+        "how",
+        "does",
+        "the",
+        "auth",
+        "flow",
+        "reach",
+        "the",
+        "database",
+        "scrapeLoop",
+        "run",
+        "UserService",
+        "getCallGraph",
+        "build_report",
+        "MAX_RETRIES",
+        "REST",
+        "HTTP2",
+        "app.isPackaged",
+        "Session.request",
+        "pkg::run",
+        "src/auth/session.ts",
+        "Program.cs",
+        "caching",
+        "eviction",
+        "handlers",
+        "x",
+        "is",
+        "to",
+        "refreshTokenService",
+        "tokio",
+        "poll",
+        "Harness::poll",
+        "fn/3",
+        "mod:fn",
+        "v2",
+        "IOStream",
+        "XMLHttpRequest",
+        "$state",
+        "items$",
+        "_private",
+        "__init__",
+        "a1b2c3",
+        "TODO:",
+        "(foo)",
+        "[bar]",
+        "baz,",
+        "qux;",
+        "\"quoted\"",
+        "it's",
+        "e2e/*.spec.ts",
+        "stage_apply::run",
+        "C++",
+        "node.js",
+        "--flag",
+        "snake_Case_Mixed",
+        "ABCDef",
+        "a:::b",
+        "x..y",
+        "Foo::",
+        "::bar",
+    ];
+
+    /// Upstream's ASCII corpus: every word, a few questions, and every
+    /// three-word window of the word list.
+    fn ascii_corpus() -> Vec<String> {
+        let mut corpus: Vec<String> = ASCII_WORDS.iter().map(|w| (*w).to_string()).collect();
+        for q in [
+            "how does the order state machine work",
+            "DataRequest task validate",
+            "entryPoint middleStep tailStep",
+            "Engine.execEvalStmt Queryable.Querier fanout.Querier NewMergeQuerier",
+            "why does getUserName return null when the cache is cold?",
+            "trace triggerRender -> triggerUpdate in App.tsx",
+            "what calls build_report and MAX_RETRIES (see utils/report.py:120)",
+        ] {
+            corpus.push(q.to_string());
+        }
+        for window in ASCII_WORDS.windows(3) {
+            corpus.push(window.join(" "));
+        }
+        corpus
+    }
+
+    /// An ASCII query reads exactly as before #1262.
+    #[test]
+    fn an_ascii_query_gives_the_same_flow_tokens() {
+        for q in ascii_corpus() {
+            let mut old = ascii_name_tokens(&q);
+            old.truncate(MAX_TOKENS);
+            assert_eq!(flow_tokens(&q), old, "{q}");
+        }
+    }
+
+    fn function(id: &str) -> Node {
+        Node {
+            id: id.to_string(),
+            kind: NodeKind::Function,
+            name: id.to_string(),
+            qualified_name: id.to_string(),
+            file_path: "src/layers.ts".to_string(),
+            language: codegraph_core::types::Language::TypeScript,
+            start_line: 1,
+            end_line: 2,
+            start_column: 0,
+            end_column: 0,
+            docstring: None,
+            signature: None,
+            visibility: None,
+            is_exported: false,
+            is_async: false,
+            is_static: false,
+            is_abstract: false,
+            decorators: Vec::new(),
+            type_parameters: Vec::new(),
+            return_type: None,
+            updated_at: 0,
+        }
+    }
+
+    fn call(source: &str, target: &str) -> Edge {
+        call_at(source, target, 1)
+    }
+
+    fn call_at(source: &str, target: &str, line: i64) -> Edge {
+        Edge {
+            id: None,
+            source: source.to_string(),
+            target: target.to_string(),
+            kind: EdgeKind::Calls,
+            metadata: None,
+            line: Some(line),
+            col: Some(0),
+            provenance: None,
+        }
+    }
+
+    /// A route that beats one waiting at its own depth takes that one's place
+    /// in the queue, so nodes are expanded in the order they were first
+    /// reached: `first`, reached before `second`, is expanded before it and
+    /// carries the Flow to `end`, though the route that wins `first` is found
+    /// after `second`.
+    #[test]
+    fn a_better_route_keeps_the_place_its_node_was_reached_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("codegraph.db")).expect("open a store");
+        let nodes: Vec<Node> = [
+            "begin",
+            "via_unnamed",
+            "via_named",
+            "first",
+            "second",
+            "end",
+        ]
+        .into_iter()
+        .map(function)
+        .collect();
+        store.upsert_nodes(&nodes).expect("insert nodes");
+        store
+            .insert_edges(&[
+                call_at("begin", "via_unnamed", 1),
+                call_at("begin", "via_named", 2),
+                call_at("via_unnamed", "first", 1),
+                call_at("via_named", "second", 1),
+                call_at("via_named", "first", 2),
+                call_at("first", "end", 1),
+                call_at("second", "end", 1),
+            ])
+            .expect("insert edges");
+        let flow = resolve_named_symbol_flow(
+            &store,
+            "begin via_named first second end",
+            &NamedSymbolFlowOptions::default(),
+        );
+        let lead: Vec<&str> = flow.chains[0]
+            .steps
+            .iter()
+            .map(|s| s.node.id.as_str())
+            .collect();
+        assert_eq!(lead, ["begin", "via_named", "first", "end"]);
+    }
+
+    /// A seed over six layers of `width` functions, each calling eight in the
+    /// next layer and four in the one after, so most functions are reached
+    /// over many routes of each length and of several lengths. Every other
+    /// function is named.
+    fn layered_store(dir: &std::path::Path, width: usize) -> (Store, Node, HashSet<String>) {
+        const LAYERS: usize = 6;
+        let mut store = Store::open(&dir.join("codegraph.db")).expect("open a store");
+        let seed = function("seed");
+        let id = |layer: usize, i: usize| format!("l{layer}_{i}");
+        let mut nodes = vec![seed.clone()];
+        let mut edges = Vec::new();
+        for layer in 0..LAYERS {
+            for i in 0..width {
+                nodes.push(function(&id(layer, i)));
+                if layer == 0 {
+                    edges.push(call("seed", &id(0, i)));
+                }
+                for k in 0..8 {
+                    if layer + 1 < LAYERS {
+                        edges.push(call(&id(layer, i), &id(layer + 1, (i * 7 + k) % width)));
+                    }
+                }
+                for k in 0..4 {
+                    if layer + 2 < LAYERS {
+                        edges.push(call(&id(layer, i), &id(layer + 2, (i * 5 + k) % width)));
+                    }
+                }
+            }
+        }
+        store.upsert_nodes(&nodes).expect("insert nodes");
+        store.insert_edges(&edges).expect("insert edges");
+        let named: HashSet<String> = nodes
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| at % 2 == 0)
+            .map(|(_, n)| n.id.clone())
+            .collect();
+        (store, seed, named)
+    }
+
+    /// Many routes of one length and of several lengths reach each node: a
+    /// node keeps only routes no other beats, at most one per depth and
+    /// bridge streak, none passes a node twice, the visit cap still counts
+    /// the nodes reached, and the walk ends quickly.
+    #[test]
+    fn the_routes_a_node_keeps_are_bounded() {
+        for (width, bridge) in [(40, DEFAULT_MAX_BRIDGE), (400, DEFAULT_MAX_BRIDGE), (40, 3)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (store, seed, named) = layered_store(dir.path(), width);
+            let traverser = GraphTraverser::new(&store);
+            let started = std::time::Instant::now();
+            let walk = walk_calls(
+                &traverser,
+                &mut CalleeCache::new(),
+                &seed,
+                &named,
+                DEFAULT_MAX_HOPS,
+                bridge,
+            )
+            .expect("walk");
+            let elapsed = started.elapsed();
+            assert!(elapsed < std::time::Duration::from_secs(10), "{elapsed:?}");
+            // The cap is checked before each expansion, which adds at most
+            // the twelve callees of one function.
+            assert!(walk.routes.len() < NAMED_VISIT_CAP + 12, "{width}");
+            if width == 400 {
+                assert!(
+                    walk.routes.len() >= NAMED_VISIT_CAP,
+                    "{}",
+                    walk.routes.len()
+                );
+            }
+            let most = walk.routes.values().map(Vec::len).max().unwrap_or(0);
+            assert!(
+                most > 1,
+                "{width}/{bridge}: the walk kept one route per node"
+            );
+            assert!(
+                most <= DEFAULT_MAX_HOPS * (bridge + 1),
+                "{width}/{bridge}: {most} routes to one node"
+            );
+            for kept in walk.routes.values() {
+                for &a in kept {
+                    let ids: Vec<String> = walk.chain(a).into_iter().map(|s| s.node.id).collect();
+                    let unique: HashSet<&String> = ids.iter().collect();
+                    assert_eq!(unique.len(), ids.len(), "{ids:?}");
+                    for &b in kept {
+                        assert!(a == b || !walk.steps[a].beats(&walk.steps[b]));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
