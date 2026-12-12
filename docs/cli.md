@@ -1401,20 +1401,41 @@ Without `--filter`, a file counts as a test when its name reads as one
 `tests/`, `spec/`, `specs/` and `e2e/` at any depth; `__tests__/`, `testlib/`
 and `testing/` below another folder (a file directly under a top-level
 `__tests__/` or `testing/` is not a test, as upstream); and test-support folders
-such as `testdata/`, `fakes/`, `mocks/`, `__mocks__/` or a `*-test` module. A
-unit-test folder, `unittests/` or one named `<name>_unittest/`,
-`<name>-unittest/`, `<name>_unittests/` or `<name>-unittests/`, does not by
-itself make a file a test: upstream's rule for those folders (#2484) is not
-ported yet, and upstream counts such a file as a test. A file in one whose own
-name reads as a test, such as `unittests/foo_unittest.cc`, still is.
+such as `testdata/`, `testutil/`, `fakes/`, `mocks/`, `__mocks__/`, `stubs/` or
+a `*-test` module. Case does not matter in these folder names, in a `test_`
+prefix or in a suffix after a `.`, `_` or `-`: `Tests/` and `TESTS/` count as
+`tests/` does, and `Foo.Spec.js` as `foo.spec.js`. A file under a CamelCase
+source-set folder whose name ends in `Test`, `Tests` or `Spec`, such as
+`androidTest/`, `jvmTest/` or `MyLibTests/`, is a test too. A unit-test folder,
+`unittests/` or one named `<name>_unittest/`, `<name>-unittest/`,
+`<name>_unittests/` or `<name>-unittests/`, does not by itself make a file a
+test: upstream's rule for those folders (#2484) is not ported yet, and upstream
+counts such a file as a test. A file in one whose own name reads as a test,
+such as `unittests/foo_unittest.cc`, still is.
 
 This reading replaced one that took a name holding `.test.`, `.spec.`, `_test.`
 or `_unittest.` anywhere and the `test/`, `tests/`, `__tests__/`, `spec/` and
-`e2e/` folders at any depth. The default `affectedTests` now also holds, for
-example, a `test_util.py` or a `FooTest.kt` outside a test folder and the files
-under `specs/`, `testdata/`, `fakes/` or `mocks/`. It no longer holds a file
+`e2e/` folders at any depth, each in lower case only, so `Tests/` was no test
+folder to it. The default `affectedTests` now also holds, for example, a
+`test_util.py` or a `FooTest.kt` outside a test folder and the files under
+`specs/`, `testdata/`, `fakes/`, `mocks/` or `Tests/`. It no longer holds a file
 directly under a top-level `__tests__/` folder, or one such as
 `a.test.helpers.js`, whose `.test.` does not end its name before the extension.
+
+The walk does not go on past a file it counts as a test, as upstream's does
+not, so the new reading also moves where the walk stops, and the default
+result changes in both directions. A file under `mocks/`, `fakes/`,
+`testdata/`, `testutil/`, `stubs/`, a `testing/` below another folder or a
+`*-test` module is a test now, and so is a production file whose name reads as
+one, such as `ConnectionSpec.js`, `IndexSpecs.java` or `useTests.ts`. The walk
+stops at such a file: a test that reaches the change only through it is no
+longer selected, and a change to the file itself selects only that file. A
+helper directly under a top-level `__tests__/` folder goes the other way: it is
+no test now, so the walk goes on through it and selects the tests that use it,
+where it selected the helper before. To keep the walk going through such
+files, as it did before, give `--filter` a glob that names only the project's
+tests, such as `*.test.js`: the walk then stops only at the files the glob
+matches.
 
 ---
 
