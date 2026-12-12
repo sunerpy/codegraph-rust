@@ -28,7 +28,8 @@ use crate::source_facts::SourceFacts;
 use crate::types::RefView;
 
 /// Languages a class expression's class and the references to its name can
-/// be written in: TS/JS, and the scripts of Vue, Svelte and Astro files.
+/// be written in: TS/JS, ArkTS, and the scripts of Vue, Svelte and Astro
+/// files.
 pub(crate) const CLASS_EXPRESSION_REF_LANGUAGES: [Language; 8] = [
     Language::TypeScript,
     Language::Tsx,
