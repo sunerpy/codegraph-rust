@@ -9,8 +9,10 @@
 //!
 //! A Rust implementor is test code when it sits in a `#[cfg(test)]` module,
 //! which only its file shows. The file is read only when it stays inside the
-//! project through its links and keeps the size and mtime it was indexed
-//! with; any other file is judged by its path and qualified name alone.
+//! project through its links and is the file the index holds: it keeps the
+//! size and mtime it was indexed with, or its bytes still hash to the content
+//! hash the index keeps. Any other file is judged by its path and qualified
+//! name alone.
 //!
 //! Every `codegraph` here runs with a private `HOME`, registries of its own,
 //! no daemon and no watcher.
@@ -19,7 +21,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
 use serde_json::Value;
@@ -536,6 +538,32 @@ fn judges_a_file_edited_since_the_last_sync_by_its_path() {
     source.push_str("// edited\n");
     fs::write(&edited, source).unwrap();
     assert!(!fixture.mock_store_is_test());
+}
+
+/// A file written again with the bytes it was indexed with (touched, or
+/// checked out again by a switch to another branch and back) is read. Its
+/// mtime moved, and a sync that finds the same bytes keeps the indexed one, so
+/// its content hash decides, as it decides for the lines `callers` prints.
+#[test]
+fn reads_a_file_written_again_with_the_same_bytes() {
+    let fixture = Fixture::workspace();
+    let rewritten = fixture.project.join(STORE_REAL_LIB);
+    let bytes = fs::read(&rewritten).unwrap();
+    fs::write(&rewritten, &bytes).unwrap();
+    // An mtime in the past differs from the indexed one on any clock.
+    fs::File::options()
+        .write(true)
+        .open(&rewritten)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+        .unwrap();
+    assert!(fixture.mock_store_is_test(), "before a sync");
+    let sync = fixture.run(&["sync", fixture.path()]);
+    assert!(sync.status.success(), "sync: {}", describe(&sync));
+    assert!(
+        fixture.mock_store_is_test(),
+        "after a sync that finds the same bytes"
+    );
 }
 
 /// A file that links out of the project is not read, though what the link
