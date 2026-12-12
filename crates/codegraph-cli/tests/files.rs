@@ -479,6 +479,46 @@ fn files_json_marks_test_files_and_the_tests_flags_filter_by_the_mark() {
     assert_eq!(paths_of(&files_json(p, &["--no-tests"])), ["src/app.ts"]);
 }
 
+/// `isTest` is added to a `files --json` row; the row's other keys and their
+/// values stay as they were.
+#[test]
+fn files_json_keeps_every_other_key_and_value_of_a_row_beside_is_test() {
+    let (_dir, project) = project_with("tests-json-keys", APP_AND_TEST);
+    let p = project.to_str().unwrap();
+    let all = files_json(p, &[]);
+    let row = all
+        .as_array()
+        .expect("files array")
+        .iter()
+        .find(|file| file["path"] == "src/app.ts")
+        .unwrap_or_else(|| panic!("no src/app.ts row in {all}"));
+    let keys: std::collections::BTreeSet<&str> = row
+        .as_object()
+        .expect("row object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        ["errors", "isTest", "language", "nodeCount", "path", "size"].into(),
+        "{row}"
+    );
+    let size = fs::metadata(project.join("src/app.ts")).unwrap().len();
+    assert_eq!(row["language"], "typescript", "{row}");
+    assert_eq!(row["size"], serde_json::json!(size), "{row}");
+    assert_eq!(row["errors"], serde_json::json!([]), "{row}");
+    assert_eq!(row["nodeCount"], serde_json::json!(2), "{row}");
+    assert_eq!(row["isTest"], serde_json::json!(false), "{row}");
+    assert_eq!(
+        paths_of(&files_json(p, &["--tests", "--no-tests"])),
+        ["src/app.ts"]
+    );
+    assert_eq!(
+        paths_of(&files_json(p, &["--no-tests", "--tests"])),
+        ["src/app.test.ts"]
+    );
+}
+
 #[test]
 fn files_tests_flags_filter_every_output_format() {
     let (_dir, project) = project_with("tests-formats", APP_AND_TEST);
