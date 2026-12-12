@@ -1338,11 +1338,14 @@ test reading counts as a test or example, a qualified name with a test scope,
 or, in Rust, a type inside a module declared under `#[cfg(test)]`, or
 `#[cfg(all(…))]` with `test` among its conditions, whether the module is inline
 or a module file its parent declares so. The Rust reading reads a file only
-when it lies inside the project through its links, has the size and
-modification time it was indexed with, and is at most 256 KiB. A file edited
-since the last sync, one a link takes outside the project, or a larger one is
-judged by its path and qualified name alone, so after an edit a mock in a test
-module is marked again once `codegraph sync` has run.
+when it lies inside the project through its links, is at most 256 KiB, and is
+the file the index holds: one with the size and modification time it was
+indexed with or, failing that, with the content hash, as in the
+[line drift check](#callers-callees-and-impact--files-changed-since-the-last-index),
+so a file written again with the same bytes is still read. A file whose
+content changed since the last sync, one a link takes outside the project, or
+a larger one is judged by its path and qualified name alone, so after an edit
+a mock in a test module is marked again once `codegraph sync` has run.
 
 The command opens the index read-only and lists what the index holds. A
 TypeScript interface that extends another interface, and a JavaScript class

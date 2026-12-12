@@ -13,9 +13,9 @@
 //! A subtype is test code by [`TestCode`]: its path, its qualified name, and
 //! for Rust the `#[cfg(test)]` modules of its source. A source is read only
 //! from a file that stays inside the project through its links and keeps the
-//! size and mtime it was indexed with ([`fresh_source`]); any other file is
-//! judged by its path and qualified name, never from bytes the index does not
-//! hold.
+//! size and mtime it was indexed with, or else its content hash
+//! ([`fresh_source`]); any other file is judged by its path and qualified
+//! name, never from bytes the index does not hold.
 
 use std::cell::OnceCell;
 use std::collections::HashMap;
@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, bail};
 use codegraph_core::containment::{Containment, containment};
 use codegraph_core::display::{escape_name, node_name, node_qualified_name};
-use codegraph_core::freshness::stat_matches;
+use codegraph_core::freshness::{source_matches, stat_matches};
 use codegraph_core::project_path::join_within_root;
 use codegraph_core::source_file::{SourceText, read_source_file};
 use codegraph_core::types::Node;
@@ -318,11 +318,14 @@ fn print_text(depth: usize, note: Option<&str>, definitions: &[Definition]) {
 
 /// The reader [`TestCode`] judges by: a project file's source when it may be
 /// read, and `None` otherwise. A file is read only when its stored path stays
-/// inside the project through its links ([`containment`]) and it keeps the
-/// size and millisecond mtime its record holds ([`stat_matches`]), so a file
-/// edited since the last sync, or one a link leads out of the project, is
-/// judged by its path alone. A file above [`MAX_PARSE_BYTES`], which the
-/// reading judges by its path anyway, is not read whole.
+/// inside the project through its links ([`containment`]), and its source is
+/// used only when it is the file its record holds: one that keeps the size and
+/// millisecond mtime ([`stat_matches`]) or else the content hash
+/// ([`source_matches`]) of its record, so a file written again with the same
+/// bytes is still read. A file whose content changed since the last sync, or
+/// one a link leads out of the project, is judged by its path alone. A file
+/// above [`MAX_PARSE_BYTES`], which the reading judges by its path anyway, is
+/// not read whole.
 fn fresh_source<'a>(
     store: &'a Store,
     project: &'a Path,
@@ -338,8 +341,12 @@ fn fresh_source<'a>(
         let path = join_within_root(project, file_path).ok()?;
         let record = store.file_by_path(file_path).ok()??;
         let (metadata, source) = read_source_file(&path, file_path, MAX_PARSE_BYTES as u64).ok()?;
+        // A file with another stamp is still the indexed one when its bytes
+        // hash as the record's do: a sync that finds the same bytes keeps the
+        // old stamp.
+        let indexed = stat_matches(&record, &metadata) || source_matches(&record, &source);
         match source {
-            SourceText::Text(text) if stat_matches(&record, &metadata) => Some(text),
+            SourceText::Text(text) if indexed => Some(text),
             _ => None,
         }
     }
