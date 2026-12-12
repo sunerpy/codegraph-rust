@@ -1478,10 +1478,14 @@ to match.
 - **Java nested-type owner (#2236).** A type nested in a Java type stays
   nested when a field, constant or method named like the owning type comes
   before it (`int built = 0; interface built { class L { } }`): its owner is
-  the node of that qualified name whose lines hold it, a Java type first
-  (`owner_in_file`, `java_scope.rs`). colby's `isJavaTypeVisible` takes the
-  first node of the name that `getNodesInFile` lists, so a constant, field or
-  method listed before the owning type makes `L` reachable by a bare
+  the node of that qualified name whose span, lines and columns, holds it, a
+  Java type first (`owner_in_file`, `java_scope.rs`), so a class in an enum
+  constant's body keeps the constant beside a same-named type that opens on
+  its line after it (`built { class L { } }, X; interface built { }`).
+  Incremental sync touches the class's name when its owner turns between a
+  type and another node at the same lines. colby's `isJavaTypeVisible` takes
+  the first node of the name that `getNodesInFile` lists, so a constant, field
+  or method listed before the owning type makes `L` reachable by a bare
   `new L()` from the package and from another package with no import.
 - **C/C++ alias signatures (W4-CPP-04, owner 2026-10-12, OD-8).** A
   `type_alias` node's `signature` is its declaration as written; colby records
