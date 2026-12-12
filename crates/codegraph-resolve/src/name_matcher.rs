@@ -623,6 +623,11 @@ fn lexical_scope_of(candidate: &Node, context: &dyn ResolutionContext) -> Option
 /// declares, a class or record a lambda or block declares, an anonymous
 /// class, and what those nest. Each is in scope in the property's lines
 /// alone, never a bare name's guess from elsewhere.
+///
+/// The answer is kept for the pass by the candidate's id: a name heuristic
+/// asks it of every candidate of a name for each reference of that name, and
+/// the walk reads every node of each enclosing qualified name up to the
+/// package.
 fn property_scope_of(candidate: &Node, context: &dyn ResolutionContext) -> Option<(i64, i64)> {
     if !matches!(
         candidate.language,
@@ -630,24 +635,28 @@ fn property_scope_of(candidate: &Node, context: &dyn ResolutionContext) -> Optio
     ) {
         return None;
     }
-    let mut qualified = candidate.qualified_name.as_str();
-    while let Some((up, _)) = qualified.rsplit_once("::") {
-        qualified = up;
-        let around = context
-            .get_nodes_by_qualified_name_shared(qualified)
-            .iter()
-            .find(|property| {
-                property.file_path == candidate.file_path
-                    && is_jvm_property(property)
-                    && property.start_line <= candidate.start_line
-                    && property.end_line >= candidate.end_line
-            })
-            .map(|property| (property.start_line, property.end_line));
-        if around.is_some() {
-            return around;
-        }
-    }
-    None
+    context
+        .name_matcher_tables()
+        .property_scope(&candidate.id, || {
+            let mut qualified = candidate.qualified_name.as_str();
+            while let Some((up, _)) = qualified.rsplit_once("::") {
+                qualified = up;
+                let around = context
+                    .get_nodes_by_qualified_name_shared(qualified)
+                    .iter()
+                    .find(|property| {
+                        property.file_path == candidate.file_path
+                            && is_jvm_property(property)
+                            && property.start_line <= candidate.start_line
+                            && property.end_line >= candidate.end_line
+                    })
+                    .map(|property| (property.start_line, property.end_line));
+                if around.is_some() {
+                    return around;
+                }
+            }
+            None
+        })
 }
 
 /// Whether a node is a JVM declaration whose initializer the extractor walks
@@ -812,6 +821,9 @@ pub struct NameMatcherTables {
     holders: Memo<String, Arc<HoldersByPath>>,
     /// The declarations of a language and name that own methods.
     owners: Memo<(Language, String), Arc<Vec<Arc<Node>>>>,
+    /// The lines of the JVM property each candidate is filed under, by the
+    /// candidate's id ([`property_scope_of`]).
+    property_scopes: Memo<String, Option<(i64, i64)>>,
 }
 
 /// Constants and variables by the path each is reached by, each path's in
@@ -937,6 +949,16 @@ impl NameMatcherTables {
         memo_or(&self.owners, (language, name.to_string()), || {
             Arc::new(compute())
         })
+    }
+
+    /// The lines of the JVM property the node `id` is filed under, computed
+    /// once per pass.
+    fn property_scope(
+        &self,
+        id: &str,
+        compute: impl FnOnce() -> Option<(i64, i64)>,
+    ) -> Option<(i64, i64)> {
+        memo_or_str(&self.property_scopes, id, compute)
     }
 
     /// The nodes named `name`, as `nodes` lists them, each with its
