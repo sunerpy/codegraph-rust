@@ -1461,19 +1461,28 @@ to match.
   a function or method around it, so a bare name elsewhere in the file or in
   another package reaches these. As for a type a method declares, a static
   member of a Java local class, record or enum written through the type's
-  name (`Helper.make()`, `Rec.of()`, `FEnum.first()`) is still reached from
-  anywhere: neither the partial match of a qualified name
+  name (`Helper.make()`, `Rec.of()`, `FEnum.first()`), and a member of a
+  Scala value's local class or `object` written through its name
+  (`Solo.s()`), is still reached from anywhere: neither the partial match of
+  a qualified name
   (`match_by_qualified_name`, any node whose qualified name ends with the
   written one, as colby's `matchByQualifiedName`) nor the receiver-word guess
   (the one method of the name, its owner sharing a word with the receiver)
   reads a scope. A chained call or one through a typed receiver still
   reaches the local type's members. A local `object` in a Scala value's block
-  is a module, which the scope does not cover, as one in a `def` body: a call
-  through its name elsewhere (`Solo.s()`) still reaches its member, and a
+  is a module, which the scope does not cover, as one in a `def` body: a
   `new Loc()` elsewhere, which the scoped `class Loc` no longer answers,
   reaches a local `object Loc` of the same name. Building the Kotlin class,
   scoping the partial qualified-name match and scoping a module under a JVM
   property are left for a later round.
+- **Java nested-type owner (#2236).** A type nested in a Java type stays
+  nested when a field, constant or method named like the owning type comes
+  before it (`int built = 0; interface built { class L { } }`): its owner is
+  the node of that qualified name whose lines hold it, a Java type first
+  (`owner_in_file`, `java_scope.rs`). colby's `isJavaTypeVisible` takes the
+  first node of the name that `getNodesInFile` lists, so a constant, field or
+  method listed before the owning type makes `L` reachable by a bare
+  `new L()` from the package and from another package with no import.
 - **C/C++ alias signatures (W4-CPP-04, owner 2026-10-12, OD-8).** A
   `type_alias` node's `signature` is its declaration as written; colby records
   no aliased type (`walker.rs`).
