@@ -85,6 +85,14 @@
   `33dc2ae7`, `a565f215` and `2afee00c` (#400), and `60b0d7a9` and `619b5a62`
   (#401). The extraction version stays 24 and the schema 10. See the
   2026-12-04 release entry below.
+- **Shipped in codegraph-rs `v0.57.1`, 2026-12-09:** the 2026-12-05 to
+  2026-12-09 entries below: the ports of `d6e8c91e`, `0de94978`, `7dfef845` and
+  the installer half of `c4ecf345` (#407), `0abae119` (#409), `c1744e7e` and the
+  prompt hook's half of `475e56b2` (#413), the read commands' half of
+  `475e56b2` and `01873666` (#415), `63ca5681` (#418), `760e31f2` (#423) and
+  the temp-file mode of `a565f215` (#428), and the Rust-side changes #408,
+  #410, #412 and #431. The extraction version stays 24 and the schema 10. See
+  the 2026-12-09 release entry below.
 - **Project containment (hard invariant 5 of [`AGENTS.md`](../../AGENTS.md)):**
   since `v0.57.0` (#393), the JavaScript control-input digests probe no
   path their readers refuse, the walks that name the path-alias config folders
@@ -109,13 +117,17 @@
     call not owned by the name it assigns;
   - skipping `addons` only in Godot projects (OD-B17);
   - explore's engine-wide test predicate, #2557 (OD-B23), the dominant file's
-    boost, #2575 and #2785 (OD-B55), and #2655, #2750, #2783 and #2789, which
-    W7-25 names (OD-A1);
+    boost, #2575 and #2785 (OD-B55), and #2655 and #2789, which W7-25 names
+    (OD-A1);
   - the single-candidate shortcut counted before the scope filters (#211), with
     the Expo exception of `has_bridge_evidence` and the boundary of a partial
     qualified-name match (OD-B29);
-  - Nix's MCP option-path lookup (OD-B47);
-  - upstream's `shrinkCluster` member rule, CG-27 (OD-B60);
+  - upstream's `shrinkCluster` member rule, CG-27 (OD-B60): ported alone, it
+    renders 7 of the factory-closure fixture's 13 closures but drops
+    `refreshMetrics`, which the port renders today; colby keeps it by pricing
+    members on raw source and windowing the kept set on `focusLinesOf`
+    afterwards, a step the port does not have, so the rule waits for that
+    mechanism, with #2783's fragment rule (OD-C119);
   - React's Pattern 1 taking a same-directory namesake before the file's own
     declaration, in `.tsx`, `.jsx` and `.js` alike (OD-B67);
   - value references in `.jsx` files (`has_value_refs` lacks JSX, OD-B68);
@@ -127,6 +139,24 @@
     (OD-B92);
   - running the synthesis passes in parallel, W9-00's row 9, `DEFER` with its
     prefilter result (OD-B93);
+  - a session keeps the slot of a project it opened through `projectPath`
+    until the session ends (over HTTP, until the server restarts, since all
+    its sessions share one broker), even after the project folder is deleted.
+    The project-service broker reserves a slot for each project it opens and
+    counts the slots against `MAX_SESSION_PROJECT_SERVICES` (32). It gives a
+    slot back only when starting that project's services fails, not when it
+    drops a stale handle, and a deleted project resolves to no index, so no
+    later call for it reaches the broker. On `v0.57.1`, a session that had
+    opened 32 projects, one of them deleted and its daemon gone, answered a
+    call for a 33rd with an error ("explicit project live-service limit
+    reached (32)") that asks for the session to be restarted. The daemon
+    started for the deleted project exits by itself: since `v0.56.3` (#377) a
+    project's daemon exits once its index state has been gone for 30 s, and on
+    `v0.57.1` its log says it stopped 30.4 s after the folder was deleted. The
+    two such daemons seen on 2026-12-06 still running about four days after
+    their worktrees were deleted came from an installed `v0.56.0`, which has
+    no such exit. The next round frees the slot of a project that is gone
+    (OD-C83);
   - the memory that ranking with the deprioritize rules takes, which the
     three limits on the rules' length and number do not bound, as they bound
     only compiling the rules: each glob that globset matches with a regex
@@ -136,6 +166,31 @@
     files with paths of about 100 bytes, and `v0.56.0`, which has no limits,
     took 1,522 MiB; the next round merges the globs a load keeps into one
     `GlobSet` (OD-C86);
+  - on Windows, and on Unix when its parent pid reads 0, a proxied session
+    announces a host pid of 0 in its hello, so the daemon cannot prove that the
+    session is alive (a cold-start session reports its own pid, which the
+    daemon can prove alive). The 30-minute max-idle backstop
+    (`CODEGRAPH_DAEMON_MAX_IDLE_MS`) may then stop a daemon that such a session
+    still uses, and that session cannot serve another tool call until its host
+    restarts it. This is Rust's own, with no upstream counterpart, and comes
+    from reading the code; it was not observed on Windows. The fix, a proxied
+    session that reports its own pid (on Windows it could also report its real
+    parent pid; on Unix a session started from outside its pid namespace
+    cannot see that pid), changes what the hello means, and the owner decides
+    it (OD-C93);
+  - taking the lock of an index directory that already has one, which still
+    goes by path (`IndexLease::acquire_exclusive_existing`); creating a new
+    index directory, or adding the lock to one that has none, first compares
+    the identity of the project folder it opened with the one the paths were
+    resolved for. If the project folder, or a folder above it, is replaced
+    after the project was resolved and before the lock is taken, and the
+    folder the path then leads to already holds a locked index, automatic
+    initialization refuses before it writes anything; an explicit `init`
+    rebuilds that index, replacing what was there, while `index` and `sync`
+    refuse it when its index state names that other folder and work on it
+    only when it holds a lock and no index state. This is Rust's own, with no upstream
+    counterpart; the next round adds the same check by the opened folder's
+    identity to every acquisition of an existing lock (OD-C95);
   - Django's ORM dispatch (`_iterable_class`), which waits for a sync lane that
     reads it (KNOWN_DIFFS.md, W7-19b).
 - **Upstream repository:** <https://github.com/colbymchenry/codegraph>.
@@ -322,6 +377,505 @@ below remain immutable historical evidence.
 > that records colby parity — do not infer it from `Cargo.toml`.
 
 ## Sync log
+
+### 2026-12-12 — `17d5426d` (#3090) and `b6ea6179` PORTED: `codegraph files` lists files by the package that owns them, and `files --json` marks test files
+
+The v1.6.4 audit recorded `17d5426d` (row 144) and `b6ea6179` (row 167) as
+`PORT` for C-late, in
+[`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md). This change ports
+both. The audit rows stay as recorded. It is on the branch and unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `17d5426d` files by package | **PORT** | `owningPackageLookup`, `groupFilesByPackage`, `packageListingTitle` and `packageGroupTitle` (`src/graph/owning-package.ts` @ `461a5d87`), the `package` case of `codegraph files` (`src/bin/codegraph.ts`) and `formatFilesByPackage` (`src/mcp/tools.ts`); `__tests__/owning-package.test.ts` | `PackageLookup`, `group_title` and `listing_title` (`crates/codegraph-graph/src/owning_package.rs`), which `print_files_by_package` (`crates/codegraph-cli/src/main.rs`) and `format_files_by_package` (`crates/codegraph-mcp/src/engine.rs`) render | `files --format package` and `codegraph_files` `format: "package"` group files by the nearest `package.json` or `composer.json` above them that names a package, read from disk inside the project within `max_file_size`, the unowned files last ([`cli.md`](../cli.md#files-by-package), [`mcp.md`](../mcp.md#tool-usage-notes)); `--json` still ignores `--format`; an absent, null or empty `codegraph_files` format is still the tree, and any other value that names no format is now an error naming the formats, where it was the tree; the other formats unchanged; no graph or schema change; MCP goldens unchanged (`codegraph_files` is not in the default tool list) | `files_format_package_*` and `files_json_is_the_same_with_or_without_format_package` (`crates/codegraph-cli/tests/files.rs`), `files_format_package_*`, `files_with_an_unknown_format_is_an_error_naming_the_formats`, `files_with_an_empty_or_null_format_lists_the_tree` and `files_with_a_format_that_is_no_known_name_is_an_error` (`crates/codegraph-mcp/tests/golden_mcp.rs`), `files_format_offers_package` (`schemas::tests`), `owning_package::tests` |
+| `b6ea6179` files test marks | **PORT** | the `--tests` and `--no-tests` options and the `isTest` row field of `codegraph files` (`src/bin/codegraph.ts` @ `461a5d87`) and the file view's `testLabel` (`src/mcp/tools.ts`); `__tests__/cli-files-test-classification.test.ts` | `FileOutput` and `cmd_files` (`crates/codegraph-cli/src/main.rs`), `handle_file_view` (`crates/codegraph-mcp/src/engine.rs`), all by `codegraph_core::file_class::is_test_path` | `files --json` rows gain `isTest`, the other fields unchanged; `--tests` and `--no-tests` filter before every output format, the last one given counting; a test file is one `is_test_path` names, which has no rule yet for #2484's unit-test folders (`unittests/`, `<name>_unittest/`, `<name>-unittest/`, `<name>_unittests/`, `<name>-unittests/`) that colby's `isTestPath` reads as tests; the file view of `codegraph node` and `codegraph_node` says `· test file` in a test file's header ([`cli.md`](../cli.md#codegraph-files--list-indexed-files), [`mcp.md`](../mcp.md#tool-usage-notes)); `affected` keeps its own predicate until C-late's `affected` change; no graph or schema change; MCP goldens unchanged | `files_json_marks_test_files_and_the_tests_flags_filter_by_the_mark`, `files_json_keeps_every_other_key_and_value_of_a_row_beside_is_test`, `files_tests_flags_filter_every_output_format`, `files_says_so_when_the_tests_filter_leaves_no_files` and `node_marks_a_test_file_in_its_header` (`files.rs`), `node_file_view_marks_a_test_file_in_its_header` (`golden_mcp.rs`) |
+
+The manifest reads keep project containment as colby's do: a manifest's path is
+checked lexically, then its real path must lie under the project's canonical
+root, so a manifest reached through a link out of the project is not read, the
+case colby's `validatePathWithinRoot` refuses too. Three differences of
+behavior remain, recorded in
+[`KNOWN_DIFFS.md`](KNOWN_DIFFS.md#task-22--mcp-tool-output-tier-2-text-formatting-differences):
+a file under one of #2484's unit-test folders (`unittests/`, `<name>_unittest/`,
+`<name>-unittest/`, `<name>_unittests/`, `<name>-unittests/`) is no test file
+to `files` or to the file view, where colby marks it one, since `is_test_path`
+has no rule for those folders yet; and `codegraph_files` answers a format that
+is not one of the four names, other than null or an empty string, with an
+error naming the formats, where colby lists the tree; and `files --json`
+prints `[]` when the filters leave no file, as it did before these changes,
+where colby prints its text line. The other differences are of wording:
+the `codegraph_files` package listing is headed with `##` and `###`, as Rust's
+`grouped` listing is, where colby's v1.6.4 bolds its headings, and a package
+name or folder holding a control character is written escaped, as every stored
+name is.
+
+### 2026-12-12 — `7889da66` (#3096) PORTED and `737ee961` PARTIAL: status counts the files of each language that yielded symbols, `status --strict` fails an index that is not complete, and `codegraph_status` names the engine that built the index
+
+The v1.6.4 audit recorded `7889da66` (row 147) as `PORT` and `737ee961` (row
+165) as `PARTIAL`, and `0603ad9e` (row 164) and `0410b310` (row 166) of the
+same family as `N/A`, in
+[`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md). This change ports
+the first, and of the second the status lines and the refusal's recovery; the
+other two stay `N/A`, since `sync` rebuilds an index an older engine built. The
+audit rows stay as recorded. It is on the branch and unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `7889da66` language coverage and `--strict` | **PORT** | `getParsedFileCounts` (`src/db/queries.ts`), `yieldsSymbols` (`src/extraction/grammars.ts`), `getLanguageCoverage` (`src/index.ts`), the `status` action and its `--strict` gate (`src/bin/codegraph.ts`), `handleStatus`'s language rows (`src/mcp/tools.ts`) @ `461a5d87`; `__tests__/status-language-coverage.test.ts` | `Store::parsed_file_counts` (`crates/codegraph-store/src/queries.rs`), `yields_symbols` (`crates/codegraph-extract/src/engine.rs`; also not for the three Godot kinds, which Rust tracks at file level), `LanguageCoverage` (`crates/codegraph-graph/src/index_health.rs`), `cmd_status` (`crates/codegraph-cli/src/main.rs`), `handle_status` (`crates/codegraph-mcp/src/engine.rs`) | `status` rows gain `(N with symbols)` and a warning names a language that yielded none; `status --json` adds `filesByLanguage`, `parsedFilesByLanguage` and `unparsedLanguages`, every other key unchanged; `status --strict` exits 1 for no usable index, a writer, a state other than current, a partial index, pending changes, files needing a re-index or a language without symbols, and not for parse or read errors, which also leave a language whose only files they are out of `unparsedLanguages` ([`cli.md`](../cli.md#codegraph-status--files-missing-their-symbols)); `codegraph_status` annotates its rows and adds `**No symbols from:**` ([`mcp.md`](../mcp.md#tool-usage-notes)); no graph or schema change; MCP goldens unchanged by this family | `crates/codegraph-cli/tests/c_late_cli/status_coverage.rs` (the text, JSON and `--strict` cases, among them `strict_status_passes_a_language_whose_only_file_could_not_be_parsed` and `a_language_whose_only_file_could_not_be_read_yielded_no_symbols_on_no_platform`, `codegraph_status_counts_the_files_of_a_language_that_yielded_symbols`); `status_names_no_language_whose_only_file_it_could_not_read` and `status_names_a_language_whose_readable_file_yielded_no_symbol` (`crates/codegraph-mcp/tests/golden_mcp.rs`); `parsed_file_counts_count_the_files_that_yielded_a_symbol` (`queries.rs`); `every_language_but_the_file_level_ones_xml_and_unknown_yields_symbols` (`engine.rs`); `status_debug_fields.rs` (healthy key set) |
+| `737ee961` status versions and the refusal | **PARTIAL** (the one-time warning KEEP-RUST) | `formatIndexBuildVersion`, `formatRunningVersion` (`src/mcp/index-version-warning.ts`) and the three lines of `handleStatus` (`src/mcp/tools.ts:8763-8767`) @ `461a5d87`; `__tests__/mcp-index-version-warning.test.ts` | `IndexBuild` (`index_health.rs`), which `cmd_status`'s `index` object also reads; `handle_status`; `state_rejected_recovery` and `refusal_beside_the_uninit_tombstone` (`crates/codegraph-store/src/connection.rs`), which `CodeGraphEngine::open_within` (`crates/codegraph-mcp/src/engine.rs`) and the daemon's `authorize_daemon_startup` (`main.rs`) use, and `resolve_required_project` (`main.rs`) | `codegraph_status` gives `**Index built with:**`, `**Running CodeGraph:**` and `**Re-index recommended:**` between the backend and the journal mode, the last `no` for any index the read gate admits; a refusal of an outdated index names `codegraph sync`, or `codegraph init` while the index still carries the uninit tombstone, from an MCP tool call and from a CLI read command (which named `codegraph index --force`), and `codegraph init` in the refusal a daemon writes to `daemon.log` when it does not start on such an index beside the tombstone; `reference/golden/mcp/codegraph_status.json` gains the three lines ([`equivalence.md`](../equivalence.md)); no graph or schema change | `status_names_the_version_that_built_the_index_and_the_one_running`, `status_names_an_index_whose_builder_did_not_record_its_version` and `status_matches_golden` (`crates/codegraph-mcp/tests/golden_mcp.rs`), the parity status branch (`tests/support/parity.rs`); `a_read_of_an_outdated_index_names_the_sync_that_upgrades_it` and `a_direct_session_names_the_sync_that_upgrades_an_outdated_index_it_is_pointed_at` and `a_direct_session_names_init_for_an_outdated_index_beside_the_uninit_tombstone` (`status_coverage.rs`); `the_gate_names_init_for_an_outdated_index_beside_the_uninit_tombstone` and `the_gate_names_sync_for_an_outdated_index_without_the_tombstone` (`main.rs`); `a_refusal_beside_the_uninit_tombstone_names_init` (`connection.rs`); `batch_m_uninit.rs` (per-state read diagnostics) |
+
+Differences remain, recorded in
+[`KNOWN_DIFFS.md`](KNOWN_DIFFS.md#mcp-sessions). The port does not open an
+answer with colby's one-time warning about an older index, since it never
+answers from one. Its `**No symbols from:**` line has no `⚠` after the label,
+and `codegraph_status` also gives CLI `status`'s warnings for files whose
+symbols are missing, files the index could not read among them, which colby's
+tool does not. The same change makes `codegraph_status` count those files at
+all: before, only CLI `status` did. A language whose only files failed to parse
+or could not be read is not one without symbols in the port, so `status
+--strict` passes where colby's fails for a parse failure.
+
+### 2026-12-12 — `a3e9e760` (#3079) PORTED and `c12a7b6a` (#3031) PARTIAL: the Flow keeps every route no other route beats, and explore's Flow, its named-symbol seeding and `codegraph context` read Chinese, Japanese and Korean names
+
+The v1.6.4 audit recorded `a3e9e760` (row 140) as `PORT` and `c12a7b6a`
+(row 105) as `PARTIAL`, in
+[`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md). This change ports
+the first, and of the second the names explore's Flow, its named-symbol seeding
+and `codegraph context` read; the second's search terms are not ported (below).
+The audit rows stay as recorded. It is on the branch and unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `a3e9e760` Flow routes | **PORT** | `walkCalls`, `onRoute` and the per-search `calleesOf` of `resolveNamedSymbolFlow` (`src/graph/named-symbol-flow.ts` @ `461a5d87`); `__tests__/flow-named-longer-route.test.ts` and the four-hop case of `__tests__/explore-exact-target.test.ts` | `walk_calls`, `Walk::keep`, `Walk::on_route` and `CalleeCache` (`crates/codegraph-graph/src/named_symbol_flow.rs`), which explore's Flow and the viewer's `symbols` Flow share | a node keeps every route to it that no other beats on depth, named symbols and trailing unnamed hops, a better route takes the queue place of the one it beats, no route passes a node twice; the bridge budget, the deepest-sink choice, the longest-chain ranking and the visit cap are unchanged ([`mcp.md`](../mcp.md#tool-usage-notes), [`ui.md`](../ui.md)); directed flows unchanged; no graph or schema change; MCP goldens unchanged | `pr2970_a_named_symbol_a_shorter_route_reaches_first_stays_on_the_flow` and `pr2970_the_bridge_budget_and_the_cycle_rule_still_hold` (`crates/codegraph-cli/tests/probes/main.rs`, `explore_flow`), `the_flow_runs_through_every_symbol_the_query_names` (`explore_exact_targets.rs`), `a_symbols_flow_keeps_a_named_symbol_a_shorter_route_reaches_first` and `no_symbols_flow_goes_round_a_cycle` (`crates/codegraph-ui/tests/flow.rs`), `the_routes_a_node_keeps_are_bounded` and `a_better_route_keeps_the_place_its_node_was_reached_at` (`named_symbol_flow::tests`) |
+| `c12a7b6a` query names in any script | **PARTIAL** | `hasCjk`, `splitAtCjkSwitches`, `meetsQueryWordFloor`, `isQueryNameToken`, `blankNonAsciiWords` and `isDistinctiveIdentifier` (`src/search/query-utils.ts` @ `461a5d87`); `flowTokens`, `exploreQueryTokens` (`src/mcp/tools.ts`) and `extractSymbolsFromQuery` (`src/context/index.ts`); `__tests__/cjk-query-tokens.test.ts` | the helpers of the same names in `crates/codegraph-graph/src/query/scoring.rs`; `flow_tokens` (`named_symbol_flow.rs`), which explore's `exact_symbol_tokens` now is (`crates/codegraph-mcp/src/engine.rs`); `extract_symbols_from_query` (`crates/codegraph-mcp/src/context.rs`) | the Flow and the named-symbol seeding read a name in any script, cut where Han, kana or Hangul meets another script, from two characters in those scripts and three elsewhere, still joined only by `.` or `::`; `codegraph context` takes non-ASCII names whole and counts a Han, kana or Hangul name as distinctive ([`mcp.md`](../mcp.md#tool-usage-notes), [`cli.md`](../cli.md#codegraph-context--task-context-as-markdown-or-json)); an ASCII query reads as before; no graph or schema change; MCP goldens unchanged | `pr1262_a_chinese_call_chain_leads_with_its_flow` (`probes`, `explore_flow`), `a_task_of_cjk_names_is_not_a_common_word_match` (`crates/codegraph-cli/tests/context_cli.rs`), `flow_tokens_read_names_in_any_script` and the ASCII-corpus guard `an_ascii_query_gives_the_same_flow_tokens` (`named_symbol_flow::tests`), `exact_symbol_tokens_read_names_in_any_script` (`engine.rs`), `the_query_s_names_in_other_scripts_are_taken_whole` and `a_cjk_name_the_query_spells_is_a_distinctive_one` (`context.rs`), `a_cjk_name_is_distinctive` (`scoring.rs`), `a_symbols_flow_reads_chinese_names` (`crates/codegraph-ui/tests/flow.rs`) |
+
+Differences remain. The half of `c12a7b6a` not ported is its search terms,
+left for the next round or for B 100 (#2789, which reads the same tokens).
+Rust's `extract_search_terms` (`crates/codegraph-graph/src/query/scoring.rs`),
+which scores a result's path against the query and counts the terms of
+`codegraph context`'s low-confidence rule, keeps the rule it took in #1372,
+where colby's `extractSearchTerms` took this commit's:
+
+- It has no ASCII view (`blankNonAsciiWords`), so its ASCII-only compound
+  pattern gives `ÉtatMachine run` a term `tatmachine` beside `état`, `machine`
+  and `run`, the case `blankNonAsciiWords`'s comment names.
+- It does not cut a word where Han, kana or Hangul meets another script:
+  `NavMeshAgent类型` gives `navmeshagent`, `nav`, `mesh` and `agent类型`, where
+  colby gives `agent` and `类型` in place of the last.
+- It keeps a non-ASCII word from two characters in any script, where colby
+  counts a word outside Han, kana and Hangul from three UTF-16 units:
+  `получить данные на сервере` keeps `на`.
+
+The last two are cases of colby's `__tests__/cjk-query-tokens.test.ts` (lines
+39-56) that Rust answers differently. The names explore's query bound counts
+against its 64 symbols stay ASCII-shaped too, so a Han, kana or Hangul word
+counts there only as a term; colby counts them among the symbols, which
+matters only past 64 names or 128 terms, and it is left with the search terms.
+A name in a script other than Han, kana, Hangul or ASCII (`état`) is now a Flow
+and seeding token, as in colby.
+
+### 2026-12-12 — `fa03fa6b` (#3077), `9f379af7` (#3030) and `cc863616` (#3125) PORTED, with `7f6e4348`'s (#3248) budget rule: callers list every call site, a multi-definition `codegraph_node` answer spreads over languages and folders, and impact stops at a safety budget
+
+The v1.6.4 audit recorded `fa03fa6b` (row 136) as `PARTIAL`, `9f379af7` (row
+104) and `cc863616` (row 168) as `PORT`, and `7f6e4348` (row 245) as `N/A`
+with its rule to carry into the `cc863616` port, in
+[`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md). This change ports
+the three commits and that rule; the audit rows stay as recorded. It is on the
+branch and unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `fa03fa6b` call sites | **PORT** | `getCallSites` (`src/graph/traversal.ts` @ `461a5d87`), `callSiteLines` and `formatCallSiteLines` (`src/graph/call-sites.ts`), `handleCallers`, `handleCallees`, `formatTrail`, `callSiteLocation` (`src/mcp/tools.ts`), the CLI's `callers`/`callees` (`src/bin/codegraph.ts`); `__tests__/callers-call-sites.test.ts` | `get_call_sites`, `call_site_lines`, `format_call_site_lines` (`crates/codegraph-graph/src/graph/call_site_rows.rs`); `handle_call_direction`, `call_list_entry` and `format_trail` (`crates/codegraph-mcp/src/engine.rs`); `related_report_for_symbol` and the callers JSON and text (`crates/codegraph-cli/src/main.rs`) | a caller reads at its call-site lines (ten in a list, three in the trail), a symbol that calls itself is marked, `callers --json` rows gain `lines` and `recursive` and each definition's `edges` keeps every edge ([`mcp.md`](../mcp.md#tool-usage-notes), [`cli.md`](../cli.md#callers-and-callees--call-site-lines)); `get_callers` and `get_callees` unchanged; no graph or schema change; `codegraph_callers.json` and `codegraph_node.json` recaptured ([`equivalence.md`](../equivalence.md)) | the five surface cases as `callers_prints_each_caller_at_the_lines_it_calls_from`, `a_symbol_that_calls_itself_is_listed_among_its_callers_as_calling_itself`, `callers_json_gives_each_row_its_lines_and_keeps_every_edge`, `codegraph_callers_and_callees_list_every_site_and_a_recursive_call` and `the_node_trail_shows_callers_at_their_sites_three_at_most_and_a_recursion_once`, with the guard `callers_json_keeps_its_earlier_keys_and_values` (`crates/codegraph-cli/tests/c_late_cli/call_sites.rs`); the two library cases as `call_sites_keep_one_row_per_caller_with_every_site` and `call_sites_list_neighbours_as_get_callers_and_get_callees_first_report_them` (`crates/codegraph-graph/tests/traversal.rs`); `callers_rows_keep_their_order_at_their_call_sites` (`golden_mcp.rs`) |
+| `9f379af7` definitions past the caps | **PORT** | `definitionCapOrder`, `describeOmittedDefinitions` and the multi-definition branch of `handleNode` with its earlier body and list caps (`src/mcp/tools.ts` @ `461a5d87`); `__tests__/node-overload-spread.test.ts` | `render_ambiguous_node`, `definition_cap_order`, `describe_omitted_definitions` (`engine.rs`) | at most 16 bodies within 40,000 bytes, a body for each language that has none while the answer fits the 50,000-byte cap, at most 20 listed lines in cap order with or without code, the omitted ones named by language and folder ([`mcp.md`](../mcp.md#tool-usage-notes)); no graph or schema change; MCP goldens unchanged | the four fixture cases as `a_multi_definition_node_answer_renders_the_only_python_body_beside_the_overloads_that_fit`, `a_multi_definition_node_answer_gives_another_folder_an_early_line_and_names_the_rest`, `a_multi_definition_node_list_keeps_every_language_and_folder_in_twenty_lines` and `a_multi_definition_node_answer_that_fits_every_cap_reads_as_before` (`golden_mcp.rs`); the two unit cases as `definition_cap_order_puts_each_language_then_each_folder_first` and `omitted_definitions_are_named_by_language_and_folder_largest_first` (`engine.rs`) |
+| `cc863616` impact safety budget | **PORT** | `getImpactRadius` and `getImpactRecursive` with `DEFAULT_IMPACT_MAX_NODES` and `DEFAULT_IMPACT_MAX_EDGES` (`src/graph/traversal.ts` @ `461a5d87`), `handleImpact`'s `impactOf` (`src/mcp/tools.ts` 3615-3647), `formatImpact`, the CLI's `impact` | `get_impact_radius`, `get_impact_radius_within`, `ImpactBudget` and `impact_recursive` (`crates/codegraph-graph/src/graph/mod.rs`); `format_impact` and `handle_impact` (`engine.rs`); `cmd_impact` (`main.rs`) | 10,000 symbols and 50,000 edges for the walk from each declaration, not configurable; `codegraph_impact` holds the merged walks of same-file overloads to the same budget, the CLI merges them with no further cap, as colby's CLI does; `codegraph_impact` says `(truncated at safety limit)`, the CLI warns on stderr and `--json` sets `truncated` per definition and overall when cut ([`cli.md`](../cli.md#the-safety-budget)); each read ordered by kind, dependent, line and column; no graph or schema change; `codegraph_impact.json` unchanged | `impact_stops_at_its_safety_budget_and_says_so`, `a_cut_impact_answer_is_the_same_on_every_run`, `an_impact_answer_under_the_budget_carries_no_truncation_mark`, `codegraph_impact_holds_merged_same_file_overloads_to_the_symbol_budget`, `codegraph_impact_holds_merged_same_file_overloads_to_the_edge_budget` and `cli_impact_merges_same_file_overloads_without_a_further_cap` (`call_sites.rs`); `impact_stops_at_its_node_and_edge_budgets_and_says_so`, `re_expanding_from_a_nearer_depth_spends_no_budget` and `a_cut_impact_keeps_the_same_dependents_whatever_the_insertion_order` (`traversal.rs`); `format_impact_says_when_the_walk_stopped_at_its_safety_limit` (`engine.rs`) |
+| `7f6e4348` the budget after `contains` is dropped | **PORT** (the rule; the read itself was already unlimited) | `getIncomingEdgesExceptContains` and the post-read slice (`src/graph/traversal.ts` @ `461a5d87`); its two budget cases in `__tests__/graph.test.ts` | the same `impact_recursive`: a dependent's incoming `contains` edges are dropped in memory before the budget | a `contains` edge into a dependent never takes a slot or marks the answer truncated | `impact_budgets_after_dropping_contains_edges` (`traversal.rs`; the whole walk, the tight and the over case) |
+
+Differences remain. Rust's answers keep their 50,000-byte cap where colby's
+are 15,000 characters, so the body budget is 40,000 bytes, the same share
+colby's 12,000 is of its cap, and an answer without code lists at most 20
+definitions where colby lists all that fit its cap. A capped list also says
+how to find what it left out (`codegraph_search` with `path:`). colby's
+`getCallers` leaves the symbol itself out and the port's lists it, so the
+call-site rows match `get_callers` with the recursive row included. A walk
+re-expanding a symbol from a nearer depth spends nothing even when the edge
+budget is used up, where colby's slice marks such an answer truncated; a
+container's members spend the budget as in colby. The CLI's truncation warning
+is printed with `--json` too.
+
+### 2026-12-12 — `43a4f5b9` (#2833) and the explore half of `a944ec35` (#2655), `a0174cee` (#3144) and `79c25b76` (#3174) PORTED: a type's hierarchy holds its subtypes, and a type naming another type is not a hop of explore's ranking
+
+The 2026-10-22 audit recorded `a944ec35` (row 47) as `PORT`, in
+[`POST_V1_6_2_MAIN_2026-10-22.md`](POST_V1_6_2_MAIN_2026-10-22.md); the v1.6.4
+audit recorded `43a4f5b9` (row 51), `a0174cee` (row 176) and `79c25b76` (row
+199) as `PORT`, in [`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md).
+This change ports `43a4f5b9` and the explore half of the other three; their
+graph half, the `references` edges a Go struct's fields and a C, C++ or
+Objective-C type's members declare, is B's. The audit rows stay as recorded.
+It is on the branch and unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `43a4f5b9` type hierarchy | **PORT** | `getTypeHierarchy`, `getTypeAncestors` and `getTypeDescendants` (`src/graph/traversal.ts` @ `461a5d87` 495-572): a visited set per direction; the hierarchy step of `findRelevantContext` (`src/context/index.ts` 1155-1213): the budget at every node and only the edges between kept nodes in both passes; `__tests__/graph.test.ts`, `__tests__/context.test.ts` | `GraphTraverser::get_type_hierarchy` (`crates/codegraph-graph/src/graph/mod.rs`); `type_hierarchy` and `expand_type_hierarchies` (`crates/codegraph-mcp/src/explore_gather.rs`), which explore and `codegraph context` share | a class, interface, struct, union, trait or protocol entry point brings its subtypes and implementors within a quarter of the node budget ([`cli.md`](../cli.md#codegraph-context--task-context-as-markdown-or-json), [`mcp.md`](../mcp.md#tool-usage-notes)); `codegraph context` lists them; no graph or schema change; MCP goldens unchanged | `type_hierarchy_returns_a_type_s_subtypes_and_implementors` and `type_hierarchy_from_pure_ancestor_returns_its_descendants` (`graph::tests`), `the_hierarchy_step_adds_an_interface_s_implementors_within_its_budget` and `the_hierarchy_step_keeps_no_edge_to_a_type_past_its_budget` (`engine.rs`), `the_hierarchy_step_brings_a_type_s_subtypes` (`crates/codegraph-cli/tests/context_cli.rs`) |
+| `a944ec35` entry connection | **PORT** | `connectedToEntry` in `handleExplore` (`src/mcp/tools.ts` @ `461a5d87` 4995-5009): a `references` edge whose two ends are `TYPE_KINDS` declarations is skipped | `rank_files` (`crates/codegraph-mcp/src/explore_rank.rs`) | a Go alias or defined type, a TypeScript or Swift type alias, a Swift class or struct whose properties name types, a Dart class or enum whose fields name types and a Dart extension of a type no longer make those types one edge from an entry point, so those symbols score and render as the rest ([`mcp.md`](../mcp.md#tool-usage-notes)); no graph or schema change; MCP goldens unchanged | `a_references_edge_between_two_types_connects_neither_end` (`explore_rank::tests`), `pr2655_the_struct_a_go_alias_names_ranks_after_the_code_using_it` (`crates/codegraph-cli/tests/probes/main.rs`, `explore_ranking`) |
+| `a0174cee`, `79c25b76` rank walk | **PORT** | `isCMemberTypeEdge` and the edges handed to `computeGraphRelevance` (`tools.ts` 5292-5296) | the walk's edges in `rank_files` | the walk leaves out a C, C++ or Objective-C type declaration's `references` edges; the index holds none of them until B's extractor change, so no answer changes today | `a_c_family_type_s_member_type_edge_carries_no_graph_mass` (`explore_rank::tests`) |
+| `a0174cee`, `79c25b76` source windows | **N/A** | the windows `handleExplore` opens at an edge's line, which skip a C-family type's `references` (`tools.ts` 6902-6913) | none: the port clusters a file's source by its symbols' line ranges and opens no window at an edge's line ([`KNOWN_DIFFS.md`](KNOWN_DIFFS.md)) | — | — |
+| `a944ec35`, `a0174cee`, `79c25b76` field and member type references | **DEFER** | the Go struct field walk (`goStructFieldTypeNames`) and the C, C++ and Objective-C member declarator walks | B (R5 for Go, R4 for C, C++ and Objective-C), with the extraction version | graph change | — |
+
+The ranking rule reaches more than the Go aliases the audit names: a
+TypeScript type alias that lists other types (`type HasJSDoc = ArrowFunction |
+Block | …`) has a `references` edge to each, so a query about such an alias no
+longer counts the types it lists as one edge from it. Swift and Dart
+declarations have such edges too: a Swift `typealias` to the type it names, a
+Swift class or struct to its properties' types, a Dart class or enum to its
+fields' types and a Dart extension to its `on` type, so the rule changes answers in those languages as well.
+
+### 2026-12-11 — `1890b10c` (#2783) PORTED: a window that cuts a body says which lines it left out, and an exact target's neighbours keep colby's order
+
+The 2026-10-22 audit recorded `1890b10c` (row 97) as `PARTIAL`, in
+[`POST_V1_6_2_MAIN_2026-10-22.md`](POST_V1_6_2_MAIN_2026-10-22.md). This
+change ports the commit's first and third rules; its second is already met by
+the port and its fourth does not apply. The audit row stays as recorded. It is
+on the branch and unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `1890b10c` a named definition before a search match | **PORT** | `byImportance` in `shrinkCluster` (`src/mcp/tools.ts` @ `1890b10c`; v1.6.4 7207-7213): protected, exact, spine, importance, named, shorter span, earlier start; `__tests__/explore-queried-oversize-symbol.test.ts` | `member_order` in `render_explore_file` (`crates/codegraph-mcp/src/engine.rs`), the order `shrink_to_members` and an exact cluster keep members in; a member is named when it is a named seed or one of the Flow's named nodes | which members an exact cluster keeps beside its target: a chain step before a more important neighbour, a named definition before a shorter search match of its importance. `shrink_to_members` keeps every protected member or windows the cluster, so the order changes nothing there. No graph or schema change; MCP goldens unchanged | `an_exact_cluster_keeps_a_named_member_before_a_shorter_search_hit` and `an_exact_cluster_keeps_a_spine_member_before_a_more_important_one` (`engine.rs`); `oversize_queried_a_named_name_outranks_a_search_hit_of_the_same_importance` (probes) |
+| `1890b10c` a fragment does not spend the oversize guarantee | **ALREADY-HAVE** | the `droppedAskedFor` branch of `shrinkCluster` | the port's `shrink_to_members` never prices out a member the query asked for: when those overrun the room it windows the cluster from its head (CG-30), which starts at the first definition ([`KNOWN_DIFFS.md`](KNOWN_DIFFS.md)) | none | `oversize_queried_a_file_asked_for_by_path_renders_from_its_first_definition` (its first two assertions) and `oversize_queried_a_query_naming_the_one_liner_too_still_renders_the_function` (probes), green before this change |
+| `1890b10c` the cut note | **PORT** | `elidedBodyNote`, `noteCutBodies` and `cutNoteOf` (`src/mcp/tools.ts` @ `1890b10c`) | `elided_body_note`, which the per-symbol view now shares, and `note_cut_windows` (`engine.rs`), on the windows `window_to_ceiling` gives a cluster and the head windows of an exact body; a file, module, namespace or component node over half its file, which the port's ranges keep, is never the definition a note names; a note is written only where explore reads its follow-up back as that file and exactly those lines, with no other word left over (`cut_note_reads_back`, and `query_reads_back` in `query_paths.rs` over the same file table the query's paths resolve against), so every path but the last in path order among paths that differ only in case, a root path under four characters, a path opening with a quote or bracket explore strips when what is left also names another file, and a path holding whitespace text output writes as it is get none | a window that ends inside a definition ends with ``… lines X-Y of `name` elided — codegraph_explore `path:X-Y` returns them``, paid for by its own last lines, so the note never makes its window longer; the bytes it frees go to gap names and to the files rendered after it, within the same per-file ceiling ([`mcp.md`](../mcp.md#tool-usage-notes)); no graph or schema change; MCP goldens unchanged | `oversize_queried_says_where_the_body_was_cut_and_how_to_get_the_rest`, `oversize_queried_a_file_asked_for_by_path_renders_from_its_first_definition`, `oversize_queried_a_named_name_outranks_a_search_hit_of_the_same_importance`, `oversize_queried_a_path_holding_a_space_names_no_query_that_cannot_reach_it`, `oversize_queried_a_path_differing_only_in_case_names_no_query_that_returns_the_other_file`, `oversize_queried_a_root_path_too_short_to_name_gets_only_the_gap_marker`, `oversize_queried_a_path_whose_opening_quote_a_query_strips_names_a_query_only_when_it_reads_back` and `oversize_queried_a_path_holding_an_escaped_whitespace_keeps_a_note_that_returns_the_lines` (probes); `a_cut_note_names_the_lines_left_out_and_is_paid_by_the_window`, `a_cut_note_stops_at_the_next_window_and_a_window_that_was_not_cut_has_none`, `a_window_that_reaches_its_source_end_is_not_noted`, `a_cut_note_names_the_innermost_member`, `a_cut_note_never_gives_up_a_focus_line`, `a_cut_note_never_cuts_a_member_the_window_shows_whole`, `a_cut_note_never_gives_up_its_members_first_line`, `a_window_shorter_than_the_minimum_goes_out_without_a_note`, `an_exact_body_cut_by_the_ceiling_says_where`, `a_cut_note_never_names_the_file_itself`, `a_window_of_a_path_holding_whitespace_goes_out_without_a_note`, `a_window_whose_follow_up_explore_reads_as_another_file_goes_out_without_a_note`, `a_per_symbol_window_names_no_query_for_a_path_holding_whitespace` and `a_per_symbol_window_names_no_query_explore_reads_as_another_file` (`engine.rs`); `a_follow_up_reads_back_only_as_its_one_file_and_span` (`query_paths.rs`) |
+| `1890b10c` `renoteCutBodies` | **N/A** | a note written again after the session history drops the part behind it | the port's explore keeps no session history and drops no part after rendering it | — | — |
+| `1890b10c` `isToolServed` | **N/A** | the trim footer and the dynamic-dispatch note name `codegraph_node` only when `tools/list` shows it | the port's default surface lists `codegraph_node` ([`KNOWN_DIFFS.md`](KNOWN_DIFFS.md)) | none | `oversize_queried_names_no_follow_up_tool_the_default_surface_does_not_list` and `oversize_queried_still_names_codegraph_node_when_the_tool_is_served` (probes) |
+
+Of colby's nine cases, the port failed three before this change, all for the
+missing note: the function asked for by name, its file asked for by path and
+the function beside a docstring match. colby's `shrinkCluster` member rule
+(CG-27), which would make the fragment rule reachable, stays left for the
+next round ([`KNOWN_DIFFS.md`](KNOWN_DIFFS.md)).
+The same change drops #2750 from KNOWN_DIFFS' explore list of commits left for
+the next round: `f5dfa21f` ported it (the entry below), and this ledger's own
+list no longer names it.
+
+### 2026-12-11 — `f5dfa21f` (#2750) and `38dc3741` (#3024) PORTED, and the Nix option-path lookup of `7f325134` completed: a symbol written with its package resolves, and a qualified name ends on a scope boundary
+
+The 2026-10-22 audit recorded `f5dfa21f` (row 88) as `PORT`, in
+[`POST_V1_6_2_MAIN_2026-10-22.md`](POST_V1_6_2_MAIN_2026-10-22.md); the v1.6.4
+audit recorded `38dc3741` (row 98) as `PORT`, in
+[`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md). The Nix lookup of
+`7f325134` had reached explore's named symbols only, and OD-B47 left the rest
+to the next round. This change ports the two commits and the rest of the Nix
+lookup; the audit rows stay as recorded. It is on the branch and unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `38dc3741` scope boundary | **PORT** | `matchesSymbol` stages 1 and 2 (`src/graph/symbol-lookup.ts` @ `461a5d87`): the canonical boundary suffix with `\` as a separator and the arity dropped, and a path qualifier for a type member only in Rust, Python and Go or when it is the type's own name; `__tests__/qualified-lookup-boundary.test.ts` | `matches_symbol_in` (`crates/codegraph-graph/src/symbol_lookup.rs`); the MCP engine's own copy of the matcher is deleted and `codegraph_node`, `codegraph_callers`, `codegraph_callees`, `codegraph_impact` and explore call the shared one (`crates/codegraph-mcp/src/engine.rs`); the CLI's `callers`, `callees` and `impact` through `lookup_symbol_targets` (`crates/codegraph-cli/src/symbol_targets.rs`) | which definitions a qualified name selects ([`mcp.md`](../mcp.md#tool-usage-notes), [`cli.md`](../cli.md#symbol-lookup-failures-and---strict)); query-time only, no graph or schema change; MCP goldens unchanged | the five matcher cases and the CLI and `codegraph_node` repro as `a_qualifier_names_a_whole_scope_not_the_end_of_a_longer_name`, `a_file_named_for_one_type_does_not_stand_for_another_type_it_holds`, `a_path_names_the_module_where_the_language_keeps_it_there`, `a_php_namespace_written_with_backslashes_reads_as_scopes`, `an_erlang_name_reads_past_its_arity` (`symbol_lookup::tests`), `callers_of_a_dotted_member_name_one_definition_and_its_callers` and `codegraph_node_on_a_qualified_member_returns_that_member_alone` (`crates/codegraph-cli/tests/c_late_cli/qualified_lookup.rs`); the Rust additions `a_lua_module_table_function_is_named_by_its_file_and_folders`, `a_luau_module_table_function_is_named_by_its_file_and_folders`, `a_lua_method_written_with_its_colon_reads_it_as_a_scope`, `a_lone_colon_reads_as_a_scope_in_every_language`, `a_name_holding_a_colon_is_matched_as_written_first`, `a_colon_spelling_the_search_leaves_out_is_found_by_the_name_after_its_colon` and `a_node_whose_qualified_name_is_the_query_is_named_as_written` (`symbol_lookup::tests`), `a_lua_module_function_is_named_by_its_module_path_on_every_surface`, `a_luau_module_function_is_named_by_its_module_path_on_every_surface`, `a_lua_method_written_with_its_colon_resolves_on_the_mcp_tools_and_the_cli`, `a_single_colon_reads_as_a_scope_in_every_language_on_the_mcp_tools_and_the_cli`, `a_name_holding_a_colon_is_matched_as_written_first_on_the_mcp_tools_and_the_cli`, `a_colon_spelling_the_search_leaves_out_is_found_by_the_name_after_its_colon`, `a_route_is_named_by_its_qualified_name_on_the_mcp_tools_and_the_cli`, `an_erlang_remote_call_names_its_module_function_on_the_mcp_tools_and_the_cli` and `a_gdscript_class_member_names_the_member_of_its_class_name_file` (`qualified_lookup.rs`) |
+| `f5dfa21f` package then scope | **PORT** | `matchesSymbol` stage 3 and its Go clause step, `goPackageClause` and `goPackageReader` (`src/graph/go-package.ts`), `qualifiedSymbolMatches`' exact-name fallback; `__tests__/symbol-lookup-go-packages.test.ts` | stage 3 and `GoPackages` (`symbol_lookup.rs`), `qualified_symbol_matches`; the readers: the MCP engine's `go_packages` over `fresh_source`, the CLI's over `codegraph_core::containment` and `freshness::stat_matches`; explore's Flow through `resolve_named_symbol_flow_in` (`named_symbol_flow.rs`) | as above; a Go file's first 8 KiB read at query time, only where the clause decides the match | `a_package_then_the_scope_inside_it`, `the_package_and_the_type_both_stay_part_of_the_name`, `a_go_root_package_is_named_by_its_package_clause`, `the_package_clause_is_read_only_where_it_can_decide`, `a_go_package_clause_is_read_past_comments_and_build_constraints`, `a_package_qualified_name_finds_each_package_own_symbol`, `a_definition_the_search_leaves_out_is_found_by_its_name` (`symbol_lookup::tests`); `a_go_root_package_is_named_by_its_package_clause`, `explore_flow_names_a_root_package_symbol_by_its_package_clause` and the guards `a_package_clause_is_read_only_from_the_file_the_index_holds`, `a_package_clause_behind_a_link_out_of_the_project_is_not_read` (Unix) and `a_package_clause_behind_a_junction_out_of_the_project_is_not_read` (Windows) (`engine.rs`); `a_go_name_written_with_its_package_resolves_on_the_cli_and_the_mcp_tools` and the CLI guards of the same three kinds (`qualified_lookup.rs`) |
+| `7f325134` Nix option paths in callers, callees, impact and exact targets (OD-B47) | **PORT** | `findAllSymbols`' Nix branch (`src/graph/named-symbol-flow.ts` @ `461a5d87`) | `nix_option_nodes` (`symbol_lookup.rs`), first in the MCP engine's `find_all_symbols` and in the CLI's `lookup_symbol_targets` | `codegraph_callers`, `codegraph_callees`, `codegraph_impact` and explore's exact targets name the option's Nix nodes; the CLI's targets are the same nodes, where colby's CLI has no Nix branch ([`KNOWN_DIFFS.md`](KNOWN_DIFFS.md#nix-option-paths-in-symbol-lookups)) | `x14_an_option_path_names_its_nix_nodes_in_callers_and_impact` (`crates/codegraph-cli/tests/probes/main.rs`), `only_a_lower_case_dotted_path_reads_as_a_nix_option` (`symbol_lookup::tests`) |
+
+Differences remain, listed under qualified symbol lookups in
+[`KNOWN_DIFFS.md`](KNOWN_DIFFS.md#qualified-symbol-lookups). The port reads a Go
+file's `package` clause only from a file inside the project that matches the
+index, where colby reads the current disk, so an edited or unreadable file is
+judged by its path. A name holding a single colon is matched as written first,
+and when that selects nothing its single colons read as `::` in every language
+(`my_server:start/0`, `Account:deposit`, `pkg.mod:main`), where colby reads a
+single colon as part of the name in every language; the MCP tools and the CLI
+take such a name to the matcher as they take a qualified one. A Lua or Luau
+member is also named by its module's file and folders, where colby lets a path
+name a type member only in Rust, Python and Go. As written, a node whose
+qualified name is the whole query is selected too (an Express or Go route, a
+file by its path), which colby's matcher never selects. The CLI names a GDScript
+`Class.member` by its `class_name` file before the matcher runs. The resolver's
+partial qualified-name match (`name_matcher.rs`, OD-B29) is a separate rule and
+still takes any ending.
+
+### 2026-12-10 — `f67eafcb` (#3069) and `57dc7ae4` (#3018) PORTED, `89cd08fa` (#2804) PARTIAL: a pasted call finds its names, `path:` and `name:` find their match at any limit, and a long explore query searches a bounded number of words
+
+The v1.6.4 audit recorded `f67eafcb` (row 128) and `57dc7ae4` (row 96) as
+`PORT` and `89cd08fa` (row 4) as `PARTIAL`, in
+[`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md). This change ports
+the first two and the half of the third that changes output; the audit rows
+stay as recorded. It is on the branch and unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `f67eafcb` FTS syntax characters | **PORT** | `searchNodesFTS` (`src/db/queries.ts` @ `f67eafcb`): `( ) ^ " ' * :` become a space, as `::` does; `__tests__/search-special-characters.test.ts` | `fts_query` (`crates/codegraph-store/src/queries.rs`), which `search`, `codegraph_search`, explore and `codegraph context` go through | a query with such a character between two words finds both words; other queries build the same MATCH expression; no graph or schema change; MCP goldens unchanged ([`cli.md`](../cli.md#search-query-syntax)) | `search_fts_syntax_characters_separate_the_words_around_them`, `search_a_pasted_call_finds_the_function_it_names`, `search_a_pasted_call_reads_as_its_words_alone` and the guard `search_queries_without_a_character_between_words_are_unchanged` (`crates/codegraph-graph/tests/search.rs`); `pr3069_explore_answers_a_pasted_call_with_the_function_it_names` (probes) |
+| `57dc7ae4` filters before each source's limit | **PORT** | `fieldFiltersOf`, `fieldFilterSql`, `readFilteredPage` and the candidate sources of `searchNodes` (`src/db/queries.ts` @ `57dc7ae4`); `__tests__/search-field-filters.test.ts` | `FieldFilters` and `filtered_page` (`crates/codegraph-store/src/queries.rs`) in `search_nodes_fts_filtered`, `search_nodes_like`, `search_all_by_filters`, `nodes_by_exact_name_nocase`, `nodes_by_exact_name_filtered` and `node_names_passing`; `search_nodes` (`crates/codegraph-graph/src/query/mod.rs`) hands them to every source, the explore seed names and infix seeds included (the infix seeds now keep to the `lang:` languages too, as every other source does), and keeps the final filter as a safety net before the cut | filtered `search` and `codegraph_search` results; a filter-only search honours its offset; every other unfiltered statement unchanged; no graph or schema change ([`cli.md`](../cli.md#search-query-syntax), [`mcp.md`](../mcp.md#tool-usage-notes)) | `search_filters_find_their_match_at_any_limit_whichever_source_finds_it`, `search_filters_page_with_an_offset_through_what_they_let_through`, `search_filters_fold_non_ascii_case_and_take_percent_and_underscore_literally`, `search_filters_or_within_a_filter_and_across_path_and_name`, `search_a_language_filter_narrows_the_definers_a_multi_segment_word_seeds` and the guard `search_filters_that_nothing_passes_find_nothing_and_unfiltered_search_is_unchanged` (`search.rs`); `a_language_filter_narrows_the_definers_a_multi_segment_word_seeds` (probes); `search_path_filter_finds_its_match_at_limit_one` (`golden_mcp.rs`) |
+| `57dc7ae4` empty answer when no name or path can pass | **N/A** | `fieldFiltersCanMatch` checks the filters against the memoized name list and a memoized list of file paths | the port keeps no such lists across requests (each opens its own Store), and testing the filters against every node's path per request costs about what the sources' own reads do (0.45 s on typescript-large), so every source runs and finds nothing, as an unfiltered miss does | none: the answer is the same empty list | the `path:absent/` and `name:nosuchhandler` cases of the guard above |
+| `89cd08fa` word bounds | **PORT** | `MAX_QUERY_SYMBOLS`, `MAX_QUERY_TERMS` and their `slice`s in `findRelevantContext` (`src/context/index.ts` @ `89cd08fa`); the "a long query searches a bounded number of words" cases of `__tests__/explore-long-query.test.ts` | `explore_search_query` (`crates/codegraph-mcp/src/engine.rs`) at the top of `explore_seed_search`, which explore and `codegraph context` share | a query that would drop a word is searched by at most 128 terms and 64 more of symbol names, code-shaped words first, counted as `fts_terms` (`crates/codegraph-store/src/queries.rs`) splits them, so a pasted JSON blob without whitespace is cut after its first terms; explore's search leaves out a term of one letter or digit, a term of digits alone and a contraction's end after a `'` that a syntax character cut off a longer word (`what's`, `retry:1,`, `"x":10.0,`, `should've`) and searches every other term whole (`Point.x`, `x86_64`), and a number word of its own as typed; a word of nothing but such terms goes whole beside a word that keeps something to search (`createSourceFile 12:5` is searched as `createSourceFile`); the query is parsed once, as typed, and the bounded text goes to the search with those filters (`search_parsed_nodes`, `crates/codegraph-graph/src/query/mod.rs`), so the `kind:`, `lang:`, `path:` and `name:` filter words are those typed, outside both bounds, and no word of the text becomes one; a query within both, a 16-symbol bag included, is searched byte for byte as before; no graph or schema change; MCP goldens unchanged ([`mcp.md`](../mcp.md#tool-usage-notes)) | `pr2804_a_plain_word_past_the_bound_of_a_long_query_is_not_searched` and the guards `pr2804_a_long_query_keeps_its_identifiers_wherever_they_are`, `pr2804_a_query_within_the_bound_searches_every_word` and `pr2804_search_answers_typos_misses_and_inner_words_as_before`, with `explore_and_context_keep_a_filter_of_one_letter`, `a_filter_after_a_long_paste_still_filters`, `a_quoted_word_holding_an_operator_keeps_the_filters_after_it`, `a_long_log_quoting_a_path_word_is_not_filtered_by_it`, `a_dotted_name_keeps_its_part_of_one_letter`, `a_pasted_list_of_points_is_searched_by_the_question_before_it`, `a_contraction_end_is_no_prefix_explore_searches` and `a_word_of_pieces_alone_beside_a_name_finds_what_the_name_finds` (probes); `a_long_paste_without_whitespace_gives_the_search_at_most_128_terms`, `a_long_log_gives_the_search_at_most_128_terms_and_64_names`, `a_long_log_quoting_a_filter_word_gives_the_search_no_filter`, `a_contraction_or_a_possessive_gives_the_search_no_one_letter_term`, `a_piece_is_a_whole_term_of_the_full_text_search`, `a_term_keeps_its_parts_of_one_letter_or_digit`, `a_number_a_syntax_character_cut_off_is_no_term`, `a_number_word_and_a_term_holding_a_letter_stay_whole`, `a_contraction_end_after_an_apostrophe_is_no_term`, `a_word_of_pieces_alone_goes_whole_beside_a_word_that_stays`, `a_word_holding_a_quote_keeps_the_filters_after_it`, `a_word_holding_a_quote_loses_its_pieces_as_any_word_does`, `a_query_read_in_place_parses_as_the_search_reads_it`, `an_identifier_keeps_its_part_of_one_letter_or_digit`, `a_filter_word_is_kept_whole_and_outside_the_bounds`, `a_quoted_filter_value_keeps_every_word_of_it`, `a_query_within_the_bounds_without_a_cut_off_letter_is_searched_byte_for_byte`, `a_query_within_the_word_bounds_is_searched_byte_for_byte`, `the_word_bounds_are_upstreams_64_names_and_128_terms`, `a_long_query_keeps_its_first_terms_and_its_code_shaped_words`, `a_long_query_of_other_tokens_still_keeps_its_first_symbol_names` and `code_shaped_words_have_a_hump_an_underscore_or_a_qualifier` (`engine.rs`); `fts_terms_split_at_whitespace_and_the_syntax_characters` (`queries.rs`) |
+| `89cd08fa` per-word reads | **PARTIAL** | the name-substring index (`src/db/name-substring-index.ts`), the LIKE-miss check, the fuzzy name list and the path relevance cache, memoized per database change stamp; FTS joined on rowid | a read-only open keeps its infix scans and distinct names for the request (the 2026-12-06 entry below); the name-substring index, the LIKE-miss check, a fuzzy name list kept across requests, the rowid join and the path relevance cache are not ported | none | — |
+
+The bounds apply to the one Rust search where colby cuts the lists of its
+multi-channel search, so the terms are the full-text terms of the query's
+distinct words rather than the parts, compounds and stems `extractSearchTerms`
+gives, and the words either list keeps are searched together, once each, in
+the order they come ([`KNOWN_DIFFS.md`](KNOWN_DIFFS.md)). A symbol name is a word whose core, its
+surrounding punctuation trimmed, is shaped like an identifier, optionally
+qualified with `::` or `.`; a word is code-shaped when it has a camel hump, an
+underscore, a `::` or a `.` between two letters or digits. The filters' SQL
+narrows rows with `instr(lower(column), value)` for a printable ASCII value and
+lets any row with another character through, and Rust decides each row with the
+same lowercase substring test the final filter used before; `EXPLAIN QUERY
+PLAN` on typescript-large shows every filtered statement on the index its
+unfiltered form uses.
+
+### 2026-12-09 — `5da4a41d` (#2557), `98d722a4` (#3265) and `d5f883cb` (#3343) PORTED: explore counts the tests and examples the engine knows, Rust `#[cfg(test)]` callers included
+
+The 2026-10-22 audit recorded `5da4a41d` (row 14) as `PARTIAL`, in
+[`POST_V1_6_2_MAIN_2026-10-22.md`](POST_V1_6_2_MAIN_2026-10-22.md); the v1.6.4
+audit recorded `98d722a4` (row 269) as `PORT` and `d5f883cb` (row 270) as
+`PARTIAL`, in [`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md). This
+change ports all three; the audit rows stay as recorded. It is on the branch
+and unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `5da4a41d` explore's low-value check | **PORT** | `isLowValue` in `handleExplore` (`src/mcp/tools.ts`): `isTestFile`, `(?:^\|/)__test__/`, `\bicons?\b` and `\bi18n\b` on the lowercased path; `__tests__/explore-low-value-tests.test.ts` | `is_low_value_file` (`crates/codegraph-mcp/src/engine.rs`): `codegraph_graph::query::scoring::is_test_file`, then the three patterns; explore's hard filter, rank penalty (`explore_rank.rs`) and dynamic-dispatch link order read it | explore's file choice and order ([`mcp.md`](../mcp.md)); no graph or schema change; `codegraph_explore.json` unchanged | `ext_is_low_value_file_is_the_engine_test_predicate_with_icons_and_i18n` and `ext_is_test_file_recognizes_an_e2e_directory` (`engine.rs`) |
+| `5da4a41d` routing manifest filter | **PORT** | `isLowValueFile` (`src/db/queries.ts`): the generated set, `isTestFile`, `__test__/` (case-insensitive) and `isGeneratedFile` | `is_low_value_file` (`crates/codegraph-ui/src/api/routes.rs`), the viewer's `/api/routes` | which routes `/api/routes` lists ([`ui.md`](../ui.md#api)) | `test_suites_and_generated_handlers_are_low_value` (`routes.rs`) |
+| `5da4a41d` dominant-file and `getTopRouteFile` filters | **N/A** | the same `isLowValueFile` | the port has no dominant-file detector in the store, and nothing in explore reads a top route file (KNOWN_DIFFS, explore) | — | — |
+| `98d722a4` test callers in the blast radius | **PORT** | `isTestCode`, `inCfgTestModule`, `inCfgTestFile` (`src/graph/test-code.ts`); `testCodeReading` and the blast radius's per-caller split (`src/mcp/tools.ts`); the `implementations` command's `test` mark (`src/bin/codegraph.ts`); `__tests__/explore-blast-radius.test.ts`, `__tests__/rust-cfg-test-file.test.ts` | `codegraph_graph::testcode` (`TestCode`, `is_test_code`, `in_cfg_test_module`, `in_cfg_test_file`; `crates/codegraph-graph/src/testcode.rs`), over tree-sitter-rust's `mod_item` and the `attribute_item`s before it; `build_blast_radius` and `indirect_test_note` judge each caller with it, through `fresh_source` (`engine.rs`). The port has no `implementations` command yet; its `[test]` mark comes with that command's port (row 151, `08b187aa`, of the v1.6.4 audit), on the same module | the `tests:` and `tested via callers` text of explore's blast radius ([`mcp.md`](../mcp.md)); no graph or schema change | `explore_blast_radius_counts_a_cfg_test_module_file_as_a_test`, `explore_blast_radius_counts_an_inline_cfg_test_caller_as_a_test`, `explore_blast_radius_keeps_production_and_cfg_not_test_callers_out_of_the_tests`, `explore_indirect_test_note_counts_a_cfg_test_caller_two_hops_up`, `explore_blast_radius_counts_an_example_caller_as_a_test`, `explore_blast_radius_reads_a_root_tests_folder_and_a_two_extension_test_name_as_production` and the guards `explore_blast_radius_judges_a_drifted_caller_file_by_its_path` and, on Unix, `explore_blast_radius_does_not_read_a_parent_module_outside_the_project` (`golden_mcp.rs`); `testcode::tests` (codegraph-graph) |
+| `d5f883cb` module file names | **PORT** | the identifier check and `(?:r#)?` in `inCfgTestFile` and `rustModDeclaration`; `__tests__/rust-test-file-names.test.ts` | `is_identifier` before any parent is read, and `r#` stripped from a declared name (`testcode.rs`) | as above | `a_file_named_like_no_identifier_is_no_module`, `reads_a_raw_identifier_declaration` (`testcode::tests`); `explore_blast_radius_reads_past_a_rust_file_named_like_no_identifier` (`golden_mcp.rs`) |
+
+Differences remain, listed under explore in
+[`KNOWN_DIFFS.md`](KNOWN_DIFFS.md). The port hands the Rust reading a file
+only when it is inside the project, matches the index and is at most 256 KiB.
+colby too reads no file a link takes outside the project, but it reads the
+current disk at any size, so a file edited since the last sync, or a larger
+one, is judged by the port by its path and qualified name alone where colby
+may read a `#[cfg(test)]` in it. The port's narrow test predicate has no
+rule for unit-test folders (`unittests/`, `<name>_unittest/`,
+`<name>-unittests/` and the like), which colby's `isTestPath` has, so a
+harness there with no test-like name stays in explore's answer; a repo-root
+`testing/` or `__tests__/` folder, or a `.test.` name with two extensions
+(`foo.test.d.ts`), is no test to either predicate. The port reads a module and
+its `cfg` from the syntax tree, so it also finds a module written on its
+attribute's line, reads a `cfg` with spaces inside, skips a `#[path]`
+declaration and does not read a module inside a function body; a module whose
+braces do not close is no test module to either.
+
+### 2026-12-10 — `0b238452` and the MCP half of `c4ecf345` (#3403) PORTED: explore's `maxFiles` states the real default, and an OpenCode client reads the tool names the way OpenCode lists them
+
+The v1.6.4 audit recorded `0b238452` (row 57) and `c4ecf345` (row 311) as
+`PORT`, in [`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md). The
+installer half of `c4ecf345` landed on 2026-12-05 (#407, the entry below). This
+change ports `0b238452`'s `maxFiles` text and the MCP half of `c4ecf345`; the
+audit rows stay as recorded. It is on the branch and unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `0b238452` explore `maxFiles` | **PORT** | `codegraph_explore`'s `maxFiles` in `src/mcp/tools.ts` @ `0b238452`: no `default`, and the description gives the size-based default (4 files below 150 indexed files, 5 below 500, 8 otherwise, 1–20) and the 13K–24K character cap | `crates/codegraph-mcp/src/tools_list.json`, upstream's description verbatim; the numbers are `get_explore_output_budget`'s (`explore_budget.rs`) and the handler's clamp (`engine.rs`) | `tools/list` drops `maxFiles.default` (12) and changes its description; MCP golden `tools_list.json` ([`equivalence.md`](../equivalence.md#v0580-regeneration-log)); no graph or schema change ([`mcp.md`](../mcp.md#tool-usage-notes)) | `schemas.rs` `explore_max_files_states_the_size_based_default` (no `default`; the counts, tier bounds and caps derived from the budget); `golden_mcp.rs` `tools_list_matches_upstream_names_and_schemas` and `rmcp_parity.rs` require the input schemas to equal the golden |
+| `0b238452` explore `query` text | **N/A** | the same commit drops "no prior codegraph_search needed" because upstream's default tool list leaves `codegraph_search` out | Rust's `query` description has no such sentence, and its default tool list includes `codegraph_search` | none | none |
+| `c4ecf345` MCP half | **PORT** | `isOpenCodeClient`, `withOpenCodeToolNames` (`src/mcp/opencode-tool-names.ts`), `OPENCODE_SERVER_KEY_NOTE` and `openCodeInstructions` (`src/mcp/server-instructions.ts`), `instructionsForClient` and `toolsForClient` (`src/mcp/session.ts`), and the proxy's local handshake (`src/mcp/proxy.ts`) | `is_opencode_client`, `OPENCODE_SERVER_KEY_NOTE`, `opencode_instructions` and `tools_for_client` (`crates/codegraph-mcp/src/opencode.rs`), `instructions_for_client` (`instructions.rs`); the rmcp handler's `initialize`, `discover` and `list_tools` (`rmcp_handler.rs`), the hand-rolled server's `initialize` and `tools/list` with `initialize_result_for(requested, client)` (`server.rs`), and the daemon proxy's local `initialize` and `tools/list` (`crates/codegraph-daemon/src/proxy.rs`) | a client whose `clientInfo.name` is `opencode` (any case, white space around it ignored) reads every tool name as `codegraph_codegraph_<tool>` in the instructions and the tool and parameter descriptions, with the server-key sentence under the title; tool names and every other client's bytes unchanged; new MCP golden `initialize_opencode.json`; no graph or schema change ([`mcp.md`](../mcp.md)) | `opencode.rs` and `instructions.rs` unit tests; `golden_mcp.rs` (`an_opencode_client_reads_the_tool_names_the_way_opencode_lists_them`, `other_clients_read_the_golden_handshake`, `initialize_opencode_matches_golden`); `rmcp_parity.rs` (the `initialize_opencode` fixture, `an_opencode_client_of_an_rmcp_session_reads_the_tool_names_the_way_opencode_lists_them`, `an_opencode_client_of_the_per_request_lifecycle_reads_the_tool_names_the_way_opencode_lists_them`); the proxy unit test `pump_host_to_daemon_names_the_tools_the_way_opencode_lists_them`; `crates/codegraph-cli/tests/proxy_e2e.rs` `an_opencode_client_reads_the_same_handshake_through_the_proxy_as_direct` |
+
+The rewrite covers every name in `schemas::TOOL_NAMES`, as upstream's covers
+every tool it defines. Upstream picks the text by the name the `initialize`
+gave; the Rust handler also reads the name a 2026-07-28 request gives in its
+`_meta`, so a client of that revision gets the same text from
+`server/discover`, which carries the instructions there, and from `tools/list`.
+The proxied `tools/list` the daemon answers is picked by the `initialize` the
+proxy primed the daemon's session with, which is the host's own.
+
+### 2026-12-09 — `f4c4dae9` (#3095) PORTED: `initialize` gives hosts the server's title and icon; the icon is this repository's mark
+
+The v1.6.4 audit recorded `f4c4dae9` (row 146) as `PORT`, in
+[`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md): every
+`initialize` answer's `serverInfo` had only `name` and `version`, on the
+direct path, the hand-rolled server and the daemon proxy alike. This change
+ports the title and the embedded icon; the audit row stays as recorded. It is
+on the branch and unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `f4c4dae9` `serverInfo` title and one embedded SVG icon | **PORT** | `SERVER_INFO` (`src/mcp/session.ts` @ `f4c4dae9`): `title: 'CodeGraph'`, `icons: [{ src: 'data:image/svg+xml;base64,…', mimeType: 'image/svg+xml' }]`, no `sizes` (`@modelcontextprotocol/sdk` 1.18 typed it as a string), no `_meta.icons` and no icon on any tool; the daemon proxy answers with the same object; `__tests__/mcp-initialize.test.ts`, `__tests__/mcp-daemon.test.ts` | `server_info` (`crates/codegraph-mcp/src/server_info.rs`), which the rmcp handler's `get_info` and `initialize_result` both use; the hand-rolled server and the daemon proxy (`initialize_result_for`) answer with `initialize_result`. The SVG is a string constant, encoded once with `base64` 0.23, the version rmcp already uses (Cargo.lock gains no package) | `initialize` answers gain `serverInfo.title` and `serverInfo.icons`; `name`, `version`, `capabilities` and `instructions` unchanged; MCP golden `initialize.json` re-captured ([`equivalence.md`](../equivalence.md#v0580-regeneration-log)); no graph or schema change ([`mcp.md`](../mcp.md)) | `crates/codegraph-mcp/tests/golden_mcp.rs` (`initialize_matches_golden`) and `rmcp_parity.rs` (the initialize fixture) assert the title, the single icon and its keys `mimeType` and `src`; the `server.rs` unit tests `initialize_icon_is_svg_shapes_with_nothing_to_run_or_fetch` and `initialize_icon_is_the_site_logo_without_its_comment`; `crates/codegraph-cli/tests/rmcp_serve_direct.rs` requires the direct server's `serverInfo` to equal the proxy's; `proxy_e2e.rs` and the proxy unit test compare the proxy's answer with `initialize_result` |
+| `f4c4dae9` the icon's image | **KEEP-RUST** | upstream's icon is its website's favicon (`site/public/favicon.svg`) on a light tile: three lines and three circles | the viewer's BrandMark (`ui/src/components/BrandMark.svelte`) as `docs/site/public/codegraph-logo.svg` serves it, without its comment: an outlined node, a filled node and the edge between them on a navy tile | the image differs from upstream's; the fields and their shape are the same | `initialize_icon_is_the_site_logo_without_its_comment` keeps the constant equal to the website's file |
+
+The icon is KEEP-RUST because CodeGraph Rust is a separate product with its
+own mark: its website and its viewer already show the BrandMark, and a host
+that draws the server's icon should show that mark, not the upstream site's.
+The unit test ports upstream's "nothing but shapes" check to this mark: only
+`svg`, `rect` and `path` elements, and no `href`, `url(`, `<script`, `style` or
+`on…` attribute. Which hosts show the title and the icon comes from upstream's
+commit message (Codex keeps both for its app, opencode reads the title, and
+Claude Code connects with them and keeps showing the configured name); it was
+not checked here.
+
+### 2026-12-09 — `v0.57.1` RELEASED: the 2026-12-05 to 2026-12-09 changes shipped
+
+Release-please PR [#406](https://github.com/sunerpy/codegraph-rust/pull/406)
+merged as `fb9767842f13217884245af42b09e2d376dde580` at 2026-12-09T12:15:17Z
+UTC, and tag `v0.57.1` was cut at that exact commit.
+
+- The merge has the tree of the PR's head `8f3f50e8`, `a422756d…`.
+- Release-please rebuilt the PR on `7e6c0e89` (#431), the last change before
+  the release commit. The bot's CI run
+  [`48267169590`](https://github.com/sunerpy/codegraph-rust/actions/runs/48267169590)
+  was re-run for the owner and passed on attempt 2. The PR was approved for
+  the code owner and squash-merged at its head.
+- Since `v0.57.0` the range holds the fixes #405, #407, #409, #411, #412,
+  #413, #415, #417, #418, #419, #421, #422, #423, #424, #425, #426, #427, #428
+  and #431, the dependency fix #416, the performance changes #408, #410 and
+  #414, the test changes #404, #429 and #430 and the release record #403, each
+  merged as one squash commit.
+- What the 2026-12-05 to 2026-12-09 entries below record as on the branch and
+  unreleased shipped here.
+
+Release workflow run
+[`48299683128`](https://github.com/sunerpy/codegraph-rust/actions/runs/48299683128)
+passed all twelve jobs on its first attempt.
+
+- The push of the release commit triggered it. Its CI gate passed over main CI
+  run
+  [`48299683130`](https://github.com/sunerpy/codegraph-rust/actions/runs/48299683130),
+  whose required `CI Success` passed.
+- The release was published at 2026-12-09T12:48:49Z UTC.
+- The official `codegraph-0.57.1-x86_64-unknown-linux-musl.tar.gz` digest is
+  `ebb691cfabb290fedc1e5fdd6021236060cfc08ab139990e8bd70208584b0ba8`. Its
+  `codegraph` binary hashes to
+  `25dbd3d417e413a211b322bfb9cc555ced03034c5ec95b4b4ee0a2a2866aa1b0`, and the
+  release's `SHA256SUMS` to
+  `260f46e95645d1614e4baeadefa798cda70a52cbe369ac6a2c445952e0595ac1`.
+
+Black-box acceptance of the downloaded release, one script with 40 checks, all
+passing:
+
+- **Artifacts.** The release is not a draft or a prerelease, and its assets
+  are the six archives and `SHA256SUMS`. `SHA256SUMS` and `gh attestation
+  verify` passed for all six archives; every attestation names attempt 1 of
+  run `48299683128` and the tag commit. The binary reports `codegraph 0.57.1`,
+  and its `.comment` section names rustc 1.98.0. The old release the checks
+  compare with is the official `v0.57.0` musl binary, whose digest the
+  2026-12-04 release entry records.
+- **Upgrade.** An index the official `v0.57.0` built reads as current and
+  bound, and `status` and `search` write nothing. A `sync` of it re-indexes and
+  publishes nothing, its state slot keeping its bytes, mtime and binding, and
+  the result equals a fresh `init` (schema, extraction stamp and canonical
+  graph). `v0.57.0` reads the indexes this release wrote as current and writes
+  nothing. A cold daemon-mode MCP session serves a `v0.57.0` index as it is,
+  and its daemon publishes nothing and rebuilds nothing.
+- **This release's changes.** On a project of 2,400 files, the default tree
+  answer of `codegraph_files` is not an error and ends with the truncation
+  note, from a direct session and from the hand-rolled server, whose session
+  lives on (#405). A linked `~/.codex/AGENTS.md` and `config.toml` stay links
+  and the files they lead to get the section and the table, and a project
+  install refuses a project `AGENTS.md` linked out of the project, leaving the
+  file it leads to unchanged (#409). An `AGENTS.md` whose first line is a stray
+  start marker keeps the user's notes byte for byte, and the Hermes install
+  writes no `platform_toolsets`, drops an older `- mcp-codegraph` and keeps the
+  user's own codegraph entry (#407). A project `skill uninstall` leaves a
+  `SKILL.md` that links out of the project, or that is a FIFO, in place and
+  reports it skipped (#431). `install.sh` without `CODEGRAPH_VERSION` verified
+  the download, installed into `CODEGRAPH_INSTALL_DIR` and left the user's own
+  `codegraph` alone (#423); its curl log shows that it took the tag from the
+  releases/latest redirect without asking the API. The prompt hook injects
+  nothing for a `yes` behind a `<system-reminder>` and still answers a question
+  behind one, and while another process holds the index lock it exits 0
+  silently within 2 s (#413).
+  While another process holds the lock, `status` says `State:   syncing` and
+  `status --json` names the writer `"sync"`, and `status --json` exits 0 in a
+  folder whose name ends with byte 0xFF (#415). A `codegraph.db` of mode 000
+  makes `search` exit 1 naming SQLite's code and what to check, the MCP answer
+  adds `Retry the call once`, and mode 644 recovers (#418). In a direct session
+  with a log file in the project root written every 100 ms, a source edit is
+  still synced within 5 s (#417). A committed folder of mode 0644 makes
+  `status --json` report its file modified, and the project is clean again at
+  0755 (#419). Deprioritize rules of 90 nested `{a,b` braces and of 94,000
+  nested `{a,` braces leave `search` exiting 0 with a warning, and
+  `serve --mcp` answers `codegraph_status` and keeps running (#412). A saved
+  trail is mode 0600, also after a second save replaces it, and `/api/source`
+  answers a mode-000 file the index names with 200 and `showing: none` (#428).
+  The suite does not check #408, #410, #411, #414, #416, #422, #424, #425,
+  #426 and #427, which CI tests cover (#424's Windows case on Windows CI), the
+  Windows-only #421, which Windows CI covers, or the test changes #404, #429
+  and #430.
+- **Kept.** The JSON of `search`, `callers`, `callees` and `impact` on a small
+  project, and of `export` on it and on the TypeScript corpus, keeps every
+  field `v0.57.0` gives and adds none, and no process the run started was left
+  running.
+
+### 2026-12-09 — A project uninstall deletes an agent file only where it would read it
+
+Not an upstream port: a fix to the project fence that the 2026-12-06 entry
+below added with `0abae119`; that entry stays as recorded. A project
+uninstall or `skill uninstall` deleted the skill's `SKILL.md` and its
+`.codegraph-skill.json` marker, and a project install or uninstall Kiro's old
+steering file, without reading them. A link there was checked only at the
+folder that holds it, and a file of another type only for its place, so a
+link out of the project or into git metadata, a FIFO and a socket there were
+deleted. `delete_file` now checks a deletion as a read is checked, on the path
+itself and where a link leads (`check_within_project`, then `check_readable`):
+such a file is left in place and reported `Skipped (left unchanged)` with the
+note a read gives for it, and the command exits 0. A regular file in the
+project is still deleted, and so is a link to one, itself; a global uninstall
+deletes as before. Colby deletes Kiro's steering file unread at both
+locations and has no skill command; the difference is listed under
+[Installer in `KNOWN_DIFFS.md`](KNOWN_DIFFS.md#installer). There is no graph
+or schema change. It is on the branch and unreleased.
+
+The tests are in `crates/codegraph-cli/tests/installer.rs`
+(`a_local_deletion_leaves_a_project_file_that_links_out_of_the_project_or_into_git_metadata`,
+`a_local_deletion_still_deletes_a_project_file_and_a_link_to_a_file_in_the_project_itself`
+and, on Unix,
+`a_local_deletion_leaves_a_project_file_that_is_or_leads_to_a_fifo_a_socket_or_a_device`;
+`a_project_file_that_leads_to_a_fifo_is_left_unread_and_unchanged` now checks
+the skill's link on uninstall too) and in the `shared.rs` unit tests
+`a_fenced_project_keeps_every_change_inside_it`,
+`a_fenced_link_into_a_folder_not_made_yet_is_judged_by_where_it_would_lead`
+and `a_fenced_project_reads_only_regular_files_and_says_why`.
+
+### 2026-12-09 — the temp-file mode of `a565f215` PORTED: a saved trail is readable by its owner only
+
+The 2026-12-04 entry below ported `a565f215`'s trail format and temp name and
+left one difference: upstream creates the trail's temp file with mode `0600`,
+and the Rust viewer gave it the default permissions. This change ports the
+mode; the 2026-12-04 entry stays as recorded. It is on the branch and
+unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `a565f215` trail temp file mode | **PORT** | `writeStoredTrail` (`src/ui-server/api/trail-store.ts` @ `461a5d87`) writes the temp file with `{ flag: 'wx', mode: 0o600 }`, then `renameSync` | `create_temp_file` (`crates/codegraph-ui/src/api/trails.rs`) sets `OpenOptionsExt::mode(0o600)` on Unix; Windows unchanged | a new trail and one a save replaces are `0600` on Unix; the index files beside them keep the default permissions; no graph or schema change ([`ui.md`](../ui.md#what-it-reads-and-what-it-writes)) | `crates/codegraph-ui/tests/trails.rs` (Unix `a_saved_trail_is_readable_by_its_owner_only`) |
+
+The same branch changes four viewer behaviours that no upstream commit
+changes, so the viewer now differs from upstream there
+([`ui.md`](../ui.md#differences-from-upstream)). `/api/source` answers a file
+the index names but cannot read with `showing: "none"` and a reason, where
+upstream answers `internal`. A path whose real location cannot be resolved for
+a reason other than its absence is refused saying its place could not be
+checked, where upstream's `validatePathWithinRoot` calls it outside the
+project; both refuse it. Saves and deletes in one viewer take a lock, so saves
+that arrive together and choose the same new id no longer keep only the last;
+upstream's save takes none. The trail bar's toast follows the save answer's
+`replaced`, which matters only for the Rust rule that a save replaces a trail
+of its name past the 200 the list reads.
+
+### 2026-12-08 — `760e31f2` (#2939) PORTED: both installers read the latest release from the releases/latest redirect before the API
+
+The v1.6.4 audit recorded `760e31f2` (row 80) as `PARTIAL`, in
+[`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md): a pinned
+`CODEGRAPH_VERSION` already got its `v` and asked nothing in both installers,
+but neither read the `github.com/<repo>/releases/latest` redirect, so with the
+API answering 403 `install.ps1` stopped with the raw `(403) Forbidden` and
+`install.sh` with `could not resolve latest release`. Upstream's commit changes
+only `install.ps1`; its `install.sh` got the redirect in the earlier #336. This
+change ports the redirect to both scripts; the audit row stays as recorded. It
+is on the branch and unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `760e31f2` redirect first, API fallback, friendly error | **PORT** (to `install.sh` too; the redirect is read rather than followed, except by busybox wget, and the tag is checked, KEEP-RUST, below) | `Resolve-CodeGraphVersion` between `# >>> Resolve-CodeGraphVersion` markers (`install.ps1`): a HEAD with `System.Net.HttpWebRequest` and `AllowAutoRedirect` off, the tag from `Location` by `/releases/tag/([^/?#]+)`, the API inside `try`/`catch`, a `throw` naming `CODEGRAPH_VERSION` when both fail; `__tests__/install-ps1-version.test.ts`; upstream `install.sh` (#336) follows the redirect with `curl -fsSLI -w '%{url_effective}'` | `Resolve-CodeGraphVersion` between the same markers (`scripts/install.ps1`); `redirect_of` (`curl -sSI -w '%{redirect_url}'`, GNU wget `-S --spider --max-redirect=0 --tries=1`, or busybox wget `-S --spider -T 15` when `wget --help` does not list `--max-redirect`) and `is_release_tag` (`scripts/install.sh`); the redirect request times out after 15 s | installer output only; downloads and the `SHA256SUMS` check unchanged; no graph or schema change ([README](../../README.md#verified-release-installer)) | `scripts/tests/install-latest.test.sh` (curl, GNU wget and busybox wget stand-ins, run by `make script-tests`); `scripts/tests/install-ps1-latest.test.ps1` (a loopback stand-in; pwsh and Windows PowerShell 5.1) |
+| `760e31f2` a pinned version gets its `v` | **ALREADY-HAVE** | `if ($version -notmatch '^v') { $version = "v$version" }` (`install.ps1`) | both installers strip a leading `v` from `CODEGRAPH_VERSION` and download from `.../releases/download/v<version>/` | — | the `pinned_*` cases of both tests |
+
+Differences remain. The installers read the tag from the 302's `Location`,
+where upstream's `install.sh` follows the redirect to the tag page. busybox
+wget, which has no `--max-redirect`, prints that `Location` and then follows
+the redirect once, one more request (a GET of the tag page) than curl or GNU
+wget makes. A tag read from the network is used only if it matches
+`^v?MAJOR.MINOR.PATCH` with an optional `-` or `+` suffix of
+`[0-9A-Za-z.-]`; anything else counts as no answer, so a malformed redirect tag
+falls back to the API and a malformed API tag stops the install with the hint.
+Upstream uses any tag, URL-unescaped. The PowerShell resolver returns the
+version without its `v`, as the asset name needs, and uses a pinned
+`CODEGRAPH_VERSION` as before, where upstream also trims it.
+`codegraph self-update` still asks only the API, as before: its GitHub backend
+already sends `GITHUB_TOKEN` or `GH_TOKEN` and, on failure, says how to
+authenticate.
 
 ### 2026-12-07 — `63ca5681` (#2796) PORTED: an index SQLite cannot open names SQLite's code and what to check
 

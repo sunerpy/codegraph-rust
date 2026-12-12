@@ -1026,23 +1026,21 @@ pub fn remove_file_unless_linked(path: &Path, emptied: &str) -> io::Result<()> {
 }
 
 /// Delete `path`, `Ok` when nothing is there. A link is deleted itself,
-/// never what it leads to. During a local install a file whose real location
-/// is outside the project is not deleted ([`ProjectWrites`]).
+/// never what it leads to. During a local install a file is deleted only
+/// where it would be read ([`check_readable`]): a link that leads out of the
+/// project or into git metadata, whether or not what it leads to is there,
+/// and a file that is or leads to a FIFO, a socket or a device, is left in
+/// place with the note a read gives for it ([`ProjectWrites`]).
 pub fn delete_file(path: &Path) -> io::Result<()> {
-    let entry = match fs::symlink_metadata(path) {
-        Ok(entry) => entry,
+    match fs::symlink_metadata(path) {
+        Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
-    };
-    // A link is an entry in its folder; anything else is the file itself.
-    let changed = if entry.file_type().is_symlink() {
-        path.parent()
-    } else {
-        Some(path)
-    };
-    if let Some(changed) = changed {
-        check_within_project(changed, None)?;
     }
+    // Where a link leads decides, as for a read, and for one that leads
+    // nowhere yet, where it would lead.
+    check_within_project(path, None)?;
+    check_readable(path)?;
     match fs::remove_file(path) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(io::Error::new(
             error.kind(),
@@ -4833,7 +4831,8 @@ name = "important-user-tool"
         );
 
         // A link to a file in the project is written through, the link is
-        // kept, and a link itself may be deleted whatever it leads to.
+        // kept, and such a link may be deleted itself, which leaves its file.
+        // A link out of the project is not deleted, as it is not read.
         atomic_write_file(&project.join("CLAUDE.md"), "inside\n").unwrap();
         assert_eq!(
             fs::read_to_string(project.join("docs/CLAUDE.md")).unwrap(),
@@ -4841,9 +4840,23 @@ name = "important-user-tool"
         );
         assert!(is_link(&project.join("CLAUDE.md")));
         atomic_write_file(&project.join(".codex/config.toml"), "[x]\n").unwrap();
-        delete_file(&project.join("stale.md")).unwrap();
-        assert!(!is_link(&project.join("stale.md")));
+        let note = refused(delete_file(&project.join("stale.md")));
+        assert!(
+            note.contains(&format!(
+                "{} leads through a link to {}, outside the project",
+                project.join("stale.md").display(),
+                outside.join("notes.md").display()
+            )),
+            "{note}"
+        );
+        assert!(is_link(&project.join("stale.md")));
         assert!(outside.join("notes.md").exists());
+        delete_file(&project.join("CLAUDE.md")).unwrap();
+        assert!(!is_link(&project.join("CLAUDE.md")));
+        assert_eq!(
+            fs::read_to_string(project.join("docs/CLAUDE.md")).unwrap(),
+            "inside\n"
+        );
     }
 
     #[cfg(unix)]
@@ -4912,6 +4925,15 @@ name = "important-user-tool"
             )),
             "{note}"
         );
+        // Nor is either link deleted, as where it would lead decides.
+        for (link, why) in [
+            ("AGENTS.md", ", outside the project"),
+            ("GEMINI.md", ", which is git metadata"),
+        ] {
+            let note = refused(delete_file(&project.join(link)), link);
+            assert!(note.contains(why), "{link}: {note}");
+            assert!(is_link(&project.join(link)), "{link}");
+        }
         // Through `alias` it would lead into the project, so the write fails
         // as one through a link into a folder that is not there, and the note
         // names the real place.
@@ -5365,7 +5387,14 @@ name = "important-user-tool"
                 &path,
                 &format!("{shown}: remove_three_level_key_jsonc"),
             );
+            // Nor is it deleted, the socket or the link to it.
+            left_unread(
+                delete_file(&path).map(|()| FileAction::Removed),
+                &path,
+                &format!("{shown}: delete_file"),
+            );
         }
+        assert!(is_link(&project.join("settings.json")));
         // A folder is left to the read, which fails at once.
         fs::create_dir_all(project.join("docs")).unwrap();
         symlink("docs", &project.join("AGENTS.md"));

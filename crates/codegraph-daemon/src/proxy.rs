@@ -28,10 +28,23 @@
 //! A PPID watchdog (colby proxy.ts) forces the proxy to exit if the MCP
 //! host dies without closing stdin (SIGKILL on POSIX). The proxy does NOT send a
 //! client-hello yet.
+//!
+//! A daemon that goes away while the host still talks to the session (it
+//! drained because another install replaced it or it gave up the writer slot,
+//! its sweep closed the session, or it exited) ends the session: each request
+//! the daemon took and never answered gets the JSON-RPC error `-32603`
+//! ([`DAEMON_LOST_MESSAGE`]), stderr says why ([`DAEMON_LOST_NOTICE`]), and the
+//! process exits with status 1, so the host starts a session that attaches
+//! again. No server of this process saw the host's `initialize`, which the
+//! proxy answered, so none may take over the rest of the host's input. Only a
+//! failure before the proxy reads the host's first message leaves the caller
+//! free to serve the host itself. Colby serves such a session on in an
+//! in-process engine instead (`onDaemonLost`, `src/mcp/proxy.ts`, #662); see
+//! "MCP sessions" in `docs/upstream-sync/KNOWN_DIFFS.md`.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -59,6 +72,93 @@ const PPID_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// daemon still surfaces as that caller's failure rather than being absorbed
 /// here.
 const REPLY_DRAIN_BUDGET: Duration = Duration::from_secs(20);
+
+/// How long a session that lost its daemon waits, after it answered what the
+/// daemon owed, for the host -> daemon pump to finish a line it holds (see
+/// [`ReplyLedger::begin_line`]). The pump answers such a line itself, and the
+/// complete lines it already read; a pump parked on a host read holds
+/// nothing, so the wait is then zero.
+const HOLD_BUDGET: Duration = Duration::from_secs(2);
+
+/// The capacity of the host -> daemon pump's own read buffer: no smaller than
+/// any buffer between it and the host's pipe. std buffers stdin in
+/// `STDIN_BUF_SIZE`, 8 KiB on Unix and 12 KiB on Windows, and `main.rs` wraps
+/// stdin in an 8 KiB `BufReader`. A `BufReader` that holds nothing hands a
+/// read at least its capacity straight to the reader under it, so every
+/// complete line the session takes from the pipe lands in the pump's buffer,
+/// where a lost daemon's ending can answer it. Only what a reader under it
+/// already held when the pump began (lines an adopted session's handshake
+/// loop read ahead) reaches the pump's buffer on a later read.
+const HOST_READ_CAPACITY: usize = 64 * 1024;
+
+/// The stderr line, after `[CodeGraph MCP] `, of a proxied session that ends
+/// because its daemon connection closed while the host still talked to it.
+pub const DAEMON_LOST_NOTICE: &str = "The connection to this project's CodeGraph daemon closed \
+     while this session was attached to it; the session ends with status 1. Restart the MCP \
+     server to attach again.";
+
+/// The message of the JSON-RPC error (`-32603`) that answers each request a
+/// proxied session forwarded and its lost daemon never answered.
+pub const DAEMON_LOST_MESSAGE: &str = "The connection to the CodeGraph daemon closed before this \
+     request was answered; the session ends. Restart the MCP server to attach again.";
+
+/// The exit status of a proxied session that lost its daemon: a failure, as
+/// any other `cli_main` error, and unlike a host that closed stdin (0).
+const DAEMON_LOST_EXIT: i32 = 1;
+
+/// Context of every error [`run_proxy`] returns after it began reading the
+/// host's input. By then the session answered the host itself (its
+/// `initialize` at least), so the caller must not serve the rest of that input
+/// from another server; see [`proxy_session_failed`].
+#[derive(Debug)]
+pub struct ProxySessionFailed;
+
+impl std::fmt::Display for ProxySessionFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the proxied MCP session failed after it began forwarding the host's messages")
+    }
+}
+
+/// Whether `error`, returned by [`run_proxy`], came after the session began
+/// reading the host's input ([`ProxySessionFailed`]) rather than from the
+/// attach.
+#[must_use]
+pub fn proxy_session_failed(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<ProxySessionFailed>().is_some()
+}
+
+/// Context of a failed forward from the host -> daemon pump: the daemon end
+/// of the connection is gone.
+#[derive(Debug)]
+struct DaemonWriteFailed;
+
+impl std::fmt::Display for DaemonWriteFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("forwarding a host message to the daemon failed")
+    }
+}
+
+fn daemon_write_failed(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<DaemonWriteFailed>().is_some()
+}
+
+/// The host -> daemon pump found the ledger closed by a lost daemon's ending,
+/// which answered what the daemon owed ([`LineSlot::Closed`],
+/// [`LineEnd::Closed`]): it answered the line it took, if that one found the
+/// ledger closed, and every complete line it had already read, itself, and
+/// forwarded none of them. The ending exits the process.
+#[derive(Debug)]
+struct AnsweredForLostDaemon;
+
+impl std::fmt::Display for AnsweredForLostDaemon {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the daemon connection closed; the host's requests were answered with an error")
+    }
+}
+
+fn answered_for_lost_daemon(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<AnsweredForLostDaemon>().is_some()
+}
 
 /// Outcome of a proxy attempt.
 #[derive(Debug, PartialEq, Eq)]
@@ -185,6 +285,19 @@ pub fn verify_daemon_hello(
 /// the daemon connection and exits the process with status 0, because nothing
 /// can interrupt the read on `host_in`. Call it only from the process that
 /// serves the host.
+///
+/// Nor does it return when the daemon connection closes, or a forward to the
+/// daemon fails, while the host still talks to the session: each request the
+/// daemon took and did not answer gets the JSON-RPC error `-32603`
+/// ([`DAEMON_LOST_MESSAGE`]), stderr says why ([`DAEMON_LOST_NOTICE`]), and the
+/// process exits with status 1. A test that runs this function in its own
+/// process must therefore let the proxy read all of `host_in` before its daemon
+/// closes the connection, or the test process exits.
+///
+/// An error it returns once it began reading `host_in` carries
+/// [`ProxySessionFailed`] (see [`proxy_session_failed`]): the session already
+/// answered the host, so the caller must not serve the host from another
+/// server. Only an error without it is a failed attach.
 pub fn run_proxy<R: BufRead, W: Write + Send + 'static>(
     socket_path: &Path,
     project_identity: &str,
@@ -231,6 +344,10 @@ pub fn run_proxy<R: BufRead, W: Write + Send + 'static>(
     // Shared shutdown flag flipped by the watchdog on host death and polled
     // per-line by the up pump. Its byte-for-byte pump semantics are unchanged.
     let shutdown = Arc::new(AtomicBool::new(false));
+    // Whether the host side finished first (a daemon connection that ends
+    // after that is the normal teardown) or an ending took the session (a lost
+    // daemon, or a host that stopped reading). See `SessionEnd`.
+    let session_end = Arc::new(SessionEnd::default());
     // What the host is still OWED: every forwarded request id, retired only once
     // its reply has been written to the host. This is the platform-independent
     // teardown condition — see `ReplyLedger`.
@@ -257,10 +374,17 @@ pub fn run_proxy<R: BufRead, W: Write + Send + 'static>(
     let down_ledger = Arc::clone(&ledger);
     let down_shutdown = Arc::clone(&shutdown);
     let down_stream = stream.clone();
+    let down_session_end = Arc::clone(&session_end);
     let down = thread::spawn(move || {
         let result = pump_daemon_to_host(socket_reader, &down_out, &down_suppressed, &down_ledger);
         if result.as_ref().is_err_and(host_stopped_reading) {
-            end_after_host_stopped_reading(&down_shutdown, &down_stream);
+            end_after_host_stopped_reading(&down_shutdown, &down_session_end, &down_stream);
+        }
+        // The daemon end closed (EOF or a failed read). Unless the host side
+        // finished first, the daemon went away while the host still talks to
+        // this session: that ending does not return.
+        if result.is_ok() {
+            end_after_daemon_lost(&down_out, &down_ledger, &down_shutdown, &down_session_end);
         }
         // The daemon stream ended: nothing further can ever arrive, so whatever is
         // still outstanding will never be answered. Settle the ledger so a
@@ -273,8 +397,30 @@ pub fn run_proxy<R: BufRead, W: Write + Send + 'static>(
     // forward the rest. Runs to completion on host_in EOF.
     let up_result =
         pump_host_to_daemon(host_in, send, &host_out, &shutdown, &suppressed_id, &ledger);
-    if up_result.as_ref().is_err_and(host_stopped_reading) {
-        end_after_host_stopped_reading(&shutdown, &stream);
+    match &up_result {
+        Err(error) if host_stopped_reading(error) => {
+            end_after_host_stopped_reading(&shutdown, &session_end, &stream)
+        }
+        // A lost daemon's ending runs on the down pump's thread and exits.
+        Err(error) if answered_for_lost_daemon(error) => park_until_exit(),
+        Err(error) if daemon_write_failed(error) => {
+            // The daemon end is gone. The down pump first delivers what the
+            // daemon wrote before it went, then meets the end and ends the
+            // session; the budget bounds a pump that never meets it.
+            let _ = ledger.wait_until_settled(REPLY_DRAIN_BUDGET);
+            // Returns only once the host side is done, which only this
+            // thread marks; the teardown below would then run.
+            end_after_daemon_lost(&host_out, &ledger, &shutdown, &session_end);
+        }
+        // The host side is done (stdin EOF, a failed read, the watchdog, or
+        // another error), and before the half-close, so the daemon closing
+        // its end next is the normal teardown. An ending that already took
+        // the session exits the process instead.
+        _ => {
+            if !session_end.host_done() {
+                park_until_exit()
+            }
+        }
     }
 
     // Host side is done, but the daemon may still owe replies to requests we
@@ -304,12 +450,79 @@ pub fn run_proxy<R: BufRead, W: Write + Send + 'static>(
         let _ = down.join();
     }
 
-    up_result?;
-    anyhow::ensure!(
-        settled,
-        "daemon did not answer every forwarded request within {REPLY_DRAIN_BUDGET:?}"
-    );
+    up_result.context(ProxySessionFailed)?;
+    if !settled {
+        return Err(anyhow::anyhow!(
+            "daemon did not answer every forwarded request within {REPLY_DRAIN_BUDGET:?}"
+        )
+        .context(ProxySessionFailed));
+    }
     Ok(ProxyOutcome::Proxied)
+}
+
+/// How a proxied session ends, decided once: the host side finishes first
+/// (stdin EOF, the watchdog, or another up-pump error), and the daemon
+/// closing its end after that is the normal teardown; or an ending takes the
+/// session first, because the daemon went away while the host still talked
+/// to it, or the host stopped reading. One atomic holds both facts, the
+/// host-done mark and the ending's claim, so the two threads that can decide
+/// cannot both win: a normal teardown never races a lost daemon's exit.
+#[derive(Default)]
+struct SessionEnd(AtomicU8);
+
+/// [`SessionEnd`]: neither side decided yet.
+const SESSION_RUNNING: u8 = 0;
+/// [`SessionEnd`]: the host side finished first.
+const SESSION_HOST_DONE: u8 = 1;
+/// [`SessionEnd`]: an ending took the session; it exits the process.
+const SESSION_ENDING: u8 = 2;
+
+/// Who an ending's claim on a [`SessionEnd`] found.
+#[derive(Debug, PartialEq, Eq)]
+enum EndingClaim {
+    /// Nobody: this ending runs.
+    Won,
+    /// The host side finished first: the normal teardown runs.
+    HostDone,
+    /// Another ending runs.
+    Taken,
+}
+
+impl SessionEnd {
+    /// Mark the host side done. `false` when an ending took the session
+    /// first: the caller must leave the process to it.
+    fn host_done(&self) -> bool {
+        match self.0.compare_exchange(
+            SESSION_RUNNING,
+            SESSION_HOST_DONE,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => true,
+            Err(phase) => phase == SESSION_HOST_DONE,
+        }
+    }
+
+    /// Claim the session for a lost daemon's ending, unless the host side
+    /// finished first or another ending runs.
+    fn claim_for_daemon_loss(&self) -> EndingClaim {
+        match self.0.compare_exchange(
+            SESSION_RUNNING,
+            SESSION_ENDING,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => EndingClaim::Won,
+            Err(SESSION_HOST_DONE) => EndingClaim::HostDone,
+            Err(_) => EndingClaim::Taken,
+        }
+    }
+
+    /// Claim the session for a host that stopped reading, whichever side is
+    /// done: `false` when another ending runs.
+    fn claim_for_host_stopped_reading(&self) -> bool {
+        self.0.swap(SESSION_ENDING, Ordering::SeqCst) != SESSION_ENDING
+    }
 }
 
 /// Whether [`half_close_write`] actually makes the daemon's session reader see
@@ -339,25 +552,199 @@ const HALF_CLOSE_EOFS_DAEMON: bool = false;
 /// answer has been delivered. [`abandon`](Self::abandon) settles it when the
 /// daemon stream ends (nothing more can arrive), and notifications — which have
 /// no id and are never answered — are never recorded.
+///
+/// When the daemon goes away while the host still talks to the session, the
+/// ledger also decides who answers each request with an error, exactly once.
+/// The up pump enters every host line through [`begin_line`](Self::begin_line)
+/// and lets it go through [`end_or_keep_line`](Self::end_or_keep_line), which
+/// keeps it held while the pump's buffer holds another complete line;
+/// [`close_for_daemon_loss`](Self::close_for_daemon_loss) takes what is owed
+/// and closes the ledger under the same lock. A request entered before the
+/// close is in what it takes, and the ending answers it; a line entered after
+/// it finds the ledger closed, and the up pump answers it instead, as it
+/// answers each complete line it already read once it finds the ledger closed
+/// with a line held. The ending waits for the up pump to let go of what it
+/// holds.
 #[derive(Default)]
 struct ReplyLedger {
     state: Mutex<LedgerState>,
+    /// Signalled when the ledger settles, and when the up pump leaves a line.
     settled: Condvar,
+    /// Where a test holds the up pump ([`PausePoint`]).
+    #[cfg(test)]
+    pauses: Mutex<Vec<Pause>>,
+    /// Every [`LineSlot`] `begin_line` returned, in order.
+    #[cfg(test)]
+    slots: Mutex<Vec<LineSlot>>,
 }
 
 #[derive(Default)]
 struct LedgerState {
     outstanding: Vec<Value>,
     abandoned: bool,
+    /// A lost daemon's ending took what was owed: nothing is recorded any
+    /// more.
+    closed: bool,
+    /// The up pump holds a host line: from `begin_line` until it lets the
+    /// line go (`end_or_keep_line` returning `Left`, or `end_line` on the
+    /// closed and error paths). A `Kept` line stays held into the next
+    /// `begin_line`.
+    holding: bool,
+}
+
+/// What [`ReplyLedger::begin_line`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineSlot {
+    /// The ledger is open: forward the line as usual. Its id, if given, is
+    /// owed.
+    Open,
+    /// A lost daemon's ending already took what was owed: forward nothing,
+    /// and answer the line, and every complete line already read, here.
+    Closed,
+}
+
+/// What [`ReplyLedger::end_or_keep_line`] did with the line the up pump
+/// handled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineEnd {
+    /// Let it go: the pump holds no line until it takes the next.
+    Left,
+    /// Kept it held: the pump's buffer holds another complete line, the next
+    /// it takes, so an ending that closes the ledger meanwhile waits for it.
+    Kept,
+    /// Kept it held because a lost daemon's ending closed the ledger: answer
+    /// every complete line already read here, then let it go.
+    Closed,
 }
 
 impl ReplyLedger {
-    fn record(&self, id: Value) {
+    /// The up pump took a host line. Mark it held and, unless the ledger is
+    /// closed, record `owed` (the id of a request the daemon is to answer).
+    /// Once the line is handled, the pump calls
+    /// [`end_or_keep_line`](Self::end_or_keep_line): `Left` lets it go,
+    /// `Kept` holds it into the next `begin_line`, and the closed and error
+    /// paths let it go through [`end_line`](Self::end_line).
+    fn begin_line(&self, owed: Option<Value>) -> LineSlot {
+        #[cfg(test)]
+        self.pause_at(PausePoint::BeforeBeginLine);
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.outstanding.push(id);
+        state.holding = true;
+        let slot = if state.closed {
+            LineSlot::Closed
+        } else {
+            if let Some(id) = owed {
+                state.outstanding.push(id);
+            }
+            LineSlot::Open
+        };
+        #[cfg(test)]
+        self.slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(slot);
+        slot
+    }
+
+    /// The up pump let go of the line it took with
+    /// [`begin_line`](Self::begin_line).
+    fn end_line(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.holding = false;
+        self.settled.notify_all();
+    }
+
+    /// The up pump handled the line it took with
+    /// [`begin_line`](Self::begin_line) and goes for the next. It keeps
+    /// holding when a lost daemon's ending closed the ledger
+    /// ([`LineEnd::Closed`]: it answers the lines it already read, then
+    /// [`end_line`](Self::end_line)), and when its buffer holds another
+    /// complete line (`more_buffered`, [`LineEnd::Kept`]); otherwise it lets
+    /// go ([`LineEnd::Left`]).
+    fn end_or_keep_line(&self, more_buffered: bool) -> LineEnd {
+        #[cfg(test)]
+        self.pause_at(PausePoint::BeforeEndLine);
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.closed {
+            return LineEnd::Closed;
+        }
+        if more_buffered {
+            return LineEnd::Kept;
+        }
+        state.holding = false;
+        self.settled.notify_all();
+        LineEnd::Left
+    }
+
+    /// A forward to the daemon failed while the up pump holds the line.
+    /// Unless a lost daemon's ending already closed the ledger, record
+    /// `buffered`, the requests the pump read behind that line, as owed, so
+    /// the ending answers them ([`LineSlot::Open`]); [`LineSlot::Closed`]
+    /// leaves them to the pump.
+    fn owe_unless_closed(&self, buffered: &[Value]) -> LineSlot {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.closed {
+            return LineSlot::Closed;
+        }
+        state.outstanding.extend_from_slice(buffered);
+        LineSlot::Open
+    }
+
+    /// A lost daemon's ending: close the ledger and take every id still owed,
+    /// which settles it. A line the up pump takes from now on finds it
+    /// [`LineSlot::Closed`].
+    fn close_for_daemon_loss(&self) -> Vec<Value> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.closed = true;
+        state.abandoned = true;
+        self.settled.notify_all();
+        std::mem::take(&mut state.outstanding)
+    }
+
+    /// Whether a lost daemon's ending closed the ledger.
+    fn is_closed(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .closed
+    }
+
+    /// Park until the up pump holds no line, bounded by `budget`. `true`
+    /// means it holds none.
+    fn wait_until_released(&self, budget: Duration) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (state, _) = self
+            .settled
+            .wait_timeout_while(state, budget, |state| state.holding)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        !state.holding
+    }
+
+    /// Record `id` as owed, as the up pump does for a forwarded request.
+    #[cfg(test)]
+    fn record(&self, id: Value) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .outstanding
+            .push(id);
     }
 
     fn retire(&self, id: &Value) {
@@ -400,6 +787,76 @@ impl ReplyLedger {
     }
 }
 
+/// Where a test can hold the up pump: once it took a line, before
+/// [`ReplyLedger::begin_line`] locks the ledger, and once it handled the line,
+/// before [`ReplyLedger::end_or_keep_line`] does.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PausePoint {
+    BeforeBeginLine,
+    BeforeEndLine,
+}
+
+/// One hold a test set with [`ReplyLedger::pause_once`].
+#[cfg(test)]
+struct Pause {
+    at: PausePoint,
+    arrived: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+impl ReplyLedger {
+    /// Hold the up pump the next time it reaches `at`. The first receiver
+    /// gets a message once it is held there; sending on (or dropping) the
+    /// sender lets it go on.
+    fn pause_once(
+        &self,
+        at: PausePoint,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (arrived, arrival) = std::sync::mpsc::channel();
+        let (release_tx, release) = std::sync::mpsc::channel();
+        self.pauses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(Pause {
+                at,
+                arrived,
+                release,
+            });
+        (arrival, release_tx)
+    }
+
+    fn pause_at(&self, at: PausePoint) {
+        let pause = {
+            let mut pauses = self
+                .pauses
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(index) = pauses.iter().position(|pause| pause.at == at) else {
+                return;
+            };
+            pauses.remove(index)
+        };
+        let _ = pause.arrived.send(());
+        let _ = pause.release.recv();
+    }
+
+    fn holding(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .holding
+    }
+
+    fn slots(&self) -> Vec<LineSlot> {
+        self.slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
 /// Half-close the WRITE direction of the daemon socket (`shutdown(SHUT_WR)`),
 /// leaving the read direction open to drain the daemon's final reply. This is
 /// the EOF signal the daemon's blocking line-reader needs; dropping the writer's
@@ -420,36 +877,105 @@ fn half_close_write(_stream: &Shared<Stream>) {}
 /// `initialize`-lifecycle `tools/list`, locally, and forward everything else.
 /// On `initialize`, ALSO forward it to prime the daemon engine and record its
 /// id so the daemon reply is suppressed.
+///
+/// Every line goes through `ledger`'s [`begin_line`](ReplyLedger::begin_line),
+/// and the pump lets it go ([`end_or_keep_line`](ReplyLedger::end_or_keep_line))
+/// only before a read its buffer cannot serve with a complete line. Once a lost
+/// daemon's ending closed the ledger, the pump forwards nothing more: it
+/// answers the line it took, if that one found the ledger closed, and each
+/// complete line it already read, with the `-32603` error, and returns
+/// [`AnsweredForLostDaemon`]. A failed forward is [`DaemonWriteFailed`]; the
+/// requests already read behind it are then owed as well, or answered here
+/// when the ledger is already closed.
 fn pump_host_to_daemon<R, S, W>(
     host_in: R,
-    mut daemon_send: S,
+    daemon_send: S,
     host_out: &Arc<Mutex<W>>,
     shutdown: &Arc<AtomicBool>,
     suppressed_id: &Arc<Mutex<Option<Value>>>,
     ledger: &Arc<ReplyLedger>,
 ) -> Result<()>
 where
-    R: BufRead,
+    R: Read,
     S: Write,
     W: Write,
 {
+    // Its own buffer, so the lines already read are in view when a lost
+    // daemon's ending closes the ledger (see `HOST_READ_CAPACITY`).
+    let mut host_in = BufReader::with_capacity(HOST_READ_CAPACITY, host_in);
+    let mut held = HeldLine::new(ledger);
+    let result = pump_host_lines(
+        &mut host_in,
+        daemon_send,
+        &mut held,
+        host_out,
+        shutdown,
+        suppressed_id,
+    );
+    if result.as_ref().is_err_and(daemon_write_failed) {
+        // Still holding the line whose forward failed: the requests already
+        // read behind it go where it went, to the ending's snapshot, or, once
+        // the ending closed the ledger, to an answer from here.
+        let buffered = buffered_request_ids(host_in.buffer());
+        if ledger.owe_unless_closed(&buffered) == LineSlot::Closed {
+            answer_unforwarded_requests(host_out, &buffered, shutdown);
+        }
+    }
+    held.leave();
+    result
+}
+
+/// The loop of [`pump_host_to_daemon`]. Returns with the line it took last
+/// still `held`.
+fn pump_host_lines<R, S, W>(
+    host_in: &mut BufReader<R>,
+    mut daemon_send: S,
+    held: &mut HeldLine<'_>,
+    host_out: &Arc<Mutex<W>>,
+    shutdown: &AtomicBool,
+    suppressed_id: &Arc<Mutex<Option<Value>>>,
+) -> Result<()>
+where
+    R: Read,
+    S: Write,
+    W: Write,
+{
+    let mut raw = String::new();
     // Which lifecycle the host runs: an `initialize` handshake, or the
     // 2026-07-28 one that opens with `server/discover` instead.
     let mut initialized = false;
     let mut discovered = false;
-    for line in host_in.lines() {
+    // The host's `clientInfo.name` from its `initialize`: it picks the text the
+    // local answers give, as it does on the direct server.
+    let mut client_name: Option<String> = None;
+    loop {
+        // Let the last line go before a read that can block. While the buffer
+        // holds another complete line the pump keeps holding, so a lost
+        // daemon's ending that closes the ledger meanwhile waits for that line
+        // too; and once one closed it, the lines already read are answered
+        // here.
+        if held.is_held() {
+            let more = host_in.buffer().contains(&b'\n');
+            if held.end_or_keep(more) == LineEnd::Closed {
+                let buffered = buffered_request_ids(host_in.buffer());
+                answer_unforwarded_requests(host_out, &buffered, shutdown);
+                return Err(anyhow::Error::msg(AnsweredForLostDaemon));
+            }
+        }
+        raw.clear();
+        match host_in.read_line(&mut raw) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
         if shutdown.load(Ordering::SeqCst) {
             break;
         }
-        let line = match line {
-            Ok(l) => l,
-            Err(_) => break,
-        };
+        let line = without_line_ending(&raw);
         if line.trim().is_empty() {
             continue;
         }
 
-        let parsed: Option<Value> = serde_json::from_str(&line).ok();
+        let parsed: Option<Value> = serde_json::from_str(line).ok();
         let method = parsed
             .as_ref()
             .and_then(|v| v.get("method"))
@@ -466,26 +992,50 @@ where
                 .as_ref()
                 .is_some_and(codegraph_mcp::request_declares_protocol_version);
 
+        // Only a REQUEST (one carrying an `id`) that the daemon is to answer
+        // owes the host a reply: not the `initialize` and `tools/list`
+        // answered here, and not a notification, which has no id.
+        let owed = match method {
+            Some("initialize") => None,
+            Some("tools/list") if local_tools_list => None,
+            _ => id.clone(),
+        };
+        if held.begin(owed) == LineSlot::Closed {
+            let unforwarded: Vec<Value> = request_id(line)
+                .into_iter()
+                .chain(buffered_request_ids(host_in.buffer()))
+                .collect();
+            answer_unforwarded_requests(host_out, &unforwarded, shutdown);
+            return Err(anyhow::Error::msg(AnsweredForLostDaemon));
+        }
+
         match method {
             Some("initialize") => {
                 initialized = true;
                 // Answer locally, then forward to prime the daemon and suppress
                 // its reply to this id.
+                let params = parsed.as_ref().and_then(|request| request.get("params"));
+                client_name = params
+                    .and_then(|params| params.get("clientInfo"))
+                    .and_then(|client| client.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
                 if let Some(id) = id.clone() {
-                    let requested = parsed
-                        .as_ref()
-                        .and_then(|request| request.get("params"))
+                    let requested = params
                         .and_then(|params| params.get("protocolVersion"))
                         .and_then(Value::as_str);
                     write_host_line(
                         host_out,
-                        &reply(&id, codegraph_mcp::initialize_result_for(requested)),
+                        &reply(
+                            &id,
+                            codegraph_mcp::initialize_result_for(requested, client_name.as_deref()),
+                        ),
                     )?;
                     *suppressed_id
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(id);
                 }
-                forward_to_daemon(&mut daemon_send, &line)?;
+                forward_to_daemon(&mut daemon_send, line).context(DaemonWriteFailed)?;
             }
             Some("tools/list") if local_tools_list => {
                 // Answer locally; do NOT forward (the daemon would re-answer it).
@@ -499,9 +1049,14 @@ where
                 // dynamic `list_tools` would return the SAME full surface. The two
                 // paths therefore do not diverge; the static call is retained
                 // deliberately (reviewer-signed-off) rather than by omission.
+                // An OpenCode client reads the descriptions naming the tools
+                // the way OpenCode lists them, as the direct server answers it.
                 if let Some(id) = id {
                     let tools = json!({
-                        "tools": codegraph_mcp::schemas::visible_tool_definitions()
+                        "tools": codegraph_mcp::opencode::tools_for_client(
+                            codegraph_mcp::schemas::visible_tool_definitions(),
+                            client_name.as_deref(),
+                        )
                     });
                     write_host_line(host_out, &reply(&id, tools))?;
                 }
@@ -509,20 +1064,104 @@ where
             _ => {
                 // Everything else (tools/call, ping, notifications, a 2026-07-28
                 // `server/discover` and `tools/list`, ...) is forwarded verbatim
-                // to the daemon. Only a REQUEST (one carrying an `id`) is ever
-                // answered, so only that owes the host a reply; a notification
-                // has no id and is deliberately not recorded.
+                // to the daemon; `begin_line` recorded its id, if any, as owed.
                 if method == Some("server/discover") {
                     discovered = true;
                 }
-                if let Some(id) = id {
-                    ledger.record(id);
-                }
-                forward_to_daemon(&mut daemon_send, &line)?;
+                forward_to_daemon(&mut daemon_send, line).context(DaemonWriteFailed)?;
             }
         }
     }
     Ok(())
+}
+
+/// `line` without its `\n` or `\r\n`, as [`BufRead::lines`] yields it.
+fn without_line_ending(line: &str) -> &str {
+    let line = line.strip_suffix('\n').unwrap_or(line);
+    line.strip_suffix('\r').unwrap_or(line)
+}
+
+/// The line the up pump holds in its ledger, from
+/// [`ReplyLedger::begin_line`] until it lets it go; dropping it lets the line
+/// go on every way out of the pump, an error included.
+struct HeldLine<'a> {
+    ledger: &'a ReplyLedger,
+    held: bool,
+}
+
+impl<'a> HeldLine<'a> {
+    fn new(ledger: &'a ReplyLedger) -> Self {
+        Self {
+            ledger,
+            held: false,
+        }
+    }
+
+    fn is_held(&self) -> bool {
+        self.held
+    }
+
+    /// Take a line ([`ReplyLedger::begin_line`]).
+    fn begin(&mut self, owed: Option<Value>) -> LineSlot {
+        self.held = true;
+        self.ledger.begin_line(owed)
+    }
+
+    /// Let the handled line go, or keep holding
+    /// ([`ReplyLedger::end_or_keep_line`]).
+    fn end_or_keep(&mut self, more_buffered: bool) -> LineEnd {
+        let end = self.ledger.end_or_keep_line(more_buffered);
+        if end == LineEnd::Left {
+            self.held = false;
+        }
+        end
+    }
+
+    /// Let the line go ([`ReplyLedger::end_line`]), if one is held.
+    fn leave(&mut self) {
+        if std::mem::take(&mut self.held) {
+            self.ledger.end_line();
+        }
+    }
+}
+
+impl Drop for HeldLine<'_> {
+    fn drop(&mut self) {
+        self.leave();
+    }
+}
+
+/// The id of `line` when it is a request: a JSON object with a `method` and
+/// an `id`.
+fn request_id(line: &str) -> Option<Value> {
+    let request = serde_json::from_str::<Value>(line).ok()?;
+    request.get("method")?;
+    request.get("id").cloned()
+}
+
+/// The ids of the requests ([`request_id`]) among the complete lines in
+/// `buffered`: read from the host, not handled yet.
+fn buffered_request_ids(buffered: &[u8]) -> Vec<Value> {
+    buffered
+        .split_inclusive(|&byte| byte == b'\n')
+        .filter(|chunk| chunk.ends_with(b"\n"))
+        .filter_map(|chunk| std::str::from_utf8(chunk).ok())
+        .filter_map(|line| request_id(without_line_ending(line)))
+        .collect()
+}
+
+/// Answer each request in `ids`, which the up pump read once the daemon was
+/// gone and never forwarded, with the `-32603` error
+/// ([`write_daemon_lost_replies`]).
+fn answer_unforwarded_requests<W: Write>(
+    host_out: &Mutex<W>,
+    ids: &[Value],
+    host_gone: &AtomicBool,
+) {
+    let mut out = host_out
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    write_daemon_lost_replies(&mut *out, ids, host_gone);
 }
 
 /// daemon -> host: forward each daemon line to the host, dropping the response
@@ -569,11 +1208,24 @@ where
             }
         }
 
-        write_host_line(host_out, &line)?;
-        // Retire AFTER the host write: the teardown may proceed the instant the
-        // ledger settles, so the reply must already be in the host's hands.
-        if let Some(id) = delivered_id {
-            ledger.retire(&id);
+        // Retire AFTER the host write, while the host's writer is still held:
+        // the teardown may proceed the instant the ledger settles, so the reply
+        // must already be in the host's hands, and a lost daemon's ending,
+        // which takes the writer before what is owed, answers only what never
+        // reached the host. Once that ending closed the ledger nothing more is
+        // delivered, so no reply follows its error for the same request.
+        let delivered = write_host_line_then(
+            host_out,
+            &line,
+            || !ledger.is_closed(),
+            || {
+                if let Some(id) = &delivered_id {
+                    ledger.retire(id);
+                }
+            },
+        )?;
+        if !delivered {
+            break;
         }
     }
     Ok(())
@@ -588,18 +1240,35 @@ fn reply(id: &Value, result: Value) -> String {
 /// that fails because nothing reads the host's end any more is a
 /// [`HostStoppedReading`] error.
 fn write_host_line<W: Write>(host_out: &Arc<Mutex<W>>, line: &str) -> Result<()> {
+    write_host_line_then(host_out, line, || true, || {}).map(|_| ())
+}
+
+/// [`write_host_line`] with the host's writer held around it: `deliverable`
+/// decides under that lock whether the line goes out at all, and `delivered`
+/// runs once it is in the host's hands. Returns whether it was written.
+fn write_host_line_then<W: Write>(
+    host_out: &Arc<Mutex<W>>,
+    line: &str,
+    deliverable: impl FnOnce() -> bool,
+    delivered: impl FnOnce(),
+) -> Result<bool> {
     let mut out = host_out
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !deliverable() {
+        return Ok(false);
+    }
     writeln!(out, "{line}")
         .and_then(|()| out.flush())
         .map_err(|error| {
             if codegraph_mcp::output_reader_gone(&error) {
                 anyhow::Error::new(HostStoppedReading(error))
             } else {
-                error.into()
+                anyhow::Error::from(error)
             }
-        })
+        })?;
+    delivered();
+    Ok(true)
 }
 
 /// A write to the host failed because nothing reads the host's end of the
@@ -634,11 +1303,109 @@ fn host_stopped_reading(error: &anyhow::Error) -> bool {
 /// sessions serve on), and end the process with status 0, as a host closing
 /// stdin ends it: only a `serve --mcp` process runs the proxy, for its one
 /// session.
-fn end_after_host_stopped_reading(shutdown: &AtomicBool, stream: &Shared<Stream>) -> ! {
+/// When a lost daemon's ending already runs, it ends the process instead.
+fn end_after_host_stopped_reading(
+    shutdown: &AtomicBool,
+    session_end: &SessionEnd,
+    stream: &Shared<Stream>,
+) -> ! {
+    if !session_end.claim_for_host_stopped_reading() {
+        park_until_exit()
+    }
     shutdown.store(true, Ordering::SeqCst);
     half_close_write(stream);
     tracing::info!("the MCP host stopped reading this session's output; the session ends");
     std::process::exit(0)
+}
+
+/// End the session once its daemon connection closed, or a forward to it
+/// failed, while the host still talks to it. The daemon can answer nothing
+/// more, and no server of this process saw the host's `initialize`, so the
+/// session cannot go on: answer what the daemon owed
+/// ([`answer_after_daemon_lost`]), say why on stderr, and exit with status 1
+/// so the host starts a session that attaches again.
+///
+/// Returns only when the host side finished first: the daemon closing its end
+/// is then the normal teardown. Parks when another ending runs.
+fn end_after_daemon_lost<W: Write>(
+    host_out: &Mutex<W>,
+    ledger: &ReplyLedger,
+    host_gone: &AtomicBool,
+    session_end: &SessionEnd,
+) {
+    match session_end.claim_for_daemon_loss() {
+        EndingClaim::Won => {}
+        EndingClaim::HostDone => return,
+        EndingClaim::Taken => park_until_exit(),
+    }
+    answer_after_daemon_lost(host_out, ledger, host_gone);
+    // stdout carries JSON-RPC only; MCP hosts log stderr. `writeln!` rather
+    // than `eprintln!`, which panics on a broken stderr and would keep the
+    // process from exiting.
+    let _ = writeln!(std::io::stderr(), "[CodeGraph MCP] {DAEMON_LOST_NOTICE}");
+    std::process::exit(DAEMON_LOST_EXIT)
+}
+
+/// What a lost daemon's ending does before it exits. Take the host's writer,
+/// close the ledger and take what the daemon owed
+/// ([`ReplyLedger::close_for_daemon_loss`]), and answer each of those requests
+/// with the `-32603` error, unless the watchdog found the host gone
+/// (`host_gone`); a failed write stops the answers. Then let the writer go and
+/// wait, at most [`HOLD_BUDGET`], until the up pump holds no line: a line it
+/// took after the close, and each complete line it already read when it
+/// found the ledger closed, is its own to answer.
+fn answer_after_daemon_lost<W: Write>(
+    host_out: &Mutex<W>,
+    ledger: &ReplyLedger,
+    host_gone: &AtomicBool,
+) {
+    {
+        let mut out = host_out
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let owed = ledger.close_for_daemon_loss();
+        write_daemon_lost_replies(&mut *out, &owed, host_gone);
+    }
+    ledger.wait_until_released(HOLD_BUDGET);
+}
+
+/// The JSON-RPC error line for request `id`, which the lost daemon never
+/// answered.
+fn daemon_lost_reply(id: &Value) -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": codegraph_mcp::protocol::error_codes::INTERNAL_ERROR,
+            "message": DAEMON_LOST_MESSAGE,
+        },
+    })
+    .to_string()
+}
+
+/// Write [`daemon_lost_reply`] for `id` to the host and flush.
+fn write_daemon_lost_reply<W: Write>(out: &mut W, id: &Value) -> std::io::Result<()> {
+    writeln!(out, "{}", daemon_lost_reply(id))?;
+    out.flush()
+}
+
+/// Answer each request in `ids` ([`write_daemon_lost_reply`]), unless the
+/// watchdog found the host gone (`host_gone`); a failed write stops the
+/// answers.
+fn write_daemon_lost_replies<W: Write>(out: &mut W, ids: &[Value], host_gone: &AtomicBool) {
+    for id in ids {
+        if host_gone.load(Ordering::SeqCst) || write_daemon_lost_reply(out, id).is_err() {
+            return;
+        }
+    }
+}
+
+/// Park the calling thread for good: an ending on another thread exits the
+/// process.
+fn park_until_exit() -> ! {
+    loop {
+        thread::park();
+    }
 }
 
 /// Forward one host line to the daemon socket with newline framing + flush.
@@ -831,6 +1598,28 @@ mod tests {
         assert!(
             start.elapsed() < Duration::from_millis(500),
             "a pre-signaled wait must not park"
+        );
+    }
+
+    /// The host pid a Windows session announces is 0 (`current_ppid` has no
+    /// parent pid to report there), and it names no host. The watchdog must
+    /// leave the pumps running past its first supervision checks rather than
+    /// take pid 0 for a host that exited and drop the next request.
+    #[test]
+    fn a_watchdog_given_host_pid_zero_leaves_the_pumps_running() {
+        let wake = Arc::new(Shutdown::new());
+        let flag = Arc::new(AtomicBool::new(false));
+        let watchdog = spawn_ppid_watchdog(Some(0), Arc::clone(&wake), Arc::clone(&flag));
+        // Three poll intervals. The defect fires on the first check, so a
+        // longer wait only makes a failure more certain; a wait too short to
+        // reach a check could only pass falsely.
+        thread::sleep(PPID_POLL_INTERVAL * 3);
+        let tripped = flag.load(Ordering::SeqCst);
+        wake.signal();
+        drop(watchdog);
+        assert!(
+            !tripped,
+            "the watchdog took host pid 0 for a host that exited and stopped the pumps"
         );
     }
 
@@ -1246,6 +2035,65 @@ mod tests {
         }
     }
 
+    /// An OpenCode client lists our tools as `codegraph_codegraph_<tool>`, and
+    /// the `initialize` and `tools/list` answered here name them that way, as
+    /// the direct server does; each tool keeps its name. The `initialize` the
+    /// daemon is primed with is the host's own, so the daemon's session knows
+    /// the client too.
+    #[test]
+    fn pump_host_to_daemon_names_the_tools_the_way_opencode_lists_them() {
+        let opencode_initialize = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                       "clientInfo": {"name": "OpenCode", "version": "1.4.0"}}});
+        let (to_host, to_daemon, _) = pump(&[
+            opencode_initialize.clone(),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        ]);
+        let instructions = to_host[0]["result"]["instructions"]
+            .as_str()
+            .expect("instructions");
+        assert!(
+            instructions.contains("codegraph_codegraph_explore"),
+            "{instructions}"
+        );
+        assert!(
+            !instructions.contains(" `codegraph_explore`"),
+            "{instructions}"
+        );
+        assert!(
+            instructions.contains("the tool names below begin with `codegraph_codegraph_`"),
+            "{instructions}"
+        );
+        let plain = codegraph_mcp::schemas::visible_tool_definitions();
+        let tools = to_host[1]["result"]["tools"].as_array().expect("tools");
+        let names = |tools: &[Value]| -> Vec<Value> {
+            tools.iter().map(|tool| tool["name"].clone()).collect()
+        };
+        assert_eq!(names(tools), names(plain.as_array().unwrap()));
+        let search = tools
+            .iter()
+            .find(|tool| tool["name"] == "codegraph_search")
+            .expect("search is listed");
+        assert!(
+            search["description"]
+                .as_str()
+                .unwrap()
+                .contains("codegraph_codegraph_explore"),
+            "{search}"
+        );
+        assert_eq!(to_daemon[0], opencode_initialize, "forwarded as sent");
+        assert_eq!(
+            to_host[0]["result"],
+            codegraph_mcp::initialize_result_for(Some("2025-06-18"), Some("OpenCode")),
+            "the answer the direct server gives the same request"
+        );
+        assert_eq!(
+            to_host[1]["result"]["tools"],
+            codegraph_mcp::opencode::tools_for_client(plain, Some("OpenCode"))
+        );
+    }
+
     #[test]
     fn pump_host_to_daemon_stops_when_shutdown_flagged() {
         let host_in = std::io::Cursor::new(
@@ -1508,5 +2356,707 @@ mod tests {
             &Arc::new(ReplyLedger::default()),
         );
         assert!(result.is_err_and(|error| host_stopped_reading(&error)));
+    }
+
+    fn tool_call(id: i64) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": "codegraph_search", "arguments": { "query": "x" } }
+        })
+    }
+
+    /// The JSON lines written to an in-memory host.
+    fn host_lines(host_out: &Mutex<Vec<u8>>) -> Vec<Value> {
+        String::from_utf8(host_out.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    /// The `-32603` answer to `id`, parsed.
+    fn daemon_lost_error(id: Value) -> Value {
+        serde_json::from_str(&daemon_lost_reply(&id)).unwrap()
+    }
+
+    /// An in-memory daemon end the up pump can own on its own thread while
+    /// the test reads what reached it.
+    #[derive(Clone, Default)]
+    struct SharedSink(Arc<Mutex<Vec<u8>>>);
+
+    impl SharedSink {
+        fn ids(&self) -> Vec<Value> {
+            host_lines(&self.0)
+                .into_iter()
+                .map(|line| line["id"].clone())
+                .collect()
+        }
+    }
+
+    impl Write for SharedSink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The up pump over `input` on its own thread, writing to `host_out` and
+    /// `daemon`, with `ledger`.
+    fn spawn_pump(
+        input: String,
+        daemon: SharedSink,
+        host_out: &Arc<Mutex<Vec<u8>>>,
+        ledger: &Arc<ReplyLedger>,
+    ) -> thread::JoinHandle<Result<()>> {
+        let host_out = Arc::clone(host_out);
+        let ledger = Arc::clone(ledger);
+        thread::spawn(move || {
+            pump_host_to_daemon(
+                std::io::Cursor::new(input.into_bytes()),
+                daemon,
+                &host_out,
+                &Arc::new(AtomicBool::new(false)),
+                &Arc::new(Mutex::new(None)),
+                &ledger,
+            )
+        })
+    }
+
+    const HELD_WITHIN: Duration = Duration::from_secs(10);
+
+    /// A lost daemon's ending ([`answer_after_daemon_lost`]) on its own
+    /// thread. The receiver gets what the host had when it returned, which in
+    /// a session is the moment the process exits.
+    fn spawn_ending(
+        host_out: &Arc<Mutex<Vec<u8>>>,
+        ledger: &Arc<ReplyLedger>,
+    ) -> (
+        thread::JoinHandle<()>,
+        std::sync::mpsc::Receiver<Vec<Value>>,
+    ) {
+        let (at_return_tx, at_return) = std::sync::mpsc::channel();
+        let host_out = Arc::clone(host_out);
+        let ledger = Arc::clone(ledger);
+        let ending = thread::spawn(move || {
+            answer_after_daemon_lost(&host_out, &ledger, &AtomicBool::new(false));
+            let _ = at_return_tx.send(host_lines(&host_out));
+        });
+        (ending, at_return)
+    }
+
+    /// Wait, at most [`HELD_WITHIN`], until a lost daemon's ending closed
+    /// `ledger`.
+    fn wait_until_closed(ledger: &ReplyLedger) {
+        let deadline = Instant::now() + HELD_WITHIN;
+        while !ledger.is_closed() {
+            assert!(
+                Instant::now() < deadline,
+                "the ending never closed the ledger"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// A forward the daemon end refused leaves its request owed, so the
+    /// session can answer it, and is told apart from a failed host write.
+    #[test]
+    fn pump_host_to_daemon_owes_a_request_whose_forward_failed() {
+        let input = format!("{}\n", tool_call(7));
+        let ledger = Arc::new(ReplyLedger::default());
+        let result = pump_host_to_daemon(
+            std::io::Cursor::new(input.into_bytes()),
+            FailingWriter(std::io::ErrorKind::BrokenPipe),
+            &Arc::new(Mutex::new(Vec::<u8>::new())),
+            &Arc::new(AtomicBool::new(false)),
+            &Arc::new(Mutex::new(None)),
+            &ledger,
+        );
+        let error = result.expect_err("the forward failed");
+        assert!(
+            daemon_write_failed(&error) && !host_stopped_reading(&error),
+            "{error:#}"
+        );
+        assert!(!ledger.holding(), "the pump left the line it held");
+        assert_eq!(ledger.close_for_daemon_loss(), vec![json!(7)]);
+    }
+
+    /// Each request still owed gets one `-32603` once the daemon is gone; one
+    /// already answered gets none, and nothing is owed twice.
+    #[test]
+    fn every_request_still_owed_gets_one_daemon_lost_error() {
+        let ledger = ReplyLedger::default();
+        ledger.record(json!(2));
+        ledger.record(json!("call-3"));
+        ledger.record(json!(4));
+        ledger.retire(&json!(4));
+        let host_out = Mutex::new(Vec::<u8>::new());
+        answer_after_daemon_lost(&host_out, &ledger, &AtomicBool::new(false));
+        assert_eq!(
+            host_lines(&host_out),
+            vec![
+                daemon_lost_error(json!(2)),
+                daemon_lost_error(json!("call-3"))
+            ]
+        );
+        assert_eq!(
+            host_lines(&host_out)[0],
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "error": { "code": -32603, "message": DAEMON_LOST_MESSAGE },
+            })
+        );
+        assert!(ledger.close_for_daemon_loss().is_empty());
+        assert!(ledger.wait_until_settled(Duration::ZERO));
+
+        // A host the watchdog found gone gets no answers.
+        let ledger = ReplyLedger::default();
+        ledger.record(json!(5));
+        let host_out = Mutex::new(Vec::<u8>::new());
+        answer_after_daemon_lost(&host_out, &ledger, &AtomicBool::new(true));
+        assert!(host_lines(&host_out).is_empty());
+        assert!(ledger.wait_until_settled(Duration::ZERO));
+    }
+
+    /// A reply the host got before the daemon went is no longer owed.
+    #[test]
+    fn a_reply_delivered_before_the_daemon_went_is_not_owed() {
+        let ledger = Arc::new(ReplyLedger::default());
+        ledger.record(json!(2));
+        ledger.record(json!(3));
+        let daemon_recv =
+            std::io::Cursor::new(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}\n".to_vec());
+        pump_daemon_to_host(
+            daemon_recv,
+            &Arc::new(Mutex::new(Vec::<u8>::new())),
+            &Arc::new(Mutex::new(None)),
+            &ledger,
+        )
+        .expect("drains to EOF");
+        assert_eq!(ledger.close_for_daemon_loss(), vec![json!(3)]);
+    }
+
+    /// Once a lost daemon's ending answered what was owed, the down pump
+    /// delivers nothing more, so no reply follows that error.
+    #[test]
+    fn nothing_reaches_the_host_from_the_daemon_after_the_daemon_loss_answers() {
+        let ledger = Arc::new(ReplyLedger::default());
+        ledger.record(json!(2));
+        let host_out = Arc::new(Mutex::new(Vec::<u8>::new()));
+        answer_after_daemon_lost(&host_out, &ledger, &AtomicBool::new(false));
+        let daemon_recv =
+            std::io::Cursor::new(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}\n".to_vec());
+        pump_daemon_to_host(daemon_recv, &host_out, &Arc::new(Mutex::new(None)), &ledger)
+            .expect("stops without an error");
+        assert_eq!(host_lines(&host_out), vec![daemon_lost_error(json!(2))]);
+    }
+
+    /// A request the up pump took after the ending took what was owed finds
+    /// the ledger closed: the up pump answers it, once, and forwards nothing.
+    #[test]
+    fn a_request_read_after_the_daemon_loss_snapshot_is_answered_by_the_host_pump() {
+        let ledger = Arc::new(ReplyLedger::default());
+        let (arrived, release) = ledger.pause_once(PausePoint::BeforeBeginLine);
+        let host_out = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let daemon = SharedSink::default();
+        let pump = spawn_pump(
+            format!("{}\n", tool_call(5)),
+            daemon.clone(),
+            &host_out,
+            &ledger,
+        );
+        arrived
+            .recv_timeout(HELD_WITHIN)
+            .expect("the pump took the line");
+        // The ending's snapshot comes before the pump enters the line.
+        answer_after_daemon_lost(&host_out, &ledger, &AtomicBool::new(false));
+        assert!(host_lines(&host_out).is_empty(), "nothing was owed yet");
+        drop(release);
+        let result = pump.join().expect("the pump thread");
+        assert!(
+            result.as_ref().is_err_and(answered_for_lost_daemon),
+            "{result:?}"
+        );
+        assert_eq!(ledger.slots(), vec![LineSlot::Closed]);
+        assert_eq!(host_lines(&host_out), vec![daemon_lost_error(json!(5))]);
+        assert!(daemon.ids().is_empty(), "forwarded: {:?}", daemon.ids());
+        assert!(!ledger.holding());
+    }
+
+    /// The ending waits for a line the up pump holds before it exits, and
+    /// gives up after `HOLD_BUDGET` on one that is never let go.
+    #[test]
+    fn the_daemon_loss_ending_waits_for_a_line_the_host_pump_holds() {
+        let ledger = Arc::new(ReplyLedger::default());
+        let (arrived, release) = ledger.pause_once(PausePoint::BeforeEndLine);
+        let host_out = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let daemon = SharedSink::default();
+        let pump = spawn_pump(
+            format!("{}\n{}\n", tool_call(3), tool_call(4)),
+            daemon.clone(),
+            &host_out,
+            &ledger,
+        );
+        arrived
+            .recv_timeout(HELD_WITHIN)
+            .expect("the pump holds the first line");
+        assert!(ledger.holding());
+        let (ending, done) = spawn_ending(&host_out, &ledger);
+        assert!(
+            done.recv_timeout(Duration::from_millis(300)).is_err(),
+            "the ending did not wait for the line the pump holds"
+        );
+        drop(release);
+        let at_return = done
+            .recv_timeout(HELD_WITHIN)
+            .expect("the ending went on once the pump let the line go");
+        ending.join().unwrap();
+        let result = pump.join().expect("the pump thread");
+        assert!(
+            result.as_ref().is_err_and(answered_for_lost_daemon),
+            "{result:?}"
+        );
+        // Request 3 was owed and the ending answered it; request 4 came after
+        // the close and the pump answered it. Each got one answer, by the time
+        // the ending returned: a session exits then.
+        assert_eq!(
+            at_return,
+            vec![daemon_lost_error(json!(3)), daemon_lost_error(json!(4))],
+            "what the host had when the ending returned"
+        );
+        assert_eq!(
+            host_lines(&host_out),
+            vec![daemon_lost_error(json!(3)), daemon_lost_error(json!(4))]
+        );
+        assert_eq!(daemon.ids(), vec![json!(3)]);
+        // Request 4 was answered from the pump's buffer, as the pump found the
+        // ledger closed with request 3 still held, not as a line of its own.
+        assert_eq!(ledger.slots(), vec![LineSlot::Open]);
+        assert!(!ledger.holding());
+
+        // A line that is never let go holds the ending only for its budget.
+        let ledger = Arc::new(ReplyLedger::default());
+        let (arrived, release) = ledger.pause_once(PausePoint::BeforeEndLine);
+        let host_out = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let pump = spawn_pump(
+            format!("{}\n", tool_call(8)),
+            SharedSink::default(),
+            &host_out,
+            &ledger,
+        );
+        arrived
+            .recv_timeout(HELD_WITHIN)
+            .expect("the pump holds the line");
+        let start = Instant::now();
+        answer_after_daemon_lost(&host_out, &ledger, &AtomicBool::new(false));
+        let waited = start.elapsed();
+        assert!(ledger.holding(), "the line is still held");
+        assert!(
+            waited >= HOLD_BUDGET && waited < HOLD_BUDGET + HELD_WITHIN,
+            "the ending waited {waited:?}"
+        );
+        assert_eq!(host_lines(&host_out), vec![daemon_lost_error(json!(8))]);
+        drop(release);
+        // Let go late, the pump finds the ledger closed and reads no more.
+        let result = pump.join().expect("the pump thread");
+        assert!(
+            result.as_ref().is_err_and(answered_for_lost_daemon),
+            "{result:?}"
+        );
+        assert_eq!(host_lines(&host_out), vec![daemon_lost_error(json!(8))]);
+        assert!(!ledger.holding());
+    }
+
+    /// Complete lines the up pump already read when it finds the ledger
+    /// closed are each answered, a request with one error and a notification
+    /// with none; none is forwarded.
+    #[test]
+    fn buffered_lines_after_the_snapshot_are_each_answered() {
+        let ledger = Arc::new(ReplyLedger::default());
+        let (arrived, release) = ledger.pause_once(PausePoint::BeforeBeginLine);
+        let host_out = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let daemon = SharedSink::default();
+        let notification = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled" });
+        let pump = spawn_pump(
+            format!("{}\n{notification}\r\n{}\n", tool_call(6), tool_call(7)),
+            daemon.clone(),
+            &host_out,
+            &ledger,
+        );
+        arrived
+            .recv_timeout(HELD_WITHIN)
+            .expect("the pump took the first line");
+        answer_after_daemon_lost(&host_out, &ledger, &AtomicBool::new(false));
+        drop(release);
+        let result = pump.join().expect("the pump thread");
+        assert!(
+            result.as_ref().is_err_and(answered_for_lost_daemon),
+            "{result:?}"
+        );
+        assert_eq!(
+            host_lines(&host_out),
+            vec![daemon_lost_error(json!(6)), daemon_lost_error(json!(7))]
+        );
+        assert!(daemon.ids().is_empty(), "forwarded: {:?}", daemon.ids());
+        assert_eq!(ledger.slots(), vec![LineSlot::Closed]);
+        assert!(!ledger.holding());
+    }
+
+    /// The ending closed the ledger while the up pump held request 3, which
+    /// it forwarded; request 4 is already in the pump's buffer. Request 4 is
+    /// answered by the time the ending returns, even with the pump held where
+    /// it would take request 4 as a line of its own.
+    #[test]
+    fn a_line_read_behind_a_held_line_is_answered_before_the_ending_returns() {
+        let ledger = Arc::new(ReplyLedger::default());
+        let (arrived, release) = ledger.pause_once(PausePoint::BeforeEndLine);
+        let host_out = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let daemon = SharedSink::default();
+        let pump = spawn_pump(
+            format!("{}\n{}\n", tool_call(3), tool_call(4)),
+            daemon.clone(),
+            &host_out,
+            &ledger,
+        );
+        arrived
+            .recv_timeout(HELD_WITHIN)
+            .expect("the pump holds request 3");
+        let (_taken, let_go) = ledger.pause_once(PausePoint::BeforeBeginLine);
+        let (ending, at_return) = spawn_ending(&host_out, &ledger);
+        wait_until_closed(&ledger);
+        drop(release);
+        let at_return = at_return
+            .recv_timeout(HELD_WITHIN)
+            .expect("the ending returned");
+        assert_eq!(
+            at_return,
+            vec![daemon_lost_error(json!(3)), daemon_lost_error(json!(4))],
+            "what the host had when the ending returned"
+        );
+        drop(let_go);
+        ending.join().unwrap();
+        let result = pump.join().expect("the pump thread");
+        assert!(
+            result.as_ref().is_err_and(answered_for_lost_daemon),
+            "{result:?}"
+        );
+        assert_eq!(host_lines(&host_out), at_return, "answered once each");
+        assert_eq!(daemon.ids(), vec![json!(3)]);
+        assert!(!ledger.holding());
+    }
+
+    /// The up pump forwarded request 3 and took request 4 from its buffer;
+    /// the ending closes the ledger between the two. Request 4 is answered by
+    /// the time the ending returns: the pump does not let go while its buffer
+    /// holds a complete line.
+    #[test]
+    fn a_line_read_before_the_pump_let_the_last_one_go_is_answered_before_the_ending_returns() {
+        let ledger = Arc::new(ReplyLedger::default());
+        let (arrived, release) = ledger.pause_once(PausePoint::BeforeEndLine);
+        let host_out = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let daemon = SharedSink::default();
+        let pump = spawn_pump(
+            format!("{}\n{}\n", tool_call(3), tool_call(4)),
+            daemon.clone(),
+            &host_out,
+            &ledger,
+        );
+        arrived
+            .recv_timeout(HELD_WITHIN)
+            .expect("the pump holds request 3");
+        let (taken, let_go) = ledger.pause_once(PausePoint::BeforeBeginLine);
+        drop(release);
+        taken
+            .recv_timeout(HELD_WITHIN)
+            .expect("the pump took request 4");
+        let (ending, at_return) = spawn_ending(&host_out, &ledger);
+        wait_until_closed(&ledger);
+        drop(let_go);
+        let at_return = at_return
+            .recv_timeout(HELD_WITHIN)
+            .expect("the ending returned");
+        assert_eq!(
+            at_return,
+            vec![daemon_lost_error(json!(3)), daemon_lost_error(json!(4))],
+            "what the host had when the ending returned"
+        );
+        ending.join().unwrap();
+        let result = pump.join().expect("the pump thread");
+        assert!(
+            result.as_ref().is_err_and(answered_for_lost_daemon),
+            "{result:?}"
+        );
+        assert_eq!(host_lines(&host_out), at_return, "answered once each");
+        assert_eq!(daemon.ids(), vec![json!(3)]);
+        assert_eq!(ledger.slots(), vec![LineSlot::Open, LineSlot::Closed]);
+        assert!(!ledger.holding());
+    }
+
+    /// Requests already in the up pump's buffer when a forward fails stay
+    /// owed, so the ending answers them along with the failed one; a
+    /// notification among them gets nothing.
+    #[test]
+    fn requests_read_behind_a_failed_forward_are_answered_by_the_ending() {
+        let notification = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled" });
+        let input = format!("{}\n{notification}\n{}\n", tool_call(7), tool_call(8));
+        let ledger = Arc::new(ReplyLedger::default());
+        let host_out = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let result = pump_host_to_daemon(
+            std::io::Cursor::new(input.into_bytes()),
+            FailingWriter(std::io::ErrorKind::BrokenPipe),
+            &host_out,
+            &Arc::new(AtomicBool::new(false)),
+            &Arc::new(Mutex::new(None)),
+            &ledger,
+        );
+        let error = result.expect_err("the forward failed");
+        assert!(daemon_write_failed(&error), "{error:#}");
+        assert!(!ledger.holding(), "the pump left the line it held");
+        answer_after_daemon_lost(&host_out, &ledger, &AtomicBool::new(false));
+        assert_eq!(
+            host_lines(&host_out),
+            vec![daemon_lost_error(json!(7)), daemon_lost_error(json!(8))]
+        );
+    }
+
+    /// A daemon end whose first write starts a lost daemon's ending on
+    /// another thread ([`spawn_ending`], its receiver sent on `ending`) and
+    /// fails once that ending closed the ledger.
+    struct ClosingDaemon {
+        ledger: Arc<ReplyLedger>,
+        host_out: Arc<Mutex<Vec<u8>>>,
+        ending: Option<std::sync::mpsc::Sender<std::sync::mpsc::Receiver<Vec<Value>>>>,
+    }
+
+    impl Write for ClosingDaemon {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            if let Some(ending) = self.ending.take() {
+                let (_, at_return) = spawn_ending(&self.host_out, &self.ledger);
+                wait_until_closed(&self.ledger);
+                let _ = ending.send(at_return);
+            }
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+    }
+
+    /// A forward fails after the ending closed the ledger: the ending answers
+    /// the failed request, and the up pump answers the requests already in
+    /// its buffer before the ending returns.
+    #[test]
+    fn requests_read_behind_a_forward_that_failed_after_the_close_are_answered_by_the_host_pump() {
+        let notification = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled" });
+        let input = format!("{}\n{notification}\n{}\n", tool_call(7), tool_call(8));
+        let ledger = Arc::new(ReplyLedger::default());
+        let host_out = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let (ending_tx, ending) = std::sync::mpsc::channel();
+        let daemon = ClosingDaemon {
+            ledger: Arc::clone(&ledger),
+            host_out: Arc::clone(&host_out),
+            ending: Some(ending_tx),
+        };
+        let result = pump_host_to_daemon(
+            std::io::Cursor::new(input.into_bytes()),
+            daemon,
+            &host_out,
+            &Arc::new(AtomicBool::new(false)),
+            &Arc::new(Mutex::new(None)),
+            &ledger,
+        );
+        let error = result.expect_err("the forward failed");
+        assert!(daemon_write_failed(&error), "{error:#}");
+        let at_return = ending
+            .recv_timeout(HELD_WITHIN)
+            .expect("the forward started the ending")
+            .recv_timeout(HELD_WITHIN)
+            .expect("the ending returned");
+        assert_eq!(
+            at_return,
+            vec![daemon_lost_error(json!(7)), daemon_lost_error(json!(8))],
+            "what the host had when the ending returned"
+        );
+        assert_eq!(host_lines(&host_out), at_return, "answered once each");
+        assert!(!ledger.holding());
+    }
+
+    /// A host reader that counts the bytes it handed out.
+    struct CountedReader {
+        bytes: std::io::Cursor<Vec<u8>>,
+        taken: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Read for CountedReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let read = self.bytes.read(buf)?;
+            self.taken.fetch_add(read, Ordering::SeqCst);
+            Ok(read)
+        }
+    }
+
+    /// Each complete line the session took from the host's pipe is answered
+    /// once the daemon is gone, also through Windows' stdin buffer: std
+    /// buffers stdin there in 12 KiB (`STDIN_BUF_SIZE`), and `main.rs` wraps
+    /// it in an 8 KiB `BufReader`. One write of about 20 KB, more than either.
+    #[test]
+    fn every_complete_line_taken_through_a_windows_sized_stdin_buffer_is_answered() {
+        let mut input = String::new();
+        let mut id = 0;
+        while input.len() < 20_000 {
+            id += 1;
+            input.push_str(&format!("{}\n", tool_call(id)));
+        }
+        let bytes = input.into_bytes();
+        let taken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pipe = CountedReader {
+            bytes: std::io::Cursor::new(bytes.clone()),
+            taken: Arc::clone(&taken),
+        };
+        let host_in = BufReader::new(BufReader::with_capacity(12 * 1024, pipe));
+        let ledger = Arc::new(ReplyLedger::default());
+        // The daemon went before the pump read anything.
+        assert!(ledger.close_for_daemon_loss().is_empty());
+        let host_out = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let daemon = SharedSink::default();
+        let result = pump_host_to_daemon(
+            host_in,
+            daemon.clone(),
+            &host_out,
+            &Arc::new(AtomicBool::new(false)),
+            &Arc::new(Mutex::new(None)),
+            &ledger,
+        );
+        assert!(
+            result.as_ref().is_err_and(answered_for_lost_daemon),
+            "{result:?}"
+        );
+        let taken_ids: Vec<Value> = bytes[..taken.load(Ordering::SeqCst)]
+            .split_inclusive(|&byte| byte == b'\n')
+            .filter(|line| line.ends_with(b"\n"))
+            .map(|line| serde_json::from_slice::<Value>(line).unwrap()["id"].clone())
+            .collect();
+        let answered: Vec<Value> = host_lines(&host_out)
+            .into_iter()
+            .map(|line| line["id"].clone())
+            .collect();
+        assert!(taken_ids.len() > 1, "took {} lines", taken_ids.len());
+        assert_eq!(
+            answered,
+            taken_ids,
+            "answered {} of the {} complete lines taken from the pipe",
+            answered.len(),
+            taken_ids.len()
+        );
+        assert!(daemon.ids().is_empty(), "forwarded: {:?}", daemon.ids());
+    }
+
+    /// The host side finishing first makes a later daemon EOF the normal
+    /// teardown; an ending that took the session first keeps it.
+    #[test]
+    fn the_session_end_is_decided_once() {
+        let host_first = SessionEnd::default();
+        assert!(host_first.host_done());
+        assert_eq!(host_first.claim_for_daemon_loss(), EndingClaim::HostDone);
+        assert!(host_first.claim_for_host_stopped_reading());
+        assert_eq!(host_first.claim_for_daemon_loss(), EndingClaim::Taken);
+
+        let daemon_first = SessionEnd::default();
+        assert_eq!(daemon_first.claim_for_daemon_loss(), EndingClaim::Won);
+        assert!(!daemon_first.host_done());
+        assert!(!daemon_first.claim_for_host_stopped_reading());
+        assert_eq!(daemon_first.claim_for_daemon_loss(), EndingClaim::Taken);
+    }
+
+    /// A failure after the session began reading the host is marked, so the
+    /// caller does not serve that host again; a failed attach is not.
+    #[cfg(unix)]
+    #[test]
+    fn an_error_after_the_session_began_forwarding_is_not_a_failed_attach() {
+        use crate::transport::{Rendezvous, bind};
+        use interprocess::local_socket::traits::{Listener as _, Stream as _};
+        use std::io::Write as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "cg-proxy-began-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket_path = dir.join("daemon.sock");
+        let listener = bind(&Rendezvous::from_socket_path(&socket_path)).expect("bind listener");
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+        let daemon = thread::spawn(move || {
+            let _ = ready_tx.send(());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                match listener.accept() {
+                    Ok(mut stream) => {
+                        // On macOS an accepted socket inherits the listener's
+                        // O_NONBLOCK, so the read below would end at once with
+                        // WouldBlock and close the connection before the proxy's
+                        // client hello. Read it blocking, as on Linux.
+                        stream
+                            .set_nonblocking(false)
+                            .expect("a blocking accepted stream");
+                        let hello = json!({
+                            "codegraph": env!("CARGO_PKG_VERSION"),
+                            "protocol": EXPECTED_PROTOCOL,
+                            "projectIdentity": "this-project",
+                        });
+                        let _ = writeln!(stream, "{hello}");
+                        let _ = stream.flush();
+                        // Read to the proxy's half-close, then close.
+                        for line in BufReader::new(&mut stream).lines() {
+                            if line.is_err() {
+                                break;
+                            }
+                        }
+                        return;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => return,
+                }
+            }
+        });
+        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // The host's writer refuses the local `initialize` answer, which is
+        // not a host that stopped reading.
+        let host_in =
+            std::io::Cursor::new(format!("{}\n", initialize(1, "2025-06-18")).into_bytes());
+        let began = run_proxy(
+            &socket_path,
+            "this-project",
+            Some(std::process::id()),
+            host_in,
+            FailingWriter(std::io::ErrorKind::PermissionDenied),
+        )
+        .expect_err("the host write failed");
+        assert!(proxy_session_failed(&began), "{began:#}");
+        let _ = daemon.join();
+
+        let missing = run_proxy(
+            &dir.join("missing.sock"),
+            "this-project",
+            Some(std::process::id()),
+            std::io::Cursor::new(Vec::<u8>::new()),
+            Vec::<u8>::new(),
+        )
+        .expect_err("nothing listens there");
+        assert!(!proxy_session_failed(&missing), "{missing:#}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

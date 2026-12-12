@@ -65,7 +65,10 @@ pub use project_service::{
     ProjectDaemonLease, attach_project_daemon_passive, project_service_broker,
     retain_project_daemon, retain_project_daemon_passive,
 };
-pub use proxy::{DaemonPeer, ProxyOutcome, classify_daemon_hello, run_proxy, verify_daemon_hello};
+pub use proxy::{
+    DaemonPeer, ProxyOutcome, ProxySessionFailed, classify_daemon_hello, proxy_session_failed,
+    run_proxy, verify_daemon_hello,
+};
 pub use session::{SessionRegistry, read_daemon_hello, run_session_recv};
 pub use spawn::{
     CODEGRAPH_AUTO_INIT_INTERNAL, CODEGRAPH_AUTO_INIT_PROJECT_IDENTITY,
@@ -1194,8 +1197,8 @@ fn sweep_dead_clients(registry: &SessionRegistry) {
 /// a PHANTOM client — one counted but gone whose socket-close was never
 /// delivered. After the inactivity window, the daemon may exit only when NO
 /// remaining client can be proven alive: every session is either gone (swept
-/// already) or an unverifiable no-pid connection, the sole phantom class the
-/// sweep cannot catch. One provably-alive client keeps the daemon up regardless
+/// already) or an unverifiable connection that announced no pid or host pid 0,
+/// the phantom class the sweep cannot catch. One provably-alive client keeps the daemon up regardless
 /// of how long it has been quiet, so a genuinely-live editor session that simply
 /// has not queried in 30 min is never dropped to in-process mode.
 fn backstop_should_exit(registry: &SessionRegistry, is_alive: impl Fn(u32) -> bool) -> bool {

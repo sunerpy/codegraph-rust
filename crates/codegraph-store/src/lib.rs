@@ -25,8 +25,9 @@ pub use change_log::{
     SynthesizedEdge,
 };
 pub use connection::{
-    ExtractionStampIssue, SchemaVersionReadError, Store, StoreError, StoreStatusOpen,
-    StoreWriteAuthorization, StoreWriteOpen, StoreWritePurpose,
+    ExtractionStampIssue, STALE_SIDECAR_RECOVERY_WAIT, SchemaVersionReadError, SidecarRecovery,
+    Store, StoreError, StoreStatusOpen, StoreWriteAuthorization, StoreWriteOpen, StoreWritePurpose,
+    refusal_beside_the_uninit_tombstone,
 };
 pub use database_binding::NAMESPACE_BINDING_KEY;
 pub use file_identity::{PathIdentity, path_still_names_file};

@@ -16,19 +16,32 @@ use std::time::{Duration, Instant};
 use codegraph_core::config::Config;
 use codegraph_core::deprioritize::DeprioritizeMatcher;
 use codegraph_core::display::{escape_name, node_name, node_qualified_name, path_readings};
-use codegraph_core::file_class::{is_generated_file, is_test_file};
-use codegraph_core::types::{Edge, EdgeKind, FileRecord, Node, NodeKind};
+use codegraph_core::file_class::{is_generated_file, is_test_file, is_test_path};
+use codegraph_core::types::{Edge, EdgeKind, FileRecord, Language, Node, NodeKind};
 use codegraph_graph::branch_guards::{guard_label, guards_at, supports_branch_guards};
-use codegraph_graph::graph::{GodotReach, GraphTraverser, NodeEdge, group_definitions};
-use codegraph_graph::named_symbol_flow::{
-    FlowStep, NamedSymbolFlow, NamedSymbolFlowOptions, resolve_named_symbol_flow,
+use codegraph_graph::graph::{
+    CALL_SITES_SHOWN, CallSiteDirection, CallSiteRow, GodotReach, GraphTraverser, ImpactBudget,
+    call_site_lines, format_call_site_lines, group_definitions,
 };
+use codegraph_graph::index_health::{FilesMissingSymbols, IndexBuild, LanguageCoverage};
+use codegraph_graph::named_symbol_flow::{
+    FlowStep, NamedSymbolFlow, NamedSymbolFlowOptions, flow_tokens, resolve_named_symbol_flow_in,
+};
+use codegraph_graph::owning_package::{PackageLookup, group_title, listing_title};
 use codegraph_graph::query::scoring::normalize_name_token;
-use codegraph_graph::query::{SearchOptions, search_nodes};
+use codegraph_graph::query::{
+    ParsedQuery, SearchOptions, filter_word_spans, parse_query, search_nodes, search_parsed_nodes,
+};
 use codegraph_graph::segment_match::get_segment_matches;
 use codegraph_graph::segments::extract_segment_search_words;
+use codegraph_graph::symbol_lookup::{
+    GoPackages, go_source_head, has_lone_colon, is_qualified_symbol, last_qualifier_part,
+    matches_symbol, matches_symbol_in, nix_option_nodes, qualified_symbol_matches,
+};
 use codegraph_graph::synthesized_hop::describe_synthesized_hop;
+use codegraph_graph::testcode::TestCode;
 use codegraph_store::Store;
+use codegraph_store::queries::fts_terms;
 use serde_json::Value;
 
 use crate::context::{self, CodeBlock, ContextFormat, ContextOptions, TaskContext};
@@ -41,7 +54,8 @@ use crate::outside_root::{
 };
 use crate::protocol::ToolResult;
 use crate::query_paths::{
-    QueryLineAnchor, extract_query_paths_with_probes, query_might_contain_paths,
+    PathTable, QueryLineAnchor, extract_query_paths_with_probes, query_might_contain_paths,
+    query_reads_back,
 };
 
 /// Default caller/callee recursion depth for callers/callees tools. The upstream
@@ -51,6 +65,30 @@ const CALL_DEPTH: usize = 1;
 
 /// `TRAIL_CAP` from `tools.ts` — max callees/callers shown in a node trail.
 const TRAIL_CAP: usize = 8;
+
+/// Call-site lines the `codegraph_node` trail shows per caller, so one busy
+/// caller cannot crowd the trail (upstream `TRAIL_CALL_SITES`).
+const TRAIL_CALL_SITES: usize = 3;
+
+/// Bodies a multi-definition `codegraph_node` answer renders at most (upstream
+/// `HARD_CAP`, #1657).
+const AMBIGUOUS_NODE_MAX_BODIES: usize = 16;
+
+/// Bytes those bodies may take: 40,000 of the 50,000-byte output cap, the share
+/// upstream's `BODY_BUDGET` (12,000) takes of its 15,000, so the header and the
+/// list keep their room.
+const AMBIGUOUS_NODE_BODY_BYTES: usize = 40_000;
+
+/// Definitions a multi-definition `codegraph_node` answer lists by location at
+/// most (upstream `LIST_CAP`).
+const AMBIGUOUS_NODE_LIST_CAP: usize = 20;
+
+/// Top-level folders, by language, a capped definition list names before it
+/// counts the rest as elsewhere (upstream `MAX_NAMED`).
+const OMITTED_DEFINITIONS_NAMED: usize = 6;
+
+/// The byte cap of every tool answer ([`truncate_output`]).
+const MAX_OUTPUT_BYTES: usize = 50_000;
 
 /// `Read`-tool cap mirrored by file-mode `codegraph_node` (`tools.ts:489`).
 const FILE_MODE_MAX_LINES: usize = 2000;
@@ -112,8 +150,15 @@ const ANCHOR_LINE_CONTEXT: usize = 15;
 /// anchored line inside it and its calls into the question's other symbols.
 const MAX_BODY_FOCUS_LINES: usize = 6;
 
-/// Query tokens consulted for qualified exact targets — upstream's seeder cap.
-const MAX_EXACT_SYMBOL_TOKENS: usize = 16;
+/// The most symbol names, and search terms, of one query that explore's
+/// entry-point search hands the index (upstream `MAX_QUERY_SYMBOLS` and
+/// `MAX_QUERY_TERMS`, #2804). A question or a bag of symbol names stays well
+/// below both. The prompt hook hands explore the whole prompt, so a pasted
+/// log, document or source file arrives as hundreds of words, and the search
+/// spends a full-text term, an exact-name lookup and a path score per
+/// candidate on every one of them.
+const MAX_QUERY_SYMBOLS: usize = 64;
+const MAX_QUERY_TERMS: usize = 128;
 
 /// Minimum source budget protected for every path explicitly named in an
 /// explore query. Pinned files are ordered first and reserve this much for one
@@ -138,6 +183,10 @@ const SECTION_GAP_TAIL_CHARS: usize = 17;
 /// Upstream's `GLUE_NODE_CAP` (`tools.ts` b635dd46 4363): entry-point
 /// neighbours glued into the subgraph at most.
 const GLUE_NODE_CAP: usize = 60;
+
+/// The formats `codegraph_files` lists in, as its schema's `format` enum
+/// names them.
+const FILES_FORMATS: [&str; 4] = ["tree", "flat", "grouped", "package"];
 
 /// Holds one request-scoped project store. Its retained shared lease remains
 /// live until the request has produced its final result.
@@ -173,6 +222,26 @@ pub struct CodeGraphEngine {
     /// seeds look up the same qualified tokens, and on a large index each
     /// lookup can scan every node. `execute` clears it before every tool call.
     symbol_memo: RefCell<HashMap<String, AllSymbols>>,
+    /// The file table an explore call reads a cut note's follow-up against
+    /// ([`Self::cut_note_reads_back`]): the one its own query's paths were
+    /// read against, or else the store's, read when the first note is about
+    /// to be written. `handle_explore` clears it before it starts.
+    note_paths: RefCell<Option<PathTable>>,
+}
+
+/// `refusal`, the read gate's answer for the index at `paths`, with the
+/// recovery that works there: beside the uninit tombstone, which `sync`
+/// refuses, an outdated index names `codegraph init`, as the CLI's read
+/// commands do ([`codegraph_store::refusal_beside_the_uninit_tombstone`]).
+/// Every other refusal stays the store's error.
+fn refusal_naming_its_recovery(
+    paths: &codegraph_core::IndexPaths,
+    refusal: codegraph_store::StoreError,
+) -> anyhow::Error {
+    match codegraph_store::refusal_beside_the_uninit_tombstone(paths, &refusal) {
+        Some(message) => anyhow::anyhow!(message),
+        None => refusal.into(),
+    }
 }
 
 impl CodeGraphEngine {
@@ -187,6 +256,16 @@ impl CodeGraphEngine {
         Self::open_within(project_root, Self::READ_LEASE_TIMEOUT)
     }
 
+    /// The index namespace [`Self::open`] opens for `project_root`: the
+    /// project-local index directory that `CODEGRAPH_DIR` names, or the
+    /// default one, resolved fail-closed through `codegraph-core::IndexPaths`.
+    pub(crate) fn index_paths(project_root: &Path) -> anyhow::Result<codegraph_core::IndexPaths> {
+        Ok(codegraph_core::IndexPaths::resolve(
+            project_root,
+            std::env::var("CODEGRAPH_DIR").ok().as_deref(),
+        )?)
+    }
+
     /// [`Self::open`], waiting at most `lease_timeout` for the index's shared
     /// lease. A process writing the index, a rebuild or an incremental sync,
     /// holds that lease exclusively; once `lease_timeout` has passed, the open
@@ -194,13 +273,11 @@ impl CodeGraphEngine {
     /// starts when the lease is first tried, after the project's configuration
     /// is read.
     pub fn open_within(project_root: &Path, lease_timeout: Duration) -> anyhow::Result<Self> {
-        let paths = codegraph_core::IndexPaths::resolve(
-            project_root,
-            std::env::var("CODEGRAPH_DIR").ok().as_deref(),
-        )?;
+        let paths = Self::index_paths(project_root)?;
         let config = Config::load_for_paths(None, &paths)?;
         let deprioritize = Arc::new(DeprioritizeMatcher::load_for_paths(&paths, &config));
-        let store = Store::open_for_read(&paths, Instant::now() + lease_timeout, || false)?;
+        let store = Store::open_for_read(&paths, Instant::now() + lease_timeout, || false)
+            .map_err(|refusal| refusal_naming_its_recovery(&paths, refusal))?;
         Ok(Self {
             store,
             project_root: project_root.to_path_buf(),
@@ -212,6 +289,7 @@ impl CodeGraphEngine {
             source_citations: RefCell::new(HashSet::new()),
             answer_files: RefCell::new(BTreeSet::new()),
             symbol_memo: RefCell::new(HashMap::new()),
+            note_paths: RefCell::new(None),
         })
     }
 
@@ -256,6 +334,37 @@ impl CodeGraphEngine {
             .borrow_mut()
             .insert(file_path.to_string(), probe.clone());
         probe
+    }
+
+    /// `file_path`'s source when a reading may judge by it: inside the
+    /// project and proven the same as the index holds
+    /// ([`Self::project_source`]). Anything else is `None`, and the file is
+    /// judged by its path.
+    fn fresh_source(&self, file_path: &str) -> Option<Arc<str>> {
+        let probe = self.project_source(file_path);
+        if probe.freshness == SourceFreshness::ProvenFresh {
+            probe.content
+        } else {
+            None
+        }
+    }
+
+    /// Which symbols are test code, over [`Self::fresh_source`]: while the
+    /// reading is kept, each file is read at most once, and parsed at most
+    /// once and only when the parse could change an answer.
+    fn test_code_reading(&self) -> TestCode<impl FnMut(&str) -> Option<Arc<str>> + '_, Arc<str>> {
+        TestCode::new(|file_path: &str| self.fresh_source(file_path))
+    }
+
+    /// The package each Go file declares, over [`Self::fresh_source`]: read
+    /// only from a file inside the project and proven the same as the index
+    /// holds. Any other file declares nothing, and a package qualifier is
+    /// judged by the path.
+    fn go_packages(&self) -> GoPackages<'_> {
+        GoPackages::new(|file_path: &str| {
+            self.fresh_source(file_path)
+                .map(|source| go_source_head(&source).to_string())
+        })
     }
 
     /// Where `file_path` leads from the project root, memoized for the
@@ -610,21 +719,24 @@ impl CodeGraphEngine {
             String::new()
         };
         let traverser = GraphTraverser::new(&self.store);
-        let collect = |roots: &[Node]| -> anyhow::Result<Vec<Node>> {
-            let mut related = Vec::new();
-            let mut seen = HashSet::new();
+        // Every site of each neighbour (#2909): one row per caller, at the
+        // lines its calls sit on, and the symbol itself when it calls itself.
+        // The rows of same-file overloads merge.
+        let collect = |roots: &[Node]| -> anyhow::Result<Vec<CallSiteRow>> {
+            let mut related: Vec<CallSiteRow> = Vec::new();
+            let mut row_of: HashMap<String, usize> = HashMap::new();
             for node in roots {
-                let edges: Vec<NodeEdge> = match dir {
-                    CallDir::Callers => traverser.get_callers(&node.id, CALL_DEPTH)?,
-                    CallDir::Callees => traverser.get_callees(&node.id, CALL_DEPTH)?,
-                };
-                for entry in edges {
-                    if seen.insert(entry.node.id.clone()) {
-                        related.push(entry.node);
+                for row in traverser.get_call_sites(&node.id, dir.call_sites())? {
+                    match row_of.get(&row.node.id) {
+                        Some(&at) => related[at].edges.extend(row.edges),
+                        None => {
+                            row_of.insert(row.node.id.clone(), related.len());
+                            related.push(row);
+                        }
                     }
                 }
             }
-            self.mark_answer_files(&related);
+            self.mark_answer_files(related.iter().map(|row| &row.node));
             Ok(related)
         };
         let selected = grouped.groups.iter().flatten().cloned().collect::<Vec<_>>();
@@ -670,7 +782,7 @@ impl CodeGraphEngine {
             };
             let formatted = format!(
                 "{}{}{}{}{}",
-                format_node_list(&format!("{title} of {symbol}"), &related[..shown]),
+                format_call_list(&format!("{title} of {symbol}"), &related[..shown], dir),
                 cut.as_deref().unwrap_or_default(),
                 note,
                 filter_note,
@@ -705,19 +817,8 @@ impl CodeGraphEngine {
                 continue;
             }
             any = true;
-            for node in related.iter().take(limit) {
-                let location = if node.start_line == 0 {
-                    String::new()
-                } else {
-                    format!(":{}", node.start_line)
-                };
-                lines.push(format!(
-                    "- {} ({}) - {}{}",
-                    node_name(node),
-                    node.kind.as_str(),
-                    escape_name(&node.file_path),
-                    location
-                ));
+            for row in related.iter().take(limit) {
+                lines.push(call_list_entry(row, dir));
             }
             if related.len() > limit {
                 lines.push(format!(
@@ -767,29 +868,56 @@ impl CodeGraphEngine {
             String::new()
         };
         let traverser = GraphTraverser::new(&self.store);
-        let impact_of = |roots: &[Node]| -> anyhow::Result<(Vec<String>, HashMap<String, Node>)> {
-            let mut order = Vec::new();
-            let mut nodes = HashMap::new();
-            for root in roots {
-                let sub = traverser.get_impact_radius(&root.id, depth)?;
-                for id in &sub.node_order {
-                    if let Some(node) = sub.nodes.get(id) {
-                        if !nodes.contains_key(id) {
-                            order.push(id.clone());
+        // The walk from each declaration stops at the safety budget, and the
+        // walks of a definition's same-file overloads merge within the same
+        // budget: past it, a later walk's new symbols and edges are left out.
+        // The answer says when either cut it (#3125, upstream `impactOf`).
+        let budget = ImpactBudget::DEFAULT;
+        let impact_of =
+            |roots: &[Node]| -> anyhow::Result<(Vec<String>, HashMap<String, Node>, bool)> {
+                let mut order = Vec::new();
+                let mut nodes = HashMap::new();
+                let mut edges = HashSet::new();
+                let mut truncated = false;
+                for root in roots {
+                    let sub = traverser.get_impact_radius(&root.id, depth)?;
+                    truncated |= sub.truncated;
+                    for id in &sub.node_order {
+                        if let Some(node) = sub.nodes.get(id) {
+                            if !nodes.contains_key(id) {
+                                if nodes.len() >= budget.max_nodes {
+                                    truncated = true;
+                                    continue;
+                                }
+                                order.push(id.clone());
+                            }
+                            nodes.insert(id.clone(), node.clone());
                         }
-                        nodes.insert(id.clone(), node.clone());
+                    }
+                    for edge in &sub.edges {
+                        if !nodes.contains_key(&edge.source) || !nodes.contains_key(&edge.target) {
+                            truncated = true;
+                            continue;
+                        }
+                        let key = (edge.source.clone(), edge.target.clone(), edge.kind);
+                        if !edges.contains(&key) {
+                            if edges.len() >= budget.max_edges {
+                                truncated = true;
+                                continue;
+                            }
+                            edges.insert(key);
+                        }
                     }
                 }
-            }
-            self.mark_answer_files(nodes.values());
-            Ok((order, nodes))
-        };
+                self.mark_answer_files(nodes.values());
+                Ok((order, nodes, truncated))
+            };
         let selected = grouped.groups.iter().flatten().cloned().collect::<Vec<_>>();
         self.mark_answer_files(&selected);
         let godot = self.godot_honesty(&selected)?;
 
         if grouped.groups.len() == 1 {
-            let (order, nodes) = impact_of(&grouped.groups[0])?;
+            let (order, nodes, truncated) = impact_of(&grouped.groups[0])?;
             let ordered = order
                 .iter()
                 .filter_map(|id| nodes.get(id))
@@ -808,7 +936,7 @@ impl CodeGraphEngine {
             };
             let formatted = format!(
                 "{}{}{}{}",
-                format_impact(&symbol, &ordered),
+                format_impact(&symbol, &ordered, truncated),
                 note,
                 filter_note,
                 godot.annotation(no_static_dependents)
@@ -828,7 +956,7 @@ impl CodeGraphEngine {
             } else {
                 format!(":{}", head.start_line)
             };
-            let (order, nodes) = impact_of(group)?;
+            let (order, nodes, truncated) = impact_of(group)?;
             let ordered = order
                 .iter()
                 .filter_map(|id| nodes.get(id))
@@ -846,6 +974,7 @@ impl CodeGraphEngine {
                     escape_name(&head.file_path)
                 ),
                 &ordered,
+                truncated,
             ));
         }
         let formatted = format!(
@@ -1083,34 +1212,52 @@ impl CodeGraphEngine {
         Ok(lines.join("\n"))
     }
 
-    /// `formatTrail` (`tools.ts:2830-2858`): `Calls →` / `Called by ←` lines.
+    /// `formatTrail` (`tools.ts:8669-8705` at v1.6.4): `Calls →` / `Called by ←`
+    /// lines. A callee reads at its declaration, where following it leads. A
+    /// caller reads at the lines its calls sit on, the first
+    /// [`TRAIL_CALL_SITES`], every one a line to edit when this symbol changes
+    /// (#2909); a symbol that calls itself is among its own callers, once.
     fn format_trail(&self, node: &Node) -> anyhow::Result<String> {
         let traverser = GraphTraverser::new(&self.store);
-        let callees = traverser.get_callees(&node.id, CALL_DEPTH)?;
-        let callers = traverser.get_callers(&node.id, CALL_DEPTH)?;
+        let callees: Vec<CallSiteRow> = traverser
+            .get_call_sites(&node.id, CallSiteDirection::Callees)?
+            .into_iter()
+            .filter(|row| !row.recursive)
+            .collect();
+        let callers = traverser.get_call_sites(&node.id, CallSiteDirection::Callers)?;
         if callees.is_empty() && callers.is_empty() {
             return Ok(String::new());
         }
         // A synthesized hop carries its tag, so it never reads as a plain
         // call (upstream `formatTrail`, #2428).
-        let fmt = |e: &NodeEdge| -> String {
+        let fmt = |row: &CallSiteRow, at: String| -> String {
             let base = format!(
-                "{} ({}:{})",
-                node_name(&e.node),
-                escape_name(&e.node.file_path),
-                e.node.start_line
+                "{} ({}:{at})",
+                node_name(&row.node),
+                escape_name(&row.node.file_path),
             );
-            match synth_edge_note(&e.edge) {
+            match row.edges.first().and_then(synth_edge_note) {
                 Some(tag) => format!("{base} [{tag}]"),
                 None => base,
             }
+        };
+        let callee = |row: &CallSiteRow| fmt(row, row.node.start_line.to_string());
+        let caller = |row: &CallSiteRow| {
+            let sites = call_site_lines(&row.edges);
+            let at = if sites.is_empty() {
+                row.node.start_line.to_string()
+            } else {
+                format_call_site_lines(&sites, TRAIL_CALL_SITES)
+            };
+            let itself = if row.recursive { ", calls itself" } else { "" };
+            fmt(row, format!("{at}{itself}"))
         };
         let mut lines = vec![
             String::new(),
             "### Trail — codegraph_node any of these to follow it (no Read needed)".to_string(),
         ];
         if !callees.is_empty() {
-            let shown: Vec<String> = callees.iter().take(TRAIL_CAP).map(fmt).collect();
+            let shown: Vec<String> = callees.iter().take(TRAIL_CAP).map(callee).collect();
             let more = if callees.len() > TRAIL_CAP {
                 format!(", +{} more", callees.len() - TRAIL_CAP)
             } else {
@@ -1119,7 +1266,7 @@ impl CodeGraphEngine {
             lines.push(format!("**Calls →** {}{}", shown.join(", "), more));
         }
         if !callers.is_empty() {
-            let shown: Vec<String> = callers.iter().take(TRAIL_CAP).map(fmt).collect();
+            let shown: Vec<String> = callers.iter().take(TRAIL_CAP).map(caller).collect();
             let more = if callers.len() > TRAIL_CAP {
                 format!(", +{} more", callers.len() - TRAIL_CAP)
             } else {
@@ -1130,7 +1277,19 @@ impl CodeGraphEngine {
         Ok(lines.join("\n"))
     }
 
-    /// Ambiguous-symbol render (`tools.ts:2607-2655`).
+    /// Ambiguous-symbol render (upstream `handleNode`, `tools.ts:8269-8390` at
+    /// v1.6.4, #1657): every definition of the name, up to the caps.
+    ///
+    /// With code, as many full bodies as fit [`AMBIGUOUS_NODE_MAX_BODIES`] and
+    /// [`AMBIGUOUS_NODE_BODY_BYTES`], in index order; then a language that has
+    /// no body yet gets its first hand-written definition rendered on top while
+    /// the whole answer stays under [`MAX_OUTPUT_BYTES`]; the rest are listed by
+    /// location, at most [`AMBIGUOUS_NODE_LIST_CAP`]. Without code, the list
+    /// alone, under the same cap. A capped list's lines go first to each
+    /// language and each top-level folder ([`definition_cap_order`]), keep
+    /// index order, and a last line names what it leaves out
+    /// ([`describe_omitted_definitions`]). A set that fits every cap reads as it
+    /// always did.
     fn render_ambiguous_node(
         &self,
         symbol: &str,
@@ -1138,6 +1297,69 @@ impl CodeGraphEngine {
         include_code: bool,
     ) -> anyhow::Result<String> {
         let header = format!("**{} definitions named \"{symbol}\"**", matches.len());
+        let mut paths = matches
+            .iter()
+            .map(|n| n.file_path.clone())
+            .collect::<Vec<_>>();
+        paths.sort_unstable();
+        paths.dedup();
+        let flagged = self.store.generated_paths_among(&paths)?;
+        let is_generated =
+            |n: &Node| is_generated_file(&n.file_path) || flagged.contains(&n.file_path);
+        // Generated stubs stay behind every hand-written definition.
+        let cap_order = |indices: &[usize]| -> Vec<usize> {
+            let (generated, written): (Vec<usize>, Vec<usize>) =
+                indices.iter().partition(|&&i| is_generated(&matches[i]));
+            let mut order = definition_cap_order(matches, &written);
+            order.extend(definition_cap_order(matches, &generated));
+            order
+        };
+        let list_line = |i: usize| {
+            let n = &matches[i];
+            format!(
+                "- `{}` ({}) — {}:{}",
+                node_name(n),
+                n.kind.as_str(),
+                escape_name(&n.file_path),
+                n.start_line
+            )
+        };
+        // The listed lines, in index order, and the ones a full list leaves out.
+        let capped_list = |rest: &[usize]| -> (Vec<usize>, Vec<usize>) {
+            let order = cap_order(rest);
+            let cut = order.len().min(AMBIGUOUS_NODE_LIST_CAP);
+            let mut listed = order[..cut].to_vec();
+            listed.sort_unstable();
+            (listed, order[cut..].to_vec())
+        };
+        let omitted_lines = |listed: &[usize], omitted: &[usize]| -> Vec<String> {
+            let mut out = Vec::new();
+            if !omitted.is_empty() {
+                out.push(format!(
+                    "- … +{} more: {}",
+                    omitted.len(),
+                    describe_omitted_definitions(omitted.iter().map(|&i| &matches[i]))
+                ));
+            }
+            out.push(String::new());
+            let example = listed
+                .first()
+                .map(|&i| matches[i].file_path.rsplit('/').next().unwrap_or_default())
+                .unwrap_or_default();
+            let mut hint = format!(
+                "> Need one of these in full? Call codegraph_node again with `file` (e.g. `\"{}\"`) or `line` — do NOT Read it.",
+                escape_name(example)
+            );
+            if !omitted.is_empty() {
+                hint.push_str(&format!(
+                    " For the ones left out, call codegraph_search with `{} path:<folder>/` and a `limit`.",
+                    node_name(&matches[0])
+                ));
+            }
+            out.push(hint);
+            out
+        };
+
         if !include_code {
             let mut out = vec![
                 header,
@@ -1145,32 +1367,90 @@ impl CodeGraphEngine {
                 "Re-query with `includeCode: true` to get every body in one call — no need to pick one first.".to_string(),
                 String::new(),
             ];
-            for n in matches {
-                out.push(format!(
-                    "- `{}` ({}) — {}:{}",
-                    node_name(n),
-                    n.kind.as_str(),
-                    escape_name(&n.file_path),
-                    n.start_line
-                ));
+            if matches.len() <= AMBIGUOUS_NODE_LIST_CAP {
+                out.extend((0..matches.len()).map(list_line));
+                return Ok(out.join("\n"));
             }
+            let all = (0..matches.len()).collect::<Vec<_>>();
+            let (listed, omitted) = capped_list(&all);
+            out.extend(listed.iter().map(|&i| list_line(i)));
+            out.extend(omitted_lines(&listed, &omitted));
             return Ok(out.join("\n"));
         }
-        let mut rendered: Vec<String> = Vec::new();
-        for n in matches {
-            rendered.push(self.render_node_section(n, true)?);
+
+        let mut rendered: Vec<(usize, String)> = Vec::new();
+        let mut not_rendered: Vec<usize> = Vec::new();
+        let mut used = 0;
+        for (i, n) in matches.iter().enumerate() {
+            if rendered.len() >= AMBIGUOUS_NODE_MAX_BODIES {
+                not_rendered.push(i);
+                continue;
+            }
+            let section = self.render_node_section(n, true)?;
+            // Always the first; the rest while they fit the byte budget.
+            if rendered.is_empty() || used + section.len() <= AMBIGUOUS_NODE_BODY_BYTES {
+                used += section.len();
+                rendered.push((i, section));
+            } else {
+                not_rendered.push(i);
+            }
         }
-        let mut out = vec![
-            header,
-            format!(
-                "Returning {} in full — pick the one you need (no Read required).",
-                rendered.len()
-            ),
-            String::new(),
-            rendered.join("\n\n---\n\n"),
-        ];
-        out.push(String::new());
-        Ok(out.join("\n"))
+        let compose = |bodies: &[(usize, String)], rest: &[usize]| -> String {
+            let mut bodies = bodies.iter().collect::<Vec<_>>();
+            bodies.sort_by_key(|(i, _)| *i);
+            let more = if rest.is_empty() {
+                String::new()
+            } else {
+                format!("; {} more listed below", rest.len())
+            };
+            let mut out = vec![
+                header.clone(),
+                format!(
+                    "Returning {} in full{more} — pick the one you need (no Read required).",
+                    bodies.len()
+                ),
+                String::new(),
+                bodies
+                    .iter()
+                    .map(|(_, section)| section.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n\n---\n\n"),
+            ];
+            let (listed, omitted) = capped_list(rest);
+            if listed.is_empty() {
+                out.push(String::new());
+            } else {
+                out.push(String::new());
+                out.push("**Other definitions**".to_string());
+                out.extend(listed.iter().map(|&i| list_line(i)));
+                out.extend(omitted_lines(&listed, &omitted));
+            }
+            out.join("\n")
+        };
+        // Each language still without a body gets its first hand-written
+        // definition rendered on top, while the whole answer stays under the
+        // output cap; one that does not fit keeps its early line in the list.
+        let mut languages_with_body: HashSet<Language> =
+            rendered.iter().map(|(i, _)| matches[*i].language).collect();
+        for i in not_rendered.clone() {
+            let n = &matches[i];
+            if languages_with_body.contains(&n.language) || is_generated(n) {
+                continue;
+            }
+            languages_with_body.insert(n.language);
+            let mut bodies = rendered.clone();
+            bodies.push((i, self.render_node_section(n, true)?));
+            let rest = not_rendered
+                .iter()
+                .copied()
+                .filter(|&m| m != i)
+                .collect::<Vec<_>>();
+            if compose(&bodies, &rest).len() <= MAX_OUTPUT_BYTES {
+                rendered = bodies;
+                not_rendered = rest;
+            }
+        }
+        Ok(compose(&rendered, &not_rendered))
     }
 
     /// `handleFileView` (`tools.ts:2659-2799`): read an indexed file with line
@@ -1219,6 +1499,13 @@ impl CodeGraphEngine {
         };
         // The path as the text below names it.
         let shown = escape_name(&file_path);
+        // What a test file's header says after its path (upstream
+        // `b6ea6179`), by the predicate `codegraph files --json` reports.
+        let test_label = if is_test_path(&file_path) {
+            " · test file"
+        } else {
+            ""
+        };
         // Before either mode: a file outside the project root gets neither its
         // source nor its symbol map.
         if let Some(reason) = self.outside_root(&file_path) {
@@ -1249,7 +1536,7 @@ impl CodeGraphEngine {
         if symbols_only {
             let mut out = vec![
                 format!(
-                    "**{}** — {} symbol{}, {}",
+                    "**{}**{test_label} — {} symbol{}, {}",
                     shown,
                     nodes.len(),
                     plural(nodes.len()),
@@ -1276,7 +1563,7 @@ impl CodeGraphEngine {
             None => {
                 let mut out = vec![
                     format!(
-                        "**{shown}** — could not read from disk (it may have moved since indexing). {dep_summary}"
+                        "**{shown}**{test_label} — could not read from disk (it may have moved since indexing). {dep_summary}"
                     ),
                     String::new(),
                 ];
@@ -1295,7 +1582,7 @@ impl CodeGraphEngine {
         let total = file_lines.len();
         if offset > total {
             return Ok(ToolResult::text(format!(
-                "**{shown}** has {total} line{} — offset {offset} is past the end. {dep_summary}",
+                "**{shown}**{test_label} has {total} line{} — offset {offset} is past the end. {dep_summary}",
                 plural(total)
             )));
         }
@@ -1313,7 +1600,7 @@ impl CodeGraphEngine {
         }
 
         let header = format!(
-            "**{shown}** — {total} lines, {} symbol{} · {dep_summary}",
+            "**{shown}**{test_label} — {total} lines, {} symbol{} · {dep_summary}",
             nodes.len(),
             plural(nodes.len())
         );
@@ -1340,6 +1627,7 @@ impl CodeGraphEngine {
     /// sibling renders symbol by symbol ([`Self::render_per_symbol`]). The
     /// differences of mechanism are in KNOWN_DIFFS.md.
     fn handle_explore(&self, args: &Value) -> anyhow::Result<ToolResult> {
+        *self.note_paths.borrow_mut() = None;
         let query = match require_string(args, "query") {
             Ok(q) => q,
             Err(msg) => return Ok(ToolResult::error(msg)),
@@ -1363,23 +1651,27 @@ impl CodeGraphEngine {
             .clamp(1, 20);
 
         let path_extraction = if query_might_contain_paths(&query) {
-            let indexed_paths = self
-                .store
-                .all_files()?
-                .into_iter()
-                .map(|file| file.path)
-                .collect::<Vec<_>>();
-            extract_query_paths_with_probes(
+            let table = PathTable::new(
+                self.store
+                    .all_files()?
+                    .into_iter()
+                    .map(|file| file.path)
+                    .collect(),
+            );
+            let extraction = extract_query_paths_with_probes(
                 &query,
-                &indexed_paths,
+                &table,
                 max_files.min(8),
                 Some(&|relative| project_regular_file_exists(&self.project_root, relative)),
                 Some(&|symbol| self.files_defining_symbol(symbol)),
-            )
+            );
+            // A cut note's follow-up is read against the same table.
+            *self.note_paths.borrow_mut() = Some(table);
+            extraction
         } else {
             extract_query_paths_with_probes(
                 &query,
-                &[],
+                &PathTable::default(),
                 max_files.min(8),
                 Some(&|relative| project_regular_file_exists(&self.project_root, relative)),
                 None,
@@ -1831,8 +2123,13 @@ impl CodeGraphEngine {
     /// the port keeps its own boundary scan over the explore seeds. The
     /// spine weighs in the file's clusters and windows ([`FlowSection`]).
     fn build_flow_section(&self, match_query: &str) -> FlowSection {
-        let flow =
-            resolve_named_symbol_flow(&self.store, match_query, &NamedSymbolFlowOptions::default());
+        let go_packages = self.go_packages();
+        let flow = resolve_named_symbol_flow_in(
+            &self.store,
+            match_query,
+            &NamedSymbolFlowOptions::default(),
+            Some(&go_packages),
+        );
         if flow.tokens.len() < 2 {
             return FlowSection::default();
         }
@@ -1918,7 +2215,7 @@ impl CodeGraphEngine {
     ///
     /// At most [`MAX_SYNTH_LINKS`] lines, so the order decides what is left
     /// out. Links into a low-value file ([`is_low_value_file`]: tests,
-    /// specs, icons, translations) through an end the query did not name go
+    /// examples, icons, translations) through an end the query did not name go
     /// last: they are the files explore's hard filter drops. Before that,
     /// links go by how pointedly the query named their ends: a symbol a
     /// token picks out (at most three definitions) or a named non-callable
@@ -2217,6 +2514,34 @@ impl CodeGraphEngine {
         diagnostics
     }
 
+    /// Whether explore reads the follow-up a note on lines `from..=to` of
+    /// `file_path` names back as exactly that file and those lines
+    /// ([`query_reads_back`]), against this call's file table. A path explore
+    /// cannot read back that way (one a later case-only twin answers, a root
+    /// path under four characters, one whose opening quote or bracket a query
+    /// strips when what is left also names another file, or one holding
+    /// whitespace text output writes as it is) gets no note; its hole keeps the bare gap marker. A
+    /// table the store cannot list is empty, so no note is written.
+    fn cut_note_reads_back(
+        &self,
+        file_path: &str,
+        from: usize,
+        to: usize,
+        budget: &ExploreOutputBudget,
+    ) -> bool {
+        let mut cell = self.note_paths.borrow_mut();
+        let table =
+            cell.get_or_insert_with(|| PathTable::new(self.store.file_paths().unwrap_or_default()));
+        query_reads_back(
+            &cut_note_query(file_path, from, to),
+            table,
+            follow_up_max_pins(budget),
+            file_path,
+            from,
+            to,
+        )
+    }
+
     /// Upstream's per-symbol view (`tools.ts` b635dd46 6039-6288), for a file
     /// that is one of many interchangeable implementations or that the spine
     /// runs through among off-path named methods: the methods the question is
@@ -2458,13 +2783,11 @@ impl CodeGraphEngine {
                     let hole_end = windows.get(k + 1).map_or(end + 1, |next| next.0 + 1) - 1;
                     let mut text = number_source_lines_at(&file_lines[lo..hi], lo + 1);
                     if hole_end > hi {
-                        text.push_str(&format!(
-                            "\n… lines {}-{hole_end} of `{}` elided — codegraph_explore `{}:{}-{hole_end}` returns them",
-                            hi + 1,
-                            n.name,
-                            escape_name(file_path),
-                            hi + 1
-                        ));
+                        if self.cut_note_reads_back(file_path, hi + 1, hole_end, ctx.budget) {
+                            text.push_str(&elided_body_note(file_path, &n.name, hi + 1, hole_end));
+                        } else {
+                            text.push_str("\n\n... (gap) ...");
+                        }
                     }
                     parts.push((lo + 1, hi, text));
                 }
@@ -2803,6 +3126,15 @@ impl CodeGraphEngine {
                         .filter(|&&line| line > 0)
                         .map(|&line| line as usize),
                     continuation: false,
+                    named: subgraph.named_seed_ids.contains(&n.id)
+                        || ctx.flow.named_node_ids.contains(&n.id),
+                    // A whole-file envelope the filter above keeps (a file,
+                    // module, namespace or component over half the file) is
+                    // no body a cut note names: upstream keeps none among a
+                    // cluster's members (`ENVELOPE_KINDS`).
+                    definition: (!(is_whole_file_envelope(n.kind)
+                        && (n.end_line - n.start_line + 1) as usize > total_lines / 2))
+                        .then_some((start, end)),
                 }
             })
             // Drop ranges whose start is past EOF (a fully-stale node).
@@ -2831,6 +3163,8 @@ impl CodeGraphEngine {
                 spine: false,
                 spine_call_line: None,
                 continuation: false,
+                named: false,
+                definition: None,
             });
         }
         ranges.sort_by_key(|r| r.start);
@@ -2983,7 +3317,24 @@ impl CodeGraphEngine {
         // Flow's spine — rather than incidental context that merely sits within
         // `gap_threshold` of one (#2062; upstream `isProtectedMember`, b635dd46
         // 6731).
-        let is_protected = |s: &(usize, usize, u32, bool)| s.2 >= NAMED_IMPORTANCE || s.3;
+        let is_protected = |s: &MemberSpan| s.importance >= NAMED_IMPORTANCE || s.spine;
+        // The order a cluster's members are kept in (upstream `byImportance`,
+        // v1.6.4 `tools.ts` 7207-7213): protected first, then an exact target,
+        // then the spine, importance, a definition the query named ahead of one
+        // its search only matched, and only then the shorter span and the
+        // earlier start. Among members of one importance the shorter span used
+        // to win, so a one-line search hit took the room beside an exact target
+        // and priced out the function the query named (#2486).
+        let member_order = |a: &MemberSpan, b: &MemberSpan| {
+            is_protected(b)
+                .cmp(&is_protected(a))
+                .then((b.importance >= EXACT_IMPORTANCE).cmp(&(a.importance >= EXACT_IMPORTANCE)))
+                .then(b.spine.cmp(&a.spine))
+                .then(b.importance.cmp(&a.importance))
+                .then(b.named.cmp(&a.named))
+                .then((a.end - a.start).cmp(&(b.end - b.start)))
+                .then(a.start.cmp(&b.start))
+        };
         // Member ranges re-merged in source order and padded into windows, so
         // adjacent survivors read as one block.
         let member_windows = |spans: &[(usize, usize)]| -> Vec<(usize, usize)> {
@@ -3019,7 +3370,7 @@ impl CodeGraphEngine {
                 .spans
                 .iter()
                 .filter(|s| is_protected(s))
-                .map(|s| (s.0, s.1))
+                .map(|s| (s.start, s.end))
                 .collect::<Vec<_>>();
             if core.is_empty() {
                 0
@@ -3028,26 +3379,20 @@ impl CodeGraphEngine {
             }
         };
         // The cluster's protected members always, then its incidental members
-        // (most important, smallest, earliest first) while the windows still fit
-        // `cap`. `None` when every member fits, or when the protected core alone
-        // overruns `room` and the ordinary windowing has to cut it.
+        // (in `member_order`) while the windows still fit `cap`. `None` when
+        // every member fits, or when the protected core alone overruns `room`
+        // and the ordinary windowing has to cut it.
         let shrink_to_members =
             |c: &Cluster, room: usize, cap: usize| -> Option<Vec<(usize, usize)>> {
                 if c.spans.len() < 2 {
                     return None;
                 }
                 let mut order = c.spans.clone();
-                order.sort_by(|a, b| {
-                    is_protected(b)
-                        .cmp(&is_protected(a))
-                        .then(b.2.cmp(&a.2))
-                        .then((a.1 - a.0).cmp(&(b.1 - b.0)))
-                        .then(a.0.cmp(&b.0))
-                });
+                order.sort_by(member_order);
                 let mut kept: Vec<(usize, usize)> = Vec::new();
                 for span in &order {
                     let mut candidate = kept.clone();
-                    candidate.push((span.0, span.1));
+                    candidate.push((span.start, span.end));
                     let cost = bare_len(&member_windows(&candidate));
                     if kept.is_empty() || is_protected(span) {
                         if cost > room {
@@ -3071,7 +3416,7 @@ impl CodeGraphEngine {
         // Per-cluster render state lives in a Vec indexed parallel to `clusters`,
         // never in a HashSet that is then iterated: emission order must come from
         // the index, not from hash order, or the output stops being byte-stable.
-        let mut rendered_clusters: Vec<Option<Vec<(usize, usize)>>> = vec![None; clusters.len()];
+        let mut rendered_clusters: Vec<Option<ClusterWindows>> = vec![None; clusters.len()];
         let mut projected = 0usize;
         let mut chosen_count = 0usize;
         let mut any_cluster_windowed = false;
@@ -3079,8 +3424,8 @@ impl CodeGraphEngine {
         let exact_spans = |c: &Cluster| -> Vec<(usize, usize)> {
             c.spans
                 .iter()
-                .filter(|s| s.2 >= EXACT_IMPORTANCE)
-                .map(|s| (s.0, s.1))
+                .filter(|s| s.importance >= EXACT_IMPORTANCE)
+                .map(|s| (s.start, s.end))
                 .collect()
         };
         let exact_core_cost = |c: &Cluster| -> usize {
@@ -3126,33 +3471,30 @@ impl CodeGraphEngine {
         // the whole room goes to that head unless it would leave a focus line
         // uncovered, and then 60% of it. Focus lines still uncovered get a
         // window each from an even share of what is left, carried forward, and
-        // only when one of `MIN_WINDOW_LINES` fits its share.
-        let exact_render = |c: &Cluster, room: usize, cap: usize| -> (Vec<(usize, usize)>, bool) {
+        // only when one of `MIN_WINDOW_LINES` fits its share. Only that last
+        // shape is a ceiling cut of the cluster, whose bodies say where they
+        // were cut; the members kept whole are not.
+        let exact_render = |c: &Cluster, room: usize, cap: usize| -> ClusterWindows {
             let (start_idx, end_idx) = span_of(c);
             if range_cost(start_idx, end_idx) <= cap.min(room) {
-                return (vec![(start_idx, end_idx)], false);
+                return ClusterWindows::whole(start_idx, end_idx);
             }
             let exact = exact_spans(c);
             let core = member_windows(&exact);
             let focuses = exact_focuses_in(c);
-            let mut windows = if bare_len(&core) <= room {
-                let mut order: Vec<(usize, usize, u32, bool)> = c
+            let cut_by_ceiling = bare_len(&core) > room;
+            let mut windows = if !cut_by_ceiling {
+                let mut order: Vec<MemberSpan> = c
                     .spans
                     .iter()
-                    .filter(|s| s.2 < EXACT_IMPORTANCE)
+                    .filter(|s| s.importance < EXACT_IMPORTANCE)
                     .copied()
                     .collect();
-                order.sort_by(|a, b| {
-                    is_protected(b)
-                        .cmp(&is_protected(a))
-                        .then(b.2.cmp(&a.2))
-                        .then((a.1 - a.0).cmp(&(b.1 - b.0)))
-                        .then(a.0.cmp(&b.0))
-                });
+                order.sort_by(member_order);
                 let mut kept = exact;
                 for span in order {
                     let mut candidate = kept.clone();
-                    candidate.push((span.0, span.1));
+                    candidate.push((span.start, span.end));
                     let limit = if is_protected(&span) {
                         room
                     } else {
@@ -3205,7 +3547,11 @@ impl CodeGraphEngine {
                 }
             }
             let whole = merged.len() == 1 && merged[0] == (start_idx, end_idx);
-            (merged, !whole)
+            ClusterWindows {
+                windows: merged,
+                windowed: !whole,
+                ceiling_focus: cut_by_ceiling.then_some(focuses),
+            }
         };
         // A cluster's incidental members may only use what is left once every
         // lower-ranked cluster's protected members are paid for, and in a
@@ -3213,28 +3559,37 @@ impl CodeGraphEngine {
         // so a window from the head no longer cuts a named body's tail. Its own
         // protected members are never held back (#2062).
         // An exact cluster renders by `exact_render`, with the same hold-back.
-        let guarded_render =
-            |c: &Cluster, room: usize, owed_below: usize| -> (Vec<(usize, usize)>, bool) {
-                if c.max_importance >= EXACT_IMPORTANCE {
-                    let cap = room.saturating_sub(owed_below);
-                    return exact_render(c, room, cap);
-                }
-                let has_protected = c.spans.iter().any(is_protected);
-                let cap = match (owed_below > 0, has_protected) {
-                    (true, _) => Some(room.saturating_sub(owed_below)),
-                    (false, true) => Some(room),
-                    (false, false) => None,
-                };
-                if let Some(cap) = cap {
-                    let (start_idx, end_idx) = span_of(c);
-                    if range_cost(start_idx, end_idx) > cap.min(room)
-                        && let Some(windows) = shrink_to_members(c, room, cap)
-                    {
-                        return (windows, true);
-                    }
-                }
-                window_cluster(c, room, &focuses_in(c))
+        let guarded_render = |c: &Cluster, room: usize, owed_below: usize| -> ClusterWindows {
+            if c.max_importance >= EXACT_IMPORTANCE {
+                let cap = room.saturating_sub(owed_below);
+                return exact_render(c, room, cap);
+            }
+            let has_protected = c.spans.iter().any(is_protected);
+            let cap = match (owed_below > 0, has_protected) {
+                (true, _) => Some(room.saturating_sub(owed_below)),
+                (false, true) => Some(room),
+                (false, false) => None,
             };
+            if let Some(cap) = cap {
+                let (start_idx, end_idx) = span_of(c);
+                if range_cost(start_idx, end_idx) > cap.min(room)
+                    && let Some(windows) = shrink_to_members(c, room, cap)
+                {
+                    return ClusterWindows {
+                        windows,
+                        windowed: true,
+                        ceiling_focus: None,
+                    };
+                }
+            }
+            let focuses = focuses_in(c);
+            let (windows, windowed) = window_cluster(c, room, &focuses);
+            ClusterWindows {
+                windows,
+                windowed,
+                ceiling_focus: Some(focuses),
+            }
+        };
         // What the exact members of every exact cluster ranked below position
         // `p` cost. Several exact targets can land in different clusters of one
         // big file, and the one ranked first would spend the whole room on its
@@ -3257,10 +3612,10 @@ impl CodeGraphEngine {
             let owed_below = owed_from[rank + 1];
             if chosen_count == 0 {
                 let room = hold_back(&clusters[idx], rank, ceiling);
-                let (windows, windowed) = guarded_render(&clusters[idx], room, owed_below);
-                projected += bare_len(&windows);
-                any_cluster_windowed |= windowed;
-                rendered_clusters[idx] = Some(windows);
+                let rendered = guarded_render(&clusters[idx], room, owed_below);
+                projected += bare_len(&rendered.windows);
+                any_cluster_windowed |= rendered.windowed;
+                rendered_clusters[idx] = Some(rendered);
                 chosen_count += 1;
                 continue;
             }
@@ -3285,26 +3640,53 @@ impl CodeGraphEngine {
             if room < range_cost(start_idx, floor_end) {
                 continue;
             }
-            let (windows, windowed) = guarded_render(&clusters[idx], room, owed_below);
-            any_cluster_windowed |= windowed;
-            projected += bare_len(&windows) + GAP_MARKER.len();
-            rendered_clusters[idx] = Some(windows);
+            let rendered = guarded_render(&clusters[idx], room, owed_below);
+            any_cluster_windowed |= rendered.windowed;
+            projected += bare_len(&rendered.windows) + GAP_MARKER.len();
+            rendered_clusters[idx] = Some(rendered);
             chosen_count += 1;
         }
 
         // Emit chosen clusters in source order, each window a part named by its
-        // 1-based line span.
+        // 1-based line span. A body a ceiling window cut ends with the note the
+        // per-symbol view writes, paid for by the window's own last lines
+        // ([`note_cut_windows`], #2486).
         let mut parts: Vec<(usize, usize, String)> = Vec::new();
         let mut symbols: Vec<String> = Vec::new();
         for (i, cluster) in clusters.iter().enumerate() {
-            let Some(windows) = rendered_clusters[i].as_ref() else {
+            let Some(rendered) = rendered_clusters[i].as_ref() else {
                 continue;
             };
-            parts.extend(
-                windows
-                    .iter()
-                    .map(|&(lo, hi)| (lo + 1, hi, render_range(lo, hi))),
-            );
+            match &rendered.ceiling_focus {
+                Some(focus) => {
+                    let (_, source_end) = span_of(cluster);
+                    let cut = CeilingCut {
+                        source_end,
+                        definitions: &cluster.definitions,
+                        focus,
+                    };
+                    let reads_back = |from: usize, to: usize| {
+                        self.cut_note_reads_back(file_path, from, to, ctx.budget)
+                    };
+                    parts.extend(
+                        note_cut_windows(
+                            file_lines,
+                            file_path,
+                            &rendered.windows,
+                            &cut,
+                            &reads_back,
+                        )
+                        .into_iter()
+                        .map(|(lo, hi, note)| (lo + 1, hi, render_range(lo, hi) + &note)),
+                    );
+                }
+                None => parts.extend(
+                    rendered
+                        .windows
+                        .iter()
+                        .map(|&(lo, hi)| (lo + 1, hi, render_range(lo, hi))),
+                ),
+            }
             symbols.extend(cluster.symbols.iter().cloned());
         }
         // Gap names (#1711) are paid from what selection left of this file's
@@ -3376,9 +3758,18 @@ impl CodeGraphEngine {
         if roots.is_empty() {
             return Ok(None);
         }
+        // Callers are told apart one by one, not by file (upstream #3265): a
+        // Rust file holds its `#[cfg(test)] mod tests` next to the production
+        // code it tests. The files the roots' callers need parsed are parsed
+        // side by side first.
+        let mut callers_of = Vec::with_capacity(roots.len());
+        for root in &roots {
+            callers_of.push(traverser.get_callers(&root.id, CALL_DEPTH)?);
+        }
+        let mut tests = self.test_code_reading();
+        tests.prepare(callers_of.iter().flatten().map(|caller| &caller.node));
         let mut entries: Vec<String> = Vec::new();
-        for root in roots {
-            let callers = traverser.get_callers(&root.id, CALL_DEPTH)?;
+        for (root, callers) in roots.into_iter().zip(callers_of) {
             let mut seen = HashSet::new();
             let mut uniq: Vec<&Node> = Vec::new();
             for c in &callers {
@@ -3389,16 +3780,18 @@ impl CodeGraphEngine {
             if uniq.is_empty() {
                 continue;
             }
-            let mut caller_files: Vec<String> = Vec::new();
-            let mut fseen = HashSet::new();
+            let mut test_files: Vec<&String> = Vec::new();
+            let mut non_test: Vec<&String> = Vec::new();
+            let (mut test_seen, mut non_test_seen) = (HashSet::new(), HashSet::new());
             for n in &uniq {
-                if fseen.insert(n.file_path.clone()) {
-                    caller_files.push(n.file_path.clone());
+                if tests.is_test_code(n) {
+                    if test_seen.insert(&n.file_path) {
+                        test_files.push(&n.file_path);
+                    }
+                } else if non_test_seen.insert(&n.file_path) {
+                    non_test.push(&n.file_path);
                 }
             }
-            let test_files: Vec<&String> =
-                caller_files.iter().filter(|f| is_test_file(f)).collect();
-            let non_test: Vec<&String> = caller_files.iter().filter(|f| !is_test_file(f)).collect();
 
             let shown = non_test
                 .iter()
@@ -3430,7 +3823,7 @@ impl CodeGraphEngine {
                 };
                 format!("; tests: {t}{tmore}")
             } else {
-                self.indirect_test_note(&uniq)
+                self.indirect_test_note(&uniq, &mut tests)
             };
             entries.push(format!(
                 "- `{}` ({}:{}) — {} caller{}{where_clause}{tests}",
@@ -3455,8 +3848,13 @@ impl CodeGraphEngine {
 
     /// Search beyond direct callers before making a test-coverage claim. The
     /// lookup budget bounds high-fan-in symbols; the display cap never prunes the
-    /// traversal frontier.
-    fn indirect_test_note(&self, direct_callers: &[&Node]) -> String {
+    /// traversal frontier. `tests` tells a test caller, as the blast radius
+    /// does; each hop's callers are prepared together.
+    fn indirect_test_note<R: FnMut(&str) -> Option<Arc<str>>>(
+        &self,
+        direct_callers: &[&Node],
+        tests: &mut TestCode<R, Arc<str>>,
+    ) -> String {
         const MAX_CALLER_HOPS: usize = 3;
         const CALLER_LOOKUP_BUDGET: usize = 64;
         const TEST_FILE_DISPLAY_CAP: usize = 2;
@@ -3477,9 +3875,9 @@ impl CodeGraphEngine {
             if frontier.is_empty() || budget == 0 {
                 break;
             }
-            let mut next = Vec::new();
-            let mut found = Vec::new();
-            let mut found_set = HashSet::new();
+            // The hop's callers first, so the files they need parsed are
+            // parsed side by side.
+            let mut hop = Vec::new();
             for node in &frontier {
                 if budget == 0 {
                     break;
@@ -3489,12 +3887,24 @@ impl CodeGraphEngine {
                     search_was_complete = false;
                     continue;
                 };
+                hop.push(callers);
+            }
+            tests.prepare(
+                hop.iter()
+                    .flatten()
+                    .map(|caller| &caller.node)
+                    .filter(|caller| !visited.contains(&caller.id)),
+            );
+            let mut next = Vec::new();
+            let mut found = Vec::new();
+            let mut found_set = HashSet::new();
+            for callers in hop {
                 for caller in callers {
                     let caller = caller.node;
                     if !visited.insert(caller.id.clone()) {
                         continue;
                     }
-                    if is_test_file(&caller.file_path) {
+                    if tests.is_test_code(&caller) {
                         if found_set.insert(caller.file_path.clone()) {
                             found.push(caller.file_path);
                         }
@@ -3566,9 +3976,13 @@ impl CodeGraphEngine {
 
     // === codegraph_status ================================================
 
-    /// `handleStatus` (`tools.ts:2863-2948`). Renders counts + nodes-by-kind +
-    /// languages. Pending-sync (watcher) + worktree-mismatch sections are
-    /// daemon-only (see KNOWN_DIFFS.md), so a static index omits them.
+    /// `handleStatus` (`tools.ts:2863-2948`). Renders counts, the versions
+    /// that built the index and run now, nodes-by-kind and languages (with the
+    /// languages that yielded no symbols, [`LanguageCoverage`]), then the
+    /// pending changes and the files whose symbols are
+    /// missing (the CLI's warnings, [`FilesMissingSymbols`]) when there are
+    /// any. The worktree-mismatch section is daemon-only (see KNOWN_DIFFS.md),
+    /// so a static index omits it.
     fn handle_status(&self, _args: &Value) -> anyhow::Result<ToolResult> {
         let counts = self.store.counts()?;
         let pending = codegraph_watch::pending_project_changes(&self.project_root, &self.store)?;
@@ -3584,6 +3998,27 @@ impl CodeGraphEngine {
             db_size as f64 / 1024.0 / 1024.0
         ));
         lines.push("**Backend:** node:sqlite (Node built-in) — full WAL + FTS5".to_string());
+        // Upstream's three version lines, in its place (`tools.ts:8763-8767`).
+        // The read gate admits only a current index, whose extraction version
+        // is the running one, so the third line reads `no` in practice; the
+        // judgment is still the CLI's (`reindexRecommended`). Upstream's
+        // one-time stale-index warning has no counterpart: an older index is
+        // upgraded before it is read, or refused (KNOWN_DIFFS.md).
+        let build = IndexBuild::of(&self.store)?;
+        lines.push(format!("**Index built with:** {}", build.describe()));
+        lines.push(format!(
+            "**Running CodeGraph:** v{} (extraction {})",
+            env!("CARGO_PKG_VERSION"),
+            codegraph_store::CURRENT_EXTRACTION_VERSION
+        ));
+        lines.push(format!(
+            "**Re-index recommended:** {}",
+            if build.reindex_recommended(counts.file_count > 0) {
+                "yes — the user can run `codegraph index`"
+            } else {
+                "no"
+            }
+        ));
         lines.push("**Journal mode:** wal (concurrent reads safe)".to_string());
         match codegraph_watch::watch_health(&self.project_root) {
             Some(codegraph_watch::WatchHealth::Healthy) => {
@@ -3607,12 +4042,37 @@ impl CodeGraphEngine {
             }
         }
         let by_lang = self.store.file_counts_by_language()?;
+        // Beside a language's file count, how many of its files yielded
+        // symbols when that is not all of them (upstream #3096), and the
+        // languages none of whose files did, judged as `codegraph status`
+        // judges them: files whose parse failed or that could not be read
+        // have warnings of their own and are left out.
+        let missing = FilesMissingSymbols::of(&self.store)?;
+        let coverage = LanguageCoverage::of(&self.store, &missing)?;
         if !by_lang.is_empty() {
             lines.push(String::new());
             lines.push("### Languages:".to_string());
             for (lang, count) in by_lang {
-                lines.push(format!("- {lang}: {count}"));
+                match coverage.parsed_short_of(&lang, count) {
+                    Some(parsed) => {
+                        lines.push(format!("- {lang}: {count} ({parsed} with symbols)"))
+                    }
+                    None => lines.push(format!("- {lang}: {count}")),
+                }
             }
+        }
+        if !coverage.unparsed_languages.is_empty() {
+            lines.push(String::new());
+            lines.push(format!(
+                "**No symbols from:** {} — those files are indexed, but nothing in them can be \
+                 searched or traced; Read them directly.",
+                coverage
+                    .unparsed_languages
+                    .iter()
+                    .map(|language| language.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
         }
         if !pending.is_empty() {
             lines.push(String::new());
@@ -3632,6 +4092,15 @@ impl CodeGraphEngine {
                 }
             }
         }
+        // The files whose symbols are missing, with the CLI's warnings: the
+        // content hash behind the pending list cannot see a wiped row or a
+        // parse that collapsed, and nothing lists a file the index could not
+        // read as pending while that lasts. Absent on a healthy index.
+        let missing_symbols = missing.warnings();
+        if !missing_symbols.is_empty() {
+            lines.push(String::new());
+            lines.extend(missing_symbols.iter().map(|line| format!("⚠ {line}")));
+        }
         // #1187: only appended when the interrupted-resolution marker is set, so a
         // healthy status is byte-identical to a pre-#1187 build. Tells the agent
         // the blast radius is incomplete until the next sync heals it.
@@ -3649,8 +4118,24 @@ impl CodeGraphEngine {
 
     // === codegraph_files =================================================
 
-    /// `handleFiles` (`tools.ts:2953-3010`). tree/flat/grouped formats.
+    /// `handleFiles` (`tools.ts:2953-3010`). tree/flat/grouped formats, and
+    /// the by-package listing (upstream #3090). An absent, null or empty
+    /// format is the tree, as colby's `args.format || 'tree'`; any other
+    /// format it does not know is an error that names the formats it does.
     fn handle_files(&self, args: &Value) -> anyhow::Result<ToolResult> {
+        let format = match args.get("format") {
+            None | Some(Value::Null) => "tree",
+            Some(Value::String(format)) if format.is_empty() => "tree",
+            Some(Value::String(format)) if FILES_FORMATS.contains(&format.as_str()) => {
+                format.as_str()
+            }
+            Some(other) => {
+                return Ok(ToolResult::error(format!(
+                    "Unknown format {other}: use one of {}.",
+                    FILES_FORMATS.join(", ")
+                )));
+            }
+        };
         let mut files = self.store.all_files()?;
         if files.is_empty() {
             return Ok(ToolResult::text(
@@ -3679,11 +4164,17 @@ impl CodeGraphEngine {
             .get("includeMetadata")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        let format = args.get("format").and_then(Value::as_str).unwrap_or("tree");
-
         let out = match format {
             "flat" => format_files_flat(&files, include_metadata),
             "grouped" => format_files_grouped(&files, include_metadata),
+            "package" => {
+                let lookup = PackageLookup::new(
+                    &self.project_root,
+                    &self.canonical_root,
+                    self.config.indexing.max_file_size,
+                );
+                format_files_by_package(lookup, &files, include_metadata)
+            }
             _ => format_files_tree(&files, include_metadata),
         };
         Ok(ToolResult::text(truncate_output(&out)))
@@ -3739,19 +4230,20 @@ impl CodeGraphEngine {
                 .map(|r| vec![r.node])
                 .unwrap_or_default());
         }
-        let results = self.search_qualified(symbol, 50)?;
-        if results.is_empty() {
+        // A qualified lookup (`Session.request`, `stage_apply::run`,
+        // `refresh.Discovery.refresh`): the search's matching hits, else the
+        // exact-name index's, shared with explore and the CLI. No match is no
+        // match: a qualified lookup must not fall back to a fuzzy hit (#173).
+        let go_packages = self.go_packages();
+        let mut sorted = qualified_symbol_matches(
+            &self.store,
+            symbol,
+            &self.project_name_tokens(),
+            Some(&go_packages),
+        )?;
+        if sorted.is_empty() {
             return Ok(Vec::new());
         }
-        let exact: Vec<Node> = results
-            .iter()
-            .filter(|n| matches_symbol(n, symbol))
-            .cloned()
-            .collect();
-        if exact.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut sorted = exact;
         self.sort_generated_last(&mut sorted)?;
         Ok(sorted)
     }
@@ -3772,18 +4264,38 @@ impl CodeGraphEngine {
 
     /// [`Self::find_all_symbols`] without the memo.
     fn look_up_all_symbols(&self, symbol: &str) -> anyhow::Result<AllSymbols> {
-        let results = self.search_qualified(symbol, 50)?;
-        if results.is_empty() {
+        // A Nix option path (`launchd.user.agents`) names the option's
+        // declaration and write sites, which no qualified-name match reaches;
+        // a graph without Nix nodes falls through.
+        let nix = nix_option_nodes(&self.store, symbol)?;
+        if !nix.is_empty() {
             return Ok(AllSymbols {
-                nodes: Vec::new(),
+                nodes: nix,
                 note: String::new(),
             });
         }
-        let exact: Vec<Node> = results
-            .iter()
-            .filter(|n| matches_symbol(n, symbol))
-            .cloned()
-            .collect();
+        // A name holding a lone colon (`Account:deposit`, `pkg.mod:main`) goes
+        // to the shared lookup too: as written, then with its colons read as
+        // scopes, through the exact-name index when the search's cut misses it.
+        let exact: Vec<Node> = if is_qualified_symbol(symbol) || has_lone_colon(symbol) {
+            let go_packages = self.go_packages();
+            qualified_symbol_matches(
+                &self.store,
+                symbol,
+                &self.project_name_tokens(),
+                Some(&go_packages),
+            )?
+        } else {
+            let options = SearchOptions {
+                limit: Some(50),
+                ..Default::default()
+            };
+            search_nodes(&self.store, symbol, &options, &self.project_name_tokens())?
+                .into_iter()
+                .map(|r| r.node)
+                .filter(|n| matches_symbol(n, symbol))
+                .collect()
+        };
         if exact.len() <= 1 {
             return Ok(AllSymbols {
                 nodes: exact,
@@ -3817,8 +4329,7 @@ impl CodeGraphEngine {
         let traverser = GraphTraverser::new(&self.store);
         let mut summary = GodotHonesty::default();
         let mut seen = HashSet::new();
-        for node in nodes {
-            let reach = traverser.godot_dynamic_reachability(node)?;
+        for reach in traverser.godot_dynamic_reachability_of(nodes)? {
             for r in &reach.reached_by {
                 match r {
                     GodotReach::SceneOrResourceLink => summary.reached_via_scene = true,
@@ -3835,25 +4346,6 @@ impl CodeGraphEngine {
         Ok(summary)
     }
 
-    /// FTS search + the colon-strip fallback for qualified names
-    /// (`tools.ts:3241-3248`).
-    fn search_qualified(&self, symbol: &str, limit: i64) -> anyhow::Result<Vec<Node>> {
-        let opts = SearchOptions {
-            limit: Some(limit),
-            ..Default::default()
-        };
-        let mut results = search_nodes(&self.store, symbol, &opts, &self.project_name_tokens())?;
-        let is_qualified = symbol.contains(['.', '/']) || symbol.contains("::");
-        if results.is_empty()
-            && is_qualified
-            && let Some(tail) = last_qualifier_part(symbol)
-            && tail != symbol
-        {
-            results = search_nodes(&self.store, tail, &opts, &self.project_name_tokens())?;
-        }
-        Ok(results.into_iter().map(|r| r.node).collect())
-    }
-
     /// Which indexed files define a symbol spelled like this query token
     /// (upstream `filesDefiningSymbol`, #2071): exact names only, and the shared
     /// matcher for a qualified token, so it agrees with how explore resolves
@@ -3861,18 +4353,19 @@ impl CodeGraphEngine {
     /// (a file, import, export or parameter) does not count. A lookup error
     /// answers "none", which leaves the span's pins as they were.
     fn files_defining_symbol(&self, symbol: &str) -> Vec<String> {
-        let qualified = symbol.contains(['.', '/']) || symbol.contains("::");
+        let qualified = is_qualified_symbol(symbol);
         let name = if qualified {
-            last_qualifier_part(symbol).unwrap_or(symbol)
+            last_qualifier_part(symbol)
         } else {
             symbol
         };
         let Ok(nodes) = self.store.nodes_by_name(name) else {
             return Vec::new();
         };
+        let go_packages = self.go_packages();
         nodes
             .into_iter()
-            .filter(|n| !qualified || matches_symbol(n, symbol))
+            .filter(|n| !qualified || matches_symbol_in(n, symbol, Some(&go_packages)))
             .filter(|n| {
                 !matches!(
                     n.kind,
@@ -4046,13 +4539,16 @@ impl CodeGraphEngine {
         if query.trim().is_empty() {
             return Ok(Vec::new());
         }
-        let seed_names = get_segment_matches(&self.store, &extract_segment_search_words(query), 8)
-            .into_iter()
-            .map(|matched| matched.name)
-            .collect();
-        let results = search_nodes(
+        let search = explore_search_query(query);
+        let seed_names =
+            get_segment_matches(&self.store, &extract_segment_search_words(&search.words), 8)
+                .into_iter()
+                .map(|matched| matched.name)
+                .collect();
+        let results = search_parsed_nodes(
             &self.store,
-            query,
+            &search.words,
+            &search.parsed,
             &SearchOptions {
                 kinds: HIGH_VALUE_KINDS.to_vec(),
                 limit: Some(8),
@@ -5049,6 +5545,15 @@ enum CallDir {
     Callees,
 }
 
+impl CallDir {
+    fn call_sites(self) -> CallSiteDirection {
+        match self {
+            Self::Callers => CallSiteDirection::Callers,
+            Self::Callees => CallSiteDirection::Callees,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct AllSymbols {
     nodes: Vec<Node>,
@@ -5448,6 +5953,49 @@ struct ClusterRange {
     /// The window of an oversize spine method after its head: it renders, but
     /// names nothing the head does not already name.
     continuation: bool,
+    /// A definition the query named, or one of the Flow's named nodes
+    /// (upstream `named`, #2486).
+    named: bool,
+    /// The symbol's own lines, kept whole when an oversize spine method is
+    /// cut to its windows; `None` for an anchored line span.
+    definition: Option<(usize, usize)>,
+}
+
+/// One member's 1-based source range in a [`Cluster`], with what orders it
+/// when the cluster has to shrink.
+#[derive(Clone, Copy)]
+struct MemberSpan {
+    start: usize,
+    end: usize,
+    importance: u32,
+    /// On the Flow's spine.
+    spine: bool,
+    /// A definition the query named, or one of the Flow's named nodes.
+    named: bool,
+}
+
+/// What a cluster renders as: windows of its padded span, 0-based with an
+/// exclusive end.
+#[derive(Clone)]
+struct ClusterWindows {
+    windows: Vec<(usize, usize)>,
+    /// The windows leave some of the cluster's lines out.
+    windowed: bool,
+    /// The focus lines the windows were grown around, when they are a
+    /// ceiling cut of the cluster's whole span; a body such a window cuts says
+    /// where (#2486). `None` for a cluster sent whole and for members kept
+    /// whole.
+    ceiling_focus: Option<Vec<usize>>,
+}
+
+impl ClusterWindows {
+    fn whole(start_idx: usize, end_idx: usize) -> Self {
+        Self {
+            windows: vec![(start_idx, end_idx)],
+            windowed: false,
+            ceiling_focus: None,
+        }
+    }
 }
 
 /// A merged run of adjacent ranges (`tools.ts:2744-2771`).
@@ -5458,10 +6006,12 @@ struct Cluster {
     /// Every member's name, kind and definition line, so the header can name
     /// the ones a trim cut (#1711).
     members: Vec<ElidedSymbol>,
-    /// Every member's `(start, end, importance, on the spine)` source range,
-    /// 1-based, so a cluster can render its protected members without its
-    /// incidental ones (#2062).
-    spans: Vec<(usize, usize, u32, bool)>,
+    /// Every member's source range, so a cluster can render its protected
+    /// members without its incidental ones (#2062).
+    spans: Vec<MemberSpan>,
+    /// Every member definition's `(start, end, name)`, 1-based: what a cut
+    /// note names (#2486).
+    definitions: Vec<(usize, usize, String)>,
     score: u32,
     max_importance: u32,
     /// Holds a spine node (upstream `hasSpine`).
@@ -5478,6 +6028,7 @@ impl Cluster {
             symbols: Vec::new(),
             members: Vec::new(),
             spans: Vec::new(),
+            definitions: Vec::new(),
             score: 0,
             max_importance: 0,
             has_spine: false,
@@ -5494,7 +6045,21 @@ impl Cluster {
             self.symbols.push(r.label.clone());
             self.members.push(r.member.clone());
         }
-        self.spans.push((r.start, r.end, r.importance, r.spine));
+        self.spans.push(MemberSpan {
+            start: r.start,
+            end: r.end,
+            importance: r.importance,
+            spine: r.spine,
+            named: r.named,
+        });
+        if let Some((start, end)) = r.definition
+            && !self
+                .definitions
+                .iter()
+                .any(|d| d.0 == start && d.1 == end && d.2 == r.member.name)
+        {
+            self.definitions.push((start, end, r.member.name.clone()));
+        }
         self.score += r.importance;
         self.max_importance = self.max_importance.max(r.importance);
         self.has_spine |= r.spine;
@@ -5631,6 +6196,118 @@ fn window_to_ceiling(
     }
     let covers_all = merged.len() == 1 && merged[0] == (start_idx, end_idx);
     (merged, !covers_all)
+}
+
+/// The note a body cut short carries where it is cut: which of its lines
+/// were left out, and the explore query that returns them. A line range is a
+/// query explore renders as exactly that span, so the rest is one call away;
+/// asking for the symbol by name again would return the same window
+/// (upstream `elidedBodyNote`, #2486).
+fn elided_body_note(file_path: &str, name: &str, from: usize, to: usize) -> String {
+    format!(
+        "\n… lines {from}-{to} of `{name}` elided — codegraph_explore `{}` returns them",
+        cut_note_query(file_path, from, to)
+    )
+}
+
+/// The follow-up [`elided_body_note`] names: the path as text output writes
+/// it, then the line range.
+fn cut_note_query(file_path: &str, from: usize, to: usize) -> String {
+    format!("{}:{from}-{to}", escape_name(file_path))
+}
+
+/// What a follow-up explore call pins at most: its `maxFiles` default, as
+/// `handle_explore` caps it for path pins.
+fn follow_up_max_pins(budget: &ExploreOutputBudget) -> usize {
+    budget.default_max_files.clamp(1, 20).min(8)
+}
+
+/// What [`note_cut_windows`] needs of the cluster a ceiling window cut.
+struct CeilingCut<'a> {
+    /// The cluster's padded span end, 0-based exclusive. No note runs past it,
+    /// so a window that reaches it, which was not cut, gets none; nor does an
+    /// oversize spine method's definition, which can run on past its cluster,
+    /// claim lines another cluster may show.
+    source_end: usize,
+    /// The cluster's member definitions, `(start, end, name)`, 1-based.
+    definitions: &'a [(usize, usize, String)],
+    /// The 1-based focus lines the windows were grown around.
+    focus: &'a [usize],
+}
+
+/// Each of `windows` (a ceiling cut of a cluster's span, 0-based with an
+/// exclusive end, sorted) as `(lo, hi, note)`: where a window ends inside a
+/// member definition's body, the note names the lines it left out, up to the
+/// member's end or the next window. The innermost member wins, so a method
+/// cut inside a class names the method (upstream `noteCutBodies`, #2486).
+///
+/// Each note is paid for by the window it ends, which gives up lines from its
+/// end until it costs no more than it did. Never its member's first line, a
+/// focus line, a line of the window's first [`MIN_WINDOW_LINES`], or a line
+/// of a member the window shows whole. So a note costs a line or two of the
+/// body it is cut from and nothing anywhere else; a window that cannot pay
+/// goes out as it was, without a note. So does one whose note's follow-up
+/// `reads_back(from, to)` says explore would not read back as this file and
+/// those lines ([`CodeGraphEngine::cut_note_reads_back`]).
+fn note_cut_windows(
+    file_lines: &[&str],
+    file_path: &str,
+    windows: &[(usize, usize)],
+    cut: &CeilingCut<'_>,
+    reads_back: &dyn Fn(usize, usize) -> bool,
+) -> Vec<(usize, usize, String)> {
+    windows
+        .iter()
+        .enumerate()
+        .map(|(i, &(lo, hi))| {
+            let unchanged = (lo, hi, String::new());
+            let Some(host) = cut
+                .definitions
+                .iter()
+                .filter(|d| d.0 <= hi && d.1 > hi)
+                .min_by_key(|d| d.1 - d.0)
+            else {
+                return unchanged;
+            };
+            let hole_end = host
+                .1
+                .min(windows.get(i + 1).map_or(usize::MAX, |next| next.0))
+                .min(cut.source_end);
+            let mut lowest = (lo + MIN_WINDOW_LINES).max(host.0);
+            for &line in cut.focus {
+                if line > lo && line <= hi {
+                    lowest = lowest.max(line);
+                }
+            }
+            for d in cut.definitions {
+                if d.0 > lo && d.1 <= hi {
+                    lowest = lowest.max(d.1);
+                }
+            }
+            let original = rendered_range_cost(file_lines, lo, hi);
+            let mut cost = original;
+            let mut end = hi;
+            while end >= lowest {
+                let note = if hole_end > end {
+                    elided_body_note(file_path, &host.2, end + 1, hole_end)
+                } else {
+                    String::new()
+                };
+                if cost + note.len() <= original {
+                    // Whether the follow-up reads back turns on the path, not
+                    // on where the window ends, so asking once is enough.
+                    if !note.is_empty() && !reads_back(end + 1, hole_end) {
+                        return unchanged;
+                    }
+                    return (lo, end, note);
+                }
+                // Give up line `end`: its number, tab, text and separator.
+                cost -= decimal_width(end) + 1 + file_lines[end - 1].len() + 1;
+                end -= 1;
+            }
+            unchanged
+        })
+        .collect()
 }
 
 /// Cuts each oversize spine method among `ranges` (sorted by start) to its
@@ -5962,32 +6639,140 @@ fn format_search_results(nodes: &[Node]) -> String {
     lines.join("\n")
 }
 
-/// `formatNodeList` (`tools.ts:3340-3350`).
-fn format_node_list(title: &str, nodes: &[Node]) -> String {
-    let mut lines = vec![format!("## {title} ({} found)", nodes.len()), String::new()];
-    for node in nodes {
-        let location = if node.start_line != 0 {
-            format!(":{}", node.start_line)
-        } else {
-            String::new()
-        };
-        lines.push(format!(
-            "- {} ({}) - {}{}",
-            node_name(node),
-            node.kind.as_str(),
-            escape_name(&node.file_path),
-            location
-        ));
-    }
+/// `formatNodeList` (`tools.ts:9180-9190` at v1.6.4).
+fn format_call_list(title: &str, rows: &[CallSiteRow], dir: CallDir) -> String {
+    let mut lines = vec![format!("## {title} ({} found)", rows.len()), String::new()];
+    lines.extend(rows.iter().map(|row| call_list_entry(row, dir)));
     lines.join("\n")
 }
 
-/// `formatImpact` (`tools.ts:3352-3378`): group by file (insertion order).
-fn format_impact(symbol: &str, nodes: &[&Node]) -> String {
+/// One callers/callees entry (upstream `formatNodeListEntry`, #2909): name,
+/// kind and location, and whether the symbol calls itself. A caller reads at
+/// the lines its calls sit on, the first [`CALL_SITES_SHOWN`], the lines to
+/// edit when the symbol changes; a callee at its own declaration, where a call
+/// leads. A caller whose edges carry no line reads at its declaration.
+fn call_list_entry(row: &CallSiteRow, dir: CallDir) -> String {
+    let node = &row.node;
+    let sites = match dir {
+        CallDir::Callers => call_site_lines(&row.edges),
+        CallDir::Callees => Vec::new(),
+    };
+    let location = if !sites.is_empty() {
+        format!(":{}", format_call_site_lines(&sites, CALL_SITES_SHOWN))
+    } else if node.start_line != 0 {
+        format!(":{}", node.start_line)
+    } else {
+        String::new()
+    };
+    let itself = if row.recursive {
+        " — calls itself"
+    } else {
+        ""
+    };
+    format!(
+        "- {} ({}) - {}{location}{itself}",
+        node_name(node),
+        node.kind.as_str(),
+        escape_name(&node.file_path),
+    )
+}
+
+/// A path's first folder, or `""` for a file at the project root.
+fn top_level_folder(path: &str) -> &str {
+    match path.find('/') {
+        Some(slash) if slash > 0 => &path[..slash],
+        _ => "",
+    }
+}
+
+/// The order in which a capped multi-definition list fills its lines
+/// (upstream `definitionCapOrder`, #1657): of the `indices` into `nodes`, the
+/// first definition in each language, then the first in each top-level folder
+/// within a language, then the rest, each tier in the order given. A set
+/// within one language and folder keeps its order.
+fn definition_cap_order(nodes: &[Node], indices: &[usize]) -> Vec<usize> {
+    let mut languages = HashSet::new();
+    let mut folders = HashSet::new();
+    let (mut language_firsts, mut folder_firsts, mut rest) = (Vec::new(), Vec::new(), Vec::new());
+    for &i in indices {
+        let n = &nodes[i];
+        let new_folder = folders.insert((n.language, top_level_folder(&n.file_path)));
+        if languages.insert(n.language) {
+            language_firsts.push(i);
+        } else if new_folder {
+            folder_firsts.push(i);
+        } else {
+            rest.push(i);
+        }
+    }
+    language_firsts.extend(folder_firsts);
+    language_firsts.extend(rest);
+    language_firsts
+}
+
+/// What a capped definition list left out, by language and top-level folder,
+/// largest first (upstream `describeOmittedDefinitions`): `35 typescript in
+/// client/, 2 python at the project root`, past
+/// [`OMITTED_DEFINITIONS_NAMED`] groups `N elsewhere`.
+fn describe_omitted_definitions<'a>(nodes: impl IntoIterator<Item = &'a Node>) -> String {
+    let mut groups: Vec<(Language, &str, usize)> = Vec::new();
+    for n in nodes {
+        let folder = top_level_folder(&n.file_path);
+        match groups
+            .iter_mut()
+            .find(|(language, at, _)| *language == n.language && *at == folder)
+        {
+            Some(group) => group.2 += 1,
+            None => groups.push((n.language, folder, 1)),
+        }
+    }
+    // Stable: equal counts keep the order they first appeared in.
+    groups.sort_by_key(|group| std::cmp::Reverse(group.2));
+    let mut parts = groups
+        .iter()
+        .take(OMITTED_DEFINITIONS_NAMED)
+        .map(|(language, folder, count)| {
+            let place = if folder.is_empty() {
+                "at the project root".to_string()
+            } else {
+                format!("in {}/", escape_name(folder))
+            };
+            format!("{count} {} {place}", language.as_str())
+        })
+        .collect::<Vec<_>>();
+    let elsewhere: usize = groups
+        .iter()
+        .skip(OMITTED_DEFINITIONS_NAMED)
+        .map(|group| group.2)
+        .sum();
+    if elsewhere > 0 {
+        parts.push(format!("{elsewhere} elsewhere"));
+    }
+    parts.join(", ")
+}
+
+/// `formatImpact` (`tools.ts:9238-9265` at v1.6.4): group by file (insertion
+/// order). A walk the safety budget stopped says so, and how to narrow it.
+fn format_impact(symbol: &str, nodes: &[&Node], truncated: bool) -> String {
     let mut lines = vec![
-        format!("## Impact: \"{symbol}\" affects {} symbols", nodes.len()),
+        format!(
+            "## Impact: \"{symbol}\" affects {} symbols{}",
+            nodes.len(),
+            if truncated {
+                " (truncated at safety limit)"
+            } else {
+                ""
+            }
+        ),
         String::new(),
     ];
+    if truncated {
+        lines.push(
+            "> Result truncated to protect the MCP process on a high-fanout graph. Narrow with `file` or reduce `depth`."
+                .to_string(),
+        );
+        lines.push(String::new());
+    }
     let mut order: Vec<String> = Vec::new();
     let mut by_file: HashMap<String, Vec<&Node>> = HashMap::new();
     for n in nodes {
@@ -6133,6 +6918,34 @@ fn format_files_grouped(files: &[FileRecord], include_metadata: bool) -> String 
     lines.join("\n")
 }
 
+/// `formatFilesByPackage` (upstream #3090), headed as
+/// [`format_files_grouped`] heads its sections.
+fn format_files_by_package(
+    lookup: PackageLookup,
+    files: &[FileRecord],
+    include_metadata: bool,
+) -> String {
+    let groups = lookup.group(files, |file| file.path.as_str());
+    let mut lines = vec![format!("## {}", listing_title(&groups)), String::new()];
+    for group in &groups {
+        lines.push(format!("### {}", group_title(group)));
+        for f in &group.files {
+            if include_metadata {
+                lines.push(format!(
+                    "- {} ({}, {} symbols)",
+                    escape_name(&f.path),
+                    f.language.as_str(),
+                    f.node_count
+                ));
+            } else {
+                lines.push(format!("- {}", escape_name(&f.path)));
+            }
+        }
+        lines.push(String::new());
+    }
+    lines.join("\n")
+}
+
 /// `formatFilesTree` (`tools.ts:3077-3147`).
 fn format_files_tree(files: &[FileRecord], include_metadata: bool) -> String {
     let mut sorted: Vec<&FileRecord> = files.iter().collect();
@@ -6216,7 +7029,7 @@ fn number_source_lines_at(slice: &[&str], first_line_number: usize) -> String {
 /// here and first rounds down to a character boundary, so no character is
 /// split; upstream slices UTF-16 code units, which can split a surrogate pair.
 fn truncate_output(text: &str) -> String {
-    const MAX: usize = 50_000;
+    const MAX: usize = MAX_OUTPUT_BYTES;
     if text.len() <= MAX {
         return text.to_string();
     }
@@ -6507,86 +7320,6 @@ fn reading_matches_hint(file_path: &str, hint: &str) -> bool {
         .is_some_and(|prefix| prefix.ends_with('/'))
 }
 
-/// `matchesSymbol` (`tools.ts:3175-3210`).
-fn matches_symbol(node: &Node, symbol: &str) -> bool {
-    let mut symbol = symbol;
-    if let Some((without_arity, requested_arity)) = split_erlang_arity(symbol)
-        && let Some((_, node_arity)) = split_erlang_arity(&node.qualified_name)
-    {
-        if requested_arity != node_arity {
-            return false;
-        }
-        symbol = without_arity;
-    }
-    if node.name == symbol {
-        return true;
-    }
-    if node.kind == NodeKind::File && strip_ext(&node.name) == symbol {
-        return true;
-    }
-    if !(symbol.contains(['.', '/', ':']) || symbol.contains("::")) {
-        return false;
-    }
-    let parts: Vec<&str> = symbol
-        .split(['.', '/', ':'])
-        .filter(|p| !p.is_empty())
-        .collect();
-    if parts.len() < 2 {
-        return false;
-    }
-    let last = parts[parts.len() - 1];
-    if node.name != last {
-        return false;
-    }
-    let colon_suffix = parts.join("::");
-    if node.qualified_name.contains(&colon_suffix) {
-        return true;
-    }
-    let hints: Vec<&str> = parts[..parts.len() - 1].to_vec();
-    if hints.is_empty() {
-        return false;
-    }
-    let segments: Vec<&str> = node
-        .file_path
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .collect();
-    hints.iter().all(|hint| {
-        segments
-            .iter()
-            .any(|seg| *seg == *hint || strip_ext(seg) == *hint)
-    })
-}
-
-fn strip_ext(s: &str) -> &str {
-    match s.rfind('.') {
-        Some(i) if i > 0 => &s[..i],
-        _ => s,
-    }
-}
-
-fn last_qualifier_part(symbol: &str) -> Option<&str> {
-    let symbol = split_erlang_arity(symbol)
-        .map(|(base, _)| base)
-        .unwrap_or(symbol);
-    let parts: Vec<&str> = symbol
-        .split(['.', '/', ':'])
-        .filter(|p| !p.is_empty())
-        .collect();
-    parts.last().copied()
-}
-
-fn split_erlang_arity(symbol: &str) -> Option<(&str, &str)> {
-    let (base, arity) = symbol.rsplit_once('/')?;
-    if base.is_empty()
-        || !(1..=3).contains(&arity.len())
-        || !arity.bytes().all(|byte| byte.is_ascii_digit())
-    {
-        return None;
-    }
-    Some((base, arity))
-}
-
 /// Ports the typed-bus `HANDLER_METHODS` regex (`tools.ts:1816`): the runtime
 /// target convention for a request type's handler class.
 fn is_handler_method_name(name: &str) -> bool {
@@ -6667,41 +7400,396 @@ fn has_camel_hump(token: &str) -> bool {
         .any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase())
 }
 
-/// File extensions the seeder strips from a token (upstream `FILE_EXT`), so
-/// `compiler.py` reads as `compiler`.
-static SEEDER_FILE_EXT: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(
-        r"(?i)\.(?:java|kt|kts|ts|tsx|js|jsx|mjs|cjs|cs|py|go|rb|php|swift|rs|cpp|cc|cxx|c|h|hpp|scala|lua|dart|vue|svelte|astro|erl|hrl)$",
-    )
-    .expect("seeder file-extension regex is valid")
-});
-
-/// A token shaped like a symbol name (upstream's seeder test), ASCII only as in
-/// JavaScript's `\w`: `get_select`, `SQLCompiler.as_sql`, `Engine::ServeHTTP`.
+/// A word shaped like an ASCII symbol name, `get_select`, `SQLCompiler.as_sql`,
+/// `Engine::ServeHTTP`: the names [`explore_search_query`]'s bound counts
+/// (`MAX_QUERY_SYMBOLS`).
 static SEEDER_SYMBOL_TOKEN: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"^[A-Za-z_$][A-Za-z0-9_$]*(?:(?:::|\.)[A-Za-z0-9_$]+)*$")
         .expect("seeder symbol-token regex is valid")
 });
 
-/// The query's symbol-shaped tokens, split as upstream's named-symbol seeder
-/// splits them, in order, deduped and capped.
+/// The query's name tokens as upstream's named-symbol seeder reads them
+/// (`exploreQueryTokens`), in order, deduped and capped: the Flow's
+/// ([`flow_tokens`]), names in any script included.
 fn exact_symbol_tokens(query: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for raw in query.split(|c: char| c.is_whitespace() || matches!(c, ',' | '(' | ')' | '[' | ']'))
-    {
-        let token = SEEDER_FILE_EXT.replace(raw, "");
-        let token = token.trim();
-        if token.len() < 3 || !SEEDER_SYMBOL_TOKEN.is_match(token) {
+    flow_tokens(query)
+}
+
+/// A query word without the punctuation around it that no identifier holds
+/// (`run?` → `run`, `(OrderStateMachine,` → `OrderStateMachine`).
+fn query_word_core(word: &str) -> &str {
+    word.trim_matches(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+}
+
+/// Whether a query word is shaped like code: a camel hump, an underscore, or
+/// a qualifier separator (`::`, or a `.` between two letters or digits).
+fn is_code_shaped_word(word: &str) -> bool {
+    let core = query_word_core(word);
+    let chars: Vec<char> = core.chars().collect();
+    core.contains('_')
+        || core.contains("::")
+        || chars
+            .windows(2)
+            .any(|pair| (pair[0].is_lowercase() || pair[0].is_numeric()) && pair[1].is_uppercase())
+        || chars.windows(3).any(|triple| {
+            triple[1] == '.' && triple[0].is_alphanumeric() && triple[2].is_alphanumeric()
+        })
+}
+
+/// The byte ranges of `word`'s full-text terms ([`fts_terms`]), in order.
+fn fts_term_spans(word: &str) -> Vec<std::ops::Range<usize>> {
+    // `fts_terms` yields slices of `word` itself.
+    let base = word.as_ptr() as usize;
+    fts_terms(word)
+        .map(|term| {
+            let start = term.as_ptr() as usize - base;
+            start..start + term.len()
+        })
+        .collect()
+}
+
+/// Whether a full-text term holds one letter or digit and no more (`s`,
+/// `1,`, `x`).
+fn holds_one_letter_or_digit(term: &str) -> bool {
+    let mut letters = term.chars().filter(|c| c.is_alphanumeric());
+    letters.next().is_some() && letters.next().is_none()
+}
+
+/// Whether a full-text term holds digits and no letter (`10.0,`, `1,`,
+/// `3}`).
+fn holds_digits_alone(term: &str) -> bool {
+    let mut alphanumerics = term.chars().filter(|c| c.is_alphanumeric()).peekable();
+    alphanumerics.peek().is_some() && alphanumerics.all(char::is_numeric)
+}
+
+/// The ends of English contractions: the `s` of `it's`, the `t` of `isn't`,
+/// the `d` of `I'd`, the `m` of `I'm`, the `ve` of `should've`, the `re` of
+/// `you're` and the `ll` of `we'll`.
+const CONTRACTION_ENDS: [&str; 7] = ["s", "t", "d", "m", "ve", "re", "ll"];
+
+/// Whether the term at `span` of `word` is a contraction's end: it comes
+/// right after a `'` and is, without the characters at its ends that are
+/// neither letters nor digits, one of [`CONTRACTION_ENDS`] in any case
+/// (`ve`, `LL`, the `re,` of `you're,`).
+fn is_contraction_end(word: &str, span: &std::ops::Range<usize>) -> bool {
+    word[..span.start].ends_with('\'') && {
+        let core = word[span.clone()].trim_matches(|c: char| !c.is_alphanumeric());
+        CONTRACTION_ENDS
+            .iter()
+            .any(|end| core.eq_ignore_ascii_case(end))
+    }
+}
+
+/// `word` without its pieces: the full-text terms ([`fts_terms`]) of a word
+/// the search reads as two or more terms that are a term of one letter or
+/// digit (the `s` of `what's`, the `x` of `{"x":1}`), a term of digits
+/// alone (the `10.0,` of `"x":10.0,`, the `3}` of `"retry":3}`) or a
+/// contraction's end after a `'` ([`is_contraction_end`]: the `ve` of
+/// `should've`, the `ll` of `we'll`). The index reads every term as a
+/// prefix, and a term of digits as a phrase ending in one (`10 0*`), so each
+/// such term costs the search a read of every indexed word that starts with
+/// its last part, and a pasted list of numbers is little else.
+/// Only the term goes: the characters around it stay, and every other term
+/// stays whole, its own parts of one letter or digit included (`Point.x`,
+/// `i18n.t`, `a.b.c`, `x86_64`). A word read as one term keeps it (`a`,
+/// `(x)`, `x.`, `42`, `10.0,`, `'ve'`, `or:2`, whose `or` the search
+/// drops).
+fn without_pieces(word: &str) -> std::borrow::Cow<'_, str> {
+    let pieces: Vec<std::ops::Range<usize>> = fts_term_spans(word);
+    if pieces.len() < 2 {
+        return std::borrow::Cow::Borrowed(word);
+    }
+    let pieces: Vec<std::ops::Range<usize>> = pieces
+        .into_iter()
+        .filter(|term| {
+            let text = &word[term.clone()];
+            holds_one_letter_or_digit(text)
+                || holds_digits_alone(text)
+                || is_contraction_end(word, term)
+        })
+        .collect();
+    if pieces.is_empty() {
+        return std::borrow::Cow::Borrowed(word);
+    }
+    let mut out = String::with_capacity(word.len());
+    let mut at = 0;
+    for piece in pieces {
+        out.push_str(&word[at..piece.start]);
+        at = piece.end;
+    }
+    out.push_str(&word[at..]);
+    std::borrow::Cow::Owned(out)
+}
+
+/// Whether `read`, what [`without_pieces`] made of `word`, is a leftover:
+/// `word` lost pieces (taking a piece out only shortens a word) and what is
+/// left holds no letter or digit, such as the `:` of `12:5` or
+/// `127.0.0.1:8080`, the `'` of `I'd` and the `()` of `f(1)`. The search and
+/// its scoring would read it as a word of its own: `createSourceFile :`
+/// earns the definitions of `createSourceFile` no exact-name bonus, as a
+/// query of one word would.
+fn is_leftover(word: &str, read: &str) -> bool {
+    read.len() < word.len() && !read.chars().any(char::is_alphanumeric)
+}
+
+/// `text` with each whitespace-separated word but those `as_typed` holds
+/// read by [`without_pieces`], its whitespace and repeats kept. A word that
+/// is a leftover then ([`is_leftover`]) goes with the whitespace before it,
+/// or after it when no word stays before it; the caller keeps a word that
+/// searches something.
+fn text_without_pieces(text: &str, as_typed: impl Fn(&str) -> bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut leading = None;
+    let mut kept_any = false;
+    while let Some(start) = rest.find(|c: char| !c.is_whitespace()) {
+        let space = &rest[..start];
+        leading.get_or_insert(space);
+        rest = &rest[start..];
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let word = &rest[..end];
+        rest = &rest[end..];
+        let read = if as_typed(word) {
+            std::borrow::Cow::Borrowed(word)
+        } else {
+            without_pieces(word)
+        };
+        if is_leftover(word, &read) {
             continue;
         }
-        if !out.iter().any(|seen| seen == token) {
-            out.push(token.to_string());
+        out.push_str(if kept_any {
+            space
+        } else {
+            leading.unwrap_or_default()
+        });
+        out.push_str(&read);
+        kept_any = true;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Keeps the words `order` lists while they hold at most `bound` full-text
+/// terms in all, each whole (`kept[i]` its length). The word that would pass
+/// the bound keeps the terms that fit, as its text up to the end of the last
+/// of them, and the words after it nothing.
+fn keep_within_terms(
+    order: &[usize],
+    bound: usize,
+    words: &[std::borrow::Cow<'_, str>],
+    term_ends: &[Vec<usize>],
+    kept: &mut [usize],
+) {
+    let mut held = 0;
+    for &i in order {
+        let ends = &term_ends[i];
+        if held + ends.len() <= bound {
+            held += ends.len();
+            kept[i] = words[i].len();
+            continue;
         }
-        if out.len() >= MAX_EXACT_SYMBOL_TOKENS {
-            break;
+        if let Some(&end) = (bound - held)
+            .checked_sub(1)
+            .and_then(|last| ends.get(last))
+        {
+            kept[i] = kept[i].max(end);
+        }
+        return;
+    }
+}
+
+/// The distinct text words of a query as `read` reads them, and how much of
+/// each the bounds keep.
+struct BoundedWords<'a> {
+    /// Each word as read: by `read`, or as typed when what `read` leaves of
+    /// all of them searches for no letter or digit; otherwise a leftover
+    /// ([`is_leftover`]) is read as nothing.
+    read: Vec<std::borrow::Cow<'a, str>>,
+    /// The bytes of each reading kept: all of it, the part up to the end of
+    /// one of its terms, or none.
+    kept: Vec<usize>,
+    /// Whether `read` changed a word that is kept as read.
+    pieces_dropped: bool,
+}
+
+impl BoundedWords<'_> {
+    fn keeps_every_word(&self) -> bool {
+        self.kept
+            .iter()
+            .zip(&self.read)
+            .all(|(&len, word)| len == word.len())
+    }
+}
+
+/// Reads `words` with `read` and keeps at most [`MAX_QUERY_TERMS`] of their
+/// full-text terms, and the terms of at most [`MAX_QUERY_SYMBOLS`] symbol
+/// names besides ([`keep_within_terms`]), code-shaped words first in both.
+fn bound_words<'a>(
+    words: &[&'a str],
+    read: fn(&'a str) -> std::borrow::Cow<'a, str>,
+) -> BoundedWords<'a> {
+    let mut read_words: Vec<std::borrow::Cow<'a, str>> =
+        words.iter().map(|word| read(word)).collect();
+    let mut pieces_dropped = read_words
+        .iter()
+        .any(|word| matches!(word, std::borrow::Cow::Owned(_)));
+    // Pieces that are all the query searches for stay.
+    let searches_something = |word: &std::borrow::Cow<'_, str>| {
+        fts_terms(word).any(|term| term.chars().any(char::is_alphanumeric))
+    };
+    if pieces_dropped && !read_words.iter().any(searches_something) {
+        read_words = words
+            .iter()
+            .map(|word| std::borrow::Cow::Borrowed(*word))
+            .collect();
+        pieces_dropped = false;
+    }
+    // Otherwise a word whose pieces were all it searched for goes whole.
+    for (word, read) in words.iter().zip(&mut read_words) {
+        if is_leftover(word, read) {
+            *read = std::borrow::Cow::Borrowed("");
         }
     }
-    out
+    let term_ends: Vec<Vec<usize>> = read_words
+        .iter()
+        .map(|word| {
+            fts_term_spans(word)
+                .into_iter()
+                .map(|span| span.end)
+                .collect()
+        })
+        .collect();
+    let code_first = |list: Vec<usize>| -> Vec<usize> {
+        let (code, plain): (Vec<usize>, Vec<usize>) = list
+            .into_iter()
+            .partition(|&i| is_code_shaped_word(&read_words[i]));
+        code.into_iter().chain(plain).collect()
+    };
+    let terms = code_first((0..read_words.len()).collect());
+    let names = code_first(
+        (0..read_words.len())
+            .filter(|&i| SEEDER_SYMBOL_TOKEN.is_match(query_word_core(&read_words[i])))
+            .collect(),
+    );
+    let mut kept = vec![0usize; read_words.len()];
+    keep_within_terms(&terms, MAX_QUERY_TERMS, &read_words, &term_ends, &mut kept);
+    keep_within_terms(
+        &names,
+        MAX_QUERY_SYMBOLS,
+        &read_words,
+        &term_ends,
+        &mut kept,
+    );
+    BoundedWords {
+        read: read_words,
+        kept,
+        pieces_dropped,
+    }
+}
+
+/// What explore's entry-point search reads of a query
+/// ([`explore_search_query`]).
+struct ExploreSearchQuery<'a> {
+    /// The words the identifier-segment seeds, the exact-name lookups and
+    /// the multi-segment seeds read.
+    words: std::borrow::Cow<'a, str>,
+    /// The text the full-text search reads, and the query's filters as the
+    /// parser reads them in the query as typed.
+    parsed: ParsedQuery,
+}
+
+/// `query` as explore's entry-point search reads it (upstream #2804): at most
+/// [`MAX_QUERY_TERMS`] full-text terms, and the terms of at most
+/// [`MAX_QUERY_SYMBOLS`] symbol names besides.
+///
+/// The query is parsed once, as typed ([`parse_query`]): its filter words
+/// (`kind:`, `lang:`/`language:`, `path:`, `name:`) are the search's filters
+/// and no part of the bounds or of the piece rule, and the bounded text is
+/// handed to the search as text ([`search_parsed_nodes`]), never parsed
+/// again, so no word of it becomes a filter and no quote pairs anew. A
+/// `kind:` filter does not narrow explore as it narrows search: the search
+/// adds its kind to [`HIGH_VALUE_KINDS`], the kinds explore asks for.
+///
+/// Terms are counted as the full-text search reads them ([`fts_terms`]): the
+/// FTS syntax characters split a word, so a compact JSON paste without
+/// whitespace is thousands of terms and `Engine::ServeHTTP` is two. A
+/// word's pieces ([`without_pieces`]) are not searched unless they are all
+/// the query has, a word holding a `"` included; a word they were all of
+/// (`12:5`, `I'd`, `f(1)`) goes whole then ([`is_leftover`]), so
+/// `createSourceFile 12:5` is searched and scored as `createSourceFile`.
+///
+/// The words are the text's distinct whitespace-separated words; the symbol
+/// names are those of them shaped like one (`SEEDER_SYMBOL_TOKEN`, without
+/// the punctuation around them). Both lists put code-shaped words first and
+/// keep their order otherwise, so a long paste is searched by its identifiers
+/// and its opening words; each keeps words whole while they fit its bound,
+/// and the word that would pass it is cut after the terms that fit, so a
+/// pasted blob is searched by its first terms as one word. A query that drops
+/// no word that way is searched as typed, byte for byte, but for its pieces;
+/// otherwise the text is the words either list keeps, once each, in the order
+/// they first appear, without the pieces of any of them.
+fn explore_search_query(query: &str) -> ExploreSearchQuery<'_> {
+    let mut parsed = parse_query(query);
+    // A filter word starts and ends at whitespace, so it holds whole
+    // whitespace-separated words.
+    let filters = filter_word_spans(query);
+    let in_filter = |word: &str| {
+        let at = word.as_ptr() as usize - query.as_ptr() as usize;
+        let i = filters.partition_point(|span| span.end <= at);
+        filters.get(i).is_some_and(|span| span.contains(&at))
+    };
+    let mut words: Vec<&str> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for word in query.split_whitespace().filter(|word| !in_filter(word)) {
+        if seen.insert(word) {
+            words.push(word);
+        }
+    }
+    let bounded = bound_words(&words, without_pieces);
+    if bounded.keeps_every_word() {
+        if !bounded.pieces_dropped {
+            return ExploreSearchQuery {
+                words: std::borrow::Cow::Borrowed(query),
+                parsed,
+            };
+        }
+        // Taking a piece out keeps the characters around it, and a leftover
+        // goes from both texts, so the parser's text holds the same
+        // whitespace-separated words as the query's text, and the word that
+        // searches something stays in both. The filters stay those of the
+        // query as typed: nothing parses the words again, though a word
+        // without its pieces can read as a filter (`kind:"class"x`).
+        parsed.text = text_without_pieces(&parsed.text, |_| false);
+        return ExploreSearchQuery {
+            words: std::borrow::Cow::Owned(text_without_pieces(query, in_filter)),
+            parsed,
+        };
+    }
+    // Past the bounds the text is built anew and only searched.
+    let text = bounded
+        .read
+        .iter()
+        .zip(&bounded.kept)
+        .filter(|(_, len)| **len > 0)
+        .map(|(word, &len)| &word[..len])
+        .collect::<Vec<_>>()
+        .join(" ");
+    let words = std::iter::once(text.as_str())
+        .chain(filters.iter().map(|span| &query[span.clone()]))
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    parsed.text = text;
+    ExploreSearchQuery {
+        words: std::borrow::Cow::Owned(words),
+        parsed,
+    }
+}
+
+/// The words explore's search reads of `query` ([`explore_search_query`]).
+#[cfg(test)]
+fn bounded_search_query(query: &str) -> std::borrow::Cow<'_, str> {
+    explore_search_query(query).words
 }
 
 fn is_container(kind: NodeKind) -> bool {
@@ -6715,6 +7803,16 @@ fn is_container(kind: NodeKind) -> bool {
             | NodeKind::Protocol
             | NodeKind::Enum
     )
+}
+
+/// Upstream's `ENVELOPE_KINDS` (v1.6.4 `tools.ts` 6853) beyond
+/// [`is_container`]: kinds whose node can wrap a whole file.
+fn is_whole_file_envelope(kind: NodeKind) -> bool {
+    is_container(kind)
+        || matches!(
+            kind,
+            NodeKind::File | NodeKind::Module | NodeKind::Namespace | NodeKind::Component
+        )
 }
 
 fn is_meaningful_kind(kind: NodeKind) -> bool {
@@ -6908,33 +8006,26 @@ fn explore_file_header(
     )
 }
 
-/// Test/spec/icon/i18n detector for explore's ranking (the hard filter and
-/// the rank penalty, on every budget tier) and the order of its
-/// dynamic-dispatch links: upstream `isLowValue` as
-/// `b635dd46` wrote it (`tools.ts:4782-4797`), on the lowercased path.
+/// Test/example/icon/i18n detector for explore's ranking (the hard filter
+/// and the rank penalty, on every budget tier) and the order of its
+/// dynamic-dispatch links: upstream `isLowValue` since #2557. Tests are the
+/// engine's own wide reading ([`codegraph_graph::query::scoring::is_test_file`],
+/// the one explore's gather already damps them by): every ecosystem's test
+/// names and folders, and the examples, samples, fixtures and benchmarks of
+/// a project's layout. A singular `__test__/` directory, and `icon`, `icons`
+/// and `i18n` as whole words, are low value too, on the lowercased path.
 /// JavaScript's `\b` is an ASCII word boundary, so `lexicon.ts` is no icon
-/// file. Not [`is_test_file`], which the blast radius and the indirect-test
-/// note keep: that one also reads `e2e/` and `_unittest.` as tests. Upstream
-/// later moved explore onto its engine-wide test predicate (#2557); that is
-/// not ported yet.
+/// file.
 pub(crate) fn is_low_value_file(path: &str) -> bool {
-    LOW_VALUE_FILE.is_match(&path.to_lowercase())
+    codegraph_graph::query::scoring::is_test_file(path)
+        || LOW_VALUE_FILE.is_match(&path.to_lowercase())
 }
 
-/// [`is_low_value_file`]'s patterns, in upstream's order.
+/// [`is_low_value_file`]'s patterns beside the test predicate, in upstream's
+/// order.
 static LOW_VALUE_FILE: LazyLock<regex::RegexSet> = LazyLock::new(|| {
     regex::RegexSet::new([
-        r"(?:^|/)(tests?|__tests?__|specs?)/",
-        r"_test\.go$",
-        r"(?:^|/)test_[^/]+\.py$",
-        r"_test\.py$",
-        r"_spec\.rb$",
-        r"_test\.rb$",
-        r"\.(test|spec)\.[jt]sx?$",
-        r"(test|spec|tests)\.(java|kt|scala)$",
-        r"(tests?|spec)\.cs$",
-        r"tests?\.swift$",
-        r"_test\.dart$",
+        r"(?:^|/)__test__/",
         r"(?-u:\b)icons?(?-u:\b)",
         r"(?-u:\b)i18n(?-u:\b)",
     ])
@@ -7558,6 +8649,7 @@ mod tests {
                 source_citations: RefCell::new(HashSet::new()),
                 answer_files: RefCell::new(BTreeSet::new()),
                 symbol_memo: RefCell::new(HashMap::new()),
+                note_paths: RefCell::new(None),
             }),
             root: base,
         }
@@ -8099,6 +9191,7 @@ mod tests {
 
     #[test]
     fn exact_symbol_tokens_split_like_the_seeder() {
+        // A name in any script is a name (#516, #1262): `é.a` is one.
         assert_eq!(
             exact_symbol_tokens(
                 "SQLCompiler.as_sql, get_select() compiler.py Engine::ServeHTTP of x é.a get_select"
@@ -8108,8 +9201,899 @@ mod tests {
                 "get_select",
                 "compiler",
                 "Engine::ServeHTTP",
+                "é.a",
             ]
         );
+    }
+
+    /// Upstream `__tests__/cjk-query-tokens.test.ts` (#516, #1262): the
+    /// seeder reads names in any script as the Flow does, Han, kana and
+    /// Hangul from two characters and cut from a neighbouring script.
+    #[test]
+    fn exact_symbol_tokens_read_names_in_any_script() {
+        assert_eq!(exact_symbol_tokens("入口 末端"), ["入口", "末端"]);
+        assert_eq!(
+            exact_symbol_tokens("寻路服务.计算路径 로그인"),
+            ["寻路服务.计算路径", "로그인"]
+        );
+        assert_eq!(
+            exact_symbol_tokens("NavMeshAgent类型 类"),
+            ["NavMeshAgent", "类型"]
+        );
+        assert_eq!(exact_symbol_tokens("auth.ts état на"), ["auth", "état"]);
+        for query in [
+            "入口 末端",
+            "SQLCompiler.as_sql, get_select() compiler.py Engine::ServeHTTP of x",
+            "how does the checker resolve an alias symbol",
+            "a:b pkg.mod:main localhost:8080 Account:deposit",
+        ] {
+            assert_eq!(
+                exact_symbol_tokens(query),
+                codegraph_graph::named_symbol_flow::flow_tokens(query),
+                "{query}"
+            );
+        }
+    }
+
+    /// `n` distinct lowercase words that name nothing (upstream's `filler`).
+    fn filler_words(n: usize) -> Vec<String> {
+        (0..n)
+            .map(|i| {
+                let first = char::from(b'a' + (i % 26) as u8);
+                let second = char::from(b'a' + ((i / 26) % 26) as u8);
+                format!("word{first}{second}x")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_query_within_the_word_bounds_is_searched_byte_for_byte() {
+        let bag = "AuthService AuthController TokenStore SessionManager UserRepository \
+                   PasswordHasher JwtStrategy RefreshTokenService LoginHandler LogoutHandler \
+                   AuthGuard RolesGuard PermissionService AuditLogger RateLimiter CsrfMiddleware";
+        assert!(matches!(
+            bounded_search_query(bag),
+            std::borrow::Cow::Borrowed(q) if q == bag
+        ));
+        let full = filler_words(MAX_QUERY_TERMS).join("  ");
+        assert!(matches!(
+            bounded_search_query(&full),
+            std::borrow::Cow::Borrowed(q) if q == full
+        ));
+        // A repeated word counts once.
+        let repeated = format!("{} {}", full, filler_words(3).join(" "));
+        assert!(matches!(
+            bounded_search_query(&repeated),
+            std::borrow::Cow::Borrowed(q) if q == repeated
+        ));
+    }
+
+    #[test]
+    fn the_word_bounds_are_upstreams_64_names_and_128_terms() {
+        // 128 plain words are searched whole; a 129th is dropped.
+        let words = filler_words(129);
+        let whole = words[..128].join(" ");
+        assert!(matches!(
+            bounded_search_query(&whole),
+            std::borrow::Cow::Borrowed(q) if q == whole
+        ));
+        assert_eq!(bounded_search_query(&words.join(" ")), whole);
+        // Past 128 words that name nothing, 64 names are still kept.
+        let numbers: Vec<String> = (0..128).map(|i| format!("{i}")).collect();
+        let names = filler_words(65);
+        let query = format!("{} {}", numbers.join(" "), names.join(" "));
+        assert_eq!(
+            bounded_search_query(&query),
+            format!("{} {}", numbers.join(" "), names[..64].join(" "))
+        );
+    }
+
+    #[test]
+    fn a_long_query_keeps_its_first_terms_and_its_code_shaped_words() {
+        let fillers = filler_words(300);
+        let query = format!(
+            "{} zebrafinchquota where does OrderStateMachine call load_order Engine::ServeHTTP or app.isPackaged run?",
+            fillers.join(" ")
+        );
+        let bounded = bounded_search_query(&query);
+        let words: Vec<&str> = bounded.split(' ').collect();
+        assert!(
+            words.len() <= MAX_QUERY_TERMS + MAX_QUERY_SYMBOLS,
+            "{}",
+            words.len()
+        );
+        for code in [
+            "OrderStateMachine",
+            "load_order",
+            "Engine::ServeHTTP",
+            "app.isPackaged",
+        ] {
+            assert!(words.contains(&code), "{code} dropped");
+        }
+        assert!(!words.contains(&"zebrafinchquota"));
+        // The terms that are kept: the code-shaped words, then the opening
+        // plain words in order; kept words keep the order they came in. The
+        // full-text search reads `Engine::ServeHTTP` as two terms, so the
+        // four code-shaped words hold five of the 128.
+        assert_eq!(words[0], "wordaax");
+        assert_eq!(
+            words.iter().filter(|w| w.starts_with("word")).count(),
+            MAX_QUERY_TERMS - 5
+        );
+        assert_eq!(words.last(), Some(&"app.isPackaged"));
+    }
+
+    #[test]
+    fn a_long_query_of_other_tokens_still_keeps_its_first_symbol_names() {
+        // Tokens no identifier is shaped like fill the terms; the names list
+        // still keeps the first plain names after them.
+        let numbers: Vec<String> = (0..200).map(|i| format!("{i}")).collect();
+        let query = format!("{} alpha beta gamma", numbers.join(" "));
+        let bounded = bounded_search_query(&query);
+        let words: Vec<&str> = bounded.split(' ').collect();
+        assert_eq!(words.len(), MAX_QUERY_TERMS + 3);
+        assert_eq!(&words[MAX_QUERY_TERMS..], ["alpha", "beta", "gamma"]);
+    }
+
+    /// The terms the full-text search gets for `query`, as it splits them.
+    fn fts_term_list(query: &str) -> Vec<&str> {
+        codegraph_store::queries::fts_terms(query).collect()
+    }
+
+    /// Whether a full-text term holds one letter or digit and no more.
+    fn one_letter_or_digit(term: &str) -> bool {
+        term.chars().filter(|c| c.is_alphanumeric()).count() == 1
+    }
+
+    /// Whether a full-text term holds digits and no letter.
+    fn digits_alone(term: &str) -> bool {
+        let alphanumerics: Vec<char> = term.chars().filter(|c| c.is_alphanumeric()).collect();
+        !alphanumerics.is_empty() && alphanumerics.iter().all(|c| c.is_numeric())
+    }
+
+    /// A compact JSON response of about `chars` characters and no whitespace.
+    fn json_paste(chars: usize) -> String {
+        let mut records = Vec::new();
+        let mut i = 0usize;
+        loop {
+            records.push(format!(
+                r#"{{"id":"rec-{i:04}","userId":"usr_{:x}","createdAt":"2026-11-{:02}T10:{:02}:00.000Z","status":"active","priceCents":{},"tags":["beta","vip"],"meta":{{"traceId":"t{:08x}","retry":{}}}}}"#,
+                i * 7919,
+                i % 28 + 1,
+                i % 60,
+                i * 31,
+                i * 104_729,
+                i % 3
+            ));
+            let paste = format!(r#"{{"data":[{}],"hasMore":true}}"#, records.join(","));
+            if paste.len() >= chars {
+                return paste;
+            }
+            i += 1;
+        }
+    }
+
+    #[test]
+    fn a_long_paste_without_whitespace_gives_the_search_at_most_128_terms() {
+        // A whitespace word is no unit of the bound: the full-text search
+        // splits a compact JSON paste into thousands of terms.
+        let paste = json_paste(10_000);
+        assert!(!paste.contains(char::is_whitespace));
+        assert!(fts_term_list(&paste).len() > 1_000);
+        let bounded = bounded_search_query(&paste);
+        let terms = fts_term_list(&bounded);
+        assert!(terms.len() <= MAX_QUERY_TERMS, "{} terms", terms.len());
+        // It is searched by its first terms, as one word, without the terms
+        // of one letter or digit (the `1,` of `"retry":1,`) or of digits
+        // alone (the `31,` of `"priceCents":31,`, the `00` of `10:00:00`);
+        // every other term is kept whole (`00.000Z`, `rec-0000`, `usr_0`).
+        let first: Vec<&str> = fts_term_list(&paste)
+            .into_iter()
+            .filter(|term| !one_letter_or_digit(term) && !digits_alone(term))
+            .take(MAX_QUERY_TERMS)
+            .collect();
+        assert!(first.contains(&"00.000Z") && first.contains(&"rec-0000"));
+        assert_eq!(terms, first);
+        assert!(!bounded.contains(char::is_whitespace), "{bounded}");
+        // A qualified name of 300 parts is one word and 300 terms.
+        let chain = (0..300)
+            .map(|i| format!("Seg{i}"))
+            .collect::<Vec<_>>()
+            .join("::");
+        let bounded = bounded_search_query(&chain);
+        assert_eq!(fts_term_list(&bounded).len(), MAX_QUERY_TERMS);
+        assert!(chain.starts_with(bounded.as_ref()), "{bounded}");
+    }
+
+    #[test]
+    fn a_long_log_gives_the_search_at_most_128_terms_and_64_names() {
+        // Sixty log lines are 122 distinct whitespace words, within 128, but
+        // well over a thousand terms.
+        let log = (0..60)
+            .map(|i| {
+                format!(
+                    r#"{{"level":30,"time":{},"reqId":"req-{i:03}","msg":"request completed in time","userId":"usr_{:x}","statusCode":200,"responseTime":{}.5}}"#,
+                    1_733_800_000_000u64 + i * 977,
+                    i * 7919,
+                    i * 13
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(log.split_whitespace().collect::<HashSet<_>>().len(), 122);
+        assert!(fts_term_list(&log).len() > 1_000);
+        let bounded = bounded_search_query(&log);
+        let terms = fts_term_list(&bounded);
+        assert!(
+            terms.len() <= MAX_QUERY_TERMS + MAX_QUERY_SYMBOLS,
+            "{} terms",
+            terms.len()
+        );
+        // The code-shaped JSON words fill the 128 terms; the words shaped like
+        // a symbol name, which come after them, are kept as names.
+        assert!(terms.contains(&"completed"), "{bounded}");
+        assert!(terms.contains(&"in"), "{bounded}");
+    }
+
+    #[test]
+    fn a_contraction_or_a_possessive_gives_the_search_no_one_letter_term() {
+        let question = "what's the parser's entry point and why doesn't it call createSourceFile?";
+        let bounded = bounded_search_query(question);
+        assert_eq!(
+            fts_term_list(&bounded),
+            [
+                "what",
+                "the",
+                "parser",
+                "entry",
+                "point",
+                "why",
+                "doesn",
+                "it",
+                "call",
+                "createSourceFile?"
+            ]
+        );
+        // Only the letters go: the rest of the query is as it was.
+        assert_eq!(
+            bounded,
+            "what' the parser' entry point and why doesn' it call createSourceFile?"
+        );
+        // A word of one letter stays; so does a word the syntax characters
+        // leave whole, and letters that are all the query has.
+        assert_eq!(
+            fts_term_list(&bounded_search_query("I'm sure a parser's (x) is it")),
+            ["sure", "a", "parser", "x", "is", "it"]
+        );
+        assert!(matches!(
+            bounded_search_query("f(x)"),
+            std::borrow::Cow::Borrowed("f(x)")
+        ));
+        // A digit counts as a letter, punctuation as neither; a word holding
+        // a `"` loses its pieces too, and the rest of a query keeps its
+        // spacing and repeats.
+        assert_eq!(
+            bounded_search_query("retry(3)  {\"count\":1,\"ok\":true}  retry(3)"),
+            "retry()  {\"count\":\"ok\":true}  retry()"
+        );
+    }
+
+    #[test]
+    fn a_query_within_the_bounds_without_a_cut_off_letter_is_searched_byte_for_byte() {
+        for query in [
+            "what is a parser and how do I call it",
+            "render(props) leaf(entry) Engine::ServeHTTP \"quoted words\"",
+            "  a  (x)  'single'  ",
+        ] {
+            assert!(
+                matches!(bounded_search_query(query), std::borrow::Cow::Borrowed(q) if q == query),
+                "{query}"
+            );
+        }
+        // 64 pasted calls are 128 terms.
+        let calls = filler_words(128)
+            .chunks(2)
+            .map(|pair| format!("{}({})", pair[0], pair[1]))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(fts_term_list(&calls).len(), MAX_QUERY_TERMS);
+        assert!(matches!(
+            bounded_search_query(&calls),
+            std::borrow::Cow::Borrowed(q) if q == calls
+        ));
+    }
+
+    /// The kinds, languages, paths and names `query` filters by.
+    fn query_filters(
+        query: &str,
+    ) -> (
+        Vec<NodeKind>,
+        Vec<codegraph_core::types::Language>,
+        Vec<String>,
+        Vec<String>,
+    ) {
+        let parsed = codegraph_graph::query::parse_query(query);
+        (
+            parsed.kinds,
+            parsed.languages,
+            parsed.path_filters,
+            parsed.name_filters,
+        )
+    }
+
+    #[test]
+    fn a_filter_word_is_kept_whole_and_outside_the_bounds() {
+        // A filter's value of one letter is no cut-off piece.
+        for query in [
+            "lang:c settings table",
+            "language:c settings table",
+            "lang:C settings table",
+            "path:x settings table",
+            "name:x kind:function settings table",
+        ] {
+            assert!(
+                matches!(bounded_search_query(query), std::borrow::Cow::Borrowed(q) if q == query),
+                "{query}"
+            );
+        }
+        // The other words still lose theirs.
+        assert_eq!(
+            bounded_search_query("what's lang:c in path:x"),
+            "what' lang:c in path:x"
+        );
+        // Filter words hold none of the 128 terms.
+        let full = format!(
+            "{} path:src/ lang:c name:x",
+            filler_words(MAX_QUERY_TERMS).join(" ")
+        );
+        assert!(matches!(
+            bounded_search_query(&full),
+            std::borrow::Cow::Borrowed(q) if q == full
+        ));
+        // Past the bounds they are kept whole, wherever they are.
+        let long = format!(
+            "settings path:src/ table {} name:x kind:function lang:C path:\"my dir/\"",
+            filler_words(300).join(" ")
+        );
+        let (_, parsed) = explore_reads(&long);
+        assert_eq!(filters_of(&parsed), query_filters(&long));
+        assert_eq!(query_filters(&long).2, ["src/", "my dir/"]);
+        let text = parsed.text;
+        assert!(
+            fts_term_list(&text).len() <= MAX_QUERY_TERMS + MAX_QUERY_SYMBOLS,
+            "{text}"
+        );
+        assert!(text.starts_with("settings table wordaax "), "{text}");
+        // A paste cut inside a quoted string leaves no quote open over the
+        // filter words after it.
+        let mut cut_in_a_string = false;
+        for lead in 0..4 {
+            let lead = (0..lead).map(|i| format!("ab{i}:")).collect::<String>();
+            let paste = format!("{lead}{}", json_paste(10_000));
+            let query = format!("settings {paste} path:src/ lang:c");
+            assert_eq!(query_filters(&query).2, ["src/"]);
+            let (_, parsed) = explore_reads(&query);
+            assert_eq!(
+                filters_of(&parsed),
+                query_filters(&query),
+                "{}",
+                parsed.text
+            );
+            let cut = parsed
+                .text
+                .split(' ')
+                .find(|word| word.starts_with(&format!("{lead}{{\"data\"")))
+                .expect("the paste, cut");
+            cut_in_a_string |= cut.matches('"').count() % 2 == 1;
+        }
+        assert!(cut_in_a_string);
+    }
+
+    #[test]
+    fn an_identifier_keeps_its_part_of_one_letter_or_digit() {
+        // `_` and `$` join the parts of an identifier, so a symbol name such
+        // as `x13_1` is searched as typed.
+        for query in ["x13_1", "where is is_a set", "get_x or $a", "point.x_1"] {
+            assert!(
+                matches!(bounded_search_query(query), std::borrow::Cow::Borrowed(q) if q == query),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_quoted_filter_value_keeps_every_word_of_it() {
+        assert_eq!(
+            bounded_search_query("path:\"a dir's/\" what's"),
+            "path:\"a dir's/\" what'"
+        );
+    }
+
+    /// What explore's entry-point search reads of `query`: the words its
+    /// seeds and exact-name lookups read, and the text and the filters it
+    /// searches with.
+    fn explore_reads(
+        query: &str,
+    ) -> (
+        std::borrow::Cow<'_, str>,
+        codegraph_graph::query::ParsedQuery,
+    ) {
+        let search = explore_search_query(query);
+        (search.words, search.parsed)
+    }
+
+    /// The kinds, languages, paths and names of a parsed query.
+    fn filters_of(
+        parsed: &codegraph_graph::query::ParsedQuery,
+    ) -> (
+        Vec<NodeKind>,
+        Vec<codegraph_core::types::Language>,
+        Vec<String>,
+        Vec<String>,
+    ) {
+        (
+            parsed.kinds.clone(),
+            parsed.languages.clone(),
+            parsed.path_filters.clone(),
+            parsed.name_filters.clone(),
+        )
+    }
+
+    /// `query` reaches explore's search as typed: the same words, text and
+    /// filters.
+    #[track_caller]
+    fn assert_read_as_typed(query: &str) {
+        let (words, parsed) = explore_reads(query);
+        assert!(
+            matches!(words, std::borrow::Cow::Borrowed(q) if q == query),
+            "{query:?} read as {words:?}"
+        );
+        assert_eq!(
+            parsed,
+            codegraph_graph::query::parse_query(query),
+            "{query}"
+        );
+    }
+
+    #[test]
+    fn a_word_holding_a_quote_keeps_the_filters_after_it() {
+        // The full-text search drops the operator words `AND`, `OR`, `NOT`
+        // and `NEAR`. The query is parsed once, as typed, so the quotes pair
+        // as typed and the filters after a quoted word still filter, though
+        // the word loses its pieces.
+        for (query, read) in [
+            (
+                "{\"and\":[1,2]} path:src/ settings table",
+                "{\"and\": path:src/ settings table",
+            ),
+            (
+                "{\"or\":1} lang:c settings table",
+                "{\"or\": lang:c settings table",
+            ),
+            (
+                "settings table {\"not\":0} lang:c",
+                "settings table {\"not\": lang:c",
+            ),
+            (
+                "where is settings_table loaded {\"or\":1} lang:c",
+                "where is settings_table loaded {\"or\": lang:c",
+            ),
+            (
+                "{\"retry\":1,\"near\":2} name:x",
+                "{\"retry\":\"near\": name:x",
+            ),
+        ] {
+            let (words, parsed) = explore_reads(query);
+            assert_eq!(words, read, "{query}");
+            assert_eq!(filters_of(&parsed), query_filters(query), "{query}");
+            assert_eq!(
+                parsed.text,
+                codegraph_graph::query::parse_query(read).text,
+                "{query}"
+            );
+        }
+        assert_eq!(
+            filters_of(&explore_reads("{\"or\":1} lang:c settings table").1).1,
+            [codegraph_core::types::Language::C]
+        );
+        // Losing a piece can leave a word that would parse as a filter; the
+        // filters stay those of the query as typed, which has none.
+        let (words, parsed) = explore_reads("kind:\"class\"x settings");
+        assert_eq!(words, "kind:\"class\" settings");
+        assert_eq!(
+            filters_of(&parsed),
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        );
+        assert_eq!(parsed.text, "kind:\"class\" settings");
+    }
+
+    /// A compact JSON paste of `points` points and no whitespace:
+    /// `[{"x":119.6,"y":18.9},…]`.
+    fn points_paste(points: usize) -> String {
+        let points = (0..points)
+            .map(|i| {
+                format!(
+                    "{{\"x\":{}.{},\"y\":{}.{}}}",
+                    10 + i * 37 % 170,
+                    i % 10,
+                    10 + i * 53 % 80,
+                    (i * 7) % 10
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("[{points}]")
+    }
+
+    #[test]
+    fn a_word_holding_a_quote_loses_its_pieces_as_any_word_does() {
+        // Explore parses a query once and never parses the words it reads
+        // again, so a `"` is no reason to keep a piece: the `t` of a quoted
+        // `can't`, the `x` and `1}` of `{"x":1}` and the keys of a compact
+        // JSON paste within the bounds each cost a prefix read.
+        for (query, read, terms) in [
+            (
+                "why does the checker report \"can't find name\" for createSourceFile",
+                "why does the checker report \"can' find name\" for createSourceFile",
+                &[
+                    "why",
+                    "does",
+                    "the",
+                    "checker",
+                    "report",
+                    "can",
+                    "find",
+                    "name",
+                    "for",
+                    "createSourceFile",
+                ][..],
+            ),
+            (
+                "{\"x\":1} createSourceFile",
+                "createSourceFile",
+                &["createSourceFile"][..],
+            ),
+        ] {
+            let (words, parsed) = explore_reads(query);
+            assert_eq!(words, read, "{query}");
+            assert_eq!(fts_term_list(&parsed.text), terms, "{query}");
+        }
+        // 31 points are 125 terms, within the bounds: after a word, the 62
+        // keys go, and so do the 62 numbers, and then the paste, nothing but
+        // its syntax characters, goes whole.
+        let paste = points_paste(31);
+        assert_eq!(fts_term_list(&paste).len(), 125);
+        let prompt = format!("why {paste}");
+        assert!(fts_term_list(&prompt).len() <= MAX_QUERY_TERMS);
+        let (words, parsed) = explore_reads(&prompt);
+        assert_eq!(parsed.text, "why");
+        assert_eq!(words, "why");
+    }
+
+    #[test]
+    fn a_piece_is_a_whole_term_of_the_full_text_search() {
+        // A term of one letter or digit goes from a word the search reads as
+        // two or more terms, and nothing else: an operator word the search
+        // drops is no term and moves no cut, and the characters around the
+        // term stay. A word read as one term keeps it (`or:2`).
+        assert_eq!(bounded_search_query("why foo(NOT)b"), "why foo(NOT)");
+        assert_eq!(
+            bounded_search_query("why (and)x:1 or:2 call"),
+            "why (and): or:2 call"
+        );
+        // A word that is no filter stays none.
+        assert_eq!(
+            bounded_search_query("settings table lang:x"),
+            "settings table lang:"
+        );
+        let (_, parsed) = explore_reads("settings table lang:x");
+        assert_eq!(parsed.text, "settings table lang:");
+        assert!(parsed.languages.is_empty());
+    }
+
+    #[test]
+    fn a_query_read_in_place_parses_as_the_search_reads_it() {
+        // Within the bounds the pieces come out of the words in place and
+        // every `"` and syntax character stays, so the words the seeds read
+        // parse as the text and the filters the search gets.
+        for query in [
+            "what's lang:c in path:x",
+            "path:\"a dir's/\" what's",
+            "\"foo what's bar\" kind:function doesn't",
+            "retry(3)  {\"count\":1,\"ok\":true}  retry(3)",
+            "why (and)x:1 or:2 call s:path:src/ lang:x'c kind:class:x",
+        ] {
+            let (words, parsed) = explore_reads(query);
+            assert!(matches!(words, std::borrow::Cow::Owned(_)), "{query}");
+            assert_eq!(
+                codegraph_graph::query::parse_query(&words),
+                parsed,
+                "{query}"
+            );
+            assert_eq!(
+                filters_of(&parsed),
+                query_filters(query),
+                "{query}: {words}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_term_keeps_its_parts_of_one_letter_or_digit() {
+        // The search reads `Point.x` as the phrase `point x*`: a dotted
+        // name, a version or a number is one term, searched whole.
+        for query in [
+            "i18n.t",
+            "Point.x",
+            "a.b.c",
+            "where is i18n.t defined",
+            "where is Point.x defined",
+            "a.b.c Point",
+            "x13_1.y",
+            "which Parser reads 10.0, 20.5 and node.a?",
+            "bump v1.2.3 to 2.25",
+            "10.0, 20.5, 30.1, 40.2",
+            "settings table lang:python.x",
+            "x. (y) a",
+            "1.5, 2.5",
+        ] {
+            assert_read_as_typed(query);
+        }
+        // `lang:python.x` names no language, so it is text, not a filter.
+        assert!(
+            explore_reads("settings table lang:python.x")
+                .1
+                .languages
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_number_a_syntax_character_cut_off_is_no_term() {
+        // The search reads `"10.0,"*` as the phrase `10 0*`, so a number cut
+        // off a longer word costs a prefix read as a letter does, and a
+        // pasted list of points is little else. Explore searches the
+        // question around it.
+        for points in [31, 63] {
+            let paste = points_paste(points);
+            assert!(fts_term_list(&paste).iter().any(|term| digits_alone(term)));
+            let question = format!("where is the Point type declared {paste}");
+            let (words, parsed) = explore_reads(&question);
+            let terms = ["where", "is", "the", "Point", "type", "declared"];
+            assert_eq!(fts_term_list(&parsed.text), terms, "{points} points");
+            assert_eq!(fts_term_list(&words), terms, "{points} points");
+            let numbers: Vec<&str> = fts_term_list(&parsed.text)
+                .into_iter()
+                .filter(|term| digits_alone(term))
+                .collect();
+            assert!(numbers.is_empty(), "{points} points: {numbers:?}");
+        }
+        // Only the number goes, whatever stands around it: a term with a
+        // letter in it stays whole (`x86_64`, `parser.ts`).
+        for (query, read) in [
+            ("why {\"retry\":3} fails", "why {\"retry\": fails"),
+            (
+                "{\"count\":10,\"ok\":true} createSourceFile",
+                "{\"count\":\"ok\":true} createSourceFile",
+            ),
+            ("parser.ts:123:45 throws", "parser.ts:: throws"),
+            ("retry(42) x86_64:1.5", "retry() x86_64:"),
+        ] {
+            assert_eq!(bounded_search_query(query), read, "{query}");
+        }
+        // A paste that is nothing but such terms is searched as typed, as
+        // any query of pieces alone is: within the bounds whole, past them
+        // by its first 128 terms.
+        assert_read_as_typed(&points_paste(31));
+        let paste = points_paste(63);
+        let bounded = bounded_search_query(&paste);
+        assert_eq!(
+            fts_term_list(&bounded),
+            fts_term_list(&paste)[..MAX_QUERY_TERMS]
+        );
+    }
+
+    #[test]
+    fn a_number_word_and_a_term_holding_a_letter_stay_whole() {
+        // A number that is a word of its own is one term, searched as typed;
+        // a term holding a letter keeps its digits and its parts.
+        for query in [
+            "answer 42 please",
+            "port 8080 and 10.0, 20.5",
+            "(42) \"10.0\" 2.5",
+            "x86_64",
+            "build x86_64 v1.2.3 for arm64",
+            "Point.x",
+            "i18n.t",
+            "where is i18n.t defined",
+            "2026-11-01T10 rec-0000 usr_0",
+        ] {
+            assert_read_as_typed(query);
+        }
+    }
+
+    #[test]
+    fn a_contraction_end_after_an_apostrophe_is_no_term() {
+        // The `ve` of `should've` is a prefix read of every word starting
+        // with `ve`; it names nothing the question asks about.
+        let (words, parsed) = explore_reads("Debug.assert \"should've been\" checked");
+        assert_eq!(words, "Debug.assert \"should' been\" checked");
+        assert_eq!(
+            fts_term_list(&parsed.text),
+            ["Debug.assert", "should", "been", "checked"]
+        );
+        assert!(!fts_term_list(&parsed.text).contains(&"ve"));
+        for (query, read) in [
+            (
+                "we'll see why you're here and they've left",
+                "we' see why you' here and they' left",
+            ),
+            ("WE'LL see THEY'VE and You'Re", "WE' see THEY' and You'"),
+            ("I've, you'll. it's done", "you' it' done"),
+            ("I'd say I'm sure it isn't", "say sure it isn'"),
+        ] {
+            assert_eq!(bounded_search_query(query), read, "{query}");
+        }
+        // Only an end of a contraction right after a `'` goes: other words
+        // after one, the same letters after another character, and a word
+        // that is one term stay. Each query holds a word that stays, so it is
+        // no query of pieces alone, which would be searched as typed anyway.
+        let two_or_more_letters = |query: &str| -> Vec<String> {
+            fts_term_list(query)
+                .into_iter()
+                .filter(|term| term.chars().filter(|c| c.is_alphanumeric()).count() > 1)
+                .map(str::to_string)
+                .collect()
+        };
+        for query in [
+            "ma'am o'er y'all settings",
+            "{\"ve\":\"ll\"} re:ll settings",
+            "the 've' and 'll' suffixes",
+        ] {
+            let bounded = bounded_search_query(query);
+            assert_eq!(
+                two_or_more_letters(&bounded),
+                two_or_more_letters(query),
+                "{query}: {bounded}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_word_of_pieces_alone_goes_whole_beside_a_word_that_stays() {
+        // `12:5` is the pieces `12` and `5`, and the `:` they leave would be
+        // a word of its own to the search and its scoring: the definitions
+        // of `createSourceFile` earn no exact-name bonus from
+        // `createSourceFile :`. Beside a word that searches something, such
+        // a word goes whole, with the whitespace before it.
+        let mut wrong = Vec::new();
+        for (query, read) in [
+            ("createSourceFile 12:5", "createSourceFile"),
+            ("10:30 createSourceFile", "createSourceFile"),
+            (
+                "127.0.0.1:8080 createSourceFile path:src/",
+                "createSourceFile path:src/",
+            ),
+            ("Range 1.5:2.5", "Range"),
+            ("x:1 Range", "Range"),
+            ("I'd Parser", "Parser"),
+            ("Node a'b", "Node"),
+            ("f(1) createSourceFile f(2)", "createSourceFile"),
+            (
+                "lang:typescript 4.0.0:4.9.5 Symbol",
+                "lang:typescript Symbol",
+            ),
+            ("why I'd see 12:5 in Range", "why see in Range"),
+        ] {
+            let (words, parsed) = explore_reads(query);
+            if words != read
+                || parsed.text != codegraph_graph::query::parse_query(read).text
+                || filters_of(&parsed) != query_filters(query)
+            {
+                wrong.push(format!("{query:?}: {words:?}, text {:?}", parsed.text));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        // Past the bounds the same: no word of the text is such a leftover.
+        let query = format!("12:5 {} x:1 I'd a'b", filler_words(200).join(" "));
+        let (words, parsed) = explore_reads(&query);
+        for text in [&*words, parsed.text.as_str()] {
+            assert!(text.starts_with(&filler_words(1)[0]), "{text}");
+            let leftovers: Vec<&str> = text
+                .split_whitespace()
+                .filter(|word| !word.chars().any(char::is_alphanumeric))
+                .collect();
+            assert!(leftovers.is_empty(), "{leftovers:?}");
+        }
+        // A query of such words alone is still searched as typed.
+        for query in ["x:1", "I'd", "a'b", "12:5 10:30", "f(x)", "{\"a\":\"1\"}"] {
+            assert_read_as_typed(query);
+        }
+        // A word without pieces stays as typed, though it holds no letter or
+        // digit, beside a leftover that goes too, within the bounds and past
+        // them.
+        for query in [
+            "createSourceFile ->",
+            "- Range ?",
+            "createSourceFile 12 : 5",
+        ] {
+            assert_read_as_typed(query);
+        }
+        for (query, read) in [
+            ("createSourceFile -> 12:5", "createSourceFile ->"),
+            ("- x:1 Range ?", "- Range ?"),
+        ] {
+            let (words, parsed) = explore_reads(query);
+            assert_eq!((&*words, parsed.text.as_str()), (read, read), "{query}");
+        }
+        let query = format!("-> 12:5 {} x:1", filler_words(200).join(" "));
+        let (words, parsed) = explore_reads(&query);
+        for text in [&*words, parsed.text.as_str()] {
+            assert!(
+                text.starts_with(&format!("-> {} ", filler_words(1)[0])),
+                "{text}"
+            );
+        }
+    }
+
+    /// Thirty log lines whose quoted messages hold a `path:` word, after a
+    /// question.
+    fn log_quoting_paths() -> String {
+        let lines = (0..30)
+            .map(|i| {
+                format!(
+                    "2026-12-10T10:00:{i:02}.{:03}Z INFO \"request served path:/api/v1/item{i} in {}ms\"",
+                    i * 7 % 1000,
+                    10 + i
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("why is the settings table slow? log:\n{lines}")
+    }
+
+    #[test]
+    fn a_long_log_quoting_a_filter_word_gives_the_search_no_filter() {
+        // Inside the quotes `path:/api/v1/item0` is text; past the bounds it
+        // stays text.
+        let log = log_quoting_paths();
+        let none = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        assert_eq!(query_filters(&log), none);
+        assert!(fts_term_list(&log).len() > MAX_QUERY_TERMS);
+        let (_, parsed) = explore_reads(&log);
+        assert_eq!(filters_of(&parsed), none, "{}", parsed.text);
+        assert!(
+            parsed
+                .text
+                .starts_with("why is the settings table slow? log: "),
+            "{}",
+            parsed.text
+        );
+        let terms = fts_term_list(&parsed.text);
+        assert!(
+            terms.len() <= MAX_QUERY_TERMS + MAX_QUERY_SYMBOLS,
+            "{} terms",
+            terms.len()
+        );
+        assert!(terms.contains(&"/api/v1/item0"), "{}", parsed.text);
+    }
+
+    #[test]
+    fn code_shaped_words_have_a_hump_an_underscore_or_a_qualifier() {
+        for word in [
+            "getUser",
+            "load_order",
+            "Engine::ServeHTTP",
+            "app.isPackaged,",
+            "v2Api",
+            "(_private)",
+            "os.path",
+        ] {
+            assert!(is_code_shaped_word(word), "{word}");
+        }
+        for word in ["Parser", "parser", "end.", "WARN", "e.", "2026-11-27", "--"] {
+            assert!(!is_code_shaped_word(word), "{word}");
+        }
     }
 
     fn wanted(
@@ -10773,6 +12757,59 @@ mod tests {
         assert!(glob_match("a-b_c.rs", "a-b_c.rs"));
     }
 
+    fn spread_def(file: &str, lang: Language, start: i64) -> Node {
+        node_lang("num", "num", file, start, start, NodeKind::Function, lang)
+    }
+
+    /// Upstream `definitionCapOrder`'s case: each language first, then each
+    /// other top-level folder within a language, then the rest in order.
+    #[test]
+    fn definition_cap_order_puts_each_language_then_each_folder_first() {
+        let nodes = [
+            spread_def("a/1.ts", Language::TypeScript, 1),
+            spread_def("a/2.ts", Language::TypeScript, 1),
+            spread_def("b/1.ts", Language::TypeScript, 1),
+            spread_def("b/2.ts", Language::TypeScript, 1),
+            spread_def("root.py", Language::Python, 1),
+            spread_def("z/1.py", Language::Python, 1),
+        ];
+        let order = definition_cap_order(&nodes, &(0..nodes.len()).collect::<Vec<_>>());
+        let paths: Vec<&str> = order.iter().map(|&i| nodes[i].file_path.as_str()).collect();
+        assert_eq!(
+            paths,
+            ["a/1.ts", "root.py", "b/1.ts", "z/1.py", "a/2.ts", "b/2.ts"]
+        );
+        let one_folder = [
+            spread_def("a/1.ts", Language::TypeScript, 1),
+            spread_def("a/2.ts", Language::TypeScript, 9),
+            spread_def("a/3.ts", Language::TypeScript, 1),
+        ];
+        assert_eq!(definition_cap_order(&one_folder, &[0, 1, 2]), [0, 1, 2]);
+    }
+
+    /// Upstream `describeOmittedDefinitions`'s case: by language and folder,
+    /// largest first, six named and the rest counted.
+    #[test]
+    fn omitted_definitions_are_named_by_language_and_folder_largest_first() {
+        let nodes = [
+            spread_def("z/1.py", Language::Python, 1),
+            spread_def("a/1.ts", Language::TypeScript, 1),
+            spread_def("a/2.ts", Language::TypeScript, 1),
+            spread_def("main.go", Language::Go, 1),
+        ];
+        assert_eq!(
+            describe_omitted_definitions(&nodes),
+            "2 typescript in a/, 1 python in z/, 1 go at the project root"
+        );
+        let many: Vec<Node> = (0..8)
+            .map(|i| spread_def(&format!("d{i}/x.ts"), Language::TypeScript, 1))
+            .collect();
+        assert_eq!(
+            describe_omitted_definitions(&many),
+            "1 typescript in d0/, 1 typescript in d1/, 1 typescript in d2/, 1 typescript in d3/, 1 typescript in d4/, 1 typescript in d5/, 2 elsewhere"
+        );
+    }
+
     #[test]
     fn ext_truncate_output_caps_long_text() {
         assert_eq!(truncate_output("hello"), "hello");
@@ -10853,13 +12890,11 @@ mod tests {
     }
 
     #[test]
-    fn ext_helpers_plural_normalize_basename_stripext() {
+    fn ext_helpers_plural_normalize_basename() {
         assert_eq!(plural(1), "");
         assert_eq!(plural(2), "s");
         assert_eq!(normalize_ws("a   b\tc"), "a b c");
         assert_eq!(basename("a/b/c.rs"), "c.rs");
-        assert_eq!(strip_ext("mod.rs"), "mod");
-        assert_eq!(strip_ext(".hidden"), ".hidden");
     }
 
     #[test]
@@ -10956,17 +12991,48 @@ mod tests {
         assert!(!is_low_value_file("src/lib.rs"));
     }
 
-    /// Explore's low-value files are upstream `b635dd46`'s `isLowValue`
-    /// (OD-B23): each pattern on the lowercased path, `icon` and `i18n` as
-    /// whole ASCII words.
+    /// Explore's low-value files are upstream #2557's `isLowValue`: the
+    /// engine's wide test predicate (`scoring::is_test_file`: tests, and the
+    /// examples, samples, fixtures and benchmarks of a project's layout), a
+    /// singular `__test__/` directory, and `icon`/`icons`/`i18n` as whole ASCII
+    /// words, on the lowercased path.
     #[test]
-    fn ext_is_low_value_file_is_b635dd46s_is_low_value() {
+    fn ext_is_low_value_file_is_the_engine_test_predicate_with_icons_and_i18n() {
         for (path, low) in [
+            // The conventions upstream's #2557 names: C++ and Google test
+            // files, test-support folders, examples, and the singular
+            // `__test__/` the old list matched.
+            ("FooTest.cpp", true),
+            ("foo_unittest.cc", true),
+            ("pkg/testing/x.go", true),
+            ("__mocks__/x.ts", true),
+            ("examples/a/src/x.ts", true),
+            ("__test__/x.ts", true),
+            ("lib/__Test__/x.ts", true),
+            ("e2e/checkout.ts", true),
+            ("a_test.c", true),
+            ("core/data-test/src/x.kt", true),
+            ("src/jvmTest/kotlin/X.kt", true),
+            ("samples/x.ts", true),
+            ("fixtures/x.ts", true),
+            ("benchmarks/x.ts", true),
+            // Upstream's false positives of the old list are gone.
+            ("Latest.java", false),
+            ("contest.cs", false),
+            ("lexicon.ts", false),
+            // A sample by name below `src/` is production code by layout.
+            ("src/main/kotlin/com/google/samples/apps/x.kt", false),
+            // Upstream's `isTestPath` reads `unittests/` as a test tree; the
+            // Rust predicate does not yet, so this one stays.
+            ("unittests/x.cc", false),
+            // Neither predicate reads a repo-root `testing/` or `__tests__/`
+            // as a test directory; one under another segment is.
+            ("testing/x.go", false),
+            ("__tests__/a.ts", false),
+            ("src/__tests__/a.ts", true),
             // A test directory, at the root or under another segment.
             ("test/a.ts", true),
             ("src/tests/a.ts", true),
-            ("__tests__/a.ts", true),
-            ("__test__/a.ts", true),
             ("specs/a.ts", true),
             ("spec/a.rb", true),
             ("contest/a.ts", false),
@@ -10980,34 +13046,33 @@ mod tests {
             ("foo_test.py", true),
             ("foo_testing.py", false),
             ("user_spec.rb", true),
-            ("user_specs.rb", false),
+            ("user_specs.rb", true),
             ("user_test.rb", true),
-            ("user_tests.rb", false),
+            ("user_tests.rb", true),
             ("baz_test.dart", true),
-            ("baz_tests.dart", false),
-            // JavaScript and TypeScript.
+            ("baz_tests.dart", true),
+            // JavaScript and TypeScript, any extension.
             ("src/a.test.ts", true),
             ("src/a.spec.jsx", true),
-            ("src/a.test.mjs", false),
-            ("foo.test.go", false),
-            // JVM, .NET and Swift class names.
+            ("src/a.test.mjs", true),
+            ("foo.test.go", true),
+            // JVM, .NET and Swift class names, capital-led.
             ("FooTest.java", true),
             ("BarSpec.scala", true),
             ("BazTests.kt", true),
-            // Upstream's own false positive, kept as it was (#2557 is next).
-            ("Latest.java", true),
-            ("FooTester.java", false),
+            ("FooTester.java", true),
             ("FooTests.cs", true),
             ("FooSpec.cs", true),
-            ("FooSpecs.cs", false),
+            ("FooSpecs.cs", true),
             ("BarTests.swift", true),
-            ("BarSpec.swift", false),
+            ("BarSpec.swift", true),
+            ("FOOTEST.JAVA", false),
+            ("Specs/A.ts", true),
             // Icons and translations, as whole ASCII words.
             ("icons/x.svg", true),
             ("assets/icon.svg", true),
             ("src/icon-button.ts", true),
             ("éicon.svg", true),
-            ("lexicon.ts", false),
             ("silicon.ts", false),
             ("iconic.ts", false),
             ("i18n/en.json", true),
@@ -11015,15 +13080,7 @@ mod tests {
             ("éi18n.json", true),
             ("i18next.ts", false),
             ("xi18n.ts", false),
-            // Lowercased first.
-            ("Specs/A.ts", true),
-            ("FOOTEST.JAVA", true),
             ("SRC/ICONS/X.SVG", true),
-            // The engine's test predicate reads these as tests; upstream's
-            // explore here did not.
-            ("e2e/checkout.ts", false),
-            ("foo_unittest.cc", false),
-            ("a_test.c", false),
             ("src/lib.rs", false),
         ] {
             assert_eq!(is_low_value_file(path), low, "{path}");
@@ -11046,11 +13103,9 @@ mod tests {
             is_test_file("apps/web/e2e/login.ts"),
             "a nested e2e/ tree is a test tree"
         );
-        // Explore's low-value files are upstream `b635dd46`'s own patterns
-        // (OD-B23), which have no `e2e/`: an e2e tree is a test tree for the
-        // blast radius and the indirect-test note, not a file explore's hard
-        // filter drops.
-        assert!(!is_low_value_file("e2e/checkout.ts"));
+        // Explore's low-value files read the engine's test predicate
+        // (upstream #2557), so its hard filter drops an e2e tree too.
+        assert!(is_low_value_file("e2e/checkout.ts"));
         // Negative: `e2e` must be a whole path SEGMENT, never a substring.
         assert!(
             !is_test_file("src/route2e2e.ts"),
@@ -12124,10 +14179,26 @@ mod tests {
         let n1 = node_lang("a", "a", "x.rs", 1, 2, NodeKind::Function, Language::Rust);
         let n2 = node_lang("b", "b", "y.rs", 3, 4, NodeKind::Function, Language::Rust);
         let refs = vec![&n1, &n2];
-        let out = format_impact("sym", &refs);
+        let out = format_impact("sym", &refs, false);
         assert!(out.contains("affects 2 symbols"));
         assert!(out.contains("**x.rs:**"));
         assert!(out.contains("**y.rs:**"));
+        assert!(!out.contains("truncated"), "{out}");
+    }
+
+    /// Upstream's "surfaces impact truncation explicitly in MCP output".
+    #[test]
+    fn format_impact_says_when_the_walk_stopped_at_its_safety_limit() {
+        let n1 = node_lang("a", "a", "x.rs", 1, 2, NodeKind::Function, Language::Rust);
+        let out = format_impact("a", &[&n1], true);
+        assert!(
+            out.starts_with("## Impact: \"a\" affects 1 symbols (truncated at safety limit)\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("Narrow with `file` or reduce `depth`."),
+            "{out}"
+        );
     }
 
     #[test]
@@ -13073,7 +15144,8 @@ mod tests {
             .execute_batch("DROP TABLE edges")
             .unwrap();
 
-        let note = engine.indirect_test_note(&[&direct_caller]);
+        let mut tests = engine.test_code_reading();
+        let note = engine.indirect_test_note(&[&direct_caller], &mut tests);
         assert_eq!(
             note, "; no test calls this directly",
             "a failed caller lookup makes the indirect search incomplete"
@@ -13149,14 +15221,186 @@ mod tests {
 
     #[test]
     fn ext_last_qualifier_part_and_glob_escapes() {
-        assert_eq!(last_qualifier_part("a::b::c"), Some("c"));
-        assert_eq!(last_qualifier_part("plain"), Some("plain"));
+        assert_eq!(last_qualifier_part("a::b::c"), "c");
+        assert_eq!(last_qualifier_part("plain"), "plain");
         assert_eq!(
             last_qualifier_part("cowboy_stream_h:request_process/3"),
-            Some("request_process")
+            "request_process"
         );
         assert!(glob_match("a.b?.rs", "a.bx.rs"));
         assert!(!glob_match("a.b.rs", "axb.rs"));
+    }
+
+    /// A module's root package has no directory of its own: gin's
+    /// `context.go` declares `package gin` at the top of the repository.
+    const GIN_CONTEXT: &str = "// Package gin is the root.\npackage gin\n\ntype Context struct{}\n\nfunc (c *Context) Next() {}\n";
+
+    /// An engine whose index holds `Context::Next` in `file`, indexed from
+    /// [`GIN_CONTEXT`] as it is on disk now.
+    fn gin_engine(file: &str) -> TestEngine {
+        let mut engine = test_engine();
+        put_indexed_source(&engine, file, GIN_CONTEXT, Language::Go, 2);
+        put_nodes(
+            &mut engine,
+            &[node_lang(
+                "Next",
+                "Context::Next",
+                file,
+                6,
+                6,
+                NodeKind::Method,
+                Language::Go,
+            )],
+        );
+        engine
+    }
+
+    fn node_text(engine: &CodeGraphEngine, symbol: &str) -> String {
+        text_of(&engine.execute("codegraph_node", &serde_json::json!({ "symbol": symbol })))
+    }
+
+    #[test]
+    fn a_go_root_package_is_named_by_its_package_clause() {
+        let engine = gin_engine("context.go");
+        let text = node_text(&engine, "gin.Context.Next");
+        assert!(text.contains("context.go:6"), "got: {text}");
+        let callers = engine.execute(
+            "codegraph_callers",
+            &serde_json::json!({ "symbol": "gin.Context.Next" }),
+        );
+        assert_ne!(callers.is_error, Some(true), "got: {}", text_of(&callers));
+        // Another package name is not it.
+        let text = node_text(&engine, "echo.Context.Next");
+        assert!(text.contains("not found"), "got: {text}");
+    }
+
+    /// Explore's Flow reads a Go package qualifier as its named symbols do
+    /// (upstream `symbol-lookup-go-packages.test.ts`, "feeds explore its named
+    /// symbols"): the root package `gin` is only in `context.go`'s clause,
+    /// and `refresh` is the folder its method sits in.
+    #[test]
+    fn explore_flow_names_a_root_package_symbol_by_its_package_clause() {
+        let mut engine = gin_engine("context.go");
+        let refresh = node_lang(
+            "refresh",
+            "Discovery::refresh",
+            "discovery/refresh/refresh.go",
+            7,
+            9,
+            NodeKind::Method,
+            Language::Go,
+        );
+        put_nodes(&mut engine, std::slice::from_ref(&refresh));
+        let next = engine
+            .store
+            .nodes_by_name("Next")
+            .unwrap()
+            .pop()
+            .expect("the Context::Next node");
+        let flow = engine.build_flow_section("refresh.Discovery.refresh gin.Context.Next");
+        let named: HashSet<String> = [refresh.id, next.id].into_iter().collect();
+        assert_eq!(flow.named_node_ids, named);
+    }
+
+    /// The clause is read only from a file the index still holds: one that
+    /// changed on disk since, or that can no longer be read, is judged by its
+    /// path, which names no `gin`.
+    #[test]
+    fn a_package_clause_is_read_only_from_the_file_the_index_holds() {
+        let drifted = gin_engine("context.go");
+        write_src(
+            &drifted,
+            "context.go",
+            &format!("// Edited since it was indexed.\n{GIN_CONTEXT}"),
+        );
+        let text = node_text(&drifted, "gin.Context.Next");
+        assert!(text.contains("not found"), "a drifted file: {text}");
+
+        let unreadable = gin_engine("context.go");
+        let path = unreadable.project_root.join("context.go");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let text = node_text(&unreadable, "gin.Context.Next");
+        assert!(text.contains("not found"), "an unreadable file: {text}");
+    }
+
+    /// Removes a directory outside a test engine's root when dropped.
+    struct OutsideDir(PathBuf);
+
+    impl Drop for OutsideDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A Go file that leads out of the project through a link is never read,
+    /// even when its size, mtime and bytes are the ones the index holds.
+    #[cfg(unix)]
+    #[test]
+    fn a_package_clause_behind_a_link_out_of_the_project_is_not_read() {
+        let engine = gin_engine("context.go");
+        let outside = OutsideDir(PathBuf::from(format!(
+            "{}-outside",
+            engine.project_root.display()
+        )));
+        std::fs::create_dir_all(&outside.0).unwrap();
+        let target = outside.0.join("context.go");
+        std::fs::write(&target, GIN_CONTEXT).unwrap();
+        let link = engine.project_root.join("context.go");
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        // The record matches what the link leads to.
+        let metadata = std::fs::metadata(&link).unwrap();
+        let mut file = file_rec("context.go", Language::Go, 2);
+        file.content_hash = codegraph_core::node_id::hash_content(GIN_CONTEXT);
+        file.size = metadata.len() as i64;
+        file.modified_at = codegraph_core::freshness::modified_millis(&metadata).unwrap();
+        put_file(&engine, &file);
+        let text = node_text(&engine, "gin.Context.Next");
+        assert!(text.contains("not found"), "got: {text}");
+    }
+
+    /// [`a_package_clause_behind_a_link_out_of_the_project_is_not_read`]
+    /// through a directory junction, which Windows follows without a
+    /// symbolic-link privilege.
+    #[cfg(windows)]
+    #[test]
+    fn a_package_clause_behind_a_junction_out_of_the_project_is_not_read() {
+        let inside = gin_engine("lib/context.go");
+        let text = node_text(&inside, "gin.Context.Next");
+        assert!(
+            text.contains("lib/context.go:6"),
+            "a real directory: {text}"
+        );
+
+        let engine = gin_engine("lib/context.go");
+        let outside = OutsideDir(PathBuf::from(format!(
+            "{}-outside",
+            engine.project_root.display()
+        )));
+        std::fs::create_dir_all(&outside.0).unwrap();
+        let target = outside.0.join("context.go");
+        std::fs::write(&target, GIN_CONTEXT).unwrap();
+        let lib = engine.project_root.join("lib");
+        std::fs::remove_dir_all(&lib).unwrap();
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&lib)
+            .arg(&outside.0)
+            .output()
+            .expect("run mklink");
+        assert!(status.status.success(), "mklink /J: {status:?}");
+        let metadata = std::fs::metadata(lib.join("context.go")).unwrap();
+        let mut file = file_rec("lib/context.go", Language::Go, 2);
+        file.content_hash = codegraph_core::node_id::hash_content(GIN_CONTEXT);
+        file.size = metadata.len() as i64;
+        file.modified_at = codegraph_core::freshness::modified_millis(&metadata).unwrap();
+        put_file(&engine, &file);
+        let text = node_text(&engine, "gin.Context.Next");
+        assert!(text.contains("not found"), "got: {text}");
+        // The junction goes first: removing the directory through it would
+        // empty the outside one.
+        std::fs::remove_dir(&lib).unwrap();
     }
 
     #[test]
@@ -15910,19 +18154,255 @@ mod tests {
         );
     }
 
-    /// W7-25a: past `maxNodes` (200) the subgraph is trimmed, the entry point
-    /// and its neighbours first (`context/index.ts` 1197-1233).
+    /// Upstream `context.test.ts` (43a4f5b9, #2833): a widely implemented
+    /// interface's hierarchy step adds some of its implementors, and at most
+    /// `⌈maxNodes / 4⌉` of them: at 12 nodes and no traversal, 1 to 3 of 15.
     #[test]
-    fn w725a_explore_trims_the_subgraph_to_two_hundred_nodes() {
+    fn the_hierarchy_step_adds_an_interface_s_implementors_within_its_budget() {
         let mut engine = test_engine();
-        let chain: Vec<Node> = (0..250)
-            .map(|i| w725_class(&format!("Tier{i}Kind"), &format!("src/t{i}.ts")))
+        let disposable = node_lang(
+            "IDisposable",
+            "IDisposable",
+            "src/lifecycle.ts",
+            1,
+            3,
+            NodeKind::Interface,
+            Language::TypeScript,
+        );
+        let implementors: Vec<Node> = (0..15)
+            .map(|i| w725_class(&format!("Impl{i}"), &format!("src/impl{i}.ts")))
+            .collect();
+        put_nodes(&mut engine, std::slice::from_ref(&disposable));
+        put_nodes(&mut engine, &implementors);
+        let edges: Vec<Edge> = implementors
+            .iter()
+            .map(|class| mk_edge(&class.id, &disposable.id, EdgeKind::Implements))
+            .collect();
+        put_edges(&mut engine, &edges);
+        let walk = explore_gather::walk(
+            &engine.store,
+            std::slice::from_ref(&disposable),
+            false,
+            explore_gather::WalkLimits {
+                max_nodes: 12,
+                depth: 0,
+            },
+        )
+        .unwrap();
+        let added = walk
+            .gathered
+            .nodes
+            .iter()
+            .filter(|n| n.name.starts_with("Impl"))
+            .count();
+        assert!(
+            (1..=3).contains(&added),
+            "{added} implementors: {:?}",
+            w901a_ids(&walk.gathered.nodes)
+        );
+        assert!(
+            walk.gathered
+                .edges
+                .iter()
+                .all(|e| walk.gathered.contains(&e.source) && walk.gathered.contains(&e.target)),
+            "{:?}",
+            walk.gathered.edges
+        );
+    }
+
+    /// 43a4f5b9: the hierarchy step keeps only the edges whose two ends it
+    /// kept. At 7 nodes it keeps two of `Rook`'s three ancestors; the walk
+    /// later reaches the third, `Tower`, three hops up, and the trim puts the
+    /// entry points' neighbours first. An edge to `Tower` kept from the
+    /// hierarchy step would have ranked it ahead of the functions one call
+    /// from the entry point `craneStep`, and cost one of them its place.
+    #[test]
+    fn the_hierarchy_step_keeps_no_edge_to_a_type_past_its_budget() {
+        let mut engine = test_engine();
+        let rook = w725_class("Rook", "src/rook.ts");
+        let ancestors: Vec<Node> = ["Keep", "Wall", "Tower"]
+            .iter()
+            .map(|name| w725_class(name, &format!("src/{}.ts", name.to_lowercase())))
+            .collect();
+        let crane = w725_fn("craneStep", "src/crane.ts", 1);
+        let lifts: Vec<Node> = ["liftOne", "liftTwo", "liftThree"]
+            .iter()
+            .map(|name| w725_fn(name, &format!("src/{name}.ts"), 1))
+            .collect();
+        put_nodes(&mut engine, &[rook.clone(), crane.clone()]);
+        put_nodes(&mut engine, &ancestors);
+        put_nodes(&mut engine, &lifts);
+        let mut edges = vec![mk_edge(&rook.id, &ancestors[0].id, EdgeKind::Extends)];
+        edges.extend(
+            ancestors
+                .windows(2)
+                .map(|pair| mk_edge(&pair[0].id, &pair[1].id, EdgeKind::Extends)),
+        );
+        edges.extend(
+            lifts
+                .iter()
+                .map(|lift| mk_edge(&crane.id, &lift.id, EdgeKind::Calls)),
+        );
+        put_edges(&mut engine, &edges);
+        let walk = explore_gather::walk(
+            &engine.store,
+            &[crane.clone(), rook.clone()],
+            false,
+            explore_gather::WalkLimits {
+                max_nodes: 7,
+                depth: 3,
+            },
+        )
+        .unwrap();
+        let mut kept: Vec<&str> = walk
+            .gathered
+            .nodes
+            .iter()
+            .map(|n| n.name.as_str())
+            .collect();
+        kept.sort_unstable();
+        assert_eq!(
+            kept,
+            [
+                "Keep",
+                "Rook",
+                "Wall",
+                "craneStep",
+                "liftOne",
+                "liftThree",
+                "liftTwo"
+            ]
+        );
+    }
+
+    /// Set to `1` in the child's environment: run the deep chain case itself.
+    const DEEP_CHAIN_CHILD: &str = "CODEGRAPH_TEST_DEEP_TYPE_CHAIN_CHILD";
+
+    /// What the child prints once every query of the deep chain answered.
+    const DEEP_CHAIN_DONE: &str = "deep type chain child: explore and context answered";
+
+    /// What explore and `codegraph context` give for each end of an `extends`
+    /// chain of `levels` classes (`Origin`, `Rung1` … `Terminus`, each class
+    /// extending the one before, each in its own file), `Origin` first:
+    /// explore's subgraph and the context's nodes as chain distances from the
+    /// queried type, in the order they come, and whether the explore tool
+    /// answered without an error.
+    fn deep_chain_answers(levels: usize) -> Vec<(Vec<usize>, Vec<usize>, bool)> {
+        let mut engine = test_engine();
+        let name = |i: usize| match i {
+            0 => "Origin".to_string(),
+            i if i + 1 == levels => "Terminus".to_string(),
+            i => format!("Rung{i}"),
+        };
+        let chain: Vec<Node> = (0..levels)
+            .map(|i| w725_class(&name(i), &format!("src/rung{i}.ts")))
             .collect();
         put_nodes(&mut engine, &chain);
         let edges: Vec<Edge> = chain
             .windows(2)
+            .map(|pair| mk_edge(&pair[1].id, &pair[0].id, EdgeKind::Extends))
+            .collect();
+        put_edges(&mut engine, &edges);
+        let level: HashMap<String, usize> = chain
+            .iter()
+            .enumerate()
+            .map(|(i, node)| (node.name.clone(), i))
+            .collect();
+        let mut answers = Vec::new();
+        for (query, from_origin) in [("Origin", true), ("Terminus", false)] {
+            let distance = |name: &str| {
+                let i = level[name];
+                if from_origin { i } else { levels - 1 - i }
+            };
+            let sub = engine.find_relevant_context(query).unwrap();
+            let explore: Vec<usize> = sub.nodes.iter().map(|n| distance(&n.name)).collect();
+            let (json, _) = w901_json(&engine, query, ContextOptions::default());
+            let context: Vec<usize> = w901_names(&json["nodes"])
+                .into_iter()
+                .map(distance)
+                .collect();
+            let tool = engine.execute("codegraph_explore", &serde_json::json!({"query": query}));
+            answers.push((explore, context, tool.is_error != Some(true)));
+        }
+        answers
+    }
+
+    /// A type at either end of a 3,000-level `extends` chain: explore and
+    /// `codegraph context` answer on a 2 MiB thread, the stack of a tokio
+    /// worker that runs the MCP server's tools, with the types a 60-level
+    /// chain gives at the same distances. The hierarchy step walks the whole
+    /// tree before it keeps its budget's worth (`⌈200 / 4⌉` = 50 for explore,
+    /// `⌈20 / 4⌉` = 5 for context), so a walk that recursed once per level
+    /// ran out of stack, from the root's subtypes and from the leaf's
+    /// supertypes alike. An overflow aborts the whole process, so the case
+    /// runs in a child.
+    #[test]
+    fn a_type_at_either_end_of_a_deep_chain_answers_on_a_small_stack() {
+        if std::env::var(DEEP_CHAIN_CHILD).as_deref() == Ok("1") {
+            let [short, deep] = std::thread::Builder::new()
+                .name("deep-type-chain".to_string())
+                .stack_size(2 * 1024 * 1024)
+                .spawn(|| [60, 3_000].map(deep_chain_answers))
+                .expect("spawn a 2 MiB thread")
+                .join()
+                .expect("the deep chain queries return");
+            let explore_budget: Vec<usize> = (0..=50).collect();
+            let context_budget: Vec<usize> = (0..=5).collect();
+            for (end, (explore, context, answered)) in ["Origin", "Terminus"].iter().zip(&short) {
+                assert_eq!(explore, &explore_budget, "explore from {end}");
+                assert_eq!(context, &context_budget, "context from {end}");
+                assert!(answered, "the explore tool from {end}");
+            }
+            assert_eq!(deep, short, "3,000 levels against 60");
+            println!("{DEEP_CHAIN_DONE}");
+            return;
+        }
+        let output = std::process::Command::new(
+            std::env::current_exe().expect("the path of this test binary"),
+        )
+        .args([
+            "engine::tests::a_type_at_either_end_of_a_deep_chain_answers_on_a_small_stack",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(DEEP_CHAIN_CHILD, "1")
+        .output()
+        .expect("run this test binary as a child");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains(DEEP_CHAIN_DONE),
+            "the child run failed ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status
+        );
+    }
+
+    /// W7-25a: past `maxNodes` (200) the subgraph is trimmed, the entry point
+    /// and its neighbours first (`context/index.ts` 1197-1233). The type
+    /// hierarchy brings at most `⌈200 / 4⌉` = 50 of the entry's 60 ancestors
+    /// (43a4f5b9) and the walk up to 200 nodes, most of them the 220 functions
+    /// that build the entry, so together they hold more than 200.
+    #[test]
+    fn w725a_explore_trims_the_subgraph_to_two_hundred_nodes() {
+        let mut engine = test_engine();
+        let chain: Vec<Node> = (0..61)
+            .map(|i| w725_class(&format!("Tier{i}Kind"), &format!("src/t{i}.ts")))
+            .collect();
+        let builders: Vec<Node> = (0..220)
+            .map(|i| w725_fn(&format!("assemble{i}Step"), &format!("src/b{i}.ts"), 1))
+            .collect();
+        put_nodes(&mut engine, &chain);
+        put_nodes(&mut engine, &builders);
+        let mut edges: Vec<Edge> = chain
+            .windows(2)
             .map(|pair| mk_edge(&pair[0].id, &pair[1].id, EdgeKind::Extends))
             .collect();
+        edges.extend(
+            builders
+                .iter()
+                .map(|builder| mk_edge(&builder.id, &chain[0].id, EdgeKind::Instantiates)),
+        );
         put_edges(&mut engine, &edges);
         let sub = engine.find_relevant_context("Tier0Kind").unwrap();
         assert_eq!(sub.nodes.len(), 200, "the subgraph holds at most 200 nodes");
@@ -16534,6 +19014,483 @@ mod tests {
         assert!(
             (300..=360).all(|line| w725c_rendered(&section, line)),
             "{section}"
+        );
+    }
+
+    /// An exact cluster in a 300-line file: `first` over lines 1-60, the
+    /// exact one-liner method `title` at 63-64, and `second` over 67-106, all
+    /// one cluster. The room holds the exact method beside one of the two
+    /// long members but not beside both.
+    fn member_order_fixture() -> (Vec<String>, Node, Node, Node) {
+        let file = "src/report.ts";
+        let lines = w725c_lines(300, 55);
+        let first = node("buildReport", file, 1, 60, NodeKind::Function);
+        let title = node("title", file, 63, 64, NodeKind::Method);
+        let second = node("path", file, 67, 106, NodeKind::Function);
+        (lines, first, title, second)
+    }
+
+    /// #2486 rule 1: among members of one importance, the definition the
+    /// query named goes ahead of a search hit it only matched, before the
+    /// shorter span wins (upstream `byImportance`, v1.6.4 `tools.ts`
+    /// 7207-7213). Both are entry points here; the shorter `path` used to take
+    /// the room beside the exact method and price out `buildReport`.
+    #[test]
+    fn an_exact_cluster_keeps_a_named_member_before_a_shorter_search_hit() {
+        let engine = test_engine();
+        let (owned, named, title, hit) = member_order_fixture();
+        let file_lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let mut sg = subgraph_with(
+            vec![named.clone(), title.clone(), hit.clone()],
+            vec![hit.id.clone(), named.id.clone()],
+        );
+        sg.exact_ids.push(title.id.clone());
+        sg.named_seed_ids.push(named.id.clone());
+        let budget = crate::explore_budget::get_explore_output_budget(3);
+        let section = engine
+            .render_explore_file(
+                &sg,
+                "src/report.ts",
+                &file_lines,
+                "typescript",
+                &render_ctx(&budget, &[]),
+            )
+            .section;
+        assert!(w725c_rendered(&section, 63), "{section}");
+        assert!(
+            (1..=60).all(|line| w725c_rendered(&section, line)),
+            "the named member renders whole\n{section}"
+        );
+    }
+
+    /// The order's spine key (upstream `byImportance`): a member on the
+    /// Flow's spine goes ahead of a more important one off it, so the exact
+    /// cluster's room beside its target goes to the call path.
+    #[test]
+    fn an_exact_cluster_keeps_a_spine_member_before_a_more_important_one() {
+        let engine = test_engine();
+        let (owned, spine, title, hit) = member_order_fixture();
+        let file_lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let mut sg = subgraph_with(
+            vec![spine.clone(), title.clone(), hit.clone()],
+            vec![hit.id.clone()],
+        );
+        sg.exact_ids.push(title.id.clone());
+        let flow = FlowSection {
+            path_node_ids: [spine.id.clone()].into_iter().collect(),
+            path_files: ["src/report.ts".to_string()].into_iter().collect(),
+            ..FlowSection::default()
+        };
+        let budget = crate::explore_budget::get_explore_output_budget(3);
+        let ctx = RenderCtx {
+            flow: &flow,
+            ..render_ctx(&budget, &[])
+        };
+        let section = engine
+            .render_explore_file(&sg, "src/report.ts", &file_lines, "typescript", &ctx)
+            .section;
+        assert!(w725c_rendered(&section, 63), "{section}");
+        assert!(
+            (1..=60).all(|line| w725c_rendered(&section, line)),
+            "the spine member renders whole\n{section}"
+        );
+    }
+
+    // === #2486: a body a ceiling window cuts says where =====================
+
+    /// 200 lines of 60 characters each.
+    fn cut_lines() -> Vec<String> {
+        w725c_lines(200, 60)
+    }
+
+    fn cut_of<'a>(
+        source_end: usize,
+        definitions: &'a [(usize, usize, String)],
+        focus: &'a [usize],
+    ) -> CeilingCut<'a> {
+        CeilingCut {
+            source_end,
+            definitions,
+            focus,
+        }
+    }
+
+    /// [`note_cut_windows`] for `path` in a project whose indexed files are
+    /// `paths`, the follow-up read back as `handle_explore` reads it.
+    fn notes_among(
+        paths: &[&str],
+        file_lines: &[&str],
+        path: &str,
+        windows: &[(usize, usize)],
+        cut: &CeilingCut<'_>,
+    ) -> Vec<(usize, usize, String)> {
+        let table = PathTable::new(paths.iter().map(|p| (*p).to_string()).collect());
+        let reads_back = |from: usize, to: usize| {
+            query_reads_back(&cut_note_query(path, from, to), &table, 8, path, from, to)
+        };
+        note_cut_windows(file_lines, path, windows, cut, &reads_back)
+    }
+
+    #[test]
+    fn a_cut_note_names_the_lines_left_out_and_is_paid_by_the_window() {
+        let owned = cut_lines();
+        let file_lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let defs = vec![(5, 180, "build".to_string())];
+        let out = notes_among(
+            &["src/a.ts"],
+            &file_lines,
+            "src/a.ts",
+            &[(0, 100)],
+            &cut_of(190, &defs, &[]),
+        );
+        let (lo, hi, note) = &out[0];
+        assert_eq!(*lo, 0);
+        assert!(*hi < 100, "the note is paid by the window's own last lines");
+        assert_eq!(
+            note,
+            &elided_body_note("src/a.ts", "build", hi + 1, 180),
+            "the note runs to the member's end"
+        );
+        let original = rendered_range_cost(&file_lines, 0, 100);
+        assert!(rendered_range_cost(&file_lines, 0, *hi) + note.len() <= original);
+        // The fewest lines that pay: one more line would overrun.
+        let longer = elided_body_note("src/a.ts", "build", hi + 2, 180);
+        assert!(rendered_range_cost(&file_lines, 0, hi + 1) + longer.len() > original);
+    }
+
+    #[test]
+    fn a_cut_note_stops_at_the_next_window_and_a_window_that_was_not_cut_has_none() {
+        let owned = cut_lines();
+        let file_lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let defs = vec![(5, 190, "build".to_string())];
+        let out = notes_among(
+            &["src/a.ts"],
+            &file_lines,
+            "src/a.ts",
+            &[(0, 100), (150, 193)],
+            &cut_of(193, &defs, &[]),
+        );
+        assert!(out[0].2.ends_with("-150` returns them"), "{}", out[0].2);
+        assert_eq!(out[1], (150, 193, String::new()));
+    }
+
+    #[test]
+    fn a_window_that_reaches_its_source_end_is_not_noted() {
+        let owned = cut_lines();
+        let file_lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        // A spine method's definition can run past the cluster it sits in.
+        let defs = vec![(5, 199, "build".to_string())];
+        let out = notes_among(
+            &["src/a.ts"],
+            &file_lines,
+            "src/a.ts",
+            &[(0, 100)],
+            &cut_of(100, &defs, &[]),
+        );
+        assert_eq!(out, vec![(0, 100, String::new())]);
+    }
+
+    #[test]
+    fn a_cut_note_names_the_innermost_member() {
+        let owned = cut_lines();
+        let file_lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let defs = vec![
+            (1, 190, "Report".to_string()),
+            (20, 150, "build".to_string()),
+        ];
+        let out = notes_among(
+            &["src/a.ts"],
+            &file_lines,
+            "src/a.ts",
+            &[(0, 100)],
+            &cut_of(193, &defs, &[]),
+        );
+        assert!(out[0].2.contains("of `build` elided"), "{}", out[0].2);
+        assert!(out[0].2.ends_with("-150` returns them"), "{}", out[0].2);
+    }
+
+    #[test]
+    fn a_cut_note_never_gives_up_a_focus_line() {
+        let owned = cut_lines();
+        let file_lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let defs = vec![(5, 180, "build".to_string())];
+        let out = notes_among(
+            &["src/a.ts"],
+            &file_lines,
+            "src/a.ts",
+            &[(0, 100)],
+            &cut_of(190, &defs, &[99]),
+        );
+        assert_eq!(out, vec![(0, 100, String::new())], "line 99 must stay");
+    }
+
+    #[test]
+    fn a_cut_note_never_cuts_a_member_the_window_shows_whole() {
+        let owned = cut_lines();
+        let file_lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let defs = vec![(5, 180, "build".to_string()), (60, 99, "step".to_string())];
+        let out = notes_among(
+            &["src/a.ts"],
+            &file_lines,
+            "src/a.ts",
+            &[(0, 100)],
+            &cut_of(190, &defs, &[]),
+        );
+        assert_eq!(out, vec![(0, 100, String::new())], "`step` stays whole");
+    }
+
+    #[test]
+    fn a_cut_note_never_gives_up_its_members_first_line() {
+        let owned = cut_lines();
+        let file_lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let defs = vec![(99, 180, "build".to_string())];
+        let out = notes_among(
+            &["src/a.ts"],
+            &file_lines,
+            "src/a.ts",
+            &[(0, 100)],
+            &cut_of(190, &defs, &[]),
+        );
+        assert_eq!(out, vec![(0, 100, String::new())], "line 99 starts `build`");
+    }
+
+    #[test]
+    fn a_window_shorter_than_the_minimum_goes_out_without_a_note() {
+        let owned = cut_lines();
+        let file_lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let defs = vec![(1, 180, "build".to_string())];
+        let short = MIN_WINDOW_LINES - 1;
+        let out = notes_among(
+            &["src/a.ts"],
+            &file_lines,
+            "src/a.ts",
+            &[(0, short)],
+            &cut_of(190, &defs, &[]),
+        );
+        assert_eq!(out, vec![(0, short, String::new())]);
+    }
+
+    /// An exact body too long for the room is windowed from its first line,
+    /// and the window says which of its lines it left out.
+    #[test]
+    fn an_exact_body_cut_by_the_ceiling_says_where() {
+        let engine = test_engine();
+        let file = "src/run.ts";
+        put_file(&engine, &file_rec(file, Language::TypeScript, 1));
+        let owned = w725c_lines(400, 55);
+        let file_lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let run = node("runAll", file, 10, 300, NodeKind::Method);
+        let mut sg = subgraph_with(vec![run.clone()], vec![run.id.clone()]);
+        sg.exact_ids.push(run.id.clone());
+        let budget = crate::explore_budget::get_explore_output_budget(3);
+        let section = engine
+            .render_explore_file(
+                &sg,
+                file,
+                &file_lines,
+                "typescript",
+                &render_ctx(&budget, &[]),
+            )
+            .section;
+        assert!(w725c_rendered(&section, 10), "{section}");
+        assert!(
+            section.contains("-300 of `runAll` elided — codegraph_explore `src/run.ts:"),
+            "{section}"
+        );
+    }
+
+    /// A file node the cluster holds spans the whole file, so a window cut
+    /// past every symbol ends inside it; that is no body to name, as upstream
+    /// keeps no whole-file envelope among a cluster's members.
+    #[test]
+    fn a_cut_note_never_names_the_file_itself() {
+        let engine = test_engine();
+        let file = "src/run.ts";
+        let owned = w725c_lines(400, 55);
+        let file_lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        // The file node merges the two entry points, a hundred lines apart,
+        // into one cluster too long for the room, so the head window ends
+        // between them, inside nothing but the file.
+        let whole = node("run.ts", file, 1, 400, NodeKind::File);
+        let start = node("runAll", file, 1, 50, NodeKind::Function);
+        let finish = node("finishAll", file, 151, 250, NodeKind::Function);
+        let sg = subgraph_with(
+            vec![whole, start.clone(), finish.clone()],
+            vec![start.id.clone(), finish.id.clone()],
+        );
+        let budget = crate::explore_budget::get_explore_output_budget(3);
+        let rendered = engine.render_explore_file(
+            &sg,
+            file,
+            &file_lines,
+            "typescript",
+            &render_ctx(&budget, &[]),
+        );
+        assert!(rendered.clipped, "{}", rendered.section);
+        assert!(
+            w725c_rendered(&rendered.section, 60),
+            "{}",
+            rendered.section
+        );
+        assert!(
+            !w725c_rendered(&rendered.section, 150),
+            "{}",
+            rendered.section
+        );
+        assert!(
+            !rendered.section.contains("of `run.ts` elided"),
+            "{}",
+            rendered.section
+        );
+    }
+
+    /// explore splits a query on whitespace, so a note naming a path that
+    /// text output writes with whitespace would send the reader to words
+    /// that are not that file: such a window goes out as it was, as one that
+    /// cannot pay for its note does. A tab or a line separator is written as
+    /// an escape, which reads back, so its window keeps the note.
+    #[test]
+    fn a_window_of_a_path_holding_whitespace_goes_out_without_a_note() {
+        let owned = cut_lines();
+        let file_lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let defs = vec![(5, 180, "build".to_string())];
+        for path in [
+            "my dir/a.ts",
+            "src/a b.ts",
+            "src/a\u{00A0}b.ts",
+            "src/a\u{3000}b.ts",
+        ] {
+            let out = notes_among(
+                &[path],
+                &file_lines,
+                path,
+                &[(0, 100)],
+                &cut_of(190, &defs, &[]),
+            );
+            assert_eq!(out, vec![(0, 100, String::new())], "{path:?}");
+        }
+        for (path, printed) in [
+            ("src/a\tb.ts", "src/a\\u{0009}b.ts"),
+            ("src/a\u{2028}b.ts", "src/a\\u{2028}b.ts"),
+        ] {
+            let out = notes_among(
+                &[path],
+                &file_lines,
+                path,
+                &[(0, 100)],
+                &cut_of(190, &defs, &[]),
+            );
+            let (_, hi, note) = &out[0];
+            assert!(*hi < 100, "{path:?}");
+            assert!(
+                note.ends_with(&format!(
+                    "codegraph_explore `{printed}:{}-180` returns them",
+                    hi + 1
+                )),
+                "{note}"
+            );
+        }
+    }
+
+    /// A note is written only where explore reads its follow-up back as this
+    /// file and these lines; a path some other file answers, or one no query
+    /// word can name, keeps its window as it was.
+    #[test]
+    fn a_window_whose_follow_up_explore_reads_as_another_file_goes_out_without_a_note() {
+        let owned = cut_lines();
+        let file_lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let defs = vec![(5, 180, "build".to_string())];
+        let noted = |paths: &[&str], path: &str| {
+            let out = notes_among(
+                paths,
+                &file_lines,
+                path,
+                &[(0, 100)],
+                &cut_of(190, &defs, &[]),
+            );
+            out[0] != (0, 100, String::new())
+        };
+        // Spelled alike but for case: the later path answers both spellings.
+        assert!(!noted(&["src/A.ts", "src/a.ts"], "src/A.ts"));
+        assert!(noted(&["src/A.ts", "src/a.ts"], "src/a.ts"));
+        // A root path under four characters is no query word explore reads.
+        assert!(!noted(&["a.c"], "a.c"));
+        assert!(noted(&["ab.c"], "ab.c"));
+        // An opening quote is stripped, so the rest of the path is matched
+        // as a suffix: alone it reads back, beside a namesake it pins both.
+        assert!(noted(&["'q/a.ts"], "'q/a.ts"));
+        assert!(!noted(&["'q/a.ts", "src/a.ts"], "'q/a.ts"));
+        // The last word of a path holding a space can name the file alone,
+        // but the words before it are left over, and the follow-up searches
+        // them too.
+        assert!(!noted(&["my dir/a.ts"], "my dir/a.ts"));
+    }
+
+    /// `runAll` (lines 10-300, an exact target on the Flow's spine) beside a
+    /// uniquely named `helper` in `file`: a god file, rendered symbol by
+    /// symbol, its `runAll` body windowed.
+    fn per_symbol_section(engine: &CodeGraphEngine, file: &str) -> String {
+        let owned = w725c_lines(400, 55);
+        let file_lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let budget = crate::explore_budget::get_explore_output_budget(3);
+        let run = node("runAll", file, 10, 300, NodeKind::Function);
+        let helper = node("helper", file, 320, 325, NodeKind::Function);
+        let mut sg = subgraph_with(vec![run.clone(), helper.clone()], vec![run.id.clone()]);
+        sg.exact_ids.push(run.id.clone());
+        let flow = FlowSection {
+            path_node_ids: [run.id.clone()].into_iter().collect(),
+            unique_named_node_ids: [helper.id].into_iter().collect(),
+            ..FlowSection::default()
+        };
+        let ctx = RenderCtx {
+            flow: &flow,
+            ..render_ctx(&budget, &[])
+        };
+        engine
+            .render_explore_file(&sg, file, &file_lines, "typescript", &ctx)
+            .section
+    }
+
+    /// The per-symbol view windows a body too long for its file and names
+    /// each hole with the query that returns it; in a file whose path holds
+    /// whitespace the hole keeps a bare gap marker instead.
+    #[test]
+    fn a_per_symbol_window_names_no_query_for_a_path_holding_whitespace() {
+        let engine = test_engine();
+        for file in ["src/run.ts", "my dir/run all.ts"] {
+            put_file(&engine, &file_rec(file, Language::TypeScript, 2));
+        }
+        let plain = per_symbol_section(&engine, "src/run.ts");
+        assert!(plain.contains("· focused"), "{plain}");
+        assert!(
+            plain.contains("-300 of `runAll` elided — codegraph_explore `src/run.ts:"),
+            "{plain}"
+        );
+        let spaced = per_symbol_section(&engine, "my dir/run all.ts");
+        assert!(spaced.contains("· focused"), "{spaced}");
+        assert!(w725c_rendered(&spaced, 10), "{spaced}");
+        assert!(!spaced.contains("elided — codegraph_explore"), "{spaced}");
+        assert!(spaced.contains("\n... (gap) ..."), "{spaced}");
+    }
+
+    /// The per-symbol view reads a note's follow-up back as the cluster
+    /// windows do: of two paths spelled alike but for case, the earlier one's
+    /// follow-up returns the other file, so its hole keeps a bare gap marker.
+    #[test]
+    fn a_per_symbol_window_names_no_query_explore_reads_as_another_file() {
+        let engine = test_engine();
+        for file in ["src/Run.ts", "src/run.ts"] {
+            put_file(&engine, &file_rec(file, Language::TypeScript, 2));
+        }
+        let earlier = per_symbol_section(&engine, "src/Run.ts");
+        assert!(earlier.contains("· focused"), "{earlier}");
+        assert!(w725c_rendered(&earlier, 10), "{earlier}");
+        assert!(!earlier.contains("elided — codegraph_explore"), "{earlier}");
+        assert!(earlier.contains("\n... (gap) ..."), "{earlier}");
+        let later = per_symbol_section(&engine, "src/run.ts");
+        assert!(
+            later.contains("-300 of `runAll` elided — codegraph_explore `src/run.ts:"),
+            "{later}"
         );
     }
 

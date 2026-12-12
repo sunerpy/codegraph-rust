@@ -1927,6 +1927,15 @@ pub fn missing_symbols(file: &codegraph_core::types::FileRecord) -> Option<Missi
 /// The start of the error [`size_skip_result`] records.
 const SIZE_SKIP_PREFIX: &str = "File exceeds max size";
 
+/// Whether files of `language` are expected to yield symbols, so that a
+/// language with files none of which did is news (upstream `yieldsSymbols`,
+/// #3096). Not so for the file-level-only languages, nor for XML, where only
+/// MyBatis mappers yield anything, nor for a file of no known language.
+#[must_use]
+pub fn yields_symbols(language: Language) -> bool {
+    !is_file_level_only_language(language) && !matches!(language, Language::Xml | Language::Unknown)
+}
+
 fn is_file_level_only_language(language: Language) -> bool {
     matches!(
         language,
@@ -2091,6 +2100,27 @@ mod tests {
             ..unreadable.clone()
         };
         assert!(!is_read_failure_row(&named_like_one), "{named_like_one:?}");
+    }
+
+    #[test]
+    fn every_language_but_the_file_level_ones_xml_and_unknown_yields_symbols() {
+        let silent = [
+            Language::Yaml,
+            Language::Twig,
+            Language::Properties,
+            Language::GodotScene,
+            Language::GodotResource,
+            Language::GodotProject,
+            Language::Xml,
+            Language::Unknown,
+        ];
+        for language in Language::ALL {
+            assert_eq!(
+                yields_symbols(language),
+                !silent.contains(&language),
+                "{language:?}"
+            );
+        }
     }
 
     /// The row of a file the index could not read is a read error in every

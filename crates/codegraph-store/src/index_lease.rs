@@ -100,11 +100,12 @@ pub enum IndexLeaseError {
     /// Explicit namespace creation was requested for an existing root.
     #[error("cannot create an initial index lease because the namespace already exists: {path}")]
     NamespaceAlreadyExists { path: PathBuf },
-    /// The project folder a new namespace's creation opened is not the one
-    /// the index paths were resolved for: since they were resolved, the
-    /// folder, or a folder above it, was replaced. Nothing was created.
+    /// The project folder that creating a new namespace, or the lock of an
+    /// existing namespace that has none, opened is not the one the index
+    /// paths were resolved for: since they were resolved, the folder, or a
+    /// folder above it, was replaced. Nothing was created.
     #[error(
-        "{} is no longer the project folder its index paths were resolved for, so no index directory was created in it",
+        "{} is no longer the project folder its index paths were resolved for, so nothing was created in it",
         codegraph_core::display::escape_path(.path)
     )]
     ProjectReplaced {
@@ -215,38 +216,90 @@ impl IndexLease {
     /// before attempting creation, then re-classify under the genuinely held
     /// returned lease before authorizing or changing any other byte: creating the
     /// lock file is not itself possession of its kernel lock.
+    ///
+    /// As when a new namespace is created, the project folder is opened
+    /// without following a link in its last component and refused with
+    /// [`IndexLeaseError::ProjectReplaced`] before anything is created unless
+    /// it is the folder `paths` were resolved for, compared by the physical
+    /// identity of the open handle. The lock is then created relative to the
+    /// index directory opened from that folder, without following a link.
     pub(crate) fn create_exclusive_in_existing_root(
         paths: &IndexPaths,
         deadline: Instant,
-        mut cancelled: impl FnMut() -> bool,
+        cancelled: impl FnMut() -> bool,
     ) -> Result<Self, IndexLeaseError> {
-        let root = paths.current_root();
+        Self::create_exclusive_in_existing_root_with(paths, deadline, cancelled, |_| {})
+    }
+
+    fn create_exclusive_in_existing_root_with(
+        paths: &IndexPaths,
+        deadline: Instant,
+        mut cancelled: impl FnMut() -> bool,
+        mut checkpoint: impl FnMut(AcquireCheckpoint),
+    ) -> Result<Self, IndexLeaseError> {
+        use cap_fs_ext::{DirExt as _, FollowSymlinks, OpenOptionsFollowExt as _};
+
+        let root_path = paths.current_root();
         let lock_path = paths.permanent_lock();
         if cancelled() {
             return Err(IndexLeaseError::Cancelled { path: lock_path });
         }
-        let metadata =
-            std::fs::symlink_metadata(root).map_err(|source| IndexLeaseError::CreateRoot {
-                path: root.to_path_buf(),
+        #[cfg(feature = "test-hooks")]
+        lease_test_project_root_opening();
+        let opened = open_directory_no_follow(paths.project()).map_err(|source| {
+            IndexLeaseError::CreateRoot {
+                path: paths.project().to_path_buf(),
                 source,
-            })?;
-        if !metadata.file_type().is_dir() {
+            }
+        })?;
+        checkpoint(AcquireCheckpoint::ProjectRootOpened);
+        // The same check as before a new namespace is created: the folder
+        // actually opened must be the one `paths` were resolved for before
+        // the lock is created, and the lock is created relative to it.
+        refuse_unless_resolved_project(&opened, paths)?;
+        let project = cap_std::fs::Dir::from_std_file(opened);
+        debug_assert_eq!(root_path.parent(), Some(paths.project()));
+        let root_name = root_path
+            .file_name()
+            .expect("IndexPaths current root always has a file name");
+        let metadata =
+            project
+                .symlink_metadata(root_name)
+                .map_err(|source| IndexLeaseError::CreateRoot {
+                    path: root_path.to_path_buf(),
+                    source,
+                })?;
+        if !metadata.is_dir() {
             return Err(IndexLeaseError::CreateRoot {
-                path: root.to_path_buf(),
+                path: root_path.to_path_buf(),
                 source: io::Error::new(
                     io::ErrorKind::NotADirectory,
                     "existing index root is not a directory",
                 ),
             });
         }
-        let file = OpenOptions::new()
+        let root =
+            project
+                .open_dir_nofollow(root_name)
+                .map_err(|source| IndexLeaseError::CreateRoot {
+                    path: root_path.to_path_buf(),
+                    source,
+                })?;
+        let lock_name = lock_path
+            .file_name()
+            .expect("IndexPaths permanent lock always has a file name");
+        let mut lock_options = cap_std::fs::OpenOptions::new();
+        lock_options
             .read(true)
             .write(true)
             .create_new(true)
-            .truncate(false)
-            .open(&lock_path)
+            .follow(FollowSymlinks::No);
+        let file = root
+            .open_with(lock_name, &lock_options)
+            .map(cap_std::fs::File::into_std)
             .map_err(|source| classify_create_error(&lock_path, source))?;
         let opened_identity = opened_identity(&file, &lock_path, None)?;
+        checkpoint(AcquireCheckpoint::HandleOpened);
         #[cfg(feature = "test-hooks")]
         lease_test_checkpoint(AcquireCheckpoint::HandleOpened);
         Self::acquire_file(
@@ -259,7 +312,7 @@ impl IndexLease {
                 opened_identity,
             },
             cancelled,
-            |_| {},
+            &mut checkpoint,
         )
     }
 
@@ -542,9 +595,9 @@ impl IndexLease {
 /// first kernel-lock attempt (`handle-opened`), stop every shared
 /// acquisition of an existing lock there, writing `h`
 /// (`shared-handle-opened`, [`lease_test_shared_handle_opened`]), or stop the
-/// creation of a new namespace right before it opens the project folder,
-/// writing `O` (`project-root-opening`,
-/// [`lease_test_project_root_opening`]). The protocols
+/// creation of a new namespace, or of the lock of an existing namespace that
+/// has none, right before it opens the project folder, writing `O`
+/// (`project-root-opening`, [`lease_test_project_root_opening`]). The protocols
 /// wait for one release byte with bounded socket timeouts: `R`, or for `h` also
 /// `P`. No corresponding strings or I/O path are compiled into normal/release
 /// builds.
@@ -578,8 +631,9 @@ fn lease_test_checkpoint(checkpoint: AcquireCheckpoint) {
     lease_test_wait(b'H', CHECKPOINT_ENV);
 }
 
-/// Stop the creation of a new namespace right before it opens the project
-/// folder, when the checkpoint selector is `project-root-opening`.
+/// Stop the creation of a new namespace, or of the lock of an existing
+/// namespace that has none, right before it opens the project folder, when
+/// the checkpoint selector is `project-root-opening`.
 #[cfg(feature = "test-hooks")]
 fn lease_test_project_root_opening() {
     const CHECKPOINT_ENV: &str = "CODEGRAPH_TEST_LEASE_BARRIER_CHECKPOINT";
@@ -1382,6 +1436,112 @@ mod tests {
         drop(lease);
     }
 
+    /// The parent of the project folder became a link to another tree after
+    /// the project's paths were resolved, and the other tree's folder of the
+    /// same name holds an index directory with no lock and no index state.
+    /// Taking it over creates the lock in neither folder.
+    #[test]
+    fn a_lockless_index_directory_gets_no_lock_in_a_folder_a_replaced_parent_leads_to() {
+        let team = TempProject::new("lockless-parent-relinked");
+        let other = TempProject::new("lockless-parent-relinked-other");
+        let resolved = team.0.join("app");
+        let elsewhere = other.0.join("app");
+        std::fs::create_dir_all(resolved.join(".codegraph"))
+            .expect("create the project's lockless index directory");
+        std::fs::create_dir_all(elsewhere.join(".codegraph"))
+            .expect("create the other tree's lockless index directory");
+        let paths = IndexPaths::resolve(&resolved, None).expect("resolve the project folder");
+        let displaced = team.0.with_file_name(format!(
+            "codegraph-index-lease-displaced-lockless-parent-{}-{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::rename(&team.0, &displaced).expect("move the project's parent away");
+        symlink(&other.0, &team.0).expect("link the parent's name to the other tree");
+
+        let outcome = IndexLease::create_exclusive_in_existing_root(&paths, deadline(), || false);
+
+        let locked_elsewhere =
+            std::fs::symlink_metadata(elsewhere.join(".codegraph/index.lock")).is_ok();
+        let locked_in_project =
+            std::fs::symlink_metadata(displaced.join("app/.codegraph/index.lock")).is_ok();
+        std::fs::remove_file(&team.0).expect("remove the parent's link");
+        std::fs::rename(&displaced, &team.0).expect("restore the parent for cleanup");
+        assert!(
+            !locked_elsewhere,
+            "no lock may be created in the folder the replaced parent leads to"
+        );
+        assert!(
+            !locked_in_project,
+            "no lock may be created in the project folder either"
+        );
+        assert!(
+            matches!(
+                &outcome,
+                Err(IndexLeaseError::ProjectReplaced { path }) if path == paths.project()
+            ),
+            "taking over through a replaced parent must fail: {outcome:?}"
+        );
+    }
+
+    /// The project folder was replaced by a link to another tree, whose
+    /// folder holds an index directory with no lock, right after the
+    /// takeover opened the project folder and before it compared it. The
+    /// lock is created in the folder that was opened, never where the link
+    /// leads, and the lease is refused because the lock path no longer names
+    /// it.
+    #[test]
+    fn lockless_root_lock_creation_never_follows_a_replaced_project_root() {
+        let project = TempProject::new("lockless-project-race");
+        let external = TempProject::new("lockless-project-external");
+        let paths = project.paths();
+        std::fs::create_dir(paths.current_root()).expect("stage the lockless root");
+        std::fs::create_dir(external.0.join(".codegraph")).expect("stage the external root");
+        let displaced = project.0.with_file_name(format!(
+            "codegraph-index-lease-displaced-lockless-project-{}-{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+
+        let mut replaced = false;
+        let outcome = IndexLease::create_exclusive_in_existing_root_with(
+            &paths,
+            deadline(),
+            || false,
+            |point| {
+                if point == AcquireCheckpoint::ProjectRootOpened && !replaced {
+                    std::fs::rename(&project.0, &displaced)
+                        .expect("displace the opened project root");
+                    symlink(&external.0, &project.0)
+                        .expect("replace the project path with an external alias");
+                    replaced = true;
+                }
+            },
+        );
+
+        let locked_elsewhere = external.0.join(".codegraph/index.lock").exists();
+        let locked_in_opened = displaced.join(".codegraph/index.lock").is_file();
+        std::fs::remove_file(&project.0).expect("remove replacement project alias");
+        std::fs::rename(&displaced, &project.0).expect("restore project for cleanup");
+        assert!(replaced, "the takeover opened the project folder");
+        assert!(
+            matches!(
+                &outcome,
+                Err(IndexLeaseError::LockChangedDuringAcquisition { path })
+                    if *path == paths.permanent_lock()
+            ),
+            "the replacement project path must never become lock authority: {outcome:?}"
+        );
+        assert!(
+            !locked_elsewhere,
+            "the lock must stay relative to the opened project"
+        );
+        assert!(
+            locked_in_opened,
+            "the relative create stays with the opened project capability"
+        );
+    }
+
     #[test]
     fn lockless_root_recovery_lock_not_found_is_actionable() {
         let path = PathBuf::from("/tmp/project/.codegraph/index.lock");
@@ -1717,6 +1877,45 @@ mod deadline_tests {
                 Err(IndexLeaseError::ProjectReplaced { path }) if path == paths.project()
             ),
             "creating the index of a replaced project folder must fail: {outcome:?}"
+        );
+    }
+
+    /// The project folder, holding an index directory with no lock and no
+    /// index state, was moved away after its paths were resolved, and a new
+    /// folder with such an index directory was made at its path. Taking it
+    /// over creates the lock in neither folder. Runs on every platform.
+    #[test]
+    fn a_lockless_index_directory_gets_no_lock_in_a_folder_made_where_the_resolved_one_was() {
+        let parent = TempProject::new("replaced-lockless-project");
+        let resolved = parent.0.join("app");
+        let moved = parent.0.join("app.orig");
+        std::fs::create_dir_all(resolved.join(".codegraph"))
+            .expect("create the project's lockless index directory");
+        let paths = IndexPaths::resolve(&resolved, None).expect("resolve the project folder");
+        std::fs::rename(&resolved, &moved).expect("move the resolved project folder away");
+        std::fs::create_dir_all(resolved.join(".codegraph"))
+            .expect("make a new folder with a lockless index directory at its path");
+
+        let outcome = IndexLease::create_exclusive_in_existing_root(
+            &paths,
+            after(Duration::from_secs(5)),
+            || false,
+        );
+
+        assert!(
+            std::fs::symlink_metadata(resolved.join(".codegraph/index.lock")).is_err(),
+            "no lock may be created in the folder made at the resolved path"
+        );
+        assert!(
+            std::fs::symlink_metadata(moved.join(".codegraph/index.lock")).is_err(),
+            "no lock may be created in the moved folder either"
+        );
+        assert!(
+            matches!(
+                &outcome,
+                Err(IndexLeaseError::ProjectReplaced { path }) if path == paths.project()
+            ),
+            "taking over the index directory of a replaced project folder must fail: {outcome:?}"
         );
     }
 }

@@ -166,6 +166,8 @@ fn status_json_exposes_debug_fields_initialized() {
         "extractionStatus",
         "extractionStatusDetail",
         "fileCount",
+        // Per-language coverage (upstream #3096): which files yielded symbols.
+        "filesByLanguage",
         "index",
         "indexPath",
         "initialized",
@@ -176,8 +178,10 @@ fn status_json_exposes_debug_fields_initialized() {
         "legacyIndexPresent",
         "nodeCount",
         "nodesByKind",
+        "parsedFilesByLanguage",
         "pendingChanges",
         "projectPath",
+        "unparsedLanguages",
         "version",
         "worktreeMismatch",
     ]

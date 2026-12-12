@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use codegraph_core::IndexPaths;
 use codegraph_store::{
@@ -1736,8 +1736,12 @@ fn store_gate_child_process() {
             std::io::stdout().flush().expect("flush WAL sentinel");
             std::process::exit(91);
         }
-        "hold-idle-wal-writer" => {
-            let conn = open_idle_wal_writer(&paths.current_db());
+        "hold-idle-wal-writer" | "hold-exclusive-mode-reader" => {
+            let conn = if action == "hold-idle-wal-writer" {
+                open_idle_wal_writer(&paths.current_db())
+            } else {
+                open_exclusive_mode_reader(&paths.current_db())
+            };
             println!("READY");
             std::io::stdout().flush().expect("flush READY");
             let mut command = [0_u8; 1];
@@ -1952,6 +1956,24 @@ fn open_idle_wal_writer(db: &Path) -> Connection {
     conn
 }
 
+/// Open `db` in SQLite's exclusive locking mode and read it. Until it closes,
+/// the connection keeps the main file's lock, which no other connection's
+/// lock can share, and the `-wal` it opened.
+fn open_exclusive_mode_reader(db: &Path) -> Connection {
+    let conn = Connection::open(db).expect("open the database");
+    let mode: String = conn
+        .query_row("PRAGMA locking_mode=EXCLUSIVE", [], |row| row.get(0))
+        .expect("switch to the exclusive locking mode");
+    assert_eq!(mode, "exclusive", "SQLite kept the {mode} locking mode");
+    let rows: i64 = conn
+        .query_row("SELECT count(*) FROM project_metadata", [], |row| {
+            row.get(0)
+        })
+        .expect("read the database");
+    assert!(rows > 0, "the database has no metadata");
+    conn
+}
+
 fn commit_probe(conn: &Connection, key: &str) {
     conn.execute(
         "INSERT INTO project_metadata (key, value, updated_at) VALUES (?1, 'committed', 0)",
@@ -1974,7 +1996,8 @@ fn fresh_probe(paths: &IndexPaths, key: &str) -> Option<String> {
 }
 
 /// A child process holding the database open the way [`open_idle_wal_writer`]
-/// does, until told to commit again (`w`) or to close (`q`).
+/// does, until told to commit again (`w`) or to close (`q`), or the way
+/// [`open_exclusive_mode_reader`] does ([`Self::spawn_exclusive_mode_reader`]).
 struct WalHolder {
     child: Option<Child>,
     stdin: Option<ChildStdin>,
@@ -1983,7 +2006,16 @@ struct WalHolder {
 
 impl WalHolder {
     fn spawn(project: &Path) -> Self {
-        let mut child = child_command(project, "hold-idle-wal-writer")
+        Self::spawn_as(project, "hold-idle-wal-writer")
+    }
+
+    /// A holder that only closes (`q`).
+    fn spawn_exclusive_mode_reader(project: &Path) -> Self {
+        Self::spawn_as(project, "hold-exclusive-mode-reader")
+    }
+
+    fn spawn_as(project: &Path, action: &str) -> Self {
+        let mut child = child_command(project, action)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -2153,6 +2185,126 @@ fn stale_sidecar_recovery_leaves_a_database_another_process_has_open() {
     let paths = stage_current(&project, Some(&CURRENT_EXTRACTION_VERSION.to_string()));
     let mut holder = WalHolder::spawn(project.path());
     assert_recovery_leaves_the_open_database(&paths, || holder.commit());
+    holder.close();
+}
+
+/// A connection in SQLite's exclusive locking mode, in another process, has
+/// read the database and keeps the main file's lock. The recovery a running
+/// daemon makes for a refused read stops waiting for that lock when its
+/// deadline ends, [`codegraph_store::STALE_SIDECAR_RECOVERY_WAIT`] after it
+/// starts: it reports that it declined and touches nothing, well before
+/// SQLite's ordinary five-second wait would have ended.
+#[test]
+fn a_refused_reads_recovery_stops_waiting_for_an_exclusive_mode_connection_at_its_deadline() {
+    let project = TempProject::new("recovery-exclusive-mode");
+    let paths = stage_current(&project, Some(&CURRENT_EXTRACTION_VERSION.to_string()));
+    let holder = WalHolder::spawn_exclusive_mode_reader(project.path());
+    let before = database_files(&paths);
+    assert!(
+        before.wal.is_some(),
+        "the exclusive-mode connection must keep a -wal"
+    );
+
+    let started = Instant::now();
+    let recovered = Store::recover_sidecars_for_refused_read(
+        &paths,
+        Instant::now() + codegraph_store::STALE_SIDECAR_RECOVERY_WAIT,
+        || false,
+    );
+    let took = started.elapsed();
+    assert!(
+        matches!(recovered, Ok(codegraph_store::SidecarRecovery::Declined)),
+        "the recovery must leave a database another connection holds, and report it did \
+         nothing: {recovered:?}"
+    );
+    // The deadline plus room for a loaded host, well below SQLite's 5 s.
+    assert!(
+        took < Duration::from_secs(2),
+        "the recovery waited {took:?} for the other connection's lock"
+    );
+    let after = database_files(&paths);
+    assert!(
+        after.main == before.main,
+        "recovery changed the main database file under an open connection"
+    );
+    assert_eq!(after.wal, before.wal, "recovery changed or removed -wal");
+    assert_eq!(
+        after.shm_inode, before.shm_inode,
+        "recovery created, removed or replaced -shm"
+    );
+    holder.close();
+}
+
+/// A file's length, modification time and, on Unix, inode (0 elsewhere),
+/// read with `symlink_metadata` alone, so looking opens no file.
+#[derive(Debug, PartialEq, Eq)]
+struct FileStat {
+    len: u64,
+    modified: SystemTime,
+    inode: u64,
+}
+
+fn file_stat(path: &Path) -> Option<FileStat> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    #[cfg(unix)]
+    let inode = std::os::unix::fs::MetadataExt::ino(&metadata);
+    #[cfg(not(unix))]
+    let inode = 0;
+    Some(FileStat {
+        len: metadata.len(),
+        modified: metadata.modified().expect("a file modification time"),
+        inode,
+    })
+}
+
+/// The main database file, `-wal` and `-shm`, in that order.
+fn database_stat(paths: &IndexPaths) -> [Option<FileStat>; 3] {
+    let db = paths.current_db();
+    [
+        file_stat(&db),
+        file_stat(&sqlite_sidecar(&db, "-wal")),
+        file_stat(&sqlite_sidecar(&db, "-shm")),
+    ]
+}
+
+/// The same holder, with the recovery's deadline already over when it starts
+/// and the lease free: the recovery takes the lease at its first try and opens
+/// the database, and waits for SQLite's lock only as long as its deadline has
+/// left, which is not at all, rather than a new
+/// [`codegraph_store::STALE_SIDECAR_RECOVERY_WAIT`]. It reports that it
+/// declined, and no file changed.
+#[test]
+fn a_refused_reads_recovery_past_its_deadline_waits_for_no_sqlite_lock() {
+    let project = TempProject::new("recovery-past-deadline");
+    let paths = stage_current(&project, Some(&CURRENT_EXTRACTION_VERSION.to_string()));
+    let holder = WalHolder::spawn_exclusive_mode_reader(project.path());
+    let before = database_stat(&paths);
+    assert!(
+        before[1].is_some(),
+        "the exclusive-mode connection must keep a -wal"
+    );
+
+    let started = Instant::now();
+    let recovered = Store::recover_sidecars_for_refused_read(&paths, started, || false);
+    let took = started.elapsed();
+    assert!(
+        matches!(recovered, Ok(codegraph_store::SidecarRecovery::Declined)),
+        "the recovery must leave a database another connection holds, and report it did \
+         nothing: {recovered:?}"
+    );
+    // With no time left, SQLite tries the lock once and gives up (about 0 ms
+    // here); a wait counted afresh at the open lasts the whole bound. Half of
+    // the bound tells them apart and leaves room for a loaded host.
+    let limit = codegraph_store::STALE_SIDECAR_RECOVERY_WAIT / 2;
+    assert!(
+        took < limit,
+        "the recovery took {took:?}, not under {limit:?}, with its deadline already over"
+    );
+    assert_eq!(
+        database_stat(&paths),
+        before,
+        "the recovery changed the database or its sidecars under an open connection"
+    );
     holder.close();
 }
 

@@ -1447,3 +1447,320 @@ fn a_nearer_path_re_expands_a_node_first_expanded_deeper() {
         impact.nodes.keys()
     );
 }
+
+// ---- call sites (#2909) ------------------------------------------------------
+
+const LOG: &str = "method:log";
+const BUILD: &str = "method:build";
+const ONCE: &str = "function:once";
+const WALK: &str = "method:walk";
+const WIRE: &str = "function:wire";
+
+/// Upstream `callers-call-sites.test.ts`, library half: `build` calls `log`
+/// on lines 9 and 10, `once` on line 4, `wire` calls it on line 20 and passes
+/// it on line 21, and `walk` calls itself on line 18.
+fn call_site_store(test_name: &str) -> Store {
+    let mut store = Store::open(&temp_db_path(test_name)).expect("open store");
+    let at = |id: &str, kind: NodeKind, name: &str, line: i64| {
+        node(
+            id,
+            kind,
+            name,
+            name,
+            "src/report.ts",
+            Language::TypeScript,
+            line,
+            line + 2,
+        )
+    };
+    store
+        .upsert_nodes(&[
+            at(LOG, NodeKind::Method, "log", 2),
+            at(BUILD, NodeKind::Method, "build", 8),
+            at(ONCE, NodeKind::Function, "once", 3),
+            at(WALK, NodeKind::Method, "walk", 17),
+            at(WIRE, NodeKind::Function, "wire", 19),
+        ])
+        .expect("insert nodes");
+    store
+        .insert_edges(&[
+            edge(BUILD, LOG, EdgeKind::Calls, Some(9), Some(4)),
+            edge(BUILD, LOG, EdgeKind::Calls, Some(10), Some(4)),
+            edge(ONCE, LOG, EdgeKind::Calls, Some(4), Some(2)),
+            edge(WIRE, LOG, EdgeKind::Calls, Some(20), Some(2)),
+            edge(WIRE, LOG, EdgeKind::References, Some(21), Some(8)),
+            edge(WALK, WALK, EdgeKind::Calls, Some(18), Some(4)),
+        ])
+        .expect("insert edges");
+    store
+}
+
+#[test]
+fn call_sites_keep_one_row_per_caller_with_every_site() {
+    use codegraph_graph::graph::{CallSiteDirection, call_site_lines};
+    let store = call_site_store("call-sites-rows");
+    let traverser = GraphTraverser::new(&store);
+    let rows = traverser
+        .get_call_sites(LOG, CallSiteDirection::Callers)
+        .expect("call sites");
+    let summary: Vec<(&str, Vec<i64>, bool)> = rows
+        .iter()
+        .map(|row| {
+            (
+                row.node.id.as_str(),
+                call_site_lines(&row.edges),
+                row.recursive,
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            (BUILD, vec![9, 10], false),
+            (ONCE, vec![4], false),
+            (WIRE, vec![20, 21], false),
+        ]
+    );
+    // A caller joined by two kinds is one row holding both edges.
+    let wire = rows.iter().find(|row| row.node.id == WIRE).unwrap();
+    let kinds: Vec<EdgeKind> = wire.edges.iter().map(|edge| edge.kind).collect();
+    assert_eq!(kinds, [EdgeKind::Calls, EdgeKind::References]);
+
+    // A symbol that calls itself is its own caller and callee, once.
+    for direction in [CallSiteDirection::Callers, CallSiteDirection::Callees] {
+        let rows = traverser
+            .get_call_sites(WALK, direction)
+            .expect("call sites");
+        assert_eq!(rows.len(), 1, "{direction:?}");
+        assert!(rows[0].recursive, "{direction:?}");
+        assert_eq!(call_site_lines(&rows[0].edges), [18], "{direction:?}");
+    }
+}
+
+/// `get_callers` and `get_callees` read as they did, and each call-site row is
+/// the neighbour they report, in their order, with the edge they report first
+/// for it (upstream's "leaves getCallers and getCallees as they were"). Rust's
+/// `get_callers` lists a symbol that calls itself among its callers already,
+/// so the recursive row is compared too.
+#[test]
+fn call_sites_list_neighbours_as_get_callers_and_get_callees_first_report_them() {
+    use codegraph_graph::graph::CallSiteDirection;
+    type Site = (String, String, String, EdgeKind, Option<i64>, Option<i64>);
+    let site = |node: &str, edge: &Edge| -> Site {
+        (
+            node.to_string(),
+            edge.source.clone(),
+            edge.target.clone(),
+            edge.kind,
+            edge.line,
+            edge.col,
+        )
+    };
+    for (name, store, ids) in [
+        (
+            "mini",
+            mini_store("call-sites-mini"),
+            mini_nodes().into_iter().map(|n| n.id).collect::<Vec<_>>(),
+        ),
+        (
+            "report",
+            call_site_store("call-sites-report"),
+            [LOG, BUILD, ONCE, WALK, WIRE].map(str::to_string).to_vec(),
+        ),
+    ] {
+        let traverser = GraphTraverser::new(&store);
+        for id in &ids {
+            for direction in [CallSiteDirection::Callers, CallSiteDirection::Callees] {
+                let before = match direction {
+                    CallSiteDirection::Callers => traverser.get_callers(id, 1),
+                    CallSiteDirection::Callees => traverser.get_callees(id, 1),
+                }
+                .expect("one hop");
+                let mut seen = std::collections::HashSet::new();
+                let before: Vec<Site> = before
+                    .iter()
+                    .filter(|entry| seen.insert(entry.node.id.clone()))
+                    .map(|entry| site(&entry.node.id, &entry.edge))
+                    .collect();
+                let now: Vec<Site> = traverser
+                    .get_call_sites(id, direction)
+                    .expect("call sites")
+                    .iter()
+                    .map(|row| site(&row.node.id, &row.edges[0]))
+                    .collect();
+                assert_eq!(now, before, "{name} {id} {direction:?}");
+            }
+        }
+    }
+}
+
+// ---- impact safety budget (#3125, #3248) -------------------------------------
+
+fn budget(max_nodes: usize, max_edges: usize) -> codegraph_graph::graph::ImpactBudget {
+    codegraph_graph::graph::ImpactBudget {
+        max_nodes,
+        max_edges,
+    }
+}
+
+fn sorted_ids(subgraph: &codegraph_graph::graph::Subgraph) -> Vec<String> {
+    let mut ids: Vec<String> = subgraph.nodes.keys().cloned().collect();
+    ids.sort();
+    ids
+}
+
+/// Upstream's "stops at node/edge budgets and marks truncation".
+#[test]
+fn impact_stops_at_its_node_and_edge_budgets_and_says_so() {
+    let dependents = ["b", "c", "d", "e", "f"];
+    let calls: Vec<(&str, &str)> = dependents.iter().map(|d| (*d, "a")).collect();
+    let mut ids = vec!["a"];
+    ids.extend(dependents);
+    let store = depth_store("impact-budget", &ids, &calls);
+    let traverser = GraphTraverser::new(&store);
+    let sub = traverser
+        .get_impact_radius_within("function:a", 2, budget(3, 2))
+        .expect("impact");
+    assert_eq!(sub.nodes.len(), 3);
+    assert_eq!(sub.edges.len(), 2);
+    assert!(sub.truncated);
+    assert!(sub.edges.iter().all(|edge| {
+        sub.nodes.contains_key(&edge.source) && sub.nodes.contains_key(&edge.target)
+    }));
+    let whole = traverser
+        .get_impact_radius("function:a", 2)
+        .expect("impact");
+    assert_eq!(whole.nodes.len(), 6);
+    assert!(!whole.truncated);
+}
+
+/// Upstream #3248's cases: K is a class that contains A, B calls A, C calls B.
+/// The `contains` edge is dropped before the budget applies, so it neither
+/// takes A's one edge slot nor marks the answer truncated; a second
+/// dependent of A is over that budget, and says so.
+#[test]
+fn impact_budgets_after_dropping_contains_edges() {
+    let mut store = Store::open(&temp_db_path("impact-budget-contains")).expect("open store");
+    let at = |id: &str, kind: NodeKind, name: &str, line: i64| {
+        node(
+            id,
+            kind,
+            name,
+            name,
+            "src/k.ts",
+            Language::TypeScript,
+            line,
+            line,
+        )
+    };
+    store
+        .upsert_nodes(&[
+            at("function:A", NodeKind::Method, "A", 2),
+            at("function:B", NodeKind::Function, "B", 5),
+            at("function:C", NodeKind::Function, "C", 8),
+            at("class:K", NodeKind::Class, "K", 1),
+        ])
+        .expect("insert nodes");
+    store
+        .insert_edges(&[
+            edge("class:K", "function:A", EdgeKind::Contains, Some(1), None),
+            edge(
+                "function:B",
+                "function:A",
+                EdgeKind::Calls,
+                Some(6),
+                Some(2),
+            ),
+            edge(
+                "function:C",
+                "function:B",
+                EdgeKind::Calls,
+                Some(9),
+                Some(2),
+            ),
+        ])
+        .expect("insert edges");
+    let traverser = GraphTraverser::new(&store);
+
+    let whole = traverser
+        .get_impact_radius("function:A", 3)
+        .expect("impact");
+    assert_eq!(
+        sorted_ids(&whole),
+        ["function:A", "function:B", "function:C"]
+    );
+    assert!(whole.edges.iter().all(|e| e.kind != EdgeKind::Contains));
+    assert!(!whole.truncated);
+
+    let tight = traverser
+        .get_impact_radius_within("function:A", 1, budget(10_000, 1))
+        .expect("impact");
+    let edges: Vec<String> = tight
+        .edges
+        .iter()
+        .map(|e| format!("{}>{}", e.source, e.target))
+        .collect();
+    assert_eq!(edges, ["function:B>function:A"]);
+    assert!(!tight.truncated, "a dropped contains edge cut the answer");
+
+    store
+        .insert_edges(&[edge(
+            "function:C",
+            "function:A",
+            EdgeKind::Calls,
+            Some(10),
+            Some(2),
+        )])
+        .expect("insert edge");
+    let over = GraphTraverser::new(&store)
+        .get_impact_radius_within("function:A", 1, budget(10_000, 1))
+        .expect("impact");
+    assert_eq!(over.edges.len(), 1);
+    assert!(over.truncated);
+}
+
+/// Re-expanding a symbol from a nearer depth records nothing, so it spends
+/// nothing: `t ← a ← b ← c` with `b → t` reaches `b` at depth 2 first, then
+/// again at depth 1, and the whole answer (4 symbols, 4 edges) fits a budget
+/// of exactly that.
+#[test]
+fn re_expanding_from_a_nearer_depth_spends_no_budget() {
+    let store = depth_store(
+        "impact-budget-reexpand",
+        &["t", "a", "b", "c"],
+        &[("a", "t"), ("b", "a"), ("b", "t"), ("c", "b")],
+    );
+    let traverser = GraphTraverser::new(&store);
+    let whole = traverser
+        .get_impact_radius("function:t", 3)
+        .expect("impact");
+    assert_eq!(whole.nodes.len(), 4);
+    assert_eq!(whole.edges.len(), 4);
+    let exact = traverser
+        .get_impact_radius_within("function:t", 3, budget(4, 4))
+        .expect("impact");
+    assert_eq!(sorted_ids(&exact), sorted_ids(&whole));
+    assert_eq!(exact.edges.len(), 4);
+    assert!(!exact.truncated);
+}
+
+/// The cut depends on the graph, not on the order the store returns its
+/// edges in: the same dependents inserted in two orders keep the same ones.
+#[test]
+fn a_cut_impact_keeps_the_same_dependents_whatever_the_insertion_order() {
+    let ids = ["hub", "d1", "d2", "d3", "d4", "d5", "d6"];
+    let forward: Vec<(&str, &str)> = ids[1..].iter().map(|d| (*d, "hub")).collect();
+    let backward: Vec<(&str, &str)> = forward.iter().rev().copied().collect();
+    let cut = |name: &str, calls: &[(&str, &str)]| {
+        let store = depth_store(name, &ids, calls);
+        let sub = GraphTraverser::new(&store)
+            .get_impact_radius_within("function:hub", 2, budget(4, 50))
+            .expect("impact");
+        assert!(sub.truncated);
+        (sub.node_order.clone(), sorted_ids(&sub))
+    };
+    let (forward_order, forward_ids) = cut("impact-budget-forward", &forward);
+    let (backward_order, backward_ids) = cut("impact-budget-backward", &backward);
+    assert_eq!(forward_ids, backward_ids);
+    assert_eq!(forward_order, backward_order);
+}

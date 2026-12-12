@@ -3,10 +3,41 @@
 `codegraph serve --mcp` runs a newline-delimited JSON-RPC MCP server over
 stdin/stdout. It does **not** use LSP `Content-Length` framing.
 
-Protocol handshake: `initialize` returns `serverInfo.name: "codegraph"`.
-`serverInfo.version` reports the running binary's crate version (from
+Protocol handshake: `initialize` returns `serverInfo.name: "codegraph"`, the
+name hosts key on, and `serverInfo.title: "CodeGraph"`, the name a host may show
+instead. `serverInfo.version` reports the running binary's crate version (from
 `CARGO_PKG_VERSION`), so it tracks releases automatically rather than being
-hardcoded.
+hardcoded. `serverInfo.icons` holds one icon: the CodeGraph mark (the viewer's
+BrandMark, the website's `codegraph-logo.svg` without its comment) as an
+embedded `data:image/svg+xml;base64,` URI with `mimeType: "image/svg+xml"`, so
+no host has to fetch it. The icon has no `sizes`: the field says nothing about
+an SVG, and an SDK that typed it as a string, as `@modelcontextprotocol/sdk` 1.18
+did, fails the handshake on the array form. `title` and `icons` are optional
+fields of the MCP schema, and whether a host shows them is up to the host. The
+direct server and the daemon proxy, which answers `initialize` itself, send the
+same `serverInfo`.
+
+An OpenCode client reads the tool names the way OpenCode lists them. OpenCode
+registers a direct MCP tool as `<server key>_<tool name>`, so under the key
+`codegraph` that `codegraph install` writes, its model sees `codegraph_explore`
+as `codegraph_codegraph_explore`. When the client's `clientInfo.name` is
+`opencode` (in any case, with white space around it ignored), the `initialize`
+instructions and the `tools/list` descriptions name every tool
+`codegraph_codegraph_<tool>`, and a sentence under the instructions' title says
+that a server registered under another key has that key in place of the first
+`codegraph_`. Each tool keeps its `name`, since OpenCode adds the prefix
+itself, and nothing else in the text changes: the `codegraph` CLI commands and
+the `CODEGRAPH_*` variables read as they do for every other client. A
+2026-07-28 client names itself in each request's `_meta`
+(`io.modelcontextprotocol/clientInfo`), and `server/discover`, which carries
+the instructions there, and `tools/list` follow the same rule. The direct
+server and the daemon proxy, the `tools/list` it answers itself and the ones it
+forwards, give the same client the same text. Over `codegraph serve --http`,
+a client of a revision before 2026-07-28 sends each POST without a session
+(the legacy session mode is off, below), so only its `initialize` carries its
+name: an OpenCode client there reads the rewritten instructions, and its
+`tools/list` descriptions keep the plain names. Every other client, and one
+that gives no name, gets the plain text byte for byte.
 
 `protocolVersion` is negotiated, not fixed. The server is built on `rmcp`, with
 its default features off.
@@ -52,17 +83,21 @@ The server advertises only the **tools** capability, and every tool call returns
 a complete result; it never constructs the task or input-required response forms,
 so Tasks (SEP-2663) and MRTR / elicitation-in-tool are not implemented.
 Subscriptions are also unimplemented: the handler accepts no subscription filter,
-and the legacy subscribe methods return method-not-found. Beyond the mandatory
-`initialize` handshake — itself an inherited default, which is why version
-negotiation happens automatically on top of our `get_info()` and why the
-`2024-11-05` there is only a fallback — these inherited defaults also answer
-successfully despite that narrow capability advertisement: discovery returns rmcp's known protocol versions plus this server's `get_info()`;
-completion returns an empty default result; `prompts/list`, `resources/list`, and
+and the legacy subscribe methods return method-not-found. The mandatory
+`initialize` handshake and `server/discover` are rmcp's defaults with one
+change: the server replaces the instructions in their answer with the OpenCode
+text for an OpenCode client (above). Version negotiation therefore still happens
+automatically on top of our `get_info()`, the `2024-11-05` there is only a
+fallback, and discovery returns rmcp's known protocol versions plus this
+server's `get_info()`. These inherited defaults also answer successfully
+despite that narrow capability advertisement: completion returns an empty
+default result; `prompts/list`, `resources/list`, and
 `resources/templates/list` each return an empty list rather than an error, so
 probing for prompts or resources gets a successful response with nothing in it;
 and `ping` succeeds on the legacy revisions (it is method-not-found at
-2026-07-28). None of these are our implementations — they are inherited SDK
-defaults we do not override, and they add no advertised capability. Logging
+2026-07-28). Completion, the prompt and resource lists and `ping` are not our
+implementations — they are inherited SDK defaults we do not override, and they
+add no advertised capability. Logging
 `setLevel`, `prompts/get`, and `resources/read` return method-not-found.
 
 ---
@@ -335,7 +370,7 @@ CODEGRAPH_MCP_TOOLS=explore,node,search,callers,impact,check codegraph serve --m
 | `codegraph_callers` | Callers of a symbol (along calls/references/imports edges).                                                                             |
 | `codegraph_callees` | Targets a symbol calls.                                                                                                                 |
 | `codegraph_impact`  | Blast radius of changing a symbol (transitive incoming deps).                                                                           |
-| `codegraph_status`  | Index status summary (files/nodes/edges/DB size/stale files).                                                                           |
+| `codegraph_status`  | Index status summary (files/nodes/edges/DB size/versions/stale files).                                                                  |
 | `codegraph_files`   | List/tree indexed files under a path.                                                                                                   |
 | `codegraph_check`   | Circular-dependency detection. Returns each cycle as `a.ts -> b.ts -> a.ts`.                                                            |
 | `codegraph_export`  | Whole-graph NetworkX node-link JSON export with optional PageRank centrality.                                                           |
@@ -384,17 +419,38 @@ fits. A cut answer ends with `... (output truncated)` after an empty line, and
 a staleness or sync notice can still be put in front of it, so its full text is
 slightly longer than 50,000 bytes.
 
+**`codegraph_search`** reads the query syntax of CLI `search`
+([Search query syntax](cli.md#search-query-syntax)): its `kind:`, `lang:`,
+`path:` and `name:` filters narrow the results before `limit` applies, so
+`authenticate path:product/` at `limit` 1 answers with the best match under
+`product/`, and `(`, `)`, `^`, `"`, `'`, `*` and `:` separate words, so a
+pasted call such as `render(props)` finds `render`.
+
 **`codegraph_explore`** is the primary entry point for agent queries. One call
 returns the symbols relevant to a query, their verbatim source grouped by file,
 plus the call/impact graph around them. Prefer it over individual `callers`/
 `callees` chains when surveying an unfamiliar area.
 
+`maxFiles` caps how many files an answer shows source from, between 1 and 20.
+Its schema has no `default`: left out, it is sized to the project, 4 files
+below 150 indexed files, 5 below 500 and 8 otherwise. The answer is also capped
+in characters by project size, from 13,000 to 24,000, so a higher `maxFiles`
+spreads that budget over more files rather than returning more text.
+
 When the query names two or more callables that a call chain of three or more
 connects, the response opens with a **Flow** section: the longest chain among
 them, one numbered line per symbol (`2. run (src/app.ts:3)`) and one `↓` line
-per hop. At most one unnamed symbol may bridge two named ones, and of two
-equally long routes the Flow takes the one through the symbols the query names;
-the search is the viewer's Flow search. A hop reads as its edge kind (`calls`,
+per hop. At most one unnamed symbol may bridge two named ones. Each symbol
+keeps every route to it that no other route beats, one that gets there in no
+more hops, through as many named symbols, ending on no more unnamed ones, so a
+longer route through a named symbol is kept beside a shorter one through an
+unnamed symbol: where `entry` calls `mid1` and `mid2`, `mid1` calls `deep`, and
+`deep` and `mid2` both call `leaf`, the Flow of `entry deep leaf` is `entry →
+mid1 → deep → leaf`. Of two equally long routes the Flow takes the one through
+more of the symbols the query names, and no route passes a symbol twice. The
+query's names are read as explore reads them (**What explore gathers** below),
+in any script, so a call chain named in Chinese (`入口 末端`) has a Flow too; the
+search is the viewer's Flow search. A hop reads as its edge kind (`calls`,
 `navigates`), or, for a synthesized hop, as `dynamic: <mechanism> @<wiring
 site>`, and names the conditions its call runs under, read from the caller's
 current source: `↓ calls (when !busy && ready)` lists the branches around the
@@ -411,7 +467,7 @@ lists the links of a query that names one callable, or only non-callable
 endpoints such as RTK thunks. Two same-name ends are each named by their owner
 (`Owner.member` for a method). An edge with both ends on the Flow is left out,
 and so is a line that reads like a Flow hop or a line already listed. At most
-six lines are listed. Links into test, spec, icon and translation files
+six lines are listed. Links into test, example, icon and translation files
 through an end the query did not name go last; before them, links whose ends
 the query names more precisely come first: a symbol a token picks out (at most
 three definitions) before a candidate of an ambiguous name. Links of one rank
@@ -459,8 +515,11 @@ definitions, are **exact targets**: they lead the blast radius, their files rank
 ahead of incidental files, and their clusters render first. An exact body is
 returned whole when it fits the file's budget, and otherwise from its own head
 plus windows on the anchored line and on its calls into the other symbols the
-query names. A named neighbour that no longer fits beside it is listed in the
-file header instead.
+query names. The symbols around it join while they fit: the ones the query asked
+for (named, entry points, the Flow's chain) before the rest, the chain's own
+first, then by importance, a definition the query named ahead of a search match
+of the same importance, then the shorter and the earlier. A named neighbour
+that no longer fits beside it is listed in the file header instead.
 
 Each file's source is held to a per-file ceiling of 1.5 × the tier's per-file
 budget. A file the query names (by path, by an exact target, or by a symbol it
@@ -469,31 +528,124 @@ is rendered again into whatever budget the rest of the response left unspent,
 so a question about one file can use the whole response while every other file
 keeps exactly the section it was given.
 
+**Windows that cut a body.** When a cluster is too long for the ceiling and
+cannot be cut down to whole members, or an exact body is longer than its room,
+it is sent as whole-line windows: from its head, and around its focus lines
+when the head would miss them. A window that ends inside a definition says so
+on the line after the last one it shows:
+
+```text
+… lines 156-210 of `build_report` elided — codegraph_explore `report_gen.py:156-210` returns them
+```
+
+The range runs from the first line left out to the end of the innermost
+definition the window cut, or to the line before the next window. A line range
+is a query explore renders as exactly that span, so the rest is one call away;
+asking for the symbol by name again returns the same window. The note is paid
+for by the window's own last lines, never its definition's first line, a focus
+line, one of the window's first 12 lines or a line of a definition the window
+shows whole, so the note never makes its window longer; the bytes it frees go to
+gap names and to the files rendered after it, within the same per-file ceiling.
+A window that cannot pay goes out without one; the `... (gap) ...` marker after
+it still says lines were left out. Nor is a note written unless explore, sent
+its follow-up, would read it back as this file and exactly this line range, with
+no other word left over; such a window goes out as it was, with the bare marker.
+That leaves out every path but the last in path order among paths that differ
+only in case (the last answers them all), a root path under four characters (no shorter query
+word is read as a path), a path opening with a quote or bracket explore strips
+when what is left also names another file, and a path holding whitespace that
+text output writes as it is, since explore splits a query there. A tab or a line
+separator is written as an escape, which reads back.
+
 **What explore gathers.** The entry points are the search's eight best matches
 among functions, methods, classes and the other declaration kinds, variables
 and constants included; imports, exports, files, properties and parameters
-are not entry points. From them explore walks the graph the way upstream's
-`findRelevantContext` does: the supertypes of a type entry point, then three
-hops in both directions from each entry point, which shares a 200-node budget
-evenly with the others, keeping at most 40 nodes from one file and 30 from
-test and other non-production files unless the query mentions tests or specs,
-and then the edges among what was kept. The entry
+are not entry points. A long query, such as a pasted log the prompt hook
+hands over, is searched by at most 128 terms, and at most 64 more from its
+words shaped like a symbol name. Terms are counted as the full-text search
+splits words, at whitespace and at `(`, `)`, `^`, `"`, `'`, `*`, `:` and
+`::`, so a compact JSON paste without spaces is thousands of terms and
+`Engine::ServeHTTP` is two. The query's distinct words come camelCase,
+snake_case and qualified or dotted ones first, then the others in the order
+they come, so its identifiers and its opening words are searched and a plain
+word deep in it is not; the word that would pass a bound, such as a pasted
+JSON blob, is searched by the terms that fit, in the order it holds them.
+The index reads every term as a prefix, so a term of one letter or digit costs
+the search a read of every indexed word that starts with it, and a number such
+as `10.0,`, read as the phrase `10 0*`, costs as much. Explore leaves out
+three kinds of term where a syntax character cut it off a longer word: a term
+of one letter or digit (the `s` of `what's`, the `t` of `doesn't`, the `x` of
+`{"x":1}`), a term of digits alone (the `10.0,` and `3}` of
+`{"x":10.0,"retry":3}`, so a pasted list of points is searched by the question
+around it), and the end of a contraction right after a `'` (`s`, `t`, `d`,
+`m`, `ve`, `re` or `ll` in any case, such as the `ve` of `should've` and the
+`ll` of `we'll`). Every other term is searched whole, so `Point.x`, `i18n.t`,
+`a.b.c` and `x86_64` keep their parts, and a word that is one term, such as
+`a`, `(x)`, `42` or `10.0,`, is searched as typed. A query that holds nothing
+but such terms (`f(x)`, or a pasted list of points alone) is searched as typed
+too, so it can still give the search up to 128 such prefixes. Beside a word
+that keeps something to search, a word of nothing but such terms and the
+characters around them (`12:5`, `127.0.0.1:8080`, `x:1`, `I'd`, `f(1)`) goes
+whole rather than leave its `:`, `'` or `()` behind as a word of its own, so
+`createSourceFile 12:5` is searched and ranked as `createSourceFile` and finds
+its definitions first; a word that loses no term stays as typed (`->`). A
+query within both bounds is searched as typed but for those terms, a word
+holding a `"` included; past a bound the text is the words kept, each without
+them. The query is parsed once, as typed: the filter words of the
+[search query syntax](cli.md#search-query-syntax), `kind:`, `lang:`,
+`language:`, `path:` and `name:`, hold none of the 128 or 64 terms and are
+never cut, and no word of the text is read as a filter, past the bounds either
+(a `path:` inside a quoted log message stays text). `lang:`, `path:` and
+`name:` narrow the entry points wherever they stand, after a long paste too. A
+`kind:` or `lang:` value that names no kind or language is text, as in search:
+`lang:ts` is searched as the words `lang` and `ts`, and `lang:x` as `lang`, so
+it adds the symbols those words match to the entry points instead of narrowing
+them. A `kind:` filter does not narrow them either, unlike in search: it adds
+its kind to the kinds explore and `codegraph context` take entry points from.
+From the entry points explore walks the graph
+the way upstream's `findRelevantContext` does: the type hierarchy of a class,
+interface, struct, union, trait or protocol entry point (its supertypes and its
+subtypes, each direction walked to the end, then the hierarchies of the types
+that brings in), adding at most a quarter of the 200-node budget and only the
+edges between nodes it keeps; then three hops in both directions from each
+entry point, which shares the 200-node budget evenly with the others, keeping at most 40 nodes from one file
+and 30 from test and other non-production files unless the query mentions
+tests or specs, and then the edges among what was kept. The entry
 points' callers and callees in the files already gathered join, and so does
 every definition a query token names: a camelCase, PascalCase, snake_case or
 qualified token always, a bare lowercase word only where another query token
-is defined in the same file, so an ordinary English word in a question does
-not seed its namesake.
+is defined in the same file, so an ordinary English word in a question does not
+seed its namesake. A token is a name in any script, or names joined by `.` or
+`::`, of at least three characters, or two in Han, kana or Hangul (`入口`,
+`로그인`); a word is cut where Han, kana or Hangul meets another script, so
+`NavMeshAgent类型` names `NavMeshAgent` and `类型`. A word holding a single colon
+(`Account:deposit`, `pkg.mod:main`, `localhost:8080`) is searched but names no
+symbol, though the lookup a named
+token goes through reads a single colon as a scope, as the **Which definitions a
+written name selects** paragraph under `codegraph_node` below describes.
 
 **How explore orders the files.** Each file scores by how its symbols reached
 the subgraph (named by the query, an entry point, one edge from one, or
 around them), weighted by kind: a function or class outweighs a field, and a
-variable or constant nothing uses counts as a name collision. Generated files,
-declaration-only shims and test, spec, icon and translation files are damped,
-and test files leave the ranking unless the query is about tests. A floor
+variable or constant nothing uses counts as a name collision. A `references`
+edge between two type declarations, such as a Go alias and the struct it
+names, is not that one edge in either direction. Generated files,
+declaration-only shims and test, example, icon and translation files are
+damped, and the test, example, icon and translation files leave the ranking
+unless the query is about tests. Tests and examples are the engine's wide
+reading of a path, the one the gather caps them by: any ecosystem's test file
+names and folders (`FooTest.cpp`, `foo_unittest.cc`, `e2e/`, `__mocks__/`, a
+Gradle `foo-test/` module, a Kotlin `jvmTest/` source set) and the
+`examples/`, `samples/`, `fixtures/`, `benchmarks/`, `demos/` and
+`integration/` folders above a path's first `src/`; explore's ranking also
+treats a singular `__test__/` folder as a test folder. Icon and translation
+files have `icon`, `icons` or `i18n` as a whole word in their path, so
+`lexicon.ts` is none. A floor
 relative to the best file's score drops the weak files, and backfills to three
 when it leaves fewer. Graph relevance is a random walk with restart from the
-entry points over the subgraph's call, reference, type and import edges; a
-file stays when it holds a meaningful share of the top file's walk mass,
+entry points over the subgraph's call, reference, type and import edges,
+except the `references` edges of a C, C++ or Objective-C type declaration (to
+a member's type, or what an alias names); a file stays when it holds a meaningful share of the top file's walk mass,
 holds an entry point, is one of the one or two most central files that match
 a query word, or matches two query words. A named callable's signature type
 is added when its file has next to no walk mass and matches fewer than two
@@ -528,9 +680,10 @@ header ends with `· skeleton (signatures only — codegraph_explore a name for
 its full body; do NOT Read)` when no body is kept, else with `· focused (the
 methods you named in full, the rest as signatures — codegraph_explore a
 signature by name for its body; do NOT Read)`. A windowed body names each hole
-with the `codegraph_explore` query that returns it, and signatures past a cap
-end in `… +N more (signatures elided)`. `CODEGRAPH_ADAPTIVE_EXPLORE=0` (or
-`false`) turns the view off.
+with the same ``… lines X-Y of `name` elided`` note, or with a bare
+`... (gap) ...` where that note's follow-up would not read back, and signatures
+past a cap end in `… +N more (signatures elided)`. `CODEGRAPH_ADAPTIVE_EXPLORE=0`
+(or `false`) turns the view off.
 
 Explore also resolves prose and camelCase query segments against indexed symbol
 names, then merges the resulting callable, Variable, and Constant names as
@@ -554,13 +707,65 @@ Neither not-found form carries a warning glyph any more: the note states what wa
 searched instead of implying the symbol is untested, which for anything reached
 through a helper it usually was not.
 
+Both the direct callers and the note's further callers are told apart one by
+one, not by file. A caller is a test when its path is a test or example by the
+engine's wide reading (above; a `__test__/` folder, which only explore's
+ranking adds, does not count), when its qualified name has a test
+scope (`tests`, `spec`, `testing`), or, in Rust, when it sits in a module
+declared under `#[cfg(test)]`, or `#[cfg(all(…))]` with `test` among its
+conditions. Such a module is either inline (`#[cfg(test)] mod tests { … }`) or
+a module file, such as a `src/store/tests.rs` or `src/store/tests/mod.rs`, that
+its parent (`src/store.rs`, `src/store/mod.rs` or a crate root in `src/store/`)
+declares at its top level under that `cfg`; a file such a module declares
+plainly is a test too, at most four parents up. `not(test)` is no test, a
+`#[path]` declaration or one inside an inline block is not followed, and only a
+file name Rust can declare is a module, so `odd(name.rs` is none and
+`mod r#type;` loads `type.rs`. The Rust reading reads a file of at most 256 KiB
+that lies inside the project and matches the index, each file once per call,
+and parses it only when a test `cfg` in it could change the answer: a caller on
+a line up to the file's first such attribute is in no test module, and a parent
+that spells the module's name only before it declares it under none. The
+files the direct callers need parsed, and those of each further hop, are parsed
+side by side on up to four threads. A file edited since the last sync, one a
+link takes outside the project, or a larger one is judged by its path and
+qualified name alone. A file holding both
+production code and a `#[cfg(test)]` module can be listed among the callers
+and among the tests.
+
 **`codegraph_node`** accepts a symbol name, qualified name, exact node ID (for
 example, `node.id` from CLI `codegraph search --json`), or a file path. `file`
 and `line` can pin an overloaded symbol to one definition. When given a file
 path without a symbol it returns the file's source with line numbers, which is a
 more accurate alternative to a plain `Read` tool call. Its trail tags a
 synthesized hop with the Flow's wording: `exportReport (src/pdf-exporter.ts:5)
-[dynamic: interface → impl @src/pdf-exporter.ts:5]`.
+[dynamic: interface → impl @src/pdf-exporter.ts:5]`. The trail's `Calls →`
+names each callee at its declaration line; its `Called by ←` names each caller
+once, at the lines its calls sit on, at most three then `+N more`
+(`busy (src/busy.ts:4, 5, 6, +27 more)`), and a symbol that calls itself once,
+under `Called by ←` only (`factorial (src/math.ts:2, calls itself)`). A caller
+whose edges carry no line reads at its declaration. The file view of a test file
+says so after the path in its header
+(`**src/app.test.ts** · test file — …`), by the predicate
+`codegraph files --json` reports as `isTest`
+([`cli.md`](cli.md#codegraph-files--list-indexed-files)).
+
+**A name with several definitions.** `codegraph_node` on a name that more than
+one definition has (overloads, or same-named methods of different types)
+answers with all of them. With `includeCode`, it renders up to 16 full bodies
+within 40,000 bytes, in index order; then each language that has no body yet
+gets its first hand-written definition rendered too, while the whole answer
+stays within the 50,000-byte cap. `Returning N in full; M more listed below`
+counts what it rendered. The rest are listed by location under **Other
+definitions**, at most 20 lines, and so is the answer without `includeCode`
+once a name has more than 20 definitions. A capped list's lines go first to
+the first definition of each language, then to the first of each top-level
+folder within a language, and keep index order; a last line names what it
+left out by language and folder, largest first (`- … +365 more: 365
+typescript in aaa_client/`), and the answer says how to get the others: pin
+one with `file` or `line`, or find a folder's with `codegraph_search` and
+`path:`. Generated files stay behind every hand-written definition. A name
+whose definitions fit every cap reads as it always did. Upstream caps the
+whole answer at 15,000 characters; Rust keeps its 50,000-byte cap.
 
 File mode also accepts pasted editor/GitHub locations: `src/app.ts:42`,
 `src/app.ts:42-80`, `src/app.ts#L42`, and `src/app.ts#L42-L80` (the final `L` is
@@ -581,9 +786,98 @@ returning a misleading empty result. Caller/callee limits apply per definition;
 when a cap hides rows, the response reports `Showing N of M` and tells the host
 to widen `limit` (up to 100).
 
+Each caller is one row, at the lines its calls of the symbol sit on, ascending
+and once each, the first ten then `+N more`: `- build (method) -
+src/report.ts:9, 10`. These are the lines to edit when the symbol changes. A
+caller whose edges carry no line reads at its declaration. A callee reads at
+its own declaration line, where a call leads. A symbol that calls itself is
+listed among its own callers and callees, marked `— calls itself`
+(`- factorial (function) - src/math.ts:2 — calls itself`).
+
+**Which definitions a written name selects.** `codegraph_node`,
+`codegraph_callers`, `codegraph_callees`, `codegraph_impact`, explore's named
+symbols, exact targets and Flow, and the CLI's `callers`, `callees` and `impact`
+read a qualified name through one matcher. A bare name, one with no `::`, `.`,
+`/` or single colon, is matched by its name alone, from one of two candidate
+lists: `codegraph_node` and explore's named symbols and Flow take every
+definition of that name (`codegraph_node` falls back to the search's top hit
+when no definition has it), while `codegraph_callers`, `codegraph_callees`,
+`codegraph_impact` and the CLI take the search's top 50 hits and keep those of
+that name (the CLI also keeps a few name endings, see [Symbol lookup
+failures](cli.md#symbol-lookup-failures-and---strict)), so a name defined more
+than 50 times is answered from the definitions the search ranks first. A
+qualified name (`Format.Price`, `Format::Price`, `stage_apply::run`,
+`Billing\Format::price`) must end a definition's qualified name on a scope
+boundary, with `::`, `.`, `/` and `\` read as one separator and an Erlang arity
+compared on its own: `Format.Price` selects `Format::Price` and never
+`LegacyFormat::Price`. A name holding a single colon, one that is not half of a
+`::`, is matched as written first, so a name that holds such a colon itself
+selects its definition: an Objective-C selector (`initWithFrame:style:`,
+`View.initWithFrame:style:`), a TypeScript event key (`user:created`), or a Kong
+admin route by its qualified name
+(`api_routes./upstreams/:upstreams/targets/:targets::PATCH`). When the name as
+written selects nothing, each single colon reads as `::` in every language,
+under the same rules: `Account:deposit` selects `Account::deposit` and never
+`OldAccount::deposit`, a Python entry point `pkg.mod:main` or
+`http.client:HTTPResponse` the function or class of that module,
+`utils:formatDate` the function of `src/utils.ts`, and an Erlang
+`my_server:start` or `my_server:start/0` selects `my_server::start/0`. The name
+as written is tried against every language's definitions at once, so a node
+named exactly so in any language, such as the TypeScript key `user:created`,
+keeps the colon reading from running. Explore's named symbols and Flow take a
+query's words only when they are names joined by `.` or `::`, so a word
+holding a single colon names no symbol there. As written, a node whose qualified
+name is the whole name is selected too, beside the matcher's selection, though
+its name is not the last part: an Express route
+`examples/auth/index.js::GET:/login` (named `GET /login`), a Go route
+`http/triv.go::route:/flags`, a file by its path. In Rust, Python, Go, Lua and
+Luau, whose modules live in paths, the leading qualifiers may name the
+definition's folders or file instead (`format.price`, `app.models.Model.save`,
+`kong.request.get_raw_path` for `_REQUEST::get_raw_path`, which
+`function _REQUEST.get_raw_path()` defines in `kong/pdk/request.lua`, or
+`net.http.fetch` for `M::fetch` in `src/net/http.luau`), and a function outside
+any type is named by its file or folder in every language (`utils.formatDate`);
+elsewhere a file named for one type does not stand for another type it holds,
+and a file name written with its extension does not name the members of the type
+it holds, so in gson `JsonPrimitive.java:getAsBigInteger` and
+`JsonPrimitive.java.getAsBigInteger` select nothing: write
+`JsonPrimitive:getAsBigInteger` or `JsonPrimitive.getAsBigInteger`. A Go name
+may lead with its package: `uyuni.Discovery.refresh` is method `refresh` of type
+`Discovery` in package `uyuni`, and a module's root package, which has no folder
+of its own, is the one its files' `package` clause declares
+(`gin.Context.Next`). The clause is read from the first 8 KiB of a Go file, only
+where it decides the match, and only when the file is inside the project through
+its links and proven the same as the index holds; any other file is judged by
+its path. A qualified name, or one holding a single colon, is looked up among
+the search's top 50 hits and, when none of them matches, among every definition
+named like its last part, so a definition the search ranks below that cut
+(`binding.Default`) is still found. As written, that last part keeps its single
+colons (a selector's whole name); read with `::`, it is the part after the last
+colon, so in Kong `Schema:validate`, `schema.Schema:validate` and
+`db.schema.Schema:validate` select `Schema::validate`, which the search ranks
+below its top 50. In `codegraph_callers`, `codegraph_callees`,
+`codegraph_impact`, explore and the CLI, a lower-case dotted name that Nix nodes
+answer (`launchd.user.agents`) names the option: the `options.<path>`
+declaration, the node of that name and at most 12 write sites that extend the
+path, at most ten Nix nodes in all.
+
 **`codegraph_impact`** returns the transitive incoming dependency set — every
 symbol that would break if the queried symbol changed. Use it before a refactor
 to understand the blast radius instead of walking callers manually.
+
+The walk from each declaration stops at a safety budget of 10,000 symbols and
+50,000 edges, which is not configurable. Only a new symbol or a newly recorded
+edge spends it; re-expanding a symbol from a nearer depth is free, and
+`contains` edges into a dependent never take a slot. Each read is ordered by
+edge kind, dependent, line and column before it spends the budget, so the same
+graph is always cut the same way, and dependents are listed in that order.
+Same-file overloads are one definition with a walk from each of them, and their
+merged answer is held to the same 10,000 symbols and 50,000 distinct edges
+(source, target and kind): once it holds that many, a later walk's new symbols
+and edges are left out and the answer is cut. A cut answer says
+`affects N symbols (truncated at safety limit)` in its heading and adds a line
+saying the result was truncated and to narrow it with `file` or a smaller
+`depth`.
 
 **`codegraph_check`** returns cycles as ordered lists of file paths. It's
 additive: most projects have zero cycles; run it after a large dependency
@@ -597,9 +891,67 @@ path. The check is read-only and holds the engine's existing shared index lease.
 In a git work tree it takes the same git fast path as `codegraph status`, and it
 falls back to the full inventory under the same conditions.
 
+Between `**Backend:**` and `**Journal mode:**`, `codegraph_status` names the
+engine that built the index and the one answering, as upstream does since
+737ee961:
+
+```text
+**Index built with:** CodeGraph v<version> (extraction <n>)
+**Running CodeGraph:** v<version> (extraction <n>)
+**Re-index recommended:** no
+```
+
+The first line reads `an earlier CodeGraph version (extraction <n>)` for an
+index that records no CodeGraph version. The third is `codegraph status
+--json`'s `index.reindexRecommended`, and it reads `no` for every index the tool
+answers from: the read gate admits only an index the running extraction version
+built. For the session's own project, and for any project in a session without
+a daemon (Direct mode, `CODEGRAPH_NO_DAEMON=1`), an older index is upgraded
+before it is read or refused with
+``run `codegraph sync` to rebuild the index with the running CodeGraph version``,
+or with ``run `codegraph init` to rebuild it`` while it still carries the uninit
+tombstone ([extraction-version upgrades](cli.md#extraction-version-upgrades)).
+In the default daemon mode, a `projectPath` naming an older index that the
+project's daemon does not upgrade (one that still carries the uninit tombstone,
+or one an older version left mid-build) is answered with
+`Failed to prepare live synchronization for <project>: <reason>`, the project's
+daemon not being reachable, since no daemon starts on such an index; that
+answer predates these lines and is unchanged. No answer opens with upstream's
+one-time warning about an older index.
+
+A row under `### Languages:` gains `(N with symbols)` when not every file of the
+language yielded a symbol, and a `**No symbols from:**` line names the languages
+none of whose files did, with the exceptions `codegraph status` makes
+([files missing their symbols](cli.md#codegraph-status--files-missing-their-symbols)):
+
+```text
+- lua: 1 (0 with symbols)
+- typescript: 1
+
+**No symbols from:** lua — those files are indexed, but nothing in them can be searched or traced; Read them directly.
+```
+
+After the pending changes, it gives the warnings `codegraph status` gives for
+files whose symbols are missing, each line starting with `⚠`: rows that need
+a re-index, files whose parse failed, and files the index could not read
+([source files the index cannot read](cli.md#source-files-the-index-cannot-read)).
+Each line is absent when it would name no file.
+
 **`codegraph_export`** dumps the complete graph as NetworkX node-link JSON.
 Useful for external visualization tools, custom analysis scripts, or feeding an
 LLM a high-level structural summary of the entire codebase.
+
+**`codegraph_files`** lists in the `format` asked for: `tree` (the default),
+`flat`, `grouped` (by language) or `package`, which groups the files by the
+nearest `package.json` or `composer.json` above each one that names a package,
+read from disk when asked, exactly as
+[`codegraph files --format package`](cli.md#files-by-package) reads them. Its
+headings follow `grouped`: `## Files by Package (3 files, 2 packages)`, then
+`### @acme/api in apps/api (1 file)` for each package and
+`### no owning package (1 file)` last. An absent, `null` or empty `format` is
+the tree. Any value other than those and the four names, a value that is not
+a string included, is an `isError` result naming the formats it allows:
+`Error: Unknown format "bogus": use one of tree, flat, grouped, package.`
 
 ---
 
@@ -840,9 +1192,28 @@ process releases what it holds; under `CODEGRAPH_NO_DAEMON=1` that is the
 project's writer slot, watcher and catch-up, so the next direct session for the
 project is accepted. A session proxied to the shared daemon closes only its own
 daemon connection, and the daemon serves its other sessions on. Other write
-failures do not end a session. A host that reads slowly only holds replies
-back, and one that stops reading while the session is idle is noticed at the
-next reply.
+failures do not end a session served in this process. When one hits a reply
+from the daemon in a proxied session, the session does not end, but it delivers
+no later reply from the daemon and runs until its host closes stdin. When one
+hits an answer a
+proxied session writes itself, to `initialize` or `tools/list`, the session
+ends with status 1. A host that reads slowly only holds replies back, and one
+that stops reading while the session is idle is noticed at the next reply.
+
+A session proxied to the shared daemon also ends when its connection to the
+daemon closes while the host still talks to it: the daemon drained because
+another install replaced it or it gave up the writer slot, its sweep closed the
+session, or the daemon exited. The session answers each request it forwarded
+that the daemon had not answered with the JSON-RPC error `-32603`
+`The connection to the CodeGraph daemon closed before this request was answered; the session ends. Restart the MCP server to attach again.`,
+writes
+`[CodeGraph MCP] The connection to this project's CodeGraph daemon closed while this session was attached to it; the session ends with status 1. Restart the MCP server to attach again.`
+to stderr, and exits with status 1. A notification gets no answer. The next
+session for the project attaches to its daemon or starts one. Only a session
+that fails to attach, before it reads the host's first message, serves the host
+in its own process instead. A cold-start session, which serves in its own
+process from the start, keeps serving and starts or re-attaches a daemon (see
+[Daemon & live watch](#daemon--live-watch)).
 
 A session launched at a root no index may be built in (see above) holds no
 writer slot. Until it adopts a project, the first reply it cannot write ends it
@@ -960,6 +1331,23 @@ The daemon exits when its real host (the IDE or agent running `serve --mcp`)
 dies, detected via `host_pid` liveness; raw parent-pid divergence is not used
 for this check because a deliberately daemonized process legitimately reparents
 to `init`.
+
+On Windows a session has no parent pid to watch, so a proxied session ends when
+its host closes its stdin; a host pid of 0 is never taken for a host that
+exited. On Unix a proxied session started from outside its pid namespace, for
+example by `docker exec`, also reads a parent pid of 0; neither the session nor
+the daemon's client sweep takes that for a host that exited, so the session
+ends when its host closes its stdin.
+
+A proxied session reports a host pid of 0 in its hello on Windows, and on Unix
+when it reads a parent pid of 0, so the daemon cannot prove that it is alive; a
+cold-start session, which serves in its own process, reports its own pid, and
+the max-idle backstop leaves the daemon running while that session is alive.
+Otherwise the daemon may exit 30 minutes after the last session connected or
+disconnected (`CODEGRAPH_DAEMON_MAX_IDLE_MS`) while a session is still
+attached, and that session then ends as
+[When a stdio session ends](#when-a-stdio-session-ends) describes: it answers a
+request in hand with an error and exits with status 1.
 
 To disable the daemon entirely and run the MCP server in the foreground, set
 `CODEGRAPH_NO_DAEMON=1`. Run only one such writer per indexed project; additional
@@ -1197,16 +1585,22 @@ pipes to close does not see them close until the build ends.
 The session also hands the build the identity of the folder it checked. The
 build checks by file identity that the folder is the one the session checked,
 the same physical directory: before it scans the folder, again just before it
-takes the index lock, when it opens the folder to create the index directory,
-and once more while it holds the lock. When it is not, as when the folder was
-replaced by a link to another folder after the session checked it, the build
-writes no database and no index state and ends as a failed build
-(`exit status 1`). Refused before it creates the index directory, it creates
-nothing. Refused while it holds the lock, a new index directory it created,
-with its lock and `.gitignore`, stays in the folder the session checked. When
-an index directory with no lock and no index state already existed where the
-path led, the build takes it over and adds the lock there without this check,
-and that lock may stay in the other folder after the refusal.
+takes the index lock, when it opens the folder to create the index directory or
+to add the lock to an index directory that has none, and once more while it
+holds the lock. When it is not, as when the folder was replaced by a link to
+another folder after the session checked it, the build writes no database and
+no index state and ends as a failed build (`exit status 1`). Refused before it
+creates the index directory or the lock, it creates nothing. Refused while it
+holds the lock, what it created stays in the folder the session checked: a new
+index directory with its lock and `.gitignore`, or the lock it added to an
+index directory that had no lock and no index state. Taking the lock of an
+index directory that already has one still goes by path. If the project folder,
+or a folder above it, is replaced after the project was resolved and before the
+lock is taken, and the folder the path then leads to already holds a locked
+index, automatic initialization refuses before it writes anything. An explicit
+`init` rebuilds that index, replacing what was there. `index` and `sync` refuse
+it when its index state names that other folder, and work on it only when it
+holds a lock and no index state.
 
 The `initialize` instructions and `tools/list` are the same with the switch on
 or off. The call that starts a build waits for it for up to

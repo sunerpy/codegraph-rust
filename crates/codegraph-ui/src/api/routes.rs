@@ -83,43 +83,21 @@ pub fn split_route_name(url: &str) -> (Option<String>, String) {
     (Some(head), url[space + 1..].trim_start().to_string())
 }
 
-/// Upstream `isLowValueFile`: test suites and generated files, which the
-/// manifest drops so a fixture app does not pass for the product's routes.
+/// Upstream `isLowValueFile` since #2557: the engine's tests and examples
+/// ([`is_test_file`], the wide reading), a singular `__test__/` directory, and
+/// generated files, which the manifest drops so a fixture app does not pass
+/// for the product's routes.
 fn is_low_value_file(file_path: &str, generated: &HashSet<String>) -> bool {
-    if generated.contains(file_path) {
-        return true;
-    }
-    let lp = file_path.to_lowercase();
-    let segments: Vec<&str> = lp.split('/').collect();
-    let dir_hit = segments[..segments.len().saturating_sub(1)]
-        .iter()
-        .any(|s| matches!(*s, "test" | "tests" | "__test__" | "__tests__" | "spec"));
-    let name = segments.last().copied().unwrap_or("");
-    let python_test =
-        name.starts_with("test_") && name.ends_with(".py") && name.len() > "test_.py".len();
-    dir_hit
-        || lp.ends_with("_test.go")
-        || python_test
-        || lp.ends_with("_test.py")
-        || lp.ends_with("_spec.rb")
-        || lp.ends_with("_test.rb")
-        || [".test.", ".spec."].iter().any(|m| {
-            ["js", "jsx", "ts", "tsx"]
-                .iter()
-                .any(|ext| lp.ends_with(&format!("{m}{ext}")))
-        })
-        || ["test", "spec", "tests"].iter().any(|m| {
-            ["java", "kt", "scala"]
-                .iter()
-                .any(|ext| lp.ends_with(&format!("{m}.{ext}")))
-        })
-        || ["test.cs", "tests.cs", "spec.cs"]
-            .iter()
-            .any(|s| lp.ends_with(s))
-        || lp.ends_with("test.swift")
-        || lp.ends_with("tests.swift")
-        || lp.ends_with("_test.dart")
+    generated.contains(file_path)
+        || is_test_file(file_path)
+        || has_singular_test_dir(file_path)
         || is_generated_file(file_path)
+}
+
+/// `(?:^|/)__test__/`, in any case.
+fn has_singular_test_dir(file_path: &str) -> bool {
+    let lower = file_path.to_lowercase();
+    lower.starts_with("__test__/") || lower.contains("/__test__/")
 }
 
 /// Production route rows and the file holding the most handlers.
@@ -489,6 +467,8 @@ mod tests {
         assert_eq!(split_route_name(" GET /x"), (None, " GET /x".into()));
     }
 
+    /// Upstream #2557: the engine's tests and examples, a singular
+    /// `__test__/` directory, and generated files.
     #[test]
     fn test_suites_and_generated_handlers_are_low_value() {
         let none = HashSet::new();
@@ -505,14 +485,37 @@ mod tests {
             "Sources/RouterTests.swift",
             "lib/router_test.dart",
             "src/api.pb.go",
+            // The engine's test predicate: an example app, a sample, a
+            // fixture, an end-to-end suite's mock server, test doubles.
+            "examples/express/routes.js",
+            "samples/app/urls.py",
+            "fixtures/app/routes.rb",
+            "e2e/mock-server.js",
+            "src/__mocks__/server.ts",
+            "server/routes_unittest.cc",
+            // `python test_.py` is a test file to the engine too.
+            "test_.py",
+            // The singular `__test__/`, in any case.
+            "src/__test__/app.js",
+            "Src/__Test__/App.js",
         ] {
             assert!(is_low_value_file(path, &none), "{path}");
         }
         for path in [
             "app/controllers/users_controller.rb",
             "src/server.ts",
-            "test_.py",
             "contest/app.ts",
+            // The old list's suffixes read these as tests.
+            "src/Latest.java",
+            "src/contest.cs",
+            "src/main/java/com/acme/samples/Routes.java",
+            // The current state, not a goal: the engine's predicate has no
+            // rule for a repo-root `__tests__/` folder (the old list had one),
+            // nor for a `.test.` name with two extensions (the old list had
+            // none either), as upstream's `isTestPath` at `5da4a41d`. A
+            // change to `is_test_path` updates these two.
+            "__tests__/app.js",
+            "src/routes.test.d.ts",
         ] {
             assert!(!is_low_value_file(path, &none), "{path}");
         }

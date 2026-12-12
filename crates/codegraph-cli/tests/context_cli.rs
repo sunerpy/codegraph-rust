@@ -571,6 +571,77 @@ fn a_common_word_match_carries_the_low_confidence_note() {
     json.json();
 }
 
+/// Upstream `__tests__/cjk-query-tokens.test.ts` (#516, #1262): names in
+/// Han, kana or Hangul are names the task wrote out, so a task of them gets
+/// no low-confidence note.
+#[test]
+fn a_task_of_cjk_names_is_not_a_common_word_match() {
+    let dir = TestDir::new("cjk");
+    let project = dir.path().join("cjk");
+    write(
+        &project,
+        "src/auth.ts",
+        "export function 로그인(사용자명: string): boolean {\n  return 인증확인(사용자명);\n}\n\nexport function 인증확인(사용자명: string): boolean {\n  return 사용자명.length > 0;\n}\n",
+    );
+    write(
+        &project,
+        "src/nav.ts",
+        "export class 寻路服务 {\n  计算路径(起点: number, 终点: number): number[] {\n    return [起点, 终点];\n  }\n}\n\nexport class NavMeshAgent {\n  move(): void {\n    new 寻路服务().计算路径(1, 2);\n  }\n}\n",
+    );
+    write(
+        &project,
+        "src/order.ts",
+        "export function 注文処理(注文番号: string): boolean {\n  return 在庫確認(注文番号);\n}\n\nexport function 在庫確認(番号: string): boolean {\n  return 番号.length > 0;\n}\n\nexport class ユーザー管理 {\n  ユーザー取得(名前: string): string {\n    return 名前;\n  }\n}\n",
+    );
+    write(
+        &project,
+        "src/other.ts",
+        "export function unrelatedHelper(): number {\n  return 42;\n}\n",
+    );
+    init(&project);
+
+    let korean = context(&project, &[], &["로그인"]);
+    assert!(korean.ok(), "{}", korean.stderr);
+    assert!(
+        korean
+            .stdout
+            .contains("- **로그인** (function) - src/auth.ts:1"),
+        "{}",
+        korean.stdout
+    );
+    let japanese = context(&project, &[], &["注文処理 在庫確認"]);
+    assert!(japanese.ok(), "{}", japanese.stderr);
+    for entry in [
+        "- **注文処理** (function) - src/order.ts:1",
+        "- **在庫確認** (function) - src/order.ts:5",
+    ] {
+        assert!(
+            japanese.stdout.contains(entry),
+            "{entry}: {}",
+            japanese.stdout
+        );
+    }
+    assert!(
+        !japanese.stdout.contains("Low-confidence"),
+        "{}",
+        japanese.stdout
+    );
+    let chinese = context(&project, &[], &["寻路服务 计算路径"]);
+    assert!(chinese.ok(), "{}", chinese.stderr);
+    assert!(
+        chinese
+            .stdout
+            .contains("- **寻路服务** (class) - src/nav.ts:1"),
+        "{}",
+        chinese.stdout
+    );
+    assert!(
+        !chinese.stdout.contains("Low-confidence"),
+        "{}",
+        chinese.stdout
+    );
+}
+
 /// OD-B81 (#383): a Spring properties key gives its key alone as its code,
 /// never the value on its line.
 #[test]
@@ -638,4 +709,61 @@ fn a_synced_index_answers_as_a_fresh_one() {
         assert_eq!(a.stdout, b.stdout, "{flags:?}");
         assert!(a.stdout.contains("subtract"), "{}", a.stdout);
     }
+}
+
+/// Upstream #2833 (43a4f5b9): the hierarchy step brings a queried type's
+/// subtypes and implementors, the ones past the walk's one hop included:
+/// `Leaf extends Middle extends Base`, `Tile extends Square implements
+/// Shape`, each in its own file, with `codegraph context`'s one-hop walk.
+#[test]
+fn the_hierarchy_step_brings_a_type_s_subtypes() {
+    let dir = TestDir::new("hierarchy");
+    let project = dir.path().join("shapes");
+    write(
+        &project,
+        "base.ts",
+        "export class Base {\n  run(): void {}\n}\n",
+    );
+    write(
+        &project,
+        "middle.ts",
+        "import { Base } from './base';\nexport class Middle extends Base {}\n",
+    );
+    write(
+        &project,
+        "leaf.ts",
+        "import { Middle } from './middle';\nexport class Leaf extends Middle {}\n",
+    );
+    write(
+        &project,
+        "shape.ts",
+        "export interface Shape {\n  area(): number;\n}\n",
+    );
+    write(
+        &project,
+        "square.ts",
+        "import { Shape } from './shape';\nexport class Square implements Shape {\n  area(): number { return 1; }\n}\n",
+    );
+    write(
+        &project,
+        "tile.ts",
+        "import { Square } from './square';\nexport class Tile extends Square {}\n",
+    );
+    init(&project);
+    let type_names = |task: &str| -> Vec<String> {
+        let json = context(&project, &["--format", "json"], &[task]).json();
+        let mut names: Vec<String> = json["nodes"]
+            .as_array()
+            .expect("nodes")
+            .iter()
+            .filter(|n| matches!(n["kind"].as_str(), Some("class" | "interface")))
+            .map(|n| n["name"].as_str().expect("name").to_string())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(
+        [type_names("Base"), type_names("Shape")],
+        [["Base", "Leaf", "Middle"], ["Shape", "Square", "Tile"]]
+    );
 }

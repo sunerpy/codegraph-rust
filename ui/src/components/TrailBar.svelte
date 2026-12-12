@@ -100,10 +100,11 @@
   async function submit(event: Event) {
     event.preventDefault();
     if (problem || trails.busy) return;
-    const replacing = replaces !== null;
     const saved = await trails.save(name, '', hops);
     if (saved === null) return; // the reason is on `trails.failure`, shown below
-    toast.show(replacing ? `Trail replaced · ${name.trim()}` : `Trail saved · ${name.trim()}`);
+    // The answer, not the list the form judged from: a save can replace a
+    // trail of its name that the list did not reach.
+    toast.show(saved.replaced ? `Trail replaced · ${name.trim()}` : `Trail saved · ${name.trim()}`);
     closeForm();
   }
 

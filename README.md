@@ -58,7 +58,11 @@ Exact language and static-analysis boundaries are documented in
 ### Verified release installer
 
 The installers select the platform archive, require its entry in `SHA256SUMS`,
-verify the checksum, and then install the binary.
+verify the checksum, and then install the binary. Without `CODEGRAPH_VERSION`
+they install the latest release, read from the
+`github.com/sunerpy/codegraph-rust/releases/latest` redirect; the rate-limited
+GitHub API is only the fallback, and when neither answers they ask you to set
+`CODEGRAPH_VERSION`.
 
 ```sh
 # Linux / macOS

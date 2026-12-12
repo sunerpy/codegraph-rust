@@ -28,9 +28,9 @@
 | `uninit`          | Delete the project's `.codegraph/` index                                                                                      | `[path]`, `-f/--force`                                                                                                                     |
 | `index`           | (Re-)index in full                                                                                                            | `[path]`, `-f/--force`, `-q/--quiet`, `-v/--verbose`                                                                                       |
 | `sync`            | Incremental sync: re-index only changed files, drop deleted ones, re-resolve                                                  | `[path]`, `-q/--quiet`                                                                                                                     |
-| `status`          | Print index stats (files/nodes/edges/DB size/journal)                                                                         | `[path]`, `-j/--json`                                                                                                                      |
+| `status`          | Print index stats (files/nodes/edges/DB size/journal, files with symbols per language)                                        | `[path]`, `-j/--json`, `--strict`                                                                                                          |
 | `search`          | FTS5 + multi-signal scored symbol search                                                                                      | `<search>`, `-p`, `-l/--limit`, `-k/--kind`, `-j/--json`, `--strict`                                                                       |
-| `files`           | List indexed files (tree/flat/grouped)                                                                                        | `-p`, `--filter <DIR>`, `--language <LANG>`, `--pattern`, `--format`, `--max-depth`, `-j`                                                  |
+| `files`           | List indexed files (tree/flat/grouped/package)                                                                                | `-p`, `--filter <DIR>`, `--language <LANG>`, `--pattern`, `--tests`, `--no-tests`, `--format`, `--max-depth`, `-j`                         |
 | `serve`           | Start the server; `--mcp` enters MCP stdio mode                                                                               | `-p`, `--mcp`, `--no-watch`                                                                                                                |
 | `unlock`          | Clear a daemon record no daemon owns (keeps one a daemon may own)                                                             | `[path]`                                                                                                                                   |
 | `callers`         | Who calls a symbol (along calls/references/imports)                                                                           | `<symbol>`, `-p`, `-l`, `-j`, `--strict`, `--file <FILE>`                                                                                  |
@@ -143,6 +143,37 @@ when git does not list the file (see
 next `sync` still finds it.
 
 Git runs without optional locks, so `status` never rewrites `.git/index`.
+
+### Search query syntax
+
+`search`, and the MCP `codegraph_search` tool, read field filters out of the
+query; the other words are the text it searches for:
+
+| Filter                                   | Keeps                                  |
+| ---------------------------------------- | -------------------------------------- |
+| `kind:<kind>`                            | symbols of that kind (`kind:function`) |
+| `lang:<language>`, `language:<language>` | symbols in that language               |
+| `path:<text>`                            | symbols whose file path contains text  |
+| `name:<text>`                            | symbols whose name contains text       |
+
+A `kind:` or `lang:` value that names no kind or language stays a word of the
+text, so `lang:ts` is searched as the two words `lang` and `ts`, and
+`-k/--kind` adds a kind as `kind:` does. `path:` and `name:` match a
+case-insensitive substring, with Unicode case folded (`path:ünicode/` finds
+`Ünicode/`), and read `%` and `_` as themselves; a value with spaces can be
+quoted (`path:"my dir/"`). The values of one filter are alternatives, and
+different filters must all hold: `path:src/ path:lib/ name:handler` keeps the
+handlers under `src/` or `lib/`.
+
+The text is matched as word prefixes in the full-text index (`auth` finds
+`AuthService`), then, when that finds nothing, as a substring of names and
+qualified names, then as a name within one or two typos. The filters apply in
+each of these before its limit, so `search "authenticate path:product/" -l 1`
+returns the best match under `product/` however many symbols elsewhere rank
+higher, and a query of filters alone ranks the symbols they keep. In the
+text, `(`, `)`, `^`, `"`, `'`, `*`, `:` and `::` separate words, as the index
+separates them in stored text, so `render(props)` searches for `render` and
+`props`; the words `AND`, `OR`, `NOT` and `NEAR` are dropped.
 
 ### Project-path argument contract
 
@@ -415,9 +446,12 @@ the links in each link's own path, and one the system can't follow has too many
 links. When uninstall empties a file that is a link, it keeps the link and
 writes the emptied content through it; a regular file it empties is deleted. A
 stale Cursor rules file or Kiro steering file is CodeGraph's own and is deleted
-even when it is a link. On Linux and macOS a file these commands rewrite,
-through a link or not, keeps its permission bits, so a `0600` config stays
-`0600`; a file they make for the first time gets the default permissions. A
+even when it is a link, and so are the skill's `SKILL.md` and its
+`.codegraph-skill.json` marker: the link is deleted, not the file it leads to,
+and in a project only a link to a regular file or a folder there is deleted. On
+Linux and macOS a file these commands rewrite, through a link or not, keeps its
+permission bits, so a `0600` config stays `0600`; a file they make for the
+first time gets the default permissions. A
 file that a change can't be written to, such as a link to a file in a read-only
 folder or a link into a folder that does not exist, is reported
 `Failed (left unchanged)` with a note that names the link and the file it leads
@@ -440,26 +474,27 @@ made beside it, with a note that says it is a folder or that its link, or the
 folder link on the way, can't be followed, and the command exits 1.
 
 A local install, uninstall, skill install, skill uninstall, refresh or
-`skill status` (`--local`, or `codegraph init --target`) neither reads nor
-changes a file whose real location is outside the project or in git metadata
-in it: a path with a part named `.git` in any case, which covers the `.git`
-folder, the `.git` file of a linked worktree or a submodule, and a nested
-repository's `.git`. For a link into a folder that is not made yet, where the
-link would lead decides: its links, a folder link on the way included, are
-followed as far as they are there, within the same 40 links counted the same
-way, and the rest of the path is taken as written. In the project it reads only
-a regular file. A file that is a link, or sits in a folder that is a link,
-leading out of the project or into git metadata, and one that is or leads to a
-FIFO, a socket or a device, is left unread and unchanged: a command that would
-read or change such a file reports it `Skipped (left unchanged)` with a note
-that names it and where it leads, and exits 0, as for a file install can't
-read; `skill status` prints the agent's line as `left unread —` followed by
-that note. These checks are made before each read and write. They do not cover
-another process that replaces a folder or a link in the project while the
-command runs, nor hard links: a file in the project that is a hard link to a
-file elsewhere is read as the project's own, and a write gives the project a
-new file and leaves the other name as it was. A global install reads and writes
-through links wherever they lead.
+`skill status` (`--local`, or `codegraph init --target`) neither reads,
+changes nor deletes a file whose real location is outside the project or in
+git metadata in it: a path with a part named `.git` in any case, which covers
+the `.git` folder, the `.git` file of a linked worktree or a submodule, and a
+nested repository's `.git`. For a link into a folder that is not made yet,
+where the link would lead decides: its links, a folder link on the way
+included, are followed as far as they are there, within the same 40 links
+counted the same way, and the rest of the path is taken as written. In the
+project it reads only a regular file. A file that is a link, or sits in a
+folder that is a link, leading out of the project or into git metadata, and
+one that is or leads to a FIFO, a socket or a device, is left unread and
+unchanged: a command that would read, change or delete such a file reports it
+`Skipped (left unchanged)` with a note that names it and where it leads, and
+exits 0, as for a file install can't read; `skill status` prints the agent's
+line as `left unread —` followed by that note. These checks are made before
+each read, write and deletion. They do not cover another process that replaces
+a folder or a link in the project while the command runs, nor hard links: a
+file in the project that is a hard link to a file elsewhere is read as the
+project's own, and a write gives the project a new file and leaves the other
+name as it was. A global install reads and writes through links wherever they
+lead.
 
 **Instructions files.** Claude Code's `CLAUDE.md`, the `AGENTS.md` of Codex CLI,
 opencode and Zuno, and Gemini CLI's `GEMINI.md` hold CodeGraph's instructions in
@@ -599,7 +634,7 @@ the same target values as `install` (csv ids such as `kiro,cursor`, plus `auto`,
 config and its `--path` are written under the project being initialized, even when
 the `[path]` argument differs from the current directory. It is idempotent.
 
-When CodeGraph creates a previously absent index root, it first checks by file identity that the project folder it opened is the one the command resolved; when that folder, or a folder above it, was replaced in between, the command fails and creates nothing. It also creates a nested `.gitignore` containing only `*` (`<project>/.codegraph/.gitignore` by default, or under the `CODEGRAPH_DIR` override). The file is created relative to a no-follow directory capability, without following or replacing an existing entry, and only after the new root's exclusive lease is held. An index root that already existed is never backfilled or modified, so unrelated files in a pre-existing custom root do not become hidden. The project's own root `.gitignore` is never created or changed. Failure to create this convenience file logs a warning but does not abort indexing.
+When CodeGraph creates a previously absent index root, it first checks by file identity that the project folder it opened is the one the command resolved; when that folder, or a folder above it, was replaced in between, the command fails and creates nothing. Before it adds the lock to an index root that already exists with no lock and no index state, such as one holding only `config.toml`, it makes the same identity check; when the check fails, the command fails and adds nothing. When it creates a new index root, it also creates a nested `.gitignore` containing only `*` (`<project>/.codegraph/.gitignore` by default, or under the `CODEGRAPH_DIR` override). The file is created relative to a no-follow directory capability, without following or replacing an existing entry, and only after the new root's exclusive lease is held. An index root that already existed never gets a `.gitignore` backfilled, so unrelated files in a pre-existing custom root do not become hidden. The project's own root `.gitignore` is never created or changed. Failure to create this convenience file logs a warning but does not abort indexing.
 
 ```bash
 codegraph init                       # index only — no MCP config written (default none)
@@ -790,10 +825,13 @@ How the answer is built:
   seeds), with no score floor. Unlike explore, `context` keeps any path the
   task names as words of the query.
 - **Subgraph:** explore's walk from the entry points, at context's limits:
-  each class-like entry point's type hierarchy, one hop over every edge kind
-  onto the high-value kinds, the node budget, at most `max(5, ⌈0.2·N⌉)` nodes
-  of one file, at most `max(3, ⌈0.15·N⌉)` nodes of test, example or fixture
-  files unless the task mentions `test` or `spec`, then the `calls`,
+  each class-like entry point's type hierarchy (its supertypes and its
+  subtypes, past the one hop too, then the hierarchies of the types that
+  brings in, at most `⌈N/4⌉` nodes and only the edges between the nodes it
+  keeps), one hop over every edge kind onto the high-value kinds, the node
+  budget, at most `max(5, ⌈0.2·N⌉)` nodes of one file, at most
+  `max(3, ⌈0.15·N⌉)` nodes of test, example or fixture files unless the task
+  mentions `test` or `spec`, then the `calls`,
   `extends`, `implements`, `references`, `overrides` and `navigates` edges
   among the kept nodes.
 - **Code blocks:** the entry points, then the other functions and methods,
@@ -813,7 +851,13 @@ How the answer is built:
   point is named in it as a distinctive identifier or carries two of its terms
   in its name or directory, the Markdown ends with
   `### ⚠️ Low-confidence match` and points to `codegraph_explore`,
-  `codegraph_search` and `codegraph_files`.
+  `codegraph_search` and `codegraph_files`. A distinctive identifier has an
+  underscore, a digit or a capital after its first letter, or is a name in
+  Han, kana or Hangul, which has no case to show it is one, so a task such as
+  `注文処理 在庫確認` that names its entry points gets no note. For this rule the
+  task's names with a letter outside ASCII are read whole (`état`, `寻路服务`), and a name
+  that switches from Han, kana or Hangul to another script also by its parts
+  (`NavMeshAgent类型` also names `NavMeshAgent` and `类型`).
 
 Markdown has `## Code Context`, `**Query:**`, `### Entry Points` (generated
 files last), `### Related Symbols` (up to ten other symbols outside generated
@@ -846,13 +890,16 @@ it differs from upstream's command, its entry points above all, is listed in
 
 ## `codegraph files` — list indexed files
 
-Lists the files in the index (tree/flat/grouped). Two independent filters:
+Lists the files in the index (tree/flat/grouped/package). The filters are
+independent and apply before any output format:
 
 ```bash
 codegraph files -p .                            # all indexed files (tree)
 codegraph files -p . --filter src/components     # only files UNDER this directory
 codegraph files -p . --language gdscript         # only files of this language
 codegraph files -p . --filter src --language go  # combine: Go files under src/
+codegraph files -p . --no-tests                 # leave test files out
+codegraph files -p . --format package           # by the package that owns each file
 ```
 
 - **`--filter <DIR>`** — a **path-prefix** filter: keeps only files whose
@@ -864,6 +911,14 @@ codegraph files -p . --filter src --language go  # combine: Go files under src/
   `godot_resource`, `godot_project`, `python`, `rust`). The match is an exact,
   case-sensitive comparison; a `<LANG>` no file uses yields an empty result with
   no error and no hint.
+- **`--tests` / `--no-tests`** — keep only the test files, or leave them out.
+  A test file is one `files --json` marks `isTest` (below). Given both, the
+  last one counts.
+- **`--format package`** — groups the files by the package that owns them; see
+  [Files by package](#files-by-package).
+
+When the filters leave no file, the text formats print
+`No files found matching the criteria.` and `--json` prints `[]`.
 
 **Symbol count semantics.** The per-file "symbols" count shown by `files` is the
 **live count of graph nodes for that file** (`COUNT(*)` over the `nodes` table),
@@ -875,12 +930,62 @@ read `0` while the graph actually holds those nodes. `files` recomputes the
 displayed count from the `nodes` table for display only — it never rewrites the
 stored `files.node_count` column, so the golden output is unaffected.
 
-`files --json` lists each file's `path`, `language`, `nodeCount`, `size` and
-`errors`: the errors extraction recorded for it, such as a parse that produced no
-symbols or a file over `max_file_size` (an empty array when it parsed cleanly).
-A file the index could not read has `size` `-1` and the one error
+`files --json` lists each file's `path`, `isTest`, `language`, `nodeCount`,
+`size` and `errors`: the errors extraction recorded for it, such as a parse that
+produced no symbols or a file over `max_file_size` (an empty array when it parsed
+cleanly). A file the index could not read has `size` `-1` and the one error
 `read failed: <kind>`
 ([source files the index cannot read](#source-files-the-index-cannot-read)).
+`--json` ignores `--format`.
+
+`isTest` is `true` for a file named as a test (`test_foo.py`, `foo_test.go`,
+`foo.spec.ts`, `foo_unittest.cc`, `FooTest.kt`, `BarTests.swift`) or under a test
+or test-support folder: `test/`, `tests/`, `spec/`, `specs/` and `e2e/` at any
+depth; `__tests__/`, `testlib/` and `testing/` below another folder (a file
+directly under a top-level `__tests__/` or `testing/` is not marked, as
+upstream); and test-support folders such as `testdata/`, `fakes/`, `mocks/`,
+`__mocks__/` or a `*-test` module. A unit-test folder, `unittests/` or one named `<name>_unittest/`,
+`<name>-unittest/`, `<name>_unittests/` or `<name>-unittests/`, does not by
+itself make a file a test file: upstream's rule for those folders (#2484) is not
+ported yet. A file in one whose own name reads as a test, such as
+`unittests/foo_unittest.cc`, still is. `codegraph node <file>` says
+`· test file` after the path in the header of a test file.
+
+### Files by package
+
+`--format package` groups the files by the nearest `package.json` or
+`composer.json` above each one that names a package, so a monorepo splits into
+its workspace members with no configuration:
+
+```text
+Files by Package (3 files, 2 packages):
+
+@acme/web in packages/web (1 file):
+  packages/web/src/app.ts (typescript, 2 symbols)
+
+acme/api in packages/api (1 file):
+  packages/api/src/Api.php (php, 2 symbols)
+
+no owning package (1 file):
+  tools/x.lua (lua, 2 symbols)
+```
+
+- A manifest names a package when its `name` is a non-blank string; the name is
+  shown trimmed. A folder holding both manifests is settled by `package.json`.
+  A manifest that names nothing (`{"type":"module"}`, a private root) does not
+  stop the walk up to the project root. `Cargo.toml` and `pyproject.toml` are
+  not read.
+- Manifests are not indexed: each listing reads them from disk, so a renamed
+  package shows without a re-index. A manifest is read only when its real path
+  is inside the project, it is a regular file and it is no larger than
+  `max_file_size`; a byte-order mark is ignored. A manifest that fails any of
+  these, or is not JSON, names nothing, so a manifest reached through a link out
+  of the project is never read.
+- Packages are ordered by name, then by folder when two share a name, and the
+  files of each by path. The files no manifest claims come last, under
+  `no owning package`. The project root's own package reads `<name> (n files)`.
+- `--filter` and the other filters apply first; a file left by `--filter`
+  still finds its manifest above the filtered folder.
 
 ---
 
@@ -977,6 +1082,43 @@ fuzzy search instead of silently substituting the highest-ranked result.
 `--strict` retains its separate contract: after an exact match, an empty result
 also exits non-zero.
 
+A qualified name (one holding `::`, `.`, `/` or a single colon) is matched as
+the MCP tools match it ([Tool Usage Notes](mcp.md#tool-usage-notes)). It must
+end a definition's qualified name on a scope boundary, so `callers Format.Price`
+selects `Format::Price` and never `LegacyFormat::Price`; a name holding a single
+colon is matched as written first, so an Objective-C selector
+(`callers initWithFrame:style:`) or a Kong admin route named by its qualified
+name selects itself, as does any node whose qualified name is the whole name (an
+Express route `examples/auth/index.js::GET:/login`, a file by its path), and
+when that selects nothing each single colon reads as `::` in every language, so
+`callers Account:deposit` selects `Account::deposit` and never
+`OldAccount::deposit`, `callers pkg.mod:main` the Python function `main` of
+`pkg/mod.py`, and `callers my_server:start` the Erlang `my_server::start/0`; in
+Rust, Python, Go, Lua and Luau the leading qualifiers may name the definition's
+folders or file (`callers kong.request.get_raw_path`, `callers net.http.fetch`);
+a Go name may lead with its package (`uyuni.Discovery.refresh`, or
+`gin.Context.Next` for a module's root package); a definition the search ranks
+below its top 50 hits is still found by its name, which for a single colon read
+as `::` is the part after the last colon (`callers Schema:validate` in Kong);
+and a lower-case dotted name that Nix nodes answer (`launchd.user.agents`) names
+the option's declaration and write sites. Before that matcher, a GDScript
+`Class.member` whose `Class` is a `class_name` names the member in that class's
+file alone, written `Class.member`, unless a node is named the whole query. When
+that file defines no such member, or the name is written `Class::member`, the
+name goes to the matcher, which reads a folder named for the class as a path
+qualifier, as the MCP tools do: with `class_name Goblin` in
+`enemies/Goblin/goblin.gd`, `callers Goblin.think` selects the `think` of the
+helper script `enemies/Goblin/goblin_ai.gd`, and `callers Goblin::attack` both
+files' `attack`. When the matcher names nothing, a qualified name is tried as a
+bare name is, so a Godot resource path (`scenes/main.tscn`) still resolves. A
+bare name selects the search's top 50 hits that are named exactly so, whose
+qualified name is the name, or whose name ends with `.<name>` or `::<name>`; MCP
+`codegraph_node` takes every definition of a bare name, so for a name defined
+more than 50 times the CLI can list fewer. The CLI reads a Go file's `package`
+clause only from a file inside the project, through its links, whose size and
+modification time are the ones it was indexed with; after editing or checking
+out a Go file, run `codegraph sync` before naming a symbol by its root package.
+
 | Case                           | Default                              | `--strict` |
 | ------------------------------ | ------------------------------------ | ---------- |
 | No exact match (symbol absent) | Fails                                | Fails      |
@@ -1006,8 +1148,9 @@ user never named. Stdout stays machine-readable and unchanged.
 When two files define the same symbol, `callers` / `callees` / `impact` render
 one section or blast radius per distinct `(filePath, qualifiedName)` definition;
 same-definition overloads stay together. The backward-compatible top-level JSON
-arrays remain an explicitly labelled union. `--file <FILE>` keeps only the
-definition declared in that file:
+arrays remain an explicitly labelled union. A qualified name narrows first
+(`callers Format.Price` selects `Format::Price` alone). `--file <FILE>` keeps
+only the definition declared in that file:
 
 ```bash
 codegraph callers target --file src/alpha.ts      # only alpha.ts's callers
@@ -1029,11 +1172,41 @@ has the same three truncation fields. Human output says `Showing N of M` wheneve
 
 ---
 
+## `callers` and `callees` — call-site lines
+
+`callers` lists each caller once, at the lines its calls of the symbol sit on,
+ascending and once each: the first ten, then `+N more`. These are the lines to
+edit when the symbol changes. A caller whose edges carry no line is listed at
+its declaration. `callees` lists each callee at its own declaration line, where
+a call leads. A symbol that calls itself is listed among its own callers and
+callees, marked `(calls itself)`:
+
+```text
+method      build
+  src/report.ts:9, 10
+
+function    busy
+  src/busy.ts:4, 5, 6, 7, 8, 9, 10, 11, 12, 13, +20 more
+
+method      walk (calls itself)
+  src/report.ts:18
+```
+
+Under `--json`, each row of `definitions[].callers` or `definitions[].callees`
+and of the top-level union also carries `lines`, every line its edges sit on
+(for a callee, the lines the symbol calls it from), ascending and once each,
+and `recursive`, `true` for the row of the symbol itself. Each definition's
+`edges` keeps every edge, one per call site, where it kept the first edge of
+each caller and kind before. The other fields are unchanged.
+
+---
+
 ## `codegraph impact` — edge counts in `--json`
 
 `impact --json` emits `symbol`, `depth`, `targets`, `ambiguous`, `aggregation`,
 `file`, `filteredOut`, `note`, `definitions`, `nodeCount`, `edgeCount`,
-`resourceEdgeCount`, `affected`, and `godotDynamic`. Each definition contains
+`resourceEdgeCount`, `affected`, and `godotDynamic`, plus `truncated` when the
+safety budget below cut the walk. Each definition contains
 its own roots, affected set, edges, and counts; the top-level values remain their
 deduplicated union. The two edge counts split like this:
 
@@ -1056,6 +1229,28 @@ resource files that have no tree-sitter grammar and so no graph edges of their
 own. Such a target used to report `nodeCount: 13, edgeCount: 0` while listing 12
 referrers under `affected`; it now reports `edgeCount: 12` with
 `resourceEdgeCount: 12`. See [`godot.md`](godot.md#resource-audit-codegraph-audit).
+
+### The safety budget
+
+The walk from each declaration stops at 10,000 symbols and 50,000 edges, which
+is not configurable. A definition with same-file overloads walks from each of
+them and merges the walks with no further cap, so its answer can hold more
+than 10,000 symbols (`codegraph_impact` holds the merged answer to the same
+budget, see [`mcp.md`](mcp.md#tool-usage-notes)). Only a new symbol or a newly
+recorded edge spends the budget; re-expanding a symbol from a nearer depth is
+free, and `contains` edges into a dependent never take a slot. Each read is
+ordered by edge kind, dependent, line and column before it spends the budget,
+so the same graph is always cut the same way, and `affected` lists dependents
+in that order. A cut walk prints one line on stderr, with or without `--json`:
+
+```text
+warning: Result truncated at the safety limit (10000 symbols or 50000 edges for the walk from each declaration). Narrow it with --file or a smaller --depth.
+```
+
+and `--json` sets `truncated: true` on each cut definition and at the top
+level. An answer the budget did not cut has no `truncated` key. The Godot
+resource referrers appended to `affected` are not part of the walk and do not
+spend the budget.
 
 ---
 
@@ -1549,7 +1744,66 @@ properties, Godot scenes, resources and project files) are empty on purpose and
 are counted in neither of the first two groups. When such a file could not be
 read, it counts in `filesWithReadErrors` like any other. Human output names up
 to three files of each group in a warning, and says the index is up to date only
-when all three groups are empty and no change is pending.
+when all three groups are empty and no change is pending. `codegraph_status`
+gives the same warnings ([MCP reference](mcp.md#tool-usage-notes)).
+
+A language's file count says what its files are, not whether anything came of
+them, so `status` also counts, for each language, the files that yielded a
+symbol, a node other than the file's own (upstream #3096). A row gains
+`(N with symbols)` only when the two counts differ, and a language none of whose
+files yielded a symbol gets a warning that names up to three of the files it was
+judged by (below), in path order and escaped:
+
+```text
+Files by Language:
+  lua             1  (0 with symbols)
+  typescript      1
+
+⚠ No symbols came from any lua file — fine if they hold no code, otherwise its parser isn't working: tools/x.lua
+```
+
+The warning does not change whether the index is up to date: a configuration
+file with no code in it reads the same as a parser that is not working, and the
+file names tell them apart. Files whose parse failed and files the index could
+not read have warnings of their own and are left out of this judgment: a
+language all of whose files are among them gets no such warning, though its row
+still counts them, and the warning names, and counts past three, only the
+language's other files. A file over `max_file_size` counts as a file but not
+as one that yielded a symbol. The file-level-only languages above, XML (where
+only MyBatis mappers yield symbols) and files of no known language are not
+expected to yield symbols: their rows gain no count and they get no warning.
+`status --json` adds three keys beside `languages`, and every other key keeps
+its value:
+
+- `filesByLanguage`: each language with files, and how many.
+- `parsedFilesByLanguage`: for each language expected to yield symbols, how
+  many of its files did.
+- `unparsedLanguages`: those languages none of whose files did, in name order,
+  judged by the files with no recorded parse or read error only.
+
+`status --strict` prints what `status` prints, in either output mode, and exits
+1 when the index is not complete:
+
+- no index has been built, or its state is not `current` (`outdated` among
+  them), or a database nothing may read sits in its place;
+- another process is rebuilding or syncing it (`State: rebuilding` or
+  `syncing`, [while another process writes the index](#read-commands-and-status-while-another-process-writes-the-index));
+- a resolution pass was interrupted (`index.partial`);
+- source changes are pending;
+- a file needs a re-index (`filesNeedingReindex`);
+- a language expected to yield symbols yielded none (`unparsedLanguages`),
+  judged only by the files with no recorded parse or read error.
+
+Files whose parse failed and files the index could not read do not fail it, not
+even when they are all the files of their language: one bad file should not
+fail a whole project. When it fails, the last line on
+stderr names each reason:
+
+```text
+Error: codegraph status --strict: the index is not complete: no symbols came from lua
+```
+
+Without `--strict`, `status` exits 0 in each of these cases.
 
 ## `codegraph status` — WAL diagnostics
 
@@ -1564,7 +1818,10 @@ reports `initialized: false`, `extractionStatus: "current"`, the typed refusal i
 `extractionStatusDetail`, and the trustworthy path and DB/WAL size fields; it omits
 file/node/edge counts and `journalMode`. Human output identifies this as
 `current (blocked by SQLite sidecar)`. `status` never checkpoints, deletes, or
-otherwise heals the sidecar. A database beside the leftover WAL that records
+otherwise heals the sidecar. A running daemon does: when one of its MCP reads of
+its own project meets a log that no connection holds, it folds the log back
+into the database, so `status` reports the index as current again after that
+([`architecture.md`](architecture.md#daemon-and-watch-lifecycle)). A database beside the leftover WAL that records
 another binding than the one its state slot names is the exception: `status`
 reports it as [replaced](#codegraph-status--a-replaced-database), without the
 WAL fields. One that records no binding or has lost its extraction stamp is
@@ -2500,7 +2757,24 @@ equals a fresh `init`. What an older version's `uninit --force` left is not an
 index to upgrade: `status` reports it as uninitialized, as it does after this
 version's own `uninit --force`, and `sync`, `index --force` and the daemon leave
 it alone. Only `codegraph init` brings the index back, and `uninit --force` can
-finish one that was interrupted. An MCP session upgrades a complete older index
+finish one that was interrupted. A read command such as `search` or `explore`
+refuses an outdated index and names the upgrade:
+
+```text
+Error: CodeGraph index in /path/to/project is outdated (built with extraction version <n>); run `codegraph sync /path/to/project` to rebuild it with this version
+```
+
+An MCP tool call refused for an outdated index, as when a session without a
+daemon names such a project in `projectPath`, ends its answer with
+``run `codegraph sync` to rebuild the index with the running CodeGraph version``.
+An outdated index that still carries the uninit tombstone is not a `sync`
+upgrade, since `sync` refuses an index beside the tombstone: the read command
+says the index ``still carries an uninit tombstone; run `codegraph init <path>`
+to rebuild it``, and the MCP answer ends with
+``still carries an uninit tombstone; run `codegraph init` to rebuild it``.
+A daemon does not start on such an index, and the refusal it writes to
+`daemon.log` names `codegraph init` the same way.
+An MCP session upgrades a complete older index
 as well:
 in the default daemon mode the project's daemon rebuilds it the same way before it
 starts serving, and with `CODEGRAPH_NO_DAEMON=1` the session's own catch-up does.
@@ -2579,6 +2853,9 @@ their own that is absent when there are none:
 ```text
 ⚠ 1 file could not be read, so its symbols are missing: src/locked.ts — `codegraph files --json` shows the errors
 ```
+
+`codegraph_status` adds the same line to its answer. Such files do not make
+`status --strict` fail, nor make their language one that yielded no symbols.
 
 A file that can no longer be opened is a pending change even when its size and
 modification time stay the same, as they do after a `chmod` or `chown`. A sync

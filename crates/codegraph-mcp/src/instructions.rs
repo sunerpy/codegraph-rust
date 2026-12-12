@@ -21,12 +21,31 @@
 use codegraph_core::types::Language;
 use std::sync::OnceLock;
 
+use crate::opencode::{is_opencode_client, opencode_instructions};
+
 /// The instructions returned in `initialize.result.instructions`: the static
 /// body plus the generated supported-language section.
 pub fn server_instructions() -> &'static str {
     static RENDERED: OnceLock<String> = OnceLock::new();
     RENDERED
         .get_or_init(|| format!("{SERVER_INSTRUCTIONS_BODY}{}", render_supported_languages()))
+        .as_str()
+}
+
+/// The instructions a client named `client` gets: [`server_instructions`],
+/// which an OpenCode client gets with each tool named the way OpenCode lists
+/// it ([`opencode_instructions`]). The rmcp handler's `initialize` and
+/// `server/discover`, the hand-rolled server and the daemon proxy's local
+/// `initialize` all answer with this, so a client reads the same text
+/// whichever way it reaches the server; every other client, and one that
+/// gives no name, gets [`server_instructions`] byte for byte.
+pub fn instructions_for_client(client: Option<&str>) -> &'static str {
+    if !is_opencode_client(client) {
+        return server_instructions();
+    }
+    static OPENCODE: OnceLock<String> = OnceLock::new();
+    OPENCODE
+        .get_or_init(|| opencode_instructions(server_instructions()))
         .as_str()
 }
 
@@ -201,6 +220,24 @@ mod tests {
             text.ends_with('\n') && !text.ends_with("\n\n"),
             "single trailing newline"
         );
+    }
+
+    #[test]
+    fn only_an_opencode_client_gets_other_instructions() {
+        for client in [None, Some("golden"), Some("claude-code"), Some("opencodex")] {
+            assert_eq!(
+                instructions_for_client(client),
+                server_instructions(),
+                "{client:?}"
+            );
+        }
+        for client in ["opencode", "OpenCode", " opencode "] {
+            assert_eq!(
+                instructions_for_client(Some(client)),
+                opencode_instructions(server_instructions()),
+                "{client:?}"
+            );
+        }
     }
 
     /// sunerpy/codegraph-rust#269: when a tool reports a project without an

@@ -404,12 +404,18 @@ fn temp_name(target: &Path) -> PathBuf {
 /// A new temp file under the first name from `names` that nothing holds,
 /// created exclusively, so the create neither follows a link nor reuses a
 /// file. A name already taken is left as it is and the next one is tried, up
-/// to [`TEMP_NAME_RETRIES`] times; any other failure is the answer.
+/// to [`TEMP_NAME_RETRIES`] times; any other failure is the answer. On Unix
+/// it is created with mode `0600`, as upstream (`a565f215`) creates it: a
+/// trail names its author, and the rename keeps the mode.
 fn create_temp_file(mut names: impl FnMut() -> PathBuf) -> std::io::Result<(PathBuf, File)> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut retries = 0;
     loop {
         let temp = names();
-        match OpenOptions::new().write(true).create_new(true).open(&temp) {
+        match options.open(&temp) {
             Ok(file) => return Ok((temp, file)),
             Err(err)
                 if err.kind() == std::io::ErrorKind::AlreadyExists
@@ -860,6 +866,20 @@ fn parse_save_request(body: &Value) -> ApiResult<SaveRequest> {
     Ok(SaveRequest { name, note, hops })
 }
 
+/// This viewer's trail writes, one at a time: a save or a delete holds this
+/// from the listing to the answer, so a save that arrives with another sees
+/// the file the other wrote before it chooses an id. A poisoned lock (a write
+/// that panicked) is an internal error, not a panic. Two viewer processes do
+/// not share it.
+fn hold_trail_writes<'s>(ctx: &Ctx<'s>) -> ApiResult<std::sync::MutexGuard<'s, ()>> {
+    ctx.state.trail_writes.lock().map_err(|_| {
+        ApiError::internal(
+            "An earlier trail save or delete in this viewer stopped partway, so it writes no more trails.",
+        )
+        .with_hint("Restart codegraph ui to save and delete trails again.")
+    })
+}
+
 /// `POST /api/trails`. The client sends ids and directions only; every hop's
 /// name, kind, file and line is read from the index here, so a trail is always
 /// a claim the index can re-check. A save under the name of a trail the list
@@ -867,6 +887,7 @@ fn parse_save_request(body: &Value) -> ApiResult<SaveRequest> {
 /// its name slugs to (`unlisted_save_target`): it replaces a trail of its
 /// name the list did not reach, or takes an id no entry in the directory
 /// holds (`trail_file_ids`), and fails when the directory cannot be listed.
+/// Saves and deletes in one viewer run one at a time ([`hold_trail_writes`]).
 pub fn save(ctx: &Ctx<'_>, body: &[u8]) -> ApiResult<Value> {
     let value = parse_json_body(body)?;
     if ctx.state.read_only {
@@ -901,6 +922,8 @@ pub fn save(ctx: &Ctx<'_>, body: &[u8]) -> ApiResult<Value> {
         first.dir = "start".to_string();
     }
 
+    let author = trail_author(ctx);
+    let _writing = hold_trail_writes(ctx)?;
     let (existing, _) = list_stored_trails(ctx)?;
     let (id, same_name) = match existing.into_iter().find(|t| t.name == request.name) {
         Some(trail) => (trail.id.clone(), Some(trail)),
@@ -925,7 +948,7 @@ pub fn save(ctx: &Ctx<'_>, body: &[u8]) -> ApiResult<Value> {
             id: id.clone(),
             name: request.name,
             note: request.note,
-            author: trail_author(ctx),
+            author,
             created_at,
             updated_at: now,
             hops,
@@ -942,6 +965,7 @@ pub fn delete(ctx: &Ctx<'_>, id: &str) -> ApiResult<Value> {
     if ctx.state.read_only {
         return Err(read_only_refusal(ctx));
     }
+    let _writing = hold_trail_writes(ctx)?;
     if !delete_stored_trail(ctx, id)? {
         return Err(ApiError::not_found(
             format!("There is no saved trail called \"{id}\"."),

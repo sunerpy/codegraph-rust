@@ -15,6 +15,22 @@ use codegraph_core::types::{Edge, EdgeKind, Language, Node, NodeKind};
 use codegraph_store::Store;
 use serde::Serialize;
 
+mod call_site_rows;
+
+pub use call_site_rows::{
+    CALL_SITES_SHOWN, CallSiteDirection, CallSiteRow, call_site_lines, format_call_site_lines,
+};
+
+/// The edge kinds `get_callers`, `get_callees` and `get_call_sites` read: a
+/// call, a reference, an import, an instantiation and a navigation.
+const CALL_EDGE_KINDS: [EdgeKind; 5] = [
+    EdgeKind::Calls,
+    EdgeKind::References,
+    EdgeKind::Imports,
+    EdgeKind::Instantiates,
+    EdgeKind::Navigates,
+];
+
 // upstream graph/traversal.ts:506 — container kinds whose `contains`
 // children are pulled into the impact set at the same depth as the container.
 const CONTAINER_KINDS: [NodeKind; 8] = [
@@ -64,6 +80,8 @@ pub struct Subgraph {
     pub node_order: Vec<String>,
     pub edges: Vec<Edge>,
     pub roots: Vec<String>,
+    /// The walk stopped at its [`ImpactBudget`]: there is more than it holds.
+    pub truncated: bool,
 }
 
 impl Subgraph {
@@ -73,6 +91,7 @@ impl Subgraph {
             node_order: Vec::new(),
             edges: Vec::new(),
             roots: Vec::new(),
+            truncated: false,
         }
     }
 
@@ -89,6 +108,69 @@ impl Subgraph {
             .filter_map(|id| self.nodes.get(id))
             .collect()
     }
+}
+
+/// The safety budget of an impact walk (upstream `DEFAULT_IMPACT_MAX_NODES`
+/// and `DEFAULT_IMPACT_MAX_EDGES`, #3125): past it the walk adds no symbol
+/// or edge and marks the answer truncated, so one high-fan-in symbol cannot
+/// make a single request walk the whole graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImpactBudget {
+    /// Symbols the answer holds at most, the one asked about included.
+    pub max_nodes: usize,
+    /// Edges the answer holds at most.
+    pub max_edges: usize,
+}
+
+impl ImpactBudget {
+    /// 10,000 symbols and 50,000 edges, upstream's defaults. Not configurable.
+    pub const DEFAULT: Self = Self {
+        max_nodes: 10_000,
+        max_edges: 50_000,
+    };
+}
+
+impl Default for ImpactBudget {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// The state of one impact walk.
+struct ImpactWalk {
+    max_depth: usize,
+    budget: ImpactBudget,
+    visited: HashMap<String, usize>,
+    expanded: HashSet<String>,
+    truncated: bool,
+}
+
+impl ImpactWalk {
+    /// Keep of `edges` only as many as the edge budget has room for beside
+    /// the `held` edges already in the answer; marks the walk truncated when
+    /// that cuts any.
+    fn cap_edges(&mut self, edges: &mut Vec<Edge>, held: usize) {
+        let room = self.budget.max_edges.saturating_sub(held);
+        if edges.len() > room {
+            self.truncated = true;
+            edges.truncate(room);
+        }
+    }
+}
+
+/// Order `edges` by kind, then the far end `end` names, then line and
+/// column, so a walk that stops at its budget keeps the same edges whatever
+/// order the store returned them in (upstream reads them `ORDER BY kind,
+/// source, line, col`).
+fn sort_edges_by(edges: &mut [Edge], end: impl Fn(&Edge) -> &str) {
+    edges.sort_by(|a, b| {
+        a.kind
+            .as_str()
+            .cmp(b.kind.as_str())
+            .then_with(|| end(a).cmp(end(b)))
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.col.cmp(&b.col))
+    });
 }
 
 #[derive(Debug, Clone)]
@@ -205,6 +287,10 @@ pub struct AffectedRef {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edge_subkind: Option<String>,
 }
+
+/// One level of a type hierarchy walk: the hierarchy edges still to visit
+/// from a type, in edge order, and the rows of the types at their other ends.
+type TypeRelatives = (std::vec::IntoIter<Edge>, HashMap<String, Node>);
 
 pub struct GraphTraverser<'store> {
     store: &'store Store,
@@ -403,16 +489,7 @@ impl<'store> GraphTraverser<'store> {
             return Ok(());
         }
 
-        let incoming = self.incoming_edges_kinds(
-            node_id,
-            &[
-                EdgeKind::Calls,
-                EdgeKind::References,
-                EdgeKind::Imports,
-                EdgeKind::Instantiates,
-                EdgeKind::Navigates,
-            ],
-        )?;
+        let incoming = self.incoming_edges_kinds(node_id, &CALL_EDGE_KINDS)?;
         if incoming.is_empty() {
             return Ok(());
         }
@@ -462,50 +539,69 @@ impl<'store> GraphTraverser<'store> {
     /// The result is empty for any symbol with no such Godot link — so the
     /// caller/dead-code surfaces stay byte-unchanged for non-Godot projects.
     pub fn godot_dynamic_reachability(&self, node: &Node) -> rusqlite::Result<GodotDynamicReach> {
-        let mut reached_by = Vec::new();
-
-        let name_links = self
-            .store
-            .unresolved_refs_by_names(std::slice::from_ref(&node.name))?;
-        if name_links
-            .iter()
-            .any(|r| r.language.is_godot_non_script_file())
-        {
-            reached_by.push(GodotReach::SceneOrResourceLink);
-        }
-
-        if self.file_is_autoload_bound(&node.file_path)? {
-            reached_by.push(GodotReach::Autoload);
-        }
-
-        let mut dynamic_unresolved: Vec<String> = self
-            .store
-            .all_unresolved_refs()?
-            .into_iter()
-            .filter(|r| {
-                r.from_node_id == node.id && r.reference_name.starts_with(GODOT_DYNAMIC_PREFIX)
-            })
-            .map(|r| r.reference_name)
-            .collect();
-        dynamic_unresolved.sort();
-        dynamic_unresolved.dedup();
-
-        Ok(GodotDynamicReach {
-            reached_by,
-            dynamic_unresolved,
-        })
+        Ok(self
+            .godot_dynamic_reachability_of(std::slice::from_ref(node))?
+            .pop()
+            .unwrap_or_default())
     }
 
-    fn file_is_autoload_bound(&self, file_path: &str) -> rusqlite::Result<bool> {
-        let binding = format!("autoload -> {file_path}");
-        Ok(self
+    /// [`Self::godot_dynamic_reachability`] of each of `nodes`, in order. Each
+    /// signal is read once for all of them: the unresolved references named
+    /// like any of the nodes, the autoload bindings, and the unresolved
+    /// references made from the nodes themselves, so a name with hundreds of
+    /// definitions costs three reads, not three per definition.
+    pub fn godot_dynamic_reachability_of(
+        &self,
+        nodes: &[Node],
+    ) -> rusqlite::Result<Vec<GodotDynamicReach>> {
+        if nodes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let names: Vec<String> = nodes.iter().map(|n| n.name.clone()).collect();
+        let scene_linked: HashSet<String> = self
+            .store
+            .unresolved_refs_by_names(&names)?
+            .into_iter()
+            .filter(|r| r.language.is_godot_non_script_file())
+            .map(|r| r.reference_name)
+            .collect();
+        let autoload_bindings: HashSet<String> = self
             .store
             .nodes_by_kind(NodeKind::Constant)?
             .into_iter()
-            .any(|n| {
-                n.language == Language::GodotProject
-                    && n.signature.as_deref() == Some(binding.as_str())
-            }))
+            .filter(|n| n.language == Language::GodotProject)
+            .filter_map(|n| n.signature)
+            .collect();
+        let ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
+        let mut dynamic: HashMap<String, Vec<String>> = HashMap::new();
+        for reference in self.store.unresolved_refs_from_nodes(&ids)? {
+            if reference.reference_name.starts_with(GODOT_DYNAMIC_PREFIX) {
+                dynamic
+                    .entry(reference.from_node_id)
+                    .or_default()
+                    .push(reference.reference_name);
+            }
+        }
+
+        Ok(nodes
+            .iter()
+            .map(|node| {
+                let mut reached_by = Vec::new();
+                if scene_linked.contains(&node.name) {
+                    reached_by.push(GodotReach::SceneOrResourceLink);
+                }
+                if autoload_bindings.contains(&format!("autoload -> {}", node.file_path)) {
+                    reached_by.push(GodotReach::Autoload);
+                }
+                let mut dynamic_unresolved = dynamic.get(&node.id).cloned().unwrap_or_default();
+                dynamic_unresolved.sort();
+                dynamic_unresolved.dedup();
+                GodotDynamicReach {
+                    reached_by,
+                    dynamic_unresolved,
+                }
+            })
+            .collect())
     }
 
     /// Ports `getCallees` from `upstream graph/traversal.ts:275-310`.
@@ -539,16 +635,7 @@ impl<'store> GraphTraverser<'store> {
             return Ok(());
         }
 
-        let outgoing = self.outgoing_edges_kinds(
-            node_id,
-            &[
-                EdgeKind::Calls,
-                EdgeKind::References,
-                EdgeKind::Imports,
-                EdgeKind::Instantiates,
-                EdgeKind::Navigates,
-            ],
-        )?;
+        let outgoing = self.outgoing_edges_kinds(node_id, &CALL_EDGE_KINDS)?;
         if outgoing.is_empty() {
             return Ok(());
         }
@@ -603,95 +690,99 @@ impl<'store> GraphTraverser<'store> {
         Ok(graph)
     }
 
-    /// Ports `getTypeHierarchy` from `upstream graph/traversal.ts:358-382`.
+    /// Ports `getTypeHierarchy` from `upstream graph/traversal.ts:495-522`
+    /// (`461a5d87`): the node, its ancestors, then its descendants, each
+    /// direction with its own visited set (`43a4f5b9`, #2833). One set for
+    /// both, as before, held the node once the ancestor walk began, so the
+    /// descendant walk returned before reading an edge.
     pub fn get_type_hierarchy(&self, node_id: &str) -> rusqlite::Result<Subgraph> {
         let Some(focal) = self.store.node_by_id(node_id)? else {
             return Ok(Subgraph::empty());
         };
 
         let mut graph = Subgraph::empty();
-        let mut visited = HashSet::new();
         graph.set_node(focal);
 
-        self.type_ancestors(node_id, &mut graph, &mut visited)?;
-        self.type_descendants(node_id, &mut graph, &mut visited)?;
+        self.type_relatives(node_id, true, &mut graph)?;
+        self.type_relatives(node_id, false, &mut graph)?;
 
         graph.roots = vec![node_id.to_string()];
         Ok(graph)
     }
 
-    fn type_ancestors(
+    /// One direction of [`Self::get_type_hierarchy`] (`getTypeAncestors` or
+    /// `getTypeDescendants`), depth first in edge order: a type is kept, with
+    /// the edge that reaches it, before its own relatives are read. The walk
+    /// keeps a stack of the edges still to visit at each level rather than
+    /// recursing, so a chain thousands of types deep runs on a small thread
+    /// stack in the order upstream's recursion visits.
+    fn type_relatives(
         &self,
         node_id: &str,
+        ancestors: bool,
         graph: &mut Subgraph,
-        visited: &mut HashSet<String>,
     ) -> rusqlite::Result<()> {
-        if visited.contains(node_id) {
-            return Ok(());
-        }
-        visited.insert(node_id.to_string());
-
-        let outgoing =
-            self.outgoing_edges_kinds(node_id, &[EdgeKind::Extends, EdgeKind::Implements])?;
-        if outgoing.is_empty() {
-            return Ok(());
-        }
-        let parents = self.store.nodes_by_ids(
-            &outgoing
-                .iter()
-                .map(|e| e.target.clone())
-                .collect::<Vec<_>>(),
-        )?;
-
-        for edge in outgoing {
-            if let Some(parent) = parents.get(&edge.target)
-                && !graph.nodes.contains_key(&parent.id)
-            {
-                let parent = parent.clone();
-                let parent_id = parent.id.clone();
-                graph.set_node(parent);
-                graph.edges.push(edge);
-                self.type_ancestors(&parent_id, graph, visited)?;
+        let mut visited = HashSet::new();
+        let mut stack = Vec::new();
+        stack.extend(self.type_relatives_of(node_id, ancestors, &mut visited)?);
+        while let Some((related, found)) = stack.last_mut() {
+            let Some(edge) = related.next() else {
+                stack.pop();
+                continue;
+            };
+            let end = if ancestors {
+                &edge.target
+            } else {
+                &edge.source
+            };
+            let Some(relative) = found.get(end) else {
+                continue;
+            };
+            if graph.nodes.contains_key(&relative.id) {
+                continue;
             }
+            let relative = relative.clone();
+            let next = relative.id.clone();
+            graph.set_node(relative);
+            graph.edges.push(edge);
+            stack.extend(self.type_relatives_of(&next, ancestors, &mut visited)?);
         }
         Ok(())
     }
 
-    fn type_descendants(
+    /// The `extends` and `implements` edges of `node_id` in one direction,
+    /// with the rows of the types at their other ends; `None` for a type
+    /// already visited or with no such edge.
+    fn type_relatives_of(
         &self,
         node_id: &str,
-        graph: &mut Subgraph,
+        ancestors: bool,
         visited: &mut HashSet<String>,
-    ) -> rusqlite::Result<()> {
-        if visited.contains(node_id) {
-            return Ok(());
+    ) -> rusqlite::Result<Option<TypeRelatives>> {
+        if !visited.insert(node_id.to_string()) {
+            return Ok(None);
         }
-        visited.insert(node_id.to_string());
-
-        let incoming =
-            self.incoming_edges_kinds(node_id, &[EdgeKind::Extends, EdgeKind::Implements])?;
-        if incoming.is_empty() {
-            return Ok(());
+        let kinds = [EdgeKind::Extends, EdgeKind::Implements];
+        let related = if ancestors {
+            self.outgoing_edges_kinds(node_id, &kinds)?
+        } else {
+            self.incoming_edges_kinds(node_id, &kinds)?
+        };
+        if related.is_empty() {
+            return Ok(None);
         }
-        let children = self.store.nodes_by_ids(
-            &incoming
-                .iter()
-                .map(|e| e.source.clone())
-                .collect::<Vec<_>>(),
-        )?;
-
-        for edge in incoming {
-            if let Some(child) = children.get(&edge.source)
-                && !graph.nodes.contains_key(&child.id)
-            {
-                let child = child.clone();
-                let child_id = child.id.clone();
-                graph.set_node(child);
-                graph.edges.push(edge);
-                self.type_descendants(&child_id, graph, visited)?;
-            }
-        }
-        Ok(())
+        let ends: Vec<String> = related
+            .iter()
+            .map(|e| {
+                if ancestors {
+                    e.target.clone()
+                } else {
+                    e.source.clone()
+                }
+            })
+            .collect();
+        let found = self.store.nodes_by_ids(&ends)?;
+        Ok(Some((related.into_iter(), found)))
     }
 
     /// Ports `findUsages` from `upstream graph/traversal.ts:440-455`.
@@ -718,53 +809,73 @@ impl<'store> GraphTraverser<'store> {
         Ok(result)
     }
 
-    /// Ports `getImpactRadius` from `upstream graph/traversal.ts:466-540`.
-    /// Transitive blast radius over INCOMING dependents (excluding `contains`,
-    /// per #536); container symbols also pull their `contains` children in at the
-    /// same depth. Cycle-safe via `visited`; bounded by `max_depth`.
+    /// Ports `getImpactRadius` from `upstream graph/traversal.ts:606-722` at
+    /// v1.6.4. Transitive blast radius over INCOMING dependents (excluding
+    /// `contains`, per #536); container symbols also pull their `contains`
+    /// children in at the same depth. Cycle-safe via `visited`; bounded by
+    /// `max_depth` and by [`ImpactBudget::DEFAULT`].
     pub fn get_impact_radius(&self, node_id: &str, max_depth: usize) -> rusqlite::Result<Subgraph> {
+        self.get_impact_radius_within(node_id, max_depth, ImpactBudget::DEFAULT)
+    }
+
+    /// [`Self::get_impact_radius`] within `budget` (#3125, #3248). Only a new
+    /// symbol or a newly recorded edge spends it; re-expanding a symbol from a
+    /// nearer depth records nothing and is free. A dependent's incoming
+    /// `contains` edges are dropped before the budget applies, so they never
+    /// take a slot or cut the answer. Each read is ordered by kind, far end,
+    /// line and column before it spends the budget, so the cut is the same
+    /// for the same graph.
+    pub fn get_impact_radius_within(
+        &self,
+        node_id: &str,
+        max_depth: usize,
+        budget: ImpactBudget,
+    ) -> rusqlite::Result<Subgraph> {
         let Some(focal) = self.store.node_by_id(node_id)? else {
             return Ok(Subgraph::empty());
         };
 
         let mut graph = Subgraph::empty();
-        let mut visited = HashMap::new();
-        let mut expanded = HashSet::new();
+        let mut walk = ImpactWalk {
+            max_depth,
+            budget,
+            visited: HashMap::new(),
+            expanded: HashSet::new(),
+            truncated: false,
+        };
         graph.set_node(focal);
 
-        self.impact_recursive(
-            node_id,
-            max_depth,
-            0,
-            &mut graph,
-            &mut visited,
-            &mut expanded,
-        )?;
+        self.impact_recursive(node_id, 0, &mut graph, &mut walk)?;
 
         graph.roots = vec![node_id.to_string()];
+        graph.truncated = walk.truncated;
         Ok(graph)
     }
 
     fn impact_recursive(
         &self,
         node_id: &str,
-        max_depth: usize,
         current_depth: usize,
         graph: &mut Subgraph,
-        visited: &mut HashMap<String, usize>,
-        expanded: &mut HashSet<String>,
+        walk: &mut ImpactWalk,
     ) -> rusqlite::Result<()> {
-        if current_depth >= max_depth || !enter_at_depth(visited, node_id, current_depth) {
+        if current_depth >= walk.max_depth
+            || !enter_at_depth(&mut walk.visited, node_id, current_depth)
+        {
             return Ok(());
         }
         // A node re-expanded from a nearer depth re-reads the same edges;
         // record them on its first expansion only (#1974).
-        let first_expansion = expanded.insert(node_id.to_string());
+        let first_expansion = walk.expanded.insert(node_id.to_string());
 
         if let Some(focal) = self.store.node_by_id(node_id)?
             && CONTAINER_KINDS.contains(&focal.kind)
         {
-            let contains = self.outgoing_edges_kinds(node_id, &[EdgeKind::Contains])?;
+            let mut contains = self.outgoing_edges_kinds(node_id, &[EdgeKind::Contains])?;
+            sort_edges_by(&mut contains, |edge| &edge.target);
+            if first_expansion {
+                walk.cap_edges(&mut contains, graph.edges.len());
+            }
             if !contains.is_empty() {
                 let children = self.store.nodes_by_ids(
                     &contains
@@ -774,32 +885,37 @@ impl<'store> GraphTraverser<'store> {
                 )?;
                 for edge in contains {
                     if let Some(child) = children.get(&edge.target)
-                        && nearer_than_before(visited, &child.id, current_depth)
+                        && nearer_than_before(&walk.visited, &child.id, current_depth)
                     {
                         let child_id = child.id.clone();
                         if !graph.nodes.contains_key(&child_id) {
+                            if graph.nodes.len() >= walk.budget.max_nodes
+                                || graph.edges.len() >= walk.budget.max_edges
+                            {
+                                walk.truncated = true;
+                                continue;
+                            }
                             graph.set_node(child.clone());
                             graph.edges.push(edge);
                         }
                         // Children are part of the same symbol: same depth.
-                        self.impact_recursive(
-                            &child_id,
-                            max_depth,
-                            current_depth,
-                            graph,
-                            visited,
-                            expanded,
-                        )?;
+                        self.impact_recursive(&child_id, current_depth, graph, walk)?;
                     }
                 }
             }
         }
 
-        let incoming: Vec<Edge> = self
+        // Every dependent edge, then the budget (#3248): `contains` goes
+        // before the budget applies.
+        let mut incoming: Vec<Edge> = self
             .incoming_edges(node_id, &[])?
             .into_iter()
             .filter(|e| e.kind != EdgeKind::Contains)
             .collect();
+        sort_edges_by(&mut incoming, |edge| &edge.source);
+        if first_expansion {
+            walk.cap_edges(&mut incoming, graph.edges.len());
+        }
         if incoming.is_empty() {
             return Ok(());
         }
@@ -816,19 +932,27 @@ impl<'store> GraphTraverser<'store> {
                 // `source` is already in the subgraph via another path — it is a
                 // real dependency — but only on this node's first expansion, so
                 // a re-expansion never repeats it. A source is walked again only
-                // when this path reaches it nearer than before (#1974).
+                // when this path reaches it nearer than before (#1974). A new
+                // source and a new edge each need room in the budget.
                 let source_id = source.id.clone();
                 let next_depth = current_depth + 1;
-                if !graph.nodes.contains_key(&source_id) {
+                let known = graph.nodes.contains_key(&source_id);
+                if !known && graph.nodes.len() >= walk.budget.max_nodes {
+                    walk.truncated = true;
+                    continue;
+                }
+                if first_expansion && graph.edges.len() >= walk.budget.max_edges {
+                    walk.truncated = true;
+                    continue;
+                }
+                if !known {
                     graph.set_node(source.clone());
                 }
                 if first_expansion {
                     graph.edges.push(edge);
                 }
-                if nearer_than_before(visited, &source_id, next_depth) {
-                    self.impact_recursive(
-                        &source_id, max_depth, next_depth, graph, visited, expanded,
-                    )?;
+                if nearer_than_before(&walk.visited, &source_id, next_depth) {
+                    self.impact_recursive(&source_id, next_depth, graph, walk)?;
                 }
             }
         }
@@ -1566,17 +1690,22 @@ mod tests {
         let store = hierarchy_store("hierarchy");
         let traverser = GraphTraverser::new(&store);
 
-        // Upstream getTypeHierarchy shares ONE visited set between the ancestor
-        // and descendant walks, marking the focal node visited during the
-        // ancestor pass — so the descendant pass on the focal returns early and
-        // its own children are NOT re-discovered. This mirrors that contract:
-        // from Middle we get its ancestors (Base via extends, Iface via
-        // implements) plus the focal, but Leaf (a descendant of Middle) is not.
+        // Each direction keeps its own visited set (43a4f5b9): from Middle we
+        // get its ancestors (Base via extends, Iface via implements), the
+        // focal, and Leaf, its descendant.
         let graph = traverser
             .get_type_hierarchy("class:middle")
             .expect("hierarchy");
         let got = id_set(graph.nodes.keys().cloned());
-        let want = id_set(["class:middle", "class:base", "interface:iface"].map(str::to_string));
+        let want = id_set(
+            [
+                "class:middle",
+                "class:base",
+                "interface:iface",
+                "class:leaf",
+            ]
+            .map(str::to_string),
+        );
         assert_eq!(got, want);
         assert_eq!(graph.roots, vec!["class:middle".to_string()]);
     }
@@ -1587,8 +1716,7 @@ mod tests {
         let traverser = GraphTraverser::new(&store);
 
         // Rooted at Leaf (a pure descendant), the ancestor walk climbs Middle ->
-        // Base and Middle's Iface; the descendant pass on Leaf then returns early
-        // (Leaf is already visited), which is the intended shared-visited contract.
+        // Base and Middle's Iface; the descendant walk finds nothing below Leaf.
         let graph = traverser
             .get_type_hierarchy("class:leaf")
             .expect("hierarchy");
@@ -1597,6 +1725,184 @@ mod tests {
         assert!(got.contains("class:middle"));
         assert!(got.contains("class:base"));
         assert!(got.contains("interface:iface"));
+    }
+
+    /// Upstream `graph.test.ts` (43a4f5b9, #2833): the hierarchy of a type
+    /// holds its subtypes and implementors, each with the edge that reaches
+    /// it, and a subtype's hierarchy still holds its ancestors.
+    #[test]
+    fn type_hierarchy_returns_a_type_s_subtypes_and_implementors() {
+        let store = hierarchy_store("hierarchy-subtypes");
+        let traverser = GraphTraverser::new(&store);
+        let has_edge = |graph: &Subgraph, source: &str, target: &str, kind: EdgeKind| {
+            graph
+                .edges
+                .iter()
+                .any(|e| e.source == source && e.target == target && e.kind == kind)
+        };
+
+        let from_base = traverser
+            .get_type_hierarchy("class:base")
+            .expect("hierarchy");
+        assert_eq!(
+            id_set(from_base.nodes.keys().cloned()),
+            id_set(["class:base", "class:middle", "class:leaf"].map(str::to_string))
+        );
+        assert!(has_edge(
+            &from_base,
+            "class:middle",
+            "class:base",
+            EdgeKind::Extends
+        ));
+        assert!(has_edge(
+            &from_base,
+            "class:leaf",
+            "class:middle",
+            EdgeKind::Extends
+        ));
+
+        let from_iface = traverser
+            .get_type_hierarchy("interface:iface")
+            .expect("hierarchy");
+        assert_eq!(
+            id_set(from_iface.nodes.keys().cloned()),
+            id_set(["interface:iface", "class:middle", "class:leaf"].map(str::to_string))
+        );
+        assert!(has_edge(
+            &from_iface,
+            "class:middle",
+            "interface:iface",
+            EdgeKind::Implements
+        ));
+
+        let from_middle = traverser
+            .get_type_hierarchy("class:middle")
+            .expect("hierarchy");
+        assert_eq!(
+            id_set(from_middle.nodes.keys().cloned()),
+            id_set(
+                [
+                    "class:middle",
+                    "class:base",
+                    "interface:iface",
+                    "class:leaf"
+                ]
+                .map(str::to_string)
+            )
+        );
+    }
+
+    /// Set to `1` in the child's environment: run the deep chain case itself.
+    const DEEP_CHAIN_CHILD: &str = "CODEGRAPH_TEST_DEEP_TYPE_CHAIN_CHILD";
+
+    /// What the child prints once both ends of each chain answered.
+    const DEEP_CHAIN_DONE: &str = "deep type chain child: both ends answered";
+
+    /// A hierarchy's nodes in order and its edges as `(source, target)`, each
+    /// as a chain distance from the queried class.
+    type ChainHierarchy = (Vec<usize>, Vec<(usize, usize)>);
+
+    /// The hierarchy of each end of an `extends` chain of `levels` classes,
+    /// `class:c0` the root and each next class extending the one before:
+    /// its nodes in order and its edges, as `(source, target)`, in chain
+    /// distances from the queried class. The root first.
+    fn deep_chain_hierarchies(levels: usize) -> Vec<ChainHierarchy> {
+        let path = temp_db_path(&format!("hierarchy-deep-{levels}"));
+        let mut store = Store::open(&path).expect("open store");
+        let nodes: Vec<Node> = (0..levels)
+            .map(|i| {
+                node(
+                    &format!("class:c{i}"),
+                    NodeKind::Class,
+                    &format!("C{i}"),
+                    "src/chain.ts",
+                )
+            })
+            .collect();
+        store.upsert_nodes(&nodes).expect("insert nodes");
+        let edges: Vec<Edge> = (1..levels)
+            .map(|i| {
+                edge(
+                    &format!("class:c{i}"),
+                    &format!("class:c{}", i - 1),
+                    EdgeKind::Extends,
+                )
+            })
+            .collect();
+        store.insert_edges(&edges).expect("insert edges");
+        let traverser = GraphTraverser::new(&store);
+        let hierarchies = [0, levels - 1]
+            .into_iter()
+            .map(|end| {
+                let distance = |id: &str| {
+                    let i: usize = id["class:c".len()..].parse().expect("a chain id");
+                    i.abs_diff(end)
+                };
+                let graph = traverser
+                    .get_type_hierarchy(&format!("class:c{end}"))
+                    .expect("hierarchy");
+                (
+                    graph.node_order.iter().map(|id| distance(id)).collect(),
+                    graph
+                        .edges
+                        .iter()
+                        .map(|e| (distance(&e.source), distance(&e.target)))
+                        .collect(),
+                )
+            })
+            .collect();
+        drop(store);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+        hierarchies
+    }
+
+    /// The hierarchy of either end of a 3,000-level `extends` chain comes
+    /// back on a 2 MiB thread, the stack of a spawned thread and of a tokio
+    /// worker, and holds the whole chain in the order a 12-level chain does:
+    /// from the root its subtypes, from the leaf its supertypes, nearest
+    /// first. A walk that recursed once per level ran out of stack, and an
+    /// overflow aborts the whole process, so the case runs in a child.
+    #[test]
+    fn type_hierarchy_of_either_end_of_a_deep_chain_returns_on_a_small_stack() {
+        if std::env::var(DEEP_CHAIN_CHILD).as_deref() == Ok("1") {
+            let answers = std::thread::Builder::new()
+                .name("deep-type-chain".to_string())
+                .stack_size(2 * 1024 * 1024)
+                .spawn(|| [12, 3_000].map(deep_chain_hierarchies))
+                .expect("spawn a 2 MiB thread")
+                .join()
+                .expect("the deep chain hierarchies return");
+            for (levels, ends) in [12, 3_000].into_iter().zip(answers) {
+                let nodes: Vec<usize> = (0..levels).collect();
+                let root_edges: Vec<(usize, usize)> = (1..levels).map(|d| (d, d - 1)).collect();
+                let leaf_edges: Vec<(usize, usize)> = (1..levels).map(|d| (d - 1, d)).collect();
+                assert_eq!(ends[0], (nodes.clone(), root_edges), "root of {levels}");
+                assert_eq!(ends[1], (nodes, leaf_edges), "leaf of {levels}");
+            }
+            println!("{DEEP_CHAIN_DONE}");
+            return;
+        }
+        let output = std::process::Command::new(
+            std::env::current_exe().expect("the path of this test binary"),
+        )
+        .args([
+            "graph::tests::type_hierarchy_of_either_end_of_a_deep_chain_returns_on_a_small_stack",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(DEEP_CHAIN_CHILD, "1")
+        .output()
+        .expect("run this test binary as a child");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains(DEEP_CHAIN_DONE),
+            "the child run failed ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status
+        );
     }
 
     #[test]
@@ -2000,6 +2306,159 @@ mod tests {
         assert!(reach.dynamic_unresolved.is_empty());
     }
 
+    /// Many definitions at once answer, in order, what each answers alone: a
+    /// scene link by name, an autoload binding by file, the sentinels each
+    /// node makes itself (sorted, deduplicated), and nothing for a plain one,
+    /// with a node listed twice answered twice.
+    #[test]
+    fn godot_reachability_of_many_nodes_equals_each_alone() {
+        let mut store = Store::open(&temp_db_path("godot-reach-many")).expect("open store");
+        let mut autoload = godot_node(
+            "constant:autoload",
+            NodeKind::Constant,
+            "Game",
+            "project.godot",
+            Language::GodotProject,
+        );
+        autoload.signature = Some("autoload -> src/game.gd".to_string());
+        store
+            .upsert_nodes(&[
+                godot_node(
+                    "method:on_hit",
+                    NodeKind::Method,
+                    "_on_hit",
+                    "src/player.gd",
+                    Language::Gdscript,
+                ),
+                godot_node(
+                    "method:on_hit_enemy",
+                    NodeKind::Method,
+                    "_on_hit",
+                    "src/enemy.gd",
+                    Language::Gdscript,
+                ),
+                godot_node(
+                    "function:tick",
+                    NodeKind::Function,
+                    "tick",
+                    "src/game.gd",
+                    Language::Gdscript,
+                ),
+                godot_node(
+                    "function:plain",
+                    NodeKind::Function,
+                    "plain",
+                    "src/x.gd",
+                    Language::Gdscript,
+                ),
+                godot_node(
+                    "file:scene",
+                    NodeKind::File,
+                    "main.tscn",
+                    "scenes/main.tscn",
+                    Language::GodotScene,
+                ),
+                autoload,
+            ])
+            .expect("insert nodes");
+        store
+            .insert_unresolved_refs(&[
+                unresolved(
+                    "file:scene",
+                    "_on_hit",
+                    "scenes/main.tscn",
+                    Language::GodotScene,
+                ),
+                unresolved(
+                    "method:on_hit",
+                    "godot:dynamic:emit",
+                    "src/player.gd",
+                    Language::Gdscript,
+                ),
+                unresolved(
+                    "method:on_hit",
+                    "godot:dynamic:call_deferred",
+                    "src/player.gd",
+                    Language::Gdscript,
+                ),
+                unresolved(
+                    "method:on_hit",
+                    "godot:dynamic:emit",
+                    "src/player.gd",
+                    Language::Gdscript,
+                ),
+                unresolved(
+                    "method:on_hit",
+                    "helper",
+                    "src/player.gd",
+                    Language::Gdscript,
+                ),
+                unresolved(
+                    "function:tick",
+                    "godot:dynamic:get_node",
+                    "src/game.gd",
+                    Language::Gdscript,
+                ),
+                unresolved("function:plain", "tick", "src/x.gd", Language::Gdscript),
+            ])
+            .expect("insert refs");
+
+        let traverser = GraphTraverser::new(&store);
+        let ids = [
+            "method:on_hit",
+            "method:on_hit_enemy",
+            "function:tick",
+            "function:plain",
+            "method:on_hit",
+        ];
+        let nodes: Vec<Node> = ids
+            .iter()
+            .map(|id| store.node_by_id(id).unwrap().unwrap())
+            .collect();
+        let alone: Vec<GodotDynamicReach> = nodes
+            .iter()
+            .map(|n| traverser.godot_dynamic_reachability(n).expect("reach"))
+            .collect();
+        let many = traverser
+            .godot_dynamic_reachability_of(&nodes)
+            .expect("reach");
+        assert_eq!(many, alone);
+        assert_eq!(
+            many,
+            [
+                GodotDynamicReach {
+                    reached_by: vec![GodotReach::SceneOrResourceLink],
+                    dynamic_unresolved: vec![
+                        "godot:dynamic:call_deferred".to_string(),
+                        "godot:dynamic:emit".to_string(),
+                    ],
+                },
+                GodotDynamicReach {
+                    reached_by: vec![GodotReach::SceneOrResourceLink],
+                    dynamic_unresolved: Vec::new(),
+                },
+                GodotDynamicReach {
+                    reached_by: vec![GodotReach::Autoload],
+                    dynamic_unresolved: vec!["godot:dynamic:get_node".to_string()],
+                },
+                GodotDynamicReach::default(),
+                GodotDynamicReach {
+                    reached_by: vec![GodotReach::SceneOrResourceLink],
+                    dynamic_unresolved: vec![
+                        "godot:dynamic:call_deferred".to_string(),
+                        "godot:dynamic:emit".to_string(),
+                    ],
+                },
+            ]
+        );
+        assert!(
+            traverser
+                .godot_dynamic_reachability_of(&[])
+                .expect("reach")
+                .is_empty()
+        );
+    }
+
     #[test]
     fn godot_reachability_absent_for_plain_symbol() {
         let mut store = Store::open(&temp_db_path("godot-none")).expect("open store");
@@ -2020,17 +2479,20 @@ mod tests {
     }
 
     #[test]
-    fn type_hierarchy_from_pure_ancestor_returns_only_focal() {
-        // Shared-visited contract: `type_ancestors(base)` marks base visited and
-        // finds no parents; `type_descendants(base)` then returns early because
-        // base is already visited. So a pure ancestor's hierarchy is just itself.
+    fn type_hierarchy_from_pure_ancestor_returns_its_descendants() {
+        // The ancestor walk from base finds no parents; the descendant walk
+        // has its own visited set (43a4f5b9), so a pure ancestor's
+        // hierarchy is itself and every type below it.
         let store = hierarchy_store("descendants");
         let traverser = GraphTraverser::new(&store);
         let graph = traverser
             .get_type_hierarchy("class:base")
             .expect("hierarchy");
         let got = id_set(graph.nodes.keys().cloned());
-        assert_eq!(got, id_set(["class:base"].map(str::to_string)));
+        assert_eq!(
+            got,
+            id_set(["class:base", "class:middle", "class:leaf"].map(str::to_string))
+        );
     }
 
     #[test]

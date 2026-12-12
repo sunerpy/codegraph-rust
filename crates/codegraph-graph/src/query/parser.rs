@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use codegraph_core::types::{Language, NodeKind};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -30,76 +32,85 @@ fn unquote(s: &str) -> &str {
     }
 }
 
-fn tokenize(raw: &str) -> Vec<String> {
-    let chars: Vec<char> = raw.chars().collect();
-    let mut tokens = Vec::new();
-    let mut i = 0usize;
-    while i < chars.len() {
-        while i < chars.len() && chars[i].is_whitespace() {
-            i += 1;
+/// The byte ranges of `raw`'s words: runs of non-whitespace, in which a `"`
+/// runs to the next `"` across whitespace (to the end when there is none).
+fn word_spans(raw: &str) -> Vec<Range<usize>> {
+    let mut spans = Vec::new();
+    let mut at = 0;
+    while let Some(c) = raw[at..].chars().next() {
+        if c.is_whitespace() {
+            at += c.len_utf8();
+            continue;
         }
-        if i >= chars.len() {
-            break;
-        }
-        let start = i;
-        while i < chars.len() && !chars[i].is_whitespace() {
-            if chars[i] == '"' {
-                match chars[i + 1..].iter().position(|&c| c == '"') {
-                    Some(rel) => {
-                        i = i + 1 + rel + 1;
-                        continue;
-                    }
-                    None => {
-                        i = chars.len();
-                        break;
-                    }
-                }
+        let start = at;
+        while let Some(c) = raw[at..].chars().next() {
+            if c.is_whitespace() {
+                break;
             }
-            i += 1;
+            if c == '"' {
+                at = raw[at + 1..]
+                    .find('"')
+                    .map_or(raw.len(), |close| at + 1 + close + 1);
+                continue;
+            }
+            at += c.len_utf8();
         }
-        tokens.push(chars[start..i].iter().collect());
+        spans.push(start..at);
     }
-    tokens
+    spans
+}
+
+/// What a filter word filters by.
+enum Filter {
+    Kind(NodeKind),
+    Language(Language),
+    Path(String),
+    Name(String),
+}
+
+/// `word`'s filter, when it is a filter word: `kind:` with a node kind,
+/// `lang:` or `language:` with a language (any case), or `path:` or `name:`
+/// with a value, quoted or not.
+fn filter_of(word: &str) -> Option<Filter> {
+    let colon = word
+        .find(':')
+        .filter(|&colon| colon > 0 && colon != word.len() - 1)?;
+    let value = unquote(&word[colon + 1..]);
+    if value.is_empty() {
+        return None;
+    }
+    match word[..colon].to_lowercase().as_str() {
+        "kind" => node_kind_from_str(value).map(Filter::Kind),
+        "lang" | "language" => language_from_str(&value.to_lowercase()).map(Filter::Language),
+        "path" => Some(Filter::Path(value.to_string())),
+        "name" => Some(Filter::Name(value.to_string())),
+        _ => None,
+    }
+}
+
+/// The byte ranges of `raw`'s filter words, in order: the words
+/// [`parse_query`] reads as a `kind:`, `lang:`/`language:`, `path:` or
+/// `name:` filter rather than as text.
+pub fn filter_word_spans(raw: &str) -> Vec<Range<usize>> {
+    word_spans(raw)
+        .into_iter()
+        .filter(|span| filter_of(&raw[span.clone()]).is_some())
+        .collect()
 }
 
 pub fn parse_query(raw: &str) -> ParsedQuery {
     let mut out = ParsedQuery::default();
-    let tokens = tokenize(raw);
-    let mut text_parts: Vec<String> = Vec::new();
-
-    for tok in &tokens {
-        let colon = tok.find(':');
-        let colon = match colon {
-            Some(idx) if idx > 0 && idx != tok.len() - 1 => idx,
-            _ => {
-                text_parts.push(tok.clone());
-                continue;
-            }
-        };
-        let key = tok[..colon].to_lowercase();
-        let value_raw = unquote(&tok[colon + 1..]).to_string();
-        if value_raw.is_empty() {
-            text_parts.push(tok.clone());
-            continue;
-        }
-        match key.as_str() {
-            "kind" => match node_kind_from_str(&value_raw) {
-                Some(kind) => out.kinds.push(kind),
-                None => text_parts.push(tok.clone()),
-            },
-            "lang" | "language" => {
-                let lower = value_raw.to_lowercase();
-                match language_from_str(&lower) {
-                    Some(language) => out.languages.push(language),
-                    None => text_parts.push(tok.clone()),
-                }
-            }
-            "path" => out.path_filters.push(value_raw),
-            "name" => out.name_filters.push(value_raw),
-            _ => text_parts.push(tok.clone()),
+    let mut text_parts: Vec<&str> = Vec::new();
+    for span in word_spans(raw) {
+        let word = &raw[span];
+        match filter_of(word) {
+            Some(Filter::Kind(kind)) => out.kinds.push(kind),
+            Some(Filter::Language(language)) => out.languages.push(language),
+            Some(Filter::Path(path)) => out.path_filters.push(path),
+            Some(Filter::Name(name)) => out.name_filters.push(name),
+            None => text_parts.push(word),
         }
     }
-
     out.text = text_parts.join(" ").trim().to_string();
     out
 }

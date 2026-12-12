@@ -15,6 +15,10 @@
 //!   also when the daemon could not publish its own record again;
 //! - startup recovery never removes the SQLite sidecars of a database that a
 //!   live daemon serves and another connection has open;
+//! - a live daemon's search of its own project folds back the SQLite sidecars
+//!   no connection holds, and leaves those an open connection holds; a direct
+//!   session leaves both; while a connection in SQLite's exclusive locking
+//!   mode holds the index, the daemon refuses at once and leaves it as it is;
 //! - a daemon exits once its project is gone, and keeps running when the
 //!   project comes back within the grace period;
 //! - a daemon whose socket path names another entry exits at once and leaves
@@ -1107,7 +1111,6 @@ enum Starter {
 }
 
 /// The sidecar `suffix` of the database `db`.
-#[cfg(unix)]
 fn sidecar(db: &Path, suffix: &str) -> PathBuf {
     let mut path = db.as_os_str().to_os_string();
     path.push(suffix);
@@ -1120,8 +1123,9 @@ fn sidecar(db: &Path, suffix: &str) -> PathBuf {
 /// live daemon publishes its record again: the test holds the daemon stopped
 /// meanwhile, the way a busy daemon misses its republishing tick. Neither
 /// removes the sidecars: `-shm` keeps its inode, afterwards the open
-/// connection reads what the live daemon synced, and once it closes the
-/// session finds the edit.
+/// connection reads what the live daemon synced, and once it closes, after
+/// the daemon's sync connection, no `-wal` or `-shm` is left and the session
+/// finds the edit.
 #[cfg(unix)]
 #[rstest]
 #[case::second_daemon(Starter::SecondDaemon)]
@@ -1198,13 +1202,287 @@ fn startup_recovery_never_removes_sidecars_under_a_live_daemon(#[case] starter: 
         synced,
         "the open connection does not read what the live daemon synced"
     );
+
+    // The open connection closes after the daemon's sync connection, as the
+    // last one. SQLite removes `-wal` and `-shm` only in a close that takes
+    // the exclusive lock, and two connections that close at once each see the
+    // other and leave both behind with no connection holding them. A sync
+    // holds the exclusive index lease while its connection is open, and
+    // closes that connection before it releases the lease: a shared lock on
+    // the index lock file means the sync connection has closed, and while the
+    // test holds it no sync opens another.
+    let lock = File::open(
+        codegraph_core::IndexPaths::resolve(&project, None)
+            .unwrap()
+            .permanent_lock(),
+    )
+    .unwrap();
+    assert!(
+        poll_until(EDIT_VISIBLE_WITHIN, || match lock.try_lock_shared() {
+            Ok(()) => true,
+            Err(fs::TryLockError::WouldBlock) => false,
+            Err(fs::TryLockError::Error(error)) => panic!("probe the index lock: {error}"),
+        }),
+        "the live daemon held the index lease for {EDIT_VISIBLE_WITHIN:?} after its sync"
+    );
     drop(reader);
+    let left: Vec<String> = ["-wal", "-shm"]
+        .into_iter()
+        .map(|suffix| sidecar(&db, suffix))
+        .filter(|path| path.exists())
+        .map(|path| path.display().to_string())
+        .collect();
+    assert!(
+        left.is_empty(),
+        "the last connection to close left {left:?} behind"
+    );
+    lock.unlock().unwrap();
     session.wait_for_symbol(edited);
+    session.close();
+}
+
+/// Read the database `db` through a read-only connection and close it as the
+/// last one. A read-only connection cannot fold the log back, so its close
+/// leaves `-wal` and `-shm` that no connection holds.
+fn read_through_a_read_only_connection(db: &Path) {
+    let reader =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let nodes: i64 = reader
+        .query_row("SELECT count(*) FROM nodes", [], |row| row.get(0))
+        .unwrap();
+    assert!(nodes > 0, "the index has no nodes");
+}
+
+/// A read-only connection reads the database of a project a live daemon
+/// serves and closes last, leaving `-wal` and `-shm` that no connection
+/// holds. The daemon's next search of its own project answers: the daemon
+/// folds them back into the index, and both are gone. Without that, every
+/// read is refused until the next edit makes the daemon sync.
+#[test]
+fn a_live_daemon_folds_sidecars_no_connection_holds() {
+    let dir = TestDir::new("orphan");
+    let project = indexed_project(&dir);
+    let mut daemon = Daemon::start(&project, dir.path(), "daemon", &[]);
+    let mut session = Session::start(&project, dir.path(), "session", &[]);
+    session.handshake();
+    session.wait_for_symbol(SYMBOL);
+
+    let db = codegraph_core::IndexPaths::resolve(&project, None)
+        .unwrap()
+        .current_db();
+    read_through_a_read_only_connection(&db);
+    let (wal, shm) = (sidecar(&db, "-wal"), sidecar(&db, "-shm"));
+    assert!(
+        wal.exists() && shm.exists(),
+        "the read-only connection left no sidecars to fold: -wal {}, -shm {}",
+        wal.exists(),
+        shm.exists()
+    );
+
+    let answered = session.search(SYMBOL);
+    assert!(
+        answered.contains(SYMBOL) && answered.contains("src/live.ts"),
+        "the live daemon refused its own project's search: {answered}\ndaemon log:\n{}",
+        daemon.log()
+    );
+    assert!(
+        !wal.exists() && !shm.exists(),
+        "sidecars remain after the search: -wal {}, -shm {}",
+        wal.exists(),
+        shm.exists()
+    );
+    assert!(
+        daemon.running(),
+        "the live daemon exited; its log:\n{}",
+        daemon.log()
+    );
+    session.close();
+}
+
+/// A connection that has read the database of a project a live daemon serves
+/// holds its `-wal` and `-shm`. While it is open the daemon's search is
+/// refused, both keep their inodes, and the connection still reads; once it
+/// closes, the last connection, SQLite removes both and the search answers.
+/// Unix only: it compares inodes.
+#[cfg(unix)]
+#[test]
+fn a_live_daemon_leaves_sidecars_an_open_connection_holds() {
+    let dir = TestDir::new("held");
+    let project = indexed_project(&dir);
+    let daemon = Daemon::start(&project, dir.path(), "daemon", &[]);
+    let mut session = Session::start(&project, dir.path(), "session", &[]);
+    session.handshake();
+    session.wait_for_symbol(SYMBOL);
+
+    let db = codegraph_core::IndexPaths::resolve(&project, None)
+        .unwrap()
+        .current_db();
+    let holder = rusqlite::Connection::open(&db).unwrap();
+    let nodes = |conn: &rusqlite::Connection| -> i64 {
+        conn.query_row("SELECT count(*) FROM nodes", [], |row| row.get(0))
+            .unwrap()
+    };
+    assert!(nodes(&holder) > 0, "the index has no nodes");
+    let (wal, shm) = (sidecar(&db, "-wal"), sidecar(&db, "-shm"));
+    let wal_inode = inode(&wal).expect("a connection that read the database keeps -wal");
+    let shm_inode = inode(&shm).expect("a connection that read the database keeps -shm");
+
+    let refused = session.search(SYMBOL);
+    assert!(
+        refused.contains("unexpected SQLite sidecar"),
+        "the search did not refuse the sidecars an open connection holds: {refused}"
+    );
+    assert_eq!(inode(&wal), Some(wal_inode), "-wal was removed or replaced");
+    assert_eq!(inode(&shm), Some(shm_inode), "-shm was removed or replaced");
+    assert!(nodes(&holder) > 0, "the open connection no longer reads");
+
+    drop(holder);
+    assert!(
+        !wal.exists() && !shm.exists(),
+        "SQLite kept sidecars after the last connection closed: -wal {}, -shm {}",
+        wal.exists(),
+        shm.exists()
+    );
+    let answered = session.search(SYMBOL);
+    assert!(
+        answered.contains(SYMBOL) && answered.contains("src/live.ts"),
+        "the search did not answer once the connection closed: {answered}\ndaemon log:\n{}",
+        daemon.log()
+    );
+    session.close();
+}
+
+/// A direct session (`CODEGRAPH_NO_DAEMON=1`) is no daemon: after a read-only
+/// connection leaves `-wal` and `-shm` that no connection holds, its search
+/// is still refused and both stay.
+#[test]
+fn a_direct_session_leaves_sidecars_nobody_holds() {
+    let dir = TestDir::new("direct");
+    let project = indexed_project(&dir);
+    let mut session = Session::start_direct(&project, dir.path(), "session", &[]);
+    session.handshake();
+    session.wait_for_symbol(SYMBOL);
+
+    let db = codegraph_core::IndexPaths::resolve(&project, None)
+        .unwrap()
+        .current_db();
+    read_through_a_read_only_connection(&db);
+    let (wal, shm) = (sidecar(&db, "-wal"), sidecar(&db, "-shm"));
+    assert!(
+        wal.exists() && shm.exists(),
+        "the read-only connection left no sidecars: -wal {}, -shm {}",
+        wal.exists(),
+        shm.exists()
+    );
+
+    let refused = session.search(SYMBOL);
+    assert!(
+        refused.contains("unexpected SQLite sidecar"),
+        "the direct session answered over sidecars it does not fold: {refused}"
+    );
+    assert!(
+        wal.exists() && shm.exists(),
+        "the direct session removed sidecars: -wal {}, -shm {}",
+        wal.exists(),
+        shm.exists()
+    );
+    session.close();
+}
+
+/// How soon a live daemon answers a read it refuses while a connection in
+/// SQLite's exclusive locking mode holds the index. The recovery that runs
+/// first stops waiting for SQLite's locks when its 500 ms lease bound
+/// (`codegraph_store::STALE_SIDECAR_RECOVERY_WAIT`) ends; two seconds leave
+/// room for a loaded host and stay well below the five seconds SQLite's
+/// ordinary lock wait takes.
+const REFUSED_WITHIN: Duration = Duration::from_secs(2);
+
+/// The length and modification time of the file at `path`, read without
+/// opening it: closing any descriptor of the database in this process would
+/// drop the locks a connection of this process holds on it.
+fn unopened_state(path: &Path) -> Option<(u64, SystemTime)> {
+    let metadata = fs::symlink_metadata(path).ok()?;
+    Some((metadata.len(), metadata.modified().unwrap()))
+}
+
+/// A connection in SQLite's exclusive locking mode that has read the
+/// database of a project a live daemon serves keeps its `-wal` and its lock
+/// until it closes, so every other connection's locks wait for it. The
+/// daemon's search is refused within [`REFUSED_WITHIN`], as it is for any
+/// open connection, the database and its `-wal` are left as they were, and
+/// the daemon logs no failure. Once the connection closes, the search
+/// answers.
+#[test]
+fn a_live_daemon_refuses_at_once_while_an_exclusive_connection_holds() {
+    let dir = TestDir::new("exclusive");
+    let project = indexed_project(&dir);
+    let daemon = Daemon::start(&project, dir.path(), "daemon", &[]);
+    let mut session = Session::start(&project, dir.path(), "session", &[]);
+    session.handshake();
+    session.wait_for_symbol(SYMBOL);
+
+    let db = codegraph_core::IndexPaths::resolve(&project, None)
+        .unwrap()
+        .current_db();
+    let holder = rusqlite::Connection::open(&db).unwrap();
+    let mode: String = holder
+        .query_row("PRAGMA locking_mode=EXCLUSIVE", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "exclusive", "SQLite kept the {mode} locking mode");
+    let nodes: i64 = holder
+        .query_row("SELECT count(*) FROM nodes", [], |row| row.get(0))
+        .unwrap();
+    assert!(nodes > 0, "the index has no nodes");
+    let wal = sidecar(&db, "-wal");
+    let held = (unopened_state(&db), unopened_state(&wal));
+    assert!(held.1.is_some(), "the exclusive connection keeps no -wal");
+
+    let asked = Instant::now();
+    let refused = session.search(SYMBOL);
+    let took = asked.elapsed();
+    assert!(
+        refused.contains("unexpected SQLite sidecar"),
+        "the search did not refuse the sidecar an open connection holds: {refused}\n\
+         daemon log:\n{}",
+        daemon.log()
+    );
+    assert!(
+        took < REFUSED_WITHIN,
+        "the refused search took {took:?}, not under {REFUSED_WITHIN:?}; daemon log:\n{}",
+        daemon.log()
+    );
+    assert_eq!(
+        (unopened_state(&db), unopened_state(&wal)),
+        held,
+        "the database or its -wal changed under the open connection"
+    );
+    let log = daemon.log();
+    assert!(
+        !log.contains("could not fold") && !log.contains("failed to configure SQLite pragmas"),
+        "the daemon logged a failure for a database another connection holds:\n{log}"
+    );
+
+    drop(holder);
+    let answered = session.search(SYMBOL);
+    assert!(
+        answered.contains(SYMBOL) && answered.contains("src/live.ts"),
+        "the search did not answer once the connection closed: {answered}\ndaemon log:\n{}",
+        daemon.log()
+    );
     session.close();
 }
 
 /// A daemon whose project folder is deleted exits once the project has stayed
 /// gone for the grace period (one second here), long before its idle timeout.
+///
+/// The project goes away in one rename, and the moved folder is deleted only
+/// once the daemon has exited. On every lifecycle tick the daemon writes its
+/// record back at the project path when it is missing, and a recursive delete
+/// empties `.codegraph/` before it removes the folder itself: a record written
+/// in between fails that last step with `DirectoryNotEmpty`. A rename cannot
+/// fail that way, and after it those writes find no folder. The daemon judges
+/// the project by its path, so it sees the same as after a delete.
 /// Unix only: on Windows the daemon's open files keep the folder from going.
 #[cfg(unix)]
 #[test]
@@ -1212,12 +1490,14 @@ fn a_daemon_leaves_once_its_project_is_gone() {
     let dir = TestDir::new("gone");
     let project = indexed_project(&dir);
     let mut daemon = Daemon::start(&project, dir.path(), "daemon", &[(GONE_GRACE_ENV, "1000")]);
-    fs::remove_dir_all(&project).unwrap();
+    let gone = dir.path().join("project-gone");
+    fs::rename(&project, &gone).unwrap();
     assert!(
         daemon.exits_within(Duration::from_secs(5)),
-        "the daemon still runs 5 s after its project was deleted (grace 1 s); its log:\n{}",
+        "the daemon still runs 5 s after its project went away (grace 1 s); its log:\n{}",
         daemon.log()
     );
+    fs::remove_dir_all(&gone).unwrap();
 }
 
 /// A project that comes back within the grace period, as a network share that

@@ -29299,6 +29299,163 @@ mod explore_flow {
             );
         }
     }
+
+    /// Upstream `__tests__/flow-named-longer-route.test.ts`'s project: the
+    /// issue's two routes to `leaf`, a named step past two unnamed ones, and
+    /// two named functions calling each other on the way to a third.
+    fn longer_route_project() -> super::support::Indexed {
+        Project::new()
+            .file(
+                "src/a.ts",
+                "export function entry() { mid1(); mid2(); }\nexport function mid1() { deep(); }\nexport function mid2() { leaf(); }\nexport function deep() { leaf(); }\nexport function leaf() { return 1; }\n",
+            )
+            .file(
+                "src/budget.ts",
+                "export function origin() { relay(); hop(); }\nfunction relay() { linker(); }\nfunction linker() { dest(); }\nfunction hop() { dest(); }\nexport function dest() { return 1; }\n",
+            )
+            .file(
+                "src/cycle.ts",
+                "export function ping(n: number): number { return n > 0 ? pong(n - 1) : done(); }\nexport function pong(n: number): number { return ping(n); }\nexport function done(): number { return 0; }\n",
+            )
+            .index()
+    }
+
+    /// Upstream #2970: `leaf` is reached first through the unnamed `mid2`,
+    /// and the longer route through the named `deep` still ends at it, so
+    /// `entry deep leaf` gets all four steps, not `entry → mid1 → deep`.
+    #[test]
+    fn pr2970_a_named_symbol_a_shorter_route_reaches_first_stays_on_the_flow() {
+        let project = longer_route_project();
+        let text = explore(project.root(), "entry deep leaf");
+        assert!(text.starts_with(FLOW_HEADING), "{text}");
+        assert_eq!(
+            flow_section(&text),
+            [
+                FLOW_HEADING,
+                "1. entry (src/a.ts:1)",
+                "   ↓ calls",
+                "2. mid1 (src/a.ts:2)",
+                "   ↓ calls",
+                "3. deep (src/a.ts:4)",
+                "   ↓ calls",
+                "4. leaf (src/a.ts:5)",
+            ],
+            "{text}"
+        );
+    }
+
+    /// Upstream #2970, what stays: one unnamed step between named symbols
+    /// and no further, and a route never passes a node twice, so a cycle
+    /// among named symbols is not counted again.
+    #[test]
+    fn pr2970_the_bridge_budget_and_the_cycle_rule_still_hold() {
+        let project = longer_route_project();
+        let cases: [(&str, &[&str]); 3] = [
+            (
+                "origin dest",
+                &[
+                    FLOW_HEADING,
+                    "1. origin (src/budget.ts:1)",
+                    "   ↓ calls",
+                    "2. hop (src/budget.ts:4)",
+                    "   ↓ calls",
+                    "3. dest (src/budget.ts:5)",
+                ],
+            ),
+            (
+                "entry leaf",
+                &[
+                    FLOW_HEADING,
+                    "1. entry (src/a.ts:1)",
+                    "   ↓ calls",
+                    "2. mid2 (src/a.ts:3)",
+                    "   ↓ calls",
+                    "3. leaf (src/a.ts:5)",
+                ],
+            ),
+            (
+                "ping pong done",
+                &[
+                    FLOW_HEADING,
+                    "1. pong (src/cycle.ts:2)",
+                    "   ↓ calls",
+                    "2. ping (src/cycle.ts:1)",
+                    "   ↓ calls (when !(n > 0))",
+                    "3. done (src/cycle.ts:3)",
+                ],
+            ),
+        ];
+        for (query, flow) in cases {
+            let text = explore(project.root(), query);
+            assert_eq!(flow_section(&text), flow, "{query}: {text}");
+        }
+    }
+
+    /// Upstream `__tests__/cjk-query-tokens.test.ts`'s Chinese call chain
+    /// across three files, beside its ASCII twin (the D audit's control).
+    fn cjk_chain_project() -> super::support::Indexed {
+        Project::new()
+            .file(
+                "src/flow/a.ts",
+                "import { 中间 } from \"./b\";\nexport function 入口(): number {\n  return 中间() + 1;\n}\n",
+            )
+            .file(
+                "src/flow/b.ts",
+                "import { 末端 } from \"./c\";\nexport function 中间(): number {\n  return 末端() * 2;\n}\n",
+            )
+            .file(
+                "src/flow/c.ts",
+                "export function 末端(): number {\n  return 42;\n}\n",
+            )
+            .file(
+                "src/ascii/a.ts",
+                "import { middleStep } from \"./b\";\nexport function entryPoint(): number {\n  return middleStep() + 1;\n}\n",
+            )
+            .file(
+                "src/ascii/b.ts",
+                "import { tailStep } from \"./c\";\nexport function middleStep(): number {\n  return tailStep() * 2;\n}\n",
+            )
+            .file(
+                "src/ascii/c.ts",
+                "export function tailStep(): number {\n  return 42;\n}\n",
+            )
+            .index()
+    }
+
+    /// Upstream #1262: a Chinese call chain leads with its Flow, as its
+    /// ASCII twin does. Han, kana and Hangul names count from two
+    /// characters.
+    #[test]
+    fn pr1262_a_chinese_call_chain_leads_with_its_flow() {
+        let project = cjk_chain_project();
+        let ascii = explore(project.root(), "entryPoint tailStep");
+        assert_eq!(
+            flow_section(&ascii),
+            [
+                FLOW_HEADING,
+                "1. entryPoint (src/ascii/a.ts:2)",
+                "   ↓ calls",
+                "2. middleStep (src/ascii/b.ts:2)",
+                "   ↓ calls",
+                "3. tailStep (src/ascii/c.ts:1)",
+            ],
+            "{ascii}"
+        );
+        let text = explore(project.root(), "入口 末端");
+        assert!(text.starts_with(FLOW_HEADING), "{text}");
+        assert_eq!(
+            flow_section(&text),
+            [
+                FLOW_HEADING,
+                "1. 入口 (src/flow/a.ts:2)",
+                "   ↓ calls",
+                "2. 中间 (src/flow/b.ts:2)",
+                "   ↓ calls",
+                "3. 末端 (src/flow/c.ts:1)",
+            ],
+            "{text}"
+        );
+    }
 }
 
 /// Explore's dynamic-dispatch links among the named symbols (W7-26):
@@ -29795,10 +29952,11 @@ mod explore_synth_links {
         assert_eq!(links, link_lines(&explore(fresh.root(), query)));
     }
 
-    /// OD-B23: explore's hard filter drops a file upstream's `b635dd46`
-    /// patterns read as low-value (`specs/`), and keeps one they do not
-    /// (`lexicon.ts`, whose `icon` is no whole word), in a small project and
-    /// a query that does not mention tests.
+    /// OD-B23: explore's hard filter drops a file its low-value check reads
+    /// as a test (`specs/`, by the engine's test predicate, upstream #2557's
+    /// reading), and keeps one the check does not match (`lexicon.ts`, whose
+    /// `icon` is no whole word), in a small project and a query that does not
+    /// mention tests.
     #[test]
     fn od_b23_the_hard_filter_reads_low_value_files_as_upstream_did() {
         let body = |sep: &str| {
@@ -45407,6 +45565,95 @@ mod nix_modules {
         );
     }
 
+    /// `7f325134`'s first fixture: the declaration `options.launchd.user.agents`
+    /// and a write site that extends the option path.
+    fn launchd_option_project() -> super::support::Indexed {
+        Project::new()
+            .file(
+                "modules/launchd.nix",
+                "{ config, lib, ... }:\n{\n  options.launchd.user.agents = lib.mkOption {\n    type = lib.types.attrsOf (lib.types.submodule {});\n    default = {};\n    description = \"launchd agents\";\n  };\n}\n",
+            )
+            .file(
+                "modules/yabai.nix",
+                "{ config, lib, ... }:\n{\n  config = lib.mkIf config.services.yabai.enable {\n    launchd.user.agents.yabai = {\n      command = \"yabai\";\n      keepAlive = true;\n    };\n  };\n}\n",
+            )
+            .index()
+    }
+
+    /// The files a callers or impact text lists: the `path:line` of each
+    /// `- name (kind) - path:line` row, and each `**path:**` heading.
+    fn listed_paths(text: &str) -> Vec<String> {
+        text.lines()
+            .filter_map(|line| {
+                if line.starts_with("- ") {
+                    line.rsplit_once(" - ").map(|(_, at)| at.to_string())
+                } else {
+                    line.strip_prefix("**")
+                        .and_then(|rest| rest.strip_suffix(":**"))
+                        .map(str::to_string)
+                }
+            })
+            .collect()
+    }
+
+    /// A Nix option path names the option's declaration and write sites in
+    /// the MCP `codegraph_callers` and `codegraph_impact` (upstream
+    /// `findAllSymbols`' Nix branch), and nothing but Nix nodes; the CLI's
+    /// `callers` names the declaration among its targets.
+    #[test]
+    fn x14_an_option_path_names_its_nix_nodes_in_callers_and_impact() {
+        let project = launchd_option_project();
+        let engine = codegraph_mcp::CodeGraphEngine::open(project.root()).expect("open the engine");
+        for tool in ["codegraph_callers", "codegraph_impact"] {
+            let result = engine.execute(
+                tool,
+                &serde_json::json!({ "symbol": "launchd.user.agents" }),
+            );
+            let text = result
+                .content
+                .iter()
+                .map(|content| content.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_ne!(result.is_error, Some(true), "{tool}: {text}");
+            assert!(!text.contains("not found"), "{tool}: {text}");
+            assert!(text.contains("modules/yabai.nix"), "{tool}: {text}");
+            let paths = listed_paths(&text);
+            assert!(!paths.is_empty(), "{tool}: {text}");
+            assert!(
+                paths.iter().all(|at| at.contains(".nix")),
+                "{tool} lists only Nix nodes: {text}"
+            );
+        }
+        let output =
+            super::support::codegraph(project.root(), ["callers", "launchd.user.agents", "--json"]);
+        let answer: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("callers --json");
+        let mut targets: Vec<String> = answer["targets"]
+            .as_array()
+            .expect("a targets array")
+            .iter()
+            .map(|t| {
+                format!(
+                    "{}@{}",
+                    t["name"].as_str().unwrap_or_default(),
+                    t["filePath"].as_str().unwrap_or_default()
+                )
+            })
+            .collect();
+        targets.sort();
+        // The same nodes the MCP tools answer with: the declaration and the
+        // write site that extends the path.
+        assert_eq!(
+            targets,
+            [
+                "launchd.user.agents.yabai@modules/yabai.nix",
+                "options.launchd.user.agents@modules/launchd.nix",
+            ],
+            "{answer}"
+        );
+    }
+
     /// Upstream `nix-option-synthesizer.test.ts:77-117`: nested spellings
     /// compose, and the longest declared prefix wins.
     #[test]
@@ -46479,6 +46726,612 @@ mod explore_ranking {
             "{files:?}"
         );
     }
+
+    /// Upstream #3069: full-text search reads `(` and `)` as word separators,
+    /// so explore answers a pasted call with the function it names.
+    #[test]
+    fn pr3069_explore_answers_a_pasted_call_with_the_function_it_names() {
+        let project = Project::new()
+            .file(
+                "src/a.ts",
+                "export function entry() { mid1(); mid2(); }\nexport function leaf() { return 1; }\nfunction mid1() { return leaf(); }\nfunction mid2() { return 2; }\nexport function render(props: { title: string }) { return props.title; }\n",
+            )
+            .index();
+        let text = explore(project.root(), "render(props)");
+        assert!(!text.contains("No relevant code found"), "{text}");
+        assert!(text.contains("function render("), "{text}");
+    }
+
+    /// Upstream `explore-long-query.test.ts` (89cd08fa, #2804).
+    const LONG_QUERY_TS: &str = "export class OrderStateMachine {\n  submitOrder(): boolean { return this.transition(\"submitted\"); }\n  transition(state: string): boolean { return state.length > 0; }\n}\nexport function reconcileLedger(): void {}\nexport function zebrafinchquota(): void {}\n";
+
+    /// `n` distinct lowercase filler words that name nothing in the project
+    /// (upstream's `filler`).
+    fn filler(n: usize) -> String {
+        (0..n)
+            .map(|i| {
+                let first = char::from(b'a' + (i % 26) as u8);
+                let second = char::from(b'a' + ((i / 26) % 26) as u8);
+                format!("word{first}{second}x")
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// What explore printed beyond echoing `query` back.
+    fn explore_answer(root: &std::path::Path, query: &str) -> String {
+        explore(root, query).replace(query, "<query>")
+    }
+
+    /// Upstream #2804: a long query searches at most 64 names and 128 terms,
+    /// so a plain word after 300 others is not searched.
+    #[test]
+    fn pr2804_a_plain_word_past_the_bound_of_a_long_query_is_not_searched() {
+        let project = Project::new().file("orders.ts", LONG_QUERY_TS).index();
+        let text = explore_answer(project.root(), &format!("{} zebrafinchquota", filler(300)));
+        assert!(!text.contains("zebrafinchquota"), "{text}");
+    }
+
+    /// Upstream #2804: code-shaped words come first, so a long paste keeps
+    /// its identifiers wherever they are in it.
+    #[test]
+    fn pr2804_a_long_query_keeps_its_identifiers_wherever_they_are() {
+        let project = Project::new().file("orders.ts", LONG_QUERY_TS).index();
+        let text = explore_answer(
+            project.root(),
+            &format!("{} where does OrderStateMachine run?", filler(300)),
+        );
+        assert!(text.contains("class OrderStateMachine"), "{text}");
+    }
+
+    /// Upstream #2804: a query within the bound is searched whole.
+    #[test]
+    fn pr2804_a_query_within_the_bound_searches_every_word() {
+        let project = Project::new().file("orders.ts", LONG_QUERY_TS).index();
+        let text = explore_answer(project.root(), &format!("{} zebrafinchquota", filler(20)));
+        assert!(text.contains("function zebrafinchquota("), "{text}");
+    }
+
+    /// Upstream #2804 (guards): a typo still finds its symbol, a word nothing
+    /// holds finds nothing, and a word inside a folder name or a symbol name
+    /// still matches.
+    #[test]
+    fn pr2804_search_answers_typos_misses_and_inner_words_as_before() {
+        let project = Project::new()
+            .file(
+                "src/zorbtown/orders.ts",
+                "export class OrderStateMachine {\n  submitOrder(): boolean { return this.transition(\"submitted\"); }\n  transition(state: string): boolean { return state.length > 0; }\n}\nexport function linkSessions(ids: string[]): string[] { return ids; }\n",
+            )
+            .index();
+        let search = |query: &str| -> Vec<(String, String)> {
+            let output = codegraph(project.root(), ["search", query, "-p", ".", "--json"]);
+            assert!(output.status.success(), "search {query}: {output:?}");
+            let results: serde_json::Value =
+                serde_json::from_slice(&output.stdout).expect("search --json output");
+            results
+                .as_array()
+                .expect("an array of results")
+                .iter()
+                .map(|r| {
+                    (
+                        r["node"]["name"].as_str().unwrap_or_default().to_string(),
+                        r["node"]["filePath"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string(),
+                    )
+                })
+                .collect()
+        };
+        let has_name = |hits: &[(String, String)], name: &str| hits.iter().any(|(n, _)| n == name);
+        assert!(has_name(&search("transitoin"), "transition"));
+        assert!(has_name(&search("linksesions"), "linkSessions"));
+        assert!(search("qwzxv").is_empty());
+        assert!(
+            search("rbtow")
+                .iter()
+                .any(|(_, path)| path == "src/zorbtown/orders.ts")
+        );
+        assert!(has_name(&search("tatemach"), "OrderStateMachine"));
+    }
+
+    /// A settings table in C, TypeScript and Python.
+    fn settings_tables() -> super::support::Indexed {
+        Project::new()
+            .file(
+                "config.c",
+                "struct settings_table { int rows; };\nint load_settings_table(struct settings_table *table) { return table->rows; }\n",
+            )
+            .file(
+                "src/config.ts",
+                "export interface SettingsTable { rows: number }\nexport function loadSettingsTable(table: SettingsTable): number { return table.rows; }\n",
+            )
+            .file(
+                "config.py",
+                "class SettingsTable:\n    rows = 0\n\ndef load_settings_table(table):\n    return table.rows\n",
+            )
+            .index()
+    }
+
+    /// The files of the entry points `codegraph context` finds for `task`.
+    fn context_entry_files(root: &std::path::Path, task: &str) -> Vec<String> {
+        let output = codegraph(root, ["context", task, "-p", ".", "--format", "json"]);
+        assert!(output.status.success(), "context {task}: {output:?}");
+        let context: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("context --format json output");
+        context["entryPoints"]
+            .as_array()
+            .expect("an array of entry points")
+            .iter()
+            .map(|node| node["filePath"].as_str().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    /// A filter's value is no cut-off one-letter piece: explore and context
+    /// keep `lang:c`, `path:x` and `name:x` as filters.
+    #[test]
+    fn explore_and_context_keep_a_filter_of_one_letter() {
+        let project = settings_tables();
+        assert_eq!(sourced(&explore(project.root(), "settings table")).len(), 3);
+        for query in [
+            "lang:c settings table",
+            "language:c settings table",
+            "lang:C settings table",
+        ] {
+            assert_eq!(
+                sourced(&explore(project.root(), query)),
+                ["config.c"],
+                "{query}"
+            );
+            let files = context_entry_files(project.root(), query);
+            assert!(
+                !files.is_empty() && files.iter().all(|file| file == "config.c"),
+                "{query}: {files:?}"
+            );
+        }
+        for query in [
+            "path:x settings table",
+            "name:x kind:function settings table",
+        ] {
+            let text = explore(project.root(), query);
+            assert!(sourced(&text).is_empty(), "{query}: {text}");
+            let files = context_entry_files(project.root(), query);
+            assert!(files.is_empty(), "{query}: {files:?}");
+        }
+    }
+
+    /// A filter after a paste past the bounds still filters.
+    #[test]
+    fn a_filter_after_a_long_paste_still_filters() {
+        let project = settings_tables();
+        let query = format!("settings table {} path:src/", filler(300));
+        assert_eq!(sourced(&explore(project.root(), &query)), ["src/config.ts"]);
+        let files = context_entry_files(project.root(), &query);
+        assert!(
+            !files.is_empty() && files.iter().all(|file| file == "src/config.ts"),
+            "{files:?}"
+        );
+    }
+
+    /// The names of the entry points `codegraph context` finds for `task`,
+    /// in order.
+    fn context_entry_names(root: &std::path::Path, task: &str) -> Vec<String> {
+        let output = codegraph(root, ["context", task, "-p", ".", "--format", "json"]);
+        let context: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("context --format json output");
+        context["entryPoints"]
+            .as_array()
+            .expect("an array of entry points")
+            .iter()
+            .map(|node| node["name"].as_str().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    /// The filters after a word holding a `"` still filter, though the search
+    /// drops the operator words `AND`, `OR` and `NOT` in it; and a `lang:`
+    /// word that names no language stays text.
+    #[test]
+    fn a_quoted_word_holding_an_operator_keeps_the_filters_after_it() {
+        let project = settings_tables();
+        for (query, files) in [
+            (
+                "{\"and\":[1,2]} path:src/ settings table",
+                &["src/config.ts"][..],
+            ),
+            ("{\"or\":1} lang:c settings table", &["config.c"][..]),
+            ("settings table {\"not\":0} lang:c", &["config.c"][..]),
+            (
+                "settings table lang:python.x",
+                &["config.c", "config.py", "src/config.ts"][..],
+            ),
+        ] {
+            assert_eq!(sourced(&explore(project.root(), query)), files, "{query}");
+        }
+        let output = codegraph(
+            project.root(),
+            [
+                "prompt-hook",
+                "--path",
+                ".",
+                "where is settings_table loaded {\"or\":1} lang:c",
+            ],
+        );
+        let text = String::from_utf8(output.stdout).expect("prompt-hook prints UTF-8");
+        assert_eq!(sourced(&text), ["config.c"], "{text}");
+    }
+
+    /// The files `codegraph search` finds for `query`, sorted, once each.
+    fn search_files(root: &std::path::Path, query: &str) -> Vec<String> {
+        let output = codegraph(root, ["search", query, "-p", ".", "--json"]);
+        assert!(output.status.success(), "search {query}: {output:?}");
+        let results: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("search --json output");
+        let mut files: Vec<String> = results
+            .as_array()
+            .expect("an array of results")
+            .iter()
+            .map(|r| {
+                r["node"]["filePath"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect();
+        files.sort();
+        files.dedup();
+        files
+    }
+
+    /// `lang:` narrows the definers a word of several segments that names no
+    /// symbol seeds (`loadSettings`, `load(settings)`, `settings*table`), so
+    /// search, and the entry points of explore and context, keep to that
+    /// language's file. Explore also renders the definitions a camelCase
+    /// word names, which no filter narrows: `loadSettings` adds
+    /// `loadSettingsTable` under `lang:c` as under `path:config.c`.
+    #[test]
+    fn a_language_filter_narrows_the_definers_a_multi_segment_word_seeds() {
+        let project = settings_tables();
+        let all = ["config.c", "config.py", "src/config.ts"];
+        assert_eq!(search_files(project.root(), "loadSettings"), all);
+        let explored = |query: &str| {
+            let mut files = sourced(&explore(project.root(), query));
+            files.sort();
+            files
+        };
+        assert_eq!(explored("loadSettings"), all);
+        assert_eq!(
+            explored("loadSettings path:config.c"),
+            ["config.c", "src/config.ts"]
+        );
+        let mut wrong = Vec::new();
+        for (query, file, rendered) in [
+            (
+                "loadSettings lang:c",
+                "config.c",
+                &["config.c", "src/config.ts"][..],
+            ),
+            (
+                "how does loadSettings work lang:python",
+                "config.py",
+                &["config.py", "src/config.ts"][..],
+            ),
+            ("load(settings) table lang:c", "config.c", &["config.c"][..]),
+            ("settings*table lang:c", "config.c", &["config.c"][..]),
+            (
+                "loadSettings lang:typescript",
+                "src/config.ts",
+                &["src/config.ts"][..],
+            ),
+        ] {
+            let files = search_files(project.root(), query);
+            if files != [file] {
+                wrong.push(format!("search {query}: {files:?}"));
+            }
+            let files = explored(query);
+            if files != rendered {
+                wrong.push(format!("explore {query}: {files:?}"));
+            }
+            let files = context_entry_files(project.root(), query);
+            if files.is_empty() || files.iter().any(|f| f != file) {
+                wrong.push(format!("context {query}: {files:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A long log whose quoted messages hold `path:` words is no `path:`
+    /// filter past the bounds either.
+    #[test]
+    fn a_long_log_quoting_a_path_word_is_not_filtered_by_it() {
+        let project = settings_tables();
+        let lines = (0..30)
+            .map(|i| {
+                format!(
+                    "2026-12-10T10:00:{i:02}.{:03}Z INFO \"request served path:/api/v1/item{i} in {}ms\"",
+                    i * 7 % 1000,
+                    10 + i
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let log = format!("why is the settings table slow? log:\n{lines}");
+        assert_eq!(
+            sourced(&explore(project.root(), &log)),
+            ["config.c", "config.py", "src/config.ts"]
+        );
+        assert_eq!(
+            context_entry_files(project.root(), &log),
+            ["config.c", "config.py", "src/config.ts"]
+        );
+    }
+
+    /// A dotted name keeps its part of one letter: `Point.x` finds the
+    /// method `x` and `i18n.t` the function `t`.
+    #[test]
+    fn a_dotted_name_keeps_its_part_of_one_letter() {
+        let mut point =
+            "export class Point {\n  x(): number { return 1; }\n  y(): number { return 2; }\n}\n"
+                .to_string();
+        for name in [
+            "Cloud", "Set", "Map", "List", "Pair", "Grid", "Path", "Shape", "Style", "View",
+        ] {
+            point.push_str(&format!(
+                "export class Point{name} {{\n  size(): number {{ return 0; }}\n}}\n"
+            ));
+        }
+        let points = Project::new().file("src/point.ts", &point).index();
+        for (task, names) in [
+            ("Point.x", &["x", "PointMap", "PointSet"][..]),
+            (
+                "where is Point.x defined",
+                &["x", "PointMap", "PointSet"][..],
+            ),
+            ("a.b.c Point", &["Point", "x", "y"][..]),
+        ] {
+            assert_eq!(context_entry_names(points.root(), task), names, "{task}");
+        }
+        let i18n = Project::new()
+            .file(
+                "src/i18n.ts",
+                "export const i18n = {\n  t(key: string): string { return key; },\n};\nexport function i18nInit(): void { i18n.t(\"init\"); }\nexport function i18nLoad(): void { i18n.t(\"load\"); }\n",
+            )
+            .index();
+        for task in ["i18n.t", "where is i18n.t defined"] {
+            assert_eq!(context_entry_names(i18n.root(), task), ["t"], "{task}");
+        }
+    }
+
+    /// The numbers of a compact JSON paste of `points` points:
+    /// `[{"x":10.0,"y":10.0},…]`.
+    fn point_numbers(points: usize) -> Vec<(usize, usize, usize, usize)> {
+        (0..points)
+            .map(|i| (10 + i * 37 % 170, i % 10, 10 + i * 53 % 80, (i * 7) % 10))
+            .collect()
+    }
+
+    /// The files the prompt hook rendered source for, answering `prompt`.
+    fn prompt_hook_sourced(root: &std::path::Path, prompt: &str) -> Vec<String> {
+        let output = codegraph(root, ["prompt-hook", "--path", ".", prompt]);
+        sourced(&String::from_utf8(output.stdout).expect("prompt-hook prints UTF-8"))
+    }
+
+    /// The numbers of a pasted list of points are no terms explore searches:
+    /// a question and the paste after it find what the question names, not
+    /// the functions whose docs hold the same numbers.
+    #[test]
+    fn a_pasted_list_of_points_is_searched_by_the_question_before_it() {
+        let docs = point_numbers(31)
+            .into_iter()
+            .enumerate()
+            .map(|(i, (a, b, c, d))| {
+                format!(
+                    "/** Snaps to {a}.{b} and {c}.{d}. */\nexport function snap{i}(v: number): number {{ return v; }}\n"
+                )
+            })
+            .collect::<String>();
+        let project = Project::new()
+            .file(
+                "src/types.ts",
+                "export interface Point { x: number; y: number }\nexport function readPoints(text: string): Point[] { return JSON.parse(text) as Point[]; }\n",
+            )
+            .file("src/geometry.ts", &docs)
+            .index();
+        for points in [31, 63] {
+            let paste = point_numbers(points)
+                .into_iter()
+                .map(|(a, b, c, d)| format!("{{\"x\":{a}.{b},\"y\":{c}.{d}}}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let question = format!("where is the Point type declared [{paste}]");
+            assert_eq!(
+                sourced(&explore(project.root(), &question)),
+                ["src/types.ts"],
+                "{points} points"
+            );
+            assert_eq!(
+                prompt_hook_sourced(project.root(), &question),
+                ["src/types.ts"],
+                "{points} points"
+            );
+            assert_eq!(
+                context_entry_names(project.root(), &question),
+                ["Point", "readPoints"],
+                "{points} points"
+            );
+        }
+    }
+
+    /// The `ve` of `should've` is no term explore searches: the question
+    /// finds `Debug.assert`, not the functions whose names start with `ve`.
+    #[test]
+    fn a_contraction_end_is_no_prefix_explore_searches() {
+        let mut project = Project::new().file(
+            "src/debug.ts",
+            "export namespace Debug {\n  /** Throws when the expression should have been true but is not. */\n  export function assert(expression: unknown, message?: string): asserts expression {\n    if (!expression) fail(message);\n  }\n  export function assertEqual<T>(a: T, b: T): void { assert(a === b); }\n  export function assertIsDefined<T>(value: T): void { assert(value !== undefined); }\n  export function fail(message?: string): never { throw new Error(message); }\n}\n",
+        );
+        for name in ["vector", "velocity", "vendor", "version"] {
+            project = project.file(
+                &format!("src/{name}.ts"),
+                &format!("export function {name}(): number {{ return 0; }}\n"),
+            );
+        }
+        let project = project.index();
+        let question = "Debug.assert \"should've been\" checked";
+        assert_eq!(
+            sourced(&explore(project.root(), question)),
+            ["src/debug.ts"]
+        );
+        assert_eq!(
+            prompt_hook_sourced(project.root(), question),
+            ["src/debug.ts"]
+        );
+    }
+
+    /// The entry points of `codegraph context` for `task`, as
+    /// `file:name`.
+    fn context_entries(root: &std::path::Path, task: &str) -> Vec<String> {
+        context_entry_files(root, task)
+            .into_iter()
+            .zip(context_entry_names(root, task))
+            .map(|(file, name)| format!("{file}:{name}"))
+            .collect()
+    }
+
+    /// A word of pieces alone (`12:5`, `x:1`, `I'd`) leaves no syntax
+    /// character behind beside a name: the query finds what the name alone
+    /// finds, its definitions first, not the longer names that hold it.
+    #[test]
+    fn a_word_of_pieces_alone_beside_a_name_finds_what_the_name_finds() {
+        let mut project = Project::new()
+            .file(
+                "src/parser.ts",
+                "/** Parses a source file. */\nexport function createSourceFile(fileName: string, text: string): SourceFile {\n  return { fileName, text };\n}\nexport interface SourceFile { fileName: string; text: string }\n",
+            )
+            .file(
+                "src/factory.ts",
+                "export const factory = {\n  createSourceFile(statements: string[]): string { return statements.join(\"\\n\"); },\n};\n",
+            )
+            .file(
+                "src/types.ts",
+                "export interface NodeFactory {\n  createSourceFile(statements: string[]): string;\n}\n",
+            )
+            .file(
+                "src/range.ts",
+                "/** A text range. */\nexport class Range { constructor(public pos: number, public end: number) {} }\n",
+            )
+            .file(
+                "src/ranges.ts",
+                "/** All ranges of a marker. */\nexport function ranges(): number[] { return []; }\n/** Ranges by text. */\nexport function rangesByText(): Map<string, number[]> { return new Map(); }\n/** Whether a range has no errors. */\nexport function rangeHasNoErrors(): boolean { return true; }\n",
+            );
+        for (file, suffix, doc) in [
+            ("sourcemaps", "Like", "like object for a source map"),
+            ("helpers", "WithText", "with text for a test"),
+            (
+                "harness",
+                "AndAssertInvariants",
+                "and asserts its invariants",
+            ),
+            (
+                "sfFromJson",
+                "FromJson",
+                "from JSON for the source file host",
+            ),
+            ("sfMap", "Map", "map for the source file host"),
+            ("sfCache", "Cache", "cache for the source file host"),
+            ("sfHost", "Host", "host for the source file host"),
+            ("sfOptions", "Options", "options for the source file host"),
+        ] {
+            project = project.file(
+                &format!("src/{file}.ts"),
+                &format!(
+                    "/** Creates a source file {doc}. */\nexport function createSourceFile{suffix}(text: string): string {{ return text; }}\n"
+                ),
+            );
+        }
+        let project = project.index();
+        let mut wrong = Vec::new();
+        for (query, alone, name) in [
+            (
+                "createSourceFile 12:5",
+                "createSourceFile",
+                "createSourceFile",
+            ),
+            (
+                "10:30 createSourceFile",
+                "createSourceFile",
+                "createSourceFile",
+            ),
+            (
+                "127.0.0.1:8080 createSourceFile path:src/",
+                "createSourceFile path:src/",
+                "createSourceFile",
+            ),
+            (
+                "I'd createSourceFile",
+                "createSourceFile",
+                "createSourceFile",
+            ),
+            ("Range 1.5:2.5", "Range", "Range"),
+            ("x:1 Range", "Range", "Range"),
+            ("Range a'b", "Range", "Range"),
+        ] {
+            let named = |entries: Vec<String>| -> Vec<String> {
+                let mut entries: Vec<String> = entries
+                    .into_iter()
+                    .filter(|entry| entry.rsplit(':').next() == Some(name))
+                    .collect();
+                entries.sort();
+                entries
+            };
+            let expected = named(context_entries(project.root(), alone));
+            assert!(!expected.is_empty(), "{alone}");
+            let found = named(context_entries(project.root(), query));
+            if found != expected {
+                wrong.push(format!("context {query:?}: {found:?}, not {expected:?}"));
+            }
+            let files = sourced(&explore(project.root(), query));
+            let expected = sourced(&explore(project.root(), alone));
+            if files != expected {
+                wrong.push(format!("explore {query:?}: {files:?}, not {expected:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Upstream #2655 (`tools.ts` v1.6.4 4995-5009): the struct a Go type
+    /// alias names is structure, not a hop of the question's flow (the
+    /// synthesis corpus's `type Alias = MemStore`). Asked about the alias,
+    /// the code that builds one ranks ahead of the struct: the two files
+    /// carry the same graph mass, and only the code is one edge from the
+    /// entry point.
+    #[test]
+    fn pr2655_the_struct_a_go_alias_names_ranks_after_the_code_using_it() {
+        let project = Project::new()
+            .file("go.mod", "module example.com/books\n\ngo 1.22\n")
+            .file(
+                "books/ledger.go",
+                "package books\n\ntype Ledger struct {\n\tentries []int\n}\n",
+            )
+            .file("books/draft.go", "package books\n\ntype Draft = Ledger\n")
+            .file(
+                "books/tally.go",
+                "package books\n\nfunc Tally() int {\n\treturn len(Draft{}.entries)\n}\n",
+            )
+            .index();
+        let text = explore(project.root(), "Draft");
+        let files = sourced(&text);
+        let at = |file: &str| {
+            files
+                .iter()
+                .position(|f| f == file)
+                .unwrap_or_else(|| panic!("{file} is in the answer: {files:?}\n{text}"))
+        };
+        assert_eq!(at("books/draft.go"), 0, "{files:?}");
+        assert!(
+            at("books/tally.go") < at("books/ledger.go"),
+            "the alias's struct outranks the code using the alias: {files:?}\n{text}"
+        );
+    }
 }
 
 mod explore_spine {
@@ -46490,15 +47343,18 @@ mod explore_spine {
     //! on upstream's `shrinkCluster` member rule (KNOWN_DIFFS). The fixture
     //! tree `tests/fixtures/explore_tail_render_ts/` is upstream's
     //! `__tests__/fixtures/tail-render-ts` without its README, byte for byte.
+    //! `explore-queried-oversize-symbol` (#2486) is ported from upstream at
+    //! `461a5d87`, its fixtures written out the same way.
     //! Upstream reads
     //! its CG-4 diagnostic sidecar for a file's render mode and clipping; Rust
     //! has none, so these read the section itself: a clustered section is one
     //! that sends fewer lines than the file has, a clipped one ends with the
     //! `... (gap) ...` marker.
     use std::collections::BTreeSet;
+    use std::ffi::OsStr;
     use std::path::Path;
 
-    use super::support::{Indexed, Project, codegraph};
+    use super::support::{Indexed, Project, codegraph, codegraph_env};
 
     /// The hard ceiling of the response (upstream `hardCeiling`).
     const HARD_CEILING: usize = 25_000;
@@ -47297,6 +48153,526 @@ mod explore_spine {
             Vec::<String>::new(),
             "{text}"
         );
+    }
+
+    // --- explore-queried-oversize-symbol (#2486) ---------------------------
+    //
+    // A symbol the query asks for renders even when it is too long for its
+    // file's share of the answer, and the block says where a window cut it.
+    // Upstream's cases at `461a5d87`, one test each, on its three fixtures.
+
+    const STATEMENTS: usize = 200;
+    const BUILD_REPORT_DEF: &str = "def build_report(output_path: str = 'reports/report.pdf'):";
+    /// Upstream's inline cap for one response.
+    const INLINE_CAP: usize = 25_000;
+
+    /// The issue's own reproducer, line for line: one 200-statement function
+    /// and, after it, the one line that calls it.
+    fn report_source() -> String {
+        let mut lines = vec![
+            "\"\"\"Generate the phase-1 validation report as PDF.\"\"\"".to_string(),
+            "from reportlab.platypus import SimpleDocTemplate".to_string(),
+            String::new(),
+            String::new(),
+            BUILD_REPORT_DEF.to_string(),
+            "    \"\"\"Build the phase-1 validation report as a PDF.\"\"\"".to_string(),
+            "    doc = SimpleDocTemplate(output_path)".to_string(),
+            "    story = []".to_string(),
+        ];
+        lines.extend((0..STATEMENTS).map(|i| {
+            format!("    story.append(Paragraph(f'section {i} of the report', styles['BodyText']))")
+        }));
+        lines.extend(
+            [
+                "    doc.build(story)",
+                "    return output_path",
+                "",
+                "",
+                "if __name__ == '__main__':",
+                "    path = build_report()",
+                "    print(path)",
+                "",
+            ]
+            .map(String::from),
+        );
+        lines.join("\n")
+    }
+
+    /// The long function, then a 27-line function the search matches only
+    /// through its docstring: not a fragment, so only rank decides which of
+    /// the two the cluster keeps.
+    fn publish_source() -> String {
+        let mut lines = vec![
+            "\"\"\"Report generation.\"\"\"".to_string(),
+            String::new(),
+            String::new(),
+            BUILD_REPORT_DEF.to_string(),
+            "    \"\"\"Build the phase-1 validation report as a PDF.\"\"\"".to_string(),
+            "    story = []".to_string(),
+        ];
+        lines.extend((0..260).map(|i| {
+            format!(
+                "    story.append(Paragraph(f'section {i} of the report body', styles['BodyText']))"
+            )
+        }));
+        lines.extend(
+            [
+                "    return output_path",
+                "",
+                "",
+                "def publish():",
+                "    \"\"\"Run build_report and copy the result where readers find it.\"\"\"",
+                "    target = build_report()",
+            ]
+            .map(String::from),
+        );
+        lines.extend(
+            (0..24).map(|i| {
+                format!("    print('publishing step {i} of the release checklist', target)")
+            }),
+        );
+        lines.extend(["    return target", ""].map(String::from));
+        lines.join("\n")
+    }
+
+    /// A constant the query can name, right above a long function that has
+    /// nothing to do with it.
+    fn limits_source() -> String {
+        let mut lines = vec![
+            "\"\"\"Limits for the report.\"\"\"".to_string(),
+            String::new(),
+            "MAX_SECTIONS = 5".to_string(),
+            String::new(),
+            "def render_everything(doc):".to_string(),
+        ];
+        lines.extend((0..STATEMENTS).map(|i| {
+            format!(
+                "    doc.write(f'unrelated statement number {i} of the long neighbour function')"
+            )
+        }));
+        lines.extend(["    return doc", ""].map(String::from));
+        lines.join("\n")
+    }
+
+    fn report_project() -> Indexed {
+        Project::new()
+            .file("report_gen.py", &report_source())
+            .index()
+    }
+
+    /// The `<n>\t<line>` form explore renders a source line in.
+    fn rendered_at(n: usize, line: &str) -> String {
+        format!("{n}\t{line}")
+    }
+
+    /// The `(from, to, follow-up query)` of the first cut note for `name` in
+    /// `text`: `… lines X-Y of `name` elided — codegraph_explore `F` returns
+    /// them`.
+    fn cut_note(text: &str, name: &str) -> Option<(usize, usize, String)> {
+        let head = "… lines ";
+        let mut rest = text;
+        while let Some(at) = rest.find(head) {
+            let after = &rest[at + head.len()..];
+            rest = after;
+            let Some((range, tail)) = after.split_once(' ') else {
+                continue;
+            };
+            let Some((from, to)) = range.split_once('-') else {
+                continue;
+            };
+            let (Ok(from), Ok(to)) = (from.parse::<usize>(), to.parse::<usize>()) else {
+                continue;
+            };
+            let Some(tail) =
+                tail.strip_prefix(&format!("of `{name}` elided — codegraph_explore `"))
+            else {
+                continue;
+            };
+            let Some((query, tail)) = tail.split_once('`') else {
+                continue;
+            };
+            if !tail.starts_with(" returns them") {
+                continue;
+            }
+            return Some((from, to, query.to_string()));
+        }
+        None
+    }
+
+    #[test]
+    fn oversize_queried_fixture_shape() {
+        let project = report_project();
+        assert_eq!(
+            span_of(&project, "report_gen.py", "build_report"),
+            (5, STATEMENTS as i64 + 10)
+        );
+        assert!(report_source().len() > 13_000);
+        // The search matches the variable through its signature,
+        // `= build_report()`.
+        let (start, end) = span_of(&project, "report_gen.py", "path");
+        assert_eq!(start, end);
+        assert!(start - (STATEMENTS as i64 + 10) < 7);
+    }
+
+    #[test]
+    fn oversize_queried_renders_the_definition_and_its_head_not_the_tail() {
+        let project = report_project();
+        let text = explore(project.root(), "build_report");
+        assert!(text.contains(&rendered_at(5, BUILD_REPORT_DEF)), "{text}");
+        assert!(text.contains("section 0 of the report'"), "{text}");
+        assert!(text.len() <= 19_500, "{} chars", text.len());
+    }
+
+    #[test]
+    fn oversize_queried_says_where_the_body_was_cut_and_how_to_get_the_rest() {
+        let project = report_project();
+        let text = explore(project.root(), "build_report");
+        let tail = &text[text.len().saturating_sub(1500)..];
+        let (from, to, follow_up) =
+            cut_note(&text, "build_report").unwrap_or_else(|| panic!("no cut note in:\n{tail}"));
+        assert_eq!(to, STATEMENTS + 10, "{tail}");
+        assert_eq!(follow_up, format!("report_gen.py:{from}-{to}"), "{tail}");
+        // The note sits right after the last line shown.
+        assert!(text.contains(&format!("{}\t", from - 1)), "{tail}");
+        assert!(!text.contains(&format!("\n{from}\t")), "{tail}");
+        assert!(text.len() <= INLINE_CAP, "{} chars", text.len());
+        let rest = explore(project.root(), &follow_up);
+        assert!(
+            rest.contains(&rendered_at(
+                from,
+                &format!(
+                    "    story.append(Paragraph(f'section {} of the report', styles['BodyText']))",
+                    from - 9
+                )
+            )),
+            "{rest}"
+        );
+        assert!(
+            rest.contains(&rendered_at(STATEMENTS + 10, "    return output_path")),
+            "{rest}"
+        );
+    }
+
+    /// Upstream asserts `codegraph_node` goes unnamed because its default
+    /// surface does not list it. Rust's does (explore, node, search,
+    /// callers), so the same promise reads: every tool the answer names is
+    /// one the default surface lists.
+    #[test]
+    fn oversize_queried_names_no_follow_up_tool_the_default_surface_does_not_list() {
+        let project = report_project();
+        let text = explore(project.root(), "build_report");
+        assert!(
+            text.contains("Some file sections were trimmed for size"),
+            "{text}"
+        );
+        let listed = ["explore", "node", "search", "callers"];
+        let mut rest = text.as_str();
+        while let Some(at) = rest.find("codegraph_") {
+            let name: String = rest[at + "codegraph_".len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_lowercase() || *c == '_')
+                .collect();
+            assert!(
+                listed.contains(&name.as_str()),
+                "names `codegraph_{name}`, not on the default surface\n{text}"
+            );
+            rest = &rest[at + 1..];
+        }
+    }
+
+    #[test]
+    fn oversize_queried_a_file_asked_for_by_path_renders_from_its_first_definition() {
+        let project = report_project();
+        let text = explore(project.root(), "report_gen.py");
+        assert!(text.contains(&rendered_at(5, BUILD_REPORT_DEF)), "{text}");
+        assert!(text.contains("section 0 of the report'"), "{text}");
+        assert!(
+            text.contains("of `build_report` elided — codegraph_explore `report_gen.py:"),
+            "{}",
+            &text[text.len().saturating_sub(1500)..]
+        );
+        assert!(text.len() <= 19_500, "{} chars", text.len());
+    }
+
+    #[test]
+    fn oversize_queried_a_query_naming_the_one_liner_too_still_renders_the_function() {
+        let project = report_project();
+        let text = explore(project.root(), "build_report path");
+        assert!(text.contains(&rendered_at(5, BUILD_REPORT_DEF)), "{text}");
+        assert!(text.contains("section 0 of the report'"), "{text}");
+    }
+
+    #[test]
+    fn oversize_queried_still_names_codegraph_node_when_the_tool_is_served() {
+        let project = report_project();
+        let output = codegraph_env(
+            project.root(),
+            ["explore", "build_report", "-p", "."],
+            &[("CODEGRAPH_MCP_TOOLS", OsStr::new("explore,node"))],
+        );
+        let text = String::from_utf8(output.stdout).expect("explore prints UTF-8");
+        assert!(text.contains("(or `codegraph_node`)"), "{text}");
+    }
+
+    #[test]
+    fn oversize_queried_a_named_name_outranks_a_search_hit_of_the_same_importance() {
+        let project = Project::new()
+            .file("report_gen.py", &publish_source())
+            .index();
+        let text = explore(project.root(), "build_report");
+        assert!(text.contains(&rendered_at(4, BUILD_REPORT_DEF)), "{text}");
+        assert!(text.contains("section 0 of the report body'"), "{text}");
+        assert!(
+            text.contains("of `build_report` elided — codegraph_explore `report_gen.py:"),
+            "{}",
+            &text[text.len().saturating_sub(1500)..]
+        );
+    }
+
+    #[test]
+    fn oversize_queried_a_one_line_constant_renders_without_the_long_function_beside_it() {
+        let project = Project::new().file("limits.py", &limits_source()).index();
+        let text = explore(project.root(), "MAX_SECTIONS");
+        assert!(text.contains(&rendered_at(3, "MAX_SECTIONS = 5")), "{text}");
+        assert!(!text.contains("unrelated statement number 100"), "{text}");
+    }
+
+    /// explore splits a query on whitespace, so a path holding a space is
+    /// never one token of it: the window that cuts such a file's body names
+    /// no query, and its bare gap marker still says lines were left out.
+    #[test]
+    fn oversize_queried_a_path_holding_a_space_names_no_query_that_cannot_reach_it() {
+        let project = Project::new()
+            .file("my dir/report gen.py", &report_source())
+            .index();
+        let text = explore(project.root(), "build_report");
+        let tail = &text[text.len().saturating_sub(1500)..];
+        assert!(text.contains(&rendered_at(5, BUILD_REPORT_DEF)), "{text}");
+        assert!(text.contains("section 0 of the report'"), "{text}");
+        assert_eq!(cut_note(&text, "build_report"), None, "{tail}");
+        assert!(!text.contains("codegraph_explore `my dir/"), "{tail}");
+        assert!(text.contains("\n... (gap) ..."), "{tail}");
+        // Why: the line range such a note would name returns none of them.
+        let rest = explore(project.root(), "my dir/report gen.py:156-210");
+        assert!(!rest.contains("section 191 of the report'"), "{rest}");
+    }
+
+    /// [`report_source`] with the function named `name` and each statement
+    /// naming `tag`.
+    #[cfg(target_os = "linux")]
+    fn report_source_named(name: &str, tag: &str) -> String {
+        report_source()
+            .replace("build_report", name)
+            .replace("of the report'", &format!("of the {tag}'"))
+    }
+
+    /// Line `n` of [`report_source`] with each statement naming `tag`, a
+    /// statement line.
+    #[cfg(unix)]
+    fn report_statement_at(n: usize, tag: &str) -> String {
+        rendered_at(
+            n,
+            &format!(
+                "    story.append(Paragraph(f'section {} of the {tag}', styles['BodyText']))",
+                n - 9
+            ),
+        )
+    }
+
+    /// explore reads a path by its lower-case spelling, and of two paths
+    /// spelled the same but for case the later one answers it, so the
+    /// earlier one's line range returns the other file. Its cut window names
+    /// no query, only the gap; the later one's note returns its own lines.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn oversize_queried_a_path_differing_only_in_case_names_no_query_that_returns_the_other_file() {
+        let project = Project::new()
+            .file(
+                "src/Report.py",
+                &report_source_named("build_report_upper", "upper report"),
+            )
+            .file(
+                "src/report.py",
+                &report_source_named("build_report_lower", "lower report"),
+            )
+            .index();
+        let upper = explore(project.root(), "build_report_upper");
+        let tail = &upper[upper.len().saturating_sub(1500)..];
+        assert!(upper.contains("section 0 of the upper report'"), "{upper}");
+        assert_eq!(cut_note(&upper, "build_report_upper"), None, "{tail}");
+        assert!(
+            !upper.contains("codegraph_explore `src/Report.py"),
+            "{tail}"
+        );
+        assert!(upper.contains("\n... (gap) ..."), "{tail}");
+        // Why: a line range of `src/Report.py` returns `src/report.py`'s.
+        let other = explore(project.root(), "src/Report.py:150-210");
+        assert!(
+            other.contains(&report_statement_at(150, "lower report")),
+            "{other}"
+        );
+        assert!(!other.contains("of the upper report'"), "{other}");
+
+        let lower = explore(project.root(), "build_report_lower");
+        let tail = &lower[lower.len().saturating_sub(1500)..];
+        let (from, to, follow_up) = cut_note(&lower, "build_report_lower")
+            .unwrap_or_else(|| panic!("no cut note in:\n{tail}"));
+        assert_eq!(follow_up, format!("src/report.py:{from}-{to}"), "{tail}");
+        let rest = explore(project.root(), &follow_up);
+        assert!(
+            rest.contains(&report_statement_at(from, "lower report")),
+            "{rest}"
+        );
+    }
+
+    /// A 300-statement function in `language`'s syntax, `build_report` at
+    /// line 1 or 3; each statement line is long, so the body overruns a
+    /// one-file project's share.
+    fn long_report_source(language: &str) -> String {
+        let statement =
+            "section {i} of the report, with enough words to make this line long enough";
+        let (head, line, close): (&[&str], fn(&str) -> String, &str) = match language {
+            "c" => (
+                &["#include <stdio.h>", "", "void build_report(FILE *out) {"],
+                |text| format!("    fprintf(out, \"{text}\");"),
+                "}",
+            ),
+            _ => (
+                &["build_report <- function(out) {"],
+                |text| format!("  cat(out, \"{text}\")"),
+                "}",
+            ),
+        };
+        let mut lines: Vec<String> = head.iter().map(|l| (*l).to_string()).collect();
+        lines.extend((0..300).map(|i| line(&statement.replace("{i}", &i.to_string()))));
+        lines.extend([close.to_string(), String::new()]);
+        lines.join("\n")
+    }
+
+    /// explore reads no word under four characters as a path, so a query
+    /// never names a three-character file at the project root: the window
+    /// cut into its body names no query, only the gap.
+    #[test]
+    fn oversize_queried_a_root_path_too_short_to_name_gets_only_the_gap_marker() {
+        for (file, language) in [("a.c", "c"), ("a.r", "r")] {
+            let project = Project::new()
+                .file(file, &long_report_source(language))
+                .index();
+            let text = explore(project.root(), "build_report");
+            let tail = &text[text.len().saturating_sub(1500)..];
+            assert!(text.contains("section 0 of the report,"), "{file}: {text}");
+            assert_eq!(cut_note(&text, "build_report"), None, "{file}: {tail}");
+            assert!(text.contains("\n... (gap) ..."), "{file}: {tail}");
+            // Why: such a line range finds nothing.
+            let rest = explore(project.root(), &format!("{file}:150-200"));
+            assert!(rest.starts_with("No relevant code found"), "{file}: {rest}");
+        }
+    }
+
+    /// [`report_source`]'s shape, shorter at the head: `name` at line 4.
+    fn quoted_report_source(name: &str, tag: &str) -> String {
+        let mut lines = vec![
+            "\"\"\"Generate the report.\"\"\"".to_string(),
+            String::new(),
+            String::new(),
+            format!("def {name}(output_path: str = 'reports/report.pdf'):"),
+            "    \"\"\"Build it.\"\"\"".to_string(),
+            "    story = []".to_string(),
+        ];
+        lines.extend((0..STATEMENTS).map(|i| {
+            format!("    story.append(Paragraph(f'section {i} of the {tag}', styles['BodyText']))")
+        }));
+        lines.extend(["    return output_path", ""].map(String::from));
+        lines.join("\n")
+    }
+
+    /// Line `n` of [`quoted_report_source`] for `quoted report`, a statement
+    /// line.
+    fn quoted_statement_at(n: usize) -> String {
+        rendered_at(
+            n,
+            &format!(
+                "    story.append(Paragraph(f'section {} of the quoted report', styles['BodyText']))",
+                n - 7
+            ),
+        )
+    }
+
+    /// explore strips a quote that opens a query word before it reads the
+    /// path, so `'quoted/report.py` reads as `report.py` and pins every file
+    /// of that name. With another `report.py` beside it, a line range of it
+    /// anchors no lines and its cut window names no query; on its own, the
+    /// note returns the lines.
+    #[test]
+    fn oversize_queried_a_path_whose_opening_quote_a_query_strips_names_a_query_only_when_it_reads_back()
+     {
+        let shared = Project::new()
+            .file(
+                "'quoted/report.py",
+                &quoted_report_source("build_report_q", "quoted report"),
+            )
+            .file(
+                "other/report.py",
+                &quoted_report_source("build_report_o", "other report"),
+            )
+            .index();
+        let text = explore(shared.root(), "build_report_q");
+        let tail = &text[text.len().saturating_sub(1500)..];
+        assert!(text.contains("section 0 of the quoted report'"), "{text}");
+        assert_eq!(cut_note(&text, "build_report_q"), None, "{tail}");
+        assert!(!text.contains("codegraph_explore `'quoted/"), "{tail}");
+        assert!(text.contains("\n... (gap) ..."), "{tail}");
+        // Why: the range pins both files and shows none of its lines.
+        let rest = explore(shared.root(), "'quoted/report.py:150-200");
+        assert!(rest.contains("#### other/report.py — "), "{rest}");
+        assert!(!rest.contains(&quoted_statement_at(150)), "{rest}");
+
+        let alone = Project::new()
+            .file(
+                "'quoted/report.py",
+                &quoted_report_source("build_report_q", "quoted report"),
+            )
+            .index();
+        let text = explore(alone.root(), "build_report_q");
+        let tail = &text[text.len().saturating_sub(1500)..];
+        let (from, to, follow_up) =
+            cut_note(&text, "build_report_q").unwrap_or_else(|| panic!("no cut note in:\n{tail}"));
+        assert_eq!(
+            follow_up,
+            format!("'quoted/report.py:{from}-{to}"),
+            "{tail}"
+        );
+        let rest = explore(alone.root(), &follow_up);
+        assert!(rest.contains(&quoted_statement_at(from)), "{rest}");
+    }
+
+    /// Text output writes a tab or a line separator in a path as an escape
+    /// (`\u{0009}`), which holds no whitespace and which explore reads back,
+    /// so the cut window keeps its note and the note returns the lines.
+    #[cfg(unix)]
+    #[test]
+    fn oversize_queried_a_path_holding_an_escaped_whitespace_keeps_a_note_that_returns_the_lines() {
+        for (file, printed) in [
+            ("src/re\tport.py", "src/re\\u{0009}port.py"),
+            ("src/re\u{2028}port.py", "src/re\\u{2028}port.py"),
+        ] {
+            let project = Project::new().file(file, &report_source()).index();
+            let text = explore(project.root(), "build_report");
+            let tail = &text[text.len().saturating_sub(1500)..];
+            let (from, to, follow_up) = cut_note(&text, "build_report")
+                .unwrap_or_else(|| panic!("{printed}: no cut note in:\n{tail}"));
+            assert_eq!(to, STATEMENTS + 10, "{printed}: {tail}");
+            assert_eq!(follow_up, format!("{printed}:{from}-{to}"), "{tail}");
+            let rest = explore(project.root(), &follow_up);
+            assert!(
+                rest.contains(&report_statement_at(from, "report")),
+                "{rest}"
+            );
+            assert!(
+                rest.contains(&rendered_at(STATEMENTS + 10, "    return output_path")),
+                "{rest}"
+            );
+        }
     }
 }
 

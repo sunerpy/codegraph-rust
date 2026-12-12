@@ -7,9 +7,9 @@ use std::sync::Arc;
 use codegraph_core::deprioritize::DeprioritizeMatcher;
 use codegraph_core::types::{Language, Node, NodeKind};
 use codegraph_store::Store;
-use codegraph_store::queries::SearchResult;
+use codegraph_store::queries::{FieldFilters, SearchResult};
 
-pub use parser::{ParsedQuery, bounded_edit_distance, parse_query};
+pub use parser::{ParsedQuery, bounded_edit_distance, filter_word_spans, parse_query};
 
 /// #1319 infix-seeding bounds: how many callable candidates the store returns
 /// per token, and how many survive the segment-boundary filter into the result
@@ -53,10 +53,32 @@ pub fn search_nodes(
     options: &SearchOptions,
     project_name_tokens: &HashSet<String>,
 ) -> rusqlite::Result<Vec<SearchResult>> {
+    search_parsed_nodes(
+        store,
+        query,
+        &parse_query(query),
+        options,
+        project_name_tokens,
+    )
+}
+
+/// [`search_nodes`] for a query its caller has parsed: `parsed` holds the
+/// text that the full-text, substring and fuzzy searches and the scoring
+/// read, and the filters; `words` is what the exact-name lookups and the
+/// multi-segment seeds read, one whitespace-separated word at a time.
+/// [`search_nodes`] hands over the query as typed and as [`parse_query`]
+/// reads it. Explore bounds a long query's text this way, so the filters
+/// stay those of the query as typed, and nothing parses the bounded text
+/// again.
+pub fn search_parsed_nodes(
+    store: &Store,
+    words: &str,
+    parsed: &ParsedQuery,
+    options: &SearchOptions,
+    project_name_tokens: &HashSet<String>,
+) -> rusqlite::Result<Vec<SearchResult>> {
     let limit = options.limit.unwrap_or(100);
     let offset = options.offset.unwrap_or(0);
-
-    let parsed = parse_query(query);
 
     let merged_kinds = if !parsed.kinds.is_empty() {
         merge_unique(&options.kinds, &parsed.kinds)
@@ -68,38 +90,42 @@ pub fn search_nodes(
     } else {
         options.languages.clone()
     };
-    let path_filters = parsed.path_filters.clone();
-    let name_filters = parsed.name_filters.clone();
+    // `path:` and `name:` are hard filters, and every candidate source below
+    // applies them before its own limit and offset. Applied only to the final
+    // list, they found nothing whenever the rows that filled the limit all lay
+    // elsewhere, so a match was shown only at a larger limit (upstream #3018).
+    let filters = FieldFilters::new(&parsed.path_filters, &parsed.name_filters);
+    let filters = filters.as_ref();
     let text = parsed.text.clone();
     let kinds = merged_kinds;
     let languages = merged_languages;
 
     let mut results: Vec<SearchResult> = if !text.is_empty() {
-        store.search_nodes_fts_filtered(&text, &kinds, &languages, limit, offset)?
+        store.search_nodes_fts_filtered(&text, &kinds, &languages, limit, offset, filters)?
     } else {
-        store.search_all_by_filters(&kinds, &languages, limit * 5)?
+        store.search_all_by_filters(&kinds, &languages, limit * 5, offset, filters)?
     };
 
     if results.is_empty() && text.chars().count() >= 2 {
-        results = store.search_nodes_like(&text, &kinds, &languages, limit, offset)?;
+        results = store.search_nodes_like(&text, &kinds, &languages, limit, offset, filters)?;
     }
 
     if results.is_empty() && text.chars().count() >= 3 {
-        results = search_nodes_fuzzy(store, &text, &kinds, &languages, limit)?;
+        results = search_nodes_fuzzy(store, &text, &kinds, &languages, limit, filters)?;
     }
 
-    if !results.is_empty() && !query.is_empty() {
+    if !results.is_empty() && !words.is_empty() {
         let mut existing_ids: HashSet<String> = results.iter().map(|r| r.node.id.clone()).collect();
         let max_fts_score = results
             .iter()
             .map(|r| r.score)
             .fold(f64::NEG_INFINITY, f64::max);
-        let terms: Vec<&str> = query
+        let terms: Vec<&str> = words
             .split_whitespace()
             .filter(|t| t.chars().count() >= 2)
             .collect();
         for term in terms {
-            let rows = store.nodes_by_exact_name_nocase(term, &kinds, &languages)?;
+            let rows = store.nodes_by_exact_name_nocase(term, &kinds, &languages, filters)?;
             for node in rows {
                 if !existing_ids.contains(&node.id) {
                     existing_ids.insert(node.id.clone());
@@ -112,11 +138,24 @@ pub fn search_nodes(
         }
     }
 
-    seed_named_nodes(store, &options.seed_names, &kinds, &languages, &mut results)?;
-    seed_multi_segment_definers(store, query, &kinds, &mut results)?;
+    seed_named_nodes(
+        store,
+        &options.seed_names,
+        &kinds,
+        &languages,
+        filters,
+        &mut results,
+    )?;
+    seed_multi_segment_definers(store, words, &kinds, &languages, filters, &mut results)?;
 
-    if !results.is_empty() && (!text.is_empty() || !query.is_empty()) {
-        let scoring_query = if !text.is_empty() { &text } else { query };
+    // The filters once more, before the cut below: every source above applies
+    // them already, so this only guards against a source that someday doesn't.
+    if let Some(filters) = filters {
+        results.retain(|r| filters.passes(&r.node.name, &r.node.file_path));
+    }
+
+    if !results.is_empty() && (!text.is_empty() || !words.is_empty()) {
+        let scoring_query = if !text.is_empty() { &text } else { words };
         for result in &mut results {
             let deprioritized = options
                 .deprioritize
@@ -145,21 +184,6 @@ pub fn search_nodes(
         if results.len() > limit as usize {
             results.truncate(limit as usize);
         }
-    }
-
-    if !path_filters.is_empty() {
-        let lowered: Vec<String> = path_filters.iter().map(|p| p.to_lowercase()).collect();
-        results.retain(|r| {
-            let fp = r.node.file_path.to_lowercase();
-            lowered.iter().any(|p| fp.contains(p.as_str()))
-        });
-    }
-    if !name_filters.is_empty() {
-        let lowered: Vec<String> = name_filters.iter().map(|n| n.to_lowercase()).collect();
-        results.retain(|r| {
-            let nm = r.node.name.to_lowercase();
-            lowered.iter().any(|n| nm.contains(n.as_str()))
-        });
     }
 
     Ok(results)
@@ -195,6 +219,7 @@ fn seed_named_nodes(
     seed_names: &[String],
     kinds: &[NodeKind],
     languages: &[Language],
+    filters: Option<&FieldFilters>,
     results: &mut Vec<SearchResult>,
 ) -> rusqlite::Result<()> {
     if seed_names.is_empty() {
@@ -205,7 +230,7 @@ fn seed_named_nodes(
         .map(|result| result.node.id.clone())
         .collect::<HashSet<_>>();
     for name in seed_names {
-        for node in store.nodes_by_exact_name_nocase(name, kinds, languages)? {
+        for node in store.nodes_by_exact_name_nocase(name, kinds, languages, filters)? {
             if existing.insert(node.id.clone()) {
                 results.push(SearchResult {
                     node,
@@ -228,10 +253,14 @@ fn seed_named_nodes(
 ///
 /// A candidate whose name merely CONTAINS the lowercase run without a segment
 /// boundary (`xxprofileinfoxx`) is rejected: a silent miss beats a wrong answer.
+/// The kinds, languages and filters narrow the definers as they narrow every
+/// other source.
 fn seed_multi_segment_definers(
     store: &Store,
     query: &str,
     kinds: &[NodeKind],
+    languages: &[Language],
+    filters: Option<&FieldFilters>,
     results: &mut Vec<SearchResult>,
 ) -> rusqlite::Result<()> {
     let mut existing: HashSet<String> = results.iter().map(|r| r.node.id.clone()).collect();
@@ -261,6 +290,13 @@ fn seed_multi_segment_definers(
             if !kinds.is_empty() && !kinds.contains(&node.kind) {
                 continue;
             }
+            if !languages.is_empty() && !languages.contains(&node.language) {
+                continue;
+            }
+            // A seed slot is not spent on a definer outside the filters.
+            if filters.is_some_and(|filters| !filters.passes(&node.name, &node.file_path)) {
+                continue;
+            }
             if !scoring::name_segments_contain_run(&node.name, token) {
                 continue;
             }
@@ -283,11 +319,15 @@ fn search_nodes_fuzzy(
     kinds: &[NodeKind],
     languages: &[Language],
     limit: i64,
+    filters: Option<&FieldFilters>,
 ) -> rusqlite::Result<Vec<SearchResult>> {
     let lowered = text.to_lowercase();
     let max_dist = if lowered.chars().count() <= 4 { 1 } else { 2 };
 
-    let all_names = store.all_node_names()?;
+    let all_names = match filters {
+        Some(filters) => store.node_names_passing(filters)?,
+        None => store.all_node_names()?,
+    };
     let mut candidates: Vec<(String, usize)> = Vec::new();
     for name in all_names {
         let dist = bounded_edit_distance(&name.to_lowercase(), &lowered, max_dist);
@@ -297,8 +337,16 @@ fn search_nodes_fuzzy(
     }
     candidates.sort_by_key(|a| a.1);
 
+    // With `path:`/`name:` filters the follow-up cap could be spent on names
+    // whose symbols all lie outside them, ahead of the one that matches, so a
+    // filtered search looks names up until it has `limit` results (upstream
+    // #3018). Every lookup is an index seek on one name.
     let followup_cap = std::cmp::max(limit * 2, 50) as usize;
-    let capped: Vec<(String, usize)> = candidates.into_iter().take(followup_cap).collect();
+    let capped: Vec<(String, usize)> = if filters.is_some() {
+        candidates
+    } else {
+        candidates.into_iter().take(followup_cap).collect()
+    };
 
     let mut results: Vec<SearchResult> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -306,7 +354,8 @@ fn search_nodes_fuzzy(
         if results.len() >= limit as usize {
             break;
         }
-        let rows: Vec<Node> = store.nodes_by_exact_name_filtered(&name, kinds, languages)?;
+        let rows: Vec<Node> =
+            store.nodes_by_exact_name_filtered(&name, kinds, languages, filters)?;
         for node in rows {
             if seen.contains(&node.id) {
                 continue;

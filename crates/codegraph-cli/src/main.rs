@@ -22,13 +22,19 @@ use codegraph_core::deprioritize::DeprioritizeMatcher;
 use codegraph_core::display::{
     escape_name, escape_node_name, node_name, node_qualified_name, path_readings, unescape_name,
 };
+use codegraph_core::file_class::is_test_path;
 use codegraph_core::generated_header::detect_generated_file;
 use codegraph_core::logger::{LoggerConfig, init_logger};
 use codegraph_core::root_guard::{self, Refused, RootRefusal};
 use codegraph_core::types::{Edge, ExtractionResult, FileRecord, Language, Node, NodeKind};
 use codegraph_daemon::{InProcessWriter, READ_ONLY_SESSION_NOTICE, UNPROVEN_RENDEZVOUS_NOTICE};
 use codegraph_extract::{ExtractOptions, detect_language_of};
-use codegraph_graph::graph::{GodotReach, GraphTraverser, group_definitions};
+use codegraph_graph::graph::{
+    CALL_SITES_SHOWN, CallSiteDirection, GodotReach, GraphTraverser, ImpactBudget, call_site_lines,
+    format_call_site_lines, group_definitions,
+};
+use codegraph_graph::index_health::{FilesMissingSymbols, IndexBuild, LanguageCoverage};
+use codegraph_graph::owning_package::{PackageLookup, group_title, listing_title};
 use codegraph_graph::query::{SearchOptions, search_nodes};
 use codegraph_graph::{segment_match, segments};
 use codegraph_mcp::{McpServer, RunUntilAdoption};
@@ -52,6 +58,7 @@ mod line_drift;
 #[cfg(unix)]
 mod sigpipe;
 mod structural_gate;
+mod symbol_targets;
 mod viewer_gate;
 
 /// musl's allocator serializes threads, so the static Linux release builds got
@@ -336,6 +343,11 @@ enum Command {
         path: Option<PathBuf>,
         #[arg(short = 'j', long = "json")]
         json: bool,
+        /// Exit 1 unless the index is complete: built, current, not being
+        /// written or partial, with no pending change, no file missing its
+        /// symbols, and symbols from every language expected to yield them.
+        #[arg(long)]
+        strict: bool,
     },
     // Upstream `query` flags/output shape: upstream bin/codegraph.ts:831-837,
     // 849-887. `search` is the canonical CLI name; `query` stays compatible.
@@ -371,6 +383,12 @@ enum Command {
         language: Option<String>,
         #[arg(long)]
         pattern: Option<String>,
+        /// Show only test files.
+        #[arg(long, overrides_with = "no_tests")]
+        tests: bool,
+        /// Leave test files out.
+        #[arg(long, overrides_with = "tests")]
+        no_tests: bool,
         #[arg(long, value_enum, default_value_t = FilesFormat::Tree)]
         format: FilesFormat,
         #[arg(long)]
@@ -715,6 +733,7 @@ enum FilesFormat {
     Tree,
     Flat,
     Grouped,
+    Package,
 }
 
 #[derive(Debug, Subcommand)]
@@ -825,7 +844,16 @@ fn run(cli: Cli) -> Result<()> {
             quiet,
             diagnostics,
         } => cmd_sync(path, quiet, diagnostics),
-        Command::Status { path, json } => cmd_status(path, json),
+        Command::Status { path, json, strict } => {
+            let incomplete = cmd_status(path, json)?;
+            if strict && !incomplete.is_empty() {
+                bail!(
+                    "codegraph status --strict: the index is not complete: {}",
+                    incomplete.join("; ")
+                );
+            }
+            Ok(())
+        }
         Command::Search {
             search,
             path,
@@ -839,10 +867,21 @@ fn run(cli: Cli) -> Result<()> {
             filter,
             language,
             pattern,
+            tests,
+            no_tests,
             format,
             max_depth,
             json,
-        } => cmd_files(path, filter, language, pattern, format, max_depth, json),
+        } => {
+            let filters = FilesFilters {
+                filter,
+                language,
+                pattern,
+                // `overrides_with` leaves only the last of the two set.
+                tests: (tests || no_tests).then_some(tests),
+            };
+            cmd_files(path, filters, format, max_depth, json)
+        }
         Command::Serve {
             path,
             mcp,
@@ -1883,17 +1922,6 @@ fn cmd_uninit(path: Option<PathBuf>, force: bool) -> Result<()> {
     Ok(())
 }
 
-/// Bounded budget for the ONE exclusive acquisition of the stale-sidecar
-/// recovery attempted before the strict startup read gate.
-///
-/// Deliberately much shorter than [`REBUILD_LEASE_TIMEOUT`]: this acquisition is
-/// a best-effort repair on the latency-critical daemon-startup path, and the ONLY
-/// legitimate reason it cannot be taken is that another cooperating holder (a
-/// live reader or writer) owns the namespace — in which case there is nothing to
-/// recover and startup must proceed to its unchanged verdict immediately instead
-/// of stalling behind a long-lived MCP reader's shared lease.
-const STALE_SIDECAR_RECOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
-
 /// Whether this project's PREVIOUS rendezvous owner, or another writer of the
 /// project, may still be running.
 ///
@@ -1944,19 +1972,25 @@ fn previous_daemon_owner_may_be_live(project_root: &Path) -> bool {
 /// Both guards must hold: nothing of the project is provably left running (no
 /// writer holds its slot, nothing listens at its rendezvous candidates, and the
 /// previous owner is gone; see [`previous_daemon_owner_may_be_live`]) AND the
-/// exclusive lease is obtainable within a short bound, so a live daemon's or a
+/// exclusive lease is obtainable within
+/// [`codegraph_store::STALE_SIDECAR_RECOVERY_WAIT`], so a live daemon's or a
 /// live MCP reader's sidecars are never folded underneath them. Under that lease
 /// the store proves no other SQLite connection has the database open before it
 /// folds anything, and removes nothing itself. A failure here is swallowed to a
 /// log line: recovery is opportunistic, and the authoritative verdict is always
 /// the gate's.
+///
+/// The owner check only spares a live daemon the attempt; safety rests on the
+/// lease and the proof. A running daemon makes the same recovery for its own
+/// project without it, when the read gate refuses one of its MCP reads for a
+/// sidecar (`codegraph-mcp`'s `rmcp_handler`); the CLI's own reads never fold.
 fn recover_dead_owner_sidecars(paths: &codegraph_core::IndexPaths, project_root: &Path) {
     if previous_daemon_owner_may_be_live(project_root) {
         return;
     }
     match Store::recover_stale_current_sidecars(
         paths,
-        std::time::Instant::now() + STALE_SIDECAR_RECOVERY_TIMEOUT,
+        std::time::Instant::now() + codegraph_store::STALE_SIDECAR_RECOVERY_WAIT,
         || false,
     ) {
         Ok(true) => tracing::info!(
@@ -2015,6 +2049,10 @@ fn authorize_daemon_startup(project_root: &Path) -> Result<codegraph_daemon::Sta
             } else {
                 "absent"
             };
+            // Beside the uninit tombstone, which `sync` refuses, the store's
+            // own recovery would name `sync`; the refusal names `init` instead.
+            let error = codegraph_store::refusal_beside_the_uninit_tombstone(&paths, &error)
+                .unwrap_or_else(|| error.to_string());
             let refusal = format!(
                 "refusing to start a daemon for {}: {error}; index state is {status} and its \
                  uninitialized tombstone is {tombstone}. This daemon did not publish a pid or \
@@ -2253,6 +2291,98 @@ mod daemon_gate_tests {
         assert!(answer.is_err());
         let served = answer_a_replaced_database_once(|| Ok(()), |_| panic!("nothing to rebuild"));
         assert!(served.is_ok());
+    }
+
+    /// A new project whose index the previous extraction version built: its
+    /// permanent lock and a `current` state slot at that version. The gate
+    /// refuses such an index as outdated before it looks for a database, so
+    /// none is made.
+    fn outdated_project(label: &str) -> (PathBuf, codegraph_core::IndexPaths) {
+        use codegraph_store::{
+            CURRENT_STORAGE_PROTOCOL, IndexLease, StatePhase, checksum_hex, publish_index_state,
+        };
+        let root = std::env::temp_dir().join(format!(
+            "codegraph-cli-daemon-gate-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let paths = codegraph_core::IndexPaths::resolve(&root, None).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let lease = IndexLease::create_exclusive(&paths, deadline, || false).expect("create");
+        for phase in [StatePhase::Building, StatePhase::Current] {
+            publish_index_state(&paths, &lease, phase).expect("publish the state");
+        }
+        drop(lease);
+        let built = codegraph_store::CURRENT_EXTRACTION_VERSION - 1;
+        let (sequence, identity) = (3, paths.project_identity());
+        let checksum = checksum_hex(
+            sequence,
+            CURRENT_STORAGE_PROTOCOL,
+            built,
+            "current",
+            identity,
+        );
+        let [slot0, slot1] = paths.state_slots();
+        fs::write(
+            &slot0,
+            format!(
+                "{{\"sequence\":{sequence},\"storageProtocol\":{CURRENT_STORAGE_PROTOCOL},\
+                 \"extractionVersion\":{built},\"phase\":\"current\",\
+                 \"projectIdentity\":\"{identity}\",\"checksum\":\"{checksum}\"}}\n"
+            ),
+        )
+        .unwrap();
+        let _ = fs::remove_file(&slot1);
+        assert_eq!(
+            Store::extraction_status(&paths),
+            ExtractionStatus::Outdated { built }
+        );
+        (root, paths)
+    }
+
+    /// The gate's refusal of the project at `root`, the line a daemon that
+    /// does not start ends its log with.
+    fn startup_refusal(root: &Path) -> String {
+        match authorize_daemon_startup(root) {
+            Ok(_) => panic!("the gate admitted an outdated index"),
+            Err(refusal) => refusal.to_string(),
+        }
+    }
+
+    /// `sync` refuses an index that still carries the uninit tombstone, and
+    /// only `init` rebuilds it, so the gate's refusal of such an outdated
+    /// index names `init`, as a read command's refusal does.
+    #[test]
+    fn the_gate_names_init_for_an_outdated_index_beside_the_uninit_tombstone() {
+        let (root, paths) = outdated_project("tombstone");
+        fs::write(paths.tombstone(), b"uninitialized\n").unwrap();
+        let refusal = startup_refusal(&root);
+        assert!(
+            refusal.contains("run `codegraph init` to rebuild it"),
+            "{refusal}"
+        );
+        assert!(!refusal.contains("codegraph sync"), "{refusal}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Without the tombstone the refusal names the `sync` that upgrades the
+    /// index.
+    #[test]
+    fn the_gate_names_sync_for_an_outdated_index_without_the_tombstone() {
+        let (root, _paths) = outdated_project("no-tombstone");
+        let refusal = startup_refusal(&root);
+        assert!(
+            refusal.contains(
+                "run `codegraph sync` to rebuild the index with the running CodeGraph version"
+            ),
+            "{refusal}"
+        );
+        assert!(!refusal.contains("codegraph init"), "{refusal}");
+        fs::remove_dir_all(&root).unwrap();
     }
 }
 
@@ -2586,7 +2716,11 @@ fn paths_json(paths: &[PathBuf]) -> serde_json::Value {
     paths.iter().map(|path| path_json(path)).collect()
 }
 
-fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
+/// Print the status of the project at `path`, and return why `status
+/// --strict` fails it: nothing for a complete index. A parse error or a file
+/// the index could not read does not fail it, since one bad file should not
+/// fail a whole project.
+fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<Vec<String>> {
     let start = given_path(path.unwrap_or_else(|| PathBuf::from(".")))?;
     let project = resolve_project_path_optional(&start);
     // Fail closed on an unsafe/aliased/overlapping configured root: status must
@@ -2656,7 +2790,7 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
                 );
                 println!("\n{detail}");
             }
-            return Ok(());
+            return Ok(vec!["the index database has no state slots".to_string()]);
         }
         Err(error @ codegraph_store::StoreError::CurrentWithDatabaseSidecar { .. }) => {
             if json_output {
@@ -2695,7 +2829,7 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
                     if daemon_running { "running" } else { "stopped" }
                 );
             }
-            return Ok(());
+            return Ok(vec!["a SQLite sidecar blocks the index".to_string()]);
         }
         // Current beside the uninit tombstone (an `init` that published Current
         // but could not remove it) is unreadable until another `init`; report
@@ -2742,7 +2876,7 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
                     "\nRecovery: run `{recovery}` to rebuild the index; only `init` removes the uninit tombstone."
                 );
             }
-            return Ok(());
+            return Ok(vec!["the uninit tombstone blocks the index".to_string()]);
         }
         // A database a newer codegraph wrote (OD-19) is unreadable here, and
         // nothing may write it; report which versions disagree instead of
@@ -2805,7 +2939,7 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
                     );
                 }
             }
-            return Ok(());
+            return Ok(vec!["a newer CodeGraph wrote the index".to_string()]);
         }
         Err(error) => return Err(error.into()),
     };
@@ -2842,7 +2976,10 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
                 writer.map_or("rebuilding", IndexWriter::doing)
             );
         }
-        return Ok(());
+        return Ok(vec![format!(
+            "another process is {} the index",
+            writer.map_or("rebuilding", IndexWriter::doing)
+        )]);
     }
     let extraction_status = status_open
         .status
@@ -2967,7 +3104,10 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
                 }
             }
         }
-        return Ok(());
+        return Ok(vec![match &extraction_status {
+            ExtractionStatus::Missing => "no index has been built".to_string(),
+            status => format!("the index is {}", extraction_status_name(status)),
+        }]);
     }
 
     let store = store.expect("Current status retains its corroborated read store");
@@ -2975,24 +3115,54 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
     let nodes_by_kind = store.node_counts_by_kind()?;
     let files_by_language = store.file_counts_by_language()?;
     let last_indexed = latest_indexed_at(&store)?;
-    let built_with_version = store.get_project_metadata("indexed_with_version")?;
-    let built_with_extraction_version = store
-        .get_project_metadata(codegraph_store::EXTRACTION_VERSION_KEY)?
-        .and_then(|v| v.parse::<u64>().ok());
-    let reindex_recommended = last_indexed.is_some()
-        && built_with_extraction_version
-            .is_none_or(|v| v < codegraph_store::CURRENT_EXTRACTION_VERSION);
+    let build = IndexBuild::of(&store)?;
+    let reindex_recommended = build.reindex_recommended(last_indexed.is_some());
     let resolution_incomplete = store.is_resolution_incomplete()?;
     let pending = codegraph_watch::pending_project_changes(&project, &store)?;
     // Files whose content is current but whose symbols are missing: the content
     // hash behind "up to date" cannot see them (upstream #2336). So are files
     // the index could not read: nothing lists them pending while that lasts.
     let health = FilesMissingSymbols::of(&store)?;
+    // Beside each language's file count, how many of its files yielded
+    // symbols: a language can be listed in full with nothing in the graph.
+    // Files whose parse failed or that could not be read have warnings of
+    // their own and do not make a language one without symbols.
+    let coverage = LanguageCoverage::of(&store, &health)?;
+    // What `--strict` fails. A file the index has not stored yet has no row
+    // and so no zero to count, only a pending change, which is why pending
+    // changes fail it as much as a language without symbols does.
+    let mut incomplete = Vec::new();
+    if resolution_incomplete {
+        incomplete.push("a resolution pass was interrupted".to_string());
+    }
+    if !pending.is_empty() {
+        incomplete.push(format!(
+            "{} source change(s) are pending",
+            format_number(pending.total() as i64)
+        ));
+    }
+    if !health.needs_reindex.is_empty() {
+        incomplete.push(format!(
+            "{} file(s) are missing their symbols",
+            format_number(health.needs_reindex.len() as i64)
+        ));
+    }
+    if !coverage.unparsed_languages.is_empty() {
+        incomplete.push(format!(
+            "no symbols came from {}",
+            coverage
+                .unparsed_languages
+                .iter()
+                .map(|language| language.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
 
     if json_output {
         let mut index_obj = json!({
-            "builtWithVersion": built_with_version,
-            "builtWithExtractionVersion": built_with_extraction_version,
+            "builtWithVersion": build.version,
+            "builtWithExtractionVersion": build.extraction_version,
             "currentExtractionVersion": codegraph_store::CURRENT_EXTRACTION_VERSION,
             "reindexRecommended": reindex_recommended,
             "filesNeedingReindex": health.needs_reindex.len(),
@@ -3018,6 +3188,19 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
             "journalMode": journal_mode(&store)?,
             "nodesByKind": map_counts(nodes_by_kind.clone()),
             "languages": files_by_language.iter().filter(|(_, c)| *c > 0).map(|(l, _)| l).collect::<Vec<_>>(),
+            "filesByLanguage": map_counts(files_by_language.iter().filter(|(_, c)| *c > 0).cloned().collect()),
+            // Files that yielded a symbol, for the languages expected to.
+            "parsedFilesByLanguage": coverage
+                .parsed_files_by_language
+                .iter()
+                .map(|(language, parsed)| (language.as_str().to_string(), json!(parsed)))
+                .collect::<serde_json::Map<_, _>>(),
+            // Of those, the languages with files and no symbols at all.
+            "unparsedLanguages": coverage
+                .unparsed_languages
+                .iter()
+                .map(|language| language.as_str())
+                .collect::<Vec<_>>(),
             "pendingChanges": {
                 "added": pending.added.len(),
                 "modified": pending.modified.len(),
@@ -3043,7 +3226,7 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
             status["walSizeBytes"] = json!(wal_size);
         }
         print_json(&status)?;
-        return Ok(());
+        return Ok(incomplete);
     }
 
     println!("\nCodeGraph Status\n");
@@ -3067,7 +3250,11 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
     }
     println!("\nFiles by Language:");
     for (language, count) in files_by_language {
-        println!("  {language:15} {}", format_number(count));
+        let with_symbols = coverage
+            .parsed_short_of(&language, count)
+            .map(|parsed| format!("  ({} with symbols)", format_number(parsed)))
+            .unwrap_or_default();
+        println!("  {language:15} {}{with_symbols}", format_number(count));
     }
     if !pending.is_empty() {
         println!(
@@ -3087,9 +3274,11 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
         }
     }
     let missing_symbols = health.warnings();
-    if !missing_symbols.is_empty() {
+    let mut warnings = missing_symbols.clone();
+    warnings.extend(coverage.warnings());
+    if !warnings.is_empty() {
         println!();
-        for line in &missing_symbols {
+        for line in &warnings {
             println!("⚠ {line}");
         }
     }
@@ -3107,104 +3296,7 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
     } else {
         println!();
     }
-    Ok(())
-}
-
-/// Indexed files whose symbols are missing, grouped by what to do about them:
-/// those whose content is current (upstream #2336), and those the index could
-/// not read. Paths are sorted.
-struct FilesMissingSymbols {
-    needs_reindex: Vec<String>,
-    parse_errors: Vec<String>,
-    read_errors: Vec<String>,
-}
-
-impl FilesMissingSymbols {
-    fn of(store: &Store) -> Result<Self> {
-        let mut health = Self {
-            needs_reindex: Vec::new(),
-            parse_errors: Vec::new(),
-            read_errors: Vec::new(),
-        };
-        for file in store.files_without_nodes_or_with_errors()? {
-            match codegraph_extract::engine::missing_symbols(&file) {
-                Some(codegraph_extract::engine::MissingSymbols::NeedsReindex) => {
-                    health.needs_reindex.push(file.path);
-                }
-                Some(codegraph_extract::engine::MissingSymbols::ParseError) => {
-                    health.parse_errors.push(file.path);
-                }
-                Some(codegraph_extract::engine::MissingSymbols::ReadError) => {
-                    health.read_errors.push(file.path);
-                }
-                None => {}
-            }
-        }
-        Ok(health)
-    }
-
-    /// One line per non-empty group: what is wrong, what to do, and up to
-    /// three of the files. A hash-based `sync` does not revisit a row whose
-    /// content is current, so a wiped row needs `codegraph index`.
-    fn warnings(&self) -> Vec<String> {
-        let sample = |paths: &[String]| {
-            let mut text = paths
-                .iter()
-                .take(3)
-                .map(|path| escape_name(path))
-                .collect::<Vec<_>>()
-                .join(", ");
-            if paths.len() > 3 {
-                text.push_str(&format!(
-                    " (+{} more)",
-                    format_number(paths.len() as i64 - 3)
-                ));
-            }
-            text
-        };
-        let mut lines = Vec::new();
-        let reindex = self.needs_reindex.len();
-        if reindex > 0 {
-            lines.push(format!(
-                "{} {} symbols — run `codegraph index` to rebuild {}: {}",
-                format_number(reindex as i64),
-                if reindex == 1 {
-                    "file is missing its"
-                } else {
-                    "files are missing their"
-                },
-                if reindex == 1 { "it" } else { "them" },
-                sample(&self.needs_reindex)
-            ));
-        }
-        let unparsed = self.parse_errors.len();
-        if unparsed > 0 {
-            lines.push(format!(
-                "{} {} missing: {} — `codegraph files --json` shows the errors",
-                format_number(unparsed as i64),
-                if unparsed == 1 {
-                    "file could not be parsed, so its symbols are"
-                } else {
-                    "files could not be parsed, so their symbols are"
-                },
-                sample(&self.parse_errors)
-            ));
-        }
-        let unread = self.read_errors.len();
-        if unread > 0 {
-            lines.push(format!(
-                "{} {} missing: {} — `codegraph files --json` shows the errors",
-                format_number(unread as i64),
-                if unread == 1 {
-                    "file could not be read, so its symbols are"
-                } else {
-                    "files could not be read, so their symbols are"
-                },
-                sample(&self.read_errors)
-            ));
-        }
-        lines
-    }
+    Ok(incomplete)
 }
 
 fn print_wal_status(wal_size: u64, db_size: u64) {
@@ -3527,15 +3619,33 @@ fn format_search_result_line(result: &SearchResult) -> String {
     format!("{:<12}{}", result.node.kind, node_name(&result.node))
 }
 
+/// The filters of `codegraph files`, applied before any output format.
+struct FilesFilters {
+    /// A path prefix (`--filter`).
+    filter: Option<String>,
+    /// A language name (`--language`).
+    language: Option<String>,
+    /// A glob (`--pattern`).
+    pattern: Option<String>,
+    /// Only the test files (`Some(true)`, `--tests`) or none of them
+    /// (`Some(false)`, `--no-tests`), by the predicate `--json` reports as
+    /// `isTest`.
+    tests: Option<bool>,
+}
+
 fn cmd_files(
     path: Option<PathBuf>,
-    filter: Option<String>,
-    language: Option<String>,
-    pattern: Option<String>,
+    filters: FilesFilters,
     format: FilesFormat,
     max_depth: Option<usize>,
     json_output: bool,
 ) -> Result<()> {
+    let FilesFilters {
+        filter,
+        language,
+        pattern,
+        tests,
+    } = filters;
     let project = resolve_required_project(path)?;
     let store = open_store(&project)?;
     let mut files = store.all_files()?;
@@ -3562,6 +3672,9 @@ fn cmd_files(
                 .any(|pattern| glob_matches(pattern, &f.path))
         });
     }
+    if let Some(tests) = tests {
+        files.retain(|f| is_test_path(&f.path) == tests);
+    }
     for file in &mut files {
         file.node_count = store.node_count_by_file_path(&file.path)?;
     }
@@ -3577,6 +3690,7 @@ fn cmd_files(
     match format {
         FilesFormat::Flat => print_files_flat(&files),
         FilesFormat::Grouped => print_files_grouped(&files),
+        FilesFormat::Package => print_files_by_package(&project, &files)?,
         FilesFormat::Tree => print_files_tree(&files, max_depth),
     }
     Ok(())
@@ -5106,6 +5220,10 @@ where
     ) {
         Ok(codegraph_daemon::ProxyOutcome::Proxied) => Ok(()),
         Ok(codegraph_daemon::ProxyOutcome::VersionMismatch) => Ok(()),
+        // The session failed after it began forwarding the host's messages:
+        // the host was answered, so this is the session's error, not an attach
+        // that failed.
+        Err(err) if codegraph_daemon::proxy_session_failed(&err) => Err(err),
         Err(err) => {
             tracing::debug!(error = %err, "serve_adopted: proxy attach failed");
             heal_stale_daemon_if_dead(&project_root);
@@ -5556,7 +5674,8 @@ fn serve_after_replacement(
 
 /// What attaching to a running daemon came to.
 enum WarmAttach {
-    /// The proxy bridged the session until one side closed.
+    /// The proxy bridged the session until one side closed, or failed after
+    /// it began forwarding the host's messages.
     Proxied(Result<()>),
     /// The daemon is another build: its hello did not match this one.
     VersionMismatch,
@@ -5620,6 +5739,9 @@ fn proxy_to_running_daemon(project_root: &Path, answered: Option<&Path>) -> Warm
             tracing::debug!("proxy_to_running_daemon: daemon version mismatch");
             WarmAttach::VersionMismatch
         }
+        // The session began forwarding the host's messages and answered the
+        // host itself: no other server may take over its input.
+        Err(err) if codegraph_daemon::proxy_session_failed(&err) => WarmAttach::Proxied(Err(err)),
         // Checked before the heal: an unproven rendezvous is never removed.
         Err(err) if codegraph_daemon::is_unproven(&err) => {
             tracing::debug!(error = %format!("{err:#}"), "proxy_to_running_daemon: rendezvous unproven");
@@ -7080,8 +7202,8 @@ fn cmd_impact(
     let project = resolve_required_project(path)?;
     let store = open_store(&project)?;
     let depth = depth.clamp(1, 10);
-    let matches = symbol_matches(&store, &project, &symbol)?;
-    if matches.is_empty() {
+    let targets = symbol_targets::lookup_symbol_targets(&store, &project, &symbol)?;
+    if targets.searched_nothing {
         let message = lookup_symbol_not_found_message(&symbol);
         println!("{message}");
         if strict {
@@ -7089,12 +7211,10 @@ fn cmd_impact(
         }
         bail!(message);
     }
-    let exact_matches = exact_or_top_matches(&matches, &symbol);
-    if exact_matches.is_empty() {
+    if targets.nodes.is_empty() {
         bail!(lookup_symbol_not_found_message(&symbol));
     }
-    let owned = exact_matches.into_iter().cloned().collect::<Vec<_>>();
-    let grouped = group_definitions(&owned, file.as_deref());
+    let grouped = group_definitions(&targets.nodes, file.as_deref());
     let note = grouped.filtered_out.then(|| {
         format!(
             "no definition of \"{symbol}\" matches file \"{}\" - showing all definitions instead",
@@ -7140,6 +7260,14 @@ fn cmd_impact(
         impact_report_files(&definitions, &affected),
     )?;
     changed.warn();
+    let truncated = definitions.iter().any(|definition| definition.truncated);
+    if truncated {
+        eprintln!(
+            "warning: Result truncated at the safety limit ({} symbols or {} edges for the walk from each declaration). Narrow it with --file or a smaller --depth.",
+            ImpactBudget::DEFAULT.max_nodes,
+            ImpactBudget::DEFAULT.max_edges
+        );
+    }
     let godot = godot_honesty_for_symbol(&store, &project, &symbol)?;
     if json_output {
         let targets = definitions
@@ -7164,6 +7292,11 @@ fn cmd_impact(
                     "resourceEdgeCount".to_string(),
                     json!(definition.resource_referrers.len()),
                 );
+                // Present only when the safety budget cut this definition's
+                // walk, so an uncut answer reads as before (#3125).
+                if definition.truncated {
+                    object.insert("truncated".to_string(), json!(true));
+                }
                 object.insert(
                     "affected".to_string(),
                     serde_json::Value::Array(
@@ -7199,7 +7332,7 @@ fn cmd_impact(
                     .marked(serde_json::to_value(node).expect("affected node summary serializes"))
             })
             .collect::<Vec<_>>();
-        print_json_pretty(&json!({
+        let mut answer = json!({
             "symbol": symbol,
             "depth": depth,
             "targets": targets,
@@ -7214,7 +7347,11 @@ fn cmd_impact(
             "resourceEdgeCount": resource_referrers.len(),
             "affected": affected_json,
             "godotDynamic": godot.as_json(),
-        }))?;
+        });
+        if truncated {
+            answer["truncated"] = json!(true);
+        }
+        print_json_pretty(&answer)?;
     } else {
         if let Some(note) = &note {
             println!("Note: {note}");
@@ -9520,7 +9657,10 @@ fn unreadable_warning(paths: &[String]) -> Option<String> {
 struct RelatedDefinitionReport {
     roots: Vec<Node>,
     nodes: Vec<Node>,
+    /// Every edge between the roots and `nodes`, once per site (#2909).
     edges: Vec<Edge>,
+    /// The ids among `nodes` that are the definition itself: it calls itself.
+    recursive: HashSet<String>,
 }
 
 #[derive(Debug)]
@@ -9539,6 +9679,8 @@ struct ImpactDefinitionReport {
     affected_ids: Vec<Option<String>>,
     edges: Vec<Edge>,
     resource_referrers: Vec<String>,
+    /// A root's walk stopped at the safety budget (#3125).
+    truncated: bool,
 }
 
 fn impact_definition_report(
@@ -9552,8 +9694,10 @@ fn impact_definition_report(
     let mut edges = Vec::new();
     let mut edge_seen = HashSet::new();
     let mut godot_files = Vec::new();
+    let mut truncated = false;
     for root in &roots {
         let impact = traverser.get_impact_radius(&root.id, depth)?;
+        truncated |= impact.truncated;
         for id in impact.node_order {
             if node_seen.insert(id.clone())
                 && let Some(node) = impact.nodes.get(&id)
@@ -9601,6 +9745,7 @@ fn impact_definition_report(
         affected_ids,
         edges,
         resource_referrers,
+        truncated,
     })
 }
 
@@ -9612,13 +9757,11 @@ fn related_report_for_symbol(
     related: Related,
     file: Option<&str>,
 ) -> Result<RelatedReport> {
-    let matches = symbol_matches(store, project, symbol)?;
-    let exact_matches = exact_or_top_matches(&matches, symbol);
-    if exact_matches.is_empty() {
+    let targets = symbol_targets::lookup_symbol_targets(store, project, symbol)?.nodes;
+    if targets.is_empty() {
         bail!(lookup_symbol_not_found_message(symbol));
     }
-    let owned = exact_matches.into_iter().cloned().collect::<Vec<_>>();
-    let grouped = group_definitions(&owned, file);
+    let grouped = group_definitions(&targets, file);
     let note = grouped.filtered_out.then(|| {
         format!(
             "no definition of \"{symbol}\" matches file \"{}\" - showing all definitions instead",
@@ -9629,31 +9772,37 @@ fn related_report_for_symbol(
     let mut definitions = Vec::new();
     let mut union = Vec::new();
     let mut union_seen = HashSet::new();
+    // Every site of each neighbour (#2909): a caller that calls the symbol
+    // on two lines has both, and a symbol that calls itself is a row of its
+    // own.
+    let direction = match related {
+        Related::Callers => CallSiteDirection::Callers,
+        Related::Callees => CallSiteDirection::Callees,
+    };
     for roots in grouped.groups {
         let mut nodes = Vec::new();
         let mut edges = Vec::new();
+        let mut recursive = HashSet::new();
         let mut node_seen = HashSet::new();
-        let mut edge_seen = HashSet::new();
+        let mut root_seen = HashSet::new();
         for root in &roots {
-            let related_edges = match related {
-                Related::Callers => traverser.get_callers(&root.id, 1)?,
-                Related::Callees => traverser.get_callees(&root.id, 1)?,
-            };
-            for entry in related_edges {
-                if node_seen.insert(entry.node.id.clone()) {
-                    if union_seen.insert(entry.node.id.clone()) {
-                        union.push(entry.node.clone());
-                    }
-                    nodes.push(entry.node);
+            // A root's rows already hold each of its sites once, and every
+            // site has the root at one end, so two roots never share one.
+            if !root_seen.insert(root.id.as_str()) {
+                continue;
+            }
+            for row in traverser.get_call_sites(&root.id, direction)? {
+                if row.recursive {
+                    recursive.insert(row.node.id.clone());
                 }
-                let key = format!(
-                    "{}\0{}\0{}",
-                    entry.edge.source,
-                    entry.edge.target,
-                    entry.edge.kind.as_str()
-                );
-                if edge_seen.insert(key) {
-                    edges.push(entry.edge);
+                edges.extend(row.edges);
+                if node_seen.insert(row.node.id.clone()) {
+                    // Only the first `limit` of the union are kept; the rest
+                    // are counted.
+                    if union_seen.insert(row.node.id.clone()) && union.len() < limit {
+                        union.push(row.node.clone());
+                    }
+                    nodes.push(row.node);
                 }
             }
         }
@@ -9661,10 +9810,10 @@ fn related_report_for_symbol(
             roots,
             nodes,
             edges,
+            recursive,
         });
     }
-    let total = union.len();
-    union.truncate(limit);
+    let total = union_seen.len();
     Ok(RelatedReport {
         definitions,
         union,
@@ -9717,6 +9866,7 @@ fn related_definitions_json(
                     Related::Callees => shown_ids.contains(edge.target.as_str()),
                 })
                 .collect::<Vec<_>>();
+            let own = own_edges(&shown, edges.iter().copied(), related);
             let mut value = definition_json(&definition.roots);
             changed.mark(&mut value["definition"]);
             let object = value.as_object_mut().expect("definition JSON is object");
@@ -9734,9 +9884,15 @@ fn related_definitions_json(
                                 .expect("node summary serializes");
                             let object = value.as_object_mut().expect("node summary is object");
                             object.insert("id".to_string(), json!(node.id));
+                            let own = &own[node.id.as_str()];
+                            object.insert("relationships".to_string(), json!(relationships(own)));
                             object.insert(
-                                "relationships".to_string(),
-                                json!(relationships(node, &definition.edges, related)),
+                                "lines".to_string(),
+                                json!(call_site_lines(own.iter().copied())),
+                            );
+                            object.insert(
+                                "recursive".to_string(),
+                                json!(definition.recursive.contains(&node.id)),
                             );
                             changed.marked(value)
                         })
@@ -9764,48 +9920,83 @@ enum Related {
     Callees,
 }
 
-/// The distinct edge kinds that link `node` to the queried symbol, in edge
-/// order — `["calls", "instantiates"]` for a caller that both calls and
-/// constructs it (upstream #1839).
-fn relationships(node: &Node, edges: &[Edge], related: Related) -> Vec<&'static str> {
+/// The distinct edge kinds of a node's own edges (from [`own_edges`]) that
+/// link it to the queried symbol, in edge order — `["calls",
+/// "instantiates"]` for a caller that both calls and constructs it (upstream
+/// #1839).
+fn relationships(own: &[&Edge]) -> Vec<&'static str> {
     let mut kinds = Vec::new();
-    for edge in edges {
-        let end = match related {
-            Related::Callers => &edge.source,
-            Related::Callees => &edge.target,
-        };
-        if end == &node.id && !kinds.contains(&edge.kind.as_str()) {
+    for edge in own {
+        if !kinds.contains(&edge.kind.as_str()) {
             kinds.push(edge.kind.as_str());
         }
     }
     kinds
 }
 
-/// The legacy union list with each node's relationships across every
-/// definition.
+/// The own edges of each of `nodes` among `edges`, in edge order: for a
+/// caller the edges it is the source of, for a callee those it is the target
+/// of. Its call-site lines are [`call_site_lines`] of them (#2909). One pass
+/// over `edges`, which for a symbol with thousands of callers holds every
+/// caller's edges while only the shown ones are asked about.
+fn own_edges<'a>(
+    nodes: &[&'a Node],
+    edges: impl IntoIterator<Item = &'a Edge>,
+    related: Related,
+) -> HashMap<&'a str, Vec<&'a Edge>> {
+    let mut own: HashMap<&str, Vec<&Edge>> = nodes
+        .iter()
+        .map(|node| (node.id.as_str(), Vec::new()))
+        .collect();
+    for edge in edges {
+        let end = match related {
+            Related::Callers => &edge.source,
+            Related::Callees => &edge.target,
+        };
+        if let Some(list) = own.get_mut(end.as_str()) {
+            list.push(edge);
+        }
+    }
+    own
+}
+
+/// The legacy union list with each node's relationships, lines and recursion
+/// across every definition.
 fn related_union_json(
     report: &RelatedReport,
     related: Related,
     changed: &ChangedOnDisk,
 ) -> Vec<serde_json::Value> {
-    let edges = report
-        .definitions
-        .iter()
-        .flat_map(|definition| definition.edges.iter().cloned())
-        .collect::<Vec<_>>();
-    report
-        .union
-        .iter()
+    let union = report.union.iter().collect::<Vec<_>>();
+    let own = own_edges(
+        &union,
+        report
+            .definitions
+            .iter()
+            .flat_map(|definition| &definition.edges),
+        related,
+    );
+    union
+        .into_iter()
         .map(|node| {
             let mut value =
                 serde_json::to_value(NodeSummary::from(node)).expect("node summary serializes");
-            value
-                .as_object_mut()
-                .expect("node summary is object")
-                .insert(
-                    "relationships".to_string(),
-                    json!(relationships(node, &edges, related)),
-                );
+            let object = value.as_object_mut().expect("node summary is object");
+            let own = &own[node.id.as_str()];
+            object.insert("relationships".to_string(), json!(relationships(own)));
+            object.insert(
+                "lines".to_string(),
+                json!(call_site_lines(own.iter().copied())),
+            );
+            object.insert(
+                "recursive".to_string(),
+                json!(
+                    report
+                        .definitions
+                        .iter()
+                        .any(|definition| definition.recursive.contains(&node.id))
+                ),
+            );
             changed.marked(value)
         })
         .collect()
@@ -9915,16 +10106,14 @@ fn godot_honesty_for_symbol(
     project: &Path,
     symbol: &str,
 ) -> Result<GodotHonestySummary> {
-    let matches = symbol_matches(store, project, symbol)?;
+    let targets = symbol_targets::lookup_symbol_targets(store, project, symbol)?.nodes;
     let mut summary = GodotHonestySummary::default();
-    let exact_matches = exact_or_top_matches(&matches, symbol);
-    if exact_matches.is_empty() {
+    if targets.is_empty() {
         bail!(lookup_symbol_not_found_message(symbol));
     }
     let traverser = GraphTraverser::new(store);
     let mut seen = HashSet::new();
-    for node in exact_matches {
-        let reach = traverser.godot_dynamic_reachability(node)?;
+    for reach in traverser.godot_dynamic_reachability_of(&targets)? {
         for r in &reach.reached_by {
             match r {
                 GodotReach::SceneOrResourceLink => summary.reached_via_scene = true,
@@ -9953,24 +10142,31 @@ fn symbol_matches(store: &Store, project: &Path, symbol: &str) -> Result<Vec<Nod
     )?;
     let nodes: Vec<Node> = results.into_iter().map(|r| r.node).collect();
     // GDScript `ClassName.member` qualified-name fallback: when the normal
-    // search found no node whose exact `name` equals the queried `symbol` and
-    // `symbol` is shaped `<Recv>.<member>`, try to resolve the dotted form to
-    // the same `Function` node the short name resolves to. GDScript
-    // `class_name X` globals are NOT pushed on the extractor's node stack, so
-    // a class method stores `name == qualified_name == <member>` and no dotted
-    // node exists — this mirrors the committed T2 resolver
-    // (`godot::resolve_class_member`). Returns the resolved nodes directly so
-    // callers/impact/query all resolve the dotted form to the exact target.
+    // search found no node whose exact `name` equals the queried `symbol`,
+    // resolve the dotted form through the class's file.
     if nodes.iter().all(|n| n.name != symbol)
-        && let Some(mut resolved) = resolve_gdscript_class_member(store, symbol)?
-        && !resolved.is_empty()
+        && let Some(resolved) = gdscript_class_member_targets(store, symbol)?
     {
-        for node in &mut resolved {
-            node.qualified_name = symbol.to_string();
-        }
         return Ok(resolved);
     }
     Ok(nodes)
+}
+
+/// The `Function` nodes a GDScript `<Recv>.<member>` names, each written as
+/// `symbol`, or `None` when `<Recv>` is no GDScript `class_name` with such a
+/// member ([`resolve_gdscript_class_member`]). GDScript `class_name X` globals
+/// are NOT pushed on the extractor's node stack, so a class method stores
+/// `name == qualified_name == <member>` and no dotted node exists — this
+/// mirrors the committed T2 resolver (`godot::resolve_class_member`), so
+/// callers/impact/query all resolve the dotted form to the exact target.
+fn gdscript_class_member_targets(store: &Store, symbol: &str) -> Result<Option<Vec<Node>>> {
+    let Some(mut resolved) = resolve_gdscript_class_member(store, symbol)? else {
+        return Ok(None);
+    };
+    for node in &mut resolved {
+        node.qualified_name = symbol.to_string();
+    }
+    Ok(Some(resolved))
 }
 
 /// Resolve a GDScript `<Recv>.<member>` symbol to the `Function` node(s) named
@@ -10609,8 +10805,10 @@ fn resolve_required_project(path: Option<PathBuf>) -> Result<PathBuf> {
             project.display(),
             project.display()
         ),
+        // `sync` is the supported upgrade (docs/cli.md, Extraction-version
+        // upgrades): it rebuilds the index with this version.
         ExtractionStatus::Outdated { built } => bail!(
-            "CodeGraph index in {} is outdated (built with extraction version {built}); run `codegraph index --force {}` to rebuild it",
+            "CodeGraph index in {} is outdated (built with extraction version {built}); run `codegraph sync {}` to rebuild it with this version",
             project.display(),
             project.display()
         ),
@@ -11158,6 +11356,9 @@ impl<'a> From<&'a SearchResult> for SearchOutput<'a> {
 #[serde(rename_all = "camelCase")]
 struct FileOutput<'a> {
     path: &'a str,
+    /// Whether the file is a test file ([`is_test_path`], upstream's
+    /// `isTestPath`), as `--tests` and `--no-tests` read it.
+    is_test: bool,
     language: Language,
     node_count: i64,
     size: i64,
@@ -11170,6 +11371,7 @@ impl<'a> From<&'a FileRecord> for FileOutput<'a> {
     fn from(file: &'a FileRecord) -> Self {
         Self {
             path: &file.path,
+            is_test: is_test_path(&file.path),
             language: file.language,
             node_count: file.node_count,
             size: file.size,
@@ -11257,9 +11459,16 @@ fn print_related_report(
             }
             continue;
         }
-        for node in definition.nodes.iter().take(report.limit) {
+        let shown_nodes = definition
+            .nodes
+            .iter()
+            .take(report.limit)
+            .collect::<Vec<_>>();
+        let own = own_edges(&shown_nodes, &definition.edges, related);
+        for node in shown_nodes {
+            let own = &own[node.id.as_str()];
             // Kinds other than a plain call — `[instantiates]`, `[references]`.
-            let kinds = relationships(node, &definition.edges, related)
+            let kinds = relationships(own)
                 .into_iter()
                 .filter(|kind| *kind != "calls")
                 .collect::<Vec<_>>();
@@ -11268,8 +11477,24 @@ fn print_related_report(
             } else {
                 format!(" [{}]", kinds.join(", "))
             };
-            println!("{:<12}{}{relation}", node.kind, node_name(node));
-            println!("  {}:{}\n", escape_name(&node.file_path), node.start_line);
+            let itself = if definition.recursive.contains(&node.id) {
+                " (calls itself)"
+            } else {
+                ""
+            };
+            // A caller is listed at the lines its calls sit on, the lines to
+            // edit; a callee at its own declaration, where a call leads.
+            let sites = match related {
+                Related::Callers => call_site_lines(own.iter().copied()),
+                Related::Callees => Vec::new(),
+            };
+            let at = if sites.is_empty() {
+                node.start_line.to_string()
+            } else {
+                format_call_site_lines(&sites, CALL_SITES_SHOWN)
+            };
+            println!("{:<12}{}{itself}{relation}", node.kind, node_name(node));
+            println!("  {}:{at}\n", escape_name(&node.file_path));
         }
         if definition.nodes.len() > report.limit {
             println!(
@@ -11329,6 +11554,30 @@ fn print_files_grouped(files: &[FileRecord]) {
         }
         println!();
     }
+}
+
+/// `files` grouped by the package that owns them
+/// ([`codegraph_graph::owning_package`]): each package's manifest is read
+/// from `project` now, within the project's read limit.
+fn print_files_by_package(project: &Path, files: &[FileRecord]) -> Result<()> {
+    let config = Config::load_for_paths(None, &index_paths(project)?)?;
+    let canonical = fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
+    let groups = PackageLookup::new(project, &canonical, config.indexing.max_file_size)
+        .group(files, |file| file.path.as_str());
+    println!("\n{}:\n", listing_title(&groups));
+    for group in &groups {
+        println!("{}:", group_title(group));
+        for file in &group.files {
+            println!(
+                "  {} ({}, {} symbols)",
+                escape_name(&file.path),
+                file.language,
+                file.node_count
+            );
+        }
+        println!();
+    }
+    Ok(())
 }
 
 fn print_files_tree(files: &[FileRecord], max_depth: Option<usize>) {

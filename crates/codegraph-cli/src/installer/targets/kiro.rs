@@ -209,8 +209,9 @@ fn write_mcp_entry(ctx: &InstallContext, loc: Location) -> (FileWrite, Option<St
 }
 
 // Ports removeSteeringEntry (kiro.ts:158). The steering doc is CodeGraph's
-// own, so a link there is deleted like the file, as upstream does (#2768);
-// the note is for a deletion that went wrong.
+// own, so a link there is deleted like the file, as upstream does (#2768),
+// in a project only where a read would reach it ([`delete_file`]); the note
+// is for a deletion left undone or gone wrong.
 fn remove_steering_entry(ctx: &InstallContext, loc: Location) -> (FileWrite, Option<String>) {
     let file = steering_path(ctx, loc);
     if !file.exists() {

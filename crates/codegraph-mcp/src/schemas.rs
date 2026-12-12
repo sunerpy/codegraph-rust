@@ -184,6 +184,75 @@ mod tests {
         );
     }
 
+    /// `codegraph_explore` picks its default `maxFiles` by project size, so the
+    /// schema has no `default` (a client that fills defaults in would send it
+    /// over the size-based one), and the description's file counts, tier
+    /// bounds and character caps are the budget's own.
+    #[test]
+    fn explore_max_files_states_the_size_based_default() {
+        use crate::explore_budget::get_explore_output_budget;
+        let tools = tool_definitions();
+        let max_files = &tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "codegraph_explore")
+            .expect("explore tool exists")["inputSchema"]["properties"]["maxFiles"];
+        assert!(
+            max_files.get("default").is_none(),
+            "no schema default: {max_files}"
+        );
+        let description = max_files["description"].as_str().expect("description");
+
+        let files = |count: i64| get_explore_output_budget(count).default_max_files;
+        assert_eq!(files(0), files(149), "one tier below 150 files");
+        assert_eq!(files(150), files(499), "one tier from 150 to 499 files");
+        assert_eq!(files(500), files(i64::MAX), "one default from 500 files");
+        assert_ne!(files(149), files(150));
+        assert_ne!(files(499), files(500));
+        let sizes = [0, 149, 150, 499, 500, 4999, 5000, 14_999, 15_000, i64::MAX];
+        let chars: Vec<usize> = sizes
+            .iter()
+            .map(|count| get_explore_output_budget(*count).max_output_chars)
+            .collect();
+        let (least, most) = (chars.iter().min().unwrap(), chars.iter().max().unwrap());
+        for stated in [
+            "1–20".to_string(),
+            format!("{} files below 150 indexed files", files(149)),
+            format!("{} below 500", files(499)),
+            format!("{} otherwise", files(500)),
+            format!("about {}K–{}K by project size", least / 1000, most / 1000),
+        ] {
+            assert!(
+                description.contains(&stated),
+                "the maxFiles description must state {stated:?}: {description}"
+            );
+        }
+    }
+
+    /// `codegraph_files` offers the by-package listing (upstream #3090).
+    #[test]
+    fn files_format_offers_package() {
+        let tools = tool_definitions();
+        let format = &tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "codegraph_files")
+            .expect("files tool exists")["inputSchema"]["properties"]["format"];
+        assert_eq!(
+            format["enum"],
+            serde_json::json!(["tree", "flat", "grouped", "package"]),
+            "{format}"
+        );
+        assert!(
+            format["description"]
+                .as_str()
+                .is_some_and(|text| text.contains("\"package\"")),
+            "{format}"
+        );
+    }
+
     #[test]
     fn trace_and_context_tools_do_not_exist() {
         let tools = tool_definitions();

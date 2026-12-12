@@ -18,7 +18,10 @@ use std::sync::LazyLock;
 
 use codegraph_core::display::{escape_name, node_name};
 use codegraph_core::types::{Edge, EdgeKind, Node, NodeKind};
-use codegraph_graph::query::scoring::{extract_search_terms, is_distinctive_identifier};
+use codegraph_graph::query::scoring::{
+    blank_non_ascii_words, extract_search_terms, is_distinctive_identifier, meets_query_word_floor,
+    split_at_cjk_switches,
+};
 use codegraph_graph::synthesized_hop::describe_synthesized_hop;
 use regex::Regex;
 use serde::Serialize;
@@ -182,6 +185,12 @@ static DOTTED: LazyLock<Regex> = LazyLock::new(|| {
 });
 static LOWERCASE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?-u)\b([a-z][a-z0-9]{2,})\b").expect("lowercase pattern"));
+/// A run of letters, digits, marks, `_` and `$` in any script, and the
+/// joiners within one (upstream `c12a7b6a`).
+static NAME_RUN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[\p{L}\p{N}\p{M}_$]+").expect("name run pattern"));
+static NAME_JOINER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[_$]+").expect("name joiner pattern"));
 
 /// The common English words `extractSymbolsFromQuery` drops (b635dd46
 /// 116-138).
@@ -342,11 +351,17 @@ const COMMON_WORDS: &[&str] = &[
 ];
 
 /// The names a query seems to spell as code symbols, upstream
-/// `extractSymbolsFromQuery` (b635dd46 52-141): camelCase and PascalCase
-/// words, snake_case and SCREAMING_SNAKE identifiers, acronyms, dotted paths
-/// and their parts, and plain lowercase words, once each in that order, the
-/// common English words left out. The COBOL copybook names it also reads are
-/// not ported (Rust indexes no COBOL).
+/// `extractSymbolsFromQuery` (b635dd46 52-141, `c12a7b6a`): camelCase and
+/// PascalCase words, snake_case and SCREAMING_SNAKE identifiers, acronyms,
+/// dotted paths and their parts, plain lowercase words, then names with a
+/// letter outside ASCII, once each in that order, the common English words
+/// left out. The ASCII patterns see a word with a non-ASCII letter and no
+/// Han, kana or Hangul blanked out, so `état` is not read as `tat`; such a
+/// name is taken whole, as written and by its words when it joins words
+/// with `_` or switches between Han, kana or Hangul and another script
+/// (`get用户信息`, `NavMeshAgent类型`), and no part of a word becomes a name of
+/// its own. The COBOL copybook names it also reads are not ported (Rust
+/// indexes no COBOL).
 pub fn extract_symbols_from_query(query: &str) -> Vec<String> {
     let mut symbols: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -355,9 +370,10 @@ pub fn extract_symbols_from_query(query: &str) -> Vec<String> {
             symbols.push(symbol.to_string());
         }
     };
+    let ascii_view = blank_non_ascii_words(query);
     let found = |pattern: &Regex| -> Vec<String> {
         pattern
-            .captures_iter(query)
+            .captures_iter(&ascii_view)
             .filter_map(|captures| captures.get(1))
             .map(|matched| matched.as_str().to_string())
             .collect()
@@ -388,6 +404,25 @@ pub fn extract_symbols_from_query(query: &str) -> Vec<String> {
     }
     for symbol in found(&LOWERCASE) {
         add(&symbol);
+    }
+    // Names with a letter outside ASCII, whole runs only (upstream #2005
+    // keeps partial Chinese words out of search).
+    for run in NAME_RUN.find_iter(query).map(|m| m.as_str()) {
+        if run.is_ascii() {
+            continue;
+        }
+        let words: Vec<&str> = NAME_JOINER
+            .split(run)
+            .flat_map(split_at_cjk_switches)
+            .collect();
+        if words.len() > 1 && meets_query_word_floor(run) {
+            add(run);
+        }
+        for word in words {
+            if !word.is_ascii() && meets_query_word_floor(word) {
+                add(word);
+            }
+        }
     }
     symbols.retain(|symbol| !COMMON_WORDS.contains(&symbol.to_ascii_lowercase().as_str()));
     symbols
@@ -1309,8 +1344,9 @@ mod tests {
                 "over",
             ]
         );
-        // JavaScript's `\b` and classes are ASCII: `é` ends a word.
-        assert_eq!(extract_symbols_from_query("café flat"), ["caf", "flat"]);
+        // A word with a letter outside ASCII is taken whole, after the
+        // ASCII patterns, never cut at `é` (#516).
+        assert_eq!(extract_symbols_from_query("café flat"), ["flat", "café"]);
         assert_eq!(
             extract_symbols_from_query("the flow and the data"),
             Vec::<String>::new()
@@ -1320,6 +1356,43 @@ mod tests {
             extract_symbols_from_query("XMLHttpRequest"),
             Vec::<String>::new()
         );
+    }
+
+    /// Upstream `__tests__/cjk-query-tokens.test.ts` "gives context the
+    /// names in other scripts, whole" (#516, #1262).
+    #[test]
+    fn the_query_s_names_in_other_scripts_are_taken_whole() {
+        assert_eq!(
+            extract_symbols_from_query("寻路服务 计算路径"),
+            ["寻路服务", "计算路径"]
+        );
+        assert_eq!(extract_symbols_from_query("로그인"), ["로그인"]);
+        assert_eq!(
+            extract_symbols_from_query("état machine"),
+            ["machine", "état"]
+        );
+        assert_eq!(
+            extract_symbols_from_query("NavMeshAgent类型"),
+            ["NavMeshAgent", "NavMeshAgent类型", "类型"]
+        );
+        assert_eq!(
+            extract_symbols_from_query("get用户信息"),
+            ["get用户信息", "用户信息"]
+        );
+    }
+
+    /// A task of names in Han, kana or Hangul names its entry points: such a
+    /// name counts as one the user chose (#516, #1262).
+    #[test]
+    fn a_cjk_name_the_query_spells_is_a_distinctive_one() {
+        let order = function("注文処理", "src/order.ts", 1);
+        let stock = function("在庫確認", "src/order.ts", 5);
+        assert!(!is_low_confidence(
+            "注文処理 在庫確認",
+            &[order.clone(), stock.clone()]
+        ));
+        let route = function("寻路服务", "src/nav.ts", 1);
+        assert!(!is_low_confidence("寻路服务 计算路径", &[route]));
     }
 
     /// Upstream `__tests__/context-ranking.test.ts` (e8ddc4e2 108-189) and

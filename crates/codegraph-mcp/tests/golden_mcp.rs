@@ -187,8 +187,29 @@ fn normalize_header_line(line: String) -> String {
 
 #[test]
 fn initialize_matches_golden() {
+    initialize_case("initialize");
+}
+
+/// An OpenCode client's `initialize` answer: the instructions name every tool
+/// the way OpenCode lists them, byte for byte as the golden pins them.
+#[test]
+fn initialize_opencode_matches_golden() {
+    initialize_case("initialize_opencode");
+    let (req, golden_resp) = load_golden("initialize_opencode");
+    assert_eq!(req["params"]["clientInfo"]["name"], json!("opencode"));
+    let (_, plain) = load_golden("initialize");
+    parity::assert_opencode_instructions(
+        plain["result"]["instructions"].as_str().unwrap(),
+        golden_resp["result"]["instructions"].as_str().unwrap(),
+        "initialize_opencode.json",
+    );
+}
+
+/// The hand-rolled server's answer to the request of the `initialize`-shaped
+/// golden fixture `name`, against that fixture's response.
+fn initialize_case(name: &str) {
     let project = setup_mini_project();
-    let (req, golden_resp) = load_golden("initialize");
+    let (req, golden_resp) = load_golden(name);
     let resp = roundtrip(project.path(), req);
     let g = &golden_resp["result"];
     let a = &resp["result"];
@@ -210,6 +231,14 @@ fn initialize_matches_golden() {
         json!(env!("CARGO_PKG_VERSION")),
         "serverInfo.version must equal the running crate version"
     );
+    // The title and the icon hosts may show in place of the name.
+    parity::assert_server_brand(&a["serverInfo"], name);
+    for field in ["title", "icons"] {
+        assert_eq!(
+            g["serverInfo"][field], a["serverInfo"][field],
+            "serverInfo.{field} must equal the golden's"
+        );
+    }
     assert_eq!(
         g["instructions"], a["instructions"],
         "instructions must be byte-identical to the golden"
@@ -575,6 +604,101 @@ fn tools_list_honors_codegraph_mcp_tools_allowlist() {
     );
 }
 
+/// `initialize` as a client named `client` sends it, at the golden's version.
+fn initialize_as(client: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2024-11-05", "capabilities": {},
+        "clientInfo": {"name": client, "version": "0"}}})
+}
+
+/// The hand-rolled server's `initialize` and `tools/list` results for a
+/// session a client named `client` opens.
+fn hand_rolled_handshake(project: &Path, client: &str) -> (Value, Value) {
+    let frames: String = [
+        initialize_as(client),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+    ]
+    .iter()
+    .map(|frame| format!("{frame}\n"))
+    .collect();
+    let mut output = Vec::new();
+    McpServer::new(Some(project.to_path_buf()))
+        .run_until_adoption(Cursor::new(frames.into_bytes()), &mut output)
+        .expect("server run");
+    let replies: Vec<Value> = String::from_utf8(output)
+        .expect("utf8 output")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("response json"))
+        .collect();
+    let result_of = |id: i64| -> Value {
+        replies
+            .iter()
+            .find(|reply| reply["id"] == json!(id))
+            .unwrap_or_else(|| panic!("no reply to {id}: {replies:?}"))["result"]
+            .clone()
+    };
+    (result_of(1), result_of(2))
+}
+
+/// OpenCode lists a direct MCP tool as `<server key>_<tool>`, so under the key
+/// `codegraph install` writes its model sees `codegraph_codegraph_explore`. An
+/// OpenCode client reads every tool name that way, in the instructions and in
+/// the tool descriptions, with one sentence for another server key; each tool
+/// keeps its name, and the rest of the text is the plain one.
+#[test]
+fn an_opencode_client_reads_the_tool_names_the_way_opencode_lists_them() {
+    let _env = lock_env();
+    let project = setup_mini_project();
+    let plain_instructions = codegraph_mcp::initialize_result()["instructions"]
+        .as_str()
+        .expect("plain instructions")
+        .to_string();
+    let plain_tools = codegraph_mcp::schemas::visible_tool_definitions();
+    for client in parity::OPENCODE_CLIENT_NAMES {
+        let (initialize, tools) = hand_rolled_handshake(project.path(), client);
+        let ctx = format!("hand-rolled server, clientInfo.name {client:?}");
+        parity::assert_opencode_instructions(
+            &plain_instructions,
+            initialize["instructions"].as_str().expect("instructions"),
+            &ctx,
+        );
+        parity::assert_opencode_tools(&plain_tools, &tools["tools"], &ctx);
+    }
+}
+
+/// Every other client reads the golden handshake: the instructions byte for
+/// byte, and the tools with their golden schemas and descriptions.
+#[test]
+fn other_clients_read_the_golden_handshake() {
+    let _env = lock_env();
+    let project = setup_mini_project();
+    let (_, golden_initialize) = load_golden("initialize");
+    let (_, golden_tools) = load_golden("tools_list");
+    for client in parity::OTHER_CLIENT_NAMES {
+        let (initialize, tools) = hand_rolled_handshake(project.path(), client);
+        assert_eq!(
+            initialize["instructions"], golden_initialize["result"]["instructions"],
+            "{client}: instructions"
+        );
+        assert_eq!(
+            tools["tools"],
+            codegraph_mcp::schemas::visible_tool_definitions(),
+            "{client}: tools"
+        );
+        for (golden, actual) in golden_tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(tools["tools"].as_array().unwrap())
+        {
+            for field in ["name", "description", "inputSchema"] {
+                assert_eq!(golden[field], actual[field], "{client}: {field}");
+            }
+        }
+    }
+}
+
 #[test]
 fn search_matches_golden() {
     run_tool_case("codegraph_search");
@@ -609,32 +733,239 @@ fn node_file_mode_matches_golden() {
 fn status_matches_golden() {
     // Status text differs only in `Database size` MB (the upstream checkpointed its
     // WAL; our copy carries a slightly larger on-disk file). Compare every line
-    // EXCEPT the size line, which is a documented text-formatting diff.
+    // EXCEPT the size line, which is a documented text-formatting diff. The two
+    // version lines compare with their values made placeholders, and those values
+    // are checked against the running crate and extraction version instead.
     let project = setup_mini_project();
     let (req, golden_resp) = load_golden("codegraph_status");
     let resp = roundtrip(project.path(), req);
+    let golden_text = golden_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    let actual_text = resp["result"]["content"][0]["text"].as_str().unwrap();
     let strip_size = |t: &str| -> Vec<String> {
         t.lines()
             .filter(|l| !l.starts_with("**Database size:**"))
-            .map(str::to_string)
+            .map(parity::normalize_status_versions)
             .collect()
     };
-    let g = strip_size(
-        golden_resp["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap(),
-    );
-    let a = strip_size(resp["result"]["content"][0]["text"].as_str().unwrap());
+    let g = strip_size(golden_text);
+    let a = strip_size(actual_text);
     assert_eq!(
         g, a,
         "status text (excluding DB size) must match the golden"
     );
+    parity::assert_status_versions(golden_text, actual_text, "codegraph_status.json");
     assert!(
         resp["result"]["content"][0]["text"]
             .as_str()
             .unwrap()
             .contains("**Database size:**"),
         "status still renders a Database size line"
+    );
+}
+
+/// Change the mini project's database through the store, holding the index
+/// lease the way a writer does, and fold the write back into the database so
+/// no `-wal`/`-shm` stays beside it.
+fn write_store(project: &Path, write: impl FnOnce(&codegraph_store::Store)) {
+    let paths = codegraph_core::IndexPaths::resolve(project, None).unwrap();
+    let _lease = codegraph_store::IndexLease::acquire_exclusive_existing(
+        &paths,
+        std::time::Instant::now() + std::time::Duration::from_secs(10),
+        || false,
+    )
+    .expect("hold the index lease");
+    let store = codegraph_store::Store::open(&paths.current_db()).expect("open the database");
+    write(&store);
+    store.restore_default_pragmas().expect("checkpoint");
+}
+
+/// The mini project's `project_metadata` value for `key`, read the way a
+/// reader opens the index.
+fn stored_metadata(project: &Path, key: &str) -> Option<String> {
+    let paths = codegraph_core::IndexPaths::resolve(project, None).unwrap();
+    let store = codegraph_store::Store::open_for_read(
+        &paths,
+        std::time::Instant::now() + std::time::Duration::from_secs(10),
+        || false,
+    )
+    .expect("open the index for a read");
+    store.get_project_metadata(key).expect("read metadata")
+}
+
+fn status_text(project: &Path) -> String {
+    let (req, _) = load_golden("codegraph_status");
+    let resp = roundtrip(project, req);
+    assert_ne!(resp["result"]["isError"], json!(true), "{resp}");
+    resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("status text")
+        .to_string()
+}
+
+/// The status lines from `**Backend:**` on, up to and including
+/// `**Journal mode:**`.
+fn backend_to_journal(text: &str) -> Vec<String> {
+    text.lines()
+        .skip_while(|line| !line.starts_with("**Backend:**"))
+        .skip(1)
+        .take_while(|line| !line.starts_with("**Journal mode:**"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// A file the index could not read is stored as indexing records one: the
+/// size no file has, no nodes, and the one `read failed: <kind>` error. The
+/// row is written through the store, so no platform's permissions are needed.
+#[test]
+fn status_counts_a_file_the_index_could_not_read() {
+    let project = setup_mini_project();
+    write_store(project.path(), |store| {
+        let unread =
+            codegraph_extract::engine::read_failure_result(std::io::ErrorKind::PermissionDenied);
+        store
+            .upsert_file(&codegraph_core::types::FileRecord {
+                path: "src/locked.ts".to_string(),
+                content_hash: String::new(),
+                language: codegraph_core::types::Language::TypeScript,
+                size: codegraph_core::source_file::UNREADABLE_SIZE,
+                modified_at: codegraph_core::source_file::UNREADABLE_MODIFIED_AT,
+                indexed_at: 1,
+                node_count: 0,
+                errors: unread.errors,
+                generated: false,
+            })
+            .expect("store the unreadable file's row");
+    });
+
+    let text = status_text(project.path());
+    assert!(
+        text.lines().any(|line| line
+            .contains("1 file could not be read, so its symbols are missing: src/locked.ts")),
+        "{text}"
+    );
+}
+
+/// The Lua rows [`status_names_no_language_whose_only_file_it_could_not_read`]
+/// and [`status_names_a_language_whose_readable_file_yielded_no_symbol`] store:
+/// one the index could not read, and, with `with_an_empty_one`, one it read
+/// that yielded only its file node.
+fn store_lua_rows(store: &codegraph_store::Store, with_an_empty_one: bool) {
+    let unread =
+        codegraph_extract::engine::read_failure_result(std::io::ErrorKind::PermissionDenied);
+    let locked = codegraph_core::types::FileRecord {
+        path: "tools/locked.lua".to_string(),
+        content_hash: String::new(),
+        language: codegraph_core::types::Language::Lua,
+        size: codegraph_core::source_file::UNREADABLE_SIZE,
+        modified_at: codegraph_core::source_file::UNREADABLE_MODIFIED_AT,
+        indexed_at: 1,
+        node_count: 0,
+        errors: unread.errors,
+        generated: false,
+    };
+    store
+        .upsert_file(&locked)
+        .expect("store the unreadable file's row");
+    if with_an_empty_one {
+        store
+            .upsert_file(&codegraph_core::types::FileRecord {
+                path: "tools/x.lua".to_string(),
+                content_hash: "0".repeat(64),
+                size: 38,
+                modified_at: 1,
+                node_count: 1,
+                errors: Vec::new(),
+                ..locked
+            })
+            .expect("store the empty file's row");
+    }
+}
+
+/// A language whose only file the index could not read is not one that yielded
+/// no symbols; its row still counts the file.
+#[test]
+fn status_names_no_language_whose_only_file_it_could_not_read() {
+    let project = setup_mini_project();
+    write_store(project.path(), |store| store_lua_rows(store, false));
+
+    let text = status_text(project.path());
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines.contains(&"- lua: 1 (0 with symbols)"), "{text}");
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.starts_with("**No symbols from:**")),
+        "{text}"
+    );
+    assert!(
+        text.contains("1 file could not be read, so its symbols are missing: tools/locked.lua"),
+        "{text}"
+    );
+}
+
+/// A file of the same language the index read, and which yielded no symbol,
+/// still names the language.
+#[test]
+fn status_names_a_language_whose_readable_file_yielded_no_symbol() {
+    let project = setup_mini_project();
+    write_store(project.path(), |store| store_lua_rows(store, true));
+
+    let text = status_text(project.path());
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines.contains(&"- lua: 2 (0 with symbols)"), "{text}");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("**No symbols from:** lua —")),
+        "{text}"
+    );
+}
+
+/// Between the backend and the journal mode, status names the CodeGraph and
+/// extraction version that built the index, the ones running, and whether a
+/// re-index is recommended: upstream `handleStatus`'s three lines.
+#[test]
+fn status_names_the_version_that_built_the_index_and_the_one_running() {
+    let project = setup_mini_project();
+    let built_with = stored_metadata(project.path(), "indexed_with_version")
+        .expect("the mini index records the version that built it");
+    let ev = codegraph_store::CURRENT_EXTRACTION_VERSION;
+
+    let text = status_text(project.path());
+    assert_eq!(
+        backend_to_journal(&text),
+        [
+            format!("**Index built with:** CodeGraph v{built_with} (extraction {ev})"),
+            format!(
+                "**Running CodeGraph:** v{} (extraction {ev})",
+                env!("CARGO_PKG_VERSION")
+            ),
+            "**Re-index recommended:** no".to_string(),
+        ],
+        "{text}"
+    );
+}
+
+#[test]
+fn status_names_an_index_whose_builder_did_not_record_its_version() {
+    let project = setup_mini_project();
+    write_store(project.path(), |store| {
+        store
+            .delete_project_metadata("indexed_with_version")
+            .expect("drop the recorded version");
+    });
+    let ev = codegraph_store::CURRENT_EXTRACTION_VERSION;
+
+    let text = status_text(project.path());
+    assert_eq!(
+        backend_to_journal(&text).first().map(String::as_str),
+        Some(
+            format!("**Index built with:** an earlier CodeGraph version (extraction {ev})")
+                .as_str()
+        ),
+        "{text}"
     );
 }
 
@@ -866,6 +1197,424 @@ fn explore_surfaces_dynamic_boundary_section() {
         text.contains("> These sites choose their call target at runtime"),
         "explore output missing the boundary footer:\n{text}"
     );
+}
+
+/// Upstream #3018: `codegraph_search` shows a `path:` match at limit 1
+/// instead of "No results found" when more than one symbol outside the filter
+/// ranks ahead of it, and still answers "No results found" when nothing
+/// passes the filter.
+#[test]
+fn search_path_filter_finds_its_match_at_limit_one() {
+    let mut noise: Vec<String> = (0..120)
+        .map(|i| format!("export function authenticate{i}(): number {{ return {i}; }}"))
+        .collect();
+    noise.push("export function authenticate(): void {}".to_string());
+    let noise = noise.join("\n") + "\n";
+    let project = index_fixture(&[
+        ("aaa/noise.ts", noise.as_str()),
+        (
+            "product/handler.ts",
+            "export function authenticateUserHandler(): void {}\nexport function zzNeedleHandler(): void {}\n",
+        ),
+    ]);
+    let search = |query: &str| {
+        let resp = roundtrip(
+            project.path(),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "codegraph_search",
+                    "arguments": { "query": query, "limit": 1, "projectPath": "/placeholder" }
+                }
+            }),
+        );
+        assert_ne!(resp["result"]["isError"], json!(true), "{resp}");
+        resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let found = search("authenticate path:product/");
+    assert!(found.contains("authenticateUserHandler"), "{found}");
+    let absent = search("authenticate path:absent/");
+    assert!(absent.contains("No results found"), "{absent}");
+}
+
+/// Write `files` under a fresh temp project and return its root.
+fn write_fixture_tree(files: &[(&str, &str)]) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let base =
+        std::env::temp_dir().join(format!("cg-mcp-res-{}-{nanos}-{seq}", std::process::id()));
+    for (rel, src) in files {
+        let dst = base.join(rel);
+        fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        fs::write(&dst, src).unwrap();
+    }
+    base
+}
+
+/// [`index_fixture`] plus the resolver, so a call into another file has its
+/// edge.
+fn index_resolved_fixture(files: &[(&str, &str)]) -> TestProject {
+    let project = TestProject {
+        path: write_fixture_tree(files),
+    };
+    let rels: Vec<&str> = files.iter().map(|(rel, _)| *rel).collect();
+    index_resolved_tree(project.path(), &rels);
+    project
+}
+
+/// Index the files `rels` names under `base`, as they are on disk, and resolve
+/// the references between them. A file without a language is left out.
+fn index_resolved_tree(base: &Path, rels: &[&str]) {
+    use codegraph_core::node_id::hash_content;
+    use codegraph_core::types::{FileRecord, Language};
+    use codegraph_extract::engine::{detect_language, extract_file};
+    use codegraph_resolve::{ReferenceResolver, StoreResolutionContext};
+    use codegraph_store::Store;
+
+    let mut store = Store::open(&base.join(".codegraph").join("codegraph.db")).unwrap();
+    let mut indexed = Vec::new();
+    for rel in rels {
+        if detect_language(rel) == Language::Unknown {
+            continue;
+        }
+        let source = fs::read_to_string(base.join(rel)).unwrap();
+        let metadata = fs::metadata(base.join(rel)).unwrap();
+        let modified_at = metadata
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let result = extract_file(base, rel).unwrap();
+        store
+            .upsert_file(&FileRecord {
+                path: (*rel).to_string(),
+                content_hash: hash_content(&source),
+                language: detect_language(rel),
+                size: metadata.len() as i64,
+                modified_at,
+                indexed_at: 0,
+                node_count: result.nodes.len() as i64,
+                errors: Vec::new(),
+                generated: false,
+            })
+            .unwrap();
+        store.upsert_nodes(&result.nodes).unwrap();
+        store.insert_edges(&result.edges).unwrap();
+        store
+            .insert_unresolved_refs(&result.unresolved_references)
+            .unwrap();
+        indexed.push((*rel).to_string());
+    }
+    let mut resolver = ReferenceResolver::new(base.to_string_lossy().to_string());
+    resolver.initialize(&StoreResolutionContext::new(&store, base.to_string_lossy()));
+    resolver
+        .extract_and_persist_frameworks(&mut store, &indexed)
+        .unwrap();
+    resolver.run_post_extract(&mut store).unwrap();
+    resolver.resolve_and_persist(&mut store).unwrap();
+    drop(store);
+    let paths = codegraph_core::IndexPaths::resolve(base, None).unwrap();
+    codegraph_store::test_support::finalize_current_test_fixture(&paths).unwrap();
+}
+
+/// The blast-radius entry `explore` prints for `name`, or `""`.
+fn blast_radius_line(text: &str, name: &str) -> String {
+    let lead = format!("- `{name}`");
+    text.lines()
+        .find(|line| line.starts_with(&lead))
+        .unwrap_or_default()
+        .to_string()
+}
+
+const RUST_UNIT_TESTS_CARGO: &str =
+    "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+
+const RUST_UNIT_TESTS_STORE: &str = concat!(
+    "pub fn create_note() -> u32 { 1 }\n",
+    "pub fn inline_target() -> u32 { 2 }\n",
+    "pub fn prod_only_target() -> u32 { 3 }\n",
+    "pub fn not_test_target() -> u32 { 4 }\n",
+    "\n",
+    "#[cfg(test)]\n",
+    "mod tests;\n",
+    "\n",
+    "#[cfg(test)]\n",
+    "mod inline_tests {\n",
+    "    use super::*;\n",
+    "    #[test]\n",
+    "    fn checks_inline() { let n = inline_target(); assert_eq!(n, 2); }\n",
+    "}\n",
+    "\n",
+    "#[cfg(not(test))]\n",
+    "mod real {\n",
+    "    use super::*;\n",
+    "    pub fn uses_not_test() -> u32 { not_test_target() }\n",
+    "}\n",
+);
+
+const RUST_UNIT_TESTS_STORE_TESTS: &str = concat!(
+    "use super::*;\n",
+    "#[test]\n",
+    "fn checks_create_note() { let n = create_note(); assert_eq!(n, 1); }\n",
+);
+
+const RUST_UNIT_TESTS_API: &str = concat!(
+    "use crate::store::{create_note, prod_only_target};\n",
+    "pub fn handler() -> u32 { create_note() + prod_only_target() }\n",
+);
+
+/// Upstream `explore-blast-radius.test.ts`'s Rust project (#3265): a store
+/// with an out-of-line `#[cfg(test)] mod tests;`, an inline
+/// `#[cfg(test)] mod inline_tests`, a `#[cfg(not(test))] mod real`, and an
+/// API module calling into it.
+fn index_rust_unit_tests_fixture() -> TestProject {
+    index_resolved_fixture(&[
+        ("Cargo.toml", RUST_UNIT_TESTS_CARGO),
+        ("src/lib.rs", "pub mod store;\npub mod api;\n"),
+        ("src/store.rs", RUST_UNIT_TESTS_STORE),
+        ("src/store/tests.rs", RUST_UNIT_TESTS_STORE_TESTS),
+        ("src/api.rs", RUST_UNIT_TESTS_API),
+    ])
+}
+
+/// Upstream #3265: a `tests.rs` that the parent's `#[cfg(test)] mod tests;`
+/// loads is a test file in the blast radius, though its path is no test path.
+#[test]
+fn explore_blast_radius_counts_a_cfg_test_module_file_as_a_test() {
+    let project = index_rust_unit_tests_fixture();
+    let text = explore_text(project.path(), "create_note");
+    let line = blast_radius_line(&text, "create_note");
+    assert!(line.contains("in `src/api.rs`"), "{line}\n{text}");
+    assert!(
+        line.contains("tests: `src/store/tests.rs`"),
+        "the #[cfg(test)] mod tests; file must read as a test: {line}\n{text}"
+    );
+}
+
+/// Upstream #3265: a caller inside an inline `#[cfg(test)]` module is a test.
+/// Callers are judged one by one, so the file counts as a test file while the
+/// production code beside the module stays production code.
+#[test]
+fn explore_blast_radius_counts_an_inline_cfg_test_caller_as_a_test() {
+    let project = index_rust_unit_tests_fixture();
+    let text = explore_text(project.path(), "inline_target");
+    let line = blast_radius_line(&text, "inline_target");
+    assert!(
+        line.contains("tests: `src/store.rs`"),
+        "a caller inside #[cfg(test)] mod inline_tests must read as a test: {line}\n{text}"
+    );
+    assert!(!line.contains("no tests found"), "{line}");
+}
+
+/// Upstream #3265's negatives: a production caller and a caller inside a
+/// `#[cfg(not(test))]` module are no tests.
+#[test]
+fn explore_blast_radius_keeps_production_and_cfg_not_test_callers_out_of_the_tests() {
+    let project = index_rust_unit_tests_fixture();
+    let prod = blast_radius_line(
+        &explore_text(project.path(), "prod_only_target"),
+        "prod_only_target",
+    );
+    assert!(prod.contains("in `src/api.rs`"), "{prod}");
+    assert!(!prod.contains("tests:"), "{prod}");
+    let not_test = blast_radius_line(
+        &explore_text(project.path(), "not_test_target"),
+        "not_test_target",
+    );
+    assert!(not_test.contains("in `src/store.rs`"), "{not_test}");
+    assert!(!not_test.contains("tests:"), "{not_test}");
+}
+
+/// Upstream #3343: a Rust file named like no identifier is no module a parent
+/// declares. Explore still answers, and the `tests.rs` beside it is a test.
+#[test]
+fn explore_blast_radius_reads_past_a_rust_file_named_like_no_identifier() {
+    let project = index_resolved_fixture(&[
+        ("Cargo.toml", RUST_UNIT_TESTS_CARGO),
+        ("src/lib.rs", "pub mod store;\n"),
+        (
+            "src/store.rs",
+            "pub fn create_note() -> u32 { 1 }\n\n#[cfg(test)]\nmod tests;\n",
+        ),
+        ("src/store/tests.rs", RUST_UNIT_TESTS_STORE_TESTS),
+        (
+            "src/store/odd(name.rs",
+            "use crate::store::create_note;\npub fn odd_caller() -> u32 { create_note() }\n",
+        ),
+    ]);
+    let text = explore_text(project.path(), "create_note");
+    let line = blast_radius_line(&text, "create_note");
+    assert!(line.contains("`src/store/odd(name.rs`"), "{line}\n{text}");
+    assert!(
+        line.contains("tests: `src/store/tests.rs`"),
+        "{line}\n{text}"
+    );
+}
+
+/// Upstream #3265 in the indirect-test note: a caller two hops up inside a
+/// `#[cfg(test)]` module file is the test the note reports.
+#[test]
+fn explore_indirect_test_note_counts_a_cfg_test_caller_two_hops_up() {
+    let project = index_resolved_fixture(&[
+        ("Cargo.toml", RUST_UNIT_TESTS_CARGO),
+        ("src/lib.rs", "pub mod store;\npub mod api;\n"),
+        (
+            "src/store.rs",
+            "pub fn deep_target() -> u32 { 5 }\n\n#[cfg(test)]\nmod tests;\n",
+        ),
+        (
+            "src/api.rs",
+            "use crate::store::deep_target;\npub fn wrapper() -> u32 { deep_target() }\n",
+        ),
+        (
+            "src/store/tests.rs",
+            "use crate::api::wrapper;\n#[test]\nfn checks_wrapper() { assert_eq!(wrapper(), 5); }\n",
+        ),
+    ]);
+    let text = explore_text(project.path(), "deep_target");
+    let line = blast_radius_line(&text, "deep_target");
+    assert!(line.contains("in `src/api.rs`"), "{line}\n{text}");
+    assert!(
+        line.contains("; tested via callers: `src/store/tests.rs`"),
+        "{line}\n{text}"
+    );
+}
+
+/// The blast radius's tests are the engine's wide reading: a caller in a
+/// project's examples counts as a test, as upstream's does.
+#[test]
+fn explore_blast_radius_counts_an_example_caller_as_a_test() {
+    let project = index_resolved_fixture(&[
+        (
+            "src/util.ts",
+            "export function formatDate(d: number): string { return String(d); }\n",
+        ),
+        (
+            "src/app.ts",
+            "import { formatDate } from './util';\nexport function render(): string { return formatDate(1); }\n",
+        ),
+        (
+            "examples/basic/index.ts",
+            "import { formatDate } from '../../src/util';\nexport function demo(): string { return formatDate(2); }\n",
+        ),
+    ]);
+    let text = explore_text(project.path(), "formatDate");
+    let line = blast_radius_line(&text, "formatDate");
+    assert!(line.contains("in `src/app.ts`"), "{line}\n{text}");
+    assert!(
+        line.contains("tests: `examples/basic/index.ts`"),
+        "{line}\n{text}"
+    );
+}
+
+/// Pins the current state, not a goal. The engine's wide predicate has no
+/// rule for a repo-root `__tests__/` folder or for a `.test.` name with two
+/// extensions (`util.test.d.ts`), nor had upstream's `isTestPath` at
+/// `5da4a41d`, so a function in either file is a production caller. The
+/// narrow predicate the blast radius used earlier read both files as tests.
+/// Each file's own node, which imports the target, still counts as a test, by
+/// the `__tests__` or `test` segment of its qualified name. A change to
+/// `is_test_path` updates this test.
+#[test]
+fn explore_blast_radius_reads_a_root_tests_folder_and_a_two_extension_test_name_as_production() {
+    let project = index_resolved_fixture(&[
+        (
+            "src/util.ts",
+            "export function formatDate(d: number): string { return String(d); }\n",
+        ),
+        (
+            "src/app.ts",
+            "import { formatDate } from './util';\nexport function render(): string { return formatDate(1); }\n",
+        ),
+        (
+            "__tests__/helpers.ts",
+            "import { formatDate } from '../src/util';\nexport function check(): string { return formatDate(2); }\n",
+        ),
+        (
+            "src/util.test.d.ts",
+            "import { formatDate } from './util';\nexport function probe(): string { return formatDate(3); }\n",
+        ),
+    ]);
+    let text = explore_text(project.path(), "formatDate");
+    let line = blast_radius_line(&text, "formatDate");
+    let (callers, tests) = line.split_once("; tests: ").unwrap_or((&line, ""));
+    for file in [
+        "`src/app.ts`",
+        "`__tests__/helpers.ts`",
+        "`src/util.test.d.ts`",
+    ] {
+        assert!(callers.contains(file), "{file} as a caller: {line}\n{text}");
+    }
+    for file in ["`__tests__/helpers.ts`", "`src/util.test.d.ts`"] {
+        assert!(tests.contains(file), "{file} as a test: {line}\n{text}");
+    }
+}
+
+/// Guard: a caller file edited since the last sync is judged by its path
+/// alone, and so is a file whose parent module file was edited: neither
+/// drifted source is read for its `#[cfg(test)]` modules.
+#[test]
+fn explore_blast_radius_judges_a_drifted_caller_file_by_its_path() {
+    let project = index_rust_unit_tests_fixture();
+    let store = project.path().join("src/store.rs");
+    fs::write(&store, format!("{RUST_UNIT_TESTS_STORE}// edited\n")).unwrap();
+    let inline = blast_radius_line(
+        &explore_text(project.path(), "inline_target"),
+        "inline_target",
+    );
+    assert!(inline.contains("in `src/store.rs`"), "{inline}");
+    assert!(!inline.contains("tests:"), "{inline}");
+    let create = blast_radius_line(&explore_text(project.path(), "create_note"), "create_note");
+    assert!(create.contains("`src/store/tests.rs`"), "{create}");
+    assert!(!create.contains("tests:"), "{create}");
+}
+
+/// Guard: a parent module file that links outside the project is not read,
+/// though its record matches what the link leads to, so the file it declares
+/// under `#[cfg(test)]` stays a production caller.
+#[cfg(unix)]
+#[test]
+fn explore_blast_radius_does_not_read_a_parent_module_outside_the_project() {
+    struct Outside(PathBuf);
+    impl Drop for Outside {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let project = TestProject {
+        path: write_fixture_tree(&[
+            ("Cargo.toml", RUST_UNIT_TESTS_CARGO),
+            ("src/lib.rs", "pub mod store;\npub mod api;\n"),
+            ("src/store/tests.rs", RUST_UNIT_TESTS_STORE_TESTS),
+            ("src/api.rs", RUST_UNIT_TESTS_API),
+        ]),
+    };
+    let outside = Outside(project.path().with_extension("outside"));
+    fs::create_dir_all(&outside.0).unwrap();
+    let target = outside.0.join("store.rs");
+    fs::write(&target, RUST_UNIT_TESTS_STORE).unwrap();
+    std::os::unix::fs::symlink(&target, project.path().join("src/store.rs")).unwrap();
+    index_resolved_tree(
+        project.path(),
+        &[
+            "src/lib.rs",
+            "src/store.rs",
+            "src/store/tests.rs",
+            "src/api.rs",
+        ],
+    );
+    let line = blast_radius_line(&explore_text(project.path(), "create_note"), "create_note");
+    assert!(line.contains("`src/store/tests.rs`"), "{line}");
+    assert!(!line.contains("tests:"), "{line}");
 }
 
 #[test]
@@ -1683,4 +2432,365 @@ fn explore_additional_files_list_gated_by_tier() {
         get_explore_output_budget(6000).include_additional_files,
         ">=5000 tier must enable the additional-files list"
     );
+}
+
+/// The mini callers of `add`, row by row, each at the line its call sits on:
+/// `runDemo` calls `add` on line 5, `increment` on line 9, and `app.ts`
+/// imports it on line 1. The golden compares line sets, so the order of the
+/// rows is pinned here; the `codegraph_node` trail of `Counter` names
+/// `runDemo` at line 4, where it instantiates `Counter`.
+#[test]
+fn callers_rows_keep_their_order_at_their_call_sites() {
+    let project = setup_mini_project();
+    let text = |name: &str| {
+        let (request, _) = load_golden(name);
+        let response = roundtrip(project.path(), request);
+        response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(
+        text("codegraph_callers"),
+        "## Callers of add (3 found)\n\n- runDemo (function) - src/app.ts:5\n- increment (method) - src/math.ts:9\n- app.ts (file) - src/app.ts:1"
+    );
+    let node = text("codegraph_node");
+    assert!(
+        node.ends_with("**Called by ←** app.ts (src/app.ts:1), runDemo (src/app.ts:4)"),
+        "{node}"
+    );
+}
+
+/// Upstream `node-overload-spread.test.ts`: 400 TypeScript `num` methods
+/// under an early-sorting folder, one more in another top-level folder, and
+/// the only Python `num` in a late one.
+fn index_spread_fixture() -> TestProject {
+    let mut files: Vec<(String, String)> = (0..40)
+        .map(|f| {
+            let classes = (0..10)
+                .map(|c| {
+                    format!(
+                        "export class C{f}_{c} {{\n  num(v: number): string {{\n    return v.toFixed({c});\n  }}\n}}\n"
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            (format!("aaa_client/m{f:02}.ts"), classes)
+        })
+        .collect();
+    files.push((
+        "bbb_lib/helper.ts".to_string(),
+        "export function num(v: number): number {\n  return Math.round(v);\n}\n".to_string(),
+    ));
+    files.push((
+        "zzz_server/format.py".to_string(),
+        "def num(value):\n    return round(value, 2)\n".to_string(),
+    ));
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(path, source)| (path.as_str(), source.as_str()))
+        .collect();
+    index_fixture(&files)
+}
+
+/// The text of `codegraph_node` with `arguments`, which must not be an error.
+fn node_text(project: &Path, mut arguments: Value) -> String {
+    arguments["projectPath"] = json!("/placeholder");
+    let response = roundtrip(
+        project,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": { "name": "codegraph_node", "arguments": arguments }
+        }),
+    );
+    assert_ne!(response["result"]["isError"], json!(true), "{response}");
+    response["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// The `- \`num\` (<kind>) — <path:line>` list lines of a node answer.
+fn listed_definitions(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter_map(|line| line.strip_prefix("- `num` ("))
+        .filter_map(|rest| rest.split_once(") — ").map(|(_, at)| at))
+        .collect()
+}
+
+#[test]
+fn a_multi_definition_node_answer_renders_the_only_python_body_beside_the_overloads_that_fit() {
+    let project = index_spread_fixture();
+    let text = node_text(
+        project.path(),
+        json!({ "symbol": "num", "includeCode": true }),
+    );
+    assert!(text.contains("**402 definitions named \"num\"**"), "{text}");
+    assert!(
+        text.contains("Returning 17 in full; 385 more listed below"),
+        "{text}"
+    );
+    assert!(
+        text.contains("**Location:** zzz_server/format.py:1"),
+        "{text}"
+    );
+    assert!(text.contains("def num(value):"), "{text}");
+    // The same sixteen TypeScript bodies as before still render, in index
+    // order.
+    let bodies: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("**Location:** "))
+        .filter(|at| at.starts_with("aaa_client/"))
+        .collect();
+    let expected: Vec<String> = (0..10)
+        .map(|c| format!("aaa_client/m00.ts:{}", 2 + 6 * c))
+        .chain((0..6).map(|c| format!("aaa_client/m01.ts:{}", 2 + 6 * c)))
+        .collect();
+    assert_eq!(bodies, expected, "{text}");
+    assert!(!text.contains("(output truncated)"), "{text}");
+}
+
+#[test]
+fn a_multi_definition_node_answer_gives_another_folder_an_early_line_and_names_the_rest() {
+    let project = index_spread_fixture();
+    let text = node_text(
+        project.path(),
+        json!({ "symbol": "num", "includeCode": true }),
+    );
+    let other = text
+        .split_once("**Other definitions**")
+        .map(|(_, rest)| rest)
+        .unwrap_or_else(|| panic!("no list of other definitions:\n{text}"));
+    let listed = listed_definitions(other);
+    assert_eq!(listed.len(), 20, "{text}");
+    assert!(listed.contains(&"bbb_lib/helper.ts:1"), "{text}");
+    assert!(
+        text.lines()
+            .any(|line| line == "- … +365 more: 365 typescript in aaa_client/"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_multi_definition_node_list_keeps_every_language_and_folder_in_twenty_lines() {
+    let project = index_spread_fixture();
+    let text = node_text(project.path(), json!({ "symbol": "num" }));
+    let listed = listed_definitions(&text);
+    assert!(listed.len() <= 20, "{} lines:\n{text}", listed.len());
+    assert!(
+        text.contains("- `num` (function) — zzz_server/format.py:1"),
+        "{text}"
+    );
+    assert!(
+        text.contains("- `num` (function) — bbb_lib/helper.ts:1"),
+        "{text}"
+    );
+    assert!(
+        text.lines().any(|line| line.starts_with("- … +")
+            && line.ends_with(" typescript in aaa_client/")
+            && line.contains(" more: ")),
+        "{text}"
+    );
+    assert!(!text.contains("(output truncated)"), "{text}");
+}
+
+/// A set that fits every cap reads exactly as it did before the caps:
+/// every definition in index order, nothing listed (upstream's "fits every
+/// cap" case).
+#[test]
+fn a_multi_definition_node_answer_that_fits_every_cap_reads_as_before() {
+    let project = index_fixture(&[
+        (
+            "a/x.ts",
+            "export function num(v: number): string {\n  return String(v);\n}\n",
+        ),
+        ("b/y.py", "def num(value):\n    return str(value)\n"),
+        (
+            "c/z.ts",
+            "export function num(v: number): number {\n  return v;\n}\n",
+        ),
+    ]);
+    let with_code = node_text(
+        project.path(),
+        json!({ "symbol": "num", "includeCode": true }),
+    );
+    assert_eq!(
+        with_code,
+        "**3 definitions named \"num\"**\nReturning 3 in full — pick the one you need (no Read required).\n\n## num (function)\n\n**Location:** a/x.ts:1\n**Signature:** `(v: number): string`\n\n```typescript\n1\texport function num(v: number): string {\n2\t  return String(v);\n3\t}\n```\n\n---\n\n## num (function)\n\n**Location:** b/y.py:1\n**Signature:** `(value)`\n\n```python\n1\tdef num(value):\n2\t    return str(value)\n```\n\n---\n\n## num (function)\n\n**Location:** c/z.ts:1\n**Signature:** `(v: number): number`\n\n```typescript\n1\texport function num(v: number): number {\n2\t  return v;\n3\t}\n```\n"
+    );
+    let list = node_text(project.path(), json!({ "symbol": "num" }));
+    assert_eq!(
+        list,
+        "**3 definitions named \"num\"**\n\nRe-query with `includeCode: true` to get every body in one call — no need to pick one first.\n\n- `num` (function) — a/x.ts:1\n- `num` (function) — b/y.py:1\n- `num` (function) — c/z.ts:1"
+    );
+}
+
+/// The result of one `codegraph_files` call on `project`.
+fn files_result(project: &Path, mut arguments: Value) -> Value {
+    arguments["projectPath"] = json!("/placeholder");
+    let response = roundtrip(
+        project,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": { "name": "codegraph_files", "arguments": arguments }
+        }),
+    );
+    response["result"].clone()
+}
+
+/// A monorepo indexed from its sources, with its manifests written beside
+/// them: two members that name a package, a folder none names, and a root
+/// `package.json` that names nothing (upstream `owning-package.test.ts`).
+fn index_monorepo_fixture() -> TestProject {
+    let project = index_fixture(&[
+        (
+            "apps/api/src/handler.ts",
+            "export function handler() { return 1; }\n",
+        ),
+        (
+            "apps/web/src/view.ts",
+            "export function view() { return 2; }\n",
+        ),
+        ("scripts/tool.ts", "export function tool() { return 3; }\n"),
+    ]);
+    for (rel, manifest) in [
+        ("package.json", "{\"private\":true}"),
+        ("apps/api/package.json", "{\"name\":\"@acme/api\"}"),
+        ("apps/web/package.json", "{\"name\":\"@acme/web\"}"),
+    ] {
+        fs::write(project.path().join(rel), manifest).unwrap();
+    }
+    project
+}
+
+#[test]
+fn files_format_package_sections_the_files_by_package_the_unowned_last() {
+    let project = index_monorepo_fixture();
+    let result = files_result(
+        project.path(),
+        json!({ "format": "package", "includeMetadata": false }),
+    );
+    assert_ne!(result["isError"], json!(true), "{result}");
+    assert_eq!(
+        result["content"][0]["text"],
+        json!(
+            [
+                "## Files by Package (3 files, 2 packages)",
+                "",
+                "### @acme/api in apps/api (1 file)",
+                "- apps/api/src/handler.ts",
+                "",
+                "### @acme/web in apps/web (1 file)",
+                "- apps/web/src/view.ts",
+                "",
+                "### no owning package (1 file)",
+                "- scripts/tool.ts",
+                "",
+            ]
+            .join("\n")
+        ),
+        "{result}"
+    );
+}
+
+#[test]
+fn files_format_package_shows_metadata_and_finds_the_manifest_above_a_path_filter() {
+    let project = index_monorepo_fixture();
+    let result = files_result(
+        project.path(),
+        json!({ "format": "package", "path": "apps/api/src" }),
+    );
+    let text = result["content"][0]["text"].as_str().unwrap_or_default();
+    assert!(
+        text.starts_with(
+            "## Files by Package (1 file, 1 package)\n\n### @acme/api in apps/api (1 file)\n- apps/api/src/handler.ts (typescript, "
+        ),
+        "{result}"
+    );
+    assert!(!text.contains("no owning package"), "{result}");
+}
+
+#[test]
+fn files_with_an_unknown_format_is_an_error_naming_the_formats() {
+    let project = index_monorepo_fixture();
+    let result = files_result(project.path(), json!({ "format": "bogus" }));
+    assert_eq!(result["isError"], json!(true), "{result}");
+    let text = result["content"][0]["text"].as_str().unwrap_or_default();
+    assert!(
+        text.contains("\"bogus\"") && text.contains("tree, flat, grouped, package"),
+        "{result}"
+    );
+}
+
+/// An empty format, like an absent or null one, asks for the tree, as colby's
+/// `args.format || 'tree'` does.
+#[test]
+fn files_with_an_empty_or_null_format_lists_the_tree() {
+    let project = index_monorepo_fixture();
+    let tree = files_result(project.path(), json!({ "includeMetadata": false }));
+    assert_ne!(tree["isError"], json!(true), "{tree}");
+    assert!(
+        tree["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("## Project Structure (3 files)"),
+        "{tree}"
+    );
+    for format in [Value::Null, json!("")] {
+        let result = files_result(
+            project.path(),
+            json!({ "format": format, "includeMetadata": false }),
+        );
+        assert_ne!(result["isError"], json!(true), "format {format}: {result}");
+        assert_eq!(result["content"], tree["content"], "format {format}");
+    }
+}
+
+#[test]
+fn files_with_a_format_that_is_no_known_name_is_an_error() {
+    let project = index_monorepo_fixture();
+    for format in [json!(7), json!(false), json!("bogus")] {
+        let result = files_result(project.path(), json!({ "format": format }));
+        assert_eq!(result["isError"], json!(true), "format {format}: {result}");
+        assert_eq!(
+            result["content"][0]["text"],
+            json!(format!(
+                "Error: Unknown format {format}: use one of tree, flat, grouped, package."
+            )),
+            "format {format}"
+        );
+    }
+}
+
+#[test]
+fn node_file_view_marks_a_test_file_in_its_header() {
+    let project = index_fixture(&[
+        ("src/app.ts", "export function app() { return 1; }\n"),
+        (
+            "src/app.test.ts",
+            "import { app } from \"./app\";\napp();\n",
+        ),
+    ]);
+    for symbols_only in [true, false] {
+        let test = node_text(
+            project.path(),
+            json!({ "file": "src/app.test.ts", "symbolsOnly": symbols_only }),
+        );
+        assert!(
+            test.starts_with("**src/app.test.ts** · test file — "),
+            "symbolsOnly {symbols_only}:\n{test}"
+        );
+        let source = node_text(
+            project.path(),
+            json!({ "file": "src/app.ts", "symbolsOnly": symbols_only }),
+        );
+        assert!(
+            source.starts_with("**src/app.ts** — ") && !source.contains("test file"),
+            "symbolsOnly {symbols_only}:\n{source}"
+        );
+    }
 }

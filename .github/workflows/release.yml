@@ -201,9 +201,8 @@ jobs:
 
           prs=$(gh api "repos/${REPO}/commits/${RELEASE_SHA}/pulls") \
             || fail "cannot list the pull requests of ${RELEASE_SHA}"
-          mapfile -t numbers < <(jq -r '.[].number' <<<"$prs")
           matched=()
-          for number in "${numbers[@]}"; do
+          while IFS= read -r number <&3 || [ -n "$number" ]; do
             pr=$(gh api "repos/${REPO}/pulls/${number}") || fail "cannot read pull request #${number}"
             if [ "$(jq -r '.merged' <<<"$pr")" = true ] \
               && [ "$(jq -r '.base.ref' <<<"$pr")" = main ] \
@@ -211,7 +210,7 @@ jobs:
               && [ "$(jq -r '.head.sha' <<<"$pr")" = "$head" ]; then
               matched+=("$number")
             fi
-          done
+          done 3< <(jq -r '.[].number' <<<"$prs")
           [ "${#matched[@]}" -eq 1 ] \
             || fail "${#matched[@]} merged pull requests into main have merge commit ${RELEASE_SHA} and head ${head}; exactly one is required"
 

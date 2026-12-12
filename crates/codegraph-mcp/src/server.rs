@@ -18,7 +18,8 @@ use serde_json::{Value, json};
 
 use crate::engine::CodeGraphEngine;
 use crate::handover::AnsweredHandshake;
-use crate::instructions::server_instructions;
+use crate::instructions::{instructions_for_client, server_instructions};
+use crate::opencode::tools_for_client;
 use crate::project_services::ProjectServiceBroker;
 use crate::protocol::{
     JsonRpcRequest, JsonRpcResponse, TOOL_ARGUMENTS_NOT_OBJECT, ToolResult, error_codes,
@@ -30,14 +31,10 @@ use crate::roots::{
     has_indexed_default, not_indexed_message, refusal_message, roots_list_request,
 };
 use crate::schemas;
+use crate::server_info::server_info;
 
 /// `PROTOCOL_VERSION` (`session.ts:34`).
 const PROTOCOL_VERSION: &str = "2024-11-05";
-/// `SERVER_INFO.name` (`session.ts:28-31`).
-const SERVER_NAME: &str = "codegraph";
-/// `SERVER_INFO.version` — follows the real crate version (`CARGO_PKG_VERSION`),
-/// so it auto-tracks release-please bumps instead of drifting.
-const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Test-only tool name whose call panics inside the tool handler, so a
 /// handler panic on this server can be exercised (see `tests/golden_mcp.rs`);
@@ -232,6 +229,9 @@ pub struct McpServer {
     /// The `initialize` handshake this loop answered, kept for the server an
     /// adoption hands the session to.
     handshake: AnsweredHandshake,
+    /// The `clientInfo.name` of the `initialize` this loop answered: it picks
+    /// the text the session's `tools/list` answers describe the tools with.
+    client_name: Option<String>,
 }
 
 impl McpServer {
@@ -308,6 +308,7 @@ impl McpServer {
             project_services,
             saw_initialize: false,
             handshake: AnsweredHandshake::default(),
+            client_name: None,
         }
     }
 
@@ -469,11 +470,19 @@ impl McpServer {
         match req.method.as_str() {
             "initialize" if is_request => {
                 self.saw_initialize = true;
+                self.client_name = req
+                    .params
+                    .as_ref()
+                    .and_then(|params| params.get("clientInfo"))
+                    .and_then(|client| client.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
                 let reply = initialize_result_for(
                     req.params
                         .as_ref()
                         .and_then(|params| params.get("protocolVersion"))
                         .and_then(Value::as_str),
+                    self.client_name.as_deref(),
                 );
                 if self.no_roots {
                     return Dispatch::Reply(reply);
@@ -516,11 +525,16 @@ impl McpServer {
                     // the SAME tools are listed with projectPath marked required
                     // (#993, PR#1007) so the agent supplies it per call. This
                     // reverses the c450fd95 "empty list when unindexed" behavior.
-                    "tools": if self.has_default_codegraph() {
-                        schemas::visible_tool_definitions()
-                    } else {
-                        schemas::visible_tool_definitions_requiring_project_path()
-                    }
+                    // An OpenCode client reads the descriptions naming the tools
+                    // the way OpenCode lists them.
+                    "tools": tools_for_client(
+                        if self.has_default_codegraph() {
+                            schemas::visible_tool_definitions()
+                        } else {
+                            schemas::visible_tool_definitions_requiring_project_path()
+                        },
+                        self.client_name.as_deref(),
+                    )
                 });
                 adopted.map_or(Dispatch::Reply(reply.clone()), |adopted| {
                     Dispatch::ReplyWithAdoption { reply, adopted }
@@ -874,25 +888,30 @@ fn json_response(response: JsonRpcResponse) -> Value {
     }
 }
 
-/// [`initialize_result`] with the `protocolVersion` an `initialize` asking for
-/// `requested` negotiates with the rmcp handler
-/// ([`crate::rmcp_handler::negotiated_initialize_version`]): the answer the
-/// daemon proxy gives a host on the direct server's behalf.
-pub fn initialize_result_for(requested: Option<&str>) -> Value {
+/// [`initialize_result`] for an `initialize` from a client named `client`
+/// asking for `requested`: the `protocolVersion` that request negotiates with
+/// the rmcp handler ([`crate::rmcp_handler::negotiated_initialize_version`])
+/// and the instructions that client gets
+/// ([`crate::instructions::instructions_for_client`]). The hand-rolled server
+/// answers with it, and so does the daemon proxy on the direct server's
+/// behalf.
+pub fn initialize_result_for(requested: Option<&str>, client: Option<&str>) -> Value {
     let mut result = initialize_result();
     result["protocolVersion"] = json!(crate::rmcp_handler::negotiated_initialize_version(
         requested
     ));
+    result["instructions"] = json!(instructions_for_client(client));
     result
 }
 
-/// The `initialize` result (`session.ts:182-187`).
+/// The `initialize` result (`session.ts:182-187`); its `serverInfo` is the
+/// rmcp handler's (`server_info`).
 pub fn initialize_result() -> Value {
     // NB: `roots` is a CLIENT capability (MCP spec) — never declared here.
     json!({
         "protocolVersion": PROTOCOL_VERSION,
         "capabilities": { "tools": {} },
-        "serverInfo": { "name": SERVER_NAME, "version": SERVER_VERSION },
+        "serverInfo": server_info(),
         "instructions": server_instructions(),
     })
 }
@@ -900,6 +919,7 @@ pub fn initialize_result() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server_info::SERVER_NAME;
     use std::io::{Cursor, Read};
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -2220,5 +2240,75 @@ mod tests {
                 "{how}: {text}"
             );
         }
+    }
+
+    /// The SVG inside the `initialize` answer's icon, decoded here rather than
+    /// with the crate that encodes it.
+    fn initialize_icon_svg() -> String {
+        let result = initialize_result();
+        let src = result["serverInfo"]["icons"][0]["src"]
+            .as_str()
+            .unwrap_or_else(|| panic!("initialize names no icon: {}", result["serverInfo"]));
+        let payload = src
+            .strip_prefix("data:image/svg+xml;base64,")
+            .unwrap_or_else(|| panic!("the icon is not an embedded SVG: {src}"));
+        String::from_utf8(decode_standard_base64(payload)).expect("the icon's SVG is UTF-8")
+    }
+
+    fn decode_standard_base64(text: &str) -> Vec<u8> {
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        assert_eq!(text.len() % 4, 0, "padded base64: {text}");
+        let mut bytes = Vec::new();
+        let (mut buffer, mut bits) = (0u32, 0u32);
+        for byte in text.trim_end_matches('=').bytes() {
+            let value = ALPHABET
+                .iter()
+                .position(|&letter| letter == byte)
+                .unwrap_or_else(|| panic!("not standard base64: {:?}", char::from(byte)));
+            buffer = (buffer << 6) | u32::try_from(value).unwrap();
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                bytes.push(u8::try_from(buffer >> bits).unwrap());
+                buffer &= (1 << bits) - 1;
+            }
+        }
+        bytes
+    }
+
+    #[test]
+    fn initialize_icon_is_svg_shapes_with_nothing_to_run_or_fetch() {
+        let svg = initialize_icon_svg();
+        assert!(svg.starts_with("<svg"), "{svg}");
+        let tags = regex::Regex::new(r"<(/?)([^\s/>]*)").unwrap();
+        for tag in tags.captures_iter(&svg) {
+            assert!(
+                matches!(&tag[2], "svg" | "rect" | "path"),
+                "element <{}> in {svg}",
+                &tag[2]
+            );
+        }
+        let lower = svg.to_ascii_lowercase();
+        for refused in ["href", "url(", "<script", "style"] {
+            assert!(!lower.contains(refused), "{refused} in {svg}");
+        }
+        let handler = regex::Regex::new(r"(?i)\son[\w:.-]*\s*=").unwrap();
+        assert!(!handler.is_match(&svg), "an event attribute in {svg}");
+    }
+
+    #[test]
+    fn initialize_icon_is_the_site_logo_without_its_comment() {
+        let logo = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/site/public/codegraph-logo.svg"),
+        )
+        .expect("read docs/site/public/codegraph-logo.svg");
+        let comment = regex::Regex::new(r"(?ms)^[ \t]*<!--.*?-->[ \t]*\n").unwrap();
+        let expected = comment.replace_all(&logo, "");
+        assert!(!expected.contains("<!--"), "a comment left in {expected}");
+        assert_eq!(
+            initialize_icon_svg(),
+            expected,
+            "the icon and docs/site/public/codegraph-logo.svg drifted apart"
+        );
     }
 }

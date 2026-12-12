@@ -175,7 +175,9 @@ shared tools render byte-identically on the mini golden EXCEPT the following
 text-formatting / relevance-ordering differences. Six of the eight shared tools (`codegraph_search`, `codegraph_callers`,
 `codegraph_callees`, `codegraph_impact`, `codegraph_node` symbol+file modes,
 `codegraph_files` tree/flat/grouped) are byte-identical; the diffs below are
-confined to `codegraph_explore` and `codegraph_status`.
+confined to `codegraph_explore` and `codegraph_status`, apart from the
+`files` entries below (`codegraph_files`, the file view of `codegraph_node` and
+CLI `files --json`) in cases the mini golden does not hold.
 
 - **`codegraph_explore` follows colby's gather, ranking, Flow spine and
   skeletons, with these differences of mechanism.** The port gathers the
@@ -196,6 +198,67 @@ confined to `codegraph_explore` and `codegraph_status`.
     high-value kinds; colby's multi-channel search in `findRelevantContext`
     (its camelCase and compound-term channels, the low-confidence note) is not
     ported.
+  - A long query is cut to 128 terms and 64 of symbol names, code-shaped
+    words first, as colby cuts it (#2804), but for the one Rust search: the
+    terms are those the full-text search splits the query's distinct words
+    into (`Engine::ServeHTTP` is two, and a pasted JSON blob keeps its first
+    ones as one word), where colby's are the parts, compounds and stems
+    `extractSearchTerms` gives, and the words either list keeps are searched
+    together, once each, in the order they come. A symbol name there is
+    ASCII-shaped, so a Han, kana or Hangul word counts only as a term, where
+    colby counts it among the symbols since `c12a7b6a` (#3031); this is left
+    for the next round.
+  - Explore's search leaves out three kinds of full-text term a syntax
+    character cut off a longer word: a term of one letter or digit (the `s` of
+    `what's`, the `1,` of `retry:1,`), a term of digits alone (the `10.0,` and
+    `3}` of `{"x":10.0,"retry":3}`) and the end of a contraction right after a
+    `'` (`s`, `t`, `d`, `m`, `ve`, `re` or `ll` in any case: the `ve` of
+    `should've`). The index reads every term as a prefix, and a number such as
+    `10.0,` as the phrase `10 0*`, so such a term costs a read of every
+    indexed word that starts with its last part, and a pasted list of points
+    is little else. colby's explore never searches terms under three
+    characters (`extractSearchTerms` drops them). Every other term is searched
+    whole (`Point.x`, `i18n.t`, `x86_64`), a word that is one term (`a`,
+    `(x)`, `42`, `10.0,`) keeps it, a word holding a `"` loses such terms as
+    any other does, and a query that holds nothing but such terms (`f(x)`,
+    `{"a":"1"}`, a pasted list of points alone) is searched as typed, so it
+    can still give the search up to 128 such prefixes. Beside a word that
+    keeps something to search, a word of nothing but such terms and the
+    characters around them (`12:5`, `127.0.0.1:8080`, `x:1`, `I'd`, `f(1)`)
+    goes whole, so `createSourceFile 12:5` is searched and ranked as
+    `createSourceFile`, not as `createSourceFile` and a word `:`. Search and
+    `codegraph_search` keep every term, as colby's `searchNodes` does, and pay
+    for them now that `(`, `)`, `'`, `"` and `:` separate words (#3069). The
+    full-text index also holds each node's id (`{kind}:{hex}`, or
+    `file:{path}` for a file), so a one-character prefix matches ids too: on
+    typescript-large `"f"*` matches the ids of 114,134 of its 358,640 nodes
+    (every `function:` and `file:` id, and every id whose hex starts with `f`)
+    and `"1"*` 20,274. Measured on typescript-large at 7964e22f, fast-release builds of
+    55b18e4f (before the port) and fdaf3e82's code (the search path is
+    unchanged since), 5 interleaved runs each, p50 [min-max], a shared 32-core
+    Linux host, 2026-12-10 (load 3-6): searches holding contractions took
+    1.34-1.48x as long, the slowest
+    `search "WHY DOESN'T createProgram WORK? IT'S BROKEN"` 0.66 s [0.65-0.68]
+    and 0.97 s [0.93-1.01]; searches holding a term of one letter or digit
+    that `(`, `)`, `:` or `"` cut off took 1.17-1.63x as long, the slowest
+    `search "f(0) f(1) f(2) createSourceFile"` 0.79 s [0.79-0.80] and 1.29 s
+    [1.27-1.36], then `search "createSourceFile lang:c++"` 1.62x, whose
+    `lang:` value names no language and is searched as words. The same
+    question without apostrophes and `search createSourceFile` took the same
+    time (0.98x, 1.00x). The extra prefixes also move results:
+    `search "I've seen getTypeOfSymbol fail when it's called twice"` no longer
+    lists src/compiler/types.ts's `getTypeOfSymbol` among its first 10 (third
+    before). Explore and `codegraph context` pay the same way for a query of
+    such terms alone, which they search as typed (`explore "f(x)"` 0.54 s
+    [0.53-0.57] and 0.85 s [0.83-0.87], 1.58x; `explore '{"a":"1"}'` 1.53x),
+    and for a `kind:` value that names no kind, which is text searched as two
+    words (`explore "createSourceFile kind:func"` 0.87 s [0.86-0.91] and
+    0.99 s [0.97-1.00], 1.13x; `context` the same query 1.13x). The query is
+    parsed once, as typed: the `kind:`, `lang:`, `path:` and `name:` filter
+    words are outside this rule and the 128 and 64 bounds, and no word of the
+    bounded text is read as a filter. A `kind:` filter does not narrow
+    explore's or `codegraph context`'s entry points, which keep their
+    high-value kinds and gain the kind it names; search narrows by it.
   - colby's CG-12 score-proportional allocation is not ported: a file's budget
     is the per-file ceiling (`1.5 × maxCharsPerFile`), the skeleton view's
     allowance is that ceiling, and a spine file the ceiling clipped renders
@@ -209,12 +272,86 @@ confined to `codegraph_explore` and `codegraph_status`.
     announcements are not ported; the port's boundary scan over the explore
     seeds runs instead.
   - The low-value files (the hard filter drops them, and a link into one
-    through an end the query did not name goes last) are `b635dd46`'s
-    `isLowValue` patterns; colby has since moved explore onto its engine-wide
-    test predicate (#2557, `PARTIAL` in the 2026-10-22 audit).
-  - Left for the next round: #2557, #2655, #2783, #2750 and #2789, and the
-    dominant file's directory boost (#2575, #2785). `getTopRouteFile` is N/A:
-    nothing in explore reads it.
+    through an end the query did not name goes last) are colby's #2557
+    reading, ported: the engine's wide test predicate, a singular
+    `__test__/`, and `icon`, `icons` and `i18n` as whole words. Where the
+    port's narrow half of that predicate (`is_test_path`) still differs from
+    colby's `isTestPath`, explore differs with it: the port has no rule for
+    unit-test folders, which colby reads as tests: a `unittests/` folder
+    (LLVM's, Breakpad's) and one named `<name>_unittest/`, `<name>-unittest/`,
+    `<name>_unittests/` or `<name>-unittests/` (glog's `dcheck_unittest/`).
+    A harness there with no test-like name stays in the answer. A bare
+    `unittest/` is no test folder to either.
+  - The blast radius's Rust test reading (#3265, #3343) parses a caller's
+    file, and the parent module files that declare it, only when the file is
+    inside the project, matches the index and is at most 256 KiB. colby too
+    reads no file a link takes outside the project, but it reads the current
+    disk at any size, so for a file edited since the last sync or one above
+    256 KiB, colby can count a `#[cfg(test)]` caller as a test where the port
+    judges it by path and qualified name alone.
+  - The port reads a module and its `cfg` from the syntax tree, where colby
+    reads lines. The port finds a module declared or written on its
+    attribute's line (`#[cfg(test)] mod tests;`, `#[cfg(test)] mod t {`),
+    which colby misses; colby then carries the `cfg` on to the next line, so
+    the module or item there counts as a test to colby and not to the port.
+    colby's inline pattern also misses a raw-identifier module
+    (`mod r#async {`) under `#[cfg(test)]`, which the syntax tree gives the
+    port like any other. It matches a `cfg` with its whitespace removed, so
+    `#[cfg( test )]`, `#[cfg(all( test, unix))]` and a `cfg(all(…))` spread
+    over several lines are test `cfg`s to the port and none to colby. It
+    skips a declaration that carries `#[path = "…"]`: for `#[cfg(test)]`,
+    `#[path = "other.rs"]` and `mod tests;` on three lines, the port counts
+    no file as a test, while colby counts the `tests.rs` beside the parent;
+    neither follows the path to `other.rs`. It reads only item lists, the
+    file's and each inline module's, so a `#[cfg(test)] mod` inside a
+    function body is not read, where colby's line scan finds it.
+  - #2655's ranking rules (`tools.ts` v1.6.4 4995-5009 and 5292-5296) are
+    ported: a `references` edge between two type declarations connects
+    neither end to an entry point, and the graph relevance walk leaves out a
+    C, C++ or Objective-C type declaration's `references` edges. Its third
+    site, which skips such an edge when colby opens a source window at an
+    edge's line (6909-6913), is N/A: the port clusters a file's source by its
+    symbols' line ranges and opens no window at an edge's line. Such edges
+    come today from a Go alias or defined type, a TypeScript or Swift type
+    alias, a Swift class or struct to its properties' types, a Dart class or
+    enum to its fields' types and a Dart extension to its `on` type; the
+    C-family edges come with the extractor change
+    that adds them.
+  - Left for the next round: #2789, the dominant file's directory boost
+    (#2575, #2785), and the search terms of `c12a7b6a` (#3031): the port's
+    `extract_search_terms`, which scores a result's path against the query,
+    keeps its #1372 rule for non-ASCII words, with no ASCII view, no cut where
+    Han, kana or Hangul meets another script, and two characters enough in any
+    script. `getTopRouteFile` is N/A: nothing in explore reads it.
+  - **N/A: naming `codegraph_node` only when it is served (#2783's fourth
+    rule).** colby's trim footer and dynamic-dispatch note name
+    `codegraph_node` only when `tools/list` shows it, because its default
+    surface leaves it out. The port's default surface lists it (explore, node,
+    search and callers), so the two agree by default; under a
+    `CODEGRAPH_MCP_TOOLS` allowlist without `node` the port still names it.
+  - **ALREADY-HAVE: a fragment does not spend the oversize guarantee (#2783's
+    second rule).** colby's `shrinkCluster` keeps its first-ranked member
+    however big and drops the members after it that overrun the cap, so a
+    one-line search hit could take that guarantee and price out the function
+    the query named, or, in a file asked for by path, every definition; the
+    rule keeps the dropped member, windowed, when what was kept renders under
+    700 characters. The port's `shrink_to_members` drops no member the query
+    asked for (every named member, entry point and chain step is protected):
+    when those overrun the room it gives up the shrink and windows the
+    cluster from its head (CG-30), which starts at the first definition. So
+    the named function and the file asked for by path render, as colby's
+    tests for the rule expect, without it. The rule becomes reachable with the
+    `shrinkCluster` member rule below and is left for that round.
+  - **A cut note is written only where its follow-up reads back (#2783's third
+    rule).** colby's note names the file's path whatever it holds, in its
+    per-symbol view too. The port writes it only when its own explore, sent the
+    follow-up, would read it back as that file and exactly that line range, with
+    no other word left over; elsewhere the hole keeps a bare `... (gap) ...`
+    marker. That leaves out every path but the last in path order among paths
+    that differ only in case, a root path under four characters, a path opening with a quote
+    or bracket explore strips when what is left also names another file, and a
+    path holding whitespace that text output writes as it is, since the port's
+    explore splits a query there.
   - Within a `#### <file> — <symbols>` source header, the symbol list ordering
     can differ (the port sorts by start line; colby uses subgraph insertion
     order). Same symbols, same set.
@@ -230,13 +367,70 @@ confined to `codegraph_explore` and `codegraph_status`.
     `explore-factory-closure` fixture) the port therefore renders fewer of the
     inner closures. Porting the rule alone breaks the
     `explore_named_definition_line_always_renders` golden test and still loses
-    `refreshMetrics`.
+    `refreshMetrics`. Measured on 2026-12-11 (`01e9c23d`): the port renders 4
+    of the fixture's 13 closures (lines 24, 39, 100 and 152); with the skip
+    alone it renders 7 (24, 152, 160, 269, 334, 342 and 354) but drops
+    `refreshMetrics`: adding `refreshMetrics` (line 100, 47 lines) to the five
+    members already kept brings them to 5,636 rendered characters, over the
+    5,463 room. colby keeps it because `shrinkCluster` prices members on their
+    raw source and keeps more of them, and its ceiling window then cuts the kept
+    set down around `focusLinesOf`, the first lines of the most important
+    members. The port prices members on their rendered windows (#2062) and has
+    no window after the shrink, so porting the rule needs that mechanism too,
+    and the fragment rule above with it.
+- **The test-file marks of `files` and of the file view read no unit-test
+  folder as tests (`b6ea6179`).** The `isTest` of CLI `files --json`, its
+  `--tests` and `--no-tests` filters and the `· test file` in the header of the
+  file view of `codegraph node` and `codegraph_node` read the port's
+  `is_test_path` (`crates/codegraph-core/src/file_class.rs`), where colby's read
+  `isTestPath`. As under `codegraph_explore` above, the port has no rule for
+  colby's unit-test folders (#2484): a file under `unittests/` or under a folder
+  named `<name>_unittest/`, `<name>-unittest/`, `<name>_unittests/` or
+  `<name>-unittests/`, whose own name does not read as a test, is no test file
+  to the port and one to colby
+  ([CLI reference](../cli.md#codegraph-files--list-indexed-files)).
+- **`codegraph_files` refuses a format it does not know (`17d5426d`).** An
+  absent, `null` or empty `format` is the tree to both. Any other value that is
+  not one of the four format names, a number or a boolean included, is an
+  `isError` result naming the formats in the port (`handle_files`,
+  `crates/codegraph-mcp/src/engine.rs`), where colby's format switch falls back
+  to the tree for it ([MCP reference](../mcp.md#tool-usage-notes)).
+- **CLI `files --json` prints `[]` when the filters leave no file.** colby
+  prints `ℹ No files found matching the criteria.` before it reaches its JSON
+  branch (`src/bin/codegraph.ts` @ `461a5d87`), so its `--json` output is then
+  not JSON. The port's `[]` predates the `--tests` and `--no-tests` filters
+  (`b6ea6179`), which make the case easy to reach; the text formats print the
+  same line as colby
+  ([CLI reference](../cli.md#codegraph-files--list-indexed-files)).
 - **`codegraph_status` Database size MB can differ by rounding.** colby reports
   `fs.statSync(dbPath).size` (`reference/colby/src/db/index.ts:177-180`); the
   port reports the same on-disk file size. The byte count drifts only because
-  colby checkpointed its WAL before the capture (0.14 vs 0.15 MB). Every other
-  status line — counts, backend, journal mode, nodes-by-kind, languages — is
-  byte-identical.
+  colby checkpointed its WAL before the capture (0.14 vs 0.15 MB). The other
+  status lines of the golden — counts, backend, journal mode, nodes-by-kind,
+  languages — are byte-identical. The three version lines that follow the
+  backend (`737ee961`) name the CodeGraph and extraction version of the build
+  that runs, so the golden's comparison replaces their values with placeholders
+  and checks them against the crate and extraction version apart
+  ([`equivalence.md`](../equivalence.md)).
+- **`codegraph_status` words two coverage lines its own way (`7889da66`).**
+  colby's `**No symbols from:**` line puts `⚠` before the languages; the port's
+  names the languages right after the label. After the pending changes the port
+  also gives the warnings CLI `status` gives for files whose symbols are
+  missing, each starting with `⚠`, including files the index could not read
+  (`FilesMissingSymbols`, `crates/codegraph-graph/src/index_health.rs`); colby's
+  tool has no such lines.
+- **`status` and `codegraph_status` judge a language without symbols by its
+  files with no recorded error (`7889da66`).** colby counts every file of a
+  language, so a language whose only file failed to parse is one that yielded
+  no symbols: `status` warns that its parser may not be working, lists it in
+  `unparsedLanguages` and in `**No symbols from:**`, and `status --strict`
+  fails. The port leaves files whose parse failed and files the index could not
+  read out of that judgment (`LanguageCoverage::of`, `index_health.rs`): they
+  have warnings of their own, and, by the owner's decision, one bad file should
+  not fail a whole project; the warning names only the files the judgment
+  counted. The row counts, `filesByLanguage` and
+  `parsedFilesByLanguage` still count every file
+  ([CLI reference](../cli.md#codegraph-status--files-missing-their-symbols)).
 - **`codegraph_status` omits the git-worktree-mismatch warning.** This entry
   once omitted the `Pending sync:` watcher section (`tools.ts:2936-2944`) and
   the warning (`tools.ts:2889-2891`) because a static index has no live file
@@ -253,7 +447,7 @@ These are Tier-2 text-formatting differences (identical input schemas; equal
 output structure), not Tier-3 allowlist rules: they do not change a value the
 oracle compares on the SQLite golden surfaces.
 
-## Nix option paths in symbol lookups (deferred, OD-B47)
+## Nix option paths in symbol lookups
 
 colby's `findAllSymbols` (`src/graph/named-symbol-flow.ts` at `e8ddc4e2`, added
 with the Nix support of `7f325134`, #1190) reads a dotted lower-case token such
@@ -265,29 +459,145 @@ distinct Nix nodes among them, and falls through to its ordinary lookup when
 there is none. colby's callers, callees and impact tools and explore's exact
 targets for a dotted token use it (`tools.ts` at `e8ddc4e2`).
 
-The port reads the convention only for `codegraph_explore`'s named symbols
-(`find_all_symbol_nodes` in `crates/codegraph-graph/src/symbol_lookup.rs`, over
-`Store::nodes_by_name_prefix`). `codegraph_callers`, `codegraph_callees`,
-`codegraph_impact` and explore's exact targets look a token up through the MCP
-engine's `find_all_symbols` (`crates/codegraph-mcp/src/engine.rs`), and the
-CLI's `callers`, `callees` and `impact` commands through `symbol_matches` and
-`exact_or_top_matches` (`crates/codegraph-cli/src/main.rs`). Neither takes
-colby's Nix branch: a write site whose path extends the token (`<token>.<name>`)
-is never among the matches, the matches are not kept to Nix nodes, and the
-`options.<token>` declaration is found only where the qualified-name match
-accepts it (the CLI's `.<token>` suffix match can, the engine's `matches_symbol`
-cannot).
-
-On `7f325134`'s first fixture (`options.launchd.user.agents` declared in
-`modules/launchd.nix`, written as `launchd.user.agents.yabai` in
-`modules/yabai.nix`), the v0.56.0 binary answers MCP `codegraph_callers` and
-`codegraph_impact` for `launchd.user.agents` with "not found"; the CLI's
-`callers` and `impact` find the declaration through the suffix match and list
-the write site only as its caller; `codegraph explore` finds all three symbols.
+The port reads the convention in the same places, through one function
+(`nix_option_nodes` in `crates/codegraph-graph/src/symbol_lookup.rs`, over
+`Store::nodes_by_name_prefix`): explore's named symbols and Flow, and
+`codegraph_callers`, `codegraph_callees`, `codegraph_impact` and explore's exact
+targets (the MCP engine's `find_all_symbols`). The CLI's `callers`, `callees`
+and `impact` take it too (`crates/codegraph-cli/src/symbol_targets.rs`), where
+colby's CLI lookup (`lookupSymbolNodes`) has no Nix branch, so the CLI names
+the same nodes as the MCP tools. `codegraph_node` reads the token as a
+qualified name, as colby's does. On `7f325134`'s first fixture
+(`options.launchd.user.agents` declared in `modules/launchd.nix`, written as
+`launchd.user.agents.yabai` in `modules/yabai.nix`), MCP `codegraph_callers`
+and `codegraph_impact` for `launchd.user.agents`, which answered "not found" up
+to v0.57.1, name the declaration and the write site, and so do the CLI's
+targets (`x14_an_option_path_names_its_nix_nodes_in_callers_and_impact`,
+`crates/codegraph-cli/tests/probes/main.rs`).
 
 The mini golden holds no Nix file, so the Task 22 tools stay byte-identical on
-it. OD-B47 leaves the lookup to the next round (`UPSTREAM.md`, "Left for the
-next round").
+it.
+
+## Qualified symbol lookups
+
+colby's matcher (`matchesSymbol`, `qualifiedSymbolMatches` and
+`goPackageReader` in `src/graph/symbol-lookup.ts` and `src/graph/go-package.ts`
+at `461a5d87`) is ported in `crates/codegraph-graph/src/symbol_lookup.rs`, and
+the MCP tools, explore and the CLI read a written name through it. The
+differences:
+
+- **A Go `package` clause is read only from a file the index still holds.**
+  colby reads the head of the file on disk now, refusing only a path that
+  leads outside the project. The port reads it only from a file inside the
+  project through its links and proven the same as the index holds: the MCP
+  engine through the source probe its views use (the same size and
+  millisecond mtime, or the same content hash), the CLI when the size and
+  mtime are the indexed ones. A Go file edited since the last sync, rewritten
+  by a checkout (for the CLI), unreadable or linked out of the project
+  declares no package, so `gin.Context.Next` for a root package resolves only
+  after `codegraph sync`, and a package qualifier is judged by the path.
+- **A Lua or Luau member is named by its module's file and folders**
+  (KEEP-RUST). colby's matcher lets a path qualifier name a type member only
+  in Rust, Python and Go (`PATH_MODULE_LANGUAGES`,
+  `src/graph/symbol-lookup.ts:64` and `:137` at `461a5d87`), or when the
+  qualifier is the member's own type. A Lua or Luau module is a file
+  returning a table under a local name, so Kong's
+  `function _REQUEST.get_raw_path()` in `kong/pdk/request.lua` (line 437) is the
+  method `_REQUEST::get_raw_path`, and
+  `function M.fetch()` in `src/net/http.luau` is `M::fetch`; colby's matcher
+  names nothing for `kong.request.get_raw_path`, `request.get_raw_path`,
+  `http.validate_http_token`, `net.http.fetch` or `http.fetch`, since the
+  table's local name is never the file's. The port reads Lua and Luau as it
+  reads those three, so their module-table functions are named by the file
+  and folders their users import them by, as they were by the MCP engine's
+  own matcher before this port, which let a path name a member in every
+  language.
+- **A single colon reads as a scope in every language, after the name as
+  written** (KEEP-RUST). colby v1.6.4 reads a single colon as part of the name
+  in every language, Erlang included: a name holding no `::`, `.` or `/` is
+  not qualified (`isQualifiedSymbol`, `src/graph/symbol-lookup.ts:34-35` at
+  `461a5d87`, and the same test in `findSymbolMatches`, `src/mcp/tools.ts:9106`,
+  and `findAllSymbols`, `src/graph/named-symbol-flow.ts:75`), and the matcher
+  and `lastQualifierPart` split on `::`, `.` and `/` only (`:41`, `:98`), so
+  the `mod:fn/3` that its arity comment names (`:80`) keeps the colon in the
+  name and matches no `mod::fn/3`. The port matches a name as written first,
+  so a name holding a colon of its own selects its definition as colby's
+  does: an Objective-C selector (`View.initWithFrame:style:`), a TypeScript
+  event key (`user:created`, not also a `created` in `src/user.ts`), or a
+  Kong admin route by its qualified name
+  (`api_routes./upstreams/:upstreams/targets/:targets::PATCH`). When the name
+  as written selects nothing, the port reads each single colon as `::` in
+  every language and applies the same scope boundary, path rules and package
+  stage, so `Account:deposit` names `Account::deposit` and never
+  `OldAccount::deposit`, and the exact-name fallback keys on the part after
+  the last colon, so Kong's `Schema:validate`, which the search ranks below
+  its top 50, is found. These are native spellings: an Erlang remote call
+  `my_server:start/0`, a Lua or Luau method `Account:deposit`, a Python entry
+  point `pkg.mod:attr` (`http.client:HTTPResponse`). The name as written is
+  tried against the whole project, every language at once: when a node of
+  any language is named exactly so, such as a TypeScript event key
+  `'user:created'`, the colon reading does not run, so a Lua or Luau
+  `function user:created()` or an Erlang `user:created` written without its
+  arity is not found by that native spelling in the same project; write
+  `user::created` or `user.created` there. The path rules hold for a colon
+  spelling as for a dotted one: outside Rust, Python, Go, Lua and Luau a file
+  or folder names no type member, so gson's
+  `JsonPrimitive.java:getAsBigInteger` (and
+  `JsonPrimitive.java.getAsBigInteger`, in colby too) names nothing, where the
+  MCP engine's matcher before this port found `JsonPrimitive::getAsBigInteger`
+  only because the `java` folder of `src/main/java/` stood for the `.java`
+  qualifier; `JsonPrimitive:getAsBigInteger` or
+  `JsonPrimitive.getAsBigInteger` names the method, and a C# or Swift
+  `File.ext:member` is written the same way. The MCP engine's own
+  matcher before this port split every colon in every language, with a
+  substring test that also took `OldAccount::deposit` for `Account:deposit`,
+  and v0.56.0 finds `pkg.cli:main`; reading the colon as colby does would lose
+  names those versions find. `codegraph_node`, `codegraph_callers`,
+  `codegraph_callees`, `codegraph_impact` and the CLI's `callers`, `callees`
+  and `impact` read a name holding a single colon so (the CLI read
+  `my_server:start` and `Account:deposit` as bare names before this port, and
+  answered "not found"). Explore's named symbols and Flow take a query's
+  words only when they are identifiers joined by `.` or `::`, as colby's do,
+  so a word holding a single colon names no symbol there.
+- **A node is named by its whole qualified name** (KEEP-RUST). colby's
+  matcher takes a qualified query only for a node whose name is the query's
+  last part (`src/graph/symbol-lookup.ts:101-102` at `461a5d87`), so a route
+  whose name is not that part is found by its name alone (`GET /login`). The
+  port's lookup also takes, as written, every node whose qualified name is the
+  query, beside the matcher's selection: an Express route
+  `examples/auth/index.js::GET:/login` (named `GET /login`), a Go route
+  `http/triv.go::route:/flags` (named `ANY /flags`), a file by its path, a
+  Java import by its stored qualified name. `codegraph_node`,
+  `codegraph_callers`, `codegraph_callees`, `codegraph_impact`, the named
+  symbols of `codegraph_explore` and the CLI find them so. Before, the MCP
+  tools answered "not found", and the CLI's fallback below found such a node
+  only when the search's top 50 hits held it.
+- **The CLI keeps two rules of its own around the matcher**, which colby's CLI
+  lookup (`lookupSymbolNodes`) has neither of. A GDScript `Class.member` whose
+  `Class` is a `class_name` names the member in that class's file alone,
+  written `Class.member`, before the matcher runs, unless a node is named the
+  whole query: the matcher reads a folder named for the class
+  (`enemies/Goblin/`) as a path qualifier and would also take a helper
+  script's member of the same name beside it. When the class's file defines no
+  such member, or the name is written `Goblin::attack`, the name goes to the
+  matcher, which can then take the helper script's function, as the MCP tools
+  do (`Goblin.think` names the `think` of `enemies/Goblin/goblin_ai.gd`, where
+  the CLI answered "not found" before this port). When the matcher names
+  nothing for a qualified name, `callers`, `callees` and `impact` keep the
+  search's hits named exactly so, whose qualified name is the query, or whose
+  name ends with `.<query>` or `::<query>`, and read a Godot resource path as
+  before (`symbol_matches` and `exact_or_top_matches`).
+- **A bare name in callers, callees, impact and the CLI comes from the
+  search's top 50 hits.** colby's `findAllSymbols` and `lookupSymbolNodes`
+  take every definition of a bare name from the exact-name index. The port's
+  `codegraph_callers`, `codegraph_callees`, `codegraph_impact` and the CLI's
+  `callers`, `callees` and `impact` keep the hits named so among the search's
+  top 50, as before the matcher was ported, so a name with more definitions
+  than that is answered from the 50 the search ranks first. `codegraph_node`
+  and explore's named symbols and Flow take every definition, as colby's do.
+- **The viewer's flow search reads no `package` clause.** `/api/flow` resolves
+  a Go name by its path alone; explore's Flow reads the clause through the
+  MCP engine's source probe.
 
 ## `codegraph context` (Tier-2 content differences)
 
@@ -990,7 +1300,9 @@ to match.
   of the reference's own language family. W7-21's dotted qualified names
   (`<file>::<Module>.<member>`) are new endings of that kind; no reference in
   the W7-21 review corpora reaches the matcher with one. Left to the next
-  round (OD-B29, `name_matcher.rs`).
+  round (OD-B29, `name_matcher.rs`). This is the resolver's match only: the
+  symbol lookups of the MCP tools, explore and the CLI end a qualified query
+  on a scope boundary ([qualified symbol lookups](#qualified-symbol-lookups)).
 - **Dart named constructors (#2380).** A named constructor, indexed as a
   method, is reached only by a call written through its class (`Foo.value(2)`).
   A call through a value of that type (a typed parameter or local, a chain's
@@ -2017,6 +2329,38 @@ how a path is compared are in [`mcp.md`](../mcp.md#sensitive-folders).
   `codegraph init` (`auto_init.rs` in `codegraph-mcp` and in the CLI; the
   [MCP reference](../mcp.md#automatic-initialization-opt-in)). It is off by
   default, and while it is off no session builds an index.
+- **A proxied session that loses its daemon (OD-C98).** colby's
+  local-handshake proxy keeps such a session (#662): it serves the rest in an
+  in-process engine, serves there again the requests the daemon never
+  answered, and retries the daemon with backoff (`onDaemonLost`,
+  `src/mcp/proxy.ts` at `1e09f1e9`). The port answers each of those requests
+  with `-32603` and ends the session with status 1 (`end_after_daemon_lost`,
+  `proxy.rs` in `codegraph-daemon`), so the host starts a session that
+  attaches to the daemon or starts one; a server in the session's own process
+  would meet the host's requests without the `initialize` the proxy answered
+  ([MCP reference](../mcp.md#when-a-stdio-session-ends)).
+
+- **No one-time warning about an older index (`737ee961`; v1.6.4 audit row
+  165).** colby opens the first successful answer of a session for each project
+  whose index an older extraction engine built with a warning that names both
+  engines and leaves `codegraph index` to the user (`formatIndexVersionWarning`,
+  `src/mcp/index-version-warning.ts` at `461a5d87`). The port never answers
+  from such an index: its read gate admits only an index the running extraction
+  version built, the session's own project is upgraded before it is served (by
+  its daemon, or by the catch-up of a session without one), and, for the
+  session's own project and in a session without a daemon
+  (`CODEGRAPH_NO_DAEMON=1`), any other refusal
+  names `codegraph sync` (`state_rejected_recovery`,
+  `crates/codegraph-store/src/connection.rs`), or `codegraph init` while the
+  index still carries the uninit tombstone, which `sync` refuses
+  (`refusal_beside_the_uninit_tombstone`, the same file). In the default daemon
+  mode a `projectPath` naming an older index that its daemon does not upgrade
+  (one beside the tombstone, or one an older version left mid-build) is
+  answered with a failure to prepare live synchronization (its daemon is not
+  reachable, since none starts on that index), as before this change.
+  `codegraph_status` gives colby's
+  three version lines, and `Re-index recommended` reads `no` for every index it
+  answers from ([MCP reference](../mcp.md#tool-usage-notes)).
 
 ### Reads while the index is written
 
@@ -2071,16 +2415,19 @@ how a path is compared are in [`mcp.md`](../mcp.md#sensitive-folders).
   leads, at both locations (`atomicWriteFileSync` and `removeFileUnlessLinked`,
   `src/installer/targets/shared.ts`). The port reads and writes through links
   the same way at the global location, but a project install, uninstall or
-  refresh neither reads nor changes a file whose real location, through the
-  links on disk, is outside the project or in git metadata in it (a part of
-  the path named `.git`, in any case, as git takes the name), a link into a
-  folder not made yet counting as leading where it would lead, through any
-  folder link on the way, and reads a file in the project only when it is a
-  regular file, not a FIFO, a socket or a device: such a file is reported
-  `Skipped (left unchanged)` with a note that names it and where it leads,
-  and the command exits 0 (`ProjectWrites`, `check_within_project`,
-  `resolved_as_far_as_it_goes`, `is_git_metadata` and `check_readable`,
-  `shared.rs`, with `containment` from `codegraph-core`; the
+  refresh neither reads, changes nor deletes a file whose real location,
+  through the links on disk, is outside the project or in git metadata in it
+  (a part of the path named `.git`, in any case, as git takes the name), a
+  link into a folder not made yet counting as leading where it would lead,
+  through any folder link on the way, and reads or deletes a file in the
+  project only when it is a regular file (or, for a delete, a link to a
+  folder there), not a FIFO, a socket or a device,
+  Kiro's old steering file included, which colby deletes unread
+  (`removeSteeringEntry`, `src/installer/targets/kiro.ts`): such a file is
+  reported `Skipped (left unchanged)` with a note that names it and where it
+  leads, and the command exits 0 (`ProjectWrites`, `check_within_project`,
+  `resolved_as_far_as_it_goes`, `is_git_metadata`, `check_readable` and
+  `delete_file`, `shared.rs`, with `containment` from `codegraph-core`; the
   [CLI reference](../cli.md#codegraph-install--uninstall--wire-up-ai-agents)).
   On Linux a chain the system can't follow, counting the links in each link's
   own path, is not judged by where it would lead: it has too many links

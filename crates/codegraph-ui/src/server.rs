@@ -50,6 +50,9 @@ pub struct AppState {
     pub caches: crate::caches::Caches,
     /// Who saved trails are signed with, read once per server.
     pub trail_author: std::sync::OnceLock<String>,
+    /// Held by a trail save or delete from the listing to the answer, so this
+    /// viewer writes trails one at a time (`api::trails`).
+    pub trail_writes: std::sync::Mutex<()>,
 }
 
 impl AppState {

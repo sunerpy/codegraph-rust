@@ -413,7 +413,7 @@ fn text_output_is_unchanged_and_the_warning_is_one_line_on_stderr() {
     }
 }
 
-/// The keys an entry of each kind had before `changedOnDisk`.
+/// The keys an entry of each kind has besides `changedOnDisk`.
 const DEFINITION_KEYS: &[&str] = &[
     "filePath",
     "id",
@@ -423,15 +423,27 @@ const DEFINITION_KEYS: &[&str] = &[
     "qualifiedName",
     "startLine",
 ];
+/// A `callers`/`callees` row also carries its call-site `lines` and whether
+/// it is the symbol calling itself (`recursive`), added after `changedOnDisk`.
 const RELATED_ROW_KEYS: &[&str] = &[
     "filePath",
     "id",
     "kind",
+    "lines",
     "name",
+    "recursive",
     "relationships",
     "startLine",
 ];
-const RELATED_UNION_KEYS: &[&str] = &["filePath", "kind", "name", "relationships", "startLine"];
+const RELATED_UNION_KEYS: &[&str] = &[
+    "filePath",
+    "kind",
+    "lines",
+    "name",
+    "recursive",
+    "relationships",
+    "startLine",
+];
 const AFFECTED_ROW_KEYS: &[&str] = &["filePath", "id", "kind", "name", "startLine"];
 const AFFECTED_UNION_KEYS: &[&str] = &["filePath", "kind", "name", "startLine"];
 
