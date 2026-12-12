@@ -2278,6 +2278,12 @@ impl ReferenceResolver {
         if let Some(view) = context.mockless_view(&reference.file_path) {
             return self.resolve_one_pure(reference, view);
         }
+        // Code outside the named class expressions resolves as if their
+        // classes were not indexed (upstream #2499): their names are bound
+        // inside the expressions alone. A mockless view's twin hides both.
+        if let Some(view) = context.class_expression_free_view(reference) {
+            return self.resolve_one_pure(reference, view);
+        }
         // A PHP function called from the global namespace (`\helper()`) is
         // `helper` (upstream #2103's form). KEEP-RUST: the extractor keeps
         // the `\` in the name, upstream's records the name without it.
@@ -2829,7 +2835,11 @@ impl ReferenceResolver {
         // does a Nix path import (upstream #1190).
         if !is_js_path_import_ref(reference)
             && !is_nix_path_import_ref(reference)
-            && !self.has_any_possible_match_for(existence_name, reference.language)
+            && !self.has_any_possible_match_for_hiding(
+                existence_name,
+                reference.language,
+                context.hidden_class_expressions().as_deref(),
+            )
             // PHP, Pascal and CFML names ignore case: `formatprice()` calls
             // `FormatPrice`, which the exact-name set never lists (upstream
             // #2141).
@@ -4190,9 +4200,22 @@ impl ReferenceResolver {
 
     /// Fast pre-filter (`hasAnyPossibleMatch`, `index.ts:579-628`).
     fn has_any_possible_match(&self, name: &str) -> bool {
-        let Some(known) = &self.known_names else {
+        self.has_any_possible_match_hiding(name, None)
+    }
+
+    /// [`Self::has_any_possible_match`] in a view that hides `hidden`'s class
+    /// expressions: the names only their classes and members carry name
+    /// nothing there (upstream #2499).
+    fn has_any_possible_match_hiding(
+        &self,
+        name: &str,
+        hidden: Option<&crate::js_class_expressions::ClassExpressions>,
+    ) -> bool {
+        let Some(names) = &self.known_names else {
             return true;
         };
+        let only = hidden.map(crate::js_class_expressions::ClassExpressions::only_names);
+        let known = Known { names, only };
         if known.contains(name) {
             return true;
         }
@@ -4274,8 +4297,20 @@ impl ReferenceResolver {
                 .any(|part| !part.is_empty() && lower_known.contains(part))
     }
 
+    #[cfg(test)]
     fn has_any_possible_match_for(&self, name: &str, language: Language) -> bool {
-        if self.has_any_possible_match(name) {
+        self.has_any_possible_match_for_hiding(name, language, None)
+    }
+
+    /// [`Self::has_any_possible_match_for`] in a view that hides `hidden`'s
+    /// class expressions.
+    fn has_any_possible_match_for_hiding(
+        &self,
+        name: &str,
+        language: Language,
+        hidden: Option<&crate::js_class_expressions::ClassExpressions>,
+    ) -> bool {
+        if self.has_any_possible_match_hiding(name, hidden) {
             return true;
         }
         let Some(known) = &self.known_names else {
@@ -4652,6 +4687,19 @@ fn union_persisted_refs(
         }
     }
     Ok(by_id.into_values().collect())
+}
+
+/// The project's node names the pre-filter reads, less `only`: the names
+/// only hidden class expressions carry (upstream #2499).
+struct Known<'k> {
+    names: &'k BTreeSet<String>,
+    only: Option<&'k std::collections::HashSet<String>>,
+}
+
+impl Known<'_> {
+    fn contains(&self, name: &str) -> bool {
+        self.names.contains(name) && !self.only.is_some_and(|only| only.contains(name))
+    }
 }
 
 fn capitalize(s: &str) -> String {

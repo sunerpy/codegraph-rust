@@ -471,6 +471,31 @@ enum CfmlDialect {
     Query,
 }
 
+/// Whether a `class` node of `language` is a class expression (upstream
+/// `CLASS_EXPRESSION_LANGUAGES`, #2499).
+fn is_class_expression_language(language: Language) -> bool {
+    matches!(
+        language,
+        Language::TypeScript
+            | Language::Tsx
+            | Language::JavaScript
+            | Language::Jsx
+            | Language::ArkTs
+    )
+}
+
+/// A class expression's head, `class Widget extends Base`: its text up to
+/// its body, without the whitespace before the body (upstream
+/// `classExpressionHead`).
+fn class_expression_head(
+    source: &str,
+    node: SyntaxNode<'_>,
+    body: SyntaxNode<'_>,
+) -> Option<String> {
+    let head = source.get(node.start_byte()..body.start_byte())?;
+    Some(head.trim_end_matches([' ', '\t', '\r', '\n']).to_string())
+}
+
 /// [`utf16_column`] of the byte at 1-based `line` and byte `column`.
 fn utf16_column_at(source: &str, line: i64, column: i64) -> u32 {
     let line_start = source
@@ -962,7 +987,7 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                 self.extract_function(node, None);
             }
             skip_children = true;
-        } else if has_type(self.spec.class_types(), node_type) {
+        } else if self.is_class_type_node(node, node_type) {
             self.extract_classified_class(node);
             skip_children = true;
         } else if has_type(self.spec.module_types(), node_type) {
@@ -3976,6 +4001,17 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
 
     // Upstream tree-sitter.ts:389-404: classifyClassNode routes a classTypes node
     // to the struct/enum/interface/trait/class extractor.
+    /// Whether `node` is a class to extract: one of the language's class
+    /// types, except a TS/JS class expression without a name
+    /// (`register(class extends Base {…})`), which is passed over as before
+    /// (upstream `isClassTypeNode`, #2499).
+    fn is_class_type_node(&self, node: SyntaxNode<'tree>, node_type: &str) -> bool {
+        has_type(self.spec.class_types(), node_type)
+            && (node_type != "class"
+                || !is_class_expression_language(self.spec.language())
+                || child_by_field(node, "name").is_some())
+    }
+
     fn extract_classified_class(&mut self, node: SyntaxNode<'tree>) {
         match self.spec.classify_class_node(node) {
             NodeKind::Struct => self.extract_struct(node),
@@ -3998,6 +4034,13 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
         }
         let name = self.extract_name(node);
         let resolved_body = self.resolve_body(node);
+        // A class expression's name is bound inside the expression alone, so
+        // the class is never what a module exports by it, and it carries its
+        // head (`class Widget extends Base`) as its signature: a class
+        // declaration has none, which is how resolution tells the two apart
+        // (upstream #2499).
+        let expression =
+            node.kind() == "class" && is_class_expression_language(self.spec.language());
         let class_node = self.create_node(
             kind,
             &name,
@@ -4005,7 +4048,10 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             NodeExtra {
                 docstring: self.docstring_for(node),
                 visibility: self.spec.get_visibility(node),
-                is_exported: self.spec.is_exported(node, self.source),
+                is_exported: !expression && self.spec.is_exported(node, self.source),
+                signature: resolved_body
+                    .filter(|_| expression)
+                    .and_then(|body| class_expression_head(self.source, node, body)),
                 end: self.cpp_body_end(resolved_body),
                 ..NodeExtra::default()
             },
@@ -7852,7 +7898,7 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             }
         }
 
-        if has_type(self.spec.class_types(), node_type) {
+        if self.is_class_type_node(node, node_type) {
             self.extract_classified_class(node);
             return;
         }

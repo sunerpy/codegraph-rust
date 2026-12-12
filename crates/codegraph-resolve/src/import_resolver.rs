@@ -1650,14 +1650,15 @@ pub fn extract_re_exports(content: &str, language: Language) -> Vec<ReExport> {
     }
 
     // CommonJS (upstream #2189): `exports.setCharset = function setCharset(…)`,
-    // `module.exports.x = impl`, and `module.exports = { parse, format:
-    // formatDate }`.
+    // `module.exports.x = impl`, a named class expression, `exports.Router =
+    // class Router {…}` (upstream #2499), and `module.exports = { parse,
+    // format: formatDate }`.
     static CJS_MEMBER_RE: OnceLock<Regex> = OnceLock::new();
     static CJS_OBJECT_RE: OnceLock<Regex> = OnceLock::new();
     static CJS_ENTRY_RE: OnceLock<Regex> = OnceLock::new();
     let cjs_member_re = CJS_MEMBER_RE.get_or_init(|| {
         Regex::new(
-            r"(?m)^[ \t]*(?:module\.)?exports\.([A-Za-z_$][0-9A-Za-z_$]*)\s*=\s*(?:(?:async\s+)?function\s*\*?\s*([A-Za-z_$][0-9A-Za-z_$]*)\s*\(|([A-Za-z_$][0-9A-Za-z_$]*)\s*;?[ \t]*$)",
+            r"(?m)^[ \t]*(?:module\.)?exports\.([A-Za-z_$][0-9A-Za-z_$]*)\s*=\s*(?:(?:async\s+)?function\s*\*?\s*([A-Za-z_$][0-9A-Za-z_$]*)\s*\(|class\s+([A-Za-z_$][0-9A-Za-z_$]*)|([A-Za-z_$][0-9A-Za-z_$]*)\s*;?[ \t]*$)",
         )
         .expect("commonjs member export")
     });
@@ -1670,7 +1671,11 @@ pub fn extract_re_exports(content: &str, language: Language) -> Vec<ReExport> {
             .expect("commonjs object entry")
     });
     for caps in cjs_member_re.captures_iter(content) {
-        let local = caps.get(2).or_else(|| caps.get(3));
+        // `class extends Base` names no class.
+        if caps.get(3).is_some_and(|name| name.as_str() == "extends") {
+            continue;
+        }
+        let local = caps.get(2).or_else(|| caps.get(3)).or_else(|| caps.get(4));
         if let Some(local) = local {
             out.push(ReExport::CommonJsAlias {
                 exported_name: caps[1].to_string(),

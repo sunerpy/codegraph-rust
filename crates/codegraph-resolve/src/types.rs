@@ -1011,6 +1011,28 @@ pub trait ResolutionContext {
     fn mockless_view(&self, _from_file: &str) -> Option<&dyn ResolutionContext> {
         None
     }
+
+    /// The view of the graph `reference` is resolved in when it is written
+    /// outside the named class expressions (upstream #2499
+    /// `classExpressionFreeContextFor`): a twin of this context whose
+    /// lookups by name, lower name, qualified name, kind and file leave out
+    /// the classes class expressions declare and their members
+    /// ([`crate::js_class_expressions::ClassExpressions`]). Asked after
+    /// [`Self::mockless_view`], so a twin of a mockless twin hides both.
+    /// `None`, the default, resolves on this context: a reference inside a
+    /// class expression, in a language that writes none, in a project with
+    /// none, or one this context resolves without them already.
+    fn class_expression_free_view(&self, _reference: &RefView) -> Option<&dyn ResolutionContext> {
+        None
+    }
+
+    /// The class expressions this context hides, when it is a
+    /// [`Self::class_expression_free_view`] twin; `None` otherwise.
+    fn hidden_class_expressions(
+        &self,
+    ) -> Option<Arc<crate::js_class_expressions::ClassExpressions>> {
+        None
+    }
 }
 
 /// Go module info parsed from `go.mod`.

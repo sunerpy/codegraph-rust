@@ -48,6 +48,7 @@ pub mod go_std_methods;
 pub mod import_resolver;
 mod java_records;
 pub mod java_scope;
+pub mod js_class_expressions;
 mod js_store;
 mod js_super_calls;
 mod jsx_tags;

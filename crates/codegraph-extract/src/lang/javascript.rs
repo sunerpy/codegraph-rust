@@ -32,7 +32,8 @@ impl LanguageSpec for JavaScriptSpec {
     }
 
     fn class_types(&self) -> &'static [&'static str] {
-        &["class_declaration"]
+        // A named class expression too, as in TypeScript (upstream #2499).
+        &["class_declaration", "class"]
     }
 
     fn method_types(&self) -> &'static [&'static str] {

@@ -29,11 +29,12 @@
 
 use crate::context::{DEFAULT_CACHE_LIMIT, order_candidates};
 use crate::import_resolver;
+use crate::js_class_expressions::ClassExpressions;
 use crate::package_manifests::{ManifestScope, read_manifest_scope};
 use crate::path_aliases::{AliasMap, load_directory_aliases, load_project_aliases};
 use crate::pathutil;
 use crate::source_facts::SourceFacts;
-use crate::types::{GoModule, ImportMapping, ReExport, ResolutionContext};
+use crate::types::{GoModule, ImportMapping, ReExport, RefView, ResolutionContext};
 use crate::workspace_packages::{WorkspacePackages, load_workspace_packages};
 use codegraph_core::file_class::{is_manual_mock_path, is_test_path};
 use codegraph_core::types::{EdgeKind, Language, Node, NodeKind};
@@ -241,7 +242,14 @@ struct SnapshotCaches {
     /// The lookups of the run's mockless twin
     /// ([`ResolutionContext::mockless_view`]): `None` when the project
     /// indexes no manual mock.
-    mockless: OnceLock<Option<Arc<MocklessSnapshot>>>,
+    mockless: OnceLock<Option<Arc<HiddenSnapshot>>>,
+    /// The graph's named class expressions for the run (upstream #2499),
+    /// read from the whole snapshot whichever twin asks.
+    class_expressions: OnceLock<Option<Arc<ClassExpressions>>>,
+    /// The lookups of this context's class-expression-free twin
+    /// ([`ResolutionContext::class_expression_free_view`]), which hides the
+    /// mocks too when this context does.
+    class_expression_free: OnceLock<Option<Arc<HiddenSnapshot>>>,
     #[cfg(test)]
     counters: SnapshotCacheCounters,
 }
@@ -283,6 +291,8 @@ impl SnapshotCaches {
             route_tables: OnceLock::new(),
             cargo_workspace_crates: OnceLock::new(),
             mockless: OnceLock::new(),
+            class_expressions: OnceLock::new(),
+            class_expression_free: OnceLock::new(),
             #[cfg(test)]
             counters: SnapshotCacheCounters::default(),
         }
@@ -315,65 +325,106 @@ struct NodeSnapshot {
     rust_crates: Arc<crate::rust_scope::RustCrates>,
 }
 
-/// The lookups a mockless twin answers from before its [`NodeSnapshot`]
-/// (upstream #2790): for each name, lower name, qualified name and kind a
-/// node of a manual mock (`__mocks__/`) has, the snapshot's list without the
-/// mocks' nodes, in its order. Every other key has no mock's node, so the
-/// snapshot's own list answers it.
-struct MocklessSnapshot {
+/// The lookups a twin answers from before its [`NodeSnapshot`]: for each
+/// name, lower name, qualified name and kind a hidden node has, the
+/// snapshot's list without the hidden nodes, in its order, and for each file
+/// holding a hidden class expression its nodes without them. Every other
+/// key has no hidden node, so the snapshot's own list answers it. A
+/// mockless twin (upstream #2790) hides the nodes of manual mocks
+/// (`__mocks__/`); a class-expression-free twin (upstream #2499) the classes
+/// named class expressions declare and their members, and the mocks too
+/// when the context it is made from hides them.
+struct HiddenSnapshot {
+    /// Whether the manual mocks' nodes are hidden.
+    hides_mocks: bool,
+    /// The class expressions hidden, when they are.
+    class_expressions: Option<Arc<ClassExpressions>>,
     by_name: HashMap<String, Vec<Arc<Node>>>,
     by_lower_name: HashMap<String, Vec<Arc<Node>>>,
     by_qualified_name: HashMap<String, Vec<Arc<Node>>>,
     by_kind: HashMap<NodeKind, Vec<Arc<Node>>>,
+    by_file_path: HashMap<String, Vec<Arc<Node>>>,
     /// The twin's run caches: every table it derives reads its lookups, so
     /// none is shared with the whole graph's.
     caches: Arc<SnapshotCaches>,
 }
 
-impl MocklessSnapshot {
-    /// The mockless lookups over `snapshot`, `None` when it holds no node of
-    /// a manual mock.
-    fn of(snapshot: &NodeSnapshot) -> Option<Self> {
-        fn without_mocks<K: Clone + Eq + std::hash::Hash>(
+impl HiddenSnapshot {
+    /// The lookups over `snapshot` without the manual mocks' nodes (when
+    /// `hides_mocks`) and `class_expressions`' classes and members, `None`
+    /// when it holds no such node.
+    fn of(
+        snapshot: &NodeSnapshot,
+        hides_mocks: bool,
+        class_expressions: Option<Arc<ClassExpressions>>,
+    ) -> Option<Self> {
+        let hidden = |node: &Node| {
+            (hides_mocks && is_manual_mock_path(&node.file_path))
+                || class_expressions
+                    .as_deref()
+                    .is_some_and(|expressions| expressions.hides(node))
+        };
+        fn without<K: Clone + Eq + std::hash::Hash>(
             table: &mut HashMap<K, Vec<Arc<Node>>>,
             key: &K,
             source: &HashMap<K, Vec<Arc<Node>>>,
+            hidden: &dyn Fn(&Node) -> bool,
         ) {
             if !table.contains_key(key) {
                 let mut nodes = source.get(key).cloned().unwrap_or_default();
-                nodes.retain(|node| !is_manual_mock_path(&node.file_path));
+                nodes.retain(|node| !hidden(node));
                 table.insert(key.clone(), nodes);
             }
         }
-        let mut mockless = Self {
+        let mut view = Self {
+            hides_mocks,
+            class_expressions: class_expressions.clone(),
             by_name: HashMap::new(),
             by_lower_name: HashMap::new(),
             by_qualified_name: HashMap::new(),
             by_kind: HashMap::new(),
+            by_file_path: HashMap::new(),
             caches: Arc::new(SnapshotCaches::new()),
         };
         let mut any = false;
         for (file, nodes) in &snapshot.by_file_path {
-            if !is_manual_mock_path(file) {
+            let mocks = hides_mocks && is_manual_mock_path(file);
+            let expressions = class_expressions
+                .as_deref()
+                .is_some_and(|expressions| expressions.holds_file(file));
+            if !mocks && !expressions {
                 continue;
             }
+            if expressions {
+                without(
+                    &mut view.by_file_path,
+                    file,
+                    &snapshot.by_file_path,
+                    &hidden,
+                );
+            }
             for node in nodes {
+                if !hidden(node) {
+                    continue;
+                }
                 any = true;
-                without_mocks(&mut mockless.by_name, &node.name, &snapshot.by_name);
-                without_mocks(
-                    &mut mockless.by_lower_name,
+                without(&mut view.by_name, &node.name, &snapshot.by_name, &hidden);
+                without(
+                    &mut view.by_lower_name,
                     &node.name.to_lowercase(),
                     &snapshot.by_lower_name,
+                    &hidden,
                 );
-                without_mocks(
-                    &mut mockless.by_qualified_name,
+                without(
+                    &mut view.by_qualified_name,
                     &node.qualified_name,
                     &snapshot.by_qualified_name,
+                    &hidden,
                 );
-                without_mocks(&mut mockless.by_kind, &node.kind, &snapshot.by_kind);
+                without(&mut view.by_kind, &node.kind, &snapshot.by_kind, &hidden);
             }
         }
-        any.then_some(mockless)
+        any.then_some(view)
     }
 }
 
@@ -397,12 +448,16 @@ pub struct SnapshotResolutionContext {
     /// The project's custom Lua module loaders and roots
     /// ([`Self::with_lua_loaders`]); none by default.
     lua_loaders: Arc<codegraph_extract::LuaLoaders>,
-    /// The mockless lookups this context answers from first: a mockless
-    /// twin's ([`ResolutionContext::mockless_view`]), `None` otherwise.
-    hidden: Option<Arc<MocklessSnapshot>>,
+    /// The lookups this context answers from first: a mockless or
+    /// class-expression-free twin's ([`ResolutionContext::mockless_view`],
+    /// [`ResolutionContext::class_expression_free_view`]), `None` otherwise.
+    hidden: Option<Arc<HiddenSnapshot>>,
     /// This context's mockless twin, built the first time a reference from
     /// code that is no test asks for it in a project with manual mocks.
     twin: OnceLock<Box<SnapshotResolutionContext>>,
+    /// This context's class-expression-free twin, built the first time a
+    /// reference outside the class expressions asks.
+    class_expression_twin: OnceLock<Box<SnapshotResolutionContext>>,
 }
 
 impl SnapshotResolutionContext {
@@ -562,13 +617,15 @@ impl SnapshotResolutionContext {
             lua_loaders: codegraph_extract::LuaLoaders::empty(),
             hidden: None,
             twin: OnceLock::new(),
+            class_expression_twin: OnceLock::new(),
         })
     }
 
-    /// The twin [`ResolutionContext::mockless_view`] answers with: this
+    /// The twin [`ResolutionContext::mockless_view`] and
+    /// [`ResolutionContext::class_expression_free_view`] answer with: this
     /// context over `hidden`'s lookups and caches. Written out field by
     /// field: a new setting must say whether the twin keeps it.
-    fn mockless_twin(&self, hidden: &Arc<MocklessSnapshot>) -> Self {
+    fn hidden_twin(&self, hidden: &Arc<HiddenSnapshot>) -> Self {
         Self {
             snapshot: Arc::clone(&self.snapshot),
             caches: Arc::clone(&hidden.caches),
@@ -577,7 +634,47 @@ impl SnapshotResolutionContext {
             lua_loaders: Arc::clone(&self.lua_loaders),
             hidden: Some(Arc::clone(hidden)),
             twin: OnceLock::new(),
+            class_expression_twin: OnceLock::new(),
         }
+    }
+
+    /// The graph's named class expressions, `None` when it has none: read
+    /// from the whole snapshot, so every twin finds the same.
+    fn class_expressions(&self) -> Option<Arc<ClassExpressions>> {
+        self.caches
+            .class_expressions
+            .get_or_init(|| {
+                let classes: Vec<Arc<Node>> = self
+                    .snapshot
+                    .by_kind
+                    .get(&NodeKind::Class)
+                    .map(|classes| {
+                        classes
+                            .iter()
+                            .filter(|class| {
+                                crate::js_class_expressions::is_class_expression_ref_language(
+                                    class.language,
+                                )
+                            })
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                ClassExpressions::of(
+                    &classes,
+                    |file| {
+                        self.snapshot
+                            .by_file_path
+                            .get(file)
+                            .cloned()
+                            .unwrap_or_default()
+                    },
+                    |name| self.snapshot.by_name.get(name).cloned().unwrap_or_default(),
+                    |file| self.source_facts(file),
+                )
+                .map(Arc::new)
+            })
+            .clone()
     }
 
     fn read_file_cached(&self, file_path: &str) -> Option<Arc<str>> {
@@ -602,6 +699,7 @@ impl SnapshotResolutionContext {
         self.edges = edges;
         // A twin built before holds the old adjacency.
         self.twin = OnceLock::new();
+        self.class_expression_twin = OnceLock::new();
     }
 
     /// A clone sharing the same WHOLE-RUN node snapshot but carrying `edges` as
@@ -616,6 +714,7 @@ impl SnapshotResolutionContext {
             lua_loaders: Arc::clone(&self.lua_loaders),
             hidden: self.hidden.clone(),
             twin: OnceLock::new(),
+            class_expression_twin: OnceLock::new(),
         }
     }
 
@@ -661,6 +760,13 @@ impl ResolutionContext for SnapshotResolutionContext {
     }
 
     fn get_nodes_in_file_shared(&self, file_path: &str) -> Vec<Arc<Node>> {
+        if let Some(nodes) = self
+            .hidden
+            .as_ref()
+            .and_then(|h| h.by_file_path.get(file_path))
+        {
+            return nodes.clone();
+        }
         self.snapshot
             .by_file_path
             .get(file_path)
@@ -1167,16 +1273,53 @@ impl ResolutionContext for SnapshotResolutionContext {
         let hidden = self
             .caches
             .mockless
-            .get_or_init(|| MocklessSnapshot::of(&self.snapshot).map(Arc::new))
+            .get_or_init(|| HiddenSnapshot::of(&self.snapshot, true, None).map(Arc::new))
             .as_ref()?;
         if is_test_path(from_file) {
             return None;
         }
         Some(
             self.twin
-                .get_or_init(|| Box::new(self.mockless_twin(hidden)))
+                .get_or_init(|| Box::new(self.hidden_twin(hidden)))
                 .as_ref(),
         )
+    }
+
+    fn class_expression_free_view(&self, reference: &RefView) -> Option<&dyn ResolutionContext> {
+        if self
+            .hidden
+            .as_ref()
+            .is_some_and(|hidden| hidden.class_expressions.is_some())
+            || !crate::js_class_expressions::is_class_expression_ref_language(reference.language)
+        {
+            return None;
+        }
+        let expressions = self.class_expressions()?;
+        if !expressions.hides_from(reference) {
+            return None;
+        }
+        let hides_mocks = self
+            .hidden
+            .as_ref()
+            .is_some_and(|hidden| hidden.hides_mocks);
+        let hidden = self
+            .caches
+            .class_expression_free
+            .get_or_init(|| {
+                HiddenSnapshot::of(&self.snapshot, hides_mocks, Some(expressions)).map(Arc::new)
+            })
+            .as_ref()?;
+        Some(
+            self.class_expression_twin
+                .get_or_init(|| Box::new(self.hidden_twin(hidden)))
+                .as_ref(),
+        )
+    }
+
+    fn hidden_class_expressions(&self) -> Option<Arc<ClassExpressions>> {
+        self.hidden
+            .as_ref()
+            .and_then(|hidden| hidden.class_expressions.clone())
     }
 
     fn manifest_scope(&self, dir: &str) -> Arc<ManifestScope> {
