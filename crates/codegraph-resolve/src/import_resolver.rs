@@ -4775,6 +4775,24 @@ import * as ns from './baz';
         assert_eq!(find("el").exported_name, "$el");
     }
 
+    /// Upstream #2499: `exports.Store = class StoreImpl {…}` re-exports the
+    /// class under the member's name; `class extends Base` names none.
+    #[test]
+    fn extract_re_exports_reads_a_commonjs_member_export_of_a_class_expression() {
+        let content = "exports.Store = class StoreImpl {\n  static open() {}\n};\nmodule.exports.Plain = class extends Base {};\n";
+        let aliases: Vec<(String, String)> = extract_re_exports(content, Language::JavaScript)
+            .into_iter()
+            .filter_map(|rex| match rex {
+                ReExport::CommonJsAlias {
+                    exported_name,
+                    original_name,
+                } => Some((exported_name, original_name)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(aliases, [("Store".to_string(), "StoreImpl".to_string())]);
+    }
+
     #[test]
     fn extract_re_exports_reads_commonjs_export_aliases() {
         let content = "exports.setCharset = function setCharset(type) { return type; };\nmodule.exports.alias = impl;\nexports.default = formatDate;\nmodule.exports = { parse, format: formatDate };\n";

@@ -340,6 +340,22 @@ mod tests {
         (exported.to_string(), local.to_string())
     }
 
+    /// Upstream #2499: a CommonJS member export of a named class expression
+    /// binds the exported name to the class; an anonymous one binds none.
+    #[test]
+    fn a_commonjs_member_export_of_a_named_class_expression_names_the_class() {
+        assert_eq!(
+            aliases(
+                "exports.Store = class StoreImpl {\n};\nmodule.exports.Plain = class extends Base {};\nmodule.exports.Router = class Router extends Base {};\nexports.Odd = class extendsFoo {};\n"
+            ),
+            vec![
+                pair("Store", "StoreImpl"),
+                pair("Router", "Router"),
+                pair("Odd", "extendsFoo"),
+            ]
+        );
+    }
+
     /// Upstream `alias-binding.ts`, `extractLocalExportAliases`: a clause
     /// with no `from`, its renames and plain names, type-only specifiers
     /// skipped, and the CommonJS forms.
