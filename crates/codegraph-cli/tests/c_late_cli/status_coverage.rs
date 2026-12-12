@@ -234,6 +234,28 @@ fn status_json_adds_the_language_coverage_and_keeps_its_fields() {
     assert_eq!(json["unparsedLanguages"], json!(["lua"]), "{json}");
     assert_eq!(json["languages"], json!(["lua", "typescript"]), "{json}");
     assert_eq!(json["initialized"], true, "{json}");
+
+    // The `index` object keeps its keys; status_debug_fields pins the rest.
+    let mut index_keys: Vec<&str> = json["index"]
+        .as_object()
+        .expect("index is an object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    index_keys.sort_unstable();
+    assert_eq!(
+        index_keys,
+        [
+            "builtWithExtractionVersion",
+            "builtWithVersion",
+            "currentExtractionVersion",
+            "filesNeedingReindex",
+            "filesWithParseErrors",
+            "filesWithReadErrors",
+            "reindexRecommended",
+        ],
+        "{json}"
+    );
 }
 
 #[test]

@@ -23,7 +23,7 @@ use codegraph_graph::graph::{
     CALL_SITES_SHOWN, CallSiteDirection, CallSiteRow, GodotReach, GraphTraverser, ImpactBudget,
     call_site_lines, format_call_site_lines, group_definitions,
 };
-use codegraph_graph::index_health::{FilesMissingSymbols, IndexBuild};
+use codegraph_graph::index_health::{FilesMissingSymbols, IndexBuild, LanguageCoverage};
 use codegraph_graph::named_symbol_flow::{
     FlowStep, NamedSymbolFlow, NamedSymbolFlowOptions, flow_tokens, resolve_named_symbol_flow_in,
 };
@@ -3948,8 +3948,10 @@ impl CodeGraphEngine {
 
     // === codegraph_status ================================================
 
-    /// `handleStatus` (`tools.ts:2863-2948`). Renders counts + nodes-by-kind +
-    /// languages, then the pending changes and the files whose symbols are
+    /// `handleStatus` (`tools.ts:2863-2948`). Renders counts, the versions
+    /// that built the index and run now, nodes-by-kind and languages (with the
+    /// languages that yielded no symbols, [`LanguageCoverage`]), then the
+    /// pending changes and the files whose symbols are
     /// missing (the CLI's warnings, [`FilesMissingSymbols`]) when there are
     /// any. The worktree-mismatch section is daemon-only (see KNOWN_DIFFS.md),
     /// so a static index omits it.
@@ -4012,12 +4014,34 @@ impl CodeGraphEngine {
             }
         }
         let by_lang = self.store.file_counts_by_language()?;
+        // Beside a language's file count, how many of its files yielded
+        // symbols when that is not all of them (upstream #3096), and the
+        // languages none of whose files did.
+        let coverage = LanguageCoverage::of(&self.store)?;
         if !by_lang.is_empty() {
             lines.push(String::new());
             lines.push("### Languages:".to_string());
             for (lang, count) in by_lang {
-                lines.push(format!("- {lang}: {count}"));
+                match coverage.parsed_short_of(&lang, count) {
+                    Some(parsed) => {
+                        lines.push(format!("- {lang}: {count} ({parsed} with symbols)"))
+                    }
+                    None => lines.push(format!("- {lang}: {count}")),
+                }
             }
+        }
+        if !coverage.unparsed_languages.is_empty() {
+            lines.push(String::new());
+            lines.push(format!(
+                "**No symbols from:** {} — those files are indexed, but nothing in them can be \
+                 searched or traced; Read them directly.",
+                coverage
+                    .unparsed_languages
+                    .iter()
+                    .map(|language| language.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
         }
         if !pending.is_empty() {
             lines.push(String::new());

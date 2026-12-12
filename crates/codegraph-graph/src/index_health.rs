@@ -1,12 +1,13 @@
 //! What `codegraph status` and `codegraph_status` say about an index beyond
-//! its counts: the indexed files whose symbols are missing, and the versions
-//! that built it.
+//! its counts: the indexed files whose symbols are missing, the languages
+//! whose files yielded none, and the versions that built it.
 //!
 //! The CLI and the MCP tool read the same stored rows and word the same
 //! warnings, so the two cannot drift apart.
 
 use codegraph_core::display::escape_name;
-use codegraph_extract::engine::{MissingSymbols, missing_symbols};
+use codegraph_core::types::Language;
+use codegraph_extract::engine::{MissingSymbols, missing_symbols, yields_symbols};
 use codegraph_store::{CURRENT_EXTRACTION_VERSION, EXTRACTION_VERSION_KEY, Store};
 
 /// The `project_metadata` key of the CodeGraph version that built an index.
@@ -89,6 +90,67 @@ impl FilesMissingSymbols {
             ));
         }
         lines
+    }
+}
+
+/// Files found against files that yielded symbols, by language (upstream
+/// `getLanguageCoverage`, #3096): a language's file count says what its files
+/// are, not whether anything came of them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LanguageCoverage {
+    /// How many files yielded a symbol, in language order, for the languages
+    /// expected to ([`yields_symbols`]). A file-level language has no entry:
+    /// nothing is missing from it.
+    pub parsed_files_by_language: Vec<(Language, i64)>,
+    /// Of those, the languages with files none of which yielded a symbol, in
+    /// language order.
+    pub unparsed_languages: Vec<Language>,
+}
+
+impl LanguageCoverage {
+    pub fn of(store: &Store) -> rusqlite::Result<Self> {
+        let mut coverage = Self::default();
+        for count in store.parsed_file_counts()? {
+            if !yields_symbols(count.language) {
+                continue;
+            }
+            coverage
+                .parsed_files_by_language
+                .push((count.language, count.parsed));
+            if count.parsed == 0 {
+                coverage.unparsed_languages.push(count.language);
+            }
+        }
+        Ok(coverage)
+    }
+
+    /// How many of the `files` of `language` yielded a symbol, when that is
+    /// not all of them: the note a language row gains. `None` when the two
+    /// agree or the language is not expected to yield any.
+    #[must_use]
+    pub fn parsed_short_of(&self, language: &str, files: i64) -> Option<i64> {
+        self.parsed_files_by_language
+            .iter()
+            .find(|(known, _)| known.as_str() == language)
+            .map(|(_, parsed)| *parsed)
+            .filter(|parsed| *parsed != files)
+    }
+
+    /// One warning per language none of whose files yielded a symbol, naming
+    /// up to three of them: a config stub with nothing to extract reads just
+    /// like a parser that is not working, and the names tell them apart.
+    pub fn warnings(&self, store: &Store) -> rusqlite::Result<Vec<String>> {
+        self.unparsed_languages
+            .iter()
+            .map(|language| {
+                let paths = store.file_paths_of_language(*language)?;
+                Ok(format!(
+                    "No symbols came from any {} file — fine if they hold no code, otherwise its parser isn't working: {}",
+                    language.as_str(),
+                    sample_paths(&paths)
+                ))
+            })
+            .collect()
     }
 }
 
@@ -245,6 +307,19 @@ mod tests {
         ] {
             assert_eq!(format_count(count), text);
         }
+    }
+
+    #[test]
+    fn a_row_is_noted_only_when_its_files_and_their_symbols_disagree() {
+        let coverage = LanguageCoverage {
+            parsed_files_by_language: vec![(Language::Lua, 0), (Language::TypeScript, 2)],
+            unparsed_languages: vec![Language::Lua],
+        };
+        assert_eq!(coverage.parsed_short_of("lua", 1), Some(0));
+        assert_eq!(coverage.parsed_short_of("typescript", 3), Some(2));
+        assert_eq!(coverage.parsed_short_of("typescript", 2), None);
+        // A file-level language has no entry, so its row is never noted.
+        assert_eq!(coverage.parsed_short_of("yaml", 4), None);
     }
 
     #[test]
