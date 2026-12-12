@@ -297,6 +297,45 @@ fn a_qualified_name_returns_the_methods_whole_body() {
     );
 }
 
+/// Upstream #2970's django case: the Flow runs through every symbol the
+/// query names, `as_sql → pre_sql_setup → setup_query → get_select`, not
+/// along the shorter route through the unnamed `get_qualify_sql`.
+#[test]
+fn the_flow_runs_through_every_symbol_the_query_names() {
+    let fx = Fixture::new("flow");
+    let text = fx.explore("SQLCompiler.as_sql pre_sql_setup get_select");
+    let flow: Vec<&str> = text
+        .lines()
+        .skip_while(|line| !line.starts_with("**Flow (call path among the symbols you queried)**"))
+        .take_while(|line| !line.starts_with("> "))
+        .filter(|line| !line.is_empty())
+        .collect();
+    let step = |n: usize, name: &str, needle: &str| {
+        format!(
+            "{n}. {name} (compiler.py:{})",
+            line_of(&fx.compiler, needle)
+        )
+    };
+    assert_eq!(
+        flow,
+        [
+            "**Flow (call path among the symbols you queried)**".to_string(),
+            step(1, "as_sql", "def as_sql(self, with_limits"),
+            "   ↓ calls".to_string(),
+            step(
+                2,
+                "pre_sql_setup",
+                "def pre_sql_setup(self, with_col_aliases"
+            ),
+            "   ↓ calls".to_string(),
+            step(3, "setup_query", "def setup_query("),
+            "   ↓ calls".to_string(),
+            step(4, "get_select", "def get_select("),
+        ],
+        "{text}"
+    );
+}
+
 #[test]
 fn the_blast_radius_leads_with_the_qualified_method() {
     let fx = Fixture::new("blast");

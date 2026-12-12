@@ -836,6 +836,131 @@ mod tests {
         assert_eq!(normalize_token("Class.method"), "Class.method");
     }
 
+    /// Upstream `__tests__/cjk-query-tokens.test.ts` "reads names in any
+    /// script as explore and Flow tokens" (#516, #1262).
+    #[test]
+    fn flow_tokens_read_names_in_any_script() {
+        assert_eq!(flow_tokens("入口 末端"), ["入口", "末端"]);
+        assert_eq!(
+            flow_tokens("寻路服务.计算路径 로그인"),
+            ["寻路服务.计算路径", "로그인"]
+        );
+        assert_eq!(flow_tokens("NavMeshAgent类型 类"), ["NavMeshAgent", "类型"]);
+        assert_eq!(flow_tokens("auth.ts état на"), ["auth", "état"]);
+    }
+
+    /// The token filter before #1262, uncapped (upstream's reference copy
+    /// `oldNameTokens`, its regex verbatim with JavaScript's ASCII `\w`).
+    fn ascii_name_tokens(query: &str) -> Vec<String> {
+        let shaped = regex::Regex::new(r"^[A-Za-z_$][A-Za-z0-9_$]*(?:(?:::|\.)[A-Za-z0-9_$]+)*$")
+            .expect("reference regex");
+        let mut out: Vec<String> = Vec::new();
+        for raw in
+            query.split(|c: char| c.is_whitespace() || matches!(c, ',' | '(' | ')' | '[' | ']'))
+        {
+            let token = strip_file_extension(raw).trim();
+            if token.len() >= 3 && shaped.is_match(token) && !out.iter().any(|t| t == token) {
+                out.push(token.to_string());
+            }
+        }
+        out
+    }
+
+    /// The words of upstream's ASCII corpus (`cjk-query-tokens.test.ts`), and
+    /// four spellings that put a separator in the wrong place.
+    const ASCII_WORDS: &[&str] = &[
+        "how",
+        "does",
+        "the",
+        "auth",
+        "flow",
+        "reach",
+        "the",
+        "database",
+        "scrapeLoop",
+        "run",
+        "UserService",
+        "getCallGraph",
+        "build_report",
+        "MAX_RETRIES",
+        "REST",
+        "HTTP2",
+        "app.isPackaged",
+        "Session.request",
+        "pkg::run",
+        "src/auth/session.ts",
+        "Program.cs",
+        "caching",
+        "eviction",
+        "handlers",
+        "x",
+        "is",
+        "to",
+        "refreshTokenService",
+        "tokio",
+        "poll",
+        "Harness::poll",
+        "fn/3",
+        "mod:fn",
+        "v2",
+        "IOStream",
+        "XMLHttpRequest",
+        "$state",
+        "items$",
+        "_private",
+        "__init__",
+        "a1b2c3",
+        "TODO:",
+        "(foo)",
+        "[bar]",
+        "baz,",
+        "qux;",
+        "\"quoted\"",
+        "it's",
+        "e2e/*.spec.ts",
+        "stage_apply::run",
+        "C++",
+        "node.js",
+        "--flag",
+        "snake_Case_Mixed",
+        "ABCDef",
+        "a:::b",
+        "x..y",
+        "Foo::",
+        "::bar",
+    ];
+
+    /// Upstream's ASCII corpus: every word, a few questions, and every
+    /// three-word window of the word list.
+    fn ascii_corpus() -> Vec<String> {
+        let mut corpus: Vec<String> = ASCII_WORDS.iter().map(|w| (*w).to_string()).collect();
+        for q in [
+            "how does the order state machine work",
+            "DataRequest task validate",
+            "entryPoint middleStep tailStep",
+            "Engine.execEvalStmt Queryable.Querier fanout.Querier NewMergeQuerier",
+            "why does getUserName return null when the cache is cold?",
+            "trace triggerRender -> triggerUpdate in App.tsx",
+            "what calls build_report and MAX_RETRIES (see utils/report.py:120)",
+        ] {
+            corpus.push(q.to_string());
+        }
+        for window in ASCII_WORDS.windows(3) {
+            corpus.push(window.join(" "));
+        }
+        corpus
+    }
+
+    /// An ASCII query reads exactly as before #1262.
+    #[test]
+    fn an_ascii_query_gives_the_same_flow_tokens() {
+        for q in ascii_corpus() {
+            let mut old = ascii_name_tokens(&q);
+            old.truncate(MAX_TOKENS);
+            assert_eq!(flow_tokens(&q), old, "{q}");
+        }
+    }
+
     #[test]
     fn precise_tokens_look_like_references() {
         assert!(is_precise_token("Store::open"));

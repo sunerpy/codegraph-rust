@@ -871,3 +871,76 @@ fn of_two_equally_deep_ends_the_one_reached_through_more_named_symbols() {
         ]
     );
 }
+
+/// Upstream `__tests__/flow-named-longer-route.test.ts`'s project (#2970).
+fn longer_route_fixture() -> Project {
+    Project::indexed(&[
+        (
+            "src/a.ts",
+            "export function entry() { mid1(); mid2(); }\nexport function mid1() { deep(); }\nexport function mid2() { leaf(); }\nexport function deep() { leaf(); }\nexport function leaf() { return 1; }\n",
+        ),
+        (
+            "src/cycle.ts",
+            "export function ping(n: number): number { return n > 0 ? pong(n - 1) : done(); }\nexport function pong(n: number): number { return ping(n); }\nexport function done(): number { return 0; }\n",
+        ),
+    ])
+}
+
+/// #2970: `leaf` is reached first through the unnamed `mid2`; the longer
+/// route through the named `deep` still reaches it, in the viewer's
+/// `symbols` Flow as in explore's.
+#[tokio::test]
+async fn a_symbols_flow_keeps_a_named_symbol_a_shorter_route_reaches_first() {
+    let project = longer_route_fixture();
+    assert_eq!(
+        lead_chain(&project, "entry deep leaf"),
+        [
+            "entry@src/a.ts",
+            "mid1@src/a.ts",
+            "deep@src/a.ts",
+            "leaf@src/a.ts",
+        ]
+    );
+    let payload = flow(
+        &project.viewer(),
+        "?symbols=entry,deep,leaf",
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        names(&payload["flows"][0]),
+        ["entry", "mid1", "deep", "leaf"]
+    );
+}
+
+/// #2970: a route never passes a node twice, so no chain of a cycle among
+/// named symbols repeats one, however many chains are asked for.
+#[test]
+fn no_symbols_flow_goes_round_a_cycle() {
+    let project = longer_route_fixture();
+    let paths = codegraph_core::IndexPaths::resolve(project.root(), None).unwrap();
+    let store = codegraph_store::Store::open_for_read(
+        &paths,
+        Instant::now() + Duration::from_secs(30),
+        || false,
+    )
+    .expect("read the index");
+    let flow = resolve_named_symbol_flow(
+        &store,
+        "ping pong done",
+        &NamedSymbolFlowOptions {
+            max_chains: Some(3),
+            ..NamedSymbolFlowOptions::default()
+        },
+    );
+    let lead: Vec<&str> = flow.chains[0]
+        .steps
+        .iter()
+        .map(|s| s.node.name.as_str())
+        .collect();
+    assert_eq!(lead, ["pong", "ping", "done"]);
+    for chain in &flow.chains {
+        let ids: HashSet<&str> = chain.steps.iter().map(|s| s.node.id.as_str()).collect();
+        assert_eq!(ids.len(), chain.steps.len());
+    }
+}

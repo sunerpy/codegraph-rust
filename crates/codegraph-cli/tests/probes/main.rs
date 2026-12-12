@@ -29218,6 +29218,163 @@ mod explore_flow {
             );
         }
     }
+
+    /// Upstream `__tests__/flow-named-longer-route.test.ts`'s project: the
+    /// issue's two routes to `leaf`, a named step past two unnamed ones, and
+    /// two named functions calling each other on the way to a third.
+    fn longer_route_project() -> super::support::Indexed {
+        Project::new()
+            .file(
+                "src/a.ts",
+                "export function entry() { mid1(); mid2(); }\nexport function mid1() { deep(); }\nexport function mid2() { leaf(); }\nexport function deep() { leaf(); }\nexport function leaf() { return 1; }\n",
+            )
+            .file(
+                "src/budget.ts",
+                "export function origin() { relay(); hop(); }\nfunction relay() { linker(); }\nfunction linker() { dest(); }\nfunction hop() { dest(); }\nexport function dest() { return 1; }\n",
+            )
+            .file(
+                "src/cycle.ts",
+                "export function ping(n: number): number { return n > 0 ? pong(n - 1) : done(); }\nexport function pong(n: number): number { return ping(n); }\nexport function done(): number { return 0; }\n",
+            )
+            .index()
+    }
+
+    /// Upstream #2970: `leaf` is reached first through the unnamed `mid2`,
+    /// and the longer route through the named `deep` still ends at it, so
+    /// `entry deep leaf` gets all four steps, not `entry → mid1 → deep`.
+    #[test]
+    fn pr2970_a_named_symbol_a_shorter_route_reaches_first_stays_on_the_flow() {
+        let project = longer_route_project();
+        let text = explore(project.root(), "entry deep leaf");
+        assert!(text.starts_with(FLOW_HEADING), "{text}");
+        assert_eq!(
+            flow_section(&text),
+            [
+                FLOW_HEADING,
+                "1. entry (src/a.ts:1)",
+                "   ↓ calls",
+                "2. mid1 (src/a.ts:2)",
+                "   ↓ calls",
+                "3. deep (src/a.ts:4)",
+                "   ↓ calls",
+                "4. leaf (src/a.ts:5)",
+            ],
+            "{text}"
+        );
+    }
+
+    /// Upstream #2970, what stays: one unnamed step between named symbols
+    /// and no further, and a route never passes a node twice, so a cycle
+    /// among named symbols is not counted again.
+    #[test]
+    fn pr2970_the_bridge_budget_and_the_cycle_rule_still_hold() {
+        let project = longer_route_project();
+        let cases: [(&str, &[&str]); 3] = [
+            (
+                "origin dest",
+                &[
+                    FLOW_HEADING,
+                    "1. origin (src/budget.ts:1)",
+                    "   ↓ calls",
+                    "2. hop (src/budget.ts:4)",
+                    "   ↓ calls",
+                    "3. dest (src/budget.ts:5)",
+                ],
+            ),
+            (
+                "entry leaf",
+                &[
+                    FLOW_HEADING,
+                    "1. entry (src/a.ts:1)",
+                    "   ↓ calls",
+                    "2. mid2 (src/a.ts:3)",
+                    "   ↓ calls",
+                    "3. leaf (src/a.ts:5)",
+                ],
+            ),
+            (
+                "ping pong done",
+                &[
+                    FLOW_HEADING,
+                    "1. pong (src/cycle.ts:2)",
+                    "   ↓ calls",
+                    "2. ping (src/cycle.ts:1)",
+                    "   ↓ calls (when !(n > 0))",
+                    "3. done (src/cycle.ts:3)",
+                ],
+            ),
+        ];
+        for (query, flow) in cases {
+            let text = explore(project.root(), query);
+            assert_eq!(flow_section(&text), flow, "{query}: {text}");
+        }
+    }
+
+    /// Upstream `__tests__/cjk-query-tokens.test.ts`'s Chinese call chain
+    /// across three files, beside its ASCII twin (the D audit's control).
+    fn cjk_chain_project() -> super::support::Indexed {
+        Project::new()
+            .file(
+                "src/flow/a.ts",
+                "import { 中间 } from \"./b\";\nexport function 入口(): number {\n  return 中间() + 1;\n}\n",
+            )
+            .file(
+                "src/flow/b.ts",
+                "import { 末端 } from \"./c\";\nexport function 中间(): number {\n  return 末端() * 2;\n}\n",
+            )
+            .file(
+                "src/flow/c.ts",
+                "export function 末端(): number {\n  return 42;\n}\n",
+            )
+            .file(
+                "src/ascii/a.ts",
+                "import { middleStep } from \"./b\";\nexport function entryPoint(): number {\n  return middleStep() + 1;\n}\n",
+            )
+            .file(
+                "src/ascii/b.ts",
+                "import { tailStep } from \"./c\";\nexport function middleStep(): number {\n  return tailStep() * 2;\n}\n",
+            )
+            .file(
+                "src/ascii/c.ts",
+                "export function tailStep(): number {\n  return 42;\n}\n",
+            )
+            .index()
+    }
+
+    /// Upstream #1262: a Chinese call chain leads with its Flow, as its
+    /// ASCII twin does. Han, kana and Hangul names count from two
+    /// characters.
+    #[test]
+    fn pr1262_a_chinese_call_chain_leads_with_its_flow() {
+        let project = cjk_chain_project();
+        let ascii = explore(project.root(), "entryPoint tailStep");
+        assert_eq!(
+            flow_section(&ascii),
+            [
+                FLOW_HEADING,
+                "1. entryPoint (src/ascii/a.ts:2)",
+                "   ↓ calls",
+                "2. middleStep (src/ascii/b.ts:2)",
+                "   ↓ calls",
+                "3. tailStep (src/ascii/c.ts:1)",
+            ],
+            "{ascii}"
+        );
+        let text = explore(project.root(), "入口 末端");
+        assert!(text.starts_with(FLOW_HEADING), "{text}");
+        assert_eq!(
+            flow_section(&text),
+            [
+                FLOW_HEADING,
+                "1. 入口 (src/flow/a.ts:2)",
+                "   ↓ calls",
+                "2. 中间 (src/flow/b.ts:2)",
+                "   ↓ calls",
+                "3. 末端 (src/flow/c.ts:1)",
+            ],
+            "{text}"
+        );
+    }
 }
 
 /// Explore's dynamic-dispatch links among the named symbols (W7-26):

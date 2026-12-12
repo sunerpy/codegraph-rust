@@ -1073,4 +1073,16 @@ mod tests {
         // leading uppercase only → not distinctive (skip(1) finds no upper)
         assert!(!is_distinctive_identifier("Plain"));
     }
+
+    /// Upstream #516, #1262: a name in Han, kana or Hangul has no case or
+    /// underscore to show it is one, so such a token counts as a name the
+    /// user chose. Another script's word does not.
+    #[test]
+    fn a_cjk_name_is_distinctive() {
+        for token in ["寻路服务", "ユーザー取得", "로그인", "入口"] {
+            assert!(is_distinctive_identifier(token), "{token}");
+        }
+        assert!(!is_distinctive_identifier("état"));
+        assert!(!is_distinctive_identifier("данные"));
+    }
 }

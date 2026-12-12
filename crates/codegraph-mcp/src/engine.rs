@@ -9091,6 +9091,35 @@ mod tests {
         );
     }
 
+    /// Upstream `__tests__/cjk-query-tokens.test.ts` (#516, #1262): the
+    /// seeder reads names in any script as the Flow does, Han, kana and
+    /// Hangul from two characters and cut from a neighbouring script.
+    #[test]
+    fn exact_symbol_tokens_read_names_in_any_script() {
+        assert_eq!(exact_symbol_tokens("入口 末端"), ["入口", "末端"]);
+        assert_eq!(
+            exact_symbol_tokens("寻路服务.计算路径 로그인"),
+            ["寻路服务.计算路径", "로그인"]
+        );
+        assert_eq!(
+            exact_symbol_tokens("NavMeshAgent类型 类"),
+            ["NavMeshAgent", "类型"]
+        );
+        assert_eq!(exact_symbol_tokens("auth.ts état на"), ["auth", "état"]);
+        for query in [
+            "入口 末端",
+            "SQLCompiler.as_sql, get_select() compiler.py Engine::ServeHTTP of x",
+            "how does the checker resolve an alias symbol",
+            "a:b pkg.mod:main localhost:8080 Account:deposit",
+        ] {
+            assert_eq!(
+                exact_symbol_tokens(query),
+                codegraph_graph::named_symbol_flow::flow_tokens(query),
+                "{query}"
+            );
+        }
+    }
+
     /// `n` distinct lowercase words that name nothing (upstream's `filler`).
     fn filler_words(n: usize) -> Vec<String> {
         (0..n)

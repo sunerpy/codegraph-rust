@@ -1322,6 +1322,43 @@ mod tests {
         );
     }
 
+    /// Upstream `__tests__/cjk-query-tokens.test.ts` "gives context the
+    /// names in other scripts, whole" (#516, #1262).
+    #[test]
+    fn the_query_s_names_in_other_scripts_are_taken_whole() {
+        assert_eq!(
+            extract_symbols_from_query("寻路服务 计算路径"),
+            ["寻路服务", "计算路径"]
+        );
+        assert_eq!(extract_symbols_from_query("로그인"), ["로그인"]);
+        assert_eq!(
+            extract_symbols_from_query("état machine"),
+            ["machine", "état"]
+        );
+        assert_eq!(
+            extract_symbols_from_query("NavMeshAgent类型"),
+            ["NavMeshAgent", "NavMeshAgent类型", "类型"]
+        );
+        assert_eq!(
+            extract_symbols_from_query("get用户信息"),
+            ["get用户信息", "用户信息"]
+        );
+    }
+
+    /// A task of names in Han, kana or Hangul names its entry points: such a
+    /// name counts as one the user chose (#516, #1262).
+    #[test]
+    fn a_cjk_name_the_query_spells_is_a_distinctive_one() {
+        let order = function("注文処理", "src/order.ts", 1);
+        let stock = function("在庫確認", "src/order.ts", 5);
+        assert!(!is_low_confidence(
+            "注文処理 在庫確認",
+            &[order.clone(), stock.clone()]
+        ));
+        let route = function("寻路服务", "src/nav.ts", 1);
+        assert!(!is_low_confidence("寻路服务 计算路径", &[route]));
+    }
+
     /// Upstream `__tests__/context-ranking.test.ts` (e8ddc4e2 108-189) and
     /// `probe/upstream/ctxrank.*.confidence.txt`.
     #[test]
