@@ -546,74 +546,70 @@ export const Panel = class PanelImpl extends Base {
 register(class extends Base { anonymous() { return 4; } });
 ";
 
-/// A named class expression is a class (#2499): it has a node, its head as
-/// its signature, never exported by itself, members of its own and the
-/// supertypes it names; an anonymous one is passed over, as before.
-#[test]
-fn a_named_class_expression_is_a_class() {
-    let mut project = Project::new().file("package.json", APP);
-    for ext in VARIANTS {
-        project = project.file(&format!("src/widgets.{ext}"), EXPRESSIONS);
-    }
-    let indexed = project.index();
-    let graph = indexed.graph();
-    let symbols = |ext: &str| -> Vec<String> {
-        let file = format!("src/widgets.{ext}");
-        let mut out: Vec<String> = graph
-            .nodes
-            .iter()
-            .filter(|node| {
-                node.file_path == file
-                    && matches!(node.kind.as_str(), "class" | "method" | "function")
-            })
-            .map(|node| {
-                let signature = match (&node.signature, node.kind.as_str()) {
-                    (Some(signature), "class") => format!(" ({signature})"),
-                    _ => String::new(),
-                };
-                format!(
-                    "{} {}{signature}{}",
-                    node.kind,
-                    node.qualified_name,
-                    if node.is_exported { " exported" } else { "" }
-                )
-            })
-            .collect();
-        out.sort();
-        out
-    };
-    let supertypes = |ext: &str| -> Vec<String> {
-        let file = format!("src/widgets.{ext}");
-        let mut out: Vec<String> = graph
-            .edges
-            .iter()
-            .filter(|edge| edge.kind == "extends")
-            .filter_map(|edge| {
-                let source = graph.node(&edge.source)?;
-                let target = graph.node(&edge.target)?;
-                (source.file_path == file)
-                    .then(|| format!("{} extends {}", source.qualified_name, target.name))
-            })
-            .chain(
-                graph
-                    .unresolved
-                    .iter()
-                    .filter(|reference| {
-                        reference.file_path == file && reference.reference_kind == "extends"
-                    })
-                    .filter_map(|reference| {
-                        let source = graph.node(&reference.from_node_id)?;
-                        Some(format!(
-                            "{} extends {}",
-                            source.qualified_name, reference.reference_name
-                        ))
-                    }),
+/// The classes, methods and functions `file` declares, sorted: each by its
+/// kind and qualified name, a class with its signature, and whether it is
+/// exported.
+fn expression_symbols(graph: &Graph, file: &str) -> Vec<String> {
+    let mut out: Vec<String> = graph
+        .nodes
+        .iter()
+        .filter(|node| {
+            node.file_path == file && matches!(node.kind.as_str(), "class" | "method" | "function")
+        })
+        .map(|node| {
+            let signature = match (&node.signature, node.kind.as_str()) {
+                (Some(signature), "class") => format!(" ({signature})"),
+                _ => String::new(),
+            };
+            format!(
+                "{} {}{signature}{}",
+                node.kind,
+                node.qualified_name,
+                if node.is_exported { " exported" } else { "" }
             )
-            .collect();
-        out.sort();
-        out
-    };
-    let mut expected_symbols: Vec<String> = [
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// The supertypes the symbols of `file` name, sorted: the resolved
+/// `extends` edges and the unresolved `extends` references.
+fn expression_supertypes(graph: &Graph, file: &str) -> Vec<String> {
+    let mut out: Vec<String> = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.kind == "extends")
+        .filter_map(|edge| {
+            let source = graph.node(&edge.source)?;
+            let target = graph.node(&edge.target)?;
+            (source.file_path == file)
+                .then(|| format!("{} extends {}", source.qualified_name, target.name))
+        })
+        .chain(
+            graph
+                .unresolved
+                .iter()
+                .filter(|reference| {
+                    reference.file_path == file && reference.reference_kind == "extends"
+                })
+                .filter_map(|reference| {
+                    let source = graph.node(&reference.from_node_id)?;
+                    Some(format!(
+                        "{} extends {}",
+                        source.qualified_name, reference.reference_name
+                    ))
+                }),
+        )
+        .collect();
+    out.sort();
+    out
+}
+
+/// What [`expression_symbols`] and [`expression_supertypes`] read from
+/// [`EXPRESSIONS`] (upstream's expected symbols and supertypes).
+fn expected_expressions() -> (Vec<String>, Vec<String>) {
+    let mut symbols: Vec<String> = [
         "class Base",
         "method Base::run",
         "class Widget (class Widget extends Base)",
@@ -627,16 +623,69 @@ fn a_named_class_expression_is_a_class() {
     .iter()
     .map(|line| (*line).to_string())
     .collect();
-    expected_symbols.sort();
-    let expected_supertypes = vec![
+    symbols.sort();
+    let supertypes = vec![
         "Panel::PanelImpl extends Base".to_string(),
         "Widget extends Base".to_string(),
     ];
+    (symbols, supertypes)
+}
+
+/// A named class expression is a class (#2499): it has a node, its head as
+/// its signature, never exported by itself, members of its own and the
+/// supertypes it names; an anonymous one is passed over, as before.
+#[test]
+fn a_named_class_expression_is_a_class() {
+    let mut project = Project::new().file("package.json", APP);
+    for ext in VARIANTS {
+        project = project.file(&format!("src/widgets.{ext}"), EXPRESSIONS);
+    }
+    let indexed = project.index();
+    let graph = indexed.graph();
+    let (expected_symbols, expected_supertypes) = expected_expressions();
     let got: Vec<(&str, Vec<String>, Vec<String>)> = VARIANTS
         .iter()
-        .map(|ext| (*ext, symbols(ext), supertypes(ext)))
+        .map(|ext| {
+            let file = format!("src/widgets.{ext}");
+            (
+                *ext,
+                expression_symbols(graph, &file),
+                expression_supertypes(graph, &file),
+            )
+        })
         .collect();
     let want: Vec<(&str, Vec<String>, Vec<String>)> = VARIANTS
+        .iter()
+        .map(|ext| (*ext, expected_symbols.clone(), expected_supertypes.clone()))
+        .collect();
+    assert_eq!(got, want, "{}", graph.report());
+}
+
+/// An ArkTS named class expression is a class as a TypeScript one is
+/// (#2499): upstream's ArkTS extractor takes the TypeScript extractor's
+/// class types, and its class-expression languages name ArkTS. The `.ets`
+/// copy of [`EXPRESSIONS`] reads as the `.ts` one.
+#[test]
+fn an_arkts_named_class_expression_is_a_class() {
+    let indexed = Project::new()
+        .file("package.json", APP)
+        .file("src/widgets.ts", EXPRESSIONS)
+        .file("src/widgets.ets", EXPRESSIONS)
+        .index();
+    let graph = indexed.graph();
+    let (expected_symbols, expected_supertypes) = expected_expressions();
+    let got: Vec<(&str, Vec<String>, Vec<String>)> = ["ts", "ets"]
+        .iter()
+        .map(|ext| {
+            let file = format!("src/widgets.{ext}");
+            (
+                *ext,
+                expression_symbols(graph, &file),
+                expression_supertypes(graph, &file),
+            )
+        })
+        .collect();
+    let want: Vec<(&str, Vec<String>, Vec<String>)> = ["ts", "ets"]
         .iter()
         .map(|ext| (*ext, expected_symbols.clone(), expected_supertypes.clone()))
         .collect();
