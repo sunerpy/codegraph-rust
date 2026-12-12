@@ -272,6 +272,50 @@ fn no_wal_defer_env_keeps_default_autocheckpoint() {
     );
 }
 
+// An incremental sync's connection auto-checkpoints at the WAL valve, in pages,
+// instead of every 1000 pages: its closing TRUNCATE checkpoint folds the log.
+// Nothing else of the connection changes.
+#[test]
+fn defer_wal_checkpoints_to_valve_raises_the_interval_to_the_valve() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: guarded by ENV_LOCK so the opt-out test's env set/remove can't race.
+    unsafe { std::env::remove_var("CODEGRAPH_NO_WAL_DEFER") };
+    let dir = TestDir::new();
+    let store = Store::open(&dir.path().join("codegraph.db")).unwrap();
+    assert_eq!(read_wal_autocheckpoint(&store), 1000);
+    let page_size: i64 = store
+        .connection()
+        .query_row("PRAGMA page_size", [], |row| row.get(0))
+        .unwrap();
+    let valve_pages =
+        i64::try_from(codegraph_store::wal_valve_threshold_bytes()).unwrap() / page_size;
+
+    store.defer_wal_checkpoints_to_valve().unwrap();
+    assert_eq!(read_wal_autocheckpoint(&store), valve_pages.max(1000));
+    assert_eq!(read_synchronous(&store), 1, "synchronous stays NORMAL");
+    assert_eq!(
+        read_mmap_size(&store),
+        268_435_456,
+        "memory mapping stays on"
+    );
+}
+
+// The opt-out of #1231 keeps an incremental sync's default interval too.
+#[test]
+fn no_wal_defer_env_keeps_the_sync_default_autocheckpoint() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = TestDir::new();
+    let store = Store::open(&dir.path().join("codegraph.db")).unwrap();
+    // SAFETY: guarded by ENV_LOCK.
+    unsafe { std::env::set_var("CODEGRAPH_NO_WAL_DEFER", "1") };
+    let deferred = store.defer_wal_checkpoints_to_valve();
+    let checkpoint = read_wal_autocheckpoint(&store);
+    // SAFETY: guarded by ENV_LOCK.
+    unsafe { std::env::remove_var("CODEGRAPH_NO_WAL_DEFER") };
+    deferred.unwrap();
+    assert_eq!(checkpoint, 1000);
+}
+
 // #1231 valve: checkpoint_wal_if_over is a no-op under the threshold and folds
 // the WAL (returns true) once it grows past it. With autocheckpoint deferred, a
 // batch of writes grows the -wal file, so a tiny threshold trips the fold.

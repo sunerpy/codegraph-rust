@@ -65,9 +65,46 @@ fn wal_valve_threshold_bytes_from_raw(raw: Option<&str>) -> u64 {
         .unwrap_or(DEFAULT_WAL_VALVE_MB * 1024 * 1024)
 }
 
+/// SQLite's compiled-in `wal_autocheckpoint` interval, in pages.
+const SQLITE_DEFAULT_AUTOCHECKPOINT_PAGES: i64 = 1000;
+
+/// The `wal_autocheckpoint` interval of an incremental sync
+/// ([`Store::defer_wal_checkpoints_to_valve`]): `threshold_bytes` in pages of
+/// `page_size` bytes, never below SQLite's default.
+fn sync_autocheckpoint_pages(threshold_bytes: u64, page_size: i64) -> i64 {
+    let pages = u64::try_from(page_size)
+        .ok()
+        .filter(|&size| size > 0)
+        .map_or(0, |size| threshold_bytes / size);
+    i64::try_from(pages)
+        .unwrap_or(i64::MAX)
+        .max(SQLITE_DEFAULT_AUTOCHECKPOINT_PAGES)
+}
+
 #[cfg(test)]
 mod wal_valve_threshold_tests {
-    use super::{DEFAULT_WAL_VALVE_MB, wal_valve_threshold_bytes_from_raw};
+    use super::{
+        DEFAULT_WAL_VALVE_MB, SQLITE_DEFAULT_AUTOCHECKPOINT_PAGES, sync_autocheckpoint_pages,
+        wal_valve_threshold_bytes_from_raw,
+    };
+
+    #[test]
+    fn sync_autocheckpoint_interval_is_the_valve_in_pages_and_never_below_the_default() {
+        let valve = DEFAULT_WAL_VALVE_MB * 1024 * 1024;
+        assert_eq!(sync_autocheckpoint_pages(valve, 4096), 65_536);
+        assert_eq!(sync_autocheckpoint_pages(valve, 65_536), 4096);
+        // A valve smaller than SQLite's default interval keeps the default.
+        assert_eq!(
+            sync_autocheckpoint_pages(1024 * 1024, 4096),
+            SQLITE_DEFAULT_AUTOCHECKPOINT_PAGES
+        );
+        for page_size in [0, -1] {
+            assert_eq!(
+                sync_autocheckpoint_pages(valve, page_size),
+                SQLITE_DEFAULT_AUTOCHECKPOINT_PAGES
+            );
+        }
+    }
 
     #[test]
     fn raw_threshold_resolver_accepts_positive_megabytes() {
@@ -2738,6 +2775,32 @@ impl Store {
             self.conn.pragma_update(None, "wal_autocheckpoint", 0)?;
         }
         Ok(())
+    }
+
+    /// Let THIS incremental-sync connection's WAL grow to the WAL valve
+    /// threshold (`CODEGRAPH_WAL_VALVE_MB`, never below SQLite's default 1000
+    /// pages) before SQLite checkpoints it on its own. A sync ends with
+    /// [`Store::finish_current_mutation`]'s `wal_checkpoint(TRUNCATE)`, which
+    /// folds every frame the sync wrote, so the default 1000-page
+    /// auto-checkpoints before it only copied pages that later transactions of
+    /// the same sync wrote again, each with its own WAL and database `fsync`.
+    /// Commit points and `synchronous=NORMAL` are unchanged, and a crash still
+    /// leaves the committed prefix of the sync's transactions, as it could
+    /// before the first auto-checkpoint. A per-connection setting, so the next
+    /// open starts from the default again. Set `CODEGRAPH_NO_WAL_DEFER=1` to
+    /// keep the default interval.
+    pub fn defer_wal_checkpoints_to_valve(&self) -> rusqlite::Result<()> {
+        if wal_defer_disabled() {
+            return Ok(());
+        }
+        let page_size: i64 = self
+            .conn
+            .query_row("PRAGMA page_size", [], |row| row.get(0))?;
+        self.conn.pragma_update(
+            None,
+            "wal_autocheckpoint",
+            sync_autocheckpoint_pages(wal_valve_threshold_bytes(), page_size),
+        )
     }
 
     /// Size in bytes of the `-wal` sidecar, or 0 when it does not exist (non-WAL

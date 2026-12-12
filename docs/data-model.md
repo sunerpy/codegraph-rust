@@ -885,6 +885,13 @@ normally disables WAL autocheckpoint; a fallible finalizer restores defaults,
 compacts, and publishes the completed namespace. Early failure leaves the
 building namespace unreadable rather than publishing a partial database.
 
+An incremental sync's writer raises `wal_autocheckpoint` from SQLite's 1000
+pages to the WAL valve threshold in pages (never below 1000), unless
+`CODEGRAPH_NO_WAL_DEFER=1`. The sync ends with a `wal_checkpoint(TRUNCATE)` that
+folds every frame it wrote, so a checkpoint before it only copied pages that
+later transactions of the same sync wrote again. Commit points and
+`synchronous=NORMAL` stay as they are.
+
 Readers and writers are state-gated. The permanent lock file is a capability tied
 to the resolved database parent; a path string or stale PID alone is not write
 authority.

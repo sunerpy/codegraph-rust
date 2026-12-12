@@ -914,7 +914,12 @@ fn open_sync_writer(paths: &IndexPaths, cancel: Option<&SyncCancellation>) -> Re
     let cancelled = || cancel.is_some_and(SyncCancellation::is_cancelled);
     let lease = IndexLease::acquire_or_create_exclusive(paths, deadline, cancelled)?;
     match Store::open_for_write(paths, lease, StoreWritePurpose::IncrementalSync)? {
-        StoreWriteOpen::Current(store) => Ok(SyncWriter::Incremental(store)),
+        StoreWriteOpen::Current(store) => {
+            // The sync's closing TRUNCATE checkpoint folds what it writes; no
+            // auto-checkpoint before it copies pages the sync writes again.
+            store.defer_wal_checkpoints_to_valve()?;
+            Ok(SyncWriter::Incremental(store))
+        }
         StoreWriteOpen::FullRebuildRequired(authorization) => {
             Ok(SyncWriter::MigrationRequired(authorization))
         }
@@ -5597,6 +5602,29 @@ pub(crate) mod tests {
             _outside: outside,
             expected,
         }
+    }
+
+    /// An incremental sync's writer auto-checkpoints at the WAL valve, in
+    /// pages, not every 1000 pages: the sync's closing TRUNCATE checkpoint
+    /// folds what it writes. No test of this crate sets `CODEGRAPH_NO_WAL_DEFER`.
+    #[test]
+    fn an_incremental_sync_writer_defers_auto_checkpoints_to_the_valve() {
+        let dir = TestDir::new("sync-wal-defer");
+        let paths = index_paths(dir.path()).unwrap();
+        let SyncWriter::Incremental(store) = open_sync_writer(&paths, None).unwrap() else {
+            panic!("a published Current namespace opens for an incremental sync");
+        };
+        let pragma = |name: &str| -> i64 {
+            store
+                .connection()
+                .query_row(&format!("PRAGMA {name}"), [], |row| row.get(0))
+                .unwrap()
+        };
+        let valve_pages = i64::try_from(codegraph_store::wal_valve_threshold_bytes()).unwrap()
+            / pragma("page_size");
+        assert_eq!(pragma("wal_autocheckpoint"), valve_pages.max(1000));
+        assert_eq!(pragma("synchronous"), 1, "synchronous stays NORMAL");
+        store.finish_current_mutation().unwrap();
     }
 
     /// Whatever order the probes finish in, the full inventory must report
