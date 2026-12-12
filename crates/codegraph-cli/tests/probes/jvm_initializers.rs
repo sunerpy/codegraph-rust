@@ -1227,11 +1227,15 @@ public class M {
 ";
 
 /// A class nested in a class named like a constant of the same class is
-/// not filed under the constant, whose one line does not hold it: its
-/// instantiation elsewhere in the file, the written-out `K.Twin.Part` and
-/// another package's import of it still reach it. It stays nested in
-/// `Twin`, constant or not: a bare `new Part()` elsewhere in the package,
-/// outside `Twin` and with no import, does not.
+/// not filed under the constant, whose one line does not hold it: the
+/// written-out `K.Twin.Part` and another package's import of it reach it.
+/// It stays nested in `Twin`, constant or not: a bare `new Part()`
+/// elsewhere in the package, outside `Twin` and with no import, does not.
+///
+/// `K.make`'s bare `new Part()` is outside `Twin` with no import too, and
+/// javac rejects it: a known wrong edge, which only the same-file fuzzy
+/// match keeps, at 0.5. It is pinned to that match until the match is
+/// fixed, and is then to reach nothing.
 #[test]
 fn a_class_nested_in_a_java_class_named_like_a_constant_is_reached_by_name() {
     let project = Project::new()
@@ -1240,16 +1244,17 @@ fn a_class_nested_in_a_java_class_named_like_a_constant_is_reached_by_name() {
         .file("src/q/M.java", JAVA_TWIN_PART_IMPORT_USE)
         .index();
     let graph = project.graph();
-    for caller in [
-        "method p::K::make",
-        "method p::L::make",
-        "method q::M::make",
-    ] {
+    for caller in ["method p::L::make", "method q::M::make"] {
         super::support::assert_edge!(
             graph,
             caller => instantiates => "class p::K::Twin::Part"
         );
     }
+    super::support::assert_edge!(
+        graph,
+        "method p::K::make" => instantiates => "class p::K::Twin::Part",
+        resolved_by = "fuzzy"
+    );
     super::support::assert_no_edge!(
         graph,
         "method p::L::bare" => instantiates => "class p::K::Twin::Part"
