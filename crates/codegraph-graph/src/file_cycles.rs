@@ -199,6 +199,17 @@ mod tests {
         );
     }
 
+    #[test]
+    fn sorts_a_group_by_utf16_code_units_as_javascript_does() {
+        // U+FF41 is one UTF-16 code unit, 0xFF41; U+1F600 is the surrogate
+        // pair 0xD83D 0xDE00, so it sorts first. In UTF-8 bytes U+FF41
+        // (EF BD 81) comes before U+1F600 (F0 9F 98 80).
+        assert_eq!(
+            find_file_cycles(pairs(&["src/ａ.ts>src/😀.ts", "src/😀.ts>src/ａ.ts"])),
+            [["src/😀.ts", "src/ａ.ts"]]
+        );
+    }
+
     // Moved from the viewer's map with the pass itself.
     #[test]
     fn tarjan_finds_cycles_iteratively() {
