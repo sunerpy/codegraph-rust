@@ -927,9 +927,11 @@ cleanly). A file the index could not read has `size` `-1` and the one error
 `isTest` is `true` for a file named as a test (`test_foo.py`, `foo_test.go`,
 `foo.spec.ts`, `foo_unittest.cc`, `FooTest.kt`, `BarTests.swift`) or under a test
 or test-support folder (`tests/`, `__tests__/`, `spec/`, `e2e/`, `testing/`,
-`testdata/`, `fakes/`, `mocks/`, a `*-test` module): the reading of upstream's
-`isTestPath` that upstream's `files` uses too. `codegraph node <file>` says
-`· test file` after the path in the header of such a file.
+`testdata/`, `fakes/`, `mocks/`, a `*-test` module). A file under a unit-test
+folder, `unittests/` or one named `<name>_unittest/`, `<name>-unittest/`,
+`<name>_unittests/` or `<name>-unittests/`, is not a test file: upstream's rule
+for those folders (#2484) is not ported yet. `codegraph node <file>` says
+`· test file` after the path in the header of a test file.
 
 ### Files by package
 
