@@ -2009,11 +2009,17 @@ how a path is compared are in [`mcp.md`](../mcp.md#sensitive-folders).
   `src/mcp/index-version-warning.ts` at `461a5d87`). The port never answers
   from such an index: its read gate admits only an index the running extraction
   version built, the session's own project is upgraded before it is served (by
-  its daemon, or by the catch-up of a session without one), and any other
-  refusal names `codegraph sync` (`state_rejected_recovery`,
+  its daemon, or by the catch-up of a session without one), and, for the
+  session's own project and in a session without a daemon
+  (`CODEGRAPH_NO_DAEMON=1`), any other refusal
+  names `codegraph sync` (`state_rejected_recovery`,
   `crates/codegraph-store/src/connection.rs`), or `codegraph init` while the
   index still carries the uninit tombstone, which `sync` refuses
-  (`refusal_beside_the_uninit_tombstone`, the same file). `codegraph_status` gives colby's
+  (`refusal_beside_the_uninit_tombstone`, the same file). In the default daemon
+  mode a `projectPath` naming an older index beside the tombstone is answered
+  with a failure to prepare live synchronization (its daemon is not reachable,
+  since none starts on that index), as before this change.
+  `codegraph_status` gives colby's
   three version lines, and `Re-index recommended` reads `no` for every index it
   answers from ([MCP reference](../mcp.md#tool-usage-notes)).
 

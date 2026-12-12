@@ -901,11 +901,18 @@ The first line reads `an earlier CodeGraph version (extraction <n>)` for an
 index that records no CodeGraph version. The third is `codegraph status
 --json`'s `index.reindexRecommended`, and it reads `no` for every index the tool
 answers from: the read gate admits only an index the running extraction version
-built, and an older one is upgraded before it is read or refused with
+built. For the session's own project, and for any project in a session without
+a daemon (Direct mode, `CODEGRAPH_NO_DAEMON=1`), an older index is upgraded
+before it is read or refused with
 ``run `codegraph sync` to rebuild the index with the running CodeGraph version``,
 or with ``run `codegraph init` to rebuild it`` while it still carries the uninit
-tombstone ([extraction-version upgrades](cli.md#extraction-version-upgrades)). No answer
-opens with upstream's one-time warning about an older index.
+tombstone ([extraction-version upgrades](cli.md#extraction-version-upgrades)).
+In the default daemon mode, a `projectPath` naming an older index that still
+carries the uninit tombstone is answered with
+`Failed to prepare live synchronization for <project>: <reason>`, the project's
+daemon not being reachable, since no daemon starts on such an index; that
+answer predates these lines and is unchanged. No answer opens with upstream's
+one-time warning about an older index.
 
 A row under `### Languages:` gains `(N with symbols)` when not every file of the
 language yielded a symbol, and a `**No symbols from:**` line names the languages
