@@ -176,8 +176,8 @@ text-formatting / relevance-ordering differences. Six of the eight shared tools 
 `codegraph_callees`, `codegraph_impact`, `codegraph_node` symbol+file modes,
 `codegraph_files` tree/flat/grouped) are byte-identical; the diffs below are
 confined to `codegraph_explore` and `codegraph_status`, apart from the
-`files` entries below (`codegraph_files`, the file view of `codegraph_node` and
-CLI `files --json`) in cases the mini golden does not hold.
+`files` entries below (`codegraph_files` and CLI `files --json`) in cases the
+mini golden does not hold.
 
 - **`codegraph_explore` follows colby's gather, ranking, Flow spine and
   skeletons, with these differences of mechanism.** The port gathers the
@@ -274,14 +274,12 @@ CLI `files --json`) in cases the mini golden does not hold.
   - The low-value files (the hard filter drops them, and a link into one
     through an end the query did not name goes last) are colby's #2557
     reading, ported: the engine's wide test predicate, a singular
-    `__test__/`, and `icon`, `icons` and `i18n` as whole words. Where the
-    port's narrow half of that predicate (`is_test_path`) still differs from
-    colby's `isTestPath`, explore differs with it: the port has no rule for
-    unit-test folders, which colby reads as tests: a `unittests/` folder
-    (LLVM's, Breakpad's) and one named `<name>_unittest/`, `<name>-unittest/`,
-    `<name>_unittests/` or `<name>-unittests/` (glog's `dcheck_unittest/`).
-    A harness there with no test-like name stays in the answer. A bare
-    `unittest/` is no test folder to either.
+    `__test__/`, and `icon`, `icons` and `i18n` as whole words. The narrow
+    half of that predicate (`is_test_path`) reads colby's unit-test folders
+    (#2484) as `isTestPath` does: a `unittests/` folder (LLVM's, Breakpad's)
+    and one named `<name>_unittest/`, `<name>-unittest/`, `<name>_unittests/`
+    or `<name>-unittests/` (glog's `dcheck_unittest/`). A bare `unittest/` is
+    no test folder to either.
   - The blast radius's Rust test reading (#3265, #3343) parses a caller's
     file, and the parent module files that declare it, only when the file is
     inside the project, matches the index and is at most 256 KiB. colby too
@@ -378,17 +376,6 @@ CLI `files --json`) in cases the mini golden does not hold.
     members. The port prices members on their rendered windows (#2062) and has
     no window after the shrink, so porting the rule needs that mechanism too,
     and the fragment rule above with it.
-- **The test-file marks of `files` and of the file view read no unit-test
-  folder as tests (`b6ea6179`).** The `isTest` of CLI `files --json`, its
-  `--tests` and `--no-tests` filters and the `· test file` in the header of the
-  file view of `codegraph node` and `codegraph_node` read the port's
-  `is_test_path` (`crates/codegraph-core/src/file_class.rs`), where colby's read
-  `isTestPath`. As under `codegraph_explore` above, the port has no rule for
-  colby's unit-test folders (#2484): a file under `unittests/` or under a folder
-  named `<name>_unittest/`, `<name>-unittest/`, `<name>_unittests/` or
-  `<name>-unittests/`, whose own name does not read as a test, is no test file
-  to the port and one to colby
-  ([CLI reference](../cli.md#codegraph-files--list-indexed-files)).
 - **`codegraph_files` refuses a format it does not know (`17d5426d`).** An
   absent, `null` or empty `format` is the tree to both. Any other value that is
   not one of the four format names, a number or a boolean included, is an

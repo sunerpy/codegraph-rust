@@ -944,11 +944,10 @@ or test-support folder: `test/`, `tests/`, `spec/`, `specs/` and `e2e/` at any
 depth; `__tests__/`, `testlib/` and `testing/` below another folder (a file
 directly under a top-level `__tests__/` or `testing/` is not marked, as
 upstream); and test-support folders such as `testdata/`, `fakes/`, `mocks/`,
-`__mocks__/` or a `*-test` module. A unit-test folder, `unittests/` or one named `<name>_unittest/`,
-`<name>-unittest/`, `<name>_unittests/` or `<name>-unittests/`, does not by
-itself make a file a test file: upstream's rule for those folders (#2484) is not
-ported yet. A file in one whose own name reads as a test, such as
-`unittests/foo_unittest.cc`, still is. `codegraph node <file>` says
+`__mocks__/` or a `*-test` module. A unit-test folder, `unittests/` or one named
+`<name>_unittest/`, `<name>-unittest/`, `<name>_unittests/` or
+`<name>-unittests/`, counts too, as upstream's (#2484); a bare `unittest/` does
+not. `codegraph node <file>` says
 `· test file` after the path in the header of a test file.
 
 ### Files by package
