@@ -4,10 +4,12 @@
 
 ## Path Convention
 
-- **Positional or `-p/--path`:** `init`, `uninit`, `index`, `sync`, `status`,
-  `callers`, `callees`, `impact`, `affected`, `unlock`, `check`, `export`.
-- **`-p/--path` only:** `search`, `files`, `serve`, `audit`, `explore`, `node`,
-  `context`.
+- **Positional path only:** `init`, `uninit`, `index`, `sync`, `status`,
+  `unlock`.
+- **`-p/--path` only:** `search`, `files`, `serve`, `callers`, `callees`,
+  `impact`, `implementations`, `affected`, `check`, `audit`, `export`,
+  `explore`, `node`, `context`. The positional arguments of `affected` and
+  `context` are changed files and task words, not a project path.
 - **No project path:** `install`, `uninstall`, `skill`, `version`, `self-update`,
   `completions`, `http`, `mcp`.
 
@@ -36,6 +38,7 @@
 | `callers`         | Who calls a symbol (along calls/references/imports)                                                                           | `<symbol>`, `-p`, `-l`, `-j`, `--strict`, `--file <FILE>`                                                                                  |
 | `callees`         | What a symbol calls                                                                                                           | `<symbol>`, `-p`, `-l`, `-j`, `--strict`, `--file <FILE>`                                                                                  |
 | `impact`          | Blast radius of changing a symbol (incoming deps, transitive)                                                                 | `<symbol>`, `-p`, `-d/--depth`, `-j`, `--strict`, `--file <FILE>`                                                                          |
+| `implementations` | Types that implement or extend a trait, interface or class                                                                    | `<symbol>`, `-p`, `--file <FILE>`, `-d/--depth <1..6>`, `-j/--json`                                                                        |
 | `affected`        | Given changed files, the files and tests that depend on them, stopping at a process boundary                                  | `[files...]`, `-p`, `-d/--depth`, `--filter <GLOB>`, `--cross-tier`                                                                        |
 | `check`           | Detect circular dependencies (each cycle as `a.ts -> b.ts -> a.ts`)                                                           | `-p/--path`, `-j/--json`                                                                                                                   |
 | `audit`           | Read-only Godot resource audit: orphan resources, dangling references, impact                                                 | `-p`, `--orphans`, `--dangling`, `--impact <path>` (≥1 required), `--verify-plan`, `--include <PREFIX>`, `--exclude <PREFIX>`, `-j/--json` |
@@ -1275,6 +1278,87 @@ indexed, `false` otherwise. Those entries are each of `targets`, each
 `definitions[].callees` or `definitions[].affected`, and each row of the
 top-level `callers`, `callees` or `affected` list. The other fields are
 unchanged.
+
+---
+
+## `codegraph implementations` — types that implement or extend a type
+
+`codegraph implementations <symbol>` lists the types that implement or extend a
+trait, interface or class. It answers the question a call through a trait or
+interface raises, which `impact` answers only among every dependent and test of
+the type.
+
+```bash
+codegraph implementations Store -p .                 # the direct implementors
+codegraph implementations Shape -p . --depth 2       # and their subtypes
+codegraph implementations Store -p . --file api/src/lib.rs --json
+```
+
+The symbol is looked up as `callers` and `impact` look it up
+([Symbol lookup failures](#symbol-lookup-failures-and---strict)): an unknown
+name exits non-zero with the same message, same-named definitions are answered
+one by one, and `--file` keeps one of them, falling back to all of them with a
+`note` when it matches none
+([`--file`](#--file--disambiguating-same-named-definitions)). Only a
+definition that can have subtypes is answered: a class, interface, struct,
+trait, protocol, enum, type alias or union. A name with no such definition is
+answered with one sentence and exit status 0, such as
+`"measure" is function measure (typescript) - ts/shapes.ts:4 - not a type something can implement or extend.`;
+under `--json` that sentence is the `note` of an answer with no definitions.
+
+Each definition's subtypes come from the type-hierarchy walk the viewer draws:
+`extends` and `implements` edges followed inward, breadth-first, so every
+subtype at one level comes before the next level. `--depth` (1 to 6, default 1;
+0 counts as 1 and a value above 6 as 6; a negative value, or one that is not a
+whole number, is a usage error) sets how many levels are listed, and 1 lists
+the direct implementors. A type that both extends and implements the one asked
+about is listed once, as `extends`. The walk stops at 400 subtypes or 6 levels;
+an answer it cut ends with `…the walk stops at 400 subtypes or 6 levels; more
+exist.`, and `--json` sets `bounded: true` on that definition. The text answer
+has a header for each definition and a line for each subtype:
+
+```text
+Implementations of trait Store (rust) - api/src/lib.rs:1 - 2 direct:
+
+  struct      MockStore  implements  store-real/src/lib.rs:8  [test]
+  struct      RealStore  implements  store-real/src/lib.rs:2
+```
+
+From depth 2 on, a line is indented two spaces per level and names the
+supertype it is reached through (`extends Square`), and the header counts the
+subtypes listed (`2 direct, 3 within 2 levels`). `[synthesized]` marks a subtype
+whose edge a resolver inferred rather than parsed, such as a Go type that
+implements an interface without naming it. `--json` emits `symbol`, `depth`,
+`targets`, `ambiguous`, `file`, `filteredOut`, `note` and `definitions`. Each
+definition holds `definition`, `roots`, `directSubtypes`, `bounded` and
+`implementations`, whose rows carry `name`, `kind`, `filePath`, `startLine`,
+`qualifiedName`, `language`, `relation`, `depth`, `via` (from depth 2 on),
+`test` and `synthesized`.
+
+`[test]` (`"test": true`) marks test code, read as explore's blast radius reads
+a caller ([`mcp.md`](mcp.md#tool-usage-notes)): a file that the engine's wide
+test reading counts as a test or example, a qualified name with a test scope,
+or, in Rust, a type inside a module declared under `#[cfg(test)]`, or
+`#[cfg(all(…))]` with `test` among its conditions, whether the module is inline
+or a module file its parent declares so. The Rust reading reads a file only
+when it lies inside the project through its links, is within the project's
+`indexing.max_file_size` and at most 256 KiB, and is the file the index holds:
+one with the size and modification time it was indexed with or, failing that,
+with the content hash, as in the
+[line drift check](#callers-callees-and-impact--files-changed-since-the-last-index),
+so a file written again with the same bytes is still read. A file whose
+content changed since the last sync, one a link takes outside the project, or
+a larger one is judged by its path and qualified name alone. A file over
+`indexing.max_file_size` is indexed as a size stamp without its content, so a
+module file its parent declares under `#[cfg(test)]` is judged by its own path
+when the parent is over that limit, as explore's blast radius judges it, with
+or without a touch of the parent. After an edit, a mock in a test module is
+marked again once `codegraph sync` has run.
+
+The command opens the index read-only and lists what the index holds. A
+TypeScript interface that extends another interface, and a JavaScript class
+that extends another class, have no `extends` edge in the index yet, so neither
+is listed as a subtype.
 
 ---
 

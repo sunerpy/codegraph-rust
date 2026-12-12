@@ -53,6 +53,7 @@ use time::format_description::well_known::Rfc3339;
 mod affected_filter;
 mod auto_init;
 mod diagnostics;
+mod implementations;
 mod installer;
 mod line_drift;
 #[cfg(unix)]
@@ -492,6 +493,24 @@ enum Command {
         #[arg(long, value_name = "FILE")]
         file: Option<String>,
     },
+    // Upstream flags/output shape: upstream src/bin/codegraph.ts:2891-2992 (v1.6.4).
+    /// List the types that implement or extend a trait, interface or class
+    Implementations {
+        symbol: String,
+        /// Project root. Query commands require `-p/--path`; do not append the
+        /// project as another positional argument.
+        #[arg(short, long)]
+        path: Option<PathBuf>,
+        /// Disambiguate same-named definitions: keep only the one defined in this
+        /// file (exact project-relative path or a trailing path suffix).
+        #[arg(long, value_name = "FILE")]
+        file: Option<String>,
+        /// Levels of subtypes to list, 1-6 (1: direct implementors only).
+        #[arg(short, long, default_value_t = 1)]
+        depth: usize,
+        #[arg(short = 'j', long = "json")]
+        json: bool,
+    },
     // Upstream flags/output shape: upstream bin/codegraph.ts:1462-1469, 1479-1582.
     Affected {
         files: Vec<String>,
@@ -921,6 +940,13 @@ fn run(cli: Cli) -> Result<()> {
             strict,
             file,
         } => cmd_impact(symbol, path, depth, json, strict, file),
+        Command::Implementations {
+            symbol,
+            path,
+            file,
+            depth,
+            json,
+        } => implementations::cmd_implementations(symbol, path, file, depth, json),
         Command::Affected {
             files,
             path,

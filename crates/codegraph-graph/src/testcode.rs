@@ -802,6 +802,59 @@ mod tests {
         }
     }
 
+    /// colby's `inCfgTestModule()` cases in `cli-implementations.test.ts`
+    /// (#2839): a module's end past a brace in a character, a raw string or
+    /// a block comment, and `test` inside `cfg(all(…))` but not negated.
+    #[test]
+    fn reads_the_test_modules_of_colbys_implementations_cases() {
+        let source = concat!(
+            "pub struct A;\n",                      // 1
+            "#[cfg(test)]\n",                       // 2
+            "#[allow(dead_code)]\n",                // 3
+            "mod tests {\n",                        // 4
+            "    struct Mock { x: u8 }\n",          // 5
+            "    fn braces() { let _ = \"{\"; }\n", // 6
+            "}\n",                                  // 7
+            "pub struct B;\n",                      // 8
+            "#[cfg(not(test))]\n",                  // 9
+            "mod real { pub struct C; }\n",         // 10
+        );
+        for (line, inside) in [(1, false), (5, true), (6, true), (8, false), (10, false)] {
+            assert_eq!(in_cfg_test_module(source, line), inside, "line {line}");
+        }
+
+        let tricky = concat!(
+            "#[cfg(test)]\n",                    // 1
+            "mod tests {\n",                     // 2
+            "    const OPEN: char = '{';\n",     // 3
+            "    const RAW: &str = r#\"{\"#;\n", // 4
+            "    /* { */\n",                     // 5
+            "    struct Mock;\n",                // 6
+            "}\n",                               // 7
+            "pub struct After;\n",               // 8
+        );
+        assert!(in_cfg_test_module(tricky, 6));
+        assert!(!in_cfg_test_module(tricky, 8));
+
+        let gated = concat!(
+            "#[cfg(all(test, not(loom)))]\n",          // 1
+            "mod tests {\n",                           // 2
+            "    struct Mock;\n",                      // 3
+            "}\n",                                     // 4
+            "#[cfg(all(feature = \"sync\", test))]\n", // 5
+            "mod sync_tests {\n",                      // 6
+            "    struct SyncMock;\n",                  // 7
+            "}\n",                                     // 8
+            "#[cfg(all(unix, not(test)))]\n",          // 9
+            "mod real {\n",                            // 10
+            "    struct Real;\n",                      // 11
+            "}\n",                                     // 12
+        );
+        for (line, inside) in [(3, true), (7, true), (11, false)] {
+            assert_eq!(in_cfg_test_module(gated, line), inside, "line {line}");
+        }
+    }
+
     #[test]
     fn a_not_test_module_or_a_test_function_is_no_test_module() {
         let source = concat!(
