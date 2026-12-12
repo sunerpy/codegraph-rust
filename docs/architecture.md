@@ -354,6 +354,19 @@ the nodes it adds or removes touch the names it declares, which re-opens
 the references to them as any declaration does, and they resolve again on
 the view.
 
+A TypeScript or JavaScript reference written outside every named class
+expression (`register(class Widget {…})`), or naming one it is not written
+in, resolves the same way on a class-expression-free view: a twin, built
+the first time such a reference asks, whose lookups by name, lower name,
+qualified name, kind and file, and the method and callable lookups over
+them, leave out the classes those expressions declare and their members,
+and whose name pre-filter drops a name only they carry. The classes are
+read from the whole graph once per pass: class nodes with a signature (a
+class expression's head; a declaration has none), less one a CommonJS
+module exports (`module.exports = class Router {…}`), which importers bind
+as a declaration. A mockless view's twin hides both. A reference inside
+a class expression resolves on the whole graph.
+
 Exact-name matching scores its pick by the evidence that decided it. The one
 candidate its scope filters leave scores 0.9, or 0.5 in another language
 family (a `.tsx` call to a `.ts` helper stays in one, as does Kotlin calling
@@ -615,7 +628,9 @@ reaching the `@Entry` struct of its page under `src/main/ets/`, the caller's
 module's when several modules have the page (`arkui-route`), the components a function's JSX tags render
 (`jsx-render`), a C++ virtual override (`cpp-override`), a call through
 an interface or a base type reaching the same-named methods of the types that
-implement or extend it, a Go interface's unexported method only those of its
+implement or extend it (TypeScript, TSX, JavaScript and JSX classes alike,
+across their files, a static method only a static one and an instance
+method only an instance one), a Go interface's unexported method only those of its
 package, and the method a Go struct's embedding promotes into it
 (`interface-impl`, with `promotedInto`), a Kotlin Multiplatform
 declaration's `actual`s (`kotlin-expect-actual`), a generated gRPC server
