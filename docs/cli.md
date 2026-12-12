@@ -4,10 +4,12 @@
 
 ## Path Convention
 
-- **Positional or `-p/--path`:** `init`, `uninit`, `index`, `sync`, `status`,
-  `callers`, `callees`, `impact`, `affected`, `unlock`, `check`, `export`.
-- **`-p/--path` only:** `search`, `files`, `serve`, `audit`, `explore`, `node`,
-  `context`, `implementations`.
+- **Positional path only:** `init`, `uninit`, `index`, `sync`, `status`,
+  `unlock`.
+- **`-p/--path` only:** `search`, `files`, `serve`, `callers`, `callees`,
+  `impact`, `implementations`, `affected`, `check`, `audit`, `export`,
+  `explore`, `node`, `context`. The positional arguments of `affected` and
+  `context` are changed files and task words, not a project path.
 - **No project path:** `install`, `uninstall`, `skill`, `version`, `self-update`,
   `completions`, `http`, `mcp`.
 
