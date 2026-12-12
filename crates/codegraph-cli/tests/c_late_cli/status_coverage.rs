@@ -36,6 +36,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use codegraph_core::IndexPaths;
+use codegraph_core::source_file::{UNREADABLE_MODIFIED_AT, UNREADABLE_SIZE};
+use codegraph_core::types::{FileRecord, Language};
+use codegraph_extract::engine::read_failure_result;
 use codegraph_store::{
     CURRENT_EXTRACTION_VERSION, CURRENT_STORAGE_PROTOCOL, ExtractionStatus, IndexLease, Store,
     checksum_hex,
@@ -356,6 +359,122 @@ fn strict_status_passes_an_index_whose_only_flaw_is_a_parse_error() {
     );
     let strict = scratch.run(&["status", "--strict"], &project);
     assert_exit(&strict, 0, "a parse error does not fail --strict");
+}
+
+/// A language whose only file failed to parse is not one that yielded no
+/// symbols: the parse error is reported as such, and its row still counts the
+/// file.
+#[test]
+fn strict_status_passes_a_language_whose_only_file_could_not_be_parsed() {
+    let scratch = Scratch::new("parse-error-language");
+    let project = scratch.indexed(
+        "parse-error-language",
+        &[
+            ("src/app.ts", APP_TS),
+            ("src/broken.js", "@@@ ### ((( === }}} <<<\n"),
+        ],
+    );
+
+    let status = scratch.run(&["status"], &project);
+    assert!(
+        stdout(&status).contains("1 file could not be parsed"),
+        "the parse error is reported: {}",
+        describe(&status)
+    );
+    assert!(
+        spaced(&status).contains("javascript 1 (0 with symbols)"),
+        "the row still counts the file: {}",
+        describe(&status)
+    );
+    assert!(
+        !stdout(&status).contains("No symbols came from"),
+        "a parse error is no parser that is not working: {}",
+        describe(&status)
+    );
+    let strict = scratch.run(&["status", "--strict"], &project);
+    assert_exit(&strict, 0, "the only JavaScript file failed to parse");
+    let json = status_json(&scratch.run(&["status", "--json"], &project));
+    assert_eq!(json["unparsedLanguages"], json!([]), "{json}");
+    assert_eq!(
+        json["parsedFilesByLanguage"],
+        json!({"javascript": 0, "typescript": 1}),
+        "{json}"
+    );
+}
+
+/// Store the row indexing records for `relative`, a Lua file it could not
+/// read: the size no file has, no nodes, and the one `read failed: <kind>`
+/// error. The row is written through the store under the index lease and
+/// checkpointed, so no platform's file modes are needed and no `-wal` stays
+/// beside the database.
+fn store_unreadable_lua_row(project: &Path, relative: &str) {
+    let paths = index_paths(project);
+    let _lease =
+        IndexLease::acquire_exclusive_existing(&paths, Instant::now() + LEASE_WAIT, || false)
+            .expect("hold the index lease the way a writer does");
+    let store = Store::open(&paths.current_db()).expect("open the database");
+    store
+        .upsert_file(&FileRecord {
+            path: relative.to_string(),
+            content_hash: String::new(),
+            language: Language::Lua,
+            size: UNREADABLE_SIZE,
+            modified_at: UNREADABLE_MODIFIED_AT,
+            indexed_at: 1,
+            node_count: 0,
+            errors: read_failure_result(std::io::ErrorKind::PermissionDenied).errors,
+            generated: false,
+        })
+        .expect("store the unreadable file's row");
+    store.restore_default_pragmas().expect("checkpoint");
+}
+
+/// A language whose only file the index could not read is not one that yielded
+/// no symbols, on every platform. The file is not on disk, so it is a pending
+/// removal, the one reason `--strict` gives.
+#[test]
+fn a_language_whose_only_file_could_not_be_read_yielded_no_symbols_on_no_platform() {
+    let scratch = Scratch::new("unreadable-row");
+    let project = scratch.indexed("unreadable-row", &[("src/app.ts", APP_TS)]);
+    store_unreadable_lua_row(&project, "tools/locked.lua");
+
+    let status = scratch.run(&["status"], &project);
+    assert!(
+        stdout(&status).contains("1 file could not be read"),
+        "the unreadable file is reported: {}",
+        describe(&status)
+    );
+    assert!(
+        spaced(&status).contains("lua 1 (0 with symbols)"),
+        "the row still counts the file: {}",
+        describe(&status)
+    );
+    assert!(
+        !stdout(&status).contains("No symbols came from"),
+        "a file the index could not read is no parser that is not working: {}",
+        describe(&status)
+    );
+    let json = status_json(&scratch.run(&["status", "--json"], &project));
+    assert_eq!(json["unparsedLanguages"], json!([]), "{json}");
+    assert_eq!(
+        json["filesByLanguage"],
+        json!({"lua": 1, "typescript": 1}),
+        "{json}"
+    );
+    assert_eq!(
+        json["parsedFilesByLanguage"],
+        json!({"lua": 0, "typescript": 1}),
+        "{json}"
+    );
+    let strict = scratch.run(&["status", "--strict"], &project);
+    assert_exit(&strict, 1, "the row's file is gone, a pending change");
+    let stderr = String::from_utf8_lossy(&strict.stderr);
+    assert!(stderr.contains("pending"), "{}", describe(&strict));
+    assert!(
+        !stderr.contains("no symbols came from"),
+        "Lua is no reason: {}",
+        describe(&strict)
+    );
 }
 
 #[test]
@@ -790,6 +909,123 @@ fn codegraph_status_counts_a_file_the_index_could_not_read() {
     );
 }
 
+/// The Lua file that would yield a symbol if it could be read.
+#[cfg(unix)]
+const LOCKED_LUA: &str = "tools/locked.lua";
+
+/// `files`, a TypeScript file with a symbol and [`LOCKED_LUA`], whose mode
+/// refuses every read, indexed.
+#[cfg(unix)]
+fn with_an_unreadable_lua_file(scratch: &Scratch, name: &str, files: &[(&str, &str)]) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let mut files = files.to_vec();
+    files.push(("src/app.ts", APP_TS));
+    files.push((LOCKED_LUA, "local function locked()\n  return 4\nend\n"));
+    let project = scratch.project(name, &files);
+    let locked = project.join(LOCKED_LUA);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(
+        fs::File::open(&locked).is_err(),
+        "the mode change must refuse a read"
+    );
+    let init = scratch.run(&["init"], &project);
+    assert!(init.status.success(), "init: {}", describe(&init));
+    project
+}
+
+#[cfg(unix)]
+fn restore_lua_mode(project: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(project.join(LOCKED_LUA), fs::Permissions::from_mode(0o644));
+}
+
+/// A language whose only file the index could not read is not one that yielded
+/// no symbols: the file gets the read-error warning, and its row still counts
+/// it.
+#[cfg(unix)]
+#[test]
+fn strict_status_passes_a_language_whose_only_file_it_could_not_read() {
+    if !modes_apply("strict_status_passes_a_language_whose_only_file_it_could_not_read") {
+        return;
+    }
+    let scratch = Scratch::new("unreadable-language");
+    let project = with_an_unreadable_lua_file(&scratch, "unreadable-language", &[]);
+
+    let status = scratch.run(&["status"], &project);
+    let strict = scratch.run(&["status", "--strict"], &project);
+    let json = scratch.run(&["status", "--json"], &project);
+    restore_lua_mode(&project);
+    assert!(
+        stdout(&status)
+            .contains("1 file could not be read, so its symbols are missing: tools/locked.lua"),
+        "the unreadable file is reported: {}",
+        describe(&status)
+    );
+    assert!(
+        spaced(&status).contains("lua 1 (0 with symbols)"),
+        "the row still counts the file: {}",
+        describe(&status)
+    );
+    assert!(
+        !stdout(&status).contains("No symbols came from"),
+        "a file the index could not read is no parser that is not working: {}",
+        describe(&status)
+    );
+    assert_exit(&strict, 0, "the only Lua file could not be read");
+    let json = status_json(&json);
+    assert_eq!(json["unparsedLanguages"], json!([]), "{json}");
+    assert_eq!(
+        json["parsedFilesByLanguage"],
+        json!({"lua": 0, "typescript": 1}),
+        "{json}"
+    );
+}
+
+/// A file of the same language the index read, and which yielded no symbol,
+/// still makes the language one that yielded none.
+#[cfg(unix)]
+#[test]
+fn strict_status_fails_a_language_whose_readable_file_yielded_no_symbols_beside_an_unreadable_one()
+{
+    if !modes_apply(
+        "strict_status_fails_a_language_whose_readable_file_yielded_no_symbols_beside_an_unreadable_one",
+    ) {
+        return;
+    }
+    let scratch = Scratch::new("unreadable-and-empty");
+    let project = with_an_unreadable_lua_file(
+        &scratch,
+        "unreadable-and-empty",
+        &[("tools/x.lua", COMMENT_ONLY_LUA)],
+    );
+
+    let status = scratch.run(&["status"], &project);
+    let strict = scratch.run(&["status", "--strict"], &project);
+    let json = scratch.run(&["status", "--json"], &project);
+    restore_lua_mode(&project);
+    assert!(
+        stdout(&status).contains("1 file could not be read"),
+        "{}",
+        describe(&status)
+    );
+    let warning = stdout(&status)
+        .lines()
+        .find(|line| line.contains("No symbols came from any lua file"))
+        .map(str::to_string)
+        .unwrap_or_else(|| panic!("a warning names the language: {}", describe(&status)));
+    assert!(
+        warning.contains("tools/x.lua"),
+        "the warning names the file: {warning}"
+    );
+    assert_exit(&strict, 1, "the Lua file the index read yielded no symbol");
+    assert!(
+        String::from_utf8_lossy(&strict.stderr).contains("no symbols came from lua"),
+        "{}",
+        describe(&strict)
+    );
+    assert_eq!(status_json(&json)["unparsedLanguages"], json!(["lua"]));
+}
+
 #[test]
 fn a_direct_session_names_the_sync_that_upgrades_an_outdated_index_it_is_pointed_at() {
     let scratch = Scratch::new("mcp-outdated");
@@ -813,6 +1049,52 @@ fn a_direct_session_names_the_sync_that_upgrades_an_outdated_index_it_is_pointed
     );
     assert_eq!(
         Store::extraction_status(&index_paths(&outdated)),
+        ExtractionStatus::Outdated { built },
+        "the session leaves the index alone"
+    );
+}
+
+/// `sync` refuses an index that carries the uninit tombstone, and only `init`
+/// rebuilds it, so a direct session's refusal of such an outdated index names
+/// `init`, as the CLI's read commands do. Without the tombstone it still names
+/// `sync`.
+#[test]
+fn a_direct_session_names_init_for_an_outdated_index_beside_the_uninit_tombstone() {
+    let scratch = Scratch::new("mcp-outdated-tombstone");
+    let default = scratch.indexed("default", &[("src/app.ts", APP_TS)]);
+    let tombstoned = scratch.indexed("tombstoned", &[("src/app.ts", APP_TS)]);
+    let built = stage_older_extraction(&tombstoned);
+    fs::write(index_paths(&tombstoned).tombstone(), b"uninitialized\n").unwrap();
+    let outdated = scratch.indexed("outdated", &[("src/app.ts", APP_TS)]);
+    stage_older_extraction(&outdated);
+    let mut session = Session::start(&scratch, &default);
+
+    let mut refusal = |project: &Path| {
+        let (text, is_error) = session.call(
+            "codegraph_search",
+            json!({"query": "app", "projectPath": project.to_str().expect("a UTF-8 temp path")}),
+        );
+        assert!(is_error, "{text}");
+        assert!(
+            text.contains(&format!("outdated (built with extraction version {built})")),
+            "{text}"
+        );
+        text
+    };
+    let text = refusal(&tombstoned);
+    assert!(
+        text.contains("still carries an uninit tombstone; run `codegraph init` to rebuild it"),
+        "the refusal names the init that rebuilds the index: {text}"
+    );
+    assert!(
+        !text.contains("codegraph sync"),
+        "sync refuses an index beside the tombstone: {text}"
+    );
+    let text = refusal(&outdated);
+    assert!(text.contains("run `codegraph sync`"), "{text}");
+    assert!(!text.contains("codegraph init"), "{text}");
+    assert_eq!(
+        Store::extraction_status(&index_paths(&tombstoned)),
         ExtractionStatus::Outdated { built },
         "the session leaves the index alone"
     );

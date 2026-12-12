@@ -847,6 +847,82 @@ fn status_counts_a_file_the_index_could_not_read() {
     );
 }
 
+/// The Lua rows [`status_names_no_language_whose_only_file_it_could_not_read`]
+/// and [`status_names_a_language_whose_readable_file_yielded_no_symbol`] store:
+/// one the index could not read, and, with `with_an_empty_one`, one it read
+/// that yielded only its file node.
+fn store_lua_rows(store: &codegraph_store::Store, with_an_empty_one: bool) {
+    let unread =
+        codegraph_extract::engine::read_failure_result(std::io::ErrorKind::PermissionDenied);
+    let locked = codegraph_core::types::FileRecord {
+        path: "tools/locked.lua".to_string(),
+        content_hash: String::new(),
+        language: codegraph_core::types::Language::Lua,
+        size: codegraph_core::source_file::UNREADABLE_SIZE,
+        modified_at: codegraph_core::source_file::UNREADABLE_MODIFIED_AT,
+        indexed_at: 1,
+        node_count: 0,
+        errors: unread.errors,
+        generated: false,
+    };
+    store
+        .upsert_file(&locked)
+        .expect("store the unreadable file's row");
+    if with_an_empty_one {
+        store
+            .upsert_file(&codegraph_core::types::FileRecord {
+                path: "tools/x.lua".to_string(),
+                content_hash: "0".repeat(64),
+                size: 38,
+                modified_at: 1,
+                node_count: 1,
+                errors: Vec::new(),
+                ..locked
+            })
+            .expect("store the empty file's row");
+    }
+}
+
+/// A language whose only file the index could not read is not one that yielded
+/// no symbols; its row still counts the file.
+#[test]
+fn status_names_no_language_whose_only_file_it_could_not_read() {
+    let project = setup_mini_project();
+    write_store(project.path(), |store| store_lua_rows(store, false));
+
+    let text = status_text(project.path());
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines.contains(&"- lua: 1 (0 with symbols)"), "{text}");
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.starts_with("**No symbols from:**")),
+        "{text}"
+    );
+    assert!(
+        text.contains("1 file could not be read, so its symbols are missing: tools/locked.lua"),
+        "{text}"
+    );
+}
+
+/// A file of the same language the index read, and which yielded no symbol,
+/// still names the language.
+#[test]
+fn status_names_a_language_whose_readable_file_yielded_no_symbol() {
+    let project = setup_mini_project();
+    write_store(project.path(), |store| store_lua_rows(store, true));
+
+    let text = status_text(project.path());
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines.contains(&"- lua: 2 (0 with symbols)"), "{text}");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("**No symbols from:** lua —")),
+        "{text}"
+    );
+}
+
 /// Between the backend and the journal mode, status names the CodeGraph and
 /// extraction version that built the index, the ones running, and whether a
 /// re-index is recommended: upstream `handleStatus`'s three lines.
