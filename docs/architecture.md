@@ -1348,8 +1348,11 @@ does not hold finds nothing, as through an empty one or one that can't be told; 
 inside it, the Rust files below the directory the resolver places its modules in, the directory of its
 name for a file's own module (`src/sync/` for `src/sync.rs` and `src/sync/mod.rs`) and a Cargo target's
 root's own directory whatever the file is named (`src/` for `src/lib.rs`, `lib/` for `[lib] path =
-"lib/root.rs"`, `tools/` for `[[bin]] path = "tools/x.rs"`), while a `lib.rs` or a `main.rs` that is
-no target's root is a module of that name, and the root of a test, a bench, an example, a build script
+"lib/root.rs"`, `tools/` for `[[bin]] path = "tools/x.rs"`), and for such a root named neither
+`lib.rs` nor `main.rs` the directory of its name as well, where the modules of the module another root's
+`mod` line makes of it live (`src/bin/cli/` for `src/bin/cli.rs` under `mod cli;` in `src/bin/tool.rs`),
+while a `lib.rs` or a `main.rs` that is no target's root is a module of that name, and the root of a
+test, a bench, an example, a build script
 or a binary the manifest doesn't place (`tests/it.rs`, `src/bin/tool.rs`, `build.rs`) has inside it
 only the files below the directory of its name, whose paths alone reach it (by `super`; no other file's
 path names it as its crate), and a path through it walks into the modules its `mod` lines declare and

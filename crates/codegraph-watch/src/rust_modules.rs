@@ -159,8 +159,13 @@
 //! name for a file's own module (`src/sync/` for `src/sync.rs` and
 //! `src/sync/mod.rs`), a Cargo target's root's own directory whatever the
 //! file is named (`src/` for `src/lib.rs`, `lib/` for `[lib] path =
-//! "lib/root.rs"`, `tools/` for `[[bin]] path = "tools/x.rs"`). A `lib.rs`
-//! or a `main.rs` that is no target's root is a module of that name. The
+//! "lib/root.rs"`, `tools/` for `[[bin]] path = "tools/x.rs"`). Such a
+//! root named neither `lib.rs` nor `main.rs` is also the module of its
+//! name that another root's `mod` line makes of it (`mod cli;` in
+//! `src/bin/tool.rs` for `src/bin/cli.rs`), whose modules live in the
+//! directory of its name (`src/bin/cli/`): its modules are read in both.
+//! A `lib.rs` or a `main.rs` that is no target's root is a module of that
+//! name. The
 //! root of a test, a bench, an example, a build script or a binary the
 //! manifest doesn't place (`tests/it.rs`, `src/bin/tool.rs`, `build.rs`)
 //! has inside it only the files below the directory of its name
