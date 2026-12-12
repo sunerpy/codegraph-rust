@@ -18,8 +18,7 @@ use serde::Serialize;
 mod call_site_rows;
 
 pub use call_site_rows::{
-    CALL_SITES_SHOWN, CallSiteDirection, CallSiteRow, EdgeSite, call_site_lines, edge_site,
-    format_call_site_lines,
+    CALL_SITES_SHOWN, CallSiteDirection, CallSiteRow, call_site_lines, format_call_site_lines,
 };
 
 /// The edge kinds `get_callers`, `get_callees` and `get_call_sites` read: a

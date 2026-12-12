@@ -21,20 +21,6 @@ use super::{CALL_EDGE_KINDS, GraphTraverser};
 /// rest (upstream `MCP_CALL_SITES_SHOWN` and `CLI_CALL_SITES_SHOWN`).
 pub const CALL_SITES_SHOWN: usize = 10;
 
-/// What makes two edges one site: source, target, kind, line and column.
-pub type EdgeSite = (String, String, EdgeKind, Option<i64>, Option<i64>);
-
-/// The [`EdgeSite`] of `edge`.
-pub fn edge_site(edge: &Edge) -> EdgeSite {
-    (
-        edge.source.clone(),
-        edge.target.clone(),
-        edge.kind,
-        edge.line,
-        edge.col,
-    )
-}
-
 /// Which neighbours [`GraphTraverser::get_call_sites`] reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallSiteDirection {
