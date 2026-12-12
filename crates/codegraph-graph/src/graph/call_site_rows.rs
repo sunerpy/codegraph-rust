@@ -72,47 +72,82 @@ impl GraphTraverser<'_> {
         if edges.is_empty() {
             return Ok(Vec::new());
         }
-        let neighbour = |edge: &Edge| -> String {
-            match direction {
-                CallSiteDirection::Callers => edge.source.clone(),
-                CallSiteDirection::Callees => edge.target.clone(),
-            }
-        };
-        let ids: Vec<String> = edges.iter().map(neighbour).collect();
+        let (ids, neighbour_of) = neighbours(&edges, direction);
         let nodes = self.store.nodes_by_ids(&ids)?;
-        let mut rows: Vec<CallSiteRow> = Vec::new();
-        let mut row_of: HashMap<String, usize> = HashMap::new();
-        let mut sites: HashSet<EdgeSite> = HashSet::new();
-        for edge in edges {
-            let Some(node) = nodes.get(&neighbour(&edge)) else {
-                continue;
-            };
-            if !sites.insert(edge_site(&edge)) {
-                continue;
-            }
-            let at = match row_of.get(&node.id) {
-                Some(&at) => at,
-                None => {
-                    row_of.insert(node.id.clone(), rows.len());
-                    rows.push(CallSiteRow {
-                        node: node.clone(),
-                        edges: Vec::new(),
-                        recursive: node.id == node_id,
-                    });
-                    rows.len() - 1
-                }
-            };
+        Ok(call_site_rows(node_id, edges, &ids, &neighbour_of, nodes))
+    }
+}
+
+/// Each neighbour of `edges` once, in the order its first edge was read, and
+/// the neighbour of every edge as an index into that list.
+fn neighbours(edges: &[Edge], direction: CallSiteDirection) -> (Vec<String>, Vec<usize>) {
+    let mut index: HashMap<&str, usize> = HashMap::new();
+    let mut ids: Vec<String> = Vec::new();
+    let neighbour_of = edges
+        .iter()
+        .map(|edge| {
+            let id = neighbour(edge, direction);
+            *index.entry(id).or_insert_with(|| {
+                ids.push(id.to_string());
+                ids.len() - 1
+            })
+        })
+        .collect();
+    (ids, neighbour_of)
+}
+
+/// The rows of `edges`, every edge read for `node_id` in one direction, with
+/// their [`neighbours`]: one row per neighbour that has a node in `nodes`, in
+/// that order, the node moved into it, holding each of its sites once, in the
+/// order read. Every edge here has `node_id` at its other end, so the row and
+/// the edge's kind, line and column are its whole site.
+fn call_site_rows(
+    node_id: &str,
+    edges: Vec<Edge>,
+    ids: &[String],
+    neighbour_of: &[usize],
+    mut nodes: HashMap<String, Node>,
+) -> Vec<CallSiteRow> {
+    let mut rows: Vec<CallSiteRow> = Vec::new();
+    let row_of: Vec<Option<usize>> = ids
+        .iter()
+        .map(|id| {
+            nodes.remove(id).map(|node| {
+                rows.push(CallSiteRow {
+                    recursive: node.id == node_id,
+                    node,
+                    edges: Vec::new(),
+                });
+                rows.len() - 1
+            })
+        })
+        .collect();
+    let mut sites: HashSet<(usize, EdgeKind, Option<i64>, Option<i64>)> =
+        HashSet::with_capacity(edges.len());
+    for (edge, &neighbour) in edges.into_iter().zip(neighbour_of) {
+        let Some(at) = row_of[neighbour] else {
+            continue;
+        };
+        if sites.insert((at, edge.kind, edge.line, edge.col)) {
             rows[at].edges.push(edge);
         }
-        Ok(rows)
+    }
+    rows
+}
+
+/// The end of `edge` that is not the symbol asked about.
+fn neighbour(edge: &Edge, direction: CallSiteDirection) -> &str {
+    match direction {
+        CallSiteDirection::Callers => &edge.source,
+        CallSiteDirection::Callees => &edge.target,
     }
 }
 
 /// The lines `edges` sit on, ascending, once each. An edge with no line (or
 /// line 0) adds none.
-pub fn call_site_lines(edges: &[Edge]) -> Vec<i64> {
+pub fn call_site_lines<'a>(edges: impl IntoIterator<Item = &'a Edge>) -> Vec<i64> {
     let mut lines: Vec<i64> = edges
-        .iter()
+        .into_iter()
         .filter_map(|edge| edge.line)
         .filter(|&line| line > 0)
         .collect();
@@ -139,6 +174,7 @@ pub fn format_call_site_lines(lines: &[i64], max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use codegraph_core::types::{Language, NodeKind};
 
     fn at(line: Option<i64>) -> Edge {
         Edge {
@@ -151,6 +187,130 @@ mod tests {
             col: None,
             provenance: None,
         }
+    }
+
+    fn site(source: &str, target: &str, kind: EdgeKind, line: i64, col: i64) -> Edge {
+        Edge {
+            source: source.to_string(),
+            target: target.to_string(),
+            kind,
+            line: Some(line),
+            col: Some(col),
+            ..at(None)
+        }
+    }
+
+    fn node(id: &str) -> Node {
+        Node {
+            id: id.to_string(),
+            kind: NodeKind::Function,
+            name: id.to_string(),
+            qualified_name: id.to_string(),
+            file_path: "src/report.ts".to_string(),
+            language: Language::TypeScript,
+            start_line: 1,
+            end_line: 1,
+            start_column: 0,
+            end_column: 0,
+            docstring: None,
+            signature: None,
+            visibility: None,
+            is_exported: false,
+            is_async: false,
+            is_static: false,
+            is_abstract: false,
+            decorators: Vec::new(),
+            type_parameters: Vec::new(),
+            return_type: None,
+            updated_at: 1,
+        }
+    }
+
+    /// The rows of `edges` read for `node_id`, as (neighbour, recursive,
+    /// sites as kind, line and column).
+    fn rows_of(
+        node_id: &str,
+        direction: CallSiteDirection,
+        edges: Vec<Edge>,
+        known: &[&str],
+    ) -> Vec<(String, bool, Vec<(EdgeKind, Option<i64>, Option<i64>)>)> {
+        let (ids, neighbour_of) = neighbours(&edges, direction);
+        let nodes = known
+            .iter()
+            .map(|id| (id.to_string(), node(id)))
+            .collect::<HashMap<_, _>>();
+        call_site_rows(node_id, edges, &ids, &neighbour_of, nodes)
+            .into_iter()
+            .map(|row| {
+                let sites = row
+                    .edges
+                    .iter()
+                    .map(|edge| (edge.kind, edge.line, edge.col))
+                    .collect();
+                (row.node.id, row.recursive, sites)
+            })
+            .collect()
+    }
+
+    /// A site is a neighbour, a kind, a line and a column. Two edges from one
+    /// caller at the same line and column are one site, kept once in the
+    /// order first read; another column on that line, another kind at the
+    /// same place and another caller at the same place are each a site of
+    /// their own. An edge whose neighbour has no node is left out. The same
+    /// holds for callees.
+    #[test]
+    fn a_neighbours_sites_are_kept_once_each_in_the_order_read() {
+        use EdgeKind::{Calls, References};
+        let (log, build, once, ghost) = ("method:log", "method:build", "function:once", "x:gone");
+        let callers = vec![
+            site(build, log, Calls, 9, 4),
+            site(build, log, Calls, 9, 4),
+            site(ghost, log, Calls, 5, 1),
+            site(build, log, Calls, 9, 12),
+            site(once, log, Calls, 9, 4),
+            site(log, log, Calls, 3, 8),
+            site(build, log, References, 9, 4),
+            site(log, log, Calls, 3, 8),
+            site(build, log, Calls, 9, 4),
+        ];
+        let build_sites = vec![
+            (Calls, Some(9), Some(4)),
+            (Calls, Some(9), Some(12)),
+            (References, Some(9), Some(4)),
+        ];
+        assert_eq!(
+            rows_of(
+                log,
+                CallSiteDirection::Callers,
+                callers,
+                &[log, build, once]
+            ),
+            [
+                (build.to_string(), false, build_sites.clone()),
+                (once.to_string(), false, vec![(Calls, Some(9), Some(4))]),
+                (log.to_string(), true, vec![(Calls, Some(3), Some(8))]),
+            ]
+        );
+        let callees = vec![
+            site(build, log, Calls, 9, 4),
+            site(build, once, Calls, 9, 4),
+            site(build, log, Calls, 9, 4),
+            site(build, log, Calls, 9, 12),
+            site(build, log, References, 9, 4),
+            site(build, ghost, Calls, 9, 4),
+        ];
+        assert_eq!(
+            rows_of(
+                build,
+                CallSiteDirection::Callees,
+                callees,
+                &[log, build, once]
+            ),
+            [
+                (log.to_string(), false, build_sites),
+                (once.to_string(), false, vec![(Calls, Some(9), Some(4))]),
+            ]
+        );
     }
 
     #[test]
