@@ -3209,6 +3209,8 @@ matrix! {
     rust_path_below_a_custom_bin_root_through_a_use_binding_the_crate_converges_as_the_use_goes,
     rust_path_inside_an_inline_module_of_a_custom_lib_root_through_its_private_use_converges_as_a_pub_use_binding_it_comes,
     rust_path_inside_an_inline_module_of_a_custom_lib_root_through_its_private_use_converges_as_a_pub_use_binding_it_goes,
+    rust_path_below_a_lib_rs_module_that_is_no_root_converges_as_its_parent_glob_comes,
+    rust_path_below_a_lib_rs_module_that_is_no_root_converges_as_its_parent_glob_goes,
     #[ignore = "B-RS2: a walk through a #[path] or cfg_attr-path module that a use, a glob or a cut use elsewhere reaches; closed by porting upstream #3064 and #3184"]
     rust_block_use_converges_as_a_glob_through_a_path_module_goes,
     #[ignore = "B-RS2: a walk through a #[path] or cfg_attr-path module that a use, a glob or a cut use elsewhere reaches; closed by porting upstream #3064 and #3184"]

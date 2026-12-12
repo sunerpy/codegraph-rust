@@ -11065,3 +11065,37 @@ pub fn rust_path_inside_an_inline_module_of_a_custom_lib_root_through_its_privat
         .edge_before("function go_c", "calls", "function w @lib/zz.rs")
         .no_edge_after("function go_c", "calls", "function w @lib/zz.rs")
 }
+
+/// `src/a.rs` declares `pub mod lib;`: `src/a/lib.rs`, no target's root,
+/// is the module `a::lib`, whose parent is `a`. It gains `use super::*;`,
+/// and its file module `src/a/lib/k.rs` calls `super::q::w()` through it,
+/// to `a`'s module `src/a/q.rs`.
+pub fn rust_path_below_a_lib_rs_module_that_is_no_root_converges_as_its_parent_glob_comes() -> Case
+{
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/a.rs", "pub mod lib;\npub mod q;\n")
+        .file("src/a/lib.rs", "pub mod k;\n")
+        .file("src/a/lib/k.rs", "pub fn go_k() {\n    super::q::w();\n}\n")
+        .file("src/a/q.rs", "pub fn w() {}\n")
+        .file("src/f.rs", "pub fn w() {}\n")
+        .file("src/lib.rs", "pub mod a;\npub mod f;\n")
+        .write("src/a/lib.rs", "pub mod k;\nuse super::*;\n")
+        .no_edge_before("function go_k", "calls", "function w @src/a/q.rs")
+        .edge_after("function go_k", "calls", "function w @src/a/q.rs")
+}
+
+/// And as it loses it.
+pub fn rust_path_below_a_lib_rs_module_that_is_no_root_converges_as_its_parent_glob_goes() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/a.rs", "pub mod lib;\npub mod q;\n")
+        .file("src/a/lib.rs", "pub mod k;\nuse super::*;\n")
+        .file("src/a/lib/k.rs", "pub fn go_k() {\n    super::q::w();\n}\n")
+        .file("src/a/q.rs", "pub fn w() {}\n")
+        .file("src/f.rs", "pub fn w() {}\n")
+        .file("src/lib.rs", "pub mod a;\npub mod f;\n")
+        .write("src/a/lib.rs", "pub mod k;\n")
+        .edge_before("function go_k", "calls", "function w @src/a/q.rs")
+        .no_edge_after("function go_k", "calls", "function w @src/a/q.rs")
+}
