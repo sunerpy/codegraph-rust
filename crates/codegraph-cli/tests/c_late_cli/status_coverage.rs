@@ -422,7 +422,11 @@ fn store_unreadable_lua_row(project: &Path, relative: &str) {
             modified_at: UNREADABLE_MODIFIED_AT,
             indexed_at: 1,
             node_count: 0,
-            errors: read_failure_result(std::io::ErrorKind::PermissionDenied).errors,
+            errors: read_failure_result(codegraph_core::source_file::ReadFailure {
+                kind: std::io::ErrorKind::PermissionDenied,
+                raw_os_error: None,
+            })
+            .errors,
             generated: false,
         })
         .expect("store the unreadable file's row");
