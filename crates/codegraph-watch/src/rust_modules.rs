@@ -2583,7 +2583,9 @@ pub(crate) fn rust_module_refresh(
     }
     // The other rows are read only when a change takes them to tell what it
     // moves, or a moved name may have a rename waiting on it: a `mod` line
-    // of a target's root other than the library's among them.
+    // of a target's root other than the library's among them, whatever the
+    // root is named (`tests/mod.rs`, `tests/lib.rs`), which the crate graph
+    // tells, read only when a `mod` line moved.
     let mut walks = !came_or_went.is_empty()
         || changes.changes.values().any(|change| {
             walks_other_rows(
@@ -2595,10 +2597,9 @@ pub(crate) fn rust_module_refresh(
         let mod_lines: Vec<&String> = changes
             .changes
             .iter()
-            .filter(|(path, change)| {
-                !matches!(path.rsplit('/').next(), Some("lib.rs" | "mod.rs"))
-                    && change.old_row.as_ref().unwrap_or(&empty).mods
-                        != change.new_row.as_ref().unwrap_or(&empty).mods
+            .filter(|(_, change)| {
+                change.old_row.as_ref().unwrap_or(&empty).mods
+                    != change.new_row.as_ref().unwrap_or(&empty).mods
             })
             .map(|(path, _)| path)
             .collect();
