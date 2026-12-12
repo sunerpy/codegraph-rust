@@ -61,18 +61,18 @@ Skill 是一份简短的说明文件，告诉 Agent 在什么情况下使用哪�
 
 ## Agent 可以问什么
 
-| 问题                   | MCP 工具            | 对应的命令行                 |
-| ---------------------- | ------------------- | ---------------------------- |
-| 这块代码是怎么工作的？ | `codegraph_explore` | `codegraph explore "<问题>"` |
-| 查看这个符号或文件     | `codegraph_node`    | `codegraph node <名称>`      |
-| 它在哪里定义？         | `codegraph_search`  | `codegraph search <名称>`    |
-| 谁调用了它？           | `codegraph_callers` | `codegraph callers <名称>`   |
-| 它调用了什么？         | `codegraph_callees` | `codegraph callees <名称>`   |
-| 改动它会影响哪里？     | `codegraph_impact`  | `codegraph impact <名称>`    |
-| 索引是否最新？         | `codegraph_status`  | `codegraph status`           |
-| 哪些文件已建立索引？   | `codegraph_files`   | `codegraph files`            |
-| 有没有循环导入？       | `codegraph_check`   | `codegraph check`            |
-| 导出整张图             | `codegraph_export`  | `codegraph export`           |
+| 问题                   | MCP 工具                            | 对应的命令行                   |
+| ---------------------- | ----------------------------------- | ------------------------------ |
+| 这块代码是怎么工作的？ | `codegraph_explore`                 | `codegraph explore "<问题>"`   |
+| 查看这个符号或文件     | `codegraph_node`                    | `codegraph node <名称>`        |
+| 它在哪里定义？         | `codegraph_search`                  | `codegraph search <名称>`      |
+| 谁调用了它？           | `codegraph_callers`                 | `codegraph callers <名称>`     |
+| 它调用了什么？         | `codegraph_callees`                 | `codegraph callees <名称>`     |
+| 改动它会影响哪里？     | `codegraph_impact`                  | `codegraph impact <名称>`      |
+| 索引是否最新？         | `codegraph_status`                  | `codegraph status`             |
+| 哪些文件已建立索引？   | `codegraph_files`                   | `codegraph files`              |
+| 有没有循环导入？       | `codegraph_check`（读取全部依赖边） | `codegraph cycles`（只看导入） |
+| 导出整张图             | `codegraph_export`                  | `codegraph export`             |
 
 Agent 的工具列表中默认显示前四个工具，其余工具仍然可以调用。设置 `CODEGRAPH_MCP_TOOLS` 可以显示更多工具，例如 `CODEGRAPH_MCP_TOOLS=explore,node,search,callers,impact`。所有工具都是只读的，并按 MCP 的约定做了标注，遵循这些标注的 Agent 不会为调用请求确认。
 

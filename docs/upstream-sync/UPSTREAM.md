@@ -378,6 +378,72 @@ below remain immutable historical evidence.
 
 ## Sync log
 
+### 2026-12-13 — `9bfdd092` (#3099) PORTED: `codegraph cycles` lists the files that import each other in a circle
+
+The v1.6.4 audit recorded `9bfdd092` (row 149) as `PARTIAL` in
+[`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md): Rust had
+`codegraph check` and `codegraph_check`, which walk every cross-file edge kind.
+This change ports the command and the viewer half, and keeps `check` as it was.
+The audit row stays as recorded. It is on the branch and unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `9bfdd092` circular imports | **PORT** | `findFileCycles` (`src/graph/file-cycles.ts` @ `461a5d87`), `getFileImportPairs` (`src/db/queries.ts`), `findCircularDependencies` (`src/graph/queries.ts`), the `cycles` action (`src/bin/codegraph.ts`) and `fileCycles` (`src/ui-server/api/map.ts`); `__tests__/cli-cycles.test.ts` and `__tests__/file-cycles.test.ts` | `find_file_cycles` and `circular_imports` (`crates/codegraph-graph/src/file_cycles.rs`) over `Store::file_import_pairs` (`crates/codegraph-store/src/queries.rs`), which `cmd_cycles` (`crates/codegraph-cli/src/main.rs`) prints and `file_cycles` (`crates/codegraph-ui/src/api/map.rs`) serves | new `codegraph cycles` with `-p/--path` and `-j/--json`: one group per strongly connected component of the cross-file `imports` graph, the synthesis stage's edges left out, files sorted in a group and groups by size, then first file; text one line per group with its first 12 files, where colby's prints a heading and a line per file in the same words; `--json` is `{count, cycles}`; exit 1 when there is a group; the project is given with `-p/--path`, as `check` takes it, not colby's positional `[path]` ([`cli.md`](../cli.md#codegraph-cycles--circular-imports-between-files)); `/api/map`'s `cycles` reads the same pairs, its shape and its dependent counts unchanged ([`ui.md`](../ui.md)); `check` and `codegraph_check` unchanged; no graph or schema change; MCP goldens unchanged | `cycles.rs` (`crates/codegraph-cli/tests/c_late_cli/`), `file_cycles::tests` (`crates/codegraph-graph`), `file_import_pairs_lists_each_cross_file_import_once_in_order` (`queries.rs`), `lists_only_circular_imports_and_counts_dependents_over_every_edge` (`crates/codegraph-ui/tests/map.rs`); colby also adds the command to `__tests__/read-commands-during-rebuild.test.ts`, and the port's `cycles` opens the index through the same read-only `open_store` as `callers` and `check` |
+
+`codegraph check` and the MCP tool `codegraph_check` are Rust additions with no
+counterpart in colby: they port the walk colby's `findCircularDependencies`
+used before this change, over every cross-file edge kind but `contains`, one
+list per loop the walk closes, exit 0. Making `check` an alias of `cycles` would
+change their output, so they stay.
+
+A difference remains for a loop through a barrel. The Rust index holds no edge
+from a file that re-exports (`export * from './a'`) to the module it
+re-exports, so colby's `[src/a.ts, src/helper.ts, src/index.ts]` for
+file-cycles' barrel fixture is `[src/a.ts, src/helper.ts]` here.
+
+### 2026-12-13 — `08b187aa` (#2839) PORTED: `codegraph implementations` lists the types that implement or extend a type
+
+The v1.6.4 audit recorded `08b187aa` (row 151) as `PORT` in
+[`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md). This change ports
+it. The audit row stays as recorded. It is on the branch and unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `08b187aa` implementations command | **PORT** | the `implementations` action (`src/bin/codegraph.ts` @ `461a5d87` 2891-2992): `lookupSymbolNodes`, `canHaveHierarchy`, `groupDefinitions`, `buildTypeHierarchy` filtered to `--depth`, `isTestCode` per row; `__tests__/cli-implementations.test.ts` | `cmd_implementations` (`crates/codegraph-cli/src/implementations.rs`) over `lookup_symbol_targets` (`symbol_targets.rs`), `group_definitions` (`codegraph-graph`), `build_type_hierarchy` and `can_have_hierarchy` (`crates/codegraph-graph/src/hierarchy.rs`) and `TestCode` (`crates/codegraph-graph/src/testcode.rs`), which reads a source through `fresh_source` only when it is inside the project, is within the project's `indexing.max_file_size` and at most 256 KiB and has its indexed size and mtime or else its indexed content hash | new CLI command with `-p/--path`, `--file`, `-d/--depth` (1-6, default 1) and `-j/--json`, colby's JSON fields ([`cli.md`](../cli.md#codegraph-implementations--types-that-implement-or-extend-a-type)); it opens the index read-only through the read path `callers` uses; no graph or schema change; MCP goldens unchanged | `lists_a_traits_implementors_with_the_edge_kind_and_marks_the_cfg_test_mock`, `prints_one_line_per_implementor_with_its_location_and_a_test_tag`, `lists_direct_implementors_by_default_and_follows_subclasses_with_depth`, `says_so_when_the_symbol_is_not_a_type`, `says_so_when_the_symbol_is_unknown`, `answers_each_definition_apart_and_narrows_with_file`, `reads_the_cfg_test_module_of_a_crlf_file`, `reads_a_file_that_links_within_the_project`, `reads_a_file_written_again_with_the_same_bytes`, `reads_the_parent_module_within_the_default_size_limit` and the guards `judges_a_file_edited_since_the_last_sync_by_its_path`, `judges_a_module_file_by_its_path_when_its_parent_is_over_the_size_limit`, on Unix `does_not_read_a_file_that_links_out_of_the_project` and on Windows `does_not_read_a_file_behind_a_junction_out_of_the_project` (`crates/codegraph-cli/tests/c_late_cli/implementations.rs`); `reads_the_test_modules_of_colbys_implementations_cases` (`testcode::tests`) |
+
+colby's test file also holds two `getTypeHierarchy()` cases of its library API
+and three `inCfgTestModule()` cases. The first two are `43a4f5b9`'s, ported
+with `GraphTraverser::get_type_hierarchy` (the 2026-12-12 entry below). The
+three are ported as `reads_the_test_modules_of_colbys_implementations_cases`
+(`testcode::tests`), a unit test of `testcode::in_cfg_test_module`, which
+`98d722a4` ported (the 2026-12-12 entry below) and which passes them. colby adds the
+command to `__tests__/read-commands-during-rebuild.test.ts`, as the
+contributor's version opened the index read-write; the port's command opens it
+through the same read-only `open_store` as `callers`. The differences from colby's command are in
+[`KNOWN_DIFFS.md`](KNOWN_DIFFS.md#codegraph-implementations-tier-2-content-differences).
+The command lists what the index holds, so it does not list a TypeScript
+interface that extends another interface or a JavaScript subclass until B
+adds those `extends` edges (G25).
+
+### 2026-12-12 — `532a3657` (#3402) PORTED: `codegraph affected` stops at a process boundary unless `--cross-tier` is given, and reads its tests with `is_test_path`
+
+The v1.6.4 audit recorded `532a3657` (row 310) as `PORT` in
+[`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md). This change ports
+it, and in the same change makes the default test reading of `affected` the
+port of the `isTestPath` that colby's `affected` reads (#1507), so the default
+result moves once. The audit row stays as recorded. It is on the branch and
+unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `532a3657` affected stops at a process boundary | **PORT** | `getDependentFilePaths(filePath, { skipTiers })` (`src/db/queries.ts`), `getFileDependents` (`src/graph/queries.ts`) and the `affected` action with `--cross-tier` (`src/bin/codegraph.ts`) @ `461a5d87`; `__tests__/cli-affected-cross-tier.test.ts` | `Store::dependent_file_paths_within_process` (`crates/codegraph-store/src/queries.rs`), which `cmd_affected` (`crates/codegraph-cli/src/main.rs`) walks unless `--cross-tier` is given; `dependent_file_paths` unchanged for the file view, dead-code detection and the viewer, and the Godot referrers unchanged | by default `affected` leaves out the edges whose metadata carries a `tier`, a client's HTTP call onto its route and a socket event in either direction, so `affectedTests`, `affectedFiles` and `totalDependentsTraversed` no longer count the files reached only through them; `--cross-tier` follows them; queue-job and in-process event edges carry no `tier` in either implementation and are followed either way, although colby's `--cross-tier` help names them; the JSON keys unchanged; without `--filter` a test is what `codegraph_core::file_class::is_test_path` names, where it was `file_class::is_test_file`, and as the walk does not go on past a test, a file under `mocks/` or a production file whose name reads as a test, such as `ConnectionSpec.js`, now stops it, while a helper anywhere under a top-level `__tests__/` no longer does ([`cli.md`](../cli.md#links-across-a-process-boundary), [`cli.md`](../cli.md#the-default-test-reading)); no graph or schema change; MCP goldens unchanged | `affected_stops_at_a_process_boundary_by_default`, `affected_cross_tier_follows_the_client_call_to_the_route`, `affected_of_the_client_selects_its_own_test_with_or_without_cross_tier`, `affected_default_lists_and_counts_only_the_files_inside_the_process`, `affected_counts_test_named_python_and_kotlin_files_as_tests`, `affected_stops_at_a_mock_and_walks_through_a_top_level_tests_helper`, `affected_of_a_mock_selects_only_the_mock` and `affected_stops_at_a_production_file_whose_name_reads_as_a_test` (`crates/codegraph-cli/tests/affected.rs`); `dependent_file_paths_within_process_skips_only_edges_with_a_tier` (`queries.rs`); `is_test_file_default_reads_upstream_is_test_path` (`main.rs`); `affected_filter.rs` (`--filter` unchanged) |
+
+A difference remains in the default test reading: `is_test_path` has no rule
+yet for colby's unit-test folders (#2484), `unittests/`, `<name>_unittest/`,
+`<name>-unittest/`, `<name>_unittests/` and `<name>-unittests/`, so a file
+under one whose own name does not read as a test is a test to colby's
+`affected` and not to the port's.
+
 ### 2026-12-12 — `17d5426d` (#3090) and `b6ea6179` PORTED: `codegraph files` lists files by the package that owns them, and `files --json` marks test files
 
 The v1.6.4 audit recorded `17d5426d` (row 144) and `b6ea6179` (row 167) as
@@ -388,7 +454,7 @@ both. The audit rows stay as recorded. It is on the branch and unreleased.
 | Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
 | --- | --- | --- | --- | --- | --- |
 | `17d5426d` files by package | **PORT** | `owningPackageLookup`, `groupFilesByPackage`, `packageListingTitle` and `packageGroupTitle` (`src/graph/owning-package.ts` @ `461a5d87`), the `package` case of `codegraph files` (`src/bin/codegraph.ts`) and `formatFilesByPackage` (`src/mcp/tools.ts`); `__tests__/owning-package.test.ts` | `PackageLookup`, `group_title` and `listing_title` (`crates/codegraph-graph/src/owning_package.rs`), which `print_files_by_package` (`crates/codegraph-cli/src/main.rs`) and `format_files_by_package` (`crates/codegraph-mcp/src/engine.rs`) render | `files --format package` and `codegraph_files` `format: "package"` group files by the nearest `package.json` or `composer.json` above them that names a package, read from disk inside the project within `max_file_size`, the unowned files last ([`cli.md`](../cli.md#files-by-package), [`mcp.md`](../mcp.md#tool-usage-notes)); `--json` still ignores `--format`; an absent, null or empty `codegraph_files` format is still the tree, and any other value that names no format is now an error naming the formats, where it was the tree; the other formats unchanged; no graph or schema change; MCP goldens unchanged (`codegraph_files` is not in the default tool list) | `files_format_package_*` and `files_json_is_the_same_with_or_without_format_package` (`crates/codegraph-cli/tests/files.rs`), `files_format_package_*`, `files_with_an_unknown_format_is_an_error_naming_the_formats`, `files_with_an_empty_or_null_format_lists_the_tree` and `files_with_a_format_that_is_no_known_name_is_an_error` (`crates/codegraph-mcp/tests/golden_mcp.rs`), `files_format_offers_package` (`schemas::tests`), `owning_package::tests` |
-| `b6ea6179` files test marks | **PORT** | the `--tests` and `--no-tests` options and the `isTest` row field of `codegraph files` (`src/bin/codegraph.ts` @ `461a5d87`) and the file view's `testLabel` (`src/mcp/tools.ts`); `__tests__/cli-files-test-classification.test.ts` | `FileOutput` and `cmd_files` (`crates/codegraph-cli/src/main.rs`), `handle_file_view` (`crates/codegraph-mcp/src/engine.rs`), all by `codegraph_core::file_class::is_test_path` | `files --json` rows gain `isTest`, the other fields unchanged; `--tests` and `--no-tests` filter before every output format, the last one given counting; a test file is one `is_test_path` names, which has no rule yet for #2484's unit-test folders (`unittests/`, `<name>_unittest/`, `<name>-unittest/`, `<name>_unittests/`, `<name>-unittests/`) that colby's `isTestPath` reads as tests; the file view of `codegraph node` and `codegraph_node` says `· test file` in a test file's header ([`cli.md`](../cli.md#codegraph-files--list-indexed-files), [`mcp.md`](../mcp.md#tool-usage-notes)); `affected` keeps its own predicate until C-late's `affected` change; no graph or schema change; MCP goldens unchanged | `files_json_marks_test_files_and_the_tests_flags_filter_by_the_mark`, `files_json_keeps_every_other_key_and_value_of_a_row_beside_is_test`, `files_tests_flags_filter_every_output_format`, `files_says_so_when_the_tests_filter_leaves_no_files` and `node_marks_a_test_file_in_its_header` (`files.rs`), `node_file_view_marks_a_test_file_in_its_header` (`golden_mcp.rs`) |
+| `b6ea6179` files test marks | **PORT** | the `--tests` and `--no-tests` options and the `isTest` row field of `codegraph files` (`src/bin/codegraph.ts` @ `461a5d87`) and the file view's `testLabel` (`src/mcp/tools.ts`); `__tests__/cli-files-test-classification.test.ts` | `FileOutput` and `cmd_files` (`crates/codegraph-cli/src/main.rs`), `handle_file_view` (`crates/codegraph-mcp/src/engine.rs`), all by `codegraph_core::file_class::is_test_path` | `files --json` rows gain `isTest`, the other fields unchanged; `--tests` and `--no-tests` filter before every output format, the last one given counting; a test file is one `is_test_path` names, which has no rule yet for #2484's unit-test folders (`unittests/`, `<name>_unittest/`, `<name>-unittest/`, `<name>_unittests/`, `<name>-unittests/`) that colby's `isTestPath` reads as tests; the file view of `codegraph node` and `codegraph_node` says `· test file` in a test file's header ([`cli.md`](../cli.md#codegraph-files--list-indexed-files), [`mcp.md`](../mcp.md#tool-usage-notes)); `affected` reads `is_test_path` too, by the `532a3657` change above; no graph or schema change; MCP goldens unchanged | `files_json_marks_test_files_and_the_tests_flags_filter_by_the_mark`, `files_json_keeps_every_other_key_and_value_of_a_row_beside_is_test`, `files_tests_flags_filter_every_output_format`, `files_says_so_when_the_tests_filter_leaves_no_files` and `node_marks_a_test_file_in_its_header` (`files.rs`), `node_file_view_marks_a_test_file_in_its_header` (`golden_mcp.rs`) |
 
 The manifest reads keep project containment as colby's do: a manifest's path is
 checked lexically, then its real path must lie under the project's canonical

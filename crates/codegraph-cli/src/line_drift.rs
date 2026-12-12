@@ -177,16 +177,21 @@ impl Checker<'_> {
             .get_or_insert_with(|| fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()))
     }
 
-    /// The size limit the project's files were hashed against: its configured
-    /// `indexing.max_file_size`, or the default when its configuration does
-    /// not load.
+    /// The project's [`project_max_file_size`], loaded once.
     fn max_file_size(&mut self) -> u64 {
         let root = self.root;
-        *self.max_file_size.get_or_insert_with(|| {
-            crate::index_paths(root)
-                .and_then(|paths| Config::load_for_paths(None, &paths))
-                .map(|config| config.indexing.max_file_size)
-                .unwrap_or(DEFAULT_MAX_FILE_SIZE)
-        })
+        *self
+            .max_file_size
+            .get_or_insert_with(|| project_max_file_size(root))
     }
+}
+
+/// The size limit the files of the project at `root` were hashed against:
+/// its configured `indexing.max_file_size`, or the default when its
+/// configuration does not load.
+pub(crate) fn project_max_file_size(root: &Path) -> u64 {
+    crate::index_paths(root)
+        .and_then(|paths| Config::load_for_paths(None, &paths))
+        .map(|config| config.indexing.max_file_size)
+        .unwrap_or(DEFAULT_MAX_FILE_SIZE)
 }

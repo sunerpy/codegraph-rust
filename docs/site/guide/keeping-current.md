@@ -30,7 +30,7 @@ codegraph init .                    # 已有缓存的索引时改用 `codegraph 
 codegraph affected src/pricing.ts -p . --filter 'tests/**'
 ```
 
-`affected` 接受一组改动过的文件，列出依赖它们的文件（逐层传递）以及其中的测试文件，流水线因此可以只运行改动可能影响到的测试。`--depth` 限制沿依赖方向追踪的层数。`--filter 'tests/**'` 把 `tests/` 下任意深度的文件都算作测试，取代默认的测试路径规则；过滤模式能匹配哪些文件，见 [CLI 参考](../../cli.md#codegraph-affected--which-files-count-as-tests)。
+`affected` 接受一组改动过的文件，列出依赖它们的文件（逐层传递）以及其中的测试文件，流水线因此可以只运行改动可能影响到的测试。`--depth` 限制沿依赖方向追踪的层数。默认情况下 `affected` 不越过进程边界：客户端对服务端路由的 HTTP 调用以及客户端与服务端之间的 socket 事件不算作依赖，因为另一侧的测试会模拟这一边界；加上 `--cross-tier` 后也会跟随这些链接，见 [CLI 参考](../../cli.md#links-across-a-process-boundary)。`--filter 'tests/**'` 把 `tests/` 下任意深度的文件都算作测试，取代[默认的测试判定](../../cli.md#the-default-test-reading)；过滤模式能匹配哪些文件，见 [CLI 参考](../../cli.md#codegraph-affected--which-files-count-as-tests)。
 
 设置 `CODEGRAPH_NO_DAEMON=1` 后，`serve --mcp` 同样在前台运行。同一时间只能有一个这样的服务负责更新某个项目的索引，第二个会退出并指明第一个是谁。`serve --no-watch` 保留服务启动时的那次追赶更新，但之后不再监听。
 

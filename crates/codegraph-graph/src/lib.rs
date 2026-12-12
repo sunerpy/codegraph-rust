@@ -4,6 +4,7 @@ pub mod call_sites;
 pub mod centrality;
 pub mod dead_code;
 pub mod export;
+pub mod file_cycles;
 pub mod flow_boundary;
 pub mod graph;
 pub mod hierarchy;

@@ -4,10 +4,12 @@
 
 ## Path Convention
 
-- **Positional or `-p/--path`:** `init`, `uninit`, `index`, `sync`, `status`,
-  `callers`, `callees`, `impact`, `affected`, `unlock`, `check`, `export`.
-- **`-p/--path` only:** `search`, `files`, `serve`, `audit`, `explore`, `node`,
-  `context`.
+- **Positional path only:** `init`, `uninit`, `index`, `sync`, `status`,
+  `unlock`.
+- **`-p/--path` only:** `search`, `files`, `serve`, `callers`, `callees`,
+  `impact`, `implementations`, `affected`, `check`, `cycles`, `audit`,
+  `export`, `explore`, `node`, `context`. The positional arguments of
+  `affected` and `context` are changed files and task words, not a project path.
 - **No project path:** `install`, `uninstall`, `skill`, `version`, `self-update`,
   `completions`, `http`, `mcp`.
 
@@ -36,8 +38,10 @@
 | `callers`         | Who calls a symbol (along calls/references/imports)                                                                           | `<symbol>`, `-p`, `-l`, `-j`, `--strict`, `--file <FILE>`                                                                                  |
 | `callees`         | What a symbol calls                                                                                                           | `<symbol>`, `-p`, `-l`, `-j`, `--strict`, `--file <FILE>`                                                                                  |
 | `impact`          | Blast radius of changing a symbol (incoming deps, transitive)                                                                 | `<symbol>`, `-p`, `-d/--depth`, `-j`, `--strict`, `--file <FILE>`                                                                          |
-| `affected`        | Given changed files, the affected symbol set                                                                                  | `[files...]`, `-p`, `-d/--depth`, `--filter <GLOB>`                                                                                        |
-| `check`           | Detect circular dependencies (each cycle as `a.ts -> b.ts -> a.ts`)                                                           | `-p/--path`, `-j/--json`                                                                                                                   |
+| `implementations` | Types that implement or extend a trait, interface or class                                                                    | `<symbol>`, `-p`, `--file <FILE>`, `-d/--depth <1..6>`, `-j/--json`                                                                        |
+| `affected`        | Given changed files, the files and tests that depend on them, stopping at a process boundary                                  | `[files...]`, `-p`, `-d/--depth`, `--filter <GLOB>`, `--cross-tier`                                                                        |
+| `check`           | Detect circular dependencies over every edge kind (each as `a.ts -> b.ts -> a.ts`); `cycles` reads imports only               | `-p/--path`, `-j/--json`                                                                                                                   |
+| `cycles`          | List the groups of files that import each other in a circle; exits 1 when there are any                                       | `-p/--path`, `-j/--json`                                                                                                                   |
 | `audit`           | Read-only Godot resource audit: orphan resources, dangling references, impact                                                 | `-p`, `--orphans`, `--dangling`, `--impact <path>` (≥1 required), `--verify-plan`, `--include <PREFIX>`, `--exclude <PREFIX>`, `-j/--json` |
 | `export`          | Export the whole code graph as NetworkX node-link JSON                                                                        | `-p/--path`, `-o/--out <file>`, `--no-centrality`                                                                                          |
 | `explore`         | Explore an area with the same deterministic engine/output as `codegraph_explore`                                              | `<query>`, `-p`, `--max-files <1..20>`, `-j/--json`                                                                                        |
@@ -259,7 +263,7 @@ the query, and absolute, `..`, or symlink-escaping paths are never followed.
 > **`affected` output fields.** `codegraph affected` always emits JSON on stdout
 > (there is no `--json` flag). Its keys are `changedFiles` (the input files),
 > `affectedTests` (only the traversed dependents that look like test files, per
-> `--filter` or the default test-path heuristics; see
+> `--filter` or the default test reading; see
 > [which files count as tests](#codegraph-affected--which-files-count-as-tests)),
 > `affectedFiles` (the sorted+deduped union of ALL traversed dependents plus the
 > test set, so `affectedFiles ⊇ affectedTests`), and `totalDependentsTraversed`
@@ -938,17 +942,12 @@ cleanly). A file the index could not read has `size` `-1` and the one error
 ([source files the index cannot read](#source-files-the-index-cannot-read)).
 `--json` ignores `--format`.
 
-`isTest` is `true` for a file named as a test (`test_foo.py`, `foo_test.go`,
-`foo.spec.ts`, `foo_unittest.cc`, `FooTest.kt`, `BarTests.swift`) or under a test
-or test-support folder: `test/`, `tests/`, `spec/`, `specs/` and `e2e/` at any
-depth; `__tests__/`, `testlib/` and `testing/` below another folder (a file
-directly under a top-level `__tests__/` or `testing/` is not marked, as
-upstream); and test-support folders such as `testdata/`, `fakes/`, `mocks/`,
-`__mocks__/` or a `*-test` module. A unit-test folder, `unittests/` or one named
-`<name>_unittest/`, `<name>-unittest/`, `<name>_unittests/` or
-`<name>-unittests/`, counts too, as upstream's (#2484); a bare `unittest/` does
-not. `codegraph node <file>` says
-`· test file` after the path in the header of a test file.
+`isTest` is `true` for a file the
+[default test reading](#the-default-test-reading) of `affected` counts as a test:
+a name that reads as one (`test_foo.py`, `foo.spec.ts`, `FooTest.kt`) or a test
+or test-support folder (`tests/`, `e2e/`, `mocks/`, `testdata/`). That section
+lists the rules. `codegraph node <file>` says `· test file` after the path in
+the header of a test file.
 
 ### Files by package
 
@@ -1297,13 +1296,96 @@ unchanged.
 
 ---
 
+## `codegraph implementations` — types that implement or extend a type
+
+`codegraph implementations <symbol>` lists the types that implement or extend a
+trait, interface or class. It answers the question a call through a trait or
+interface raises, which `impact` answers only among every dependent and test of
+the type.
+
+```bash
+codegraph implementations Store -p .                 # the direct implementors
+codegraph implementations Shape -p . --depth 2       # and their subtypes
+codegraph implementations Store -p . --file api/src/lib.rs --json
+```
+
+The symbol is looked up as `callers` and `impact` look it up
+([Symbol lookup failures](#symbol-lookup-failures-and---strict)): an unknown
+name exits non-zero with the same message, same-named definitions are answered
+one by one, and `--file` keeps one of them, falling back to all of them with a
+`note` when it matches none
+([`--file`](#--file--disambiguating-same-named-definitions)). Only a
+definition that can have subtypes is answered: a class, interface, struct,
+trait, protocol, enum, type alias or union. A name with no such definition is
+answered with one sentence and exit status 0, such as
+`"measure" is function measure (typescript) - ts/shapes.ts:4 - not a type something can implement or extend.`;
+under `--json` that sentence is the `note` of an answer with no definitions.
+
+Each definition's subtypes come from the type-hierarchy walk the viewer draws:
+`extends` and `implements` edges followed inward, breadth-first, so every
+subtype at one level comes before the next level. `--depth` (1 to 6, default 1;
+0 counts as 1 and a value above 6 as 6; a negative value, or one that is not a
+whole number, is a usage error) sets how many levels are listed, and 1 lists
+the direct implementors. A type that both extends and implements the one asked
+about is listed once, as `extends`. The walk stops at 400 subtypes or 6 levels;
+an answer it cut ends with `…the walk stops at 400 subtypes or 6 levels; more
+exist.`, and `--json` sets `bounded: true` on that definition. The text answer
+has a header for each definition and a line for each subtype:
+
+```text
+Implementations of trait Store (rust) - api/src/lib.rs:1 - 2 direct:
+
+  struct      MockStore  implements  store-real/src/lib.rs:8  [test]
+  struct      RealStore  implements  store-real/src/lib.rs:2
+```
+
+From depth 2 on, a line is indented two spaces per level and names the
+supertype it is reached through (`extends Square`), and the header counts the
+subtypes listed (`2 direct, 3 within 2 levels`). `[synthesized]` marks a subtype
+whose edge a resolver inferred rather than parsed, such as a Go type that
+implements an interface without naming it. `--json` emits `symbol`, `depth`,
+`targets`, `ambiguous`, `file`, `filteredOut`, `note` and `definitions`. Each
+definition holds `definition`, `roots`, `directSubtypes`, `bounded` and
+`implementations`, whose rows carry `name`, `kind`, `filePath`, `startLine`,
+`qualifiedName`, `language`, `relation`, `depth`, `via` (from depth 2 on),
+`test` and `synthesized`.
+
+`[test]` (`"test": true`) marks test code, read as explore's blast radius reads
+a caller ([`mcp.md`](mcp.md#tool-usage-notes)): a file that the engine's wide
+test reading counts as a test or example, a qualified name with a test scope,
+or, in Rust, a type inside a module declared under `#[cfg(test)]`, or
+`#[cfg(all(…))]` with `test` among its conditions, whether the module is inline
+or a module file its parent declares so. The Rust reading reads a file only
+when it lies inside the project through its links, is within the project's
+`indexing.max_file_size` and at most 256 KiB, and is the file the index holds:
+one with the size and modification time it was indexed with or, failing that,
+with the content hash, as in the
+[line drift check](#callers-callees-and-impact--files-changed-since-the-last-index),
+so a file written again with the same bytes is still read. A file whose
+content changed since the last sync, one a link takes outside the project, or
+a larger one is judged by its path and qualified name alone. A file over
+`indexing.max_file_size` is indexed as a size stamp without its content, so a
+module file its parent declares under `#[cfg(test)]` is judged by its own path
+when the parent is over that limit, as explore's blast radius judges it, with
+or without a touch of the parent. After an edit, a mock in a test module is
+marked again once `codegraph sync` has run.
+
+The command opens the index read-only and lists what the index holds. A
+TypeScript interface that extends another interface, and a JavaScript class
+that extends another class, have no `extends` edge in the index yet, so neither
+is listed as a subtype.
+
+---
+
 ## `codegraph affected` — which files count as tests
 
 `affected <files...>` follows the files that depend on the changed ones, up to
 `--depth` levels (5 by default), and prints JSON: `affectedFiles` lists them
 all and `affectedTests` the tests among them, a changed file that is a test
-included. A file counts as a test by the default test-path heuristics or, with
-`--filter <GLOB>`, by the glob alone. The glob is matched against the whole
+included. The walk stops at a process boundary unless `--cross-tier` is given
+([links across a process boundary](#links-across-a-process-boundary)). A file
+counts as a test by the [default test reading](#the-default-test-reading) or,
+with `--filter <GLOB>`, by the glob alone. The glob is matched against the whole
 stored path, which always uses `/`:
 
 | `--filter`                      | Matches                                                                  | Does not match                                |
@@ -1349,7 +1431,7 @@ on every platform. The glob therefore has no escape character; `[*]` matches a
 literal `*`. The filter reads an escaped control character back as every path
 argument does ([path arguments](#color-and-progress-output)).
 
-`--filter ""` is no filter: the default heuristics decide. Otherwise the filter
+`--filter ""` is no filter: the default reading decides. Otherwise the filter
 is used as given, not trimmed. One that ends with a line break (CR or LF), such
 as the CR that `"$(cat file)"` keeps from a file with CRLF line endings, stops
 the command before it reads the project: it exits 1 with
@@ -1382,6 +1464,128 @@ differently:
 - `--filter ""` counted no file as a test. It is now no filter.
 - A filter that ends with a line break matched no stored path. It now stops
   the command with the error above.
+
+### Links across a process boundary
+
+By default the walk does not follow a link whose stored metadata carries a
+`tier`: a client's HTTP call onto the route that serves it, and a socket event
+between a client and its server, in either direction. A test on the other side
+of such a link mocks that boundary, so a change to a route selects the server's
+tests and not those of a client that calls it. `--cross-tier` follows these
+links as well. Every other link between files is followed either way, among
+them a queue job onto its consumer and an in-process event onto its handler,
+which carry no `tier`. Upstream's links for those carry none either, so its
+`affected` follows them by default too, although its `--cross-tier` help names
+them. Only `affected` stops at the boundary: the file view of `codegraph node`
+and `codegraph_node`, dead-code detection and the viewer's file details still
+count every link as a dependent.
+
+Before, `affected` always followed these links, as `--cross-tier` does now. In
+a project where the index links a client to its server, the default
+`affectedTests`, `affectedFiles` and `totalDependentsTraversed` of a change no
+longer count the files reached only through such a link; `--cross-tier` gives
+the old answer.
+
+### The default test reading
+
+Without `--filter`, a file counts as a test when its name reads as one
+(`test_foo.py`, `foo_test.go`, `foo.spec.ts`, `foo_unittest.cc`, `FooTest.kt`,
+`BarTests.swift`) or it is under a test or test-support folder: `test/`,
+`tests/`, `spec/`, `specs/` and `e2e/` at any depth; `__tests__/`, `testlib/`
+and `testing/` below another folder (a file anywhere under a top-level
+`__tests__/` or `testing/` is not a test, as upstream); and test-support folders
+such as `testdata/`, `testutil/`, `fakes/`, `mocks/`, `__mocks__/`, `stubs/` or
+a `*-test` module. Case does not matter in these folder names, in a `test_`
+prefix or in a suffix after a `.`, `_` or `-`: `Tests/` and `TESTS/` count as
+`tests/` does, and `Foo.Spec.js` as `foo.spec.js`. A file under a CamelCase
+source-set folder whose name ends in `Test`, `Tests` or `Spec`, such as
+`androidTest/`, `jvmTest/` or `MyLibTests/`, is a test too. A unit-test folder,
+`unittests/` or one named `<name>_unittest/`, `<name>-unittest/`,
+`<name>_unittests/` or `<name>-unittests/`, counts too, as upstream's (#2484); a
+bare `unittest/` does not.
+
+This reading replaced one that took a name holding `.test.`, `.spec.`, `_test.`
+or `_unittest.` anywhere and the `test/`, `tests/`, `__tests__/`, `spec/` and
+`e2e/` folders at any depth, each in lower case only, so `Tests/` was no test
+folder to it. The default `affectedTests` now also holds, for example, a
+`test_util.py` or a `FooTest.kt` outside a test folder and the files under
+`specs/`, `testdata/`, `fakes/`, `mocks/` or `Tests/`. It no longer holds a file
+anywhere under a top-level `__tests__/` folder whose name does not read as a
+test, or one such as
+`a.test.helpers.js`, whose `.test.` does not end its name before the extension.
+
+The walk does not go on past a file it counts as a test, as upstream's does
+not, so the new reading also moves where the walk stops, and the default
+result changes in both directions. A file under `mocks/`, `fakes/`,
+`testdata/`, `testutil/`, `stubs/`, a `testing/` below another folder or a
+`*-test` module is a test now, and so is a production file whose name reads as
+one, such as `ConnectionSpec.js`, `IndexSpecs.java` or `useTests.ts`. The walk
+stops at such a file: a test that reaches the change only through it is no
+longer selected, and a change to the file itself selects only that file. A
+helper anywhere under a top-level `__tests__/` folder goes the other way: it is
+no test now, so the walk goes on through it and selects the tests that use it,
+where it selected the helper before. To keep the walk going through such
+files, as it did before, give `--filter` a glob that names only the project's
+tests, such as `*.test.js`: the walk then stops only at the files the glob
+matches.
+
+---
+
+## `codegraph cycles` — circular imports between files
+
+`cycles` lists the groups of files that all import each other, directly or
+through other files. A group is a strongly connected component of the file
+import graph: two files that import each other are a group of two, and a knot
+that several loops run through is one group holding every file in it. Only
+`imports` edges count, the edges import resolution makes from an import
+statement. An interface call that reaches a test's fake, two pages that link
+to each other and the files of one Go package that call each other are not
+circular imports.
+
+```bash
+codegraph cycles -p .            # one line per group, its first 12 files
+codegraph cycles -p . --json     # {"count": N, "cycles": [[file, ...], ...]}, every file
+codegraph cycles -p . || exit 1  # a pre-commit or CI check
+```
+
+The command exits 1 when there is a group and 0 when there is none, with the
+whole report on stdout either way. An error, such as a project without an
+index, exits 1 too, with its message on stderr and nothing on stdout. It opens
+the index read-only and takes the project with `-p/--path`, the current
+directory by default. Files are sorted inside a group by UTF-16 code units, as
+upstream sorts them, and groups by size, then by first file under the port's
+locale order, so the report does not depend on the order the index stores its
+edges in. A group whose first file starts with a non-ASCII letter or mark can
+sit elsewhere in the list than upstream's ICU order puts it. The text of a project with
+two groups:
+
+```text
+Circular imports: 2 groups, 5 files
+
+  1. 2 files: src/x.ts, src/y.ts
+  2. 3 files: src/a.ts, src/b.ts, src/c.ts
+```
+
+A group of more than 12 files ends its line with
+`... and N more (--json lists them all)`. A project without circular imports
+prints `No circular imports found`.
+
+`check` answers a different question. It and the MCP tool `codegraph_check`
+walk every cross-file edge kind except `contains`, calls and references
+included, report one list per loop their walk closes, and exit 0. `cycles`
+reads imports only and reports one group per knot. The viewer's map lists the
+same groups as `cycles` when it shows the whole repository. Under a narrower
+root it finds the groups again among the imports whose two files are both under
+that root, so a group that runs through a file outside the root keeps only the
+files that still import each other in a circle inside it, and can shrink, split
+or drop out.
+
+A loop through a barrel file is reported without the barrel. The index holds
+no edge from a file that re-exports (`export * from './a'`) to the module it
+re-exports; an import from the barrel gets an edge to the barrel and one to the
+module that declares the name. When `src/index.ts` re-exports `./a`, `src/a.ts`
+imports `./helper` and `src/helper.ts` imports `a` from `./index`, the group is
+`src/a.ts` and `src/helper.ts`, without `src/index.ts`.
 
 ---
 
@@ -2520,13 +2724,13 @@ the answer lists both files, and `audit --impact` stops with an error that
 names both.
 
 JSON output keeps the stored name: the `--json` of `search`, `callers`,
-`callees`, `impact`, `files`, `status`, `check` and `audit`, and `affected`,
-`export` and `context --format json`. `node --json` and `explore --json` are
-the exception: they print `{command, query, output, isError}`, where `output`
-is the Markdown `codegraph_node` or `codegraph_explore` returns, escaped as
-text output is, and `query` echoes the argument as given. For a file's exact
-stored path, read `node.filePath` from `search --json` or `path` from
-`files --json`.
+`callees`, `impact`, `files`, `status`, `check`, `cycles` and `audit`, and
+`affected`, `export` and `context --format json`. `node --json` and
+`explore --json` are the exception: they print
+`{command, query, output, isError}`, where `output` is the Markdown
+`codegraph_node` or `codegraph_explore` returns, escaped as text output is,
+and `query` echoes the argument as given. For a file's exact stored path, read
+`node.filePath` from `search --json` or `path` from `files --json`.
 
 ### Output to a closed pipe
 

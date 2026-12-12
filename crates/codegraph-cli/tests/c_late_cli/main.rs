@@ -3,9 +3,11 @@
 //! target instead of one binary each.
 
 mod call_sites;
+mod cycles;
 #[cfg(unix)]
 mod db_open_errors;
 mod deprioritize_rules;
+mod implementations;
 mod live_sync_stream;
 mod qualified_lookup;
 mod reads_during_writes;

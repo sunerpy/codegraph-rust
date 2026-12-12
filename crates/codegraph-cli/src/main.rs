@@ -53,6 +53,7 @@ use time::format_description::well_known::Rfc3339;
 mod affected_filter;
 mod auto_init;
 mod diagnostics;
+mod implementations;
 mod installer;
 mod line_drift;
 #[cfg(unix)]
@@ -492,6 +493,24 @@ enum Command {
         #[arg(long, value_name = "FILE")]
         file: Option<String>,
     },
+    // Upstream flags/output shape: upstream src/bin/codegraph.ts:2891-2992 (v1.6.4).
+    /// List the types that implement or extend a trait, interface or class
+    Implementations {
+        symbol: String,
+        /// Project root. Query commands require `-p/--path`; do not append the
+        /// project as another positional argument.
+        #[arg(short, long)]
+        path: Option<PathBuf>,
+        /// Disambiguate same-named definitions: keep only the one defined in this
+        /// file (exact project-relative path or a trailing path suffix).
+        #[arg(long, value_name = "FILE")]
+        file: Option<String>,
+        /// Levels of subtypes to list, 1-6 (1: direct implementors only).
+        #[arg(short, long, default_value_t = 1)]
+        depth: usize,
+        #[arg(short = 'j', long = "json")]
+        json: bool,
+    },
     // Upstream flags/output shape: upstream bin/codegraph.ts:1462-1469, 1479-1582.
     Affected {
         files: Vec<String>,
@@ -508,6 +527,12 @@ enum Command {
         /// `tests/` everything under the folder.
         #[arg(short, long, value_name = "GLOB")]
         filter: Option<String>,
+        /// Also follow links across a process boundary: a client's HTTP call
+        /// to its server's route and a socket event between a client and its
+        /// server. Without it the walk stops there, since a test on the
+        /// other side mocks that boundary.
+        #[arg(long)]
+        cross_tier: bool,
     },
     // New analysis surface (not in the v1.0.1 pin): forward file-dependency
     // cycle detection. Ports `findCircularDependencies`
@@ -517,6 +542,20 @@ enum Command {
         /// project as another positional argument.
         #[arg(short, long)]
         path: Option<PathBuf>,
+        #[arg(short = 'j', long = "json")]
+        json: bool,
+    },
+    /// List circular imports between files (exits 1 when there are any)
+    ///
+    /// Each group is a set of files that all import each other, directly or
+    /// through others; only imports count. Exits 1 when there is a group, so
+    /// `codegraph cycles || exit 1` works as a pre-commit or CI check.
+    Cycles {
+        /// Project root. Query commands require `-p/--path`; do not append the
+        /// project as another positional argument.
+        #[arg(short, long)]
+        path: Option<PathBuf>,
+        /// Output as JSON: `{count, cycles}`, every file of every group.
         #[arg(short = 'j', long = "json")]
         json: bool,
     },
@@ -915,13 +954,30 @@ fn run(cli: Cli) -> Result<()> {
             strict,
             file,
         } => cmd_impact(symbol, path, depth, json, strict, file),
+        Command::Implementations {
+            symbol,
+            path,
+            file,
+            depth,
+            json,
+        } => implementations::cmd_implementations(symbol, path, file, depth, json),
         Command::Affected {
             files,
             path,
             depth,
             filter,
-        } => cmd_affected(files, path, depth, filter),
+            cross_tier,
+        } => cmd_affected(files, path, depth, filter, cross_tier),
         Command::Check { path, json } => cmd_check(path, json),
+        Command::Cycles { path, json } => {
+            if cmd_cycles(path, json)? {
+                // Circular imports are the command's finding, not an error:
+                // exit 1 with the whole report on stdout and nothing on stderr.
+                std::io::stdout().flush()?;
+                std::process::exit(1);
+            }
+            Ok(())
+        }
         Command::Audit {
             path,
             orphans,
@@ -7525,6 +7581,7 @@ fn cmd_affected(
     path: Option<PathBuf>,
     depth: usize,
     filter: Option<String>,
+    cross_tier: bool,
 ) -> Result<()> {
     // An empty filter is none, as upstream's `if (options.filter)` reads it.
     // One that cannot be used stops the command before the project is read.
@@ -7559,7 +7616,14 @@ fn cmd_affected(
             if current_depth >= depth {
                 continue;
             }
-            let mut dependents = store.dependent_file_paths(&current)?;
+            // A test on the other side of an HTTP call or a socket event
+            // mocks that boundary, so the walk stops there by default
+            // (upstream #3320).
+            let mut dependents = if cross_tier {
+                store.dependent_file_paths(&current)?
+            } else {
+                store.dependent_file_paths_within_process(&current)?
+            };
             dependents.extend(godot_reverse_referrers(&store, &current)?);
             dependents.sort();
             dependents.dedup();
@@ -7617,6 +7681,48 @@ fn cmd_check(path: Option<PathBuf>, json_output: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Files `codegraph cycles` prints per group; `--json` lists them all.
+const CYCLE_FILES_SHOWN: usize = 12;
+
+/// `codegraph cycles` (upstream #3099): the groups of files that all reach
+/// each other through imports, one line per group in text. Returns whether
+/// there was a group, which the caller turns into exit status 1.
+fn cmd_cycles(path: Option<PathBuf>, json_output: bool) -> Result<bool> {
+    let project = resolve_required_project(path)?;
+    let cycles = {
+        let store = open_store(&project)?;
+        codegraph_graph::file_cycles::circular_imports(&store)?
+    };
+    if json_output {
+        print_json_pretty(&json!({ "count": cycles.len(), "cycles": cycles }))?;
+    } else if cycles.is_empty() {
+        println!("No circular imports found");
+    } else {
+        let files: usize = cycles.iter().map(Vec::len).sum();
+        let plural = if cycles.len() == 1 { "" } else { "s" };
+        println!(
+            "Circular imports: {} group{plural}, {files} files\n",
+            cycles.len()
+        );
+        for (at, group) in cycles.iter().enumerate() {
+            let mut shown = group
+                .iter()
+                .take(CYCLE_FILES_SHOWN)
+                .map(|file| escape_name(file))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if group.len() > CYCLE_FILES_SHOWN {
+                shown.push_str(&format!(
+                    ", ... and {} more (--json lists them all)",
+                    group.len() - CYCLE_FILES_SHOWN
+                ));
+            }
+            println!("  {}. {} files: {shown}", at + 1, group.len());
+        }
+    }
+    Ok(!cycles.is_empty())
 }
 
 fn audit_prefix_keep(path: &str, include: &[String], exclude: &[String]) -> bool {
@@ -11318,12 +11424,14 @@ fn glob_match_bytes(pattern: &[u8], value: &[u8]) -> bool {
 }
 
 /// An explicit `--filter` glob fully REPLACES the heuristic — a user who names
-/// their test files takes precedence over any pattern table.
+/// their test files takes precedence over any pattern table. Without one, a
+/// test is what upstream's `affected` reads with `isTestPath` (#1507):
+/// [`codegraph_core::file_class::is_test_path`].
 fn is_test_file(file: &str, filter: Option<&AffectedFilter>) -> bool {
     if let Some(filter) = filter {
         return filter.matches(file);
     }
-    codegraph_core::file_class::is_test_file(file)
+    codegraph_core::file_class::is_test_path(file)
 }
 
 fn print_json(value: &serde_json::Value) -> Result<()> {
@@ -12652,6 +12760,34 @@ mod pure_helper_tests {
         assert!(is_test_file("tests/mod.rs", None));
         assert!(!is_test_file("internal/latest.go", None));
         assert!(!is_test_file("src/route2e2e.ts", None));
+    }
+
+    #[test]
+    fn is_test_file_default_reads_upstream_is_test_path() {
+        // Names and folders upstream's `isTestPath` reads as tests outside a
+        // test folder.
+        for test in [
+            "pkg/test_util.py",
+            "src/FooTest.kt",
+            "Sources/BarTests.swift",
+            "api/specs/a.rb",
+            "pkg/testdata/a.go",
+            "src/fakes/clock.ts",
+            "src/mocks/api.ts",
+            "lib/testing/a.py",
+        ] {
+            assert!(is_test_file(test, None), "{test}");
+        }
+        // A file directly under a top-level `__tests__/` or `testing/` is
+        // not one, as upstream; nor is a `.test.` that does not end the stem.
+        for not_test in [
+            "__tests__/a.js",
+            "testing/a.py",
+            "src/a.test.helpers.js",
+            "src/latest.ts",
+        ] {
+            assert!(!is_test_file(not_test, None), "{not_test}");
+        }
     }
 
     #[test]

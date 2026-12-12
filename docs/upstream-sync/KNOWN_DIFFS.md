@@ -623,6 +623,48 @@ differ:
 - CLI only. colby's other entry point is its JavaScript library API
   (`CodeGraph.buildContext`); neither side has an MCP context tool.
 
+## `codegraph implementations` (Tier-2 content differences)
+
+`codegraph implementations <symbol>` follows colby's command (`08b187aa`,
+`src/bin/codegraph.ts` @ `461a5d87`): the same lookup, `--file` and `--depth`
+rules, the same hierarchy walk and bounds, and colby's JSON fields. The
+differences:
+
+- **The `[test]` reading reads only a file the index still holds.** colby
+  reads the current file on disk, at any size and wherever a link takes it.
+  The port reads a file only when it lies inside the project through its
+  links, is within the project's `indexing.max_file_size` and at most
+  256 KiB, and has the size and modification time it was indexed with or,
+  failing that, the content hash; any other file is judged by its path and
+  qualified name, so a mock in a `#[cfg(test)]` module of a file whose
+  content changed since the last sync is not marked until `codegraph sync`
+  runs, and a module file whose parent declares it under `#[cfg(test)]` is
+  judged by its own path when the parent is over `indexing.max_file_size`,
+  as explore's blast radius judges it. In a file it reads, the port finds a
+  module and its `cfg` as explore's blast radius does, from the syntax tree
+  where colby reads lines, with the differences listed for
+  `codegraph_explore`'s Rust test reading under
+  [Task 22](#task-22--mcp-tool-output-tier-2-text-formatting-differences).
+- **An unknown name is answered as `callers` answers it**: exit status 1 and
+  ``Error: Symbol "X" not found. Run `codegraph search X` to search for fuzzy
+  matches.`` on stderr. colby prints `Symbol "X" not found` with up to three
+  suggestions on stdout and exits 0.
+- **A name that is not a type keeps `--json` output JSON**: an answer with no
+  definitions whose `note` is the sentence colby prints as text.
+- The text answer writes ` - ` where colby writes ` — `, pads the kind to 12
+  columns where colby pads it to 10, and starts the line for an unmatched
+  `--file` with `Note:`, as `impact` does, where colby starts it with a warning
+  glyph; it prints the not-a-type sentence without colby's info glyph. JSON
+  carries `file` and `note` as `null` when they are not set, where colby leaves
+  them out.
+- `--file` has no `-f` short form, as on `callers` and `impact`.
+- colby reads `--depth` with `parseInt`, from its leading digits: `3abc` and
+  ` 3` read as 3, `1e3` as 1 and `2.5` as 2, a negative value, 0, an empty
+  value and one that does not start with a number read as 1, and a value above
+  6 reads as 6. The port reads 0 as 1 and a value above 6 as 6 too, and every
+  other value in that list is a usage error (exit status 2). `+3` reads as 3
+  in both.
+
 ## Custom Lua module loaders (Rust-original, #1617)
 
 colby issue #1617 asks for Lua loader functions (`{"lua": {"loaderFunctions":
