@@ -1341,6 +1341,17 @@ fn a_method_named_like_a_nested_class_leaves_it_the_owner() {
     );
 }
 
+/// An enum constant whose body shares the line of a nested interface of
+/// its name: the lines of both hold the class, and the nested interface
+/// owns it. (A field, constant or method on that line scopes the class to
+/// itself instead.)
+#[test]
+fn an_enum_constant_on_a_nested_interface_s_line_leaves_it_the_owner() {
+    assert_owned_type_stays_nested(
+        "package p;\n\npublic enum F {\n    built { }; interface built { class L { } }\n}\n",
+    );
+}
+
 const SCALA_VALUE_ELSEWHERE: &str = "package a
 
 object V {

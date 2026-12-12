@@ -1745,6 +1745,33 @@ pub fn java_field_moves_after_a_same_named_nested_class() -> Case {
     )
 }
 
+const JAVA_ENUM_BODY_CLASS: &str = "package p;\n\npublic enum F {\n    built {\n        class L { }\n    };\n    static class other { }\n}\n";
+const JAVA_ENUM_BODY_CLASS_BESIDE_NAMESAKE: &str = "package p;\n\npublic enum F {\n    built {\n        class L { }\n    };\n    static class built { }\n}\n";
+
+/// A class declared in an enum constant's body (`F.built.L`) under the
+/// unchanged readers of a nested type; a nested class of the constant's
+/// name appears in the enum, holding none of the class's lines. What owns
+/// the class is still the constant whose lines hold it.
+fn java_enum_constant_class_case(before: &'static str, after: &'static str) -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Java])
+        .file("src/p/G.java", JAVA_OWNED_BARE_USE)
+        .file("src/q/U.java", JAVA_SAMENAME_IMPORT_USE)
+        .file("src/s/Z.java", JAVA_OWNED_FOREIGN_USE)
+        .file("src/p/F.java", before)
+        .write("src/p/F.java", after)
+        .edge_throughout("method q::U::use", "instantiates", "class p::F::built::L")
+}
+
+/// The enum gains a nested class named like the constant.
+pub fn java_enum_constant_s_class_gains_a_same_named_nested_class() -> Case {
+    java_enum_constant_class_case(JAVA_ENUM_BODY_CLASS, JAVA_ENUM_BODY_CLASS_BESIDE_NAMESAKE)
+}
+
+/// The nested class is renamed away again.
+pub fn java_enum_constant_s_class_loses_a_same_named_nested_class() -> Case {
+    java_enum_constant_class_case(JAVA_ENUM_BODY_CLASS_BESIDE_NAMESAKE, JAVA_ENUM_BODY_CLASS)
+}
+
 /// Upstream #1802: a Scala `val`'s initializer call is the value's, and
 /// moves with it.
 pub fn scala_val_initializer_call_moves() -> Case {

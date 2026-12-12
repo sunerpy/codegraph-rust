@@ -1852,6 +1852,8 @@ matrix! {
     java_method_removed_before_a_same_named_nested_class,
     java_field_moves_before_a_same_named_nested_class,
     java_field_moves_after_a_same_named_nested_class,
+    java_enum_constant_s_class_gains_a_same_named_nested_class,
+    java_enum_constant_s_class_loses_a_same_named_nested_class,
     scala_val_initializer_call_moves,
     java_record_component_added_reaches_typed_caller,
     java_record_component_added_and_removed,
