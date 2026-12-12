@@ -1559,7 +1559,11 @@ prints `No circular imports found`.
 walk every cross-file edge kind except `contains`, calls and references
 included, report one list per loop their walk closes, and exit 0. `cycles`
 reads imports only and reports one group per knot. The viewer's map lists the
-same groups as `cycles`, among the files under the root it shows.
+same groups as `cycles` when it shows the whole repository. Under a narrower
+root it finds the groups again among the imports whose two files are both under
+that root, so a group that runs through a file outside the root keeps only the
+files that still import each other in a circle inside it, and can shrink, split
+or drop out.
 
 A loop through a barrel file is reported without the barrel. The index holds
 no edge from a file that re-exports (`export * from './a'`) to the module it

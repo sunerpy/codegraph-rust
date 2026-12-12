@@ -315,12 +315,16 @@ on the packages under it. A box's `label` writes such a chain of three or more
 folders `first/…/last` (`src/main/…/app/owner`); the `id`, the box's tooltip
 and the side panel keep the whole path, and every other label is the id.
 
-The Map's circular imports are the groups
+The Map's circular imports read `imports` edges alone, as
 [`codegraph cycles`](cli.md#codegraph-cycles--circular-imports-between-files)
-reports, read from `imports` edges alone, among the files under the chosen
-root. Two pages that link to each other are not a circular import, nor is an
-interface call that reaches a test's fake. A box's dependent counts still read
-every cross-file edge kind at or above the confidence floor.
+does. On the whole repository they are the groups `cycles` reports. Under a
+narrower root the Map finds the groups again among the imports whose two files
+are both under that root, so a group that runs through a file outside the root
+keeps only the files that still import each other in a circle inside it, and
+can shrink, split or drop out. Two pages that link to each other are not a
+circular import, nor is an interface call that reaches a test's fake. A box's
+dependent counts still read every cross-file edge kind at or above the
+confidence floor.
 
 The Dead code list leaves off a symbol carrying a decorator, including one
 imported from outside the index (`@HostListener`, `@Cron`), which leaves only
