@@ -18,13 +18,17 @@ use super::go::{is_embedding, method_key, type_kind};
 use super::stage::{View, node_order};
 
 /// The languages whose methods a call through an interface reaches
-/// (upstream `IFACE_OVERRIDE_LANGS`): not tsx or jsx.
-const LANGUAGES: [Language; 10] = [
+/// (upstream `IFACE_OVERRIDE_LANGS`). A `.tsx` or `.jsx` class is a
+/// TypeScript or JavaScript class, and its base or interface is often in a
+/// `.ts` file, or the other way round (#2828).
+const LANGUAGES: [Language; 12] = [
     Language::Java,
     Language::Kotlin,
     Language::CSharp,
     Language::TypeScript,
+    Language::Tsx,
     Language::JavaScript,
+    Language::Jsx,
     Language::Swift,
     Language::Scala,
     Language::Go,
