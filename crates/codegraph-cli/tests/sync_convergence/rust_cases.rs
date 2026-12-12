@@ -10889,3 +10889,179 @@ pub fn rust_path_below_a_lib_rs_root_placed_by_its_manifest_through_its_private_
         .edge_before("function go_k", "calls", "function w @lib/zz.rs")
         .no_edge_after("function go_k", "calls", "function w @lib/zz.rs")
 }
+
+/// A library root its manifest places at `lib/root.rs` trades `pub mod zz;`
+/// for an inline `pub mod zz { … }`, which shadows `lib/zz.rs`, the module
+/// of its own directory that `crate::zz::w()` in `lib/t/k.rs` reached.
+pub fn rust_path_below_a_custom_lib_root_converges_as_an_inline_module_shadowing_a_file_module_comes()
+-> Case {
+    Case::new(Change::AddCompetitor, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_CUSTOM_LIB_MANIFEST)
+        .file("lib/f.rs", "pub fn w() {}\n")
+        .file("lib/root.rs", "pub mod f;\npub mod t;\npub mod zz;\n")
+        .file("lib/t.rs", "pub mod k;\n")
+        .file("lib/t/k.rs", "pub fn go_k() {\n    crate::zz::w();\n}\n")
+        .file("lib/zz.rs", "pub fn w() {}\n")
+        .write(
+            "lib/root.rs",
+            "pub mod f;\npub mod t;\npub mod zz {\n    pub fn v() {}\n}\n",
+        )
+        .edge_before("function go_k", "calls", "function w @lib/zz.rs")
+        .no_edge_after("function go_k", "calls", "function w @lib/zz.rs")
+}
+
+/// And as it goes.
+pub fn rust_path_below_a_custom_lib_root_converges_as_an_inline_module_shadowing_a_file_module_goes()
+-> Case {
+    Case::new(Change::DeleteImportedModule, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_CUSTOM_LIB_MANIFEST)
+        .file("lib/f.rs", "pub fn w() {}\n")
+        .file(
+            "lib/root.rs",
+            "pub mod f;\npub mod t;\npub mod zz {\n    pub fn v() {}\n}\n",
+        )
+        .file("lib/t.rs", "pub mod k;\n")
+        .file("lib/t/k.rs", "pub fn go_k() {\n    crate::zz::w();\n}\n")
+        .file("lib/zz.rs", "pub fn w() {}\n")
+        .write("lib/root.rs", "pub mod f;\npub mod t;\npub mod zz;\n")
+        .no_edge_before("function go_k", "calls", "function w @lib/zz.rs")
+        .edge_after("function go_k", "calls", "function w @lib/zz.rs")
+}
+
+/// The library root its manifest places at `lib/root.rs` comes, declaring
+/// no module: a library holds the modules of its own directory by their
+/// files, so `crate::zz::w()` in `lib/t/k.rs` reaches `lib/zz.rs`.
+pub fn rust_path_below_a_custom_lib_root_converges_as_the_root_file_comes() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_CUSTOM_LIB_MANIFEST)
+        .file("lib/f.rs", "pub fn w() {}\n")
+        .file("lib/t.rs", "pub mod k;\n")
+        .file("lib/t/k.rs", "pub fn go_k() {\n    crate::zz::w();\n}\n")
+        .file("lib/zz.rs", "pub fn w() {}\n")
+        .write("lib/root.rs", "pub fn helper() {}\n")
+        .no_edge_before("function go_k", "calls", "function w @lib/zz.rs")
+        .edge_after("function go_k", "calls", "function w @lib/zz.rs")
+}
+
+/// And as it goes.
+pub fn rust_path_below_a_custom_lib_root_converges_as_the_root_file_goes() -> Case {
+    Case::new(Change::DeleteImportedModule, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_CUSTOM_LIB_MANIFEST)
+        .file("lib/f.rs", "pub fn w() {}\n")
+        .file("lib/root.rs", "pub fn helper() {}\n")
+        .file("lib/t.rs", "pub mod k;\n")
+        .file("lib/t/k.rs", "pub fn go_k() {\n    crate::zz::w();\n}\n")
+        .file("lib/zz.rs", "pub fn w() {}\n")
+        .remove("lib/root.rs")
+        .edge_before("function go_k", "calls", "function w @lib/zz.rs")
+        .no_edge_after("function go_k", "calls", "function w @lib/zz.rs")
+}
+
+/// `lib/t.rs`, below a library root its manifest places at `lib/root.rs`,
+/// gains the private `use crate as c;`, and its file module `lib/t/k.rs`
+/// calls `super::c::zz::w()`: through the root to `lib/zz.rs`.
+pub fn rust_path_below_a_custom_lib_root_through_a_use_binding_the_crate_converges_as_the_use_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_CUSTOM_LIB_MANIFEST)
+        .file("lib/f.rs", "pub fn w() {}\n")
+        .file("lib/root.rs", "pub mod f;\npub mod t;\npub mod zz;\n")
+        .file("lib/t.rs", "pub mod k;\n")
+        .file("lib/t/k.rs", "pub fn go_k() {\n    super::c::zz::w();\n}\n")
+        .file("lib/zz.rs", "pub fn w() {}\n")
+        .write("lib/t.rs", "pub mod k;\nuse crate as c;\n")
+        .no_edge_before("function go_k", "calls", "function w @lib/zz.rs")
+        .edge_after("function go_k", "calls", "function w @lib/zz.rs")
+}
+
+/// And as it goes.
+pub fn rust_path_below_a_custom_lib_root_through_a_use_binding_the_crate_converges_as_the_use_goes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_CUSTOM_LIB_MANIFEST)
+        .file("lib/f.rs", "pub fn w() {}\n")
+        .file("lib/root.rs", "pub mod f;\npub mod t;\npub mod zz;\n")
+        .file("lib/t.rs", "pub mod k;\nuse crate as c;\n")
+        .file("lib/t/k.rs", "pub fn go_k() {\n    super::c::zz::w();\n}\n")
+        .file("lib/zz.rs", "pub fn w() {}\n")
+        .write("lib/t.rs", "pub mod k;\n")
+        .edge_before("function go_k", "calls", "function w @lib/zz.rs")
+        .no_edge_after("function go_k", "calls", "function w @lib/zz.rs")
+}
+
+/// `tools/t.rs`, below a binary root its manifest places at `tools/x.rs`,
+/// gains the private `use crate as c;`, and its file module `tools/t/k.rs`
+/// calls `super::c::zz::w()`: through the root to `tools/zz.rs`.
+pub fn rust_path_below_a_custom_bin_root_through_a_use_binding_the_crate_converges_as_the_use_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_CUSTOM_BIN_MANIFEST)
+        .file("tools/f.rs", "pub fn w() {}\n")
+        .file("tools/t.rs", "pub mod k;\n")
+        .file(
+            "tools/t/k.rs",
+            "pub fn go_k() {\n    super::c::zz::w();\n}\n",
+        )
+        .file(
+            "tools/x.rs",
+            "pub mod f;\npub mod t;\npub mod zz;\nfn main() {}\n",
+        )
+        .file("tools/zz.rs", "pub fn w() {}\n")
+        .write("tools/t.rs", "pub mod k;\nuse crate as c;\n")
+        .no_edge_before("function go_k", "calls", "function w @tools/zz.rs")
+        .edge_after("function go_k", "calls", "function w @tools/zz.rs")
+}
+
+/// And as it goes.
+pub fn rust_path_below_a_custom_bin_root_through_a_use_binding_the_crate_converges_as_the_use_goes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_CUSTOM_BIN_MANIFEST)
+        .file("tools/f.rs", "pub fn w() {}\n")
+        .file("tools/t.rs", "pub mod k;\nuse crate as c;\n")
+        .file(
+            "tools/t/k.rs",
+            "pub fn go_k() {\n    super::c::zz::w();\n}\n",
+        )
+        .file(
+            "tools/x.rs",
+            "pub mod f;\npub mod t;\npub mod zz;\nfn main() {}\n",
+        )
+        .file("tools/zz.rs", "pub fn w() {}\n")
+        .write("tools/t.rs", "pub mod k;\n")
+        .edge_before("function go_k", "calls", "function w @tools/zz.rs")
+        .no_edge_after("function go_k", "calls", "function w @tools/zz.rs")
+}
+
+/// `lib/t.rs` gains `pub use crate::m as mm;`, where `m` is an inline
+/// module of a library root its manifest places at `lib/root.rs` that holds
+/// the private `use crate::zz as q;`; `m`'s file module `lib/m/c.rs`,
+/// inside `m`, calls `crate::t::mm::q::w()`.
+pub fn rust_path_inside_an_inline_module_of_a_custom_lib_root_through_its_private_use_converges_as_a_pub_use_binding_it_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_CUSTOM_LIB_MANIFEST)
+        .file("lib/f.rs", "pub fn w() {}\n")
+        .file("lib/m/c.rs", "pub fn go_c() {\n    crate::t::mm::q::w();\n}\n")
+        .file("lib/root.rs", "pub mod f;\npub mod t;\npub mod zz;\npub mod m {\n    use crate::zz as q;\n    pub mod c;\n}\n")
+        .file("lib/t.rs", "pub fn tf() {}\n")
+        .file("lib/zz.rs", "pub fn w() {}\n")
+        .write("lib/t.rs", "pub fn tf() {}\npub use crate::m as mm;\n")
+        .no_edge_before("function go_c", "calls", "function w @lib/zz.rs")
+        .edge_after("function go_c", "calls", "function w @lib/zz.rs")
+}
+
+/// And as it goes.
+pub fn rust_path_inside_an_inline_module_of_a_custom_lib_root_through_its_private_use_converges_as_a_pub_use_binding_it_goes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_CUSTOM_LIB_MANIFEST)
+        .file("lib/f.rs", "pub fn w() {}\n")
+        .file("lib/m/c.rs", "pub fn go_c() {\n    crate::t::mm::q::w();\n}\n")
+        .file("lib/root.rs", "pub mod f;\npub mod t;\npub mod zz;\npub mod m {\n    use crate::zz as q;\n    pub mod c;\n}\n")
+        .file("lib/t.rs", "pub fn tf() {}\npub use crate::m as mm;\n")
+        .file("lib/zz.rs", "pub fn w() {}\n")
+        .write("lib/t.rs", "pub fn tf() {}\n")
+        .edge_before("function go_c", "calls", "function w @lib/zz.rs")
+        .no_edge_after("function go_c", "calls", "function w @lib/zz.rs")
+}
