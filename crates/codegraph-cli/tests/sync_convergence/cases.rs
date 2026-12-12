@@ -8388,6 +8388,79 @@ pub fn javascript_middle_class_gains_the_method_a_super_call_names() -> Case {
         .no_edge_after("method Leaf::run", "calls", "method Base::run")
 }
 
+const JS_SUPER_BASE: &str = "export class Base {\n  run() {\n    return 1;\n  }\n}\n";
+const JS_SUPER_LEAF: &str = "import { Mid } from './mid';\nexport class Leaf extends Mid {\n  run() {\n    return super.run();\n  }\n}\n";
+
+/// A middle JavaScript class's import moves its parent to another module:
+/// an unchanged leaf's `super.run()` follows it there, as a fresh index has
+/// it (upstream #2497).
+pub fn javascript_middle_class_import_moves_a_super_call() -> Case {
+    Case::new(Change::EditHeritage, &[Language::JavaScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/base-a.js", JS_SUPER_BASE)
+        .file("src/base-b.js", JS_SUPER_BASE)
+        .file(
+            "src/mid.js",
+            "import { Base } from './base-a';\nexport class Mid extends Base {}\n",
+        )
+        .file("src/leaf.js", JS_SUPER_LEAF)
+        .write(
+            "src/mid.js",
+            "import { Base } from './base-b';\nexport class Mid extends Base {}\n",
+        )
+        .edge_before(
+            "method Leaf::run",
+            "calls",
+            "method Base::run @src/base-a.js",
+        )
+        .edge_after(
+            "method Leaf::run",
+            "calls",
+            "method Base::run @src/base-b.js",
+        )
+}
+
+/// A middle JavaScript class's parent is renamed in its file, so the
+/// middle class extends nothing the project declares: an unchanged leaf's
+/// `super.run()` links nothing, as a fresh index has it (upstream #2497).
+pub fn javascript_middle_class_loses_its_parent_drops_a_super_call() -> Case {
+    Case::new(Change::EditHeritage, &[Language::JavaScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/base.js", JS_SUPER_BASE)
+        .file(
+            "src/mid.js",
+            "import { Base } from './base';\nexport class Mid extends Base {}\n",
+        )
+        .file("src/leaf.js", JS_SUPER_LEAF)
+        .write(
+            "src/mid.js",
+            "import { Base } from './base';\nexport class Mid extends HTMLElement {}\n",
+        )
+        .edge_before("method Leaf::run", "calls", "method Base::run")
+        .no_edge_after("method Leaf::run", "calls", "method Base::run")
+}
+
+/// The method an unchanged leaf's `super.run()` reached two classes up
+/// becomes static in its file, which neither the leaf nor its own parent's
+/// file is: the instance call links nothing, as a fresh index has it
+/// (upstream #2497, #2761).
+pub fn javascript_grandparent_method_becomes_static_drops_a_super_call() -> Case {
+    Case::new(Change::BodyEdit, &[Language::JavaScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/base.js", JS_SUPER_BASE)
+        .file(
+            "src/mid.js",
+            "import { Base } from './base';\nexport class Mid extends Base {}\n",
+        )
+        .file("src/leaf.js", JS_SUPER_LEAF)
+        .write(
+            "src/base.js",
+            "export class Base {\n  static run() {\n    return 1;\n  }\n}\n",
+        )
+        .edge_before("method Leaf::run", "calls", "method Base::run")
+        .no_edge_after("method Leaf::run", "calls", "method Base::run")
+}
+
 /// A TypeScript class expression renamed in its own file: the class, its
 /// `extends` and its member's `super` call follow the new name, and an
 /// unchanged file's `new` of the new name still reaches nothing, as a
