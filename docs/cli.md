@@ -2631,7 +2631,7 @@ finish one that was interrupted. A read command such as `search` or `explore`
 refuses an outdated index and names the upgrade:
 
 ```text
-Error: CodeGraph index in /path/to/project is outdated (built with extraction version 23); run `codegraph sync /path/to/project` to rebuild it with this version
+Error: CodeGraph index in /path/to/project is outdated (built with extraction version <n>); run `codegraph sync /path/to/project` to rebuild it with this version
 ```
 
 An MCP tool call refused for an outdated index, as when a session without a

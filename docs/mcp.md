@@ -892,8 +892,8 @@ engine that built the index and the one answering, as upstream does since
 737ee961:
 
 ```text
-**Index built with:** CodeGraph v0.57.1 (extraction 24)
-**Running CodeGraph:** v0.57.1 (extraction 24)
+**Index built with:** CodeGraph v<version> (extraction <n>)
+**Running CodeGraph:** v<version> (extraction <n>)
 **Re-index recommended:** no
 ```
 
