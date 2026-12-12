@@ -8308,6 +8308,137 @@ pub fn typescript_abstract_method_added() -> Case {
         .edge_after("method Api::send", "calls", "method Impl::send")
 }
 
+/// A JavaScript base gains a static namesake of its instance method in its
+/// own file: each pairs with the unchanged subclass's method of its own
+/// kind, as a fresh index has them (upstream #2761).
+pub fn javascript_base_gains_a_static_namesake() -> Case {
+    Case::new(Change::BodyEdit, &[Language::JavaScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/base.js", "export class Base {\n  run() {}\n}\n")
+        .file(
+            "src/derived.js",
+            "import { Base } from './base';\nexport class Derived extends Base {\n  static run() {}\n  run() {}\n}\n",
+        )
+        .write(
+            "src/base.js",
+            "export class Base {\n  run() {}\n  static run() {}\n}\n",
+        )
+        .edge_before(
+            "method Base::run @src/base.js:2",
+            "calls",
+            "method Derived::run @src/derived.js:4",
+        )
+        .no_edge_before(
+            "method Base::run @src/base.js:2",
+            "calls",
+            "method Derived::run @src/derived.js:3",
+        )
+        .edge_after(
+            "method Base::run @src/base.js:3",
+            "calls",
+            "method Derived::run @src/derived.js:3",
+        )
+        .no_edge_after(
+            "method Base::run @src/base.js:3",
+            "calls",
+            "method Derived::run @src/derived.js:4",
+        )
+}
+
+/// A JavaScript base's method becomes static in its own file: the unchanged
+/// subclass's instance override leaves it, and the subclass's static
+/// `super.make()` reaches it, as a fresh index has them (upstream #2761,
+/// #2497).
+pub fn javascript_member_becomes_static() -> Case {
+    Case::new(Change::BodyEdit, &[Language::JavaScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/base.js", "export class Base {\n  make() {}\n}\n")
+        .file(
+            "src/derived.js",
+            "import { Base } from './base';\nexport class Derived extends Base {\n  make() {}\n  static build() {\n    return super.make();\n  }\n}\n",
+        )
+        .write("src/base.js", "export class Base {\n  static make() {}\n}\n")
+        .edge_before("method Base::make", "calls", "method Derived::make")
+        .no_edge_before("method Derived::build", "calls", "method Base::make")
+        .no_edge_after("method Base::make", "calls", "method Derived::make")
+        .edge_after("method Derived::build", "calls", "method Base::make")
+}
+
+/// A middle JavaScript class gains an override of what an unchanged leaf's
+/// `super.run()` reached in the base: the call moves to the nearer
+/// ancestor, as a fresh index has it (upstream #2497).
+pub fn javascript_middle_class_gains_the_method_a_super_call_names() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::JavaScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/base.js", "export class Base {\n  run() {\n    return 1;\n  }\n}\n")
+        .file(
+            "src/mid.js",
+            "import { Base } from './base';\nexport class Mid extends Base {}\n",
+        )
+        .file(
+            "src/leaf.js",
+            "import { Mid } from './mid';\nexport class Leaf extends Mid {\n  run() {\n    return super.run();\n  }\n}\n",
+        )
+        .write(
+            "src/mid.js",
+            "import { Base } from './base';\nexport class Mid extends Base {\n  run() {\n    return 2;\n  }\n}\n",
+        )
+        .edge_before("method Leaf::run", "calls", "method Base::run")
+        .edge_after("method Leaf::run", "calls", "method Mid::run")
+        .no_edge_after("method Leaf::run", "calls", "method Base::run")
+}
+
+/// A TypeScript class expression renamed in its own file: the class, its
+/// `extends` and its member's `super` call follow the new name, and an
+/// unchanged file's `new` of the new name still reaches nothing, as a
+/// fresh index has them (upstream #2499).
+pub fn typescript_class_expression_renamed() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file(
+            "src/base.ts",
+            "export class Base {\n  run(): number {\n    return 1;\n  }\n}\n",
+        )
+        .file(
+            "src/panel.ts",
+            "import { Base } from './base';\nexport const Panel = class PanelImpl extends Base {\n  go(): number {\n    return super.run();\n  }\n};\n",
+        )
+        .file(
+            "src/use.ts",
+            "export function make(): unknown {\n  return new PanelView();\n}\n",
+        )
+        .write(
+            "src/panel.ts",
+            "import { Base } from './base';\nexport const Panel = class PanelView extends Base {\n  go(): number {\n    return super.run();\n  }\n};\n",
+        )
+        .edge_before("class Panel::PanelImpl", "extends", "class Base")
+        .edge_before("method Panel::PanelImpl::go", "calls", "method Base::run")
+        .edge_after("class Panel::PanelView", "extends", "class Base")
+        .edge_after("method Panel::PanelView::go", "calls", "method Base::run")
+        .no_edge_after("function make", "instantiates", "class Panel::PanelView")
+}
+
+/// A `.tsx` base gains a method an unchanged `.ts` subclass overrides: the
+/// override edge appears, as a fresh index has it (upstream #2828).
+pub fn tsx_base_method_added() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Tsx, Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file(
+            "src/BaseEmail.tsx",
+            "export class BaseEmail {\n  subject() {\n    return \"\";\n  }\n  render() {\n    return <p />;\n  }\n}\n",
+        )
+        .file(
+            "src/WelcomeEmail.ts",
+            "import { BaseEmail } from './BaseEmail';\nexport class WelcomeEmail extends BaseEmail {\n  subject() {\n    return \"Welcome\";\n  }\n  preview() {\n    return \"Hi\";\n  }\n}\n",
+        )
+        .write(
+            "src/BaseEmail.tsx",
+            "export class BaseEmail {\n  subject() {\n    return \"\";\n  }\n  preview() {\n    return \"\";\n  }\n  render() {\n    return <p />;\n  }\n}\n",
+        )
+        .edge_before("method BaseEmail::subject", "calls", "method WelcomeEmail::subject")
+        .edge_after("method BaseEmail::preview", "calls", "method WelcomeEmail::preview")
+}
+
 // A middle type's head reads the same, but its import binds the supertype it
 // names to another module: the edge moves, and a typed call in an unchanged
 // file that climbs it moves with it.

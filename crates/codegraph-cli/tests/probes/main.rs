@@ -19,6 +19,7 @@ mod scan_scope;
 mod self_loops;
 mod sfc_elements;
 mod support;
+mod ts_dispatch;
 mod ts_hierarchy;
 
 use support::{Project, assert_edge, assert_no_edge, assert_unresolved};
