@@ -15,8 +15,10 @@
 //! from a file that stays inside the project through its links, is within the
 //! project's `indexing.max_file_size`, and keeps the size and mtime it was
 //! indexed with, or else its content hash ([`fresh_source`]); any other file
-//! is judged by its path and qualified name, never from bytes the index does
-//! not hold.
+//! is judged by its path and qualified name. When the project's configuration
+//! cannot be loaded, the limit falls back to the default, as the line-drift
+//! check's does, so a file the index holds only as a size stamp under a lower
+//! configured limit can then be read.
 
 use std::cell::OnceCell;
 use std::collections::HashMap;
