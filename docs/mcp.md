@@ -743,7 +743,11 @@ names each callee at its declaration line; its `Called by ←` names each caller
 once, at the lines its calls sit on, at most three then `+N more`
 (`busy (src/busy.ts:4, 5, 6, +27 more)`), and a symbol that calls itself once,
 under `Called by ←` only (`factorial (src/math.ts:2, calls itself)`). A caller
-whose edges carry no line reads at its declaration.
+whose edges carry no line reads at its declaration. The file view of a test file
+says so after the path in its header
+(`**src/app.test.ts** · test file — …`), by the predicate
+`codegraph files --json` reports as `isTest`
+([`cli.md`](cli.md#codegraph-files--list-indexed-files)).
 
 **A name with several definitions.** `codegraph_node` on a name that more than
 one definition has (overloads, or same-named methods of different types)
@@ -936,6 +940,17 @@ Each line is absent when it would name no file.
 **`codegraph_export`** dumps the complete graph as NetworkX node-link JSON.
 Useful for external visualization tools, custom analysis scripts, or feeding an
 LLM a high-level structural summary of the entire codebase.
+
+**`codegraph_files`** lists in the `format` asked for: `tree` (the default),
+`flat`, `grouped` (by language) or `package`, which groups the files by the
+nearest `package.json` or `composer.json` above each one that names a package,
+read from disk when asked, exactly as
+[`codegraph files --format package`](cli.md#files-by-package) reads them. Its
+headings follow `grouped`: `## Files by Package (3 files, 2 packages)`, then
+`### @acme/api in apps/api (1 file)` for each package and
+`### no owning package (1 file)` last. A `format` it does not know, a value that
+is not a string included, is an `isError` result naming the formats:
+`Error: Unknown format "bogus": use one of tree, flat, grouped, package.`
 
 ---
 

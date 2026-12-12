@@ -378,6 +378,27 @@ below remain immutable historical evidence.
 
 ## Sync log
 
+### 2026-12-12 — `17d5426d` (#3090) and `b6ea6179` PORTED: `codegraph files` lists files by the package that owns them, and `files --json` marks test files
+
+The v1.6.4 audit recorded `17d5426d` (row 144) and `b6ea6179` (row 167) as
+`PORT` for C-late, in
+[`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md). This change ports
+both. The audit rows stay as recorded. It is on the branch and unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `17d5426d` files by package | **PORT** | `owningPackageLookup`, `groupFilesByPackage`, `packageListingTitle` and `packageGroupTitle` (`src/graph/owning-package.ts` @ `461a5d87`), the `package` case of `codegraph files` (`src/bin/codegraph.ts`) and `formatFilesByPackage` (`src/mcp/tools.ts`); `__tests__/owning-package.test.ts` | `PackageLookup`, `group_title` and `listing_title` (`crates/codegraph-graph/src/owning_package.rs`), which `print_files_by_package` (`crates/codegraph-cli/src/main.rs`) and `format_files_by_package` (`crates/codegraph-mcp/src/engine.rs`) render | `files --format package` and `codegraph_files` `format: "package"` group files by the nearest `package.json` or `composer.json` above them that names a package, read from disk inside the project within `max_file_size`, the unowned files last ([`cli.md`](../cli.md#files-by-package), [`mcp.md`](../mcp.md#tool-usage-notes)); `--json` still ignores `--format`; an unknown `codegraph_files` format is now an error naming the formats, where it was the tree; the other formats unchanged; no graph or schema change; MCP goldens unchanged (`codegraph_files` is not in the default tool list) | `files_format_package_*` and `files_json_is_the_same_with_or_without_format_package` (`crates/codegraph-cli/tests/files.rs`), `files_format_package_*` and `files_with_an_unknown_format_is_an_error_naming_the_formats` (`crates/codegraph-mcp/tests/golden_mcp.rs`), `files_format_offers_package` (`schemas::tests`), `owning_package::tests` |
+| `b6ea6179` files test marks | **PORT** | the `--tests` and `--no-tests` options and the `isTest` row field of `codegraph files` (`src/bin/codegraph.ts` @ `461a5d87`) and the file view's `testLabel` (`src/mcp/tools.ts`); `__tests__/cli-files-test-classification.test.ts` | `FileOutput` and `cmd_files` (`crates/codegraph-cli/src/main.rs`), `handle_file_view` (`crates/codegraph-mcp/src/engine.rs`), all by `codegraph_core::file_class::is_test_path` | `files --json` rows gain `isTest`, the other fields unchanged; `--tests` and `--no-tests` filter before every output format; the file view of `codegraph node` and `codegraph_node` says `· test file` in a test file's header ([`cli.md`](../cli.md#codegraph-files--list-indexed-files), [`mcp.md`](../mcp.md#tool-usage-notes)); `affected` keeps its own predicate until C-late's `affected` change; no graph or schema change; MCP goldens unchanged | `files_json_marks_test_files_and_the_tests_flags_filter_by_the_mark`, `files_tests_flags_filter_every_output_format`, `files_says_so_when_the_tests_filter_leaves_no_files` and `node_marks_a_test_file_in_its_header` (`files.rs`), `node_file_view_marks_a_test_file_in_its_header` (`golden_mcp.rs`) |
+
+The manifest reads keep project containment as colby's do: a manifest's path is
+checked lexically, then its real path must lie under the project's canonical
+root, so a manifest reached through a link out of the project is not read, the
+case colby's `validatePathWithinRoot` refuses too. Differences remain in
+wording only: the `codegraph_files` package listing is headed with `##` and
+`###`, as Rust's `grouped` listing is, where colby's v1.6.4 bolds its headings,
+and a package name or folder holding a control character is written escaped,
+as every stored name is.
+
 ### 2026-12-12 — `7889da66` (#3096) PORTED and `737ee961` PARTIAL: status counts the files of each language that yielded symbols, `status --strict` fails an index that is not complete, and `codegraph_status` names the engine that built the index
 
 The v1.6.4 audit recorded `7889da66` (row 147) as `PORT` and `737ee961` (row
