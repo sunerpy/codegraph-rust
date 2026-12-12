@@ -1814,9 +1814,6 @@ mod tests {
         assert!(!is_read_failure_row(&named_like_one), "{named_like_one:?}");
     }
 
-    /// The row of a file the index could not read is a read error in every
-    /// language, file-level-only ones too, and a parse error of a file named
-    /// the way that error starts stays a parse error.
     #[test]
     fn every_language_but_the_file_level_ones_xml_and_unknown_yields_symbols() {
         let silent = [
@@ -1838,6 +1835,9 @@ mod tests {
         }
     }
 
+    /// The row of a file the index could not read is a read error in every
+    /// language, file-level-only ones too, and a parse error of a file named
+    /// the way that error starts stays a parse error.
     #[test]
     fn missing_symbols_tells_a_read_failure_in_any_language() {
         use codegraph_core::source_file::{UNREADABLE_MODIFIED_AT, UNREADABLE_SIZE};
