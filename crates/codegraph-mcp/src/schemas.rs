@@ -230,6 +230,29 @@ mod tests {
         }
     }
 
+    /// `codegraph_files` offers the by-package listing (upstream #3090).
+    #[test]
+    fn files_format_offers_package() {
+        let tools = tool_definitions();
+        let format = &tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "codegraph_files")
+            .expect("files tool exists")["inputSchema"]["properties"]["format"];
+        assert_eq!(
+            format["enum"],
+            serde_json::json!(["tree", "flat", "grouped", "package"]),
+            "{format}"
+        );
+        assert!(
+            format["description"]
+                .as_str()
+                .is_some_and(|text| text.contains("\"package\"")),
+            "{format}"
+        );
+    }
+
     #[test]
     fn trace_and_context_tools_do_not_exist() {
         let tools = tool_definitions();

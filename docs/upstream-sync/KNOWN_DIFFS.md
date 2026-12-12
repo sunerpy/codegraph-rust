@@ -176,7 +176,9 @@ shared tools render byte-identically on the mini golden EXCEPT the following
 text-formatting / relevance-ordering differences. Six of the eight shared tools (`codegraph_search`, `codegraph_callers`,
 `codegraph_callees`, `codegraph_impact`, `codegraph_node` symbol+file modes,
 `codegraph_files` tree/flat/grouped) are byte-identical; the diffs below are
-confined to `codegraph_explore` and `codegraph_status`.
+confined to `codegraph_explore` and `codegraph_status`, apart from the
+`files` entries below (`codegraph_files`, the file view of `codegraph_node` and
+CLI `files --json`) in cases the mini golden does not hold.
 
 - **`codegraph_explore` follows colby's gather, ranking, Flow spine and
   skeletons, with these differences of mechanism.** The port gathers the
@@ -377,6 +379,30 @@ confined to `codegraph_explore` and `codegraph_status`.
     members. The port prices members on their rendered windows (#2062) and has
     no window after the shrink, so porting the rule needs that mechanism too,
     and the fragment rule above with it.
+- **The test-file marks of `files` and of the file view read no unit-test
+  folder as tests (`b6ea6179`).** The `isTest` of CLI `files --json`, its
+  `--tests` and `--no-tests` filters and the `· test file` in the header of the
+  file view of `codegraph node` and `codegraph_node` read the port's
+  `is_test_path` (`crates/codegraph-core/src/file_class.rs`), where colby's read
+  `isTestPath`. As under `codegraph_explore` above, the port has no rule for
+  colby's unit-test folders (#2484): a file under `unittests/` or under a folder
+  named `<name>_unittest/`, `<name>-unittest/`, `<name>_unittests/` or
+  `<name>-unittests/`, whose own name does not read as a test, is no test file
+  to the port and one to colby
+  ([CLI reference](../cli.md#codegraph-files--list-indexed-files)).
+- **`codegraph_files` refuses a format it does not know (`17d5426d`).** An
+  absent, `null` or empty `format` is the tree to both. Any other value that is
+  not one of the four format names, a number or a boolean included, is an
+  `isError` result naming the formats in the port (`handle_files`,
+  `crates/codegraph-mcp/src/engine.rs`), where colby's format switch falls back
+  to the tree for it ([MCP reference](../mcp.md#tool-usage-notes)).
+- **CLI `files --json` prints `[]` when the filters leave no file.** colby
+  prints `ℹ No files found matching the criteria.` before it reaches its JSON
+  branch (`src/bin/codegraph.ts` @ `461a5d87`), so its `--json` output is then
+  not JSON. The port's `[]` predates the `--tests` and `--no-tests` filters
+  (`b6ea6179`), which make the case easy to reach; the text formats print the
+  same line as colby
+  ([CLI reference](../cli.md#codegraph-files--list-indexed-files)).
 - **`codegraph_status` Database size MB can differ by rounding.** colby reports
   `fs.statSync(dbPath).size` (`reference/colby/src/db/index.ts:177-180`); the
   port reports the same on-disk file size. The byte count drifts only because

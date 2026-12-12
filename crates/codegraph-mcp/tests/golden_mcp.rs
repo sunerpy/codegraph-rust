@@ -2626,3 +2626,171 @@ fn a_multi_definition_node_answer_that_fits_every_cap_reads_as_before() {
         "**3 definitions named \"num\"**\n\nRe-query with `includeCode: true` to get every body in one call — no need to pick one first.\n\n- `num` (function) — a/x.ts:1\n- `num` (function) — b/y.py:1\n- `num` (function) — c/z.ts:1"
     );
 }
+
+/// The result of one `codegraph_files` call on `project`.
+fn files_result(project: &Path, mut arguments: Value) -> Value {
+    arguments["projectPath"] = json!("/placeholder");
+    let response = roundtrip(
+        project,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": { "name": "codegraph_files", "arguments": arguments }
+        }),
+    );
+    response["result"].clone()
+}
+
+/// A monorepo indexed from its sources, with its manifests written beside
+/// them: two members that name a package, a folder none names, and a root
+/// `package.json` that names nothing (upstream `owning-package.test.ts`).
+fn index_monorepo_fixture() -> TestProject {
+    let project = index_fixture(&[
+        (
+            "apps/api/src/handler.ts",
+            "export function handler() { return 1; }\n",
+        ),
+        (
+            "apps/web/src/view.ts",
+            "export function view() { return 2; }\n",
+        ),
+        ("scripts/tool.ts", "export function tool() { return 3; }\n"),
+    ]);
+    for (rel, manifest) in [
+        ("package.json", "{\"private\":true}"),
+        ("apps/api/package.json", "{\"name\":\"@acme/api\"}"),
+        ("apps/web/package.json", "{\"name\":\"@acme/web\"}"),
+    ] {
+        fs::write(project.path().join(rel), manifest).unwrap();
+    }
+    project
+}
+
+#[test]
+fn files_format_package_sections_the_files_by_package_the_unowned_last() {
+    let project = index_monorepo_fixture();
+    let result = files_result(
+        project.path(),
+        json!({ "format": "package", "includeMetadata": false }),
+    );
+    assert_ne!(result["isError"], json!(true), "{result}");
+    assert_eq!(
+        result["content"][0]["text"],
+        json!(
+            [
+                "## Files by Package (3 files, 2 packages)",
+                "",
+                "### @acme/api in apps/api (1 file)",
+                "- apps/api/src/handler.ts",
+                "",
+                "### @acme/web in apps/web (1 file)",
+                "- apps/web/src/view.ts",
+                "",
+                "### no owning package (1 file)",
+                "- scripts/tool.ts",
+                "",
+            ]
+            .join("\n")
+        ),
+        "{result}"
+    );
+}
+
+#[test]
+fn files_format_package_shows_metadata_and_finds_the_manifest_above_a_path_filter() {
+    let project = index_monorepo_fixture();
+    let result = files_result(
+        project.path(),
+        json!({ "format": "package", "path": "apps/api/src" }),
+    );
+    let text = result["content"][0]["text"].as_str().unwrap_or_default();
+    assert!(
+        text.starts_with(
+            "## Files by Package (1 file, 1 package)\n\n### @acme/api in apps/api (1 file)\n- apps/api/src/handler.ts (typescript, "
+        ),
+        "{result}"
+    );
+    assert!(!text.contains("no owning package"), "{result}");
+}
+
+#[test]
+fn files_with_an_unknown_format_is_an_error_naming_the_formats() {
+    let project = index_monorepo_fixture();
+    let result = files_result(project.path(), json!({ "format": "bogus" }));
+    assert_eq!(result["isError"], json!(true), "{result}");
+    let text = result["content"][0]["text"].as_str().unwrap_or_default();
+    assert!(
+        text.contains("\"bogus\"") && text.contains("tree, flat, grouped, package"),
+        "{result}"
+    );
+}
+
+/// An empty format, like an absent or null one, asks for the tree, as colby's
+/// `args.format || 'tree'` does.
+#[test]
+fn files_with_an_empty_or_null_format_lists_the_tree() {
+    let project = index_monorepo_fixture();
+    let tree = files_result(project.path(), json!({ "includeMetadata": false }));
+    assert_ne!(tree["isError"], json!(true), "{tree}");
+    assert!(
+        tree["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("## Project Structure (3 files)"),
+        "{tree}"
+    );
+    for format in [Value::Null, json!("")] {
+        let result = files_result(
+            project.path(),
+            json!({ "format": format, "includeMetadata": false }),
+        );
+        assert_ne!(result["isError"], json!(true), "format {format}: {result}");
+        assert_eq!(result["content"], tree["content"], "format {format}");
+    }
+}
+
+#[test]
+fn files_with_a_format_that_is_no_known_name_is_an_error() {
+    let project = index_monorepo_fixture();
+    for format in [json!(7), json!(false), json!("bogus")] {
+        let result = files_result(project.path(), json!({ "format": format }));
+        assert_eq!(result["isError"], json!(true), "format {format}: {result}");
+        assert_eq!(
+            result["content"][0]["text"],
+            json!(format!(
+                "Error: Unknown format {format}: use one of tree, flat, grouped, package."
+            )),
+            "format {format}"
+        );
+    }
+}
+
+#[test]
+fn node_file_view_marks_a_test_file_in_its_header() {
+    let project = index_fixture(&[
+        ("src/app.ts", "export function app() { return 1; }\n"),
+        (
+            "src/app.test.ts",
+            "import { app } from \"./app\";\napp();\n",
+        ),
+    ]);
+    for symbols_only in [true, false] {
+        let test = node_text(
+            project.path(),
+            json!({ "file": "src/app.test.ts", "symbolsOnly": symbols_only }),
+        );
+        assert!(
+            test.starts_with("**src/app.test.ts** · test file — "),
+            "symbolsOnly {symbols_only}:\n{test}"
+        );
+        let source = node_text(
+            project.path(),
+            json!({ "file": "src/app.ts", "symbolsOnly": symbols_only }),
+        );
+        assert!(
+            source.starts_with("**src/app.ts** — ") && !source.contains("test file"),
+            "symbolsOnly {symbols_only}:\n{source}"
+        );
+    }
+}

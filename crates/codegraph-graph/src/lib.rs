@@ -9,6 +9,7 @@ pub mod graph;
 pub mod hierarchy;
 pub mod index_health;
 pub mod named_symbol_flow;
+pub mod owning_package;
 pub mod query;
 pub mod relevance;
 pub mod segment_match;

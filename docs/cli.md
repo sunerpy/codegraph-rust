@@ -30,7 +30,7 @@
 | `sync`            | Incremental sync: re-index only changed files, drop deleted ones, re-resolve                                                  | `[path]`, `-q/--quiet`                                                                                                                     |
 | `status`          | Print index stats (files/nodes/edges/DB size/journal, files with symbols per language)                                        | `[path]`, `-j/--json`, `--strict`                                                                                                          |
 | `search`          | FTS5 + multi-signal scored symbol search                                                                                      | `<search>`, `-p`, `-l/--limit`, `-k/--kind`, `-j/--json`, `--strict`                                                                       |
-| `files`           | List indexed files (tree/flat/grouped)                                                                                        | `-p`, `--filter <DIR>`, `--language <LANG>`, `--pattern`, `--format`, `--max-depth`, `-j`                                                  |
+| `files`           | List indexed files (tree/flat/grouped/package)                                                                                | `-p`, `--filter <DIR>`, `--language <LANG>`, `--pattern`, `--tests`, `--no-tests`, `--format`, `--max-depth`, `-j`                         |
 | `serve`           | Start the server; `--mcp` enters MCP stdio mode                                                                               | `-p`, `--mcp`, `--no-watch`                                                                                                                |
 | `unlock`          | Clear a daemon record no daemon owns (keeps one a daemon may own)                                                             | `[path]`                                                                                                                                   |
 | `callers`         | Who calls a symbol (along calls/references/imports)                                                                           | `<symbol>`, `-p`, `-l`, `-j`, `--strict`, `--file <FILE>`                                                                                  |
@@ -876,13 +876,16 @@ it differs from upstream's command, its entry points above all, is listed in
 
 ## `codegraph files` — list indexed files
 
-Lists the files in the index (tree/flat/grouped). Two independent filters:
+Lists the files in the index (tree/flat/grouped/package). The filters are
+independent and apply before any output format:
 
 ```bash
 codegraph files -p .                            # all indexed files (tree)
 codegraph files -p . --filter src/components     # only files UNDER this directory
 codegraph files -p . --language gdscript         # only files of this language
 codegraph files -p . --filter src --language go  # combine: Go files under src/
+codegraph files -p . --no-tests                 # leave test files out
+codegraph files -p . --format package           # by the package that owns each file
 ```
 
 - **`--filter <DIR>`** — a **path-prefix** filter: keeps only files whose
@@ -894,6 +897,14 @@ codegraph files -p . --filter src --language go  # combine: Go files under src/
   `godot_resource`, `godot_project`, `python`, `rust`). The match is an exact,
   case-sensitive comparison; a `<LANG>` no file uses yields an empty result with
   no error and no hint.
+- **`--tests` / `--no-tests`** — keep only the test files, or leave them out.
+  A test file is one `files --json` marks `isTest` (below). Given both, the
+  last one counts.
+- **`--format package`** — groups the files by the package that owns them; see
+  [Files by package](#files-by-package).
+
+When the filters leave no file, the text formats print
+`No files found matching the criteria.` and `--json` prints `[]`.
 
 **Symbol count semantics.** The per-file "symbols" count shown by `files` is the
 **live count of graph nodes for that file** (`COUNT(*)` over the `nodes` table),
@@ -905,12 +916,62 @@ read `0` while the graph actually holds those nodes. `files` recomputes the
 displayed count from the `nodes` table for display only — it never rewrites the
 stored `files.node_count` column, so the golden output is unaffected.
 
-`files --json` lists each file's `path`, `language`, `nodeCount`, `size` and
-`errors`: the errors extraction recorded for it, such as a parse that produced no
-symbols or a file over `max_file_size` (an empty array when it parsed cleanly).
-A file the index could not read has `size` `-1` and the one error
+`files --json` lists each file's `path`, `isTest`, `language`, `nodeCount`,
+`size` and `errors`: the errors extraction recorded for it, such as a parse that
+produced no symbols or a file over `max_file_size` (an empty array when it parsed
+cleanly). A file the index could not read has `size` `-1` and the one error
 `read failed: <kind>`
 ([source files the index cannot read](#source-files-the-index-cannot-read)).
+`--json` ignores `--format`.
+
+`isTest` is `true` for a file named as a test (`test_foo.py`, `foo_test.go`,
+`foo.spec.ts`, `foo_unittest.cc`, `FooTest.kt`, `BarTests.swift`) or under a test
+or test-support folder: `test/`, `tests/`, `spec/`, `specs/` and `e2e/` at any
+depth; `__tests__/`, `testlib/` and `testing/` below another folder (a file
+directly under a top-level `__tests__/` or `testing/` is not marked, as
+upstream); and test-support folders such as `testdata/`, `fakes/`, `mocks/`,
+`__mocks__/` or a `*-test` module. A unit-test folder, `unittests/` or one named `<name>_unittest/`,
+`<name>-unittest/`, `<name>_unittests/` or `<name>-unittests/`, does not by
+itself make a file a test file: upstream's rule for those folders (#2484) is not
+ported yet. A file in one whose own name reads as a test, such as
+`unittests/foo_unittest.cc`, still is. `codegraph node <file>` says
+`· test file` after the path in the header of a test file.
+
+### Files by package
+
+`--format package` groups the files by the nearest `package.json` or
+`composer.json` above each one that names a package, so a monorepo splits into
+its workspace members with no configuration:
+
+```text
+Files by Package (3 files, 2 packages):
+
+@acme/web in packages/web (1 file):
+  packages/web/src/app.ts (typescript, 2 symbols)
+
+acme/api in packages/api (1 file):
+  packages/api/src/Api.php (php, 2 symbols)
+
+no owning package (1 file):
+  tools/x.lua (lua, 2 symbols)
+```
+
+- A manifest names a package when its `name` is a non-blank string; the name is
+  shown trimmed. A folder holding both manifests is settled by `package.json`.
+  A manifest that names nothing (`{"type":"module"}`, a private root) does not
+  stop the walk up to the project root. `Cargo.toml` and `pyproject.toml` are
+  not read.
+- Manifests are not indexed: each listing reads them from disk, so a renamed
+  package shows without a re-index. A manifest is read only when its real path
+  is inside the project, it is a regular file and it is no larger than
+  `max_file_size`; a byte-order mark is ignored. A manifest that fails any of
+  these, or is not JSON, names nothing, so a manifest reached through a link out
+  of the project is never read.
+- Packages are ordered by name, then by folder when two share a name, and the
+  files of each by path. The files no manifest claims come last, under
+  `no owning package`. The project root's own package reads `<name> (n files)`.
+- `--filter` and the other filters apply first; a file left by `--filter`
+  still finds its manifest above the filtered folder.
 
 ---
 

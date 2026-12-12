@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use codegraph_core::config::Config;
 use codegraph_core::deprioritize::DeprioritizeMatcher;
 use codegraph_core::display::{escape_name, node_name, node_qualified_name, path_readings};
-use codegraph_core::file_class::{is_generated_file, is_test_file};
+use codegraph_core::file_class::{is_generated_file, is_test_file, is_test_path};
 use codegraph_core::types::{Edge, EdgeKind, FileRecord, Language, Node, NodeKind};
 use codegraph_graph::branch_guards::{guard_label, guards_at, supports_branch_guards};
 use codegraph_graph::graph::{
@@ -27,6 +27,7 @@ use codegraph_graph::index_health::{FilesMissingSymbols, IndexBuild, LanguageCov
 use codegraph_graph::named_symbol_flow::{
     FlowStep, NamedSymbolFlow, NamedSymbolFlowOptions, flow_tokens, resolve_named_symbol_flow_in,
 };
+use codegraph_graph::owning_package::{PackageLookup, group_title, listing_title};
 use codegraph_graph::query::scoring::normalize_name_token;
 use codegraph_graph::query::{
     ParsedQuery, SearchOptions, filter_word_spans, parse_query, search_nodes, search_parsed_nodes,
@@ -182,6 +183,10 @@ const SECTION_GAP_TAIL_CHARS: usize = 17;
 /// Upstream's `GLUE_NODE_CAP` (`tools.ts` b635dd46 4363): entry-point
 /// neighbours glued into the subgraph at most.
 const GLUE_NODE_CAP: usize = 60;
+
+/// The formats `codegraph_files` lists in, as its schema's `format` enum
+/// names them.
+const FILES_FORMATS: [&str; 4] = ["tree", "flat", "grouped", "package"];
 
 /// Holds one request-scoped project store. Its retained shared lease remains
 /// live until the request has produced its final result.
@@ -1494,6 +1499,13 @@ impl CodeGraphEngine {
         };
         // The path as the text below names it.
         let shown = escape_name(&file_path);
+        // What a test file's header says after its path (upstream
+        // `b6ea6179`), by the predicate `codegraph files --json` reports.
+        let test_label = if is_test_path(&file_path) {
+            " · test file"
+        } else {
+            ""
+        };
         // Before either mode: a file outside the project root gets neither its
         // source nor its symbol map.
         if let Some(reason) = self.outside_root(&file_path) {
@@ -1524,7 +1536,7 @@ impl CodeGraphEngine {
         if symbols_only {
             let mut out = vec![
                 format!(
-                    "**{}** — {} symbol{}, {}",
+                    "**{}**{test_label} — {} symbol{}, {}",
                     shown,
                     nodes.len(),
                     plural(nodes.len()),
@@ -1551,7 +1563,7 @@ impl CodeGraphEngine {
             None => {
                 let mut out = vec![
                     format!(
-                        "**{shown}** — could not read from disk (it may have moved since indexing). {dep_summary}"
+                        "**{shown}**{test_label} — could not read from disk (it may have moved since indexing). {dep_summary}"
                     ),
                     String::new(),
                 ];
@@ -1570,7 +1582,7 @@ impl CodeGraphEngine {
         let total = file_lines.len();
         if offset > total {
             return Ok(ToolResult::text(format!(
-                "**{shown}** has {total} line{} — offset {offset} is past the end. {dep_summary}",
+                "**{shown}**{test_label} has {total} line{} — offset {offset} is past the end. {dep_summary}",
                 plural(total)
             )));
         }
@@ -1588,7 +1600,7 @@ impl CodeGraphEngine {
         }
 
         let header = format!(
-            "**{shown}** — {total} lines, {} symbol{} · {dep_summary}",
+            "**{shown}**{test_label} — {total} lines, {} symbol{} · {dep_summary}",
             nodes.len(),
             plural(nodes.len())
         );
@@ -4106,8 +4118,24 @@ impl CodeGraphEngine {
 
     // === codegraph_files =================================================
 
-    /// `handleFiles` (`tools.ts:2953-3010`). tree/flat/grouped formats.
+    /// `handleFiles` (`tools.ts:2953-3010`). tree/flat/grouped formats, and
+    /// the by-package listing (upstream #3090). An absent, null or empty
+    /// format is the tree, as colby's `args.format || 'tree'`; any other
+    /// format it does not know is an error that names the formats it does.
     fn handle_files(&self, args: &Value) -> anyhow::Result<ToolResult> {
+        let format = match args.get("format") {
+            None | Some(Value::Null) => "tree",
+            Some(Value::String(format)) if format.is_empty() => "tree",
+            Some(Value::String(format)) if FILES_FORMATS.contains(&format.as_str()) => {
+                format.as_str()
+            }
+            Some(other) => {
+                return Ok(ToolResult::error(format!(
+                    "Unknown format {other}: use one of {}.",
+                    FILES_FORMATS.join(", ")
+                )));
+            }
+        };
         let mut files = self.store.all_files()?;
         if files.is_empty() {
             return Ok(ToolResult::text(
@@ -4136,11 +4164,17 @@ impl CodeGraphEngine {
             .get("includeMetadata")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        let format = args.get("format").and_then(Value::as_str).unwrap_or("tree");
-
         let out = match format {
             "flat" => format_files_flat(&files, include_metadata),
             "grouped" => format_files_grouped(&files, include_metadata),
+            "package" => {
+                let lookup = PackageLookup::new(
+                    &self.project_root,
+                    &self.canonical_root,
+                    self.config.indexing.max_file_size,
+                );
+                format_files_by_package(lookup, &files, include_metadata)
+            }
             _ => format_files_tree(&files, include_metadata),
         };
         Ok(ToolResult::text(truncate_output(&out)))
@@ -6873,6 +6907,34 @@ fn format_files_grouped(files: &[FileRecord], include_metadata: bool) -> String 
                 lines.push(format!(
                     "- {} ({} symbols)",
                     escape_name(&f.path),
+                    f.node_count
+                ));
+            } else {
+                lines.push(format!("- {}", escape_name(&f.path)));
+            }
+        }
+        lines.push(String::new());
+    }
+    lines.join("\n")
+}
+
+/// `formatFilesByPackage` (upstream #3090), headed as
+/// [`format_files_grouped`] heads its sections.
+fn format_files_by_package(
+    lookup: PackageLookup,
+    files: &[FileRecord],
+    include_metadata: bool,
+) -> String {
+    let groups = lookup.group(files, |file| file.path.as_str());
+    let mut lines = vec![format!("## {}", listing_title(&groups)), String::new()];
+    for group in &groups {
+        lines.push(format!("### {}", group_title(group)));
+        for f in &group.files {
+            if include_metadata {
+                lines.push(format!(
+                    "- {} ({}, {} symbols)",
+                    escape_name(&f.path),
+                    f.language.as_str(),
                     f.node_count
                 ));
             } else {

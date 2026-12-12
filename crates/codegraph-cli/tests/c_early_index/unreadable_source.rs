@@ -757,6 +757,7 @@ fn status_counts_an_unreadable_file_apart_from_parse_errors() {
         listed(&files, "src/locked.ts"),
         &json!({
             "path": "src/locked.ts",
+            "isTest": false,
             "language": "typescript",
             "nodeCount": 0,
             "size": -1,
@@ -844,6 +845,7 @@ fn status_names_unreadable_files_of_any_language_apart_from_a_parse_error() {
         listed(&files, "config.yaml"),
         &json!({
             "path": "config.yaml",
+            "isTest": false,
             "language": "yaml",
             "nodeCount": 0,
             "size": -1,
