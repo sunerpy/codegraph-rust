@@ -733,26 +733,29 @@ fn node_file_mode_matches_golden() {
 fn status_matches_golden() {
     // Status text differs only in `Database size` MB (the upstream checkpointed its
     // WAL; our copy carries a slightly larger on-disk file). Compare every line
-    // EXCEPT the size line, which is a documented text-formatting diff.
+    // EXCEPT the size line, which is a documented text-formatting diff. The two
+    // version lines compare with their values made placeholders, and those values
+    // are checked against the running crate and extraction version instead.
     let project = setup_mini_project();
     let (req, golden_resp) = load_golden("codegraph_status");
     let resp = roundtrip(project.path(), req);
+    let golden_text = golden_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    let actual_text = resp["result"]["content"][0]["text"].as_str().unwrap();
     let strip_size = |t: &str| -> Vec<String> {
         t.lines()
             .filter(|l| !l.starts_with("**Database size:**"))
-            .map(str::to_string)
+            .map(parity::normalize_status_versions)
             .collect()
     };
-    let g = strip_size(
-        golden_resp["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap(),
-    );
-    let a = strip_size(resp["result"]["content"][0]["text"].as_str().unwrap());
+    let g = strip_size(golden_text);
+    let a = strip_size(actual_text);
     assert_eq!(
         g, a,
         "status text (excluding DB size) must match the golden"
     );
+    parity::assert_status_versions(golden_text, actual_text, "codegraph_status.json");
     assert!(
         resp["result"]["content"][0]["text"]
             .as_str()

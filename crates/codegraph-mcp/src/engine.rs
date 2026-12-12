@@ -23,7 +23,7 @@ use codegraph_graph::graph::{
     CALL_SITES_SHOWN, CallSiteDirection, CallSiteRow, GodotReach, GraphTraverser, ImpactBudget,
     call_site_lines, format_call_site_lines, group_definitions,
 };
-use codegraph_graph::index_health::FilesMissingSymbols;
+use codegraph_graph::index_health::{FilesMissingSymbols, IndexBuild};
 use codegraph_graph::named_symbol_flow::{
     FlowStep, NamedSymbolFlow, NamedSymbolFlowOptions, flow_tokens, resolve_named_symbol_flow_in,
 };
@@ -3968,6 +3968,27 @@ impl CodeGraphEngine {
             db_size as f64 / 1024.0 / 1024.0
         ));
         lines.push("**Backend:** node:sqlite (Node built-in) — full WAL + FTS5".to_string());
+        // Upstream's three version lines, in its place (`tools.ts:8763-8767`).
+        // The read gate admits only a current index, whose extraction version
+        // is the running one, so the third line reads `no` in practice; the
+        // judgment is still the CLI's (`reindexRecommended`). Upstream's
+        // one-time stale-index warning has no counterpart: an older index is
+        // upgraded before it is read, or refused (KNOWN_DIFFS.md).
+        let build = IndexBuild::of(&self.store)?;
+        lines.push(format!("**Index built with:** {}", build.describe()));
+        lines.push(format!(
+            "**Running CodeGraph:** v{} (extraction {})",
+            env!("CARGO_PKG_VERSION"),
+            codegraph_store::CURRENT_EXTRACTION_VERSION
+        ));
+        lines.push(format!(
+            "**Re-index recommended:** {}",
+            if build.reindex_recommended(counts.file_count > 0) {
+                "yes — the user can run `codegraph index`"
+            } else {
+                "no"
+            }
+        ));
         lines.push("**Journal mode:** wal (concurrent reads safe)".to_string());
         match codegraph_watch::watch_health(&self.project_root) {
             Some(codegraph_watch::WatchHealth::Healthy) => {

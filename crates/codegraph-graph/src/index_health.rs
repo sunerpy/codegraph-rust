@@ -1,12 +1,16 @@
 //! What `codegraph status` and `codegraph_status` say about an index beyond
-//! its counts: the indexed files whose symbols are missing.
+//! its counts: the indexed files whose symbols are missing, and the versions
+//! that built it.
 //!
 //! The CLI and the MCP tool read the same stored rows and word the same
 //! warnings, so the two cannot drift apart.
 
 use codegraph_core::display::escape_name;
 use codegraph_extract::engine::{MissingSymbols, missing_symbols};
-use codegraph_store::Store;
+use codegraph_store::{CURRENT_EXTRACTION_VERSION, EXTRACTION_VERSION_KEY, Store};
+
+/// The `project_metadata` key of the CodeGraph version that built an index.
+pub const INDEXED_WITH_VERSION_KEY: &str = "indexed_with_version";
 
 /// Indexed files whose symbols are missing, grouped by what to do about them:
 /// those whose content is current (upstream #2336), and those the index could
@@ -85,6 +89,55 @@ impl FilesMissingSymbols {
             ));
         }
         lines
+    }
+}
+
+/// The CodeGraph and extraction version an index records it was built with.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IndexBuild {
+    /// The CodeGraph version, when the index records one.
+    pub version: Option<String>,
+    /// The extraction version, when the index records a readable one.
+    pub extraction_version: Option<u64>,
+}
+
+impl IndexBuild {
+    pub fn of(store: &Store) -> rusqlite::Result<Self> {
+        Ok(Self {
+            version: store.get_project_metadata(INDEXED_WITH_VERSION_KEY)?,
+            extraction_version: store
+                .get_project_metadata(EXTRACTION_VERSION_KEY)?
+                .and_then(|version| version.parse::<u64>().ok()),
+        })
+    }
+
+    /// Whether a rebuild is recommended: the index holds files and records no
+    /// extraction version, or one older than the running engine's.
+    #[must_use]
+    pub fn reindex_recommended(&self, has_files: bool) -> bool {
+        has_files
+            && self
+                .extraction_version
+                .is_none_or(|version| version < CURRENT_EXTRACTION_VERSION)
+    }
+
+    /// The engine that built the index, as upstream's
+    /// `formatIndexBuildVersion` words it: `CodeGraph v<version> (extraction
+    /// <n>)`, or `an earlier CodeGraph version (extraction <n>)` when the index
+    /// records no version. The recorded version is escaped, so a value with a
+    /// line break stays on its line.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        let extraction = self
+            .extraction_version
+            .map_or_else(|| "unknown".to_string(), |version| version.to_string());
+        match self.version.as_deref() {
+            None | Some("") => format!("an earlier CodeGraph version (extraction {extraction})"),
+            Some(version) => format!(
+                "CodeGraph v{} (extraction {extraction})",
+                escape_name(version.strip_prefix('v').unwrap_or(version))
+            ),
+        }
     }
 }
 
@@ -192,5 +245,51 @@ mod tests {
         ] {
             assert_eq!(format_count(count), text);
         }
+    }
+
+    #[test]
+    fn a_build_is_described_as_upstream_words_it() {
+        let build = |version: Option<&str>, extraction_version| IndexBuild {
+            version: version.map(str::to_string),
+            extraction_version,
+        };
+        assert_eq!(
+            build(Some("0.57.1"), Some(24)).describe(),
+            "CodeGraph v0.57.1 (extraction 24)"
+        );
+        assert_eq!(
+            build(Some("v1.6.4"), Some(23)).describe(),
+            "CodeGraph v1.6.4 (extraction 23)"
+        );
+        assert_eq!(
+            build(None, Some(24)).describe(),
+            "an earlier CodeGraph version (extraction 24)"
+        );
+        assert_eq!(
+            build(Some(""), None).describe(),
+            "an earlier CodeGraph version (extraction unknown)"
+        );
+        assert_eq!(
+            build(Some("1.0\n**Running CodeGraph:** v9"), Some(24))
+                .describe()
+                .lines()
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_rebuild_is_recommended_for_an_older_or_unrecorded_extraction_only() {
+        let build = |extraction_version| IndexBuild {
+            version: None,
+            extraction_version,
+        };
+        let current = CURRENT_EXTRACTION_VERSION;
+        assert!(!build(Some(current)).reindex_recommended(true));
+        assert!(!build(Some(current + 1)).reindex_recommended(true));
+        assert!(build(Some(current - 1)).reindex_recommended(true));
+        assert!(build(None).reindex_recommended(true));
+        assert!(!build(None).reindex_recommended(false));
+        assert!(!build(Some(current - 1)).reindex_recommended(false));
     }
 }

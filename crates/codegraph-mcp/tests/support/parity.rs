@@ -289,6 +289,51 @@ pub fn assert_server_brand(server_info: &Value, ctx: &str) {
     );
 }
 
+/// The `codegraph_status` line `line` with the values that follow the build
+/// made placeholders: the engine that built the index and the one running.
+/// The golden mini index records the CodeGraph version that captured it, but
+/// the extraction version is the running one, so a release-please bump or an
+/// extraction-version move would otherwise fail the golden;
+/// [`assert_status_versions`] checks the values themselves.
+pub fn normalize_status_versions(line: &str) -> String {
+    for label in ["**Index built with:** ", "**Running CodeGraph:** "] {
+        if line.starts_with(label) {
+            return format!("{label}<version>");
+        }
+    }
+    line.to_string()
+}
+
+/// The value of the status line that starts with `label`.
+fn status_value<'a>(text: &'a str, label: &str, ctx: &str) -> &'a str {
+    text.lines()
+        .find_map(|line| line.strip_prefix(label))
+        .unwrap_or_else(|| panic!("{ctx}: no `{label}` line:\n{text}"))
+}
+
+/// Assert the two version lines [`normalize_status_versions`] hides: the
+/// index was built by the CodeGraph version the golden names, at the running
+/// extraction version, and the running engine is this crate's version
+/// (`CARGO_PKG_VERSION`, as `serverInfo.version` is) at that extraction
+/// version.
+pub fn assert_status_versions(golden: &str, actual: &str, ctx: &str) {
+    let ev = codegraph_store::CURRENT_EXTRACTION_VERSION;
+    let built = status_value(golden, "**Index built with:** ", ctx);
+    let (built_by, _) = built
+        .rsplit_once(" (extraction ")
+        .unwrap_or_else(|| panic!("{ctx}: the golden's build line names its extraction: {built}"));
+    assert_eq!(
+        status_value(actual, "**Index built with:** ", ctx),
+        format!("{built_by} (extraction {ev})"),
+        "{ctx}: the build line names the golden index's builder at the running extraction version"
+    );
+    assert_eq!(
+        status_value(actual, "**Running CodeGraph:** ", ctx),
+        format!("v{} (extraction {ev})", env!("CARGO_PKG_VERSION")),
+        "{ctx}: the running line names this crate's version and extraction version"
+    );
+}
+
 /// Assert two response `Value`s are structurally equal for the given fixture,
 /// using the SAME comparison `golden_mcp.rs` applies:
 /// - initialize: negotiated protocolVersion + capabilities + serverInfo.name +
@@ -376,14 +421,16 @@ pub fn assert_parity(fixture: &str, old: &Value, new: &Value, ctx: &str) {
             );
             let ot = o["text"].as_str().unwrap_or("");
             let nt = n["text"].as_str().unwrap_or("");
-            // Status has a documented DB-size diff; compare excluding that line.
+            // Status has a documented DB-size diff; compare excluding that line,
+            // with the version values made placeholders and checked apart.
             let (ol, nl) = if fixture == "codegraph_status" {
+                assert_status_versions(ot, nt, ctx);
                 let strip = |t: &str| -> Vec<String> {
                     let mut v: Vec<String> = t
                         .lines()
                         .filter(|l| !l.trim().is_empty())
                         .filter(|l| !l.starts_with("**Database size:**"))
-                        .map(str::to_string)
+                        .map(normalize_status_versions)
                         .collect();
                     v.sort();
                     v

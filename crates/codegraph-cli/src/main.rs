@@ -32,7 +32,7 @@ use codegraph_graph::graph::{
     CALL_SITES_SHOWN, CallSiteDirection, GodotReach, GraphTraverser, ImpactBudget, call_site_lines,
     format_call_site_lines, group_definitions,
 };
-use codegraph_graph::index_health::FilesMissingSymbols;
+use codegraph_graph::index_health::{FilesMissingSymbols, IndexBuild};
 use codegraph_graph::query::{SearchOptions, search_nodes};
 use codegraph_graph::{segment_match, segments};
 use codegraph_mcp::{McpServer, RunUntilAdoption};
@@ -2975,13 +2975,8 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
     let nodes_by_kind = store.node_counts_by_kind()?;
     let files_by_language = store.file_counts_by_language()?;
     let last_indexed = latest_indexed_at(&store)?;
-    let built_with_version = store.get_project_metadata("indexed_with_version")?;
-    let built_with_extraction_version = store
-        .get_project_metadata(codegraph_store::EXTRACTION_VERSION_KEY)?
-        .and_then(|v| v.parse::<u64>().ok());
-    let reindex_recommended = last_indexed.is_some()
-        && built_with_extraction_version
-            .is_none_or(|v| v < codegraph_store::CURRENT_EXTRACTION_VERSION);
+    let build = IndexBuild::of(&store)?;
+    let reindex_recommended = build.reindex_recommended(last_indexed.is_some());
     let resolution_incomplete = store.is_resolution_incomplete()?;
     let pending = codegraph_watch::pending_project_changes(&project, &store)?;
     // Files whose content is current but whose symbols are missing: the content
@@ -2991,8 +2986,8 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
 
     if json_output {
         let mut index_obj = json!({
-            "builtWithVersion": built_with_version,
-            "builtWithExtractionVersion": built_with_extraction_version,
+            "builtWithVersion": build.version,
+            "builtWithExtractionVersion": build.extraction_version,
             "currentExtractionVersion": codegraph_store::CURRENT_EXTRACTION_VERSION,
             "reindexRecommended": reindex_recommended,
             "filesNeedingReindex": health.needs_reindex.len(),
@@ -10594,8 +10589,10 @@ fn resolve_required_project(path: Option<PathBuf>) -> Result<PathBuf> {
             project.display(),
             project.display()
         ),
+        // `sync` is the supported upgrade (docs/cli.md, Extraction-version
+        // upgrades): it rebuilds the index with this version.
         ExtractionStatus::Outdated { built } => bail!(
-            "CodeGraph index in {} is outdated (built with extraction version {built}); run `codegraph index --force {}` to rebuild it",
+            "CodeGraph index in {} is outdated (built with extraction version {built}); run `codegraph sync {}` to rebuild it with this version",
             project.display(),
             project.display()
         ),

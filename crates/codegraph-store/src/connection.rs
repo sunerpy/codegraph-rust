@@ -385,10 +385,13 @@ pub enum StoreError {
 pub type Result<T> = std::result::Result<T, StoreError>;
 
 /// The recovery a [`StoreError::StateRejected`] message names besides its
-/// state. A replaced database is rebuilt by the command that migrates an
-/// outdated index.
+/// state. `codegraph sync` migrates an index an older extraction version
+/// built, and rebuilds a replaced database the same way.
 fn state_rejected_recovery(status: &ExtractionStatus) -> &'static str {
     match status {
+        ExtractionStatus::Outdated { .. } => {
+            "; run `codegraph sync` to rebuild the index with the running CodeGraph version"
+        }
         ExtractionStatus::Replaced { .. } => {
             "; run `codegraph sync` to rebuild the index from the project's files"
         }
