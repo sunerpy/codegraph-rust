@@ -2726,6 +2726,46 @@ fn files_with_an_unknown_format_is_an_error_naming_the_formats() {
     );
 }
 
+/// An empty format, like an absent or null one, asks for the tree, as colby's
+/// `args.format || 'tree'` does.
+#[test]
+fn files_with_an_empty_or_null_format_lists_the_tree() {
+    let project = index_monorepo_fixture();
+    let tree = files_result(project.path(), json!({ "includeMetadata": false }));
+    assert_ne!(tree["isError"], json!(true), "{tree}");
+    assert!(
+        tree["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("## Project Structure (3 files)"),
+        "{tree}"
+    );
+    for format in [Value::Null, json!("")] {
+        let result = files_result(
+            project.path(),
+            json!({ "format": format, "includeMetadata": false }),
+        );
+        assert_ne!(result["isError"], json!(true), "format {format}: {result}");
+        assert_eq!(result["content"], tree["content"], "format {format}");
+    }
+}
+
+#[test]
+fn files_with_a_format_that_is_no_known_name_is_an_error() {
+    let project = index_monorepo_fixture();
+    for format in [json!(7), json!(false), json!("bogus")] {
+        let result = files_result(project.path(), json!({ "format": format }));
+        assert_eq!(result["isError"], json!(true), "format {format}: {result}");
+        assert_eq!(
+            result["content"][0]["text"],
+            json!(format!(
+                "Error: Unknown format {format}: use one of tree, flat, grouped, package."
+            )),
+            "format {format}"
+        );
+    }
+}
+
 #[test]
 fn node_file_view_marks_a_test_file_in_its_header() {
     let project = index_fixture(&[
