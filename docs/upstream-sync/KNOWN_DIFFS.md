@@ -394,6 +394,17 @@ confined to `codegraph_explore` and `codegraph_status`.
   missing, each starting with `⚠`, including files the index could not read
   (`FilesMissingSymbols`, `crates/codegraph-graph/src/index_health.rs`); colby's
   tool has no such lines.
+- **`status` and `codegraph_status` judge a language without symbols by its
+  files with no recorded error (`7889da66`).** colby counts every file of a
+  language, so a language whose only file failed to parse is one that yielded
+  no symbols: `status` warns that its parser may not be working, lists it in
+  `unparsedLanguages` and in `**No symbols from:**`, and `status --strict`
+  fails. The port leaves files whose parse failed and files the index could not
+  read out of that judgment (`LanguageCoverage::of`, `index_health.rs`): they
+  have warnings of their own, and, by the owner's decision, one bad file should
+  not fail a whole project. The row counts, `filesByLanguage` and
+  `parsedFilesByLanguage` still count every file
+  ([CLI reference](../cli.md#codegraph-status--files-missing-their-symbols)).
 - **`codegraph_status` omits the git-worktree-mismatch warning.** This entry
   once omitted the `Pending sync:` watcher section (`tools.ts:2936-2944`) and
   the warning (`tools.ts:2889-2891`) because a static index has no live file

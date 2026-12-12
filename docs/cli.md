@@ -1689,7 +1689,10 @@ Files by Language:
 
 The warning does not change whether the index is up to date: a configuration
 file with no code in it reads the same as a parser that is not working, and the
-file names tell them apart. A file over `max_file_size` counts as a file but not
+file names tell them apart. Files whose parse failed and files the index could
+not read have warnings of their own and are left out of this judgment: a
+language all of whose files are among them gets no such warning, though its row
+still counts them. A file over `max_file_size` counts as a file but not
 as one that yielded a symbol. The file-level-only languages above, XML (where
 only MyBatis mappers yield symbols) and files of no known language are not
 expected to yield symbols: their rows gain no count and they get no warning.
@@ -1699,7 +1702,8 @@ its value:
 - `filesByLanguage`: each language with files, and how many.
 - `parsedFilesByLanguage`: for each language expected to yield symbols, how
   many of its files did.
-- `unparsedLanguages`: those languages none of whose files did, in name order.
+- `unparsedLanguages`: those languages none of whose files did, in name order,
+  judged by the files with no recorded parse or read error only.
 
 `status --strict` prints what `status` prints, in either output mode, and exits
 1 when the index is not complete:
@@ -1711,10 +1715,12 @@ its value:
 - a resolution pass was interrupted (`index.partial`);
 - source changes are pending;
 - a file needs a re-index (`filesNeedingReindex`);
-- a language expected to yield symbols yielded none (`unparsedLanguages`).
+- a language expected to yield symbols yielded none (`unparsedLanguages`),
+  judged only by the files with no recorded parse or read error.
 
-Files whose parse failed and files the index could not read do not fail it: one
-bad file should not fail a whole project. When it fails, the last line on
+Files whose parse failed and files the index could not read do not fail it, not
+even when they are all the files of their language: one bad file should not
+fail a whole project. When it fails, the last line on
 stderr names each reason:
 
 ```text
@@ -2709,7 +2715,7 @@ their own that is absent when there are none:
 ```
 
 `codegraph_status` adds the same line to its answer. Such files do not make
-`status --strict` fail.
+`status --strict` fail, nor make their language one that yielded no symbols.
 
 A file that can no longer be opened is a pending change even when its size and
 modification time stay the same, as they do after a `chmod` or `chown`. A sync

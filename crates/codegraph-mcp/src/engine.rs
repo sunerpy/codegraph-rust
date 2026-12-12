@@ -4016,8 +4016,11 @@ impl CodeGraphEngine {
         let by_lang = self.store.file_counts_by_language()?;
         // Beside a language's file count, how many of its files yielded
         // symbols when that is not all of them (upstream #3096), and the
-        // languages none of whose files did.
-        let coverage = LanguageCoverage::of(&self.store)?;
+        // languages none of whose files did, judged as `codegraph status`
+        // judges them: files whose parse failed or that could not be read
+        // have warnings of their own and are left out.
+        let missing = FilesMissingSymbols::of(&self.store)?;
+        let coverage = LanguageCoverage::of(&self.store, &missing)?;
         if !by_lang.is_empty() {
             lines.push(String::new());
             lines.push("### Languages:".to_string());
@@ -4065,7 +4068,7 @@ impl CodeGraphEngine {
         // content hash behind the pending list cannot see a wiped row or a
         // parse that collapsed, and nothing lists a file the index could not
         // read as pending while that lasts. Absent on a healthy index.
-        let missing_symbols = FilesMissingSymbols::of(&self.store)?.warnings();
+        let missing_symbols = missing.warnings();
         if !missing_symbols.is_empty() {
             lines.push(String::new());
             lines.extend(missing_symbols.iter().map(|line| format!("⚠ {line}")));

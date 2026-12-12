@@ -5,6 +5,8 @@
 //! The CLI and the MCP tool read the same stored rows and word the same
 //! warnings, so the two cannot drift apart.
 
+use std::collections::HashSet;
+
 use codegraph_core::display::escape_name;
 use codegraph_core::types::Language;
 use codegraph_extract::engine::{MissingSymbols, missing_symbols, yields_symbols};
@@ -103,12 +105,23 @@ pub struct LanguageCoverage {
     /// nothing is missing from it.
     pub parsed_files_by_language: Vec<(Language, i64)>,
     /// Of those, the languages with files none of which yielded a symbol, in
-    /// language order.
+    /// language order, judged by the files with no recorded error only.
     pub unparsed_languages: Vec<Language>,
 }
 
 impl LanguageCoverage {
-    pub fn of(store: &Store) -> rusqlite::Result<Self> {
+    /// The coverage of `store`'s languages. A file whose parse failed or that
+    /// the index could not read (`missing`) has a warning of its own, and one
+    /// bad file should not fail a whole project, so a language none of whose
+    /// files yielded a symbol is unparsed only when one of them has no such
+    /// error. The counts take every file.
+    pub fn of(store: &Store, missing: &FilesMissingSymbols) -> rusqlite::Result<Self> {
+        let errored: HashSet<&str> = missing
+            .parse_errors
+            .iter()
+            .chain(&missing.read_errors)
+            .map(String::as_str)
+            .collect();
         let mut coverage = Self::default();
         for count in store.parsed_file_counts()? {
             if !yields_symbols(count.language) {
@@ -117,7 +130,12 @@ impl LanguageCoverage {
             coverage
                 .parsed_files_by_language
                 .push((count.language, count.parsed));
-            if count.parsed == 0 {
+            if count.parsed == 0
+                && store
+                    .file_paths_of_language(count.language)?
+                    .iter()
+                    .any(|path| !errored.contains(path.as_str()))
+            {
                 coverage.unparsed_languages.push(count.language);
             }
         }

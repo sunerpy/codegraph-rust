@@ -3009,7 +3009,9 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<Vec<String>> {
     let health = FilesMissingSymbols::of(&store)?;
     // Beside each language's file count, how many of its files yielded
     // symbols: a language can be listed in full with nothing in the graph.
-    let coverage = LanguageCoverage::of(&store)?;
+    // Files whose parse failed or that could not be read have warnings of
+    // their own and do not make a language one without symbols.
+    let coverage = LanguageCoverage::of(&store, &health)?;
     // What `--strict` fails. A file the index has not stored yet has no row
     // and so no zero to count, only a pending change, which is why pending
     // changes fail it as much as a language without symbols does.
