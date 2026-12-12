@@ -10420,3 +10420,109 @@ pub fn rust_path_through_a_pub_glob_of_a_private_module_use_converges_as_the_use
         .edge_before("function go_inq", "calls", "function w @src/zz.rs")
         .no_edge_after("function go_inq", "calls", "function w @src/zz.rs")
 }
+
+/// `src/p/m.rs` gains `use crate::p::*;`, which brings `q` in for its child
+/// `c`'s `pub use super::q;`; `q` holds the private `use crate::zz;` beside
+/// `pub use crate::zz::*;`, and `q`'s own file module `inq` calls
+/// `crate::p::m::c::q::zz::deep::w()` in `zz`'s file module `deep`: the walk
+/// reads `zz`'s file for the glob, not the file below it.
+pub fn rust_path_inside_a_brought_module_past_its_private_module_use_into_a_file_below_converges_as_the_glob_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod p;\npub mod zz;\n")
+        .file("src/p.rs", "pub mod m;\npub mod q;\n")
+        .file("src/p/m.rs", "pub mod c;\n")
+        .file("src/p/m/c.rs", "pub use super::q;\n")
+        .file(
+            "src/p/q.rs",
+            "use crate::zz;\npub use crate::zz::*;\npub mod inq;\n",
+        )
+        .file(
+            "src/p/q/inq.rs",
+            "pub fn go_inq() {\n    crate::p::m::c::q::zz::deep::w();\n}\n",
+        )
+        .file("src/zz.rs", "pub mod deep;\n")
+        .file("src/zz/deep.rs", "pub fn w() {}\n")
+        .write("src/p/m.rs", "pub mod c;\nuse crate::p::*;\n")
+        .no_edge_before("function go_inq", "calls", "function w @src/zz/deep.rs")
+        .edge_after("function go_inq", "calls", "function w @src/zz/deep.rs")
+}
+
+/// And as it loses it.
+pub fn rust_path_inside_a_brought_module_past_its_private_module_use_into_a_file_below_converges_as_the_glob_goes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod p;\npub mod zz;\n")
+        .file("src/p.rs", "pub mod m;\npub mod q;\n")
+        .file("src/p/m.rs", "pub mod c;\nuse crate::p::*;\n")
+        .file("src/p/m/c.rs", "pub use super::q;\n")
+        .file(
+            "src/p/q.rs",
+            "use crate::zz;\npub use crate::zz::*;\npub mod inq;\n",
+        )
+        .file(
+            "src/p/q/inq.rs",
+            "pub fn go_inq() {\n    crate::p::m::c::q::zz::deep::w();\n}\n",
+        )
+        .file("src/zz.rs", "pub mod deep;\n")
+        .file("src/zz/deep.rs", "pub fn w() {}\n")
+        .write("src/p/m.rs", "pub mod c;\n")
+        .edge_before("function go_inq", "calls", "function w @src/zz/deep.rs")
+        .no_edge_after("function go_inq", "calls", "function w @src/zz/deep.rs")
+}
+
+/// `src/p/m.rs` gains `use crate::p::*;`, which brings `q` in for its child
+/// `c`'s `pub use super::q;`; `q` holds the private `use crate::zz;` beside
+/// `pub use crate::other as ot;`, and `q`'s own file module `inq` calls
+/// `crate::p::m::c::q::zz::w()`: the walk reads the namesake
+/// `src/other/zz.rs` for that `use`, not `src/zz.rs`.
+pub fn rust_path_inside_a_brought_module_past_its_private_module_use_beside_a_namesake_converges_as_the_glob_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod other;\npub mod p;\npub mod zz;\n")
+        .file("src/other.rs", "pub mod zz;\n")
+        .file("src/other/zz.rs", "pub fn keep() {}\n")
+        .file("src/p.rs", "pub mod m;\npub mod q;\n")
+        .file("src/p/m.rs", "pub mod c;\n")
+        .file("src/p/m/c.rs", "pub use super::q;\n")
+        .file(
+            "src/p/q.rs",
+            "use crate::zz;\npub use crate::other as ot;\npub mod inq;\n",
+        )
+        .file(
+            "src/p/q/inq.rs",
+            "pub fn go_inq() {\n    crate::p::m::c::q::zz::w();\n}\n",
+        )
+        .file("src/zz.rs", "pub fn w() {}\n")
+        .write("src/p/m.rs", "pub mod c;\nuse crate::p::*;\n")
+        .no_edge_before("function go_inq", "calls", "function w @src/zz.rs")
+        .edge_after("function go_inq", "calls", "function w @src/zz.rs")
+}
+
+/// And as it loses it.
+pub fn rust_path_inside_a_brought_module_past_its_private_module_use_beside_a_namesake_converges_as_the_glob_goes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod other;\npub mod p;\npub mod zz;\n")
+        .file("src/other.rs", "pub mod zz;\n")
+        .file("src/other/zz.rs", "pub fn keep() {}\n")
+        .file("src/p.rs", "pub mod m;\npub mod q;\n")
+        .file("src/p/m.rs", "pub mod c;\nuse crate::p::*;\n")
+        .file("src/p/m/c.rs", "pub use super::q;\n")
+        .file(
+            "src/p/q.rs",
+            "use crate::zz;\npub use crate::other as ot;\npub mod inq;\n",
+        )
+        .file(
+            "src/p/q/inq.rs",
+            "pub fn go_inq() {\n    crate::p::m::c::q::zz::w();\n}\n",
+        )
+        .file("src/zz.rs", "pub fn w() {}\n")
+        .write("src/p/m.rs", "pub mod c;\n")
+        .edge_before("function go_inq", "calls", "function w @src/zz.rs")
+        .no_edge_after("function go_inq", "calls", "function w @src/zz.rs")
+}
