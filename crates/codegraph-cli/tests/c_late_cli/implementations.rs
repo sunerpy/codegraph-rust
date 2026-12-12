@@ -7,12 +7,14 @@
 //! a third crate that only depends on the trait; plus a TypeScript chain for
 //! `--depth`.
 //!
-//! A Rust implementor is test code when it sits in a `#[cfg(test)]` module,
-//! which only its file shows. The file is read only when it stays inside the
-//! project through its links and is the file the index holds: it keeps the
-//! size and mtime it was indexed with, or its bytes still hash to the content
-//! hash the index keeps. Any other file is judged by its path and qualified
-//! name alone.
+//! A Rust implementor is test code when it sits in a `#[cfg(test)]` module:
+//! an inline one, which only its own file shows, or a module file whose
+//! parent declares it so, which only the parent shows. A file is read only
+//! when it stays inside the project through its links, is within the
+//! project's `indexing.max_file_size`, and is the file the index holds: it
+//! keeps the size and mtime it was indexed with, or its bytes still hash to
+//! the content hash the index keeps. Any other file is judged by its path and
+//! qualified name alone, as explore's blast radius judges it.
 //!
 //! Every `codegraph` here runs with a private `HOME`, registries of its own,
 //! no daemon and no watcher.
@@ -211,6 +213,13 @@ impl Fixture {
     /// Whether `MockStore` reads as test code in the answer for `Store`.
     #[track_caller]
     fn mock_store_is_test(&self) -> bool {
+        self.mock_store_at_is_test("store-real/src/lib.rs:8")
+    }
+
+    /// Whether `MockStore`, listed at `expected` in the answer for `Store`,
+    /// reads as test code.
+    #[track_caller]
+    fn mock_store_at_is_test(&self, expected: &str) -> bool {
         let answer = self.json("Store", &[]);
         let row = implementations(&answer, 0)
             .into_iter()
@@ -218,12 +227,31 @@ impl Fixture {
             .unwrap_or_else(|| panic!("MockStore is listed: {answer:#}"));
         assert_eq!(
             location(&row),
-            "store-real/src/lib.rs:8",
+            expected,
             "MockStore keeps its indexed line: {answer:#}"
         );
         row["test"]
             .as_bool()
             .unwrap_or_else(|| panic!("a boolean test field: {row:#}"))
+    }
+
+    /// Whether explore's blast radius for `helper`, whose one caller is in
+    /// `src/unit.rs`, counts that file as a test.
+    #[track_caller]
+    fn explore_counts_the_unit_module_as_a_test(&self) -> bool {
+        let output = self.run(&["explore", "helper", "-p", self.path()]);
+        assert!(output.status.success(), "explore: {}", describe(&output));
+        let text = String::from_utf8(output.stdout).expect("UTF-8 output");
+        let line = text
+            .lines()
+            .find(|line| line.starts_with("- `helper` (src/api.rs:2)"))
+            .unwrap_or_else(|| panic!("a blast radius line for helper: {text}"));
+        let counted = line.contains("tests: `src/unit.rs`");
+        assert!(
+            counted || line.contains("no tests found"),
+            "a blast radius line that says whether tests were found: {line}"
+        );
+        counted
     }
 }
 
@@ -261,6 +289,79 @@ fn location(row: &Value) -> String {
 
 fn name(row: &Value) -> String {
     row["name"].as_str().unwrap_or_default().to_string()
+}
+
+/// Give `path` an mtime in the past, which differs from the indexed one on any
+/// clock, leaving its bytes as they are.
+fn set_mtime_in_the_past(path: &Path) {
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+        .unwrap();
+}
+
+/// A crate whose `src/lib.rs` declares `pub mod api;` and `#[cfg(test)] mod
+/// unit;`, and pads itself to 5,587 bytes: above a `max_file_size` of 2,000
+/// and well below the 256 KiB the Rust reading parses. `src/unit.rs` holds
+/// `MockStore`, an implementor of `api::Store`, and the one caller of
+/// `api::helper`. With `max_file_size`, the project's `.codegraph/config.toml`
+/// sets `[indexing] max_file_size` before `init`.
+fn parent_module_fixture(max_file_size: Option<u64>) -> Fixture {
+    let mut lib = String::from("pub mod api;\n\n#[cfg(test)]\nmod unit;\n");
+    for _ in 0..150 {
+        lib.push_str("// padding line padding line padding\n");
+    }
+    assert_eq!(lib.len(), 5587);
+    let mut files = vec![
+        (
+            "Cargo.toml",
+            "[package]\nname = \"p\"\nversion = \"0.1.0\"\n".to_string(),
+        ),
+        (
+            "src/api.rs",
+            "pub trait Store {}\npub fn helper() {}\n".to_string(),
+        ),
+        ("src/lib.rs", lib),
+        (
+            "src/unit.rs",
+            [
+                "use crate::api::Store;",
+                "pub struct MockStore;",
+                "impl Store for MockStore {}",
+                "pub fn calls() { crate::api::helper(); }",
+                "",
+            ]
+            .join("\n"),
+        ),
+    ];
+    if let Some(limit) = max_file_size {
+        files.push((
+            ".codegraph/config.toml",
+            format!("[app]\nname = \"p\"\n\n[indexing]\nmax_file_size = {limit}\n"),
+        ));
+    }
+    Fixture::new(&files)
+}
+
+/// `implementations` and explore's blast radius on [`parent_module_fixture`]:
+/// whether each reads `src/unit.rs` as test code, as indexed and after
+/// `src/lib.rs` is touched.
+#[track_caller]
+fn unit_module_readings(fixture: &Fixture) -> Vec<(&'static str, bool, bool)> {
+    let mut readings = Vec::new();
+    for state in ["as indexed", "with its parent module touched"] {
+        if state != "as indexed" {
+            set_mtime_in_the_past(&fixture.project.join("src/lib.rs"));
+        }
+        readings.push((
+            state,
+            fixture.mock_store_at_is_test("src/unit.rs:2"),
+            fixture.explore_counts_the_unit_module_as_a_test(),
+        ));
+    }
+    readings
 }
 
 /// Move `relative` out of the project and leave a link to it in its place.
@@ -550,19 +651,46 @@ fn reads_a_file_written_again_with_the_same_bytes() {
     let rewritten = fixture.project.join(STORE_REAL_LIB);
     let bytes = fs::read(&rewritten).unwrap();
     fs::write(&rewritten, &bytes).unwrap();
-    // An mtime in the past differs from the indexed one on any clock.
-    fs::File::options()
-        .write(true)
-        .open(&rewritten)
-        .unwrap()
-        .set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000_000))
-        .unwrap();
+    set_mtime_in_the_past(&rewritten);
     assert!(fixture.mock_store_is_test(), "before a sync");
     let sync = fixture.run(&["sync", fixture.path()]);
     assert!(sync.status.success(), "sync: {}", describe(&sync));
     assert!(
         fixture.mock_store_is_test(),
         "after a sync that finds the same bytes"
+    );
+}
+
+/// A parent module above the project's `indexing.max_file_size` is held by
+/// the index as a size stamp, not as source, so its `#[cfg(test)] mod unit;`
+/// is not read, though the file keeps the size and mtime the index recorded:
+/// the module file is judged by its path, as explore's blast radius judges it,
+/// and touching the parent changes nothing.
+#[test]
+fn judges_a_module_file_by_its_path_when_its_parent_is_over_the_size_limit() {
+    let fixture = parent_module_fixture(Some(2000));
+    assert_eq!(
+        unit_module_readings(&fixture),
+        [
+            ("as indexed", false, false),
+            ("with its parent module touched", false, false),
+        ],
+        "(state, implementations reads MockStore as test code, explore counts src/unit.rs as a test)"
+    );
+}
+
+/// The same crate under the default `indexing.max_file_size`: the parent
+/// module is read, and `MockStore` is test code to both.
+#[test]
+fn reads_the_parent_module_within_the_default_size_limit() {
+    let fixture = parent_module_fixture(None);
+    assert_eq!(
+        unit_module_readings(&fixture),
+        [
+            ("as indexed", true, true),
+            ("with its parent module touched", true, true),
+        ],
+        "(state, implementations reads MockStore as test code, explore counts src/unit.rs as a test)"
     );
 }
 
