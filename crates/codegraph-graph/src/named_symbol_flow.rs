@@ -1063,16 +1063,65 @@ mod tests {
     }
 
     fn call(source: &str, target: &str) -> Edge {
+        call_at(source, target, 1)
+    }
+
+    fn call_at(source: &str, target: &str, line: i64) -> Edge {
         Edge {
             id: None,
             source: source.to_string(),
             target: target.to_string(),
             kind: EdgeKind::Calls,
             metadata: None,
-            line: Some(1),
+            line: Some(line),
             col: Some(0),
             provenance: None,
         }
+    }
+
+    /// A route that beats one waiting at its own depth takes that one's place
+    /// in the queue, so nodes are expanded in the order they were first
+    /// reached: `first`, reached before `second`, is expanded before it and
+    /// carries the Flow to `end`, though the route that wins `first` is found
+    /// after `second`.
+    #[test]
+    fn a_better_route_keeps_the_place_its_node_was_reached_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("codegraph.db")).expect("open a store");
+        let nodes: Vec<Node> = [
+            "begin",
+            "via_unnamed",
+            "via_named",
+            "first",
+            "second",
+            "end",
+        ]
+        .into_iter()
+        .map(function)
+        .collect();
+        store.upsert_nodes(&nodes).expect("insert nodes");
+        store
+            .insert_edges(&[
+                call_at("begin", "via_unnamed", 1),
+                call_at("begin", "via_named", 2),
+                call_at("via_unnamed", "first", 1),
+                call_at("via_named", "second", 1),
+                call_at("via_named", "first", 2),
+                call_at("first", "end", 1),
+                call_at("second", "end", 1),
+            ])
+            .expect("insert edges");
+        let flow = resolve_named_symbol_flow(
+            &store,
+            "begin via_named first second end",
+            &NamedSymbolFlowOptions::default(),
+        );
+        let lead: Vec<&str> = flow.chains[0]
+            .steps
+            .iter()
+            .map(|s| s.node.id.as_str())
+            .collect();
+        assert_eq!(lead, ["begin", "via_named", "first", "end"]);
     }
 
     /// A seed over six layers of `width` functions, each calling eight in the
