@@ -362,7 +362,10 @@ fn read_text(project_root: &Path, path: &str, max_file_size: u64) -> Option<Sour
 /// (`tests/it/`) climbs up to it by `super`, so only those are inside it;
 /// and as the root of a target other than the library, its modules are
 /// those its `mod` lines declare, which alone a path through it walks
-/// into.
+/// into. Such a root named `lib.rs`, `main.rs` or `mod.rs` (`tests/mod.rs`
+/// for `[[test]] path = "tests/mod.rs"`) is not narrow: `super` from below
+/// its own directory names it (the resolver's `super_module` reads a
+/// directory's `mod.rs` first), so all of that directory is inside it.
 #[derive(Debug, Default)]
 struct Roots {
     all: BTreeSet<String>,
@@ -377,7 +380,7 @@ impl Roots {
                 continue;
             }
             let base = file.rsplit('/').next().unwrap_or(file);
-            if !matches!(base, "lib.rs" | "main.rs")
+            if !matches!(base, "lib.rs" | "main.rs" | "mod.rs")
                 && graph.is_other_root(file)
                 && !graph.crate_roots_of(file).contains(file)
             {
