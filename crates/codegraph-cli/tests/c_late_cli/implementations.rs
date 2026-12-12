@@ -710,7 +710,9 @@ fn does_not_read_a_file_that_links_out_of_the_project() {
 #[test]
 fn does_not_read_a_file_behind_a_junction_out_of_the_project() {
     let fixture = Fixture::workspace();
-    let src = fixture.project.join("store-real/src");
+    // Joined a component at a time: `mklink` reads a `/` in its arguments
+    // as the start of a switch.
+    let src = fixture.project.join("store-real").join("src");
     let outside = fixture.outside().join("src");
     fs::rename(&src, &outside).unwrap();
     junction(&src, &outside);
