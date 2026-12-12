@@ -1538,10 +1538,13 @@ codegraph cycles -p . || exit 1  # a pre-commit or CI check
 
 The command exits 1 when there is a group and 0 when there is none, with the
 whole report on stdout either way. An error, such as a project without an
-index, exits 1 too, with its message on stderr and nothing on stdout. It opens the index read-only and takes the
-project with `-p/--path`, the current directory by default. Files are sorted
-inside a group, and groups by size, then by first file, so the report does not
-depend on the order the index stores its edges in. The text of a project with
+index, exits 1 too, with its message on stderr and nothing on stdout. It opens
+the index read-only and takes the project with `-p/--path`, the current
+directory by default. Files are sorted inside a group by UTF-16 code units, as
+upstream sorts them, and groups by size, then by first file under the port's
+locale order, so the report does not depend on the order the index stores its
+edges in. A group whose first file starts with a non-ASCII letter or mark can
+sit elsewhere in the list than upstream's ICU order puts it. The text of a project with
 two groups:
 
 ```text
