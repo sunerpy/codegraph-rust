@@ -888,9 +888,13 @@ building namespace unreadable rather than publishing a partial database.
 An incremental sync's writer raises `wal_autocheckpoint` from SQLite's 1000
 pages to the WAL valve threshold in pages (never below 1000), unless
 `CODEGRAPH_NO_WAL_DEFER=1`. The sync ends with a `wal_checkpoint(TRUNCATE)` that
-folds every frame it wrote, so a checkpoint before it only copied pages that
-later transactions of the same sync wrote again. Commit points and
-`synchronous=NORMAL` stay as they are.
+folds every frame it wrote, so a checkpoint before it repeated work the closing
+one does anyway: pages later transactions rewrote, plus a WAL and a database
+fsync each. Commit points and `synchronous=NORMAL` stay as they are, so a crash
+still leaves a committed prefix of the sync's transactions. Until the closing
+checkpoint the WAL can grow to the valve threshold, and after a power loss the
+sync's committed transactions are durable only once that checkpoint has run
+(before, at each 1000-page checkpoint); the next sync redoes what was lost.
 
 Readers and writers are state-gated. The permanent lock file is a capability tied
 to the resolved database parent; a path string or stale PID alone is not write
