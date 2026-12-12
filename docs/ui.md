@@ -265,9 +265,13 @@ list, and a file with other top-level calls is ranked on those.
 A directed Flow (`from` and `to`) looks its two ends up by the names as
 written, a symbol's own name: a two-letter method, a Ruby `valid?` or `save!` and
 an Objective-C selector such as `initWithFrame:` are found as any other name. A
-`symbols` Flow takes the symbol-shaped words of its query, and of two routes of
-one length to a symbol it keeps the one that ends on fewer unnamed symbols, then
-the one through more of the named ones, not the one the index lists first.
+`symbols` Flow takes the names of its query as explore's Flow does, in any
+script, and keeps every route to a symbol that no other route beats: one that
+gets there in no more hops, through as many named symbols, ending on no more
+unnamed ones. A longer route through a named symbol is kept beside a shorter
+one through an unnamed symbol, so the Flow can still pass the named one; of two
+routes of one length the one through more of the named symbols wins, not the
+one the index lists first; and no route passes a symbol twice.
 
 The routes list, and the routes among the entry points, hold one row per
 route: the handler a resolver bound to it (a screen's component, such as a Nuxt

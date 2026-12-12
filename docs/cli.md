@@ -837,7 +837,13 @@ How the answer is built:
   point is named in it as a distinctive identifier or carries two of its terms
   in its name or directory, the Markdown ends with
   `### ⚠️ Low-confidence match` and points to `codegraph_explore`,
-  `codegraph_search` and `codegraph_files`.
+  `codegraph_search` and `codegraph_files`. A distinctive identifier has an
+  underscore, a digit or a capital after its first letter, or is a name in
+  Han, kana or Hangul, which has no case to show it is one, so a task such as
+  `注文処理 在庫確認` that names its entry points gets no note. For this rule the
+  task's names with a letter outside ASCII are read whole (`état`, `寻路服务`), and a name
+  that switches from Han, kana or Hangul to another script also by its parts
+  (`NavMeshAgent类型` also names `NavMeshAgent` and `类型`).
 
 Markdown has `## Code Context`, `**Query:**`, `### Entry Points` (generated
 files last), `### Related Symbols` (up to ten other symbols outside generated

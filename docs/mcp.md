@@ -440,9 +440,17 @@ spreads that budget over more files rather than returning more text.
 When the query names two or more callables that a call chain of three or more
 connects, the response opens with a **Flow** section: the longest chain among
 them, one numbered line per symbol (`2. run (src/app.ts:3)`) and one `↓` line
-per hop. At most one unnamed symbol may bridge two named ones, and of two
-equally long routes the Flow takes the one through the symbols the query names;
-the search is the viewer's Flow search. A hop reads as its edge kind (`calls`,
+per hop. At most one unnamed symbol may bridge two named ones. Each symbol
+keeps every route to it that no other route beats, one that gets there in no
+more hops, through as many named symbols, ending on no more unnamed ones, so a
+longer route through a named symbol is kept beside a shorter one through an
+unnamed symbol: where `entry` calls `mid1` and `mid2`, `mid1` calls `deep`, and
+`deep` and `mid2` both call `leaf`, the Flow of `entry deep leaf` is `entry →
+mid1 → deep → leaf`. Of two equally long routes the Flow takes the one through
+more of the symbols the query names, and no route passes a symbol twice. The
+query's names are read as explore reads them (**What explore gathers** below),
+in any script, so a call chain named in Chinese (`入口 末端`) has a Flow too; the
+search is the viewer's Flow search. A hop reads as its edge kind (`calls`,
 `navigates`), or, for a synthesized hop, as `dynamic: <mechanism> @<wiring
 site>`, and names the conditions its call runs under, read from the caller's
 current source: `↓ calls (when !busy && ready)` lists the branches around the
@@ -607,9 +615,12 @@ points' callers and callees in the files already gathered join, and so does
 every definition a query token names: a camelCase, PascalCase, snake_case or
 qualified token always, a bare lowercase word only where another query token
 is defined in the same file, so an ordinary English word in a question does not
-seed its namesake. A token is an identifier, or identifiers joined by `.` or
-`::`: a word holding a single colon (`Account:deposit`, `pkg.mod:main`,
-`localhost:8080`) is searched but names no symbol, though the lookup a named
+seed its namesake. A token is a name in any script, or names joined by `.` or
+`::`, of at least three characters, or two in Han, kana or Hangul (`入口`,
+`로그인`); a word is cut where Han, kana or Hangul meets another script, so
+`NavMeshAgent类型` names `NavMeshAgent` and `类型`. A word holding a single colon
+(`Account:deposit`, `pkg.mod:main`, `localhost:8080`) is searched but names no
+symbol, though the lookup a named
 token goes through reads a single colon as a scope, as the **Which definitions a
 written name selects** paragraph under `codegraph_node` below describes.
 
@@ -810,7 +821,7 @@ under the same rules: `Account:deposit` selects `Account::deposit` and never
 as written is tried against every language's definitions at once, so a node
 named exactly so in any language, such as the TypeScript key `user:created`,
 keeps the colon reading from running. Explore's named symbols and Flow take a
-query's words only when they are identifiers joined by `.` or `::`, so a word
+query's words only when they are names joined by `.` or `::`, so a word
 holding a single colon names no symbol there. As written, a node whose qualified
 name is the whole name is selected too, beside the matcher's selection, though
 its name is not the last part: an Express route
