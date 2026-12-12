@@ -675,11 +675,13 @@ differences:
   glyph; it prints the not-a-type sentence without colby's info glyph. JSON
   carries `file` and `note` as `null` when they are not set, where colby leaves
   them out.
-- `--file` has no `-f` short form, as on `callers` and `impact`, and a
-  `--depth` that is negative or not a whole number is a usage error (exit
-  status 2), where colby reads a negative value, or one that is not a number,
-  as 1 (`-1` lists the direct implementors) and cuts a fraction to its whole
-  part.
+- `--file` has no `-f` short form, as on `callers` and `impact`.
+- colby reads `--depth` with `parseInt`, from its leading digits: `3abc` and
+  ` 3` read as 3, `1e3` as 1 and `2.5` as 2, a negative value, 0, an empty
+  value and one that does not start with a number read as 1, and a value above
+  6 reads as 6. The port reads 0 as 1 and a value above 6 as 6 too, and every
+  other value in that list is a usage error (exit status 2). `+3` reads as 3
+  in both.
 
 ## Custom Lua module loaders (Rust-original, #1617)
 
