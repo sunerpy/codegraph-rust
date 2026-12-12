@@ -203,7 +203,10 @@ confined to `codegraph_explore` and `codegraph_status`.
     into (`Engine::ServeHTTP` is two, and a pasted JSON blob keeps its first
     ones as one word), where colby's are the parts, compounds and stems
     `extractSearchTerms` gives, and the words either list keeps are searched
-    together, once each, in the order they come.
+    together, once each, in the order they come. A symbol name there is
+    ASCII-shaped, so a Han, kana or Hangul word counts only as a term, where
+    colby counts it among the symbols since `c12a7b6a` (#3031); this is left
+    for the next round.
   - Explore's search leaves out three kinds of full-text term a syntax
     character cut off a longer word: a term of one letter or digit (the `s` of
     `what's`, the `1,` of `retry:1,`), a term of digits alone (the `10.0,` and
@@ -313,8 +316,12 @@ confined to `codegraph_explore` and `codegraph_status`.
     enum to its fields' types and a Dart extension to its `on` type; the
     C-family edges come with the extractor change
     that adds them.
-  - Left for the next round: #2789, and the dominant file's directory boost
-    (#2575, #2785). `getTopRouteFile` is N/A: nothing in explore reads it.
+  - Left for the next round: #2789, the dominant file's directory boost
+    (#2575, #2785), and the search terms of `c12a7b6a` (#3031): the port's
+    `extract_search_terms`, which scores a result's path against the query,
+    keeps its #1372 rule for non-ASCII words, with no ASCII view, no cut where
+    Han, kana or Hangul meets another script, and two characters enough in any
+    script. `getTopRouteFile` is N/A: nothing in explore reads it.
   - **N/A: naming `codegraph_node` only when it is served (#2783's fourth
     rule).** colby's trim footer and dynamic-dispatch note name
     `codegraph_node` only when `tools/list` shows it, because its default
