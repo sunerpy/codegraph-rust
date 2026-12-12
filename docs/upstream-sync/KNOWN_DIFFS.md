@@ -2012,7 +2012,7 @@ how a path is compared are in [`mcp.md`](../mcp.md#sensitive-folders).
   refusal names `codegraph sync` (`state_rejected_recovery`,
   `crates/codegraph-store/src/connection.rs`), or `codegraph init` while the
   index still carries the uninit tombstone, which `sync` refuses
-  (`CodeGraphEngine::open_within`, `crates/codegraph-mcp/src/engine.rs`). `codegraph_status` gives colby's
+  (`refusal_beside_the_uninit_tombstone`, the same file). `codegraph_status` gives colby's
   three version lines, and `Re-index recommended` reads `no` for every index it
   answers from ([MCP reference](../mcp.md#tool-usage-notes)).
 

@@ -225,31 +225,17 @@ pub struct CodeGraphEngine {
 }
 
 /// `refusal`, the read gate's answer for the index at `paths`, with the
-/// recovery that works. `sync` refuses an index that still carries the uninit
-/// tombstone and only `init` rebuilds it, so an outdated one beside it names
-/// `codegraph init`, as the CLI's read commands do; every other refusal names
-/// what the store's message names. The tombstone is looked for in the index
-/// root `paths` resolved, as the read gate looks for it beside a current
-/// index; when its presence cannot be told, `init` is named, since it
-/// recovers either way.
+/// recovery that works there: beside the uninit tombstone, which `sync`
+/// refuses, an outdated index names `codegraph init`, as the CLI's read
+/// commands do ([`codegraph_store::refusal_beside_the_uninit_tombstone`]).
+/// Every other refusal stays the store's error.
 fn refusal_naming_its_recovery(
     paths: &codegraph_core::IndexPaths,
     refusal: codegraph_store::StoreError,
 ) -> anyhow::Error {
-    match refusal {
-        codegraph_store::StoreError::StateRejected {
-            status: status @ codegraph_store::ExtractionStatus::Outdated { .. },
-        } if !matches!(
-            fs::symlink_metadata(paths.tombstone()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound
-        ) =>
-        {
-            anyhow::anyhow!(
-                "state-gated Store open rejected index state {status} and still carries an uninit \
-                 tombstone; run `codegraph init` to rebuild it"
-            )
-        }
-        refusal => refusal.into(),
+    match codegraph_store::refusal_beside_the_uninit_tombstone(paths, &refusal) {
+        Some(message) => anyhow::anyhow!(message),
+        None => refusal.into(),
     }
 }
 

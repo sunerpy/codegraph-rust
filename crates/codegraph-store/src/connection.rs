@@ -399,6 +399,37 @@ fn state_rejected_recovery(status: &ExtractionStatus) -> &'static str {
     }
 }
 
+/// The message of `refusal`, the read gate's refusal of the index at `paths`,
+/// when the recovery its own message names does not work there; `None` when
+/// it does.
+///
+/// `sync` refuses an index that still carries the uninit tombstone, and only
+/// an explicit `init` rebuilds under it, so an outdated or a replaced index
+/// beside the tombstone names `codegraph init` where
+/// [`state_rejected_recovery`] names `codegraph sync`. The tombstone is looked
+/// for with `symlink_metadata` at `paths.tombstone()`, the fixed file the read
+/// gate looks for beside a current index, and nothing else is probed; when its
+/// presence cannot be told, `init` is named, since it recovers either way.
+#[must_use]
+pub fn refusal_beside_the_uninit_tombstone(
+    paths: &IndexPaths,
+    refusal: &StoreError,
+) -> Option<String> {
+    let StoreError::StateRejected {
+        status: status @ (ExtractionStatus::Outdated { .. } | ExtractionStatus::Replaced { .. }),
+    } = refusal
+    else {
+        return None;
+    };
+    if matches!(artifact_exists(&paths.tombstone()), Ok(false)) {
+        return None;
+    }
+    Some(format!(
+        "state-gated Store open rejected index state {status} and still carries an uninit \
+         tombstone; run `codegraph init` to rebuild it"
+    ))
+}
+
 #[derive(Debug)]
 pub struct Store {
     // Field order is protocol behavior: Rust drops fields in declaration order,
@@ -2832,5 +2863,61 @@ mod tests {
         for sidecar in &sidecars {
             assert!(!sidecar.exists(), "{} is still there", sidecar.display());
         }
+    }
+
+    /// Beside the uninit tombstone, an outdated or a replaced index's refusal
+    /// names `init` and not the `sync` its own message names; without the
+    /// tombstone, and for every other refusal, the store's message stands.
+    #[test]
+    fn a_refusal_beside_the_uninit_tombstone_names_init() {
+        let project = std::env::temp_dir().join(format!(
+            "codegraph-conn-tombstoned-refusal-{}-{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&project).unwrap();
+        let paths = IndexPaths::resolve(&project, None).unwrap();
+        std::fs::create_dir_all(paths.current_root()).unwrap();
+        let rejected = |status| StoreError::StateRejected { status };
+        let outdated = rejected(ExtractionStatus::Outdated { built: 1 });
+        let replaced = rejected(ExtractionStatus::Replaced {
+            reason: ReplacedReason::BindingMismatch,
+        });
+        let others = [
+            rejected(ExtractionStatus::Building {
+                built: CURRENT_EXTRACTION_VERSION,
+            }),
+            rejected(ExtractionStatus::Uninitialized),
+            StoreError::CurrentTombstoned {
+                path: paths.tombstone(),
+            },
+        ];
+        for refusal in [&outdated, &replaced].into_iter().chain(&others) {
+            assert_eq!(refusal_beside_the_uninit_tombstone(&paths, refusal), None);
+        }
+        assert!(outdated.to_string().contains("run `codegraph sync`"));
+
+        std::fs::write(paths.tombstone(), b"uninitialized\n").unwrap();
+        for (refusal, status) in [(&outdated, "outdated"), (&replaced, "replaced")] {
+            let message = refusal_beside_the_uninit_tombstone(&paths, refusal)
+                .unwrap_or_else(|| panic!("{refusal} names its own recovery"));
+            assert!(
+                message.starts_with(&format!(
+                    "state-gated Store open rejected index state {status}"
+                )),
+                "{message}"
+            );
+            assert!(
+                message.ends_with(
+                    "and still carries an uninit tombstone; run `codegraph init` to rebuild it"
+                ),
+                "{message}"
+            );
+            assert!(!message.contains("codegraph sync"), "{message}");
+        }
+        for refusal in &others {
+            assert_eq!(refusal_beside_the_uninit_tombstone(&paths, refusal), None);
+        }
+        std::fs::remove_dir_all(&project).unwrap();
     }
 }

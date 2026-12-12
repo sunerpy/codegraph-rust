@@ -2029,6 +2029,10 @@ fn authorize_daemon_startup(project_root: &Path) -> Result<codegraph_daemon::Sta
             } else {
                 "absent"
             };
+            // Beside the uninit tombstone, which `sync` refuses, the store's
+            // own recovery would name `sync`; the refusal names `init` instead.
+            let error = codegraph_store::refusal_beside_the_uninit_tombstone(&paths, &error)
+                .unwrap_or_else(|| error.to_string());
             let refusal = format!(
                 "refusing to start a daemon for {}: {error}; index state is {status} and its \
                  uninitialized tombstone is {tombstone}. This daemon did not publish a pid or \

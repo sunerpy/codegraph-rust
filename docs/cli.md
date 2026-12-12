@@ -2642,6 +2642,8 @@ upgrade, since `sync` refuses an index beside the tombstone: the read command
 says the index ``still carries an uninit tombstone; run `codegraph init <path>`
 to rebuild it``, and the MCP answer ends with
 ``still carries an uninit tombstone; run `codegraph init` to rebuild it``.
+A daemon does not start on such an index, and the refusal it writes to
+`daemon.log` names `codegraph init` the same way.
 An MCP session upgrades a complete older index
 as well:
 in the default daemon mode the project's daemon rebuilds it the same way before it
