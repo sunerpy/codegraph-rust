@@ -354,9 +354,10 @@ the nodes it adds or removes touch the names it declares, which re-opens
 the references to them as any declaration does, and they resolve again on
 the view.
 
-A TypeScript or JavaScript reference written outside every named class
-expression (`register(class Widget {…})`), or naming one it is not written
-in, resolves the same way on a class-expression-free view: a twin, built
+A TypeScript, TSX, JavaScript, JSX or ArkTS reference, or one in a Vue,
+Svelte or Astro script, written outside every named class expression
+(`register(class Widget {…})`), or naming one it is not written in,
+resolves the same way on a class-expression-free view: a twin, built
 the first time such a reference asks, whose lookups by name, lower name,
 qualified name, kind and file, and the method and callable lookups over
 them, leave out the classes those expressions declare and their members,
