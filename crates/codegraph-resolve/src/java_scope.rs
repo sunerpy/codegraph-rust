@@ -518,6 +518,35 @@ fn first_in_file(
         .min_by_key(|node| node.start_line)
 }
 
+/// The node of `candidate`'s file named `owner_qualified` that owns it: the
+/// one whose lines hold it, a Java type before any other; with none, a Java
+/// type of that name, else the first by line. Which same-named field,
+/// constant or method comes first does not decide whether it is nested.
+fn owner_in_file(
+    owner_qualified: &str,
+    candidate: &Node,
+    context: &dyn ResolutionContext,
+) -> Option<Arc<Node>> {
+    let holds = |node: &Node| {
+        node.start_line <= candidate.start_line && candidate.start_line <= node.end_line
+    };
+    context
+        .get_nodes_by_qualified_name_shared(owner_qualified)
+        .into_iter()
+        .filter(|node| {
+            node.file_path == candidate.file_path
+                && !matches!(node.kind, NodeKind::Namespace | NodeKind::File)
+        })
+        .min_by(|a, b| {
+            (!holds(a), !is_java_type_kind(a.kind), a.start_line, &a.id).cmp(&(
+                !holds(b),
+                !is_java_type_kind(b.kind),
+                b.start_line,
+                &b.id,
+            ))
+        })
+}
+
 /// The type an anonymous class instantiates: `NodeFilter` of
 /// `<NodeFilter$anon@12>`, read from its name or the last segment of its
 /// qualified name.
@@ -732,17 +761,12 @@ impl<'r> JavaTypeSite<'r> {
             return true;
         }
         // Nested only inside a type the file declares; a class local to a
-        // method is the lexical rule's to judge.
+        // method is the lexical rule's to judge. A same-named constant,
+        // field or method declared before the owning type leaves the type
+        // nested.
         let owner_qualified = segments[..segments.len().saturating_sub(1)].join("::");
         let owner = (segments.len() > 1)
-            .then(|| {
-                first_in_file(
-                    &owner_qualified,
-                    &candidate.file_path,
-                    |node| !matches!(node.kind, NodeKind::Namespace | NodeKind::File),
-                    context,
-                )
-            })
+            .then(|| owner_in_file(&owner_qualified, candidate, context))
             .flatten();
         if owner
             .as_ref()
