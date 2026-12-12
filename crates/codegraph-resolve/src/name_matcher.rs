@@ -5149,6 +5149,40 @@ pub(crate) fn normalize_inferred_type_name(raw: &str) -> Option<String> {
     Some(seg.to_string())
 }
 
+/// How many receiver-type patterns Java has ([`java_receiver_pattern`]).
+const JAVA_RECEIVER_PATTERNS: usize = 3;
+
+/// Receiver-type patterns, each with the check its match needs.
+type PatternSet = Vec<(Regex, PatternCheck)>;
+
+/// Java's receiver-type pattern `index` for the escaped receiver `r`, in
+/// [`local_receiver_type_patterns`]' order: an assignment of `new T`, a
+/// typed declaration or parameter, an enhanced-for variable.
+fn java_receiver_pattern(index: usize, r: &str) -> String {
+    match index {
+        0 => format!(r"\b{r}\b\s*=\s*new\s+([A-Za-z_][\w.]*)"),
+        1 => format!(r"\b([A-Z][\w.]*)\s*{TYPE_ARGS}\s+{r}\b\s*[=;,)]"),
+        _ => format!(r"\bfor\s*\(\s*(?:final\s+)?([A-Z][\w.]*)\s*{TYPE_ARGS}\s+{r}\s*:"),
+    }
+}
+
+/// Whether `line` could match Java's receiver pattern `index` for
+/// `receiver` (unescaped); never false where it does. Each pattern writes
+/// the receiver, then past whitespace (`\s` is Unicode's White_Space, as
+/// `trim_start` reads it): `=` and `new`; `=`, `;`, `,` or `)`; `:` after a
+/// `for`.
+fn java_line_may_match(index: usize, line: &str, receiver: &str) -> bool {
+    match index {
+        0 => writes_assignment_of(line, receiver, "new"),
+        1 => writes_before_terminator(line, receiver),
+        _ => {
+            line.contains("for")
+                && occurrences(line, receiver)
+                    .any(|at| line[at + receiver.len()..].trim_start().starts_with(':'))
+        }
+    }
+}
+
 /// Per-language patterns recovering a local variable's (or typed parameter's)
 /// declared type from its declaration/initializer line. Each regex captures the
 /// type in group 1; `r` is the already-escaped receiver name. Ordered
@@ -5259,11 +5293,9 @@ fn local_receiver_type_patterns_tagged(language: Language, r: &str) -> Vec<(Rege
         ],
         // A generic or array type (`Pair<L, R> pair`, `String[] args`) and an
         // enhanced-for variable (upstream #2171).
-        Language::Java => vec![
-            format!(r"\b{r}\b\s*=\s*new\s+([A-Za-z_][\w.]*)"),
-            format!(r"\b([A-Z][\w.]*)\s*{TYPE_ARGS}\s+{r}\b\s*[=;,)]"),
-            format!(r"\bfor\s*\(\s*(?:final\s+)?([A-Z][\w.]*)\s*{TYPE_ARGS}\s+{r}\s*:"),
-        ],
+        Language::Java => (0..JAVA_RECEIVER_PATTERNS)
+            .map(|index| java_receiver_pattern(index, r))
+            .collect(),
         Language::Kotlin => vec![
             format!(r"\b{r}\b\s*=\s*([A-Z][\w.]*)\s*\("),
             format!(r"\b{r}\b\s*:\s*([A-Z][\w.]*)"),
@@ -5459,6 +5491,20 @@ pub(crate) fn infer_local_receiver_declaration(
             )
         })
     };
+    // Java's patterns compile one at a time, once a line could match that
+    // one ([`java_line_may_match`]): a parameter list (`JsonWriter out,`)
+    // needs only the second, and each costs about half a millisecond.
+    let java_compiled: [OnceCell<Arc<PatternSet>>; JAVA_RECEIVER_PATTERNS] = Default::default();
+    let java_pattern = |index: usize| {
+        java_compiled[index].get_or_init(|| {
+            context.compiled_patterns(&format!("receiver:java:{escaped}:{index}"), &|| {
+                Regex::new(&java_receiver_pattern(index, &escaped))
+                    .ok()
+                    .map(|re| vec![(re, PatternCheck::None)])
+                    .unwrap_or_default()
+            })
+        })
+    };
     // The file's lines, `split('\n')` with each `\r` trimmed, from its
     // cached facts rather than a copy split per call (W5-08).
     let facts = context.source_facts(&reference.file_path)?;
@@ -5487,19 +5533,26 @@ pub(crate) fn infer_local_receiver_declaration(
         if !line_may_declare(reference.language, line, scan_receiver) {
             return None;
         }
-        for (re, check) in patterns().iter() {
-            if let Some(caps) = re.captures(line) {
-                if let (Some(whole), Some(m)) = (caps.get(0), caps.get(1)) {
-                    if !check.passes(line, whole, m) {
-                        continue;
-                    }
-                    if let Some(ty) = normalize_inferred_type_name(m.as_str()) {
-                        return Some((ty, m.as_str().to_string()));
-                    }
-                }
+        let declared = |re: &Regex, check: PatternCheck| {
+            let caps = re.captures(line)?;
+            let (whole, m) = (caps.get(0)?, caps.get(1)?);
+            if !check.passes(line, whole, m) {
+                return None;
             }
+            normalize_inferred_type_name(m.as_str()).map(|ty| (ty, m.as_str().to_string()))
+        };
+        if reference.language == Language::Java {
+            return (0..JAVA_RECEIVER_PATTERNS)
+                .filter(|&index| java_line_may_match(index, line, scan_receiver))
+                .find_map(|index| {
+                    java_pattern(index)
+                        .iter()
+                        .find_map(|(re, check)| declared(re, *check))
+                });
         }
-        None
+        patterns()
+            .iter()
+            .find_map(|(re, check)| declared(re, *check))
     };
     // The nearest declaration above the call, each line of the scope read
     // once per receiver however many calls ask (table 9.1 row 24).
@@ -10395,6 +10448,9 @@ mod tests {
         /// context read the edges ([`ResolutionContext::reads_supertype_nodes`]).
         supertype_nodes: HashMap<String, Vec<Node>>,
         imports: HashMap<String, Vec<ImportMapping>>,
+        /// The keys of the pattern sets compiled through this context, in
+        /// order ([`ResolutionContext::compiled_patterns`]).
+        pattern_keys: std::cell::RefCell<Vec<String>>,
     }
 
     impl Ctx {
@@ -10460,6 +10516,14 @@ mod tests {
     }
 
     impl ResolutionContext for Ctx {
+        fn compiled_patterns(
+            &self,
+            key: &str,
+            build: &dyn Fn() -> Vec<(regex::Regex, PatternCheck)>,
+        ) -> Arc<Vec<(regex::Regex, PatternCheck)>> {
+            self.pattern_keys.borrow_mut().push(key.to_string());
+            Arc::new(build())
+        }
         fn get_nodes_in_file(&self, file_path: &str) -> Vec<Node> {
             self.in_file.get(file_path).cloned().unwrap_or_default()
         }
@@ -10539,6 +10603,81 @@ mod tests {
             return_type: None,
             updated_at: 0,
         }
+    }
+
+    /// Java's receiver patterns compile one at a time, once a line could
+    /// match that one: a parameter (`JsonWriter out,`) compiles the typed
+    /// declaration's pattern alone, and finds the type the whole set finds.
+    #[test]
+    fn java_receiver_patterns_compile_only_what_a_line_could_match() {
+        let source = "class W {\n  void write(JsonWriter out, Number value) {\n    out.value(value);\n  }\n}\n";
+        let mut method = mk(
+            "method:write",
+            NodeKind::Method,
+            "write",
+            "W::write",
+            "W.java",
+            Language::Java,
+        );
+        method.start_line = 2;
+        method.end_line = 4;
+        let ctx = Ctx::default()
+            .file("W.java", source)
+            .nodes_in_file("W.java", vec![method]);
+        let r = refv("out.value", EdgeKind::Calls, "W.java", Language::Java, 3);
+        assert_eq!(
+            infer_local_receiver_type("out", &r, &ctx).as_deref(),
+            Some("JsonWriter")
+        );
+        assert_eq!(*ctx.pattern_keys.borrow(), ["receiver:java:out:1"]);
+        let whole = local_receiver_type_patterns(Language::Java, "out");
+        let line = "  void write(JsonWriter out, Number value) {";
+        let found = whole
+            .iter()
+            .find_map(|(re, _)| re.captures(line).map(|caps| caps[1].to_string()));
+        assert_eq!(found.as_deref(), Some("JsonWriter"));
+    }
+
+    /// [`java_line_may_match`] never says no where its pattern matches, with
+    /// Unicode whitespace between the parts too.
+    #[test]
+    fn java_line_may_match_holds_wherever_its_pattern_matches() {
+        let templates = [
+            "Foo {r} = new Bar();",
+            "{r}\u{3000}=\u{a0}new Bar()",
+            "{r}=new Bar()",
+            "final List<String> {r} = new ArrayList<>();",
+            "JsonWriter {r}, Number v",
+            "void f(JsonWriter {r})",
+            "Map<K, V>[] {r};",
+            "Foo\t{r}\u{2003};",
+            "for (Item {r} : items)",
+            "for(final Map.Entry<K, V> {r}\u{a0}: map.entrySet())",
+            "for (int[] {r}: rows)",
+            "{r}.call(); x = {r}",
+            "{r} == new X",
+            "{r} += 1",
+            "for (Item a{r} : items)",
+            "Foo a{r} = new Bar();",
+        ];
+        let mut matched = [0usize; JAVA_RECEIVER_PATTERNS];
+        for receiver in ["out", "value", "e", "x$y", "\u{e9}t\u{e9}"] {
+            let escaped = regex_escape(receiver);
+            for (index, count) in matched.iter_mut().enumerate() {
+                let re = Regex::new(&java_receiver_pattern(index, &escaped)).unwrap();
+                for template in templates {
+                    let line = template.replace("{r}", receiver);
+                    if re.is_match(&line) {
+                        *count += 1;
+                        assert!(
+                            java_line_may_match(index, &line, receiver),
+                            "pattern {index} matches `{line}`"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(matched.iter().all(|&count| count > 0), "{matched:?}");
     }
 
     fn refv(name: &str, kind: EdgeKind, path: &str, lang: Language, line: i64) -> RefView {
