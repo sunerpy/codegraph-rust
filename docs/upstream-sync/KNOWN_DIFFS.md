@@ -1467,8 +1467,13 @@ to match.
   written one, as colby's `matchByQualifiedName`) nor the receiver-word guess
   (the one method of the name, its owner sharing a word with the receiver)
   reads a scope. A chained call or one through a typed receiver still
-  reaches the local type's members. Building the Kotlin class and scoping
-  the partial qualified-name match are left for a later round.
+  reaches the local type's members. A local `object` in a Scala value's block
+  is a module, which the scope does not cover, as one in a `def` body: a call
+  through its name elsewhere (`Solo.s()`) still reaches its member, and a
+  `new Loc()` elsewhere, which the scoped `class Loc` no longer answers,
+  reaches a local `object Loc` of the same name. Building the Kotlin class,
+  scoping the partial qualified-name match and scoping a module under a JVM
+  property are left for a later round.
 - **C/C++ alias signatures (W4-CPP-04, owner 2026-10-12, OD-8).** A
   `type_alias` node's `signature` is its declaration as written; colby records
   no aliased type (`walker.rs`).
