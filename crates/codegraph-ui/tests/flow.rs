@@ -944,3 +944,74 @@ fn no_symbols_flow_goes_round_a_cycle() {
         assert_eq!(ids.len(), chain.steps.len());
     }
 }
+
+/// Upstream `__tests__/cjk-query-tokens.test.ts`'s chain (#1262) and a cycle
+/// of Chinese names.
+fn chinese_names_fixture() -> Project {
+    Project::indexed(&[
+        (
+            "src/zh/a.ts",
+            "import { 中间 } from './b';\nexport function 入口(): number {\n  return 中间() + 1;\n}\n",
+        ),
+        (
+            "src/zh/b.ts",
+            "import { 末端 } from './c';\nexport function 中间(): number {\n  return 末端() * 2;\n}\n",
+        ),
+        (
+            "src/zh/c.ts",
+            "export function 末端(): number {\n  return 42;\n}\n",
+        ),
+        (
+            "src/zh/cycle.ts",
+            "export function 甲方(n: number): number { return n > 0 ? 乙方(n - 1) : 丙方(); }\nexport function 乙方(n: number): number { return 甲方(n); }\nexport function 丙方(): number { return 0; }\n",
+        ),
+    ])
+}
+
+/// The viewer's `symbols` Flow reads Han names as explore's Flow does: it
+/// joins 入口 to 末端 through 中间, passes no symbol of a cycle twice, and
+/// splits the query at an ASCII comma only, so `入口，末端` names nothing.
+#[tokio::test]
+async fn a_symbols_flow_reads_chinese_names() {
+    let project = chinese_names_fixture();
+    let viewer = project.viewer();
+
+    let payload = flow(
+        &viewer,
+        &format!("?symbols={}", encode("入口,末端")),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        payload["query"]["symbols"],
+        serde_json::json!(["入口", "末端"])
+    );
+    assert_eq!(names(&payload["flows"][0]), ["入口", "中间", "末端"]);
+
+    let payload = flow(
+        &viewer,
+        &format!("?symbols={}", encode("甲方,乙方,丙方")),
+        StatusCode::OK,
+    )
+    .await;
+    let flows = payload["flows"].as_array().unwrap();
+    assert_eq!(names(&flows[0]), ["乙方", "甲方", "丙方"]);
+    for chain in flows {
+        let hops = ids(chain);
+        let distinct: HashSet<&String> = hops.iter().collect();
+        assert_eq!(distinct.len(), hops.len(), "{chain}");
+    }
+
+    let payload = flow(
+        &viewer,
+        &format!("?symbols={}", encode("入口，末端")),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(payload["query"]["symbols"], serde_json::json!([]));
+    assert!(payload["flows"].as_array().unwrap().is_empty());
+    assert_eq!(
+        payload["reason"],
+        "Name at least two symbols: a flow is a path between them."
+    );
+}
