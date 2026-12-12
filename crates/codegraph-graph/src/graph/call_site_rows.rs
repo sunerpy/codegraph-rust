@@ -212,14 +212,17 @@ mod tests {
         }
     }
 
-    /// The rows of `edges` read for `node_id`, as (neighbour, recursive,
-    /// sites as kind, line and column).
+    /// A row as its neighbour, its recursive flag and its sites as kind,
+    /// line and column.
+    type Row = (String, bool, Vec<(EdgeKind, Option<i64>, Option<i64>)>);
+
+    /// The rows of `edges` read for `node_id`, with nodes for `known` only.
     fn rows_of(
         node_id: &str,
         direction: CallSiteDirection,
         edges: Vec<Edge>,
         known: &[&str],
-    ) -> Vec<(String, bool, Vec<(EdgeKind, Option<i64>, Option<i64>)>)> {
+    ) -> Vec<Row> {
         let (ids, neighbour_of) = neighbours(&edges, direction);
         let nodes = known
             .iter()
