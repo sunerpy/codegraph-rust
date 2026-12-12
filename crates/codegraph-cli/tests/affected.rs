@@ -486,3 +486,158 @@ fn affected_counts_test_named_python_and_kotlin_files_as_tests() {
         );
     }
 }
+
+/// Writes `files` into a new project and indexes it.
+fn indexed_project_of(label: &str, files: &[(&str, &str)]) -> (TestDir, PathBuf) {
+    let dir = TestDir::new(label);
+    let project = dir.path().join("app");
+    for (rel, content) in files {
+        let path = project.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+    let p = project.to_str().unwrap();
+    let (out, err, ok) = cli(&["init", p]);
+    assert!(ok, "init failed: stdout={out} stderr={err}");
+    (dir, project)
+}
+
+/// The fields of an `affected` answer the walk decides.
+fn walk_result(value: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "affectedTests": value["affectedTests"],
+        "affectedFiles": value["affectedFiles"],
+        "totalDependentsTraversed": value["totalDependentsTraversed"],
+    })
+}
+
+/// A mock beside the code it stands in for, and a helper directly under a
+/// top-level `__tests__/` folder: `src/mocks/db.js` wraps `src/db.js` for
+/// `src/app.test.js`, and `__tests__/helpers.js` wraps it for
+/// `src/seed.test.js`.
+const MOCK_AND_TOP_LEVEL_HELPER: &[(&str, &str)] = &[
+    ("src/db.js", "export function query () { return 1 }\n"),
+    (
+        "src/mocks/db.js",
+        "import { query } from '../db'\n\
+         export function fakeQuery () { return query() }\n",
+    ),
+    (
+        "src/app.test.js",
+        "import { fakeQuery } from './mocks/db'\n\
+         test('app', () => fakeQuery())\n",
+    ),
+    (
+        "__tests__/helpers.js",
+        "import { query } from '../src/db'\n\
+         export function seed () { return query() }\n",
+    ),
+    (
+        "src/seed.test.js",
+        "import { seed } from '../__tests__/helpers'\n\
+         test('seed', () => seed())\n",
+    ),
+];
+
+/// The walk does not go on past a test, so the default test reading decides
+/// where it stops, in both directions. A file under `mocks/` is a test now:
+/// the walk stops there and `src/app.test.js`, which reaches the change only
+/// through it, is not selected. A helper directly under a top-level
+/// `__tests__/` is no test now: the walk goes on through it to
+/// `src/seed.test.js`. Before, the answer was the other way round, the mock
+/// walked through and the helper selected as a test. A `--filter` glob that
+/// names the tests walks through both.
+#[test]
+fn affected_stops_at_a_mock_and_walks_through_a_top_level_tests_helper() {
+    let (_dir, project) = indexed_project_of("mock-walk", MOCK_AND_TOP_LEVEL_HELPER);
+    let p = project.to_str().unwrap();
+
+    let value = affected_json(p, "src/db.js", &[]);
+    assert_eq!(
+        walk_result(&value),
+        serde_json::json!({
+            "affectedTests": ["src/mocks/db.js", "src/seed.test.js"],
+            "affectedFiles": ["__tests__/helpers.js", "src/mocks/db.js", "src/seed.test.js"],
+            "totalDependentsTraversed": 3,
+        }),
+        "{value}"
+    );
+
+    let value = affected_json(p, "src/db.js", &["--filter", "*.test.js"]);
+    assert_eq!(
+        walk_result(&value),
+        serde_json::json!({
+            "affectedTests": ["src/app.test.js", "src/seed.test.js"],
+            "affectedFiles": [
+                "__tests__/helpers.js",
+                "src/app.test.js",
+                "src/mocks/db.js",
+                "src/seed.test.js"
+            ],
+            "totalDependentsTraversed": 4,
+        }),
+        "{value}"
+    );
+}
+
+/// A change to a file the default reading counts as a test selects only that
+/// file: the walk does not start from a test. Before, the mock under `mocks/`
+/// was walked through to the test that uses it.
+#[test]
+fn affected_of_a_mock_selects_only_the_mock() {
+    let (_dir, project) = indexed_project_of("mock-changed", MOCK_AND_TOP_LEVEL_HELPER);
+    let p = project.to_str().unwrap();
+
+    let value = affected_json(p, "src/mocks/db.js", &[]);
+    assert_eq!(
+        walk_result(&value),
+        serde_json::json!({
+            "affectedTests": ["src/mocks/db.js"],
+            "affectedFiles": ["src/mocks/db.js"],
+            "totalDependentsTraversed": 0,
+        }),
+        "{value}"
+    );
+}
+
+/// A production file whose name reads as a test, as okhttp's `ConnectionSpec`
+/// does, is a test to the default reading, as to upstream's `isTestPath`, so
+/// the walk stops at it and `src/client.test.js`, which reaches `src/tls.js`
+/// only through it, is not selected. Before, the walk went on through
+/// `src/ConnectionSpec.js` and `src/client.js` to `src/client.test.js`.
+#[test]
+fn affected_stops_at_a_production_file_whose_name_reads_as_a_test() {
+    let (_dir, project) = indexed_project_of(
+        "spec-name",
+        &[
+            ("src/tls.js", "export function handshake () { return 1 }\n"),
+            (
+                "src/ConnectionSpec.js",
+                "import { handshake } from './tls'\n\
+                 export function connect () { return handshake() }\n",
+            ),
+            (
+                "src/client.js",
+                "import { connect } from './ConnectionSpec'\n\
+                 export function request () { return connect() }\n",
+            ),
+            (
+                "src/client.test.js",
+                "import { request } from './client'\n\
+                 test('request', () => request())\n",
+            ),
+        ],
+    );
+    let p = project.to_str().unwrap();
+
+    let value = affected_json(p, "src/tls.js", &[]);
+    assert_eq!(
+        walk_result(&value),
+        serde_json::json!({
+            "affectedTests": ["src/ConnectionSpec.js"],
+            "affectedFiles": ["src/ConnectionSpec.js"],
+            "totalDependentsTraversed": 1,
+        }),
+        "{value}"
+    );
+}
