@@ -3235,6 +3235,12 @@ matrix! {
     rust_path_into_a_mod_rs_example_root_converges_as_its_mod_line_goes,
     rust_path_into_a_lib_rs_test_root_converges_as_its_mod_line_comes,
     rust_path_into_a_lib_rs_test_root_converges_as_its_mod_line_goes,
+    rust_path_into_a_lib_rs_test_root_a_sibling_test_declares_converges_as_its_mod_line_comes,
+    rust_path_into_a_lib_rs_test_root_a_sibling_test_declares_converges_as_its_mod_line_goes,
+    rust_path_into_a_main_rs_binary_root_a_sibling_binary_declares_converges_as_its_mod_line_comes,
+    rust_path_into_a_main_rs_binary_root_a_sibling_binary_declares_converges_as_its_mod_line_goes,
+    rust_path_into_a_main_rs_binary_root_the_library_reads_as_a_module_converges_as_its_mod_line_comes,
+    rust_path_into_a_main_rs_binary_root_the_library_reads_as_a_module_converges_as_its_mod_line_goes,
     #[ignore = "B-RS2: a walk through a #[path] or cfg_attr-path module that a use, a glob or a cut use elsewhere reaches; closed by porting upstream #3064 and #3184"]
     rust_block_use_converges_as_a_glob_through_a_path_module_goes,
     #[ignore = "B-RS2: a walk through a #[path] or cfg_attr-path module that a use, a glob or a cut use elsewhere reaches; closed by porting upstream #3064 and #3184"]
