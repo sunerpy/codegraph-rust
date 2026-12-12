@@ -125,6 +125,9 @@ struct Caches {
     patterns: std::collections::VecDeque<CompiledPatterns>,
     /// The last few nodes read by id, most recent last.
     nodes_by_id: std::collections::VecDeque<(String, Option<Arc<Node>>)>,
+    /// The per-name patterns compiled for the pass, by pattern
+    /// ([`ResolutionContext::compiled_regex`]).
+    regexes: LruCache<String, Option<regex::Regex>>,
     cfml_tables: Option<Arc<crate::cfml_scope::CfmlTables>>,
     swift_tables: Option<Arc<crate::swift_type_visibility::SwiftTables>>,
     objc_tables: Option<Arc<crate::objc_scope::ObjcTables>>,
@@ -144,6 +147,11 @@ type CompiledPatterns = (
 /// megabyte or more (CFML's eight about 3.3 MB), so a few, enough for the
 /// receivers one file's references write in turn.
 const PATTERN_MEMO_LIMIT: usize = 8;
+
+/// The most per-name regexes a store context keeps
+/// ([`ResolutionContext::compiled_regex`]): each a few kilobytes, far fewer
+/// than a receiver's pattern set.
+const REGEX_MEMO_LIMIT: usize = 512;
 
 /// The most nodes a store context keeps by id: the gates one reference passes
 /// read its target's node in turn, each a query of its own otherwise.
@@ -197,6 +205,7 @@ impl Caches {
             dart_libraries: None,
             patterns: std::collections::VecDeque::new(),
             nodes_by_id: std::collections::VecDeque::new(),
+            regexes: LruCache::new(REGEX_MEMO_LIMIT),
             cfml_tables: None,
             swift_tables: None,
             objc_tables: None,
@@ -347,6 +356,7 @@ impl<'a> StoreResolutionContext<'a> {
         c.dart_libraries = None;
         c.patterns.clear();
         c.nodes_by_id.clear();
+        c.regexes.clear();
         c.cfml_tables = None;
         c.swift_tables = None;
         c.objc_tables = None;
@@ -1042,6 +1052,18 @@ impl ResolutionContext for StoreResolutionContext<'_> {
         set
     }
 
+    fn compiled_regex(&self, pattern: &str) -> Option<regex::Regex> {
+        if let Some(compiled) = self.caches.borrow_mut().regexes.get(pattern) {
+            return compiled;
+        }
+        let compiled = regex::Regex::new(pattern).ok();
+        self.caches
+            .borrow_mut()
+            .regexes
+            .set(pattern.to_string(), compiled.clone());
+        compiled
+    }
+
     fn cfml_tables(&self) -> Arc<crate::cfml_scope::CfmlTables> {
         Arc::clone(
             self.caches
@@ -1528,6 +1550,35 @@ mod tests {
         ));
         let other = StoreResolutionContext::new(&store, root.to_string_lossy());
         assert!(!Arc::ptr_eq(&context.route_tables(), &other.route_tables()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A pass compiles each per-name pattern once: the second ask is the
+    /// first's regex (its pattern text is the same allocation), which matches
+    /// as a fresh compile does. A pattern that does not compile is `None`
+    /// every time, and another pass compiles its own.
+    #[test]
+    fn a_pass_compiles_each_per_name_pattern_once() {
+        let root = temp_root("regex-memo");
+        let store = open_store(&root);
+        let context = StoreResolutionContext::new(&store, root.to_string_lossy());
+        let pattern = r"(?-u:\b)value\s*(?:<[^<>()]*>)?\s*\(";
+        let first = context.compiled_regex(pattern).expect("compiles");
+        let again = context.compiled_regex(pattern).expect("compiles");
+        assert_eq!(first.as_str().as_ptr(), again.as_str().as_ptr());
+        let fresh = regex::Regex::new(pattern).unwrap();
+        for text in ["out.value(x)", "value <T> (", "values(", "avalue("] {
+            assert_eq!(
+                again.find(text).map(|m| m.range()),
+                fresh.find(text).map(|m| m.range()),
+                "{text}"
+            );
+        }
+        assert!(context.compiled_regex("(unclosed").is_none());
+        assert!(context.compiled_regex("(unclosed").is_none());
+        let other = StoreResolutionContext::new(&store, root.to_string_lossy());
+        let elsewhere = other.compiled_regex(pattern).expect("compiles");
+        assert_ne!(first.as_str().as_ptr(), elsewhere.as_str().as_ptr());
         let _ = std::fs::remove_dir_all(&root);
     }
 

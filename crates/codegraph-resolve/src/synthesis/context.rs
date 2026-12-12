@@ -398,6 +398,10 @@ impl ResolutionContext for ViewContext<'_, '_> {
         self.store.compiled_patterns(key, build)
     }
 
+    fn compiled_regex(&self, pattern: &str) -> Option<regex::Regex> {
+        self.store.compiled_regex(pattern)
+    }
+
     fn cfml_tables(&self) -> Arc<crate::cfml_scope::CfmlTables> {
         self.untracked("cfml_tables");
         self.store.cfml_tables()

@@ -818,6 +818,17 @@ pub trait ResolutionContext {
         Arc::new(build())
     }
 
+    /// `pattern` compiled by [`regex::Regex::new`], `None` when it does not
+    /// compile: for the patterns a resolution writes per name (a type
+    /// parameter's bounds, a call's argument list), which recur within a
+    /// file. A compiled regex is the same whichever call compiled it, so a
+    /// context that resolves one sync's references in turn keeps them for its
+    /// pass; the default, and a context shared by a parallel pass, compiles
+    /// each time.
+    fn compiled_regex(&self, pattern: &str) -> Option<regex::Regex> {
+        regex::Regex::new(pattern).ok()
+    }
+
     /// The CFML `extends` chains of one resolution pass (W4-CF-01).
     fn cfml_tables(&self) -> Arc<crate::cfml_scope::CfmlTables> {
         Arc::new(crate::cfml_scope::CfmlTables::new())

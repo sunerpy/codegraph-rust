@@ -619,29 +619,36 @@ fn type_parameter_bound_in(
     if !uppercase {
         return TypeParameterBound::NotParameter;
     }
+    // Each pattern below writes the name: a head without it matches none.
+    let heads: Vec<String> = decls
+        .iter()
+        .map(|decl| head_before_brace(decl, 6, context))
+        .collect();
+    if !heads.iter().any(|head| head.contains(type_name)) {
+        return TypeParameterBound::NotParameter;
+    }
     let t = regex::escape(type_name);
     let variance = r"(?:in\s+|out\s+|reified\s+)?";
-    let (Ok(bound), Ok(where_bound), Ok(declared)) = (
-        Regex::new(&format!(
+    let (Some(bound), Some(where_bound), Some(declared)) = (
+        context.compiled_regex(&format!(
             r"[<,]\s*{variance}{t}\s*(?:extends|:)\s*([A-Z][A-Za-z0-9_.]*)"
         )),
-        Regex::new(&format!(r"(?-u:\b)where\s+{t}\s*:\s*([A-Z][A-Za-z0-9_.]*)")),
-        Regex::new(&format!(r"[<,]\s*{variance}{t}\s*[,>]")),
+        context.compiled_regex(&format!(r"(?-u:\b)where\s+{t}\s*:\s*([A-Z][A-Za-z0-9_.]*)")),
+        context.compiled_regex(&format!(r"[<,]\s*{variance}{t}\s*[,>]")),
     ) else {
         return TypeParameterBound::NotParameter;
     };
     let mut is_declared = false;
-    for decl in decls {
-        let head = head_before_brace(decl, 6, context);
+    for head in &heads {
         let found = bound
-            .captures(&head)
-            .or_else(|| where_bound.captures(&head))
+            .captures(head)
+            .or_else(|| where_bound.captures(head))
             .map(|caps| caps[1].to_string());
         if let Some(found) = found {
             let last = found.rsplit('.').next().unwrap_or(&found).to_string();
             return TypeParameterBound::Bound(last);
         }
-        if declared.is_match(&head) {
+        if declared.is_match(head) {
             is_declared = true;
         }
     }
@@ -848,6 +855,78 @@ mod tests {
             return_type: None,
             updated_at: 0,
         }
+    }
+
+    /// One Java file's source, for the type-parameter heads.
+    struct OneSource(&'static str);
+
+    impl ResolutionContext for OneSource {
+        fn get_nodes_in_file(&self, _file_path: &str) -> Vec<Node> {
+            Vec::new()
+        }
+        fn get_nodes_by_name(&self, _name: &str) -> Vec<Node> {
+            Vec::new()
+        }
+        fn get_nodes_by_qualified_name(&self, _qualified_name: &str) -> Vec<Node> {
+            Vec::new()
+        }
+        fn get_nodes_by_kind(&self, _kind: NodeKind) -> Vec<Node> {
+            Vec::new()
+        }
+        fn file_exists(&self, _file_path: &str) -> bool {
+            true
+        }
+        fn read_file(&self, _file_path: &str) -> Option<String> {
+            Some(self.0.to_string())
+        }
+        fn get_project_root(&self) -> &str {
+            "/proj"
+        }
+        fn get_all_files(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn get_nodes_by_lower_name(&self, _lower_name: &str) -> Vec<Node> {
+            Vec::new()
+        }
+        fn get_node_by_id(&self, _id: &str) -> Option<Node> {
+            None
+        }
+        fn get_import_mappings(
+            &self,
+            _file_path: &str,
+            _language: Language,
+        ) -> Vec<crate::types::ImportMapping> {
+            Vec::new()
+        }
+    }
+
+    /// A type parameter's bound is read from the heads of the declarations
+    /// around a call, and a name no head writes is no type parameter.
+    #[test]
+    fn a_type_parameter_bound_is_read_from_the_heads_that_name_it() {
+        let context = OneSource(
+            "class Box<T extends Number> {\n  <U> void put(U u, T t) {\n    t.intValue();\n  }\n}\n",
+        );
+        let mut class = test_node("Box");
+        class.file_path = "Box.java".to_string();
+        class.language = Language::Java;
+        class.end_line = 5;
+        let mut method = class.clone();
+        method.kind = NodeKind::Method;
+        method.name = "put".to_string();
+        method.start_line = 2;
+        method.end_line = 4;
+        let decls = [Arc::new(class), Arc::new(method)];
+        let bound = |name: &str| type_parameter_bound_in(name, &decls, &context);
+        assert_eq!(bound("T"), TypeParameterBound::Bound("Number".to_string()));
+        assert_eq!(bound("U"), TypeParameterBound::Unbounded);
+        assert_eq!(bound("Number"), TypeParameterBound::NotParameter);
+        assert_eq!(bound("Missing"), TypeParameterBound::NotParameter);
+        assert_eq!(bound("lower"), TypeParameterBound::NotParameter);
+        assert_eq!(
+            type_parameter_bound_in("T", &[], &context),
+            TypeParameterBound::NotParameter
+        );
     }
 
     #[test]
