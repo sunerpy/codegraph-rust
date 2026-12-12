@@ -397,6 +397,25 @@ impl Roots {
         }
     }
 
+    /// The other directory a target root named neither `lib.rs` nor
+    /// `main.rs` places its modules in: that of its name (`src/bin/cli` for
+    /// `src/bin/cli.rs`), as the module another root's `mod cli;` (or a
+    /// library's file) makes of it, which the resolver reads apart from the
+    /// root; none for any other file.
+    fn alt_dir(&self, path: &str) -> Option<String> {
+        let base = path.rsplit('/').next().unwrap_or(path);
+        (self.all.contains(path) && !matches!(base, "lib.rs" | "main.rs" | "mod.rs"))
+            .then(|| path.strip_suffix(".rs").unwrap_or(path).to_string())
+    }
+
+    /// The directories a Rust file's modules live in: [`Self::module_dir`],
+    /// and [`Self::alt_dir`] for a root that has one.
+    fn module_dirs(&self, path: &str) -> Vec<String> {
+        let mut dirs = vec![self.module_dir(path)];
+        dirs.extend(self.alt_dir(path));
+        dirs
+    }
+
     /// The directory the files inside a Rust file's module are below: its
     /// module directory ([`Self::module_dir`]), but for a narrow root the
     /// directory of its name (`tests/it` for `tests/it.rs`).
@@ -510,39 +529,45 @@ impl Target {
             return is_within(path, &self.file, roots);
         }
         path == self.file
-            || path.starts_with(&format!(
-                "{}/",
-                join(&roots.module_dir(&self.file), &self.block)
-            ))
+            || module_block_dirs(&self.file, &self.block, roots)
+                .iter()
+                .any(|dir| path.starts_with(&format!("{dir}/")))
     }
 
-    /// The directory the files of the modules this one declares live in,
-    /// at any depth: its file's module directory, or that of its inline
-    /// module.
-    fn tree_dir(&self, roots: &Roots) -> String {
-        module_block_dir(&self.file, &self.block, roots)
+    /// The directories the files of the modules this one declares live
+    /// in, at any depth: its file's module directories, or those of its
+    /// inline module ([`module_block_dirs`]).
+    fn tree_dirs(&self, roots: &Roots) -> Vec<String> {
+        module_block_dirs(&self.file, &self.block, roots)
     }
 }
 
-/// The directory the files inside the module at `block` of the file `path`
-/// (its top level for an empty `block`) are below ([`Roots::inside_dir`]).
-fn held_dir(path: &str, block: &str, roots: &Roots) -> String {
+/// The directories the files inside the module at `block` of the file
+/// `path` (its top level for an empty `block`) are below
+/// ([`Roots::inside_dir`], [`module_block_dirs`]).
+fn held_dirs(path: &str, block: &str, roots: &Roots) -> Vec<String> {
     if block.is_empty() {
-        roots.inside_dir(path)
+        vec![roots.inside_dir(path)]
     } else {
-        module_block_dir(path, block, roots)
+        module_block_dirs(path, block, roots)
     }
 }
 
-/// The directory the files of the modules declared at `block` of the file
-/// `path` (its top level for an empty `block`) live in.
-fn module_block_dir(path: &str, block: &str, roots: &Roots) -> String {
-    let dir = roots.module_dir(path);
-    if block.is_empty() {
-        dir
-    } else {
-        join(&dir, block)
-    }
+/// The directories the files of the modules declared at `block` of the
+/// file `path` (its top level for an empty `block`) live in, one for each
+/// directory the file's modules live in ([`Roots::module_dirs`]).
+fn module_block_dirs(path: &str, block: &str, roots: &Roots) -> Vec<String> {
+    roots
+        .module_dirs(path)
+        .into_iter()
+        .map(|dir| {
+            if block.is_empty() {
+                dir
+            } else {
+                join(&dir, block)
+            }
+        })
+        .collect()
 }
 
 /// Whether the module `inner` is `outer` or one declared inside it, inline
@@ -842,7 +867,9 @@ impl Rows {
             // alone, `mod` line or not, as the resolver reads it; a root of
             // another target, only those its `mod` lines declare.
             if inside && !self.graph(project_root).is_other_root(&target.file) {
-                brought.extend(self.file_modules(&target.tree_dir(&self.roots)));
+                for dir in target.tree_dirs(&self.roots) {
+                    brought.extend(self.file_modules(&dir));
+                }
             }
             self.tree_names(&target, readers, project_root, out);
             for (segs, local, visible) in next {
@@ -910,20 +937,26 @@ impl Rows {
         name: &str,
         project_root: &Path,
     ) -> Vec<(Target, String)> {
-        let own_dir = join(&target.tree_dir(&self.roots), name);
+        let own_dirs: Vec<String> = target
+            .tree_dirs(&self.roots)
+            .iter()
+            .map(|dir| join(dir, name))
+            .collect();
         let own_block = if target.block.is_empty() {
             name.to_string()
         } else {
             format!("{}/{name}", target.block)
         };
-        let namesake =
-            self.files.iter().any(|file| {
-                module_name(file) == Some(name) && self.roots.module_dir(file) != own_dir
-            }) || self
-                .inline_named(name)
-                .iter()
-                .any(|inline| inline.file != target.file || inline.block != own_block)
-                || self.module_names(name).len() > 1;
+        let namesake = self.files.iter().any(|file| {
+            module_name(file) == Some(name)
+                && own_dirs
+                    .iter()
+                    .any(|own| self.roots.module_dir(file) != *own)
+        }) || self
+            .inline_named(name)
+            .iter()
+            .any(|inline| inline.file != target.file || inline.block != own_block)
+            || self.module_names(name).len() > 1;
         if !namesake {
             return Vec::new();
         }
@@ -1107,7 +1140,11 @@ impl Rows {
     /// and every Rust file below its directory.
     fn held_files(&self, module: &Target) -> Vec<String> {
         let mut files = vec![module.file.clone()];
-        for file in self.below(&held_dir(&module.file, &module.block, &self.roots)) {
+        let mut candidates = BTreeSet::new();
+        for dir in held_dirs(&module.file, &module.block, &self.roots) {
+            candidates.extend(self.below(&dir));
+        }
+        for file in candidates {
             if file != module.file && module.holds(&file, &self.roots) {
                 files.push(file);
             }
@@ -1343,10 +1380,12 @@ impl Rows {
     /// its `mod` line declares), or one a `#[path]` or a `cfg_attr` path
     /// places, which can't be followed either way.
     fn shadows_globs(&mut self, module: &Target, name: &str, project_root: &Path) -> bool {
-        let at = join(&module.tree_dir(&self.roots), name);
-        let file = [format!("{at}.rs"), join(&at, "mod.rs")]
-            .into_iter()
-            .any(|file| self.files.binary_search(&file).is_ok() && !self.moved.contains(&file));
+        let file = module.tree_dirs(&self.roots).iter().all(|dir| {
+            let at = join(dir, name);
+            [format!("{at}.rs"), join(&at, "mod.rs")]
+                .into_iter()
+                .any(|file| self.files.binary_search(&file).is_ok() && !self.moved.contains(&file))
+        });
         let other_root = file && self.graph(project_root).is_other_root(&module.file);
         let inline = if module.block.is_empty() {
             name.to_string()
@@ -1369,9 +1408,13 @@ impl Rows {
     /// its name.
     fn tree_files(&self, target: &Target) -> Vec<String> {
         if !target.block.is_empty() || !self.roots.narrow.contains(&target.file) {
-            return self.below(&target.tree_dir(&self.roots));
+            let mut files = BTreeSet::new();
+            for dir in target.tree_dirs(&self.roots) {
+                files.extend(self.below(&dir));
+            }
+            return files.into_iter().collect();
         }
-        let dir = self.roots.module_dir(&target.file);
+        let dirs = self.roots.module_dirs(&target.file);
         let mut names: BTreeSet<&str> = BTreeSet::new();
         for row in self.of(&target.file) {
             names.extend(row.mods.iter().map(String::as_str));
@@ -1386,13 +1429,15 @@ impl Rows {
             .into_iter()
             .collect();
         for name in names {
-            let at = join(&dir, name);
-            for file in [format!("{at}.rs"), join(&at, "mod.rs")] {
-                if self.files.binary_search(&file).is_ok() {
-                    files.insert(file);
+            for dir in &dirs {
+                let at = join(dir, name);
+                for file in [format!("{at}.rs"), join(&at, "mod.rs")] {
+                    if self.files.binary_search(&file).is_ok() {
+                        files.insert(file);
+                    }
                 }
+                files.extend(self.below(&at));
             }
-            files.extend(self.below(&at));
         }
         files.into_iter().collect()
     }
@@ -1820,10 +1865,12 @@ impl Rows {
             if !seen.insert((target.file.clone(), target.block.clone())) {
                 continue;
             }
-            let at = join(&target.tree_dir(&self.roots), name);
-            for file in [format!("{at}.rs"), join(&at, "mod.rs")] {
-                if self.files.binary_search(&file).is_ok() {
-                    self.path_names(vec![file], readers, project_root, out);
+            for dir in target.tree_dirs(&self.roots) {
+                let at = join(&dir, name);
+                for file in [format!("{at}.rs"), join(&at, "mod.rs")] {
+                    if self.files.binary_search(&file).is_ok() {
+                        self.path_names(vec![file], readers, project_root, out);
+                    }
                 }
             }
             let inline = Target {
@@ -1957,18 +2004,22 @@ impl Rows {
                 block: outer.to_string(),
             }];
         }
-        let dir = self.roots.module_dir(&target.file);
-        let parent = dir.rsplit_once('/').map_or("", |(parent, _)| parent);
-        [
-            join(parent, "mod.rs"),
-            format!("{parent}.rs"),
-            join(parent, "lib.rs"),
-            join(parent, "main.rs"),
-        ]
-        .into_iter()
-        .filter(|file| self.files.binary_search(file).is_ok())
-        .map(Target::file)
-        .collect()
+        let mut parents = Vec::new();
+        for dir in self.roots.module_dirs(&target.file) {
+            let parent = dir.rsplit_once('/').map_or("", |(parent, _)| parent);
+            for file in [
+                join(parent, "mod.rs"),
+                format!("{parent}.rs"),
+                join(parent, "lib.rs"),
+                join(parent, "main.rs"),
+            ] {
+                let found = Target::file(file);
+                if self.files.binary_search(&found.file).is_ok() && !parents.contains(&found) {
+                    parents.push(found);
+                }
+            }
+        }
+        parents
     }
 
     /// The inline modules declared by `name`, in any file, before or after
@@ -2087,7 +2138,7 @@ fn seeds(
     scoped: &mut Vec<(Target, BTreeSet<String>)>,
     whole: &mut BTreeSet<String>,
 ) {
-    let dir = rows.roots.module_dir(path);
+    let dirs = rows.roots.module_dirs(path);
     // A module-level `use` that came or went: the name it binds, the item
     // its path ends in and, for one that binds a module, what that module
     // passes on; a glob, what it brings in.
@@ -2178,12 +2229,12 @@ fn seeds(
                 if readable {
                     scoped.push((module, reached));
                 } else {
-                    whole.insert(held_dir(path, block, &rows.roots));
+                    whole.extend(held_dirs(path, block, &rows.roots));
                 }
             } else {
                 names.extend(reached);
                 if !readable {
-                    whole.insert(held_dir(path, block, &rows.roots));
+                    whole.extend(held_dirs(path, block, &rows.roots));
                 }
             }
             // A `pub` glob (of any reach) passes those modules on to a path
@@ -2309,12 +2360,14 @@ fn seeds(
         }
     }
     for name in shadowed {
-        for file in [
-            format!("{}.rs", join(&dir, &name)),
-            join(&join(&dir, &name), "mod.rs"),
-        ] {
-            if rows.files.binary_search(&file).is_ok() {
-                rows.path_names(vec![file], &Readers::ANYWHERE, project_root, names);
+        for dir in &dirs {
+            for file in [
+                format!("{}.rs", join(dir, &name)),
+                join(&join(dir, &name), "mod.rs"),
+            ] {
+                if rows.files.binary_search(&file).is_ok() {
+                    rows.path_names(vec![file], &Readers::ANYWHERE, project_root, names);
+                }
             }
         }
     }
@@ -2324,16 +2377,15 @@ fn seeds(
     // being one, as if that file came or went: what it and the files below
     // it pass on, and those files re-resolve whole. Such a root's modules
     // live in its own directory (`src/bin/helper.rs` for `mod helper;` in
-    // `src/bin/other.rs`).
+    // `src/bin/other.rs`), and in that of its name as the module another
+    // root's `mod other;` makes of it.
     if old.mods != new.mods && rows.graph(project_root).is_other_root(path) {
         let root_dir = path.rsplit_once('/').map_or("", |(dir, _)| dir).to_string();
-        let dirs: Vec<String> = std::iter::once(root_dir.clone())
-            .chain(
-                old.blocks
-                    .union(&new.blocks)
-                    .map(|block| join(&root_dir, block)),
-            )
-            .collect();
+        let mut dirs: Vec<String> = Vec::new();
+        for dir in std::iter::once(root_dir).chain(rows.roots.alt_dir(path)) {
+            dirs.push(dir.clone());
+            dirs.extend(old.blocks.union(&new.blocks).map(|block| join(&dir, block)));
+        }
         for name in old.mods.symmetric_difference(&new.mods) {
             for at in &dirs {
                 let at = join(at, name);
@@ -2368,10 +2420,12 @@ fn seeds(
         } else {
             format!("{block}/{name}")
         };
-        let at = join(&module_block_dir(path, block, &rows.roots), name);
-        for file in [format!("{at}.rs"), join(&at, "mod.rs")] {
-            if rows.files.binary_search(&file).is_ok() {
-                rows.path_names(vec![file], &Readers::ANYWHERE, project_root, names);
+        for dir in module_block_dirs(path, block, &rows.roots) {
+            let at = join(&dir, name);
+            for file in [format!("{at}.rs"), join(&at, "mod.rs")] {
+                if rows.files.binary_search(&file).is_ok() {
+                    rows.path_names(vec![file], &Readers::ANYWHERE, project_root, names);
+                }
             }
         }
         let target = Target {
@@ -2839,11 +2893,13 @@ mod tests {
         };
         assert_eq!(roots.module_dir("lib/root.rs"), "lib");
         assert_eq!(roots.module_dir("tools/x.rs"), "tools");
+        assert_eq!(roots.module_dirs("tools/x.rs"), ["tools", "tools/x"]);
+        assert_eq!(roots.module_dirs("src/a/lib.rs"), ["src/a/lib"]);
         assert!(is_within("lib/t.rs", "lib/root.rs", &roots));
         assert!(is_within("lib/t/k.rs", "lib/root.rs", &roots));
         assert!(!is_within("src/t.rs", "lib/root.rs", &roots));
         let root = Target::file("lib/root.rs".to_string());
-        assert_eq!(root.tree_dir(&roots), "lib");
+        assert_eq!(root.tree_dirs(&roots), ["lib", "lib/root"]);
         assert!(root.holds("lib/t/k.rs", &roots));
         assert!(within(
             &Target::file("tools/t/k.rs".to_string()),
@@ -2867,8 +2923,12 @@ mod tests {
         assert_eq!(roots.inside_dir("tests/it.rs"), "tests/it");
         assert!(is_within("tests/it/y.rs", "tests/it.rs", &roots));
         assert!(!is_within("tests/other.rs", "tests/it.rs", &roots));
-        assert_eq!(held_dir("tests/it.rs", "", &roots), "tests/it");
-        assert_eq!(held_dir("tests/it.rs", "m", &roots), "tests/m");
+        assert_eq!(held_dirs("tests/it.rs", "", &roots), ["tests/it"]);
+        assert_eq!(
+            held_dirs("tests/it.rs", "m", &roots),
+            ["tests/m", "tests/it/m"]
+        );
+        assert_eq!(roots.module_dirs("tests/it.rs"), ["tests", "tests/it"]);
     }
 
     /// A change of `mod` lines or of the braces alone takes no other row to
@@ -2965,27 +3025,30 @@ mod tests {
     fn a_module_tree_is_the_directory_below_it() {
         let roots = roots_of(&["src/lib.rs"]);
         assert_eq!(
-            Target::file("src/lib.rs".to_string()).tree_dir(&roots),
-            "src"
-        );
-        assert_eq!(module_block_dir("src/lib.rs", "tests", &roots), "src/tests");
-        assert_eq!(
-            Target::file("src/util/mod.rs".to_string()).tree_dir(&roots),
-            "src/util"
+            Target::file("src/lib.rs".to_string()).tree_dirs(&roots),
+            ["src"]
         );
         assert_eq!(
-            Target::file("src/util.rs".to_string()).tree_dir(&roots),
-            "src/util"
+            module_block_dirs("src/lib.rs", "tests", &roots),
+            ["src/tests"]
         );
         assert_eq!(
-            module_block_dir("src/util/mod.rs", "inner", &roots),
-            "src/util/inner"
+            Target::file("src/util/mod.rs".to_string()).tree_dirs(&roots),
+            ["src/util"]
+        );
+        assert_eq!(
+            Target::file("src/util.rs".to_string()).tree_dirs(&roots),
+            ["src/util"]
+        );
+        assert_eq!(
+            module_block_dirs("src/util/mod.rs", "inner", &roots),
+            ["src/util/inner"]
         );
         let inner = Target {
             file: "src/a.rs".to_string(),
             block: "outer/inner".to_string(),
         };
-        assert_eq!(inner.tree_dir(&roots), "src/a/outer/inner");
+        assert_eq!(inner.tree_dirs(&roots), ["src/a/outer/inner"]);
         assert!(inner.holds("src/a/outer/inner/child.rs", &roots));
         assert!(!inner.holds("src/a/outerx/inner/child.rs", &roots));
     }
