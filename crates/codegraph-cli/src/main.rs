@@ -508,6 +508,12 @@ enum Command {
         /// `tests/` everything under the folder.
         #[arg(short, long, value_name = "GLOB")]
         filter: Option<String>,
+        /// Also follow links across a process boundary: a client's HTTP call
+        /// to its server's route and a socket event between a client and its
+        /// server. Without it the walk stops there, since a test on the
+        /// other side mocks that boundary.
+        #[arg(long)]
+        cross_tier: bool,
     },
     // New analysis surface (not in the v1.0.1 pin): forward file-dependency
     // cycle detection. Ports `findCircularDependencies`
@@ -920,7 +926,8 @@ fn run(cli: Cli) -> Result<()> {
             path,
             depth,
             filter,
-        } => cmd_affected(files, path, depth, filter),
+            cross_tier,
+        } => cmd_affected(files, path, depth, filter, cross_tier),
         Command::Check { path, json } => cmd_check(path, json),
         Command::Audit {
             path,
@@ -7525,6 +7532,7 @@ fn cmd_affected(
     path: Option<PathBuf>,
     depth: usize,
     filter: Option<String>,
+    cross_tier: bool,
 ) -> Result<()> {
     // An empty filter is none, as upstream's `if (options.filter)` reads it.
     // One that cannot be used stops the command before the project is read.
@@ -7559,7 +7567,14 @@ fn cmd_affected(
             if current_depth >= depth {
                 continue;
             }
-            let mut dependents = store.dependent_file_paths(&current)?;
+            // A test on the other side of an HTTP call or a socket event
+            // mocks that boundary, so the walk stops there by default
+            // (upstream #3320).
+            let mut dependents = if cross_tier {
+                store.dependent_file_paths(&current)?
+            } else {
+                store.dependent_file_paths_within_process(&current)?
+            };
             dependents.extend(godot_reverse_referrers(&store, &current)?);
             dependents.sort();
             dependents.dedup();
