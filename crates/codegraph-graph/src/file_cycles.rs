@@ -199,6 +199,29 @@ mod tests {
         );
     }
 
+    // Moved from the viewer's map with the pass itself.
+    #[test]
+    fn tarjan_finds_cycles_iteratively() {
+        let adjacency: HashMap<&str, Vec<&str>> = [
+            ("a", vec!["b"]),
+            ("b", vec!["c"]),
+            ("c", vec!["a"]),
+            ("d", vec!["a"]),
+        ]
+        .into_iter()
+        .collect();
+        let nodes = vec!["a", "b", "c", "d"];
+        let empty: Vec<&str> = Vec::new();
+        let mut components = tarjan(&nodes, |id| {
+            adjacency.get(id).map(Vec::as_slice).unwrap_or(&empty)
+        });
+        for c in &mut components {
+            c.sort_unstable();
+        }
+        assert!(components.contains(&vec!["a", "b", "c"]));
+        assert!(components.contains(&vec!["d"]));
+    }
+
     #[test]
     fn walks_a_chain_deeper_than_the_call_stack() {
         let length = 200_000;
