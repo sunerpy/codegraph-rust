@@ -2268,6 +2268,98 @@ mod daemon_gate_tests {
         let served = answer_a_replaced_database_once(|| Ok(()), |_| panic!("nothing to rebuild"));
         assert!(served.is_ok());
     }
+
+    /// A new project whose index the previous extraction version built: its
+    /// permanent lock and a `current` state slot at that version. The gate
+    /// refuses such an index as outdated before it looks for a database, so
+    /// none is made.
+    fn outdated_project(label: &str) -> (PathBuf, codegraph_core::IndexPaths) {
+        use codegraph_store::{
+            CURRENT_STORAGE_PROTOCOL, IndexLease, StatePhase, checksum_hex, publish_index_state,
+        };
+        let root = std::env::temp_dir().join(format!(
+            "codegraph-cli-daemon-gate-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let paths = codegraph_core::IndexPaths::resolve(&root, None).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let lease = IndexLease::create_exclusive(&paths, deadline, || false).expect("create");
+        for phase in [StatePhase::Building, StatePhase::Current] {
+            publish_index_state(&paths, &lease, phase).expect("publish the state");
+        }
+        drop(lease);
+        let built = codegraph_store::CURRENT_EXTRACTION_VERSION - 1;
+        let (sequence, identity) = (3, paths.project_identity());
+        let checksum = checksum_hex(
+            sequence,
+            CURRENT_STORAGE_PROTOCOL,
+            built,
+            "current",
+            identity,
+        );
+        let [slot0, slot1] = paths.state_slots();
+        fs::write(
+            &slot0,
+            format!(
+                "{{\"sequence\":{sequence},\"storageProtocol\":{CURRENT_STORAGE_PROTOCOL},\
+                 \"extractionVersion\":{built},\"phase\":\"current\",\
+                 \"projectIdentity\":\"{identity}\",\"checksum\":\"{checksum}\"}}\n"
+            ),
+        )
+        .unwrap();
+        let _ = fs::remove_file(&slot1);
+        assert_eq!(
+            Store::extraction_status(&paths),
+            ExtractionStatus::Outdated { built }
+        );
+        (root, paths)
+    }
+
+    /// The gate's refusal of the project at `root`, the line a daemon that
+    /// does not start ends its log with.
+    fn startup_refusal(root: &Path) -> String {
+        match authorize_daemon_startup(root) {
+            Ok(_) => panic!("the gate admitted an outdated index"),
+            Err(refusal) => refusal.to_string(),
+        }
+    }
+
+    /// `sync` refuses an index that still carries the uninit tombstone, and
+    /// only `init` rebuilds it, so the gate's refusal of such an outdated
+    /// index names `init`, as a read command's refusal does.
+    #[test]
+    fn the_gate_names_init_for_an_outdated_index_beside_the_uninit_tombstone() {
+        let (root, paths) = outdated_project("tombstone");
+        fs::write(paths.tombstone(), b"uninitialized\n").unwrap();
+        let refusal = startup_refusal(&root);
+        assert!(
+            refusal.contains("run `codegraph init` to rebuild it"),
+            "{refusal}"
+        );
+        assert!(!refusal.contains("codegraph sync"), "{refusal}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Without the tombstone the refusal names the `sync` that upgrades the
+    /// index.
+    #[test]
+    fn the_gate_names_sync_for_an_outdated_index_without_the_tombstone() {
+        let (root, _paths) = outdated_project("no-tombstone");
+        let refusal = startup_refusal(&root);
+        assert!(
+            refusal.contains(
+                "run `codegraph sync` to rebuild the index with the running CodeGraph version"
+            ),
+            "{refusal}"
+        );
+        assert!(!refusal.contains("codegraph init"), "{refusal}");
+        fs::remove_dir_all(&root).unwrap();
+    }
 }
 
 /// Ask this project's daemon (if any) to stop accepting, cancel its watcher lease
