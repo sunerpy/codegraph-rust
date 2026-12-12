@@ -519,16 +519,19 @@ fn first_in_file(
 }
 
 /// The node of `candidate`'s file named `owner_qualified` that owns it: the
-/// one whose lines hold it, a Java type before any other; with none, a Java
-/// type of that name, else the first by line. Which same-named field,
-/// constant or method comes first does not decide whether it is nested.
+/// one whose span, lines and columns, holds it, a Java type before any
+/// other; with none, a Java type of that name, else the first by line. Which
+/// same-named field, constant or method comes first does not decide whether
+/// it is nested, nor does a same-named type that opens on its line after it
+/// (`built { class L { } }, X; interface built { }`).
 fn owner_in_file(
     owner_qualified: &str,
     candidate: &Node,
     context: &dyn ResolutionContext,
 ) -> Option<Arc<Node>> {
     let holds = |node: &Node| {
-        node.start_line <= candidate.start_line && candidate.start_line <= node.end_line
+        (node.start_line, node.start_column) <= (candidate.start_line, candidate.start_column)
+            && (candidate.end_line, candidate.end_column) <= (node.end_line, node.end_column)
     };
     context
         .get_nodes_by_qualified_name_shared(owner_qualified)
