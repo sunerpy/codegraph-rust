@@ -1217,26 +1217,128 @@ public class L {
 }
 ";
 
+const JAVA_TWIN_PART_IMPORT_USE: &str = "package q;
+
+import p.K.Twin.Part;
+
+public class M {
+    Object make() { return new Part(); }
+}
+";
+
 /// A class nested in a class named like a constant of the same class is
 /// not filed under the constant, whose one line does not hold it: its
-/// instantiations elsewhere in the file and in the package still reach it.
+/// instantiation elsewhere in the file, the written-out `K.Twin.Part` and
+/// another package's import of it still reach it. It stays nested in
+/// `Twin`, constant or not: a bare `new Part()` elsewhere in the package,
+/// outside `Twin` and with no import, does not.
 #[test]
 fn a_class_nested_in_a_java_class_named_like_a_constant_is_reached_by_name() {
     let project = Project::new()
         .file("src/p/K.java", JAVA_TWIN_PART)
         .file("src/p/L.java", JAVA_TWIN_PART_USE)
+        .file("src/q/M.java", JAVA_TWIN_PART_IMPORT_USE)
         .index();
     let graph = project.graph();
     for caller in [
         "method p::K::make",
         "method p::L::make",
-        "method p::L::bare",
+        "method q::M::make",
     ] {
         super::support::assert_edge!(
             graph,
             caller => instantiates => "class p::K::Twin::Part"
         );
     }
+    super::support::assert_no_edge!(
+        graph,
+        "method p::L::bare" => instantiates => "class p::K::Twin::Part"
+    );
+}
+
+const JAVA_OWNED_READERS: [(&str, &str); 5] = [
+    (
+        "src/p/G.java",
+        "package p;\n\npublic class G {\n    Object use() { return new L(); }\n}\n",
+    ),
+    (
+        "src/p/H.java",
+        "package p;\n\npublic class H {\n    Object use() { return new F.built.L(); }\n}\n",
+    ),
+    (
+        "src/q/U.java",
+        "package q;\n\nimport p.F.built.L;\n\npublic class U {\n    Object use() { return new L(); }\n}\n",
+    ),
+    (
+        "src/r/X.java",
+        "package r;\n\nimport p.F.built.*;\n\npublic class X {\n    Object use() { return new L(); }\n}\n",
+    ),
+    (
+        "src/s/Z.java",
+        "package s;\n\npublic class Z {\n    Object use() { return new L(); }\n}\n",
+    ),
+];
+
+/// `F.java`'s `F.built.L` is nested in the type `built`: a bare `new L()`
+/// from `F`'s package or from a package with no import never reaches it,
+/// and a single-type import, an on-demand import and the written-out
+/// `new F.built.L()` do.
+fn assert_owned_type_stays_nested(f_java: &str) {
+    let mut project = Project::new().file("src/p/F.java", f_java);
+    for (path, source) in JAVA_OWNED_READERS {
+        project = project.file(path, source);
+    }
+    let project = project.index();
+    let graph = project.graph();
+    for caller in ["method p::G::use", "method s::Z::use"] {
+        super::support::assert_no_edge!(
+            graph,
+            caller => instantiates => "class p::F::built::L"
+        );
+    }
+    for caller in ["method p::H::use", "method q::U::use", "method r::X::use"] {
+        super::support::assert_edge!(
+            graph,
+            caller => instantiates => "class p::F::built::L"
+        );
+    }
+}
+
+/// An interface constant named like the interface's nested interface,
+/// declared before it or after it, leaves the class in the nested
+/// interface nested.
+#[test]
+fn an_interface_constant_named_like_a_nested_interface_leaves_it_the_owner() {
+    assert_owned_type_stays_nested(
+        "package p;\n\npublic interface F {\n    int built = 0;\n    interface built {\n        class L { }\n    }\n}\n",
+    );
+    assert_owned_type_stays_nested(
+        "package p;\n\npublic interface F {\n    interface built {\n        class L { }\n    }\n    int built = 0;\n}\n",
+    );
+}
+
+/// A field named like a nested class, declared before it or after it,
+/// leaves the class in the nested class nested.
+#[test]
+fn a_field_named_like_a_nested_class_leaves_it_the_owner() {
+    assert_owned_type_stays_nested(
+        "package p;\n\npublic class F {\n    static int built = 0;\n    static class built {\n        static class L { }\n    }\n}\n",
+    );
+    assert_owned_type_stays_nested(
+        "package p;\n\npublic class F {\n    static class built {\n        static class L { }\n    }\n    static int built = 0;\n}\n",
+    );
+}
+
+/// A method named like a nested class, declared before it or after it,
+/// leaves the class in the nested class nested.
+#[test]
+fn a_method_named_like_a_nested_class_leaves_it_the_owner() {
+    assert_owned_type_stays_nested(
+        "package p;\n\npublic class F {\n    static int built() { return 0; }\n    static class built {\n        static class L { }\n    }\n}\n",
+    );
+    assert_owned_type_stays_nested(
+        "package p;\n\npublic class F {\n    static class built {\n        static class L { }\n    }\n    static int built() { return 0; }\n}\n",
+    );
 }
 
 const SCALA_VALUE_ELSEWHERE: &str = "package a

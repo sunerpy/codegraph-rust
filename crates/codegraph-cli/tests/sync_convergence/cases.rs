@@ -1572,6 +1572,179 @@ pub fn scala_class_moves_from_a_def_to_its_same_named_class() -> Case {
         .edge_after("method Y::a", "instantiates", "class V::built::Loc")
 }
 
+const JAVA_OWNED_IFACE: &str = "package p;\n\npublic interface F {\n    // spacer\n    interface built {\n        class L { }\n    }\n    // spacer\n}\n";
+const JAVA_OWNED_IFACE_CONSTANT_BEFORE: &str = "package p;\n\npublic interface F {\n    int built = 0;\n    interface built {\n        class L { }\n    }\n    // spacer\n}\n";
+const JAVA_OWNED_IFACE_CONSTANT_AFTER: &str = "package p;\n\npublic interface F {\n    // spacer\n    interface built {\n        class L { }\n    }\n    int built = 0;\n}\n";
+const JAVA_OWNED_IFACE_LAMBDA_BEFORE: &str = "package p;\n\npublic interface F {\n    Runnable built = () -> { };\n    interface built {\n        class L { }\n    }\n    // spacer\n}\n";
+const JAVA_OWNED_IFACE_OTHER_CONSTANT: &str = "package p;\n\npublic interface F {\n    int other = 0;\n    interface built {\n        class L { }\n    }\n}\n";
+const JAVA_OWNED_IFACE_RENAMED_CONSTANT: &str = "package p;\n\npublic interface F {\n    int built = 0;\n    interface built {\n        class L { }\n    }\n}\n";
+const JAVA_OWNED_CLASS: &str = "package p;\n\npublic class F {\n    // spacer\n    static class built {\n        static class L { }\n    }\n    // spacer\n}\n";
+const JAVA_OWNED_CLASS_FIELD_BEFORE: &str = "package p;\n\npublic class F {\n    static int built = 0;\n    static class built {\n        static class L { }\n    }\n    // spacer\n}\n";
+const JAVA_OWNED_CLASS_FIELD_AFTER: &str = "package p;\n\npublic class F {\n    // spacer\n    static class built {\n        static class L { }\n    }\n    static int built = 0;\n}\n";
+const JAVA_OWNED_CLASS_METHOD_BEFORE: &str = "package p;\n\npublic class F {\n    static int built() { return 0; }\n    static class built {\n        static class L { }\n    }\n    // spacer\n}\n";
+const JAVA_OWNED_BARE_USE: &str =
+    "package p;\n\npublic class G {\n    Object use() { return new L(); }\n}\n";
+const JAVA_OWNED_QUALIFIED_USE: &str =
+    "package p;\n\npublic class H {\n    Object use() { return new F.built.L(); }\n}\n";
+const JAVA_OWNED_FOREIGN_USE: &str =
+    "package s;\n\npublic class Z {\n    Object use() { return new L(); }\n}\n";
+
+/// `F.built.L`, nested in `F`'s type `built`, under unchanged readers: a
+/// bare `new L()` from `F`'s package and from a package with no import
+/// never reaches it; a single-type import, an on-demand import and the
+/// written-out `new F.built.L()` do. `F.java` changes from `before` to
+/// `after` with `L` at the same line, so its node and id hold.
+fn java_owned_type_case(change: Change, before: &'static str, after: &'static str) -> Case {
+    let target = "class p::F::built::L";
+    Case::new(change, &[Language::Java])
+        .file("src/p/G.java", JAVA_OWNED_BARE_USE)
+        .file("src/p/H.java", JAVA_OWNED_QUALIFIED_USE)
+        .file("src/q/U.java", JAVA_SAMENAME_IMPORT_USE)
+        .file("src/r/X.java", JAVA_SAMENAME_WILDCARD_USE)
+        .file("src/s/Z.java", JAVA_OWNED_FOREIGN_USE)
+        .file("src/p/F.java", before)
+        .write("src/p/F.java", after)
+        .no_edge_before("method p::G::use", "instantiates", target)
+        .no_edge_before("method s::Z::use", "instantiates", target)
+        .edge_throughout("method p::H::use", "instantiates", target)
+        .edge_throughout("method q::U::use", "instantiates", target)
+        .edge_throughout("method r::X::use", "instantiates", target)
+        .no_edge_after("method p::G::use", "instantiates", target)
+        .no_edge_after("method s::Z::use", "instantiates", target)
+}
+
+/// An interface constant named like the interface's nested interface
+/// appears before it: the nested interface still owns `L`, whatever is
+/// declared first under its name.
+pub fn java_constant_added_before_a_same_named_nested_interface() -> Case {
+    java_owned_type_case(
+        Change::AddCompetitor,
+        JAVA_OWNED_IFACE,
+        JAVA_OWNED_IFACE_CONSTANT_BEFORE,
+    )
+}
+
+/// The constant goes again.
+pub fn java_constant_removed_before_a_same_named_nested_interface() -> Case {
+    java_owned_type_case(
+        Change::AddCompetitor,
+        JAVA_OWNED_IFACE_CONSTANT_BEFORE,
+        JAVA_OWNED_IFACE,
+    )
+}
+
+/// The constant moves from after the nested interface to before it, every
+/// line of the nested interface held.
+pub fn java_constant_moves_before_a_same_named_nested_interface() -> Case {
+    java_owned_type_case(
+        Change::AddCompetitor,
+        JAVA_OWNED_IFACE_CONSTANT_AFTER,
+        JAVA_OWNED_IFACE_CONSTANT_BEFORE,
+    )
+}
+
+/// The constant moves back after the nested interface.
+pub fn java_constant_moves_after_a_same_named_nested_interface() -> Case {
+    java_owned_type_case(
+        Change::AddCompetitor,
+        JAVA_OWNED_IFACE_CONSTANT_BEFORE,
+        JAVA_OWNED_IFACE_CONSTANT_AFTER,
+    )
+}
+
+/// The constant that appears holds a lambda.
+pub fn java_lambda_constant_added_before_a_same_named_nested_interface() -> Case {
+    java_owned_type_case(
+        Change::AddCompetitor,
+        JAVA_OWNED_IFACE,
+        JAVA_OWNED_IFACE_LAMBDA_BEFORE,
+    )
+}
+
+/// The lambda constant goes again.
+pub fn java_lambda_constant_removed_before_a_same_named_nested_interface() -> Case {
+    java_owned_type_case(
+        Change::AddCompetitor,
+        JAVA_OWNED_IFACE_LAMBDA_BEFORE,
+        JAVA_OWNED_IFACE,
+    )
+}
+
+/// A constant before the nested interface is renamed to the interface's
+/// name.
+pub fn java_constant_renamed_like_a_nested_interface() -> Case {
+    java_owned_type_case(
+        Change::RenameSymbol,
+        JAVA_OWNED_IFACE_OTHER_CONSTANT,
+        JAVA_OWNED_IFACE_RENAMED_CONSTANT,
+    )
+}
+
+/// The constant takes its other name back.
+pub fn java_constant_renamed_away_from_a_nested_interface() -> Case {
+    java_owned_type_case(
+        Change::RenameSymbol,
+        JAVA_OWNED_IFACE_RENAMED_CONSTANT,
+        JAVA_OWNED_IFACE_OTHER_CONSTANT,
+    )
+}
+
+/// A class's field named like the class's nested class appears before it:
+/// the nested class still owns `L`.
+pub fn java_field_added_before_a_same_named_nested_class() -> Case {
+    java_owned_type_case(
+        Change::AddCompetitor,
+        JAVA_OWNED_CLASS,
+        JAVA_OWNED_CLASS_FIELD_BEFORE,
+    )
+}
+
+/// The field goes again.
+pub fn java_field_removed_before_a_same_named_nested_class() -> Case {
+    java_owned_type_case(
+        Change::AddCompetitor,
+        JAVA_OWNED_CLASS_FIELD_BEFORE,
+        JAVA_OWNED_CLASS,
+    )
+}
+
+/// A method named like the nested class appears before it.
+pub fn java_method_added_before_a_same_named_nested_class() -> Case {
+    java_owned_type_case(
+        Change::AddCompetitor,
+        JAVA_OWNED_CLASS,
+        JAVA_OWNED_CLASS_METHOD_BEFORE,
+    )
+}
+
+/// The method goes again.
+pub fn java_method_removed_before_a_same_named_nested_class() -> Case {
+    java_owned_type_case(
+        Change::AddCompetitor,
+        JAVA_OWNED_CLASS_METHOD_BEFORE,
+        JAVA_OWNED_CLASS,
+    )
+}
+
+/// The field moves from after the nested class to before it, every line
+/// of the nested class held.
+pub fn java_field_moves_before_a_same_named_nested_class() -> Case {
+    java_owned_type_case(
+        Change::AddCompetitor,
+        JAVA_OWNED_CLASS_FIELD_AFTER,
+        JAVA_OWNED_CLASS_FIELD_BEFORE,
+    )
+}
+
+/// The field moves back after the nested class.
+pub fn java_field_moves_after_a_same_named_nested_class() -> Case {
+    java_owned_type_case(
+        Change::AddCompetitor,
+        JAVA_OWNED_CLASS_FIELD_BEFORE,
+        JAVA_OWNED_CLASS_FIELD_AFTER,
+    )
+}
+
 /// Upstream #1802: a Scala `val`'s initializer call is the value's, and
 /// moves with it.
 pub fn scala_val_initializer_call_moves() -> Case {
