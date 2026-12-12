@@ -74,18 +74,18 @@ server never guesses between several indexed projects. [MCP reference](../../../
 
 ## What the agent can ask
 
-| Question                     | MCP tool            | Same thing on the command line   |
-| ---------------------------- | ------------------- | -------------------------------- |
-| How does this area work?     | `codegraph_explore` | `codegraph explore "<question>"` |
-| Show me this symbol or file  | `codegraph_node`    | `codegraph node <name>`          |
-| Where is it defined?         | `codegraph_search`  | `codegraph search <name>`        |
-| Who calls it?                | `codegraph_callers` | `codegraph callers <name>`       |
-| What does it call?           | `codegraph_callees` | `codegraph callees <name>`       |
-| What does changing it reach? | `codegraph_impact`  | `codegraph impact <name>`        |
-| Is the index current?        | `codegraph_status`  | `codegraph status`               |
-| Which files are indexed?     | `codegraph_files`   | `codegraph files`                |
-| Are there import cycles?     | `codegraph_check`   | `codegraph check`                |
-| Give me the whole graph      | `codegraph_export`  | `codegraph export`               |
+| Question                     | MCP tool                                        | Same thing on the command line   |
+| ---------------------------- | ----------------------------------------------- | -------------------------------- |
+| How does this area work?     | `codegraph_explore`                             | `codegraph explore "<question>"` |
+| Show me this symbol or file  | `codegraph_node`                                | `codegraph node <name>`          |
+| Where is it defined?         | `codegraph_search`                              | `codegraph search <name>`        |
+| Who calls it?                | `codegraph_callers`                             | `codegraph callers <name>`       |
+| What does it call?           | `codegraph_callees`                             | `codegraph callees <name>`       |
+| What does changing it reach? | `codegraph_impact`                              | `codegraph impact <name>`        |
+| Is the index current?        | `codegraph_status`                              | `codegraph status`               |
+| Which files are indexed?     | `codegraph_files`                               | `codegraph files`                |
+| Are there import cycles?     | `codegraph_check` (reads every dependency edge) | `codegraph cycles`               |
+| Give me the whole graph      | `codegraph_export`                              | `codegraph export`               |
 
 An agent sees the first four tools in its tool list; the others can still be called. Set `CODEGRAPH_MCP_TOOLS` to
 list more, for example `CODEGRAPH_MCP_TOOLS=explore,node,search,callers,impact`. Every tool is read-only and marked as
