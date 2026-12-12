@@ -8163,13 +8163,15 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
     }
 
     /// The name a supertype clause's `target` is referenced by (upstream
-    /// `supertypeName`, `8f8f04b7`): in TypeScript a `generic_type`
-    /// (`Store<string>`, `ns.Other<number>`) by its first named child that is
-    /// not its `type_arguments`, since the index holds `Store`, never
-    /// `Store<string>`; any other type by its own text.
+    /// `supertypeName`, `8f8f04b7`): in TypeScript and Java a `generic_type`
+    /// (`Store<string>`, `ns.Other<number>`, `Base<Integer>`) by its first
+    /// named child that is not its `type_arguments`, since the index holds
+    /// `Store`, never `Store<string>`; any other type by its own text.
     fn supertype_name(&self, target: SyntaxNode<'tree>) -> String {
-        if matches!(self.spec.language(), Language::TypeScript | Language::Tsx)
-            && target.kind() == "generic_type"
+        if matches!(
+            self.spec.language(),
+            Language::TypeScript | Language::Tsx | Language::Java
+        ) && target.kind() == "generic_type"
             && let Some(name) = target
                 .named_children(&mut target.walk())
                 .find(|child| child.kind() != "type_arguments")
@@ -8244,22 +8246,16 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                     }
                 } else if let Some(types) = type_list(child) {
                     // Java's `interface I extends A, B` wraps them in a
-                    // `type_list` (upstream `tree-sitter.ts`): one each.
+                    // `type_list` (upstream `tree-sitter.ts`): one each, a
+                    // parameterized one (`Store<T>`) by its type.
                     for target in types.named_children(&mut types.walk()) {
-                        self.push_ref(
-                            class_id,
-                            &node_text(target, self.source),
-                            EdgeKind::Extends,
-                            target,
-                        );
+                        let name = self.supertype_name(target);
+                        self.push_ref(class_id, &name, EdgeKind::Extends, target);
                     }
                 } else if let Some(target) = child.named_child(0) {
-                    self.push_ref(
-                        class_id,
-                        &node_text(target, self.source),
-                        EdgeKind::Extends,
-                        target,
-                    );
+                    // Java's `extends Base<Integer>` names `Base`.
+                    let name = self.supertype_name(target);
+                    self.push_ref(class_id, &name, EdgeKind::Extends, target);
                 }
             }
             if matches!(child.kind(), "implements_clause" | "super_interfaces") {
