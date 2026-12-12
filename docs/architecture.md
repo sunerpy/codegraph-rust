@@ -1341,7 +1341,8 @@ its module's directory passes on, and those files re-resolve whole, since a walk
 (`super::super`) climbs through it; for an item that moved into or out of an inline module, its
 name; for an item whose restricted `pub` changed reach (`pub(super)` to `pub`), its name; for a
 `mod` line that came or went in the root of a binary, a test, an example, a bench or a build script
-(`src/main.rs` too), whose modules the resolver reads by those lines alone, what the file it names and
+(`src/main.rs` too, and one named `lib.rs` or `mod.rs`: `tests/lib.rs`, `[[test]] path =
+"tests/mod.rs"`), whose modules the resolver reads by those lines alone, what the file it names and
 the files below it pass on, and those files re-resolve whole, as for a file that came or went; a name a module neither holds nor passes on needs no touch when
 the module's file comes or goes or its braces flip, since a walk through a module the project
 does not hold finds nothing, as through an empty one or one that can't be told; a module holds, and has
@@ -1349,14 +1350,16 @@ inside it, the Rust files below the directory the resolver places its modules in
 name for a file's own module (`src/sync/` for `src/sync.rs` and `src/sync/mod.rs`) and a Cargo target's
 root's own directory whatever the file is named (`src/` for `src/lib.rs`, `lib/` for `[lib] path =
 "lib/root.rs"`, `tools/` for `[[bin]] path = "tools/x.rs"`), and for such a root named neither
-`lib.rs` nor `main.rs` the directory of its name as well, where the modules of the module another root's
+`lib.rs`, `main.rs` nor `mod.rs` the directory of its name as well, where the modules of the module another root's
 `mod` line makes of it live (`src/bin/cli/` for `src/bin/cli.rs` under `mod cli;` in `src/bin/tool.rs`),
 while a `lib.rs` or a `main.rs` that is no target's root is a module of that name, and the root of a
 test, a bench, an example, a build script
 or a binary the manifest doesn't place (`tests/it.rs`, `src/bin/tool.rs`, `build.rs`) has inside it
 only the files below the directory of its name, whose paths alone reach it (by `super`; no other file's
 path names it as its crate), and a path through it walks into the modules its `mod` lines declare and
-those files; wherever these rules read what a
+those files, while such a root named `lib.rs`, `main.rs` or `mod.rs` (`tests/lib.rs`, `[[test]] path =
+"tests/mod.rs"`) has its whole directory inside it, since `super` from below that directory names it
+(the resolver reads a directory's `mod.rs` first); wherever these rules read what a
 module passes on, or what it and the files below it hold, they read what a path through the module
 finds there, as the resolver reads it for the paths the rule moves (written in the module of a `use`
 or glob with no `pub` that came or went, unless an import with a `pub` written there reads it and

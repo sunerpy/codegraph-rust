@@ -106,9 +106,11 @@
 //!   `use` renames to the name), no glob brings in a namesake, and none of
 //!   these is read;
 //! - a `mod` line that came or went in the root of a binary, a test, an
-//!   example, a bench or a build script (`src/main.rs` too), whose modules
-//!   the resolver reads by those lines alone: the file it names becomes a
-//!   module of it, or stops being one, as if it came or went (below);
+//!   example, a bench or a build script (`src/main.rs` too, and one named
+//!   `lib.rs` or `mod.rs`: `tests/lib.rs`, `[[test]] path =
+//!   "tests/mod.rs"`), whose modules the resolver reads by those lines
+//!   alone: the file it names becomes a module of it, or stops being one,
+//!   as if it came or went (below);
 //! - an item whose restricted `pub` changed reach (`pub(super)` to `pub`):
 //!   its name, which a glob from outside its module sees in other places;
 //! - an inline module that came or went, or braces that stopped closing or a
@@ -160,8 +162,8 @@
 //! `src/sync/mod.rs`), a Cargo target's root's own directory whatever the
 //! file is named (`src/` for `src/lib.rs`, `lib/` for `[lib] path =
 //! "lib/root.rs"`, `tools/` for `[[bin]] path = "tools/x.rs"`). Such a
-//! root named neither `lib.rs` nor `main.rs` is also the module of its
-//! name that another root's `mod` line makes of it (`mod cli;` in
+//! root named neither `lib.rs`, `main.rs` nor `mod.rs` is also the module
+//! of its name that another root's `mod` line makes of it (`mod cli;` in
 //! `src/bin/tool.rs` for `src/bin/cli.rs`), whose modules live in the
 //! directory of its name (`src/bin/cli/`): its modules are read in both.
 //! A `lib.rs` or a `main.rs` that is no target's root is a module of that
@@ -172,7 +174,11 @@
 //! (`tests/it/`), whose paths alone reach it, by `super`: no other file's
 //! path names it as its crate. A path through such a root walks into the
 //! modules its `mod` lines declare, in its own directory, and those below
-//! the directory of its name.
+//! the directory of its name. Such a root named `lib.rs`, `main.rs` or
+//! `mod.rs` (`tests/lib.rs`, `tests/it/main.rs`, `[[test]] path =
+//! "tests/mod.rs"`) has its whole directory inside it: `super` from below
+//! that directory names it, as the resolver reads a directory's `mod.rs`
+//! first.
 //!
 //! A name a `use` renames (`use crate::util::take as consume`), or a local
 //! that holds an item by its path (`let f = crate::util::take;`), waits on
