@@ -2226,3 +2226,196 @@ fn explore_additional_files_list_gated_by_tier() {
         ">=5000 tier must enable the additional-files list"
     );
 }
+
+/// The mini callers of `add`, row by row, each at the line its call sits on:
+/// `runDemo` calls `add` on line 5, `increment` on line 9, and `app.ts`
+/// imports it on line 1. The golden compares line sets, so the order of the
+/// rows is pinned here; the `codegraph_node` trail of `Counter` names
+/// `runDemo` at line 4, where it instantiates `Counter`.
+#[test]
+fn callers_rows_keep_their_order_at_their_call_sites() {
+    let project = setup_mini_project();
+    let text = |name: &str| {
+        let (request, _) = load_golden(name);
+        let response = roundtrip(project.path(), request);
+        response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(
+        text("codegraph_callers"),
+        "## Callers of add (3 found)\n\n- runDemo (function) - src/app.ts:5\n- increment (method) - src/math.ts:9\n- app.ts (file) - src/app.ts:1"
+    );
+    let node = text("codegraph_node");
+    assert!(
+        node.ends_with("**Called by ←** app.ts (src/app.ts:1), runDemo (src/app.ts:4)"),
+        "{node}"
+    );
+}
+
+/// Upstream `node-overload-spread.test.ts`: 400 TypeScript `num` methods
+/// under an early-sorting folder, one more in another top-level folder, and
+/// the only Python `num` in a late one.
+fn index_spread_fixture() -> TestProject {
+    let mut files: Vec<(String, String)> = (0..40)
+        .map(|f| {
+            let classes = (0..10)
+                .map(|c| {
+                    format!(
+                        "export class C{f}_{c} {{\n  num(v: number): string {{\n    return v.toFixed({c});\n  }}\n}}\n"
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            (format!("aaa_client/m{f:02}.ts"), classes)
+        })
+        .collect();
+    files.push((
+        "bbb_lib/helper.ts".to_string(),
+        "export function num(v: number): number {\n  return Math.round(v);\n}\n".to_string(),
+    ));
+    files.push((
+        "zzz_server/format.py".to_string(),
+        "def num(value):\n    return round(value, 2)\n".to_string(),
+    ));
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(path, source)| (path.as_str(), source.as_str()))
+        .collect();
+    index_fixture(&files)
+}
+
+/// The text of `codegraph_node` with `arguments`, which must not be an error.
+fn node_text(project: &Path, mut arguments: Value) -> String {
+    arguments["projectPath"] = json!("/placeholder");
+    let response = roundtrip(
+        project,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": { "name": "codegraph_node", "arguments": arguments }
+        }),
+    );
+    assert_ne!(response["result"]["isError"], json!(true), "{response}");
+    response["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// The `- \`num\` (<kind>) — <path:line>` list lines of a node answer.
+fn listed_definitions(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter_map(|line| line.strip_prefix("- `num` ("))
+        .filter_map(|rest| rest.split_once(") — ").map(|(_, at)| at))
+        .collect()
+}
+
+#[test]
+fn a_multi_definition_node_answer_renders_the_only_python_body_beside_the_overloads_that_fit() {
+    let project = index_spread_fixture();
+    let text = node_text(
+        project.path(),
+        json!({ "symbol": "num", "includeCode": true }),
+    );
+    assert!(text.contains("**402 definitions named \"num\"**"), "{text}");
+    assert!(
+        text.contains("Returning 17 in full; 385 more listed below"),
+        "{text}"
+    );
+    assert!(
+        text.contains("**Location:** zzz_server/format.py:1"),
+        "{text}"
+    );
+    assert!(text.contains("def num(value):"), "{text}");
+    // The same sixteen TypeScript bodies as before still render, in index
+    // order.
+    let bodies: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("**Location:** "))
+        .filter(|at| at.starts_with("aaa_client/"))
+        .collect();
+    let expected: Vec<String> = (0..10)
+        .map(|c| format!("aaa_client/m00.ts:{}", 2 + 6 * c))
+        .chain((0..6).map(|c| format!("aaa_client/m01.ts:{}", 2 + 6 * c)))
+        .collect();
+    assert_eq!(bodies, expected, "{text}");
+    assert!(!text.contains("(output truncated)"), "{text}");
+}
+
+#[test]
+fn a_multi_definition_node_answer_gives_another_folder_an_early_line_and_names_the_rest() {
+    let project = index_spread_fixture();
+    let text = node_text(
+        project.path(),
+        json!({ "symbol": "num", "includeCode": true }),
+    );
+    let other = text
+        .split_once("**Other definitions**")
+        .map(|(_, rest)| rest)
+        .unwrap_or_else(|| panic!("no list of other definitions:\n{text}"));
+    let listed = listed_definitions(other);
+    assert_eq!(listed.len(), 20, "{text}");
+    assert!(listed.contains(&"bbb_lib/helper.ts:1"), "{text}");
+    assert!(
+        text.lines()
+            .any(|line| line == "- … +365 more: 365 typescript in aaa_client/"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_multi_definition_node_list_keeps_every_language_and_folder_in_twenty_lines() {
+    let project = index_spread_fixture();
+    let text = node_text(project.path(), json!({ "symbol": "num" }));
+    let listed = listed_definitions(&text);
+    assert!(listed.len() <= 20, "{} lines:\n{text}", listed.len());
+    assert!(
+        text.contains("- `num` (function) — zzz_server/format.py:1"),
+        "{text}"
+    );
+    assert!(
+        text.contains("- `num` (function) — bbb_lib/helper.ts:1"),
+        "{text}"
+    );
+    assert!(
+        text.lines().any(|line| line.starts_with("- … +")
+            && line.ends_with(" typescript in aaa_client/")
+            && line.contains(" more: ")),
+        "{text}"
+    );
+    assert!(!text.contains("(output truncated)"), "{text}");
+}
+
+/// A set that fits every cap reads exactly as it did before the caps:
+/// every definition in index order, nothing listed (upstream's "fits every
+/// cap" case).
+#[test]
+fn a_multi_definition_node_answer_that_fits_every_cap_reads_as_before() {
+    let project = index_fixture(&[
+        (
+            "a/x.ts",
+            "export function num(v: number): string {\n  return String(v);\n}\n",
+        ),
+        ("b/y.py", "def num(value):\n    return str(value)\n"),
+        (
+            "c/z.ts",
+            "export function num(v: number): number {\n  return v;\n}\n",
+        ),
+    ]);
+    let with_code = node_text(
+        project.path(),
+        json!({ "symbol": "num", "includeCode": true }),
+    );
+    assert_eq!(
+        with_code,
+        "**3 definitions named \"num\"**\nReturning 3 in full — pick the one you need (no Read required).\n\n## num (function)\n\n**Location:** a/x.ts:1\n**Signature:** `(v: number): string`\n\n```typescript\n1\texport function num(v: number): string {\n2\t  return String(v);\n3\t}\n```\n\n---\n\n## num (function)\n\n**Location:** b/y.py:1\n**Signature:** `(value)`\n\n```python\n1\tdef num(value):\n2\t    return str(value)\n```\n\n---\n\n## num (function)\n\n**Location:** c/z.ts:1\n**Signature:** `(v: number): number`\n\n```typescript\n1\texport function num(v: number): number {\n2\t  return v;\n3\t}\n```\n"
+    );
+    let list = node_text(project.path(), json!({ "symbol": "num" }));
+    assert_eq!(
+        list,
+        "**3 definitions named \"num\"**\n\nRe-query with `includeCode: true` to get every body in one call — no need to pick one first.\n\n- `num` (function) — a/x.ts:1\n- `num` (function) — b/y.py:1\n- `num` (function) — c/z.ts:1"
+    );
+}

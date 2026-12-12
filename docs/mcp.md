@@ -727,7 +727,30 @@ and `line` can pin an overloaded symbol to one definition. When given a file
 path without a symbol it returns the file's source with line numbers, which is a
 more accurate alternative to a plain `Read` tool call. Its trail tags a
 synthesized hop with the Flow's wording: `exportReport (src/pdf-exporter.ts:5)
-[dynamic: interface → impl @src/pdf-exporter.ts:5]`.
+[dynamic: interface → impl @src/pdf-exporter.ts:5]`. The trail's `Calls →`
+names each callee at its declaration line; its `Called by ←` names each caller
+once, at the lines its calls sit on, at most three then `+N more`
+(`busy (src/busy.ts:4, 5, 6, +27 more)`), and a symbol that calls itself once,
+under `Called by ←` only (`factorial (src/math.ts:2, calls itself)`). A caller
+whose edges carry no line reads at its declaration.
+
+**A name with several definitions.** `codegraph_node` on a name that more than
+one definition has (overloads, or same-named methods of different types)
+answers with all of them. With `includeCode`, it renders up to 16 full bodies
+within 40,000 bytes, in index order; then each language that has no body yet
+gets its first hand-written definition rendered too, while the whole answer
+stays within the 50,000-byte cap. `Returning N in full; M more listed below`
+counts what it rendered. The rest are listed by location under **Other
+definitions**, at most 20 lines, and so is the answer without `includeCode`
+once a name has more than 20 definitions. A capped list's lines go first to
+the first definition of each language, then to the first of each top-level
+folder within a language, and keep index order; a last line names what it
+left out by language and folder, largest first (`- … +365 more: 365
+typescript in aaa_client/`), and the answer says how to get the others: pin
+one with `file` or `line`, or find a folder's with `codegraph_search` and
+`path:`. Generated files stay behind every hand-written definition. A name
+whose definitions fit every cap reads as it always did. Upstream caps the
+whole answer at 15,000 characters; Rust keeps its 50,000-byte cap.
 
 File mode also accepts pasted editor/GitHub locations: `src/app.ts:42`,
 `src/app.ts:42-80`, `src/app.ts#L42`, and `src/app.ts#L42-L80` (the final `L` is
@@ -747,6 +770,14 @@ non-matching filter is disclosed and falls back to all definitions instead of
 returning a misleading empty result. Caller/callee limits apply per definition;
 when a cap hides rows, the response reports `Showing N of M` and tells the host
 to widen `limit` (up to 100).
+
+Each caller is one row, at the lines its calls of the symbol sit on, ascending
+and once each, the first ten then `+N more`: `- build (method) -
+src/report.ts:9, 10`. These are the lines to edit when the symbol changes. A
+caller whose edges carry no line reads at its declaration. A callee reads at
+its own declaration line, where a call leads. A symbol that calls itself is
+listed among its own callers and callees, marked `— calls itself`
+(`- factorial (function) - src/math.ts:2 — calls itself`).
 
 **Which definitions a written name selects.** `codegraph_node`,
 `codegraph_callers`, `codegraph_callees`, `codegraph_impact`, explore's named
@@ -818,6 +849,20 @@ path, at most ten Nix nodes in all.
 **`codegraph_impact`** returns the transitive incoming dependency set — every
 symbol that would break if the queried symbol changed. Use it before a refactor
 to understand the blast radius instead of walking callers manually.
+
+The walk from each declaration stops at a safety budget of 10,000 symbols and
+50,000 edges, which is not configurable. Only a new symbol or a newly recorded
+edge spends it; re-expanding a symbol from a nearer depth is free, and
+`contains` edges into a dependent never take a slot. Each read is ordered by
+edge kind, dependent, line and column before it spends the budget, so the same
+graph is always cut the same way, and dependents are listed in that order.
+Same-file overloads are one definition with a walk from each of them, and their
+merged answer is held to the same 10,000 symbols and 50,000 distinct edges
+(source, target and kind): once it holds that many, a later walk's new symbols
+and edges are left out and the answer is cut. A cut answer says
+`affects N symbols (truncated at safety limit)` in its heading and adds a line
+saying the result was truncated and to narrow it with `file` or a smaller
+`depth`.
 
 **`codegraph_check`** returns cycles as ordered lists of file paths. It's
 additive: most projects have zero cycles; run it after a large dependency

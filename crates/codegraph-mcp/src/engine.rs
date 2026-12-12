@@ -17,9 +17,12 @@ use codegraph_core::config::Config;
 use codegraph_core::deprioritize::DeprioritizeMatcher;
 use codegraph_core::display::{escape_name, node_name, node_qualified_name, path_readings};
 use codegraph_core::file_class::{is_generated_file, is_test_file};
-use codegraph_core::types::{Edge, EdgeKind, FileRecord, Node, NodeKind};
+use codegraph_core::types::{Edge, EdgeKind, FileRecord, Language, Node, NodeKind};
 use codegraph_graph::branch_guards::{guard_label, guards_at, supports_branch_guards};
-use codegraph_graph::graph::{GodotReach, GraphTraverser, NodeEdge, group_definitions};
+use codegraph_graph::graph::{
+    CALL_SITES_SHOWN, CallSiteDirection, CallSiteRow, GodotReach, GraphTraverser, ImpactBudget,
+    call_site_lines, format_call_site_lines, group_definitions,
+};
 use codegraph_graph::named_symbol_flow::{
     FlowStep, NamedSymbolFlow, NamedSymbolFlowOptions, resolve_named_symbol_flow_in,
 };
@@ -60,6 +63,30 @@ const CALL_DEPTH: usize = 1;
 
 /// `TRAIL_CAP` from `tools.ts` — max callees/callers shown in a node trail.
 const TRAIL_CAP: usize = 8;
+
+/// Call-site lines the `codegraph_node` trail shows per caller, so one busy
+/// caller cannot crowd the trail (upstream `TRAIL_CALL_SITES`).
+const TRAIL_CALL_SITES: usize = 3;
+
+/// Bodies a multi-definition `codegraph_node` answer renders at most (upstream
+/// `HARD_CAP`, #1657).
+const AMBIGUOUS_NODE_MAX_BODIES: usize = 16;
+
+/// Bytes those bodies may take: 40,000 of the 50,000-byte output cap, the share
+/// upstream's `BODY_BUDGET` (12,000) takes of its 15,000, so the header and the
+/// list keep their room.
+const AMBIGUOUS_NODE_BODY_BYTES: usize = 40_000;
+
+/// Definitions a multi-definition `codegraph_node` answer lists by location at
+/// most (upstream `LIST_CAP`).
+const AMBIGUOUS_NODE_LIST_CAP: usize = 20;
+
+/// Top-level folders, by language, a capped definition list names before it
+/// counts the rest as elsewhere (upstream `MAX_NAMED`).
+const OMITTED_DEFINITIONS_NAMED: usize = 6;
+
+/// The byte cap of every tool answer ([`truncate_output`]).
+const MAX_OUTPUT_BYTES: usize = 50_000;
 
 /// `Read`-tool cap mirrored by file-mode `codegraph_node` (`tools.ts:489`).
 const FILE_MODE_MAX_LINES: usize = 2000;
@@ -673,21 +700,24 @@ impl CodeGraphEngine {
             String::new()
         };
         let traverser = GraphTraverser::new(&self.store);
-        let collect = |roots: &[Node]| -> anyhow::Result<Vec<Node>> {
-            let mut related = Vec::new();
-            let mut seen = HashSet::new();
+        // Every site of each neighbour (#2909): one row per caller, at the
+        // lines its calls sit on, and the symbol itself when it calls itself.
+        // The rows of same-file overloads merge.
+        let collect = |roots: &[Node]| -> anyhow::Result<Vec<CallSiteRow>> {
+            let mut related: Vec<CallSiteRow> = Vec::new();
+            let mut row_of: HashMap<String, usize> = HashMap::new();
             for node in roots {
-                let edges: Vec<NodeEdge> = match dir {
-                    CallDir::Callers => traverser.get_callers(&node.id, CALL_DEPTH)?,
-                    CallDir::Callees => traverser.get_callees(&node.id, CALL_DEPTH)?,
-                };
-                for entry in edges {
-                    if seen.insert(entry.node.id.clone()) {
-                        related.push(entry.node);
+                for row in traverser.get_call_sites(&node.id, dir.call_sites())? {
+                    match row_of.get(&row.node.id) {
+                        Some(&at) => related[at].edges.extend(row.edges),
+                        None => {
+                            row_of.insert(row.node.id.clone(), related.len());
+                            related.push(row);
+                        }
                     }
                 }
             }
-            self.mark_answer_files(&related);
+            self.mark_answer_files(related.iter().map(|row| &row.node));
             Ok(related)
         };
         let selected = grouped.groups.iter().flatten().cloned().collect::<Vec<_>>();
@@ -733,7 +763,7 @@ impl CodeGraphEngine {
             };
             let formatted = format!(
                 "{}{}{}{}{}",
-                format_node_list(&format!("{title} of {symbol}"), &related[..shown]),
+                format_call_list(&format!("{title} of {symbol}"), &related[..shown], dir),
                 cut.as_deref().unwrap_or_default(),
                 note,
                 filter_note,
@@ -768,19 +798,8 @@ impl CodeGraphEngine {
                 continue;
             }
             any = true;
-            for node in related.iter().take(limit) {
-                let location = if node.start_line == 0 {
-                    String::new()
-                } else {
-                    format!(":{}", node.start_line)
-                };
-                lines.push(format!(
-                    "- {} ({}) - {}{}",
-                    node_name(node),
-                    node.kind.as_str(),
-                    escape_name(&node.file_path),
-                    location
-                ));
+            for row in related.iter().take(limit) {
+                lines.push(call_list_entry(row, dir));
             }
             if related.len() > limit {
                 lines.push(format!(
@@ -830,29 +849,56 @@ impl CodeGraphEngine {
             String::new()
         };
         let traverser = GraphTraverser::new(&self.store);
-        let impact_of = |roots: &[Node]| -> anyhow::Result<(Vec<String>, HashMap<String, Node>)> {
-            let mut order = Vec::new();
-            let mut nodes = HashMap::new();
-            for root in roots {
-                let sub = traverser.get_impact_radius(&root.id, depth)?;
-                for id in &sub.node_order {
-                    if let Some(node) = sub.nodes.get(id) {
-                        if !nodes.contains_key(id) {
-                            order.push(id.clone());
+        // The walk from each declaration stops at the safety budget, and the
+        // walks of a definition's same-file overloads merge within the same
+        // budget: past it, a later walk's new symbols and edges are left out.
+        // The answer says when either cut it (#3125, upstream `impactOf`).
+        let budget = ImpactBudget::DEFAULT;
+        let impact_of =
+            |roots: &[Node]| -> anyhow::Result<(Vec<String>, HashMap<String, Node>, bool)> {
+                let mut order = Vec::new();
+                let mut nodes = HashMap::new();
+                let mut edges = HashSet::new();
+                let mut truncated = false;
+                for root in roots {
+                    let sub = traverser.get_impact_radius(&root.id, depth)?;
+                    truncated |= sub.truncated;
+                    for id in &sub.node_order {
+                        if let Some(node) = sub.nodes.get(id) {
+                            if !nodes.contains_key(id) {
+                                if nodes.len() >= budget.max_nodes {
+                                    truncated = true;
+                                    continue;
+                                }
+                                order.push(id.clone());
+                            }
+                            nodes.insert(id.clone(), node.clone());
                         }
-                        nodes.insert(id.clone(), node.clone());
+                    }
+                    for edge in &sub.edges {
+                        if !nodes.contains_key(&edge.source) || !nodes.contains_key(&edge.target) {
+                            truncated = true;
+                            continue;
+                        }
+                        let key = (edge.source.clone(), edge.target.clone(), edge.kind);
+                        if !edges.contains(&key) {
+                            if edges.len() >= budget.max_edges {
+                                truncated = true;
+                                continue;
+                            }
+                            edges.insert(key);
+                        }
                     }
                 }
-            }
-            self.mark_answer_files(nodes.values());
-            Ok((order, nodes))
-        };
+                self.mark_answer_files(nodes.values());
+                Ok((order, nodes, truncated))
+            };
         let selected = grouped.groups.iter().flatten().cloned().collect::<Vec<_>>();
         self.mark_answer_files(&selected);
         let godot = self.godot_honesty(&selected)?;
 
         if grouped.groups.len() == 1 {
-            let (order, nodes) = impact_of(&grouped.groups[0])?;
+            let (order, nodes, truncated) = impact_of(&grouped.groups[0])?;
             let ordered = order
                 .iter()
                 .filter_map(|id| nodes.get(id))
@@ -871,7 +917,7 @@ impl CodeGraphEngine {
             };
             let formatted = format!(
                 "{}{}{}{}",
-                format_impact(&symbol, &ordered),
+                format_impact(&symbol, &ordered, truncated),
                 note,
                 filter_note,
                 godot.annotation(no_static_dependents)
@@ -891,7 +937,7 @@ impl CodeGraphEngine {
             } else {
                 format!(":{}", head.start_line)
             };
-            let (order, nodes) = impact_of(group)?;
+            let (order, nodes, truncated) = impact_of(group)?;
             let ordered = order
                 .iter()
                 .filter_map(|id| nodes.get(id))
@@ -909,6 +955,7 @@ impl CodeGraphEngine {
                     escape_name(&head.file_path)
                 ),
                 &ordered,
+                truncated,
             ));
         }
         let formatted = format!(
@@ -1146,34 +1193,52 @@ impl CodeGraphEngine {
         Ok(lines.join("\n"))
     }
 
-    /// `formatTrail` (`tools.ts:2830-2858`): `Calls →` / `Called by ←` lines.
+    /// `formatTrail` (`tools.ts:8669-8705` at v1.6.4): `Calls →` / `Called by ←`
+    /// lines. A callee reads at its declaration, where following it leads. A
+    /// caller reads at the lines its calls sit on, the first
+    /// [`TRAIL_CALL_SITES`], every one a line to edit when this symbol changes
+    /// (#2909); a symbol that calls itself is among its own callers, once.
     fn format_trail(&self, node: &Node) -> anyhow::Result<String> {
         let traverser = GraphTraverser::new(&self.store);
-        let callees = traverser.get_callees(&node.id, CALL_DEPTH)?;
-        let callers = traverser.get_callers(&node.id, CALL_DEPTH)?;
+        let callees: Vec<CallSiteRow> = traverser
+            .get_call_sites(&node.id, CallSiteDirection::Callees)?
+            .into_iter()
+            .filter(|row| !row.recursive)
+            .collect();
+        let callers = traverser.get_call_sites(&node.id, CallSiteDirection::Callers)?;
         if callees.is_empty() && callers.is_empty() {
             return Ok(String::new());
         }
         // A synthesized hop carries its tag, so it never reads as a plain
         // call (upstream `formatTrail`, #2428).
-        let fmt = |e: &NodeEdge| -> String {
+        let fmt = |row: &CallSiteRow, at: String| -> String {
             let base = format!(
-                "{} ({}:{})",
-                node_name(&e.node),
-                escape_name(&e.node.file_path),
-                e.node.start_line
+                "{} ({}:{at})",
+                node_name(&row.node),
+                escape_name(&row.node.file_path),
             );
-            match synth_edge_note(&e.edge) {
+            match row.edges.first().and_then(synth_edge_note) {
                 Some(tag) => format!("{base} [{tag}]"),
                 None => base,
             }
+        };
+        let callee = |row: &CallSiteRow| fmt(row, row.node.start_line.to_string());
+        let caller = |row: &CallSiteRow| {
+            let sites = call_site_lines(&row.edges);
+            let at = if sites.is_empty() {
+                row.node.start_line.to_string()
+            } else {
+                format_call_site_lines(&sites, TRAIL_CALL_SITES)
+            };
+            let itself = if row.recursive { ", calls itself" } else { "" };
+            fmt(row, format!("{at}{itself}"))
         };
         let mut lines = vec![
             String::new(),
             "### Trail — codegraph_node any of these to follow it (no Read needed)".to_string(),
         ];
         if !callees.is_empty() {
-            let shown: Vec<String> = callees.iter().take(TRAIL_CAP).map(fmt).collect();
+            let shown: Vec<String> = callees.iter().take(TRAIL_CAP).map(callee).collect();
             let more = if callees.len() > TRAIL_CAP {
                 format!(", +{} more", callees.len() - TRAIL_CAP)
             } else {
@@ -1182,7 +1247,7 @@ impl CodeGraphEngine {
             lines.push(format!("**Calls →** {}{}", shown.join(", "), more));
         }
         if !callers.is_empty() {
-            let shown: Vec<String> = callers.iter().take(TRAIL_CAP).map(fmt).collect();
+            let shown: Vec<String> = callers.iter().take(TRAIL_CAP).map(caller).collect();
             let more = if callers.len() > TRAIL_CAP {
                 format!(", +{} more", callers.len() - TRAIL_CAP)
             } else {
@@ -1193,7 +1258,19 @@ impl CodeGraphEngine {
         Ok(lines.join("\n"))
     }
 
-    /// Ambiguous-symbol render (`tools.ts:2607-2655`).
+    /// Ambiguous-symbol render (upstream `handleNode`, `tools.ts:8269-8390` at
+    /// v1.6.4, #1657): every definition of the name, up to the caps.
+    ///
+    /// With code, as many full bodies as fit [`AMBIGUOUS_NODE_MAX_BODIES`] and
+    /// [`AMBIGUOUS_NODE_BODY_BYTES`], in index order; then a language that has
+    /// no body yet gets its first hand-written definition rendered on top while
+    /// the whole answer stays under [`MAX_OUTPUT_BYTES`]; the rest are listed by
+    /// location, at most [`AMBIGUOUS_NODE_LIST_CAP`]. Without code, the list
+    /// alone, under the same cap. A capped list's lines go first to each
+    /// language and each top-level folder ([`definition_cap_order`]), keep
+    /// index order, and a last line names what it leaves out
+    /// ([`describe_omitted_definitions`]). A set that fits every cap reads as it
+    /// always did.
     fn render_ambiguous_node(
         &self,
         symbol: &str,
@@ -1201,6 +1278,69 @@ impl CodeGraphEngine {
         include_code: bool,
     ) -> anyhow::Result<String> {
         let header = format!("**{} definitions named \"{symbol}\"**", matches.len());
+        let mut paths = matches
+            .iter()
+            .map(|n| n.file_path.clone())
+            .collect::<Vec<_>>();
+        paths.sort_unstable();
+        paths.dedup();
+        let flagged = self.store.generated_paths_among(&paths)?;
+        let is_generated =
+            |n: &Node| is_generated_file(&n.file_path) || flagged.contains(&n.file_path);
+        // Generated stubs stay behind every hand-written definition.
+        let cap_order = |indices: &[usize]| -> Vec<usize> {
+            let (generated, written): (Vec<usize>, Vec<usize>) =
+                indices.iter().partition(|&&i| is_generated(&matches[i]));
+            let mut order = definition_cap_order(matches, &written);
+            order.extend(definition_cap_order(matches, &generated));
+            order
+        };
+        let list_line = |i: usize| {
+            let n = &matches[i];
+            format!(
+                "- `{}` ({}) — {}:{}",
+                node_name(n),
+                n.kind.as_str(),
+                escape_name(&n.file_path),
+                n.start_line
+            )
+        };
+        // The listed lines, in index order, and the ones a full list leaves out.
+        let capped_list = |rest: &[usize]| -> (Vec<usize>, Vec<usize>) {
+            let order = cap_order(rest);
+            let cut = order.len().min(AMBIGUOUS_NODE_LIST_CAP);
+            let mut listed = order[..cut].to_vec();
+            listed.sort_unstable();
+            (listed, order[cut..].to_vec())
+        };
+        let omitted_lines = |listed: &[usize], omitted: &[usize]| -> Vec<String> {
+            let mut out = Vec::new();
+            if !omitted.is_empty() {
+                out.push(format!(
+                    "- … +{} more: {}",
+                    omitted.len(),
+                    describe_omitted_definitions(omitted.iter().map(|&i| &matches[i]))
+                ));
+            }
+            out.push(String::new());
+            let example = listed
+                .first()
+                .map(|&i| matches[i].file_path.rsplit('/').next().unwrap_or_default())
+                .unwrap_or_default();
+            let mut hint = format!(
+                "> Need one of these in full? Call codegraph_node again with `file` (e.g. `\"{}\"`) or `line` — do NOT Read it.",
+                escape_name(example)
+            );
+            if !omitted.is_empty() {
+                hint.push_str(&format!(
+                    " For the ones left out, call codegraph_search with `{} path:<folder>/` and a `limit`.",
+                    node_name(&matches[0])
+                ));
+            }
+            out.push(hint);
+            out
+        };
+
         if !include_code {
             let mut out = vec![
                 header,
@@ -1208,32 +1348,90 @@ impl CodeGraphEngine {
                 "Re-query with `includeCode: true` to get every body in one call — no need to pick one first.".to_string(),
                 String::new(),
             ];
-            for n in matches {
-                out.push(format!(
-                    "- `{}` ({}) — {}:{}",
-                    node_name(n),
-                    n.kind.as_str(),
-                    escape_name(&n.file_path),
-                    n.start_line
-                ));
+            if matches.len() <= AMBIGUOUS_NODE_LIST_CAP {
+                out.extend((0..matches.len()).map(list_line));
+                return Ok(out.join("\n"));
             }
+            let all = (0..matches.len()).collect::<Vec<_>>();
+            let (listed, omitted) = capped_list(&all);
+            out.extend(listed.iter().map(|&i| list_line(i)));
+            out.extend(omitted_lines(&listed, &omitted));
             return Ok(out.join("\n"));
         }
-        let mut rendered: Vec<String> = Vec::new();
-        for n in matches {
-            rendered.push(self.render_node_section(n, true)?);
+
+        let mut rendered: Vec<(usize, String)> = Vec::new();
+        let mut not_rendered: Vec<usize> = Vec::new();
+        let mut used = 0;
+        for (i, n) in matches.iter().enumerate() {
+            if rendered.len() >= AMBIGUOUS_NODE_MAX_BODIES {
+                not_rendered.push(i);
+                continue;
+            }
+            let section = self.render_node_section(n, true)?;
+            // Always the first; the rest while they fit the byte budget.
+            if rendered.is_empty() || used + section.len() <= AMBIGUOUS_NODE_BODY_BYTES {
+                used += section.len();
+                rendered.push((i, section));
+            } else {
+                not_rendered.push(i);
+            }
         }
-        let mut out = vec![
-            header,
-            format!(
-                "Returning {} in full — pick the one you need (no Read required).",
-                rendered.len()
-            ),
-            String::new(),
-            rendered.join("\n\n---\n\n"),
-        ];
-        out.push(String::new());
-        Ok(out.join("\n"))
+        let compose = |bodies: &[(usize, String)], rest: &[usize]| -> String {
+            let mut bodies = bodies.iter().collect::<Vec<_>>();
+            bodies.sort_by_key(|(i, _)| *i);
+            let more = if rest.is_empty() {
+                String::new()
+            } else {
+                format!("; {} more listed below", rest.len())
+            };
+            let mut out = vec![
+                header.clone(),
+                format!(
+                    "Returning {} in full{more} — pick the one you need (no Read required).",
+                    bodies.len()
+                ),
+                String::new(),
+                bodies
+                    .iter()
+                    .map(|(_, section)| section.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n\n---\n\n"),
+            ];
+            let (listed, omitted) = capped_list(rest);
+            if listed.is_empty() {
+                out.push(String::new());
+            } else {
+                out.push(String::new());
+                out.push("**Other definitions**".to_string());
+                out.extend(listed.iter().map(|&i| list_line(i)));
+                out.extend(omitted_lines(&listed, &omitted));
+            }
+            out.join("\n")
+        };
+        // Each language still without a body gets its first hand-written
+        // definition rendered on top, while the whole answer stays under the
+        // output cap; one that does not fit keeps its early line in the list.
+        let mut languages_with_body: HashSet<Language> =
+            rendered.iter().map(|(i, _)| matches[*i].language).collect();
+        for i in not_rendered.clone() {
+            let n = &matches[i];
+            if languages_with_body.contains(&n.language) || is_generated(n) {
+                continue;
+            }
+            languages_with_body.insert(n.language);
+            let mut bodies = rendered.clone();
+            bodies.push((i, self.render_node_section(n, true)?));
+            let rest = not_rendered
+                .iter()
+                .copied()
+                .filter(|&m| m != i)
+                .collect::<Vec<_>>();
+            if compose(&bodies, &rest).len() <= MAX_OUTPUT_BYTES {
+                rendered = bodies;
+                not_rendered = rest;
+            }
+        }
+        Ok(compose(&rendered, &not_rendered))
     }
 
     /// `handleFileView` (`tools.ts:2659-2799`): read an indexed file with line
@@ -5240,6 +5438,15 @@ enum CallDir {
     Callees,
 }
 
+impl CallDir {
+    fn call_sites(self) -> CallSiteDirection {
+        match self {
+            Self::Callers => CallSiteDirection::Callers,
+            Self::Callees => CallSiteDirection::Callees,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct AllSymbols {
     nodes: Vec<Node>,
@@ -6325,32 +6532,140 @@ fn format_search_results(nodes: &[Node]) -> String {
     lines.join("\n")
 }
 
-/// `formatNodeList` (`tools.ts:3340-3350`).
-fn format_node_list(title: &str, nodes: &[Node]) -> String {
-    let mut lines = vec![format!("## {title} ({} found)", nodes.len()), String::new()];
-    for node in nodes {
-        let location = if node.start_line != 0 {
-            format!(":{}", node.start_line)
-        } else {
-            String::new()
-        };
-        lines.push(format!(
-            "- {} ({}) - {}{}",
-            node_name(node),
-            node.kind.as_str(),
-            escape_name(&node.file_path),
-            location
-        ));
-    }
+/// `formatNodeList` (`tools.ts:9180-9190` at v1.6.4).
+fn format_call_list(title: &str, rows: &[CallSiteRow], dir: CallDir) -> String {
+    let mut lines = vec![format!("## {title} ({} found)", rows.len()), String::new()];
+    lines.extend(rows.iter().map(|row| call_list_entry(row, dir)));
     lines.join("\n")
 }
 
-/// `formatImpact` (`tools.ts:3352-3378`): group by file (insertion order).
-fn format_impact(symbol: &str, nodes: &[&Node]) -> String {
+/// One callers/callees entry (upstream `formatNodeListEntry`, #2909): name,
+/// kind and location, and whether the symbol calls itself. A caller reads at
+/// the lines its calls sit on, the first [`CALL_SITES_SHOWN`], the lines to
+/// edit when the symbol changes; a callee at its own declaration, where a call
+/// leads. A caller whose edges carry no line reads at its declaration.
+fn call_list_entry(row: &CallSiteRow, dir: CallDir) -> String {
+    let node = &row.node;
+    let sites = match dir {
+        CallDir::Callers => call_site_lines(&row.edges),
+        CallDir::Callees => Vec::new(),
+    };
+    let location = if !sites.is_empty() {
+        format!(":{}", format_call_site_lines(&sites, CALL_SITES_SHOWN))
+    } else if node.start_line != 0 {
+        format!(":{}", node.start_line)
+    } else {
+        String::new()
+    };
+    let itself = if row.recursive {
+        " — calls itself"
+    } else {
+        ""
+    };
+    format!(
+        "- {} ({}) - {}{location}{itself}",
+        node_name(node),
+        node.kind.as_str(),
+        escape_name(&node.file_path),
+    )
+}
+
+/// A path's first folder, or `""` for a file at the project root.
+fn top_level_folder(path: &str) -> &str {
+    match path.find('/') {
+        Some(slash) if slash > 0 => &path[..slash],
+        _ => "",
+    }
+}
+
+/// The order in which a capped multi-definition list fills its lines
+/// (upstream `definitionCapOrder`, #1657): of the `indices` into `nodes`, the
+/// first definition in each language, then the first in each top-level folder
+/// within a language, then the rest, each tier in the order given. A set
+/// within one language and folder keeps its order.
+fn definition_cap_order(nodes: &[Node], indices: &[usize]) -> Vec<usize> {
+    let mut languages = HashSet::new();
+    let mut folders = HashSet::new();
+    let (mut language_firsts, mut folder_firsts, mut rest) = (Vec::new(), Vec::new(), Vec::new());
+    for &i in indices {
+        let n = &nodes[i];
+        let new_folder = folders.insert((n.language, top_level_folder(&n.file_path)));
+        if languages.insert(n.language) {
+            language_firsts.push(i);
+        } else if new_folder {
+            folder_firsts.push(i);
+        } else {
+            rest.push(i);
+        }
+    }
+    language_firsts.extend(folder_firsts);
+    language_firsts.extend(rest);
+    language_firsts
+}
+
+/// What a capped definition list left out, by language and top-level folder,
+/// largest first (upstream `describeOmittedDefinitions`): `35 typescript in
+/// client/, 2 python at the project root`, past
+/// [`OMITTED_DEFINITIONS_NAMED`] groups `N elsewhere`.
+fn describe_omitted_definitions<'a>(nodes: impl IntoIterator<Item = &'a Node>) -> String {
+    let mut groups: Vec<(Language, &str, usize)> = Vec::new();
+    for n in nodes {
+        let folder = top_level_folder(&n.file_path);
+        match groups
+            .iter_mut()
+            .find(|(language, at, _)| *language == n.language && *at == folder)
+        {
+            Some(group) => group.2 += 1,
+            None => groups.push((n.language, folder, 1)),
+        }
+    }
+    // Stable: equal counts keep the order they first appeared in.
+    groups.sort_by_key(|group| std::cmp::Reverse(group.2));
+    let mut parts = groups
+        .iter()
+        .take(OMITTED_DEFINITIONS_NAMED)
+        .map(|(language, folder, count)| {
+            let place = if folder.is_empty() {
+                "at the project root".to_string()
+            } else {
+                format!("in {}/", escape_name(folder))
+            };
+            format!("{count} {} {place}", language.as_str())
+        })
+        .collect::<Vec<_>>();
+    let elsewhere: usize = groups
+        .iter()
+        .skip(OMITTED_DEFINITIONS_NAMED)
+        .map(|group| group.2)
+        .sum();
+    if elsewhere > 0 {
+        parts.push(format!("{elsewhere} elsewhere"));
+    }
+    parts.join(", ")
+}
+
+/// `formatImpact` (`tools.ts:9238-9265` at v1.6.4): group by file (insertion
+/// order). A walk the safety budget stopped says so, and how to narrow it.
+fn format_impact(symbol: &str, nodes: &[&Node], truncated: bool) -> String {
     let mut lines = vec![
-        format!("## Impact: \"{symbol}\" affects {} symbols", nodes.len()),
+        format!(
+            "## Impact: \"{symbol}\" affects {} symbols{}",
+            nodes.len(),
+            if truncated {
+                " (truncated at safety limit)"
+            } else {
+                ""
+            }
+        ),
         String::new(),
     ];
+    if truncated {
+        lines.push(
+            "> Result truncated to protect the MCP process on a high-fanout graph. Narrow with `file` or reduce `depth`."
+                .to_string(),
+        );
+        lines.push(String::new());
+    }
     let mut order: Vec<String> = Vec::new();
     let mut by_file: HashMap<String, Vec<&Node>> = HashMap::new();
     for n in nodes {
@@ -6579,7 +6894,7 @@ fn number_source_lines_at(slice: &[&str], first_line_number: usize) -> String {
 /// here and first rounds down to a character boundary, so no character is
 /// split; upstream slices UTF-16 code units, which can split a surrogate pair.
 fn truncate_output(text: &str) -> String {
-    const MAX: usize = 50_000;
+    const MAX: usize = MAX_OUTPUT_BYTES;
     if text.len() <= MAX {
         return text.to_string();
     }
@@ -12298,6 +12613,59 @@ mod tests {
         assert!(glob_match("a-b_c.rs", "a-b_c.rs"));
     }
 
+    fn spread_def(file: &str, lang: Language, start: i64) -> Node {
+        node_lang("num", "num", file, start, start, NodeKind::Function, lang)
+    }
+
+    /// Upstream `definitionCapOrder`'s case: each language first, then each
+    /// other top-level folder within a language, then the rest in order.
+    #[test]
+    fn definition_cap_order_puts_each_language_then_each_folder_first() {
+        let nodes = [
+            spread_def("a/1.ts", Language::TypeScript, 1),
+            spread_def("a/2.ts", Language::TypeScript, 1),
+            spread_def("b/1.ts", Language::TypeScript, 1),
+            spread_def("b/2.ts", Language::TypeScript, 1),
+            spread_def("root.py", Language::Python, 1),
+            spread_def("z/1.py", Language::Python, 1),
+        ];
+        let order = definition_cap_order(&nodes, &(0..nodes.len()).collect::<Vec<_>>());
+        let paths: Vec<&str> = order.iter().map(|&i| nodes[i].file_path.as_str()).collect();
+        assert_eq!(
+            paths,
+            ["a/1.ts", "root.py", "b/1.ts", "z/1.py", "a/2.ts", "b/2.ts"]
+        );
+        let one_folder = [
+            spread_def("a/1.ts", Language::TypeScript, 1),
+            spread_def("a/2.ts", Language::TypeScript, 9),
+            spread_def("a/3.ts", Language::TypeScript, 1),
+        ];
+        assert_eq!(definition_cap_order(&one_folder, &[0, 1, 2]), [0, 1, 2]);
+    }
+
+    /// Upstream `describeOmittedDefinitions`'s case: by language and folder,
+    /// largest first, six named and the rest counted.
+    #[test]
+    fn omitted_definitions_are_named_by_language_and_folder_largest_first() {
+        let nodes = [
+            spread_def("z/1.py", Language::Python, 1),
+            spread_def("a/1.ts", Language::TypeScript, 1),
+            spread_def("a/2.ts", Language::TypeScript, 1),
+            spread_def("main.go", Language::Go, 1),
+        ];
+        assert_eq!(
+            describe_omitted_definitions(&nodes),
+            "2 typescript in a/, 1 python in z/, 1 go at the project root"
+        );
+        let many: Vec<Node> = (0..8)
+            .map(|i| spread_def(&format!("d{i}/x.ts"), Language::TypeScript, 1))
+            .collect();
+        assert_eq!(
+            describe_omitted_definitions(&many),
+            "1 typescript in d0/, 1 typescript in d1/, 1 typescript in d2/, 1 typescript in d3/, 1 typescript in d4/, 1 typescript in d5/, 2 elsewhere"
+        );
+    }
+
     #[test]
     fn ext_truncate_output_caps_long_text() {
         assert_eq!(truncate_output("hello"), "hello");
@@ -13667,10 +14035,26 @@ mod tests {
         let n1 = node_lang("a", "a", "x.rs", 1, 2, NodeKind::Function, Language::Rust);
         let n2 = node_lang("b", "b", "y.rs", 3, 4, NodeKind::Function, Language::Rust);
         let refs = vec![&n1, &n2];
-        let out = format_impact("sym", &refs);
+        let out = format_impact("sym", &refs, false);
         assert!(out.contains("affects 2 symbols"));
         assert!(out.contains("**x.rs:**"));
         assert!(out.contains("**y.rs:**"));
+        assert!(!out.contains("truncated"), "{out}");
+    }
+
+    /// Upstream's "surfaces impact truncation explicitly in MCP output".
+    #[test]
+    fn format_impact_says_when_the_walk_stopped_at_its_safety_limit() {
+        let n1 = node_lang("a", "a", "x.rs", 1, 2, NodeKind::Function, Language::Rust);
+        let out = format_impact("a", &[&n1], true);
+        assert!(
+            out.starts_with("## Impact: \"a\" affects 1 symbols (truncated at safety limit)\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("Narrow with `file` or reduce `depth`."),
+            "{out}"
+        );
     }
 
     #[test]

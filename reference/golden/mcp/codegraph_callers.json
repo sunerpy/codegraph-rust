@@ -18,7 +18,7 @@
       "content": [
         {
           "type": "text",
-          "text": "## Callers of add (3 found)\n\n- runDemo (function) - src/app.ts:3\n- increment (method) - src/math.ts:8\n- app.ts (file) - src/app.ts:1"
+          "text": "## Callers of add (3 found)\n\n- runDemo (function) - src/app.ts:5\n- increment (method) - src/math.ts:9\n- app.ts (file) - src/app.ts:1"
         }
       ]
     }

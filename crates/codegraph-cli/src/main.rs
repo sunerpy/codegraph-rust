@@ -28,7 +28,10 @@ use codegraph_core::root_guard::{self, Refused, RootRefusal};
 use codegraph_core::types::{Edge, ExtractionResult, FileRecord, Language, Node, NodeKind};
 use codegraph_daemon::{InProcessWriter, READ_ONLY_SESSION_NOTICE, UNPROVEN_RENDEZVOUS_NOTICE};
 use codegraph_extract::{ExtractOptions, detect_language_of};
-use codegraph_graph::graph::{GodotReach, GraphTraverser, group_definitions};
+use codegraph_graph::graph::{
+    CALL_SITES_SHOWN, CallSiteDirection, GodotReach, GraphTraverser, ImpactBudget, call_site_lines,
+    format_call_site_lines, group_definitions,
+};
 use codegraph_graph::query::{SearchOptions, search_nodes};
 use codegraph_graph::{segment_match, segments};
 use codegraph_mcp::{McpServer, RunUntilAdoption};
@@ -7142,6 +7145,14 @@ fn cmd_impact(
         impact_report_files(&definitions, &affected),
     )?;
     changed.warn();
+    let truncated = definitions.iter().any(|definition| definition.truncated);
+    if truncated {
+        eprintln!(
+            "warning: Result truncated at the safety limit ({} symbols or {} edges for the walk from each declaration). Narrow it with --file or a smaller --depth.",
+            ImpactBudget::DEFAULT.max_nodes,
+            ImpactBudget::DEFAULT.max_edges
+        );
+    }
     let godot = godot_honesty_for_symbol(&store, &project, &symbol)?;
     if json_output {
         let targets = definitions
@@ -7166,6 +7177,11 @@ fn cmd_impact(
                     "resourceEdgeCount".to_string(),
                     json!(definition.resource_referrers.len()),
                 );
+                // Present only when the safety budget cut this definition's
+                // walk, so an uncut answer reads as before (#3125).
+                if definition.truncated {
+                    object.insert("truncated".to_string(), json!(true));
+                }
                 object.insert(
                     "affected".to_string(),
                     serde_json::Value::Array(
@@ -7201,7 +7217,7 @@ fn cmd_impact(
                     .marked(serde_json::to_value(node).expect("affected node summary serializes"))
             })
             .collect::<Vec<_>>();
-        print_json_pretty(&json!({
+        let mut answer = json!({
             "symbol": symbol,
             "depth": depth,
             "targets": targets,
@@ -7216,7 +7232,11 @@ fn cmd_impact(
             "resourceEdgeCount": resource_referrers.len(),
             "affected": affected_json,
             "godotDynamic": godot.as_json(),
-        }))?;
+        });
+        if truncated {
+            answer["truncated"] = json!(true);
+        }
+        print_json_pretty(&answer)?;
     } else {
         if let Some(note) = &note {
             println!("Note: {note}");
@@ -9522,7 +9542,10 @@ fn unreadable_warning(paths: &[String]) -> Option<String> {
 struct RelatedDefinitionReport {
     roots: Vec<Node>,
     nodes: Vec<Node>,
+    /// Every edge between the roots and `nodes`, once per site (#2909).
     edges: Vec<Edge>,
+    /// The ids among `nodes` that are the definition itself: it calls itself.
+    recursive: HashSet<String>,
 }
 
 #[derive(Debug)]
@@ -9541,6 +9564,8 @@ struct ImpactDefinitionReport {
     affected_ids: Vec<Option<String>>,
     edges: Vec<Edge>,
     resource_referrers: Vec<String>,
+    /// A root's walk stopped at the safety budget (#3125).
+    truncated: bool,
 }
 
 fn impact_definition_report(
@@ -9554,8 +9579,10 @@ fn impact_definition_report(
     let mut edges = Vec::new();
     let mut edge_seen = HashSet::new();
     let mut godot_files = Vec::new();
+    let mut truncated = false;
     for root in &roots {
         let impact = traverser.get_impact_radius(&root.id, depth)?;
+        truncated |= impact.truncated;
         for id in impact.node_order {
             if node_seen.insert(id.clone())
                 && let Some(node) = impact.nodes.get(&id)
@@ -9603,6 +9630,7 @@ fn impact_definition_report(
         affected_ids,
         edges,
         resource_referrers,
+        truncated,
     })
 }
 
@@ -9629,31 +9657,37 @@ fn related_report_for_symbol(
     let mut definitions = Vec::new();
     let mut union = Vec::new();
     let mut union_seen = HashSet::new();
+    // Every site of each neighbour (#2909): a caller that calls the symbol
+    // on two lines has both, and a symbol that calls itself is a row of its
+    // own.
+    let direction = match related {
+        Related::Callers => CallSiteDirection::Callers,
+        Related::Callees => CallSiteDirection::Callees,
+    };
     for roots in grouped.groups {
         let mut nodes = Vec::new();
         let mut edges = Vec::new();
+        let mut recursive = HashSet::new();
         let mut node_seen = HashSet::new();
-        let mut edge_seen = HashSet::new();
+        let mut root_seen = HashSet::new();
         for root in &roots {
-            let related_edges = match related {
-                Related::Callers => traverser.get_callers(&root.id, 1)?,
-                Related::Callees => traverser.get_callees(&root.id, 1)?,
-            };
-            for entry in related_edges {
-                if node_seen.insert(entry.node.id.clone()) {
-                    if union_seen.insert(entry.node.id.clone()) {
-                        union.push(entry.node.clone());
-                    }
-                    nodes.push(entry.node);
+            // A root's rows already hold each of its sites once, and every
+            // site has the root at one end, so two roots never share one.
+            if !root_seen.insert(root.id.as_str()) {
+                continue;
+            }
+            for row in traverser.get_call_sites(&root.id, direction)? {
+                if row.recursive {
+                    recursive.insert(row.node.id.clone());
                 }
-                let key = format!(
-                    "{}\0{}\0{}",
-                    entry.edge.source,
-                    entry.edge.target,
-                    entry.edge.kind.as_str()
-                );
-                if edge_seen.insert(key) {
-                    edges.push(entry.edge);
+                edges.extend(row.edges);
+                if node_seen.insert(row.node.id.clone()) {
+                    // Only the first `limit` of the union are kept; the rest
+                    // are counted.
+                    if union_seen.insert(row.node.id.clone()) && union.len() < limit {
+                        union.push(row.node.clone());
+                    }
+                    nodes.push(row.node);
                 }
             }
         }
@@ -9661,10 +9695,10 @@ fn related_report_for_symbol(
             roots,
             nodes,
             edges,
+            recursive,
         });
     }
-    let total = union.len();
-    union.truncate(limit);
+    let total = union_seen.len();
     Ok(RelatedReport {
         definitions,
         union,
@@ -9717,6 +9751,7 @@ fn related_definitions_json(
                     Related::Callees => shown_ids.contains(edge.target.as_str()),
                 })
                 .collect::<Vec<_>>();
+            let own = own_edges(&shown, edges.iter().copied(), related);
             let mut value = definition_json(&definition.roots);
             changed.mark(&mut value["definition"]);
             let object = value.as_object_mut().expect("definition JSON is object");
@@ -9734,9 +9769,15 @@ fn related_definitions_json(
                                 .expect("node summary serializes");
                             let object = value.as_object_mut().expect("node summary is object");
                             object.insert("id".to_string(), json!(node.id));
+                            let own = &own[node.id.as_str()];
+                            object.insert("relationships".to_string(), json!(relationships(own)));
                             object.insert(
-                                "relationships".to_string(),
-                                json!(relationships(node, &definition.edges, related)),
+                                "lines".to_string(),
+                                json!(call_site_lines(own.iter().copied())),
+                            );
+                            object.insert(
+                                "recursive".to_string(),
+                                json!(definition.recursive.contains(&node.id)),
                             );
                             changed.marked(value)
                         })
@@ -9764,48 +9805,83 @@ enum Related {
     Callees,
 }
 
-/// The distinct edge kinds that link `node` to the queried symbol, in edge
-/// order — `["calls", "instantiates"]` for a caller that both calls and
-/// constructs it (upstream #1839).
-fn relationships(node: &Node, edges: &[Edge], related: Related) -> Vec<&'static str> {
+/// The distinct edge kinds of a node's own edges (from [`own_edges`]) that
+/// link it to the queried symbol, in edge order — `["calls",
+/// "instantiates"]` for a caller that both calls and constructs it (upstream
+/// #1839).
+fn relationships(own: &[&Edge]) -> Vec<&'static str> {
     let mut kinds = Vec::new();
-    for edge in edges {
-        let end = match related {
-            Related::Callers => &edge.source,
-            Related::Callees => &edge.target,
-        };
-        if end == &node.id && !kinds.contains(&edge.kind.as_str()) {
+    for edge in own {
+        if !kinds.contains(&edge.kind.as_str()) {
             kinds.push(edge.kind.as_str());
         }
     }
     kinds
 }
 
-/// The legacy union list with each node's relationships across every
-/// definition.
+/// The own edges of each of `nodes` among `edges`, in edge order: for a
+/// caller the edges it is the source of, for a callee those it is the target
+/// of. Its call-site lines are [`call_site_lines`] of them (#2909). One pass
+/// over `edges`, which for a symbol with thousands of callers holds every
+/// caller's edges while only the shown ones are asked about.
+fn own_edges<'a>(
+    nodes: &[&'a Node],
+    edges: impl IntoIterator<Item = &'a Edge>,
+    related: Related,
+) -> HashMap<&'a str, Vec<&'a Edge>> {
+    let mut own: HashMap<&str, Vec<&Edge>> = nodes
+        .iter()
+        .map(|node| (node.id.as_str(), Vec::new()))
+        .collect();
+    for edge in edges {
+        let end = match related {
+            Related::Callers => &edge.source,
+            Related::Callees => &edge.target,
+        };
+        if let Some(list) = own.get_mut(end.as_str()) {
+            list.push(edge);
+        }
+    }
+    own
+}
+
+/// The legacy union list with each node's relationships, lines and recursion
+/// across every definition.
 fn related_union_json(
     report: &RelatedReport,
     related: Related,
     changed: &ChangedOnDisk,
 ) -> Vec<serde_json::Value> {
-    let edges = report
-        .definitions
-        .iter()
-        .flat_map(|definition| definition.edges.iter().cloned())
-        .collect::<Vec<_>>();
-    report
-        .union
-        .iter()
+    let union = report.union.iter().collect::<Vec<_>>();
+    let own = own_edges(
+        &union,
+        report
+            .definitions
+            .iter()
+            .flat_map(|definition| &definition.edges),
+        related,
+    );
+    union
+        .into_iter()
         .map(|node| {
             let mut value =
                 serde_json::to_value(NodeSummary::from(node)).expect("node summary serializes");
-            value
-                .as_object_mut()
-                .expect("node summary is object")
-                .insert(
-                    "relationships".to_string(),
-                    json!(relationships(node, &edges, related)),
-                );
+            let object = value.as_object_mut().expect("node summary is object");
+            let own = &own[node.id.as_str()];
+            object.insert("relationships".to_string(), json!(relationships(own)));
+            object.insert(
+                "lines".to_string(),
+                json!(call_site_lines(own.iter().copied())),
+            );
+            object.insert(
+                "recursive".to_string(),
+                json!(
+                    report
+                        .definitions
+                        .iter()
+                        .any(|definition| definition.recursive.contains(&node.id))
+                ),
+            );
             changed.marked(value)
         })
         .collect()
@@ -11262,9 +11338,16 @@ fn print_related_report(
             }
             continue;
         }
-        for node in definition.nodes.iter().take(report.limit) {
+        let shown_nodes = definition
+            .nodes
+            .iter()
+            .take(report.limit)
+            .collect::<Vec<_>>();
+        let own = own_edges(&shown_nodes, &definition.edges, related);
+        for node in shown_nodes {
+            let own = &own[node.id.as_str()];
             // Kinds other than a plain call — `[instantiates]`, `[references]`.
-            let kinds = relationships(node, &definition.edges, related)
+            let kinds = relationships(own)
                 .into_iter()
                 .filter(|kind| *kind != "calls")
                 .collect::<Vec<_>>();
@@ -11273,8 +11356,24 @@ fn print_related_report(
             } else {
                 format!(" [{}]", kinds.join(", "))
             };
-            println!("{:<12}{}{relation}", node.kind, node_name(node));
-            println!("  {}:{}\n", escape_name(&node.file_path), node.start_line);
+            let itself = if definition.recursive.contains(&node.id) {
+                " (calls itself)"
+            } else {
+                ""
+            };
+            // A caller is listed at the lines its calls sit on, the lines to
+            // edit; a callee at its own declaration, where a call leads.
+            let sites = match related {
+                Related::Callers => call_site_lines(own.iter().copied()),
+                Related::Callees => Vec::new(),
+            };
+            let at = if sites.is_empty() {
+                node.start_line.to_string()
+            } else {
+                format_call_site_lines(&sites, CALL_SITES_SHOWN)
+            };
+            println!("{:<12}{}{itself}{relation}", node.kind, node_name(node));
+            println!("  {}:{at}\n", escape_name(&node.file_path));
         }
         if definition.nodes.len() > report.limit {
             println!(

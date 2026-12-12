@@ -15,6 +15,22 @@ use codegraph_core::types::{Edge, EdgeKind, Language, Node, NodeKind};
 use codegraph_store::Store;
 use serde::Serialize;
 
+mod call_site_rows;
+
+pub use call_site_rows::{
+    CALL_SITES_SHOWN, CallSiteDirection, CallSiteRow, call_site_lines, format_call_site_lines,
+};
+
+/// The edge kinds `get_callers`, `get_callees` and `get_call_sites` read: a
+/// call, a reference, an import, an instantiation and a navigation.
+const CALL_EDGE_KINDS: [EdgeKind; 5] = [
+    EdgeKind::Calls,
+    EdgeKind::References,
+    EdgeKind::Imports,
+    EdgeKind::Instantiates,
+    EdgeKind::Navigates,
+];
+
 // upstream graph/traversal.ts:506 — container kinds whose `contains`
 // children are pulled into the impact set at the same depth as the container.
 const CONTAINER_KINDS: [NodeKind; 8] = [
@@ -64,6 +80,8 @@ pub struct Subgraph {
     pub node_order: Vec<String>,
     pub edges: Vec<Edge>,
     pub roots: Vec<String>,
+    /// The walk stopped at its [`ImpactBudget`]: there is more than it holds.
+    pub truncated: bool,
 }
 
 impl Subgraph {
@@ -73,6 +91,7 @@ impl Subgraph {
             node_order: Vec::new(),
             edges: Vec::new(),
             roots: Vec::new(),
+            truncated: false,
         }
     }
 
@@ -89,6 +108,69 @@ impl Subgraph {
             .filter_map(|id| self.nodes.get(id))
             .collect()
     }
+}
+
+/// The safety budget of an impact walk (upstream `DEFAULT_IMPACT_MAX_NODES`
+/// and `DEFAULT_IMPACT_MAX_EDGES`, #3125): past it the walk adds no symbol
+/// or edge and marks the answer truncated, so one high-fan-in symbol cannot
+/// make a single request walk the whole graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImpactBudget {
+    /// Symbols the answer holds at most, the one asked about included.
+    pub max_nodes: usize,
+    /// Edges the answer holds at most.
+    pub max_edges: usize,
+}
+
+impl ImpactBudget {
+    /// 10,000 symbols and 50,000 edges, upstream's defaults. Not configurable.
+    pub const DEFAULT: Self = Self {
+        max_nodes: 10_000,
+        max_edges: 50_000,
+    };
+}
+
+impl Default for ImpactBudget {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// The state of one impact walk.
+struct ImpactWalk {
+    max_depth: usize,
+    budget: ImpactBudget,
+    visited: HashMap<String, usize>,
+    expanded: HashSet<String>,
+    truncated: bool,
+}
+
+impl ImpactWalk {
+    /// Keep of `edges` only as many as the edge budget has room for beside
+    /// the `held` edges already in the answer; marks the walk truncated when
+    /// that cuts any.
+    fn cap_edges(&mut self, edges: &mut Vec<Edge>, held: usize) {
+        let room = self.budget.max_edges.saturating_sub(held);
+        if edges.len() > room {
+            self.truncated = true;
+            edges.truncate(room);
+        }
+    }
+}
+
+/// Order `edges` by kind, then the far end `end` names, then line and
+/// column, so a walk that stops at its budget keeps the same edges whatever
+/// order the store returned them in (upstream reads them `ORDER BY kind,
+/// source, line, col`).
+fn sort_edges_by(edges: &mut [Edge], end: impl Fn(&Edge) -> &str) {
+    edges.sort_by(|a, b| {
+        a.kind
+            .as_str()
+            .cmp(b.kind.as_str())
+            .then_with(|| end(a).cmp(end(b)))
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.col.cmp(&b.col))
+    });
 }
 
 #[derive(Debug, Clone)]
@@ -407,16 +489,7 @@ impl<'store> GraphTraverser<'store> {
             return Ok(());
         }
 
-        let incoming = self.incoming_edges_kinds(
-            node_id,
-            &[
-                EdgeKind::Calls,
-                EdgeKind::References,
-                EdgeKind::Imports,
-                EdgeKind::Instantiates,
-                EdgeKind::Navigates,
-            ],
-        )?;
+        let incoming = self.incoming_edges_kinds(node_id, &CALL_EDGE_KINDS)?;
         if incoming.is_empty() {
             return Ok(());
         }
@@ -562,16 +635,7 @@ impl<'store> GraphTraverser<'store> {
             return Ok(());
         }
 
-        let outgoing = self.outgoing_edges_kinds(
-            node_id,
-            &[
-                EdgeKind::Calls,
-                EdgeKind::References,
-                EdgeKind::Imports,
-                EdgeKind::Instantiates,
-                EdgeKind::Navigates,
-            ],
-        )?;
+        let outgoing = self.outgoing_edges_kinds(node_id, &CALL_EDGE_KINDS)?;
         if outgoing.is_empty() {
             return Ok(());
         }
@@ -745,53 +809,73 @@ impl<'store> GraphTraverser<'store> {
         Ok(result)
     }
 
-    /// Ports `getImpactRadius` from `upstream graph/traversal.ts:466-540`.
-    /// Transitive blast radius over INCOMING dependents (excluding `contains`,
-    /// per #536); container symbols also pull their `contains` children in at the
-    /// same depth. Cycle-safe via `visited`; bounded by `max_depth`.
+    /// Ports `getImpactRadius` from `upstream graph/traversal.ts:606-722` at
+    /// v1.6.4. Transitive blast radius over INCOMING dependents (excluding
+    /// `contains`, per #536); container symbols also pull their `contains`
+    /// children in at the same depth. Cycle-safe via `visited`; bounded by
+    /// `max_depth` and by [`ImpactBudget::DEFAULT`].
     pub fn get_impact_radius(&self, node_id: &str, max_depth: usize) -> rusqlite::Result<Subgraph> {
+        self.get_impact_radius_within(node_id, max_depth, ImpactBudget::DEFAULT)
+    }
+
+    /// [`Self::get_impact_radius`] within `budget` (#3125, #3248). Only a new
+    /// symbol or a newly recorded edge spends it; re-expanding a symbol from a
+    /// nearer depth records nothing and is free. A dependent's incoming
+    /// `contains` edges are dropped before the budget applies, so they never
+    /// take a slot or cut the answer. Each read is ordered by kind, far end,
+    /// line and column before it spends the budget, so the cut is the same
+    /// for the same graph.
+    pub fn get_impact_radius_within(
+        &self,
+        node_id: &str,
+        max_depth: usize,
+        budget: ImpactBudget,
+    ) -> rusqlite::Result<Subgraph> {
         let Some(focal) = self.store.node_by_id(node_id)? else {
             return Ok(Subgraph::empty());
         };
 
         let mut graph = Subgraph::empty();
-        let mut visited = HashMap::new();
-        let mut expanded = HashSet::new();
+        let mut walk = ImpactWalk {
+            max_depth,
+            budget,
+            visited: HashMap::new(),
+            expanded: HashSet::new(),
+            truncated: false,
+        };
         graph.set_node(focal);
 
-        self.impact_recursive(
-            node_id,
-            max_depth,
-            0,
-            &mut graph,
-            &mut visited,
-            &mut expanded,
-        )?;
+        self.impact_recursive(node_id, 0, &mut graph, &mut walk)?;
 
         graph.roots = vec![node_id.to_string()];
+        graph.truncated = walk.truncated;
         Ok(graph)
     }
 
     fn impact_recursive(
         &self,
         node_id: &str,
-        max_depth: usize,
         current_depth: usize,
         graph: &mut Subgraph,
-        visited: &mut HashMap<String, usize>,
-        expanded: &mut HashSet<String>,
+        walk: &mut ImpactWalk,
     ) -> rusqlite::Result<()> {
-        if current_depth >= max_depth || !enter_at_depth(visited, node_id, current_depth) {
+        if current_depth >= walk.max_depth
+            || !enter_at_depth(&mut walk.visited, node_id, current_depth)
+        {
             return Ok(());
         }
         // A node re-expanded from a nearer depth re-reads the same edges;
         // record them on its first expansion only (#1974).
-        let first_expansion = expanded.insert(node_id.to_string());
+        let first_expansion = walk.expanded.insert(node_id.to_string());
 
         if let Some(focal) = self.store.node_by_id(node_id)?
             && CONTAINER_KINDS.contains(&focal.kind)
         {
-            let contains = self.outgoing_edges_kinds(node_id, &[EdgeKind::Contains])?;
+            let mut contains = self.outgoing_edges_kinds(node_id, &[EdgeKind::Contains])?;
+            sort_edges_by(&mut contains, |edge| &edge.target);
+            if first_expansion {
+                walk.cap_edges(&mut contains, graph.edges.len());
+            }
             if !contains.is_empty() {
                 let children = self.store.nodes_by_ids(
                     &contains
@@ -801,32 +885,37 @@ impl<'store> GraphTraverser<'store> {
                 )?;
                 for edge in contains {
                     if let Some(child) = children.get(&edge.target)
-                        && nearer_than_before(visited, &child.id, current_depth)
+                        && nearer_than_before(&walk.visited, &child.id, current_depth)
                     {
                         let child_id = child.id.clone();
                         if !graph.nodes.contains_key(&child_id) {
+                            if graph.nodes.len() >= walk.budget.max_nodes
+                                || graph.edges.len() >= walk.budget.max_edges
+                            {
+                                walk.truncated = true;
+                                continue;
+                            }
                             graph.set_node(child.clone());
                             graph.edges.push(edge);
                         }
                         // Children are part of the same symbol: same depth.
-                        self.impact_recursive(
-                            &child_id,
-                            max_depth,
-                            current_depth,
-                            graph,
-                            visited,
-                            expanded,
-                        )?;
+                        self.impact_recursive(&child_id, current_depth, graph, walk)?;
                     }
                 }
             }
         }
 
-        let incoming: Vec<Edge> = self
+        // Every dependent edge, then the budget (#3248): `contains` goes
+        // before the budget applies.
+        let mut incoming: Vec<Edge> = self
             .incoming_edges(node_id, &[])?
             .into_iter()
             .filter(|e| e.kind != EdgeKind::Contains)
             .collect();
+        sort_edges_by(&mut incoming, |edge| &edge.source);
+        if first_expansion {
+            walk.cap_edges(&mut incoming, graph.edges.len());
+        }
         if incoming.is_empty() {
             return Ok(());
         }
@@ -843,19 +932,27 @@ impl<'store> GraphTraverser<'store> {
                 // `source` is already in the subgraph via another path — it is a
                 // real dependency — but only on this node's first expansion, so
                 // a re-expansion never repeats it. A source is walked again only
-                // when this path reaches it nearer than before (#1974).
+                // when this path reaches it nearer than before (#1974). A new
+                // source and a new edge each need room in the budget.
                 let source_id = source.id.clone();
                 let next_depth = current_depth + 1;
-                if !graph.nodes.contains_key(&source_id) {
+                let known = graph.nodes.contains_key(&source_id);
+                if !known && graph.nodes.len() >= walk.budget.max_nodes {
+                    walk.truncated = true;
+                    continue;
+                }
+                if first_expansion && graph.edges.len() >= walk.budget.max_edges {
+                    walk.truncated = true;
+                    continue;
+                }
+                if !known {
                     graph.set_node(source.clone());
                 }
                 if first_expansion {
                     graph.edges.push(edge);
                 }
-                if nearer_than_before(visited, &source_id, next_depth) {
-                    self.impact_recursive(
-                        &source_id, max_depth, next_depth, graph, visited, expanded,
-                    )?;
+                if nearer_than_before(&walk.visited, &source_id, next_depth) {
+                    self.impact_recursive(&source_id, next_depth, graph, walk)?;
                 }
             }
         }

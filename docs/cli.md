@@ -1091,11 +1091,41 @@ has the same three truncation fields. Human output says `Showing N of M` wheneve
 
 ---
 
+## `callers` and `callees` — call-site lines
+
+`callers` lists each caller once, at the lines its calls of the symbol sit on,
+ascending and once each: the first ten, then `+N more`. These are the lines to
+edit when the symbol changes. A caller whose edges carry no line is listed at
+its declaration. `callees` lists each callee at its own declaration line, where
+a call leads. A symbol that calls itself is listed among its own callers and
+callees, marked `(calls itself)`:
+
+```text
+method      build
+  src/report.ts:9, 10
+
+function    busy
+  src/busy.ts:4, 5, 6, 7, 8, 9, 10, 11, 12, 13, +20 more
+
+method      walk (calls itself)
+  src/report.ts:18
+```
+
+Under `--json`, each row of `definitions[].callers` or `definitions[].callees`
+and of the top-level union also carries `lines`, every line its edges sit on
+(for a callee, the lines the symbol calls it from), ascending and once each,
+and `recursive`, `true` for the row of the symbol itself. Each definition's
+`edges` keeps every edge, one per call site, where it kept the first edge of
+each caller and kind before. The other fields are unchanged.
+
+---
+
 ## `codegraph impact` — edge counts in `--json`
 
 `impact --json` emits `symbol`, `depth`, `targets`, `ambiguous`, `aggregation`,
 `file`, `filteredOut`, `note`, `definitions`, `nodeCount`, `edgeCount`,
-`resourceEdgeCount`, `affected`, and `godotDynamic`. Each definition contains
+`resourceEdgeCount`, `affected`, and `godotDynamic`, plus `truncated` when the
+safety budget below cut the walk. Each definition contains
 its own roots, affected set, edges, and counts; the top-level values remain their
 deduplicated union. The two edge counts split like this:
 
@@ -1118,6 +1148,28 @@ resource files that have no tree-sitter grammar and so no graph edges of their
 own. Such a target used to report `nodeCount: 13, edgeCount: 0` while listing 12
 referrers under `affected`; it now reports `edgeCount: 12` with
 `resourceEdgeCount: 12`. See [`godot.md`](godot.md#resource-audit-codegraph-audit).
+
+### The safety budget
+
+The walk from each declaration stops at 10,000 symbols and 50,000 edges, which
+is not configurable. A definition with same-file overloads walks from each of
+them and merges the walks with no further cap, so its answer can hold more
+than 10,000 symbols (`codegraph_impact` holds the merged answer to the same
+budget, see [`mcp.md`](mcp.md#tool-usage-notes)). Only a new symbol or a newly
+recorded edge spends the budget; re-expanding a symbol from a nearer depth is
+free, and `contains` edges into a dependent never take a slot. Each read is
+ordered by edge kind, dependent, line and column before it spends the budget,
+so the same graph is always cut the same way, and `affected` lists dependents
+in that order. A cut walk prints one line on stderr, with or without `--json`:
+
+```text
+warning: Result truncated at the safety limit (10000 symbols or 50000 edges for the walk from each declaration). Narrow it with --file or a smaller --depth.
+```
+
+and `--json` sets `truncated: true` on each cut definition and at the top
+level. An answer the budget did not cut has no `truncated` key. The Godot
+resource referrers appended to `affected` are not part of the walk and do not
+spend the budget.
 
 ---
 
