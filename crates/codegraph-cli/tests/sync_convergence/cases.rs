@@ -8491,6 +8491,70 @@ pub fn typescript_class_expression_renamed() -> Case {
         .no_edge_after("function make", "instantiates", "class Panel::PanelView")
 }
 
+const TS_SHIM_DECLARED: &str =
+    "export class HTMLElement {\n  appendChild(child: unknown) {\n    return child;\n  }\n}\n";
+const TS_SHIM_EXPRESSION: &str = "export const HTMLElement = class HTMLElement {\n  appendChild(child: unknown) {\n    return child;\n  }\n};\n";
+const TS_SHIM_USE: &str = "import { HTMLElement } from './shim';\nexport function make(): unknown {\n  return new HTMLElement();\n}\n";
+
+/// A TypeScript class declaration becomes a class expression on the same
+/// line, so its node keeps its id: an unchanged importer's `new`, written
+/// outside the expression, leaves the class, as a fresh index has it
+/// (upstream #2499).
+pub fn typescript_class_becomes_a_class_expression() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/shim.ts", TS_SHIM_DECLARED)
+        .file("src/use.ts", TS_SHIM_USE)
+        .write("src/shim.ts", TS_SHIM_EXPRESSION)
+        .edge_before("function make", "instantiates", "class HTMLElement")
+        .no_edge_after(
+            "function make",
+            "instantiates",
+            "class HTMLElement::HTMLElement",
+        )
+}
+
+/// A TypeScript class expression becomes a declaration: an unchanged
+/// importer's `new` reaches the class, as a fresh index has it (upstream
+/// #2499).
+pub fn typescript_class_expression_becomes_a_class() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/shim.ts", TS_SHIM_EXPRESSION)
+        .file("src/use.ts", TS_SHIM_USE)
+        .write("src/shim.ts", TS_SHIM_DECLARED)
+        .no_edge_before(
+            "function make",
+            "instantiates",
+            "class HTMLElement::HTMLElement",
+        )
+        .edge_after("function make", "instantiates", "class HTMLElement")
+}
+
+/// A JavaScript module's exported class expression stops being what the
+/// module exports, on the same lines: an unchanged importer's `new` and
+/// static call leave it, as a fresh index has them (upstream #2499).
+pub fn javascript_commonjs_class_expression_stops_being_exported() -> Case {
+    Case::new(Change::BodyEdit, &[Language::JavaScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file(
+            "src/router.js",
+            "module.exports = class Router {\n  static make() {\n    return 1;\n  }\n};\n",
+        )
+        .file(
+            "src/app.js",
+            "const Router = require('./router.js');\nexports.start = function start() {\n  Router.make();\n  return new Router();\n};\n",
+        )
+        .write(
+            "src/router.js",
+            "module.export2 = class Router {\n  static make() {\n    return 1;\n  }\n};\n",
+        )
+        .edge_before("function start", "calls", "method Router::make")
+        .edge_before("function start", "instantiates", "class Router")
+        .no_edge_after("function start", "calls", "method Router::make")
+        .no_edge_after("function start", "instantiates", "class Router")
+}
+
 /// A `.tsx` base gains a method an unchanged `.ts` subclass overrides: the
 /// override edge appears, as a fresh index has it (upstream #2828).
 pub fn tsx_base_method_added() -> Case {
