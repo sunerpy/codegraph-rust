@@ -300,10 +300,11 @@ fn files_format_package_groups_by_owning_package_with_the_unowned_last() {
 #[test]
 fn files_format_package_walks_past_a_manifest_that_names_nothing() {
     let mut files = MONOREPO.to_vec();
-    // The `{"type":"module"}` a build drops into an output folder.
-    files.push(("packages/web/dist/package.json", "{\"type\":\"module\"}"));
+    // The `{"type":"module"}` that marks a folder of ES modules. (A build's
+    // `dist/` is left out of the index, so this one is `esm/`.)
+    files.push(("packages/web/esm/package.json", "{\"type\":\"module\"}"));
     files.push((
-        "packages/web/dist/index.js",
+        "packages/web/esm/index.js",
         "export function built() { return 1; }\n",
     ));
     let (_dir, project) = project_with("package-nameless", &files);
@@ -311,7 +312,7 @@ fn files_format_package_walks_past_a_manifest_that_names_nothing() {
 
     let web = section(&listing, "@acme/web in packages/web (2 files):");
     assert!(
-        web[0].starts_with("  packages/web/dist/index.js (javascript, ")
+        web[0].starts_with("  packages/web/esm/index.js (javascript, ")
             && web[1].starts_with("  packages/web/src/app.ts (typescript, "),
         "{listing}"
     );

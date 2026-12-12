@@ -33,6 +33,7 @@ use codegraph_graph::graph::{
     format_call_site_lines, group_definitions,
 };
 use codegraph_graph::index_health::{FilesMissingSymbols, IndexBuild, LanguageCoverage};
+use codegraph_graph::owning_package::{PackageLookup, group_title, listing_title};
 use codegraph_graph::query::{SearchOptions, search_nodes};
 use codegraph_graph::{segment_match, segments};
 use codegraph_mcp::{McpServer, RunUntilAdoption};
@@ -725,6 +726,7 @@ enum FilesFormat {
     Tree,
     Flat,
     Grouped,
+    Package,
 }
 
 #[derive(Debug, Subcommand)]
@@ -3649,6 +3651,7 @@ fn cmd_files(
     match format {
         FilesFormat::Flat => print_files_flat(&files),
         FilesFormat::Grouped => print_files_grouped(&files),
+        FilesFormat::Package => print_files_by_package(&project, &files)?,
         FilesFormat::Tree => print_files_tree(&files, max_depth),
     }
     Ok(())
@@ -11508,6 +11511,30 @@ fn print_files_grouped(files: &[FileRecord]) {
         }
         println!();
     }
+}
+
+/// `files` grouped by the package that owns them
+/// ([`codegraph_graph::owning_package`]): each package's manifest is read
+/// from `project` now, within the project's read limit.
+fn print_files_by_package(project: &Path, files: &[FileRecord]) -> Result<()> {
+    let config = Config::load_for_paths(None, &index_paths(project)?)?;
+    let canonical = fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
+    let groups = PackageLookup::new(project, &canonical, config.indexing.max_file_size)
+        .group(files, |file| file.path.as_str());
+    println!("\n{}:\n", listing_title(&groups));
+    for group in &groups {
+        println!("{}:", group_title(group));
+        for file in &group.files {
+            println!(
+                "  {} ({}, {} symbols)",
+                escape_name(&file.path),
+                file.language,
+                file.node_count
+            );
+        }
+        println!();
+    }
+    Ok(())
 }
 
 fn print_files_tree(files: &[FileRecord], max_depth: Option<usize>) {

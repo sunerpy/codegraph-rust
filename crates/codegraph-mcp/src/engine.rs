@@ -27,6 +27,7 @@ use codegraph_graph::index_health::{FilesMissingSymbols, IndexBuild, LanguageCov
 use codegraph_graph::named_symbol_flow::{
     FlowStep, NamedSymbolFlow, NamedSymbolFlowOptions, flow_tokens, resolve_named_symbol_flow_in,
 };
+use codegraph_graph::owning_package::{PackageLookup, group_title, listing_title};
 use codegraph_graph::query::scoring::normalize_name_token;
 use codegraph_graph::query::{
     ParsedQuery, SearchOptions, filter_word_spans, parse_query, search_nodes, search_parsed_nodes,
@@ -182,6 +183,10 @@ const SECTION_GAP_TAIL_CHARS: usize = 17;
 /// Upstream's `GLUE_NODE_CAP` (`tools.ts` b635dd46 4363): entry-point
 /// neighbours glued into the subgraph at most.
 const GLUE_NODE_CAP: usize = 60;
+
+/// The formats `codegraph_files` lists in, as its schema's `format` enum
+/// names them.
+const FILES_FORMATS: [&str; 4] = ["tree", "flat", "grouped", "package"];
 
 /// Holds one request-scoped project store. Its retained shared lease remains
 /// live until the request has produced its final result.
@@ -4106,8 +4111,22 @@ impl CodeGraphEngine {
 
     // === codegraph_files =================================================
 
-    /// `handleFiles` (`tools.ts:2953-3010`). tree/flat/grouped formats.
+    /// `handleFiles` (`tools.ts:2953-3010`). tree/flat/grouped formats, and
+    /// the by-package listing (upstream #3090). A format it does not know is
+    /// an error that names the formats it does.
     fn handle_files(&self, args: &Value) -> anyhow::Result<ToolResult> {
+        let format = match args.get("format") {
+            None | Some(Value::Null) => "tree",
+            Some(Value::String(format)) if FILES_FORMATS.contains(&format.as_str()) => {
+                format.as_str()
+            }
+            Some(other) => {
+                return Ok(ToolResult::error(format!(
+                    "Unknown format {other}: use one of {}.",
+                    FILES_FORMATS.join(", ")
+                )));
+            }
+        };
         let mut files = self.store.all_files()?;
         if files.is_empty() {
             return Ok(ToolResult::text(
@@ -4136,11 +4155,17 @@ impl CodeGraphEngine {
             .get("includeMetadata")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        let format = args.get("format").and_then(Value::as_str).unwrap_or("tree");
-
         let out = match format {
             "flat" => format_files_flat(&files, include_metadata),
             "grouped" => format_files_grouped(&files, include_metadata),
+            "package" => {
+                let lookup = PackageLookup::new(
+                    &self.project_root,
+                    &self.canonical_root,
+                    self.config.indexing.max_file_size,
+                );
+                format_files_by_package(lookup, &files, include_metadata)
+            }
             _ => format_files_tree(&files, include_metadata),
         };
         Ok(ToolResult::text(truncate_output(&out)))
@@ -6873,6 +6898,34 @@ fn format_files_grouped(files: &[FileRecord], include_metadata: bool) -> String 
                 lines.push(format!(
                     "- {} ({} symbols)",
                     escape_name(&f.path),
+                    f.node_count
+                ));
+            } else {
+                lines.push(format!("- {}", escape_name(&f.path)));
+            }
+        }
+        lines.push(String::new());
+    }
+    lines.join("\n")
+}
+
+/// `formatFilesByPackage` (upstream #3090), headed as
+/// [`format_files_grouped`] heads its sections.
+fn format_files_by_package(
+    lookup: PackageLookup,
+    files: &[FileRecord],
+    include_metadata: bool,
+) -> String {
+    let groups = lookup.group(files, |file| file.path.as_str());
+    let mut lines = vec![format!("## {}", listing_title(&groups)), String::new()];
+    for group in &groups {
+        lines.push(format!("### {}", group_title(group)));
+        for f in &group.files {
+            if include_metadata {
+                lines.push(format!(
+                    "- {} ({}, {} symbols)",
+                    escape_name(&f.path),
+                    f.language.as_str(),
                     f.node_count
                 ));
             } else {
