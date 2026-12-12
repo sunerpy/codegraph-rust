@@ -12,10 +12,11 @@
 //!
 //! A subtype is test code by [`TestCode`]: its path, its qualified name, and
 //! for Rust the `#[cfg(test)]` modules of its source. A source is read only
-//! from a file that stays inside the project through its links and keeps the
-//! size and mtime it was indexed with, or else its content hash
-//! ([`fresh_source`]); any other file is judged by its path and qualified
-//! name, never from bytes the index does not hold.
+//! from a file that stays inside the project through its links, is within the
+//! project's `indexing.max_file_size`, and keeps the size and mtime it was
+//! indexed with, or else its content hash ([`fresh_source`]); any other file
+//! is judged by its path and qualified name, never from bytes the index does
+//! not hold.
 
 use std::cell::OnceCell;
 use std::collections::HashMap;
@@ -38,6 +39,7 @@ use codegraph_graph::testcode::TestCode;
 use codegraph_store::Store;
 use serde_json::{Value, json};
 
+use crate::line_drift::project_max_file_size;
 use crate::symbol_targets;
 
 /// One definition's answer: its group, and its subtypes up to the depth
@@ -323,14 +325,17 @@ fn print_text(depth: usize, note: Option<&str>, definitions: &[Definition]) {
 /// millisecond mtime ([`stat_matches`]) or else the content hash
 /// ([`source_matches`]) of its record, so a file written again with the same
 /// bytes is still read. A file whose content changed since the last sync, or
-/// one a link leads out of the project, is judged by its path alone. A file
-/// above [`MAX_PARSE_BYTES`], which the reading judges by its path anyway, is
-/// not read whole.
+/// one a link leads out of the project, is judged by its path alone. So is a
+/// file above the project's `indexing.max_file_size`
+/// ([`project_max_file_size`]), which the index holds as a size stamp rather
+/// than as source, and one above [`MAX_PARSE_BYTES`], which the reading
+/// judges by its path anyway: neither is read.
 fn fresh_source<'a>(
     store: &'a Store,
     project: &'a Path,
 ) -> impl FnMut(&str) -> Option<String> + 'a {
     let canonical_root: OnceCell<Option<PathBuf>> = OnceCell::new();
+    let max_bytes: OnceCell<u64> = OnceCell::new();
     move |file_path: &str| {
         let canonical_root = canonical_root
             .get_or_init(|| fs::canonicalize(project).ok())
@@ -340,7 +345,9 @@ fn fresh_source<'a>(
         }
         let path = join_within_root(project, file_path).ok()?;
         let record = store.file_by_path(file_path).ok()??;
-        let (metadata, source) = read_source_file(&path, file_path, MAX_PARSE_BYTES as u64).ok()?;
+        let max_bytes =
+            *max_bytes.get_or_init(|| project_max_file_size(project).min(MAX_PARSE_BYTES as u64));
+        let (metadata, source) = read_source_file(&path, file_path, max_bytes).ok()?;
         // A file with another stamp is still the indexed one when its bytes
         // hash as the record's do: a sync that finds the same bytes keeps the
         // old stamp.

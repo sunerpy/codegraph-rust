@@ -651,14 +651,17 @@ differences:
 - **The `[test]` reading reads only a file the index still holds.** colby
   reads the current file on disk, at any size and wherever a link takes it.
   The port reads a file only when it lies inside the project through its
-  links, is at most 256 KiB, and has the size and modification time it was
-  indexed with or, failing that, the content hash; any other file is judged
-  by its path and qualified name, so a mock in a `#[cfg(test)]` module of a
-  file whose content changed since the last sync is not marked until
-  `codegraph sync` runs. In a file it reads, the port finds a module and its
-  `cfg` as explore's blast radius does, from the syntax tree where colby
-  reads lines, with the differences listed for `codegraph_explore`'s Rust
-  test reading under
+  links, is within the project's `indexing.max_file_size` and at most
+  256 KiB, and has the size and modification time it was indexed with or,
+  failing that, the content hash; any other file is judged by its path and
+  qualified name, so a mock in a `#[cfg(test)]` module of a file whose
+  content changed since the last sync is not marked until `codegraph sync`
+  runs, and a module file whose parent declares it under `#[cfg(test)]` is
+  judged by its own path when the parent is over `indexing.max_file_size`,
+  as explore's blast radius judges it. In a file it reads, the port finds a
+  module and its `cfg` as explore's blast radius does, from the syntax tree
+  where colby reads lines, with the differences listed for
+  `codegraph_explore`'s Rust test reading under
   [Task 22](#task-22--mcp-tool-output-tier-2-text-formatting-differences).
 - **An unknown name is answered as `callers` answers it**: exit status 1 and
   ``Error: Symbol "X" not found. Run `codegraph search X` to search for fuzzy
