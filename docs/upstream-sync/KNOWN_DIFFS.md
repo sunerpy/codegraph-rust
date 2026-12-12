@@ -2016,9 +2016,10 @@ how a path is compared are in [`mcp.md`](../mcp.md#sensitive-folders).
   `crates/codegraph-store/src/connection.rs`), or `codegraph init` while the
   index still carries the uninit tombstone, which `sync` refuses
   (`refusal_beside_the_uninit_tombstone`, the same file). In the default daemon
-  mode a `projectPath` naming an older index beside the tombstone is answered
-  with a failure to prepare live synchronization (its daemon is not reachable,
-  since none starts on that index), as before this change.
+  mode a `projectPath` naming an older index that its daemon does not upgrade
+  (one beside the tombstone, or one an older version left mid-build) is
+  answered with a failure to prepare live synchronization (its daemon is not
+  reachable, since none starts on that index), as before this change.
   `codegraph_status` gives colby's
   three version lines, and `Re-index recommended` reads `no` for every index it
   answers from ([MCP reference](../mcp.md#tool-usage-notes)).

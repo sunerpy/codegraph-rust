@@ -907,8 +907,9 @@ before it is read or refused with
 ``run `codegraph sync` to rebuild the index with the running CodeGraph version``,
 or with ``run `codegraph init` to rebuild it`` while it still carries the uninit
 tombstone ([extraction-version upgrades](cli.md#extraction-version-upgrades)).
-In the default daemon mode, a `projectPath` naming an older index that still
-carries the uninit tombstone is answered with
+In the default daemon mode, a `projectPath` naming an older index that the
+project's daemon does not upgrade (one that still carries the uninit tombstone,
+or one an older version left mid-build) is answered with
 `Failed to prepare live synchronization for <project>: <reason>`, the project's
 daemon not being reachable, since no daemon starts on such an index; that
 answer predates these lines and is unchanged. No answer opens with upstream's
