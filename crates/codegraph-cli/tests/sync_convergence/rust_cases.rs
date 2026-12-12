@@ -11264,3 +11264,42 @@ pub fn rust_path_into_a_binary_root_a_sibling_root_declares_converges_as_an_inli
             "function parse @src/bin/cli/args.rs",
         )
 }
+
+/// A library holds its modules by their files, so `crate::root`, written
+/// below a library root its manifest places at `lib/root.rs`, names
+/// `lib/root.rs` itself as the module `root`, whose modules live in
+/// `lib/root/`: `crate::root::n::f()` in `lib/t.rs` reaches
+/// `lib/root/n.rs`. The root gains an inline `pub mod n { … }`, which
+/// shadows that file.
+pub fn rust_path_through_a_custom_lib_root_named_as_its_own_module_converges_as_an_inline_module_shadowing_a_file_comes()
+-> Case {
+    Case::new(Change::AddCompetitor, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_CUSTOM_LIB_MANIFEST)
+        .file("lib/f.rs", "pub fn f() {}\n")
+        .file("lib/root.rs", "pub mod t;\npub fn rf() {}\n")
+        .file("lib/root/n.rs", "pub fn f() {}\n")
+        .file("lib/t.rs", "pub fn go_t() {\n    crate::root::n::f();\n}\n")
+        .write(
+            "lib/root.rs",
+            "pub mod t;\npub fn rf() {}\npub mod n {\n    pub fn g() {}\n}\n",
+        )
+        .edge_before("function go_t", "calls", "function f @lib/root/n.rs")
+        .no_edge_after("function go_t", "calls", "function f @lib/root/n.rs")
+}
+
+/// And as it goes.
+pub fn rust_path_through_a_custom_lib_root_named_as_its_own_module_converges_as_an_inline_module_shadowing_a_file_goes()
+-> Case {
+    Case::new(Change::DeleteImportedModule, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_CUSTOM_LIB_MANIFEST)
+        .file("lib/f.rs", "pub fn f() {}\n")
+        .file(
+            "lib/root.rs",
+            "pub mod t;\npub fn rf() {}\npub mod n {\n    pub fn g() {}\n}\n",
+        )
+        .file("lib/root/n.rs", "pub fn f() {}\n")
+        .file("lib/t.rs", "pub fn go_t() {\n    crate::root::n::f();\n}\n")
+        .write("lib/root.rs", "pub mod t;\npub fn rf() {}\n")
+        .no_edge_before("function go_t", "calls", "function f @lib/root/n.rs")
+        .edge_after("function go_t", "calls", "function f @lib/root/n.rs")
+}

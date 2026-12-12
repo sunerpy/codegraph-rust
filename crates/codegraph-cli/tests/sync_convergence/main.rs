@@ -3217,6 +3217,8 @@ matrix! {
     rust_path_into_a_test_root_a_sibling_test_declares_converges_as_its_pub_mod_line_goes,
     rust_path_into_a_binary_root_a_sibling_root_declares_converges_as_an_inline_module_shadowing_a_file_module_comes,
     rust_path_into_a_binary_root_a_sibling_root_declares_converges_as_an_inline_module_shadowing_a_file_module_goes,
+    rust_path_through_a_custom_lib_root_named_as_its_own_module_converges_as_an_inline_module_shadowing_a_file_comes,
+    rust_path_through_a_custom_lib_root_named_as_its_own_module_converges_as_an_inline_module_shadowing_a_file_goes,
     #[ignore = "B-RS2: a walk through a #[path] or cfg_attr-path module that a use, a glob or a cut use elsewhere reaches; closed by porting upstream #3064 and #3184"]
     rust_block_use_converges_as_a_glob_through_a_path_module_goes,
     #[ignore = "B-RS2: a walk through a #[path] or cfg_attr-path module that a use, a glob or a cut use elsewhere reaches; closed by porting upstream #3064 and #3184"]
