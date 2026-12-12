@@ -4823,28 +4823,32 @@ impl ChangedNames {
 
     /// Record each name whose nodes differ between `before` and `after` as a ref
     /// outside the file sees them, comparing the two sides as multisets of
-    /// [`candidate_key`]s, each with what scopes its node ([`ScopeHolders`]).
+    /// [`candidate_key`]s, each with what scopes its node ([`ScopeHolders`])
+    /// and, for a Java type, whether its owner is a type
+    /// ([`ScopeHolders::owner_is_type`]).
     fn note_candidates(&mut self, before: &[Node], after: &[Node]) {
         // No resolution reads a Dart import node (W4-DART-02; see
         // `reextract_into_store`): an edited directive touches nothing by its
         // URI.
         let candidate =
             |node: &&Node| !(node.language == Language::Dart && node.kind == NodeKind::Import);
-        type Keyed = Vec<(String, Holders)>;
+        type Keyed = Vec<(String, Holders, Option<bool>)>;
         let mut keys: BTreeMap<&str, (Keyed, Keyed)> = BTreeMap::new();
         let holders = ScopeHolders::new(before);
         for node in before.iter().filter(candidate) {
-            keys.entry(&node.name)
-                .or_default()
-                .0
-                .push((candidate_key(node), holders.around(node)));
+            keys.entry(&node.name).or_default().0.push((
+                candidate_key(node),
+                holders.around(node),
+                holders.owner_is_type(node),
+            ));
         }
         let holders = ScopeHolders::new(after);
         for node in after.iter().filter(candidate) {
-            keys.entry(&node.name)
-                .or_default()
-                .1
-                .push((candidate_key(node), holders.around(node)));
+            keys.entry(&node.name).or_default().1.push((
+                candidate_key(node),
+                holders.around(node),
+                holders.owner_is_type(node),
+            ));
         }
         let mut touched: HashSet<&str> = HashSet::new();
         for (name, (mut old, mut new)) in keys {
@@ -4916,14 +4920,17 @@ impl ChangedNames {
 /// `static class built { class L {} }`), and only this pair moves.
 type Holders = (Option<usize>, Option<usize>);
 
-/// One file's functions, methods and JVM properties by qualified name.
+/// One file's functions, methods and JVM properties by qualified name, and
+/// its nodes but namespaces and files by qualified name.
 struct ScopeHolders<'a> {
     by_qualified: HashMap<&'a str, Vec<&'a Node>>,
+    named: HashMap<&'a str, Vec<&'a Node>>,
 }
 
 impl<'a> ScopeHolders<'a> {
     fn new(nodes: &'a [Node]) -> Self {
         let mut by_qualified: HashMap<&str, Vec<&Node>> = HashMap::new();
+        let mut named: HashMap<&str, Vec<&Node>> = HashMap::new();
         for node in nodes {
             if is_callable(node) || is_jvm_property(node) {
                 by_qualified
@@ -4931,8 +4938,50 @@ impl<'a> ScopeHolders<'a> {
                     .or_default()
                     .push(node);
             }
+            if !matches!(node.kind, NodeKind::Namespace | NodeKind::File) {
+                named
+                    .entry(node.qualified_name.as_str())
+                    .or_default()
+                    .push(node);
+            }
         }
-        Self { by_qualified }
+        Self {
+            by_qualified,
+            named,
+        }
+    }
+
+    /// For a Java class, interface or enum, whether the node of its owner's
+    /// qualified name that owns it is a Java type, chosen as `owner_in_file`
+    /// (`codegraph-resolve`) chooses: the one whose span, lines and columns,
+    /// holds it, a Java type first; with none, a Java type of that name, else
+    /// the first by line. Whether a bare name reaches a Java type nested in
+    /// its file turns on this alone, which neither its [`candidate_key`] nor
+    /// its [`Holders`] records: a class moving at its line between an enum
+    /// constant's body and a nested type of the constant's name
+    /// (`built { class L { } }, X; interface built { }` →
+    /// `built { }, X; interface built { class L { } }`) changes only this.
+    fn owner_is_type(&self, node: &Node) -> Option<bool> {
+        if node.language != Language::Java || !is_java_type(node) {
+            return None;
+        }
+        let (owner, _) = node.qualified_name.rsplit_once("::")?;
+        let holds = |holder: &Node| {
+            (holder.start_line, holder.start_column) <= (node.start_line, node.start_column)
+                && (node.end_line, node.end_column) <= (holder.end_line, holder.end_column)
+        };
+        self.named
+            .get(owner)?
+            .iter()
+            .min_by(|a, b| {
+                (!holds(a), !is_java_type(a), a.start_line, &a.id).cmp(&(
+                    !holds(b),
+                    !is_java_type(b),
+                    b.start_line,
+                    &b.id,
+                ))
+            })
+            .map(|owner| is_java_type(owner))
     }
 
     /// The [`Holders`] of `node`, walking out through its qualified name as
@@ -4963,6 +5012,15 @@ impl<'a> ScopeHolders<'a> {
 
 fn is_callable(node: &Node) -> bool {
     matches!(node.kind, NodeKind::Function | NodeKind::Method)
+}
+
+/// A Java class, interface or enum, as `is_java_type_kind`
+/// (`codegraph-resolve`) reads its kind.
+fn is_java_type(node: &Node) -> bool {
+    matches!(
+        node.kind,
+        NodeKind::Class | NodeKind::Interface | NodeKind::Enum
+    )
 }
 
 /// A JVM declaration whose initializer the extractor walks with it on the
