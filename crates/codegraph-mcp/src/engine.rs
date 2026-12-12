@@ -13022,9 +13022,10 @@ mod tests {
             ("lexicon.ts", false),
             // A sample by name below `src/` is production code by layout.
             ("src/main/kotlin/com/google/samples/apps/x.kt", false),
-            // Upstream's `isTestPath` reads `unittests/` as a test tree; the
-            // Rust predicate does not yet, so this one stays.
-            ("unittests/x.cc", false),
+            // Upstream's `isTestPath` reads `unittests/` as a test tree (#2484),
+            // and so does the Rust predicate; a bare `unittest/` is not one.
+            ("unittests/x.cc", true),
+            ("lib/unittest/x.py", false),
             // Neither predicate reads a repo-root `testing/` or `__tests__/`
             // as a test directory; one under another segment is.
             ("testing/x.go", false),

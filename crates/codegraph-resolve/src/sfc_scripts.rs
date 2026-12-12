@@ -66,48 +66,45 @@ pub(crate) fn is_sfc_private(node: &Node, context: &dyn ResolutionContext) -> bo
     true
 }
 
-/// The `<script>` blocks of a component's source, in order: a block opens at
-/// a line with `<script …>` (none open) and closes at the first line after,
-/// or on, it with `</script>`.
+/// The `<script>` blocks of a component's source, in order: each `<script>`
+/// element with a body, read as the extractors and the viewer read it
+/// ([`codegraph_extract::embedded::sfc_script_elements_any_case`]), from the
+/// line of its opening tag to the line of its closing tag. A self-closing
+/// `<script … />` has no body and opens no block (KEEP-RUST: upstream reads
+/// lines, and opens a block at one).
 pub fn read_script_blocks(facts: &SourceFacts, svelte: bool) -> Vec<ScriptBlock> {
-    static OPEN: OnceLock<Regex> = OnceLock::new();
-    static CLOSE: OnceLock<Regex> = OnceLock::new();
     static MODULE: OnceLock<Regex> = OnceLock::new();
     static SETUP: OnceLock<Regex> = OnceLock::new();
-    let open_tag = OPEN.get_or_init(|| Regex::new(r"(?i)<script(?-u:\b)([^>]*)>").expect("open"));
-    let close_tag = CLOSE.get_or_init(|| Regex::new(r"(?i)</script\s*>").expect("close"));
     let module = MODULE.get_or_init(|| {
         Regex::new(r#"(?-u:\b)module(?-u:\b)|context\s*=\s*["']module["']"#).expect("module")
     });
     let setup = SETUP.get_or_init(|| Regex::new(r"(?-u:\b)setup(?-u:\b)").expect("setup"));
+    let source = facts.source();
     let mut blocks = Vec::new();
-    let mut open: Option<(i64, bool)> = None;
-    for index in 0..facts.line_count() {
-        let Some(text) = facts.raw_line(index) else {
+    // Lines are counted forward: the elements come in source order.
+    let (mut counted, mut line) = (0usize, 1i64);
+    let mut line_at = |offset: usize| {
+        line += i64::try_from(source[counted..offset].matches('\n').count()).unwrap_or(i64::MAX);
+        counted = offset;
+        line
+    };
+    for element in codegraph_extract::embedded::sfc_script_elements_any_case(source) {
+        if element.body.is_none() {
             continue;
+        }
+        let exported = if svelte {
+            module.is_match(element.attrs)
+        } else {
+            !setup.is_match(element.attrs)
         };
-        let line = i64::try_from(index).unwrap_or(i64::MAX).saturating_add(1);
-        if open.is_none()
-            && let Some(tag) = open_tag.captures(text)
-        {
-            let attrs = tag.get(1).map_or("", |attrs| attrs.as_str());
-            let exported = if svelte {
-                module.is_match(attrs)
-            } else {
-                !setup.is_match(attrs)
-            };
-            open = Some((line, exported));
-        }
-        if let Some((start, exported)) = open
-            && close_tag.is_match(text)
-        {
-            blocks.push(ScriptBlock {
-                start,
-                end: line,
-                exported,
-            });
-            open = None;
-        }
+        let start = line_at(element.start);
+        // The closing tag's `>` is the element's last byte.
+        let end = line_at(element.end - 1);
+        blocks.push(ScriptBlock {
+            start,
+            end,
+            exported,
+        });
     }
     blocks
 }
@@ -165,6 +162,37 @@ mod tests {
                     exported: false
                 },
             ]
+        );
+    }
+
+    /// A self-closing `<script src=… />` has no body and opens no block, as
+    /// the extractors read it: the `<script setup>` after it is the only
+    /// block, and private (KEEP-RUST; upstream's line reading opens one).
+    #[test]
+    fn a_self_closing_vue_script_opens_no_block() {
+        let source = "<script src=\"./legacy.js\" />\n<template><p /></template>\n<script setup>\nconst a = 1;\n</script>\n";
+        assert_eq!(
+            blocks(source, false),
+            [ScriptBlock {
+                start: 3,
+                end: 5,
+                exported: false
+            }]
+        );
+    }
+
+    /// The Svelte half: a head script written self-closing leaves the module
+    /// script after it exported.
+    #[test]
+    fn a_self_closing_svelte_script_opens_no_block() {
+        let source = "<svelte:head>\n  <script src=\"/a.js\" />\n</svelte:head>\n<script context=\"module\">\n  export const shared = 1;\n</script>\n";
+        assert_eq!(
+            blocks(source, true),
+            [ScriptBlock {
+                start: 4,
+                end: 6,
+                exported: true
+            }]
         );
     }
 }

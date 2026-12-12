@@ -52,6 +52,10 @@ pub(crate) enum AwaitedInference {
     Inferred {
         type_name: String,
         file_path: String,
+        /// The file declaring the awaited function, whose return annotation
+        /// and imports name the type: the call's own, or the module it
+        /// imports the function from.
+        factory_file: String,
     },
 }
 
@@ -701,6 +705,7 @@ fn resolve_awaited(
             AwaitedInference::Inferred {
                 type_name: node.name.clone(),
                 file_path: node.file_path.clone(),
+                factory_file: declaring.file_path.clone(),
             }
         }
         _ => unknown,

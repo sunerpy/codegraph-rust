@@ -69,7 +69,11 @@ pub struct IndexingConfig {
     /// holding a `/`, a `\` or a `*` is no path or glob (loading one warns; see
     /// [`Config::load_for_paths`]). A file whose own name equals an entry is
     /// skipped too. Paths and patterns go in `exclude` or
-    /// [`ignore_paths`](Self::ignore_paths).
+    /// [`ignore_paths`](Self::ignore_paths). The default list also reads three
+    /// directory globs and skips `addons` only in a Godot project
+    /// ([`is_default_ignore_dirs`]); its `build` entry walks a `build` folder
+    /// below `src/` for its hand-written source ([`is_build_dir_below_src`]).
+    /// A list a project writes replaces all of it.
     #[serde(default = "default_ignore_dirs")]
     pub ignore_dirs: Vec<String>,
     /// Root-relative path patterns excluded by default, expressed in the
@@ -138,6 +142,219 @@ pub fn is_jvm_source_build_dir(relative_dir: &str) -> bool {
                 && index + 2 < last
                 && matches!(segments[index + 2], "java" | "kotlin" | "scala")
         })
+}
+
+/// Whether `relative_dir` — a project-relative, `/`-separated directory path —
+/// is a `build` directory below a `src` directory (`src/build`,
+/// `packages/app/src/core/build`, `src/build/nested/build`), compared in any
+/// case for `src` and as written for `build`, the name the default prune
+/// compares (upstream #2681's `!**/src/**/build/`). The default `build` prune
+/// walks such a directory, whose files are then held to
+/// [`is_hand_written_build_source`] ([`src_build_folder_of`]); the other
+/// defaults still apply inside it.
+pub fn is_build_dir_below_src(relative_dir: &str) -> bool {
+    let segments = relative_dir.split('/').collect::<Vec<_>>();
+    let Some((last, above)) = segments.split_last() else {
+        return false;
+    };
+    *last == "build"
+        && above
+            .iter()
+            .any(|segment| segment.eq_ignore_ascii_case("src"))
+}
+
+/// The `build` folder below a `src` folder that the file `relative` sits in
+/// (`src/build` for `src/build/legacy/page.tsx`): the first directory named
+/// `build` below a directory named `src` in any case, unless that `build` is
+/// a JVM package ([`is_jvm_source_build_dir`]), whose whole subtree keeps
+/// every file (upstream #2681 `srcBuildFolderOf`).
+pub fn src_build_folder_of(relative: &str) -> Option<&str> {
+    let mut in_src = false;
+    let mut end = 0;
+    let mut segments = relative.split('/').peekable();
+    while let Some(segment) = segments.next() {
+        if segments.peek().is_none() {
+            break;
+        }
+        let folder_end = end + segment.len();
+        if segment.eq_ignore_ascii_case("src") {
+            in_src = true;
+        } else if segment == "build" && in_src {
+            let folder = &relative[..folder_end];
+            return (!is_jvm_source_build_dir(folder)).then_some(folder);
+        }
+        end = folder_end + 1;
+    }
+    None
+}
+
+/// Whether the file `name` is source no compiler or bundler writes into a
+/// build folder (upstream #2681 `HAND_WRITTEN_SOURCE`): TypeScript with its
+/// module and ArkTS variants, JSX, and Vue, Svelte and Astro components, whose
+/// builds emit JavaScript, declarations, CSS, HTML and source maps instead;
+/// and Go and C#, whose toolchains write their output elsewhere (Go's
+/// binaries, .NET's `bin/` and `obj/`; upstream #2687). Python, C and C++,
+/// PHP and Java are left out: setuptools and frozen apps copy `.py` into a
+/// `build/`, CMake generates C and C++ there, WordPress builds `build/*.php`.
+/// A TypeScript declaration (`.d.ts`, `.d.mts`, `.d.cts`, `.d.ets`), which
+/// `tsc` writes beside its JavaScript, is not. Compared in any case.
+pub fn is_hand_written_build_source(name: &str) -> bool {
+    const SOURCE: &[&str] = &[
+        ".ts", ".mts", ".cts", ".tsx", ".ets", ".jsx", ".vue", ".svelte", ".astro", ".go", ".cs",
+    ];
+    const DECLARATION: &[&str] = &[".d.ts", ".d.mts", ".d.cts", ".d.ets"];
+    let ends_with = |suffix: &&str| {
+        name.len() >= suffix.len()
+            && name.is_char_boundary(name.len() - suffix.len())
+            && name[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+    };
+    SOURCE.iter().any(ends_with) && !DECLARATION.iter().any(ends_with)
+}
+
+/// The file that makes a directory a Godot project: its `addons/` holds the
+/// project's vendored editor plugins.
+pub const GODOT_PROJECT_FILE: &str = "project.godot";
+
+/// The default `ignore_dirs` entry that names a Godot project's vendored
+/// plugin folder ([`is_godot_addons_dir`]).
+pub const GODOT_ADDONS_DIR: &str = "addons";
+
+/// Whether `ignore_dirs` is the default list ([`IndexingConfig::default`]),
+/// in any order: only then are its readings the defaults' own, `addons`
+/// skipped only in a Godot project ([`is_godot_addons_dir`]) and the default
+/// directory globs applied ([`is_default_ignore_dir_glob`]). A list a
+/// project writes replaces the defaults, these readings with them, and each
+/// of its entries is a plain name.
+pub fn is_default_ignore_dirs(ignore_dirs: &[String]) -> bool {
+    let defaults = default_ignore_dirs();
+    let defaults = defaults
+        .iter()
+        .map(String::as_str)
+        .collect::<std::collections::BTreeSet<_>>();
+    let listed = ignore_dirs
+        .iter()
+        .map(String::as_str)
+        .collect::<std::collections::BTreeSet<_>>();
+    listed == defaults
+}
+
+/// Whether the directory `name` matches one of the default directory globs
+/// upstream ignores: `*.egg-info` (setuptools' package metadata),
+/// `cmake-build-*` (CLion's CMake build trees) and `bazel-*` (Bazel's output
+/// links), each `*` standing for any run of characters, none included, and
+/// the rest compared as written, as the default names are.
+pub fn is_default_ignore_dir_glob(name: &str) -> bool {
+    name.ends_with(".egg-info") || name.starts_with("cmake-build-") || name.starts_with("bazel-")
+}
+
+/// Whether the entry `addons` in the directory `dir` is a Godot project's
+/// vendored plugin folder, which the default `ignore_dirs` skips: `dir` holds
+/// a [`GODOT_PROJECT_FILE`] (a file, or a link of that name, which is not
+/// followed). Any other `addons` is first-party code. The scan and the
+/// watcher both ask this, so a `project.godot` that comes or goes moves the
+/// folder in or out of both at once.
+pub fn is_godot_addons_dir(dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir.join(GODOT_PROJECT_FILE)).is_ok_and(|metadata| !metadata.is_dir())
+}
+
+/// The most of a nested `.git` file [`is_linked_worktree_dir`] reads: a
+/// `gitdir:` pointer is one line.
+pub const GIT_POINTER_READ_LIMIT: u64 = 4 * 1024;
+
+/// Whether the directory `dir`, inside a project at the project-relative
+/// path `relative` (`/`-separated), is a linked worktree (upstream #848,
+/// #945 `classifyGitDir`): a second working view of a repository, whose
+/// files would index a second copy of a tree the project already holds.
+/// Its `.git` is a regular file, not a link, of at most
+/// [`GIT_POINTER_READ_LIMIT`] bytes, whose first line is `gitdir: <path>`
+/// with `<path>` ending at a worktree's own entry, `worktrees/<name>`, and
+/// running through `.git/worktrees/` or `.git/modules/<module>/worktrees/`
+/// (`names_a_worktree`), either separator, a drive prefix and a trailing
+/// separator included. Only the text is read: the path is never opened, so
+/// a pointer to another repository's worktrees counts too, and a UNC target
+/// is never reached. A submodule is not: git keeps its git directory at
+/// `.git/modules/<name>`, or `.git/worktrees/<wt>/modules/<name>` in a
+/// project that is itself a linked worktree, and its name is its path unless
+/// `git submodule add --name` or a later `git mv` made them differ, so a
+/// `<path>` ending at `modules/` and then a tail of
+/// `relative`, one segment or more compared whole, is a submodule, even
+/// where its path ends in `worktrees/<name>` as a worktree's gitdir does
+/// (`names_its_own_submodule`). That reading is wrong only for a worktree
+/// checked out at a path whose last segments repeat what its gitdir names
+/// after a `modules` entry, such as a worktree `three` of the submodule
+/// `deps` (`.git/modules/deps/worktrees/three`) checked out at
+/// `deps/worktrees/three`, which is indexed. It does not reach a submodule
+/// in a project below its repository's root, which git names by its path
+/// from that root: one there whose path ends in `worktrees/<name>` can
+/// still read as a worktree and be skipped, as can one whose name differs
+/// from its path and ends in `worktrees/<name>`. Nor are an embedded clone (a
+/// `.git` directory) and a `.git` that is a link, unreadable, too large or
+/// without a `gitdir:` first line. The scan and the watcher ask this of
+/// every directory, where upstream asks it only of an untracked nested
+/// repository and of a gitlink git did not expand, and lists a checked-out
+/// submodule's files from git.
+pub fn is_linked_worktree_dir(dir: &Path, relative: &str) -> bool {
+    let Ok(bytes) =
+        crate::source_file::read_regular_file_nofollow(&dir.join(".git"), GIT_POINTER_READ_LIMIT)
+    else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    text.lines()
+        .next()
+        .and_then(|line| line.strip_prefix("gitdir:"))
+        .is_some_and(|gitdir| {
+            let gitdir = gitdir.trim();
+            !names_its_own_submodule(gitdir, relative) && names_a_worktree(gitdir)
+        })
+}
+
+/// The entries of a `gitdir:` path, split at either separator, trailing
+/// separators aside.
+fn gitdir_entries(gitdir: &str) -> Vec<&str> {
+    gitdir
+        .trim_end_matches(['/', '\\'])
+        .split(['/', '\\'])
+        .collect()
+}
+
+/// Whether `gitdir` names a worktree's own entry: its last two entries,
+/// trailing separators aside, are `worktrees/<name>`, and it runs through
+/// `.git/worktrees/` or `.git/modules/<module>/worktrees/` (upstream's
+/// `/(^|[\\/])\.git[\\/](modules[\\/][^\\/]+[\\/])?worktrees[\\/]/`).
+/// Read at its end, a submodule checked out in a linked worktree,
+/// `.git/worktrees/<wt>/modules/<module>`, is no worktree, while a worktree
+/// of it, `.git/worktrees/<wt>/modules/<module>/worktrees/<name>`, is one.
+fn names_a_worktree(gitdir: &str) -> bool {
+    let parts = gitdir_entries(gitdir);
+    let ends_at_an_entry = parts.len() >= 2 && parts[parts.len() - 2] == "worktrees";
+    ends_at_an_entry
+        && (0..parts.len()).any(|at| {
+            parts[at] == ".git"
+                && (parts.get(at + 1) == Some(&"worktrees") && at + 2 < parts.len()
+                    || parts.get(at + 1) == Some(&"modules")
+                        && parts.get(at + 2).is_some_and(|module| !module.is_empty())
+                        && parts.get(at + 3) == Some(&"worktrees")
+                        && at + 4 < parts.len())
+        })
+}
+
+/// Whether `gitdir` ends, trailing separators aside, at a `modules` entry
+/// and then the last `n` segments of `relative`, for some `n` of one or
+/// more, each compared whole: the git directory of the submodule checked
+/// out at `relative`, which git names by its path below the repository
+/// holding it.
+fn names_its_own_submodule(gitdir: &str, relative: &str) -> bool {
+    let entries = gitdir_entries(gitdir);
+    let own = relative
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect::<Vec<_>>();
+    (1..=own.len()).any(|n| {
+        entries.len() > n
+            && entries[entries.len() - n - 1] == "modules"
+            && entries[entries.len() - n..] == own[own.len() - n..]
+    })
 }
 
 fn default_ignore_dirs() -> Vec<String> {
@@ -209,10 +426,12 @@ fn default_ignore_dirs() -> Vec<String> {
         ".dart_tool".to_string(),
         ".pub-cache".to_string(),
         // Godot — .godot is the regenerated engine import/cache dir (never source);
-        // addons holds vendored third-party editor plugins / GDScript. Re-include
-        // either one by dropping it from a custom indexing.ignore_dirs; a
-        // .gitignore negation cannot, because scan_dir prunes every ignore_dirs
-        // entry before it evaluates any pattern set.
+        // addons holds a Godot project's vendored third-party editor plugins /
+        // GDScript, so this default skips it only beside a project.godot
+        // (is_godot_addons_dir). Re-include either one by dropping it from a
+        // custom indexing.ignore_dirs; a .gitignore negation cannot, because
+        // scan_dir prunes every ignore_dirs entry before it evaluates any
+        // pattern set.
         ".godot".to_string(),
         "addons".to_string(),
     ]
@@ -504,6 +723,75 @@ mod tests {
             "lib/src/main/java/build/inner",
         ] {
             assert!(!is_jvm_source_build_dir(pruned), "{pruned}");
+        }
+    }
+
+    /// Upstream #2681: which `build` directories the default prune walks,
+    /// which folder a file's build output rule reads, and which names are
+    /// hand-written source.
+    #[test]
+    fn build_folders_below_src_and_their_hand_written_source() {
+        for walked in [
+            "src/build",
+            "Src/build",
+            "packages/app/src/core/build",
+            "src/build/nested/build",
+            "src/main/resources/build",
+        ] {
+            assert!(is_build_dir_below_src(walked), "{walked}");
+        }
+        for pruned in [
+            "build",
+            "app/build",
+            "src",
+            "src/Build",
+            "srcs/build",
+            "src/builds",
+        ] {
+            assert!(!is_build_dir_below_src(pruned), "{pruned}");
+        }
+        for (file, folder) in [
+            ("src/build/page.tsx", Some("src/build")),
+            ("src/build/nested/build/deep.ts", Some("src/build")),
+            ("SRC/build/x.js", Some("SRC/build")),
+            (
+                "packages/app/src/core/build/x.js",
+                Some("packages/app/src/core/build"),
+            ),
+            (
+                "src/main/resources/build/Generated.java",
+                Some("src/main/resources/build"),
+            ),
+            ("src/main/java/com/acme/build/Script.js", None),
+            ("src/Build/x.js", None),
+            ("build/x.js", None),
+            ("src/x/build", None),
+            ("src/build", None),
+        ] {
+            assert_eq!(src_build_folder_of(file), folder, "{file}");
+        }
+        for source in [
+            "a.ts",
+            "a.mts",
+            "a.cts",
+            "a.tsx",
+            "a.ets",
+            "a.jsx",
+            "a.vue",
+            "a.svelte",
+            "a.astro",
+            "A.TS",
+            "+page.svelte",
+            "build.go",
+            "BuildManager.cs",
+        ] {
+            assert!(is_hand_written_build_source(source), "{source}");
+        }
+        for output in [
+            "a.js", "a.mjs", "a.cjs", "a.d.ts", "a.d.mts", "a.d.cts", "a.d.ets", "A.D.TS", "a.css",
+            "a.html", "a.map", "a.py", "a.c", "a.cxx", "a.php", "a.java", "ts",
+        ] {
+            assert!(!is_hand_written_build_source(output), "{output}");
         }
     }
 
@@ -1243,5 +1531,150 @@ ignore_paths = ["custom/gen*"]
         for dir in [alpha, beta, clean, app] {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    /// A linked worktree's `gitdir:` pointer ends at its own entry,
+    /// `.git/worktrees/<name>` or a submodule's
+    /// `.git/modules/<module>/worktrees/<name>`, where git writes it; a
+    /// submodule checked out in a linked worktree points at
+    /// `.git/worktrees/<wt>/modules/<module>`, which is no worktree. Either
+    /// separator, a drive prefix and a trailing separator read alike.
+    #[test]
+    fn a_worktree_pointer_is_read_at_its_end() {
+        for (gitdir, worktree) in [
+            (".git/worktrees/wt", true),
+            ("/repo/.git/worktrees/wt", true),
+            ("../.git/worktrees/wt/", true),
+            ("..\\.git\\worktrees\\wt\\", true),
+            ("C:\\work\\repo\\.git\\worktrees\\back", true),
+            ("C:/work/repo/.git/worktrees/drive", true),
+            ("/elsewhere/repo/.git/worktrees/other", true),
+            ("../.git/modules/common/worktrees/feature", true),
+            (
+                "C:\\repo\\.git\\modules\\common\\worktrees\\feature\\",
+                true,
+            ),
+            // A worktree of a submodule of a linked worktree, the module's
+            // name of one segment or more.
+            ("/main/.git/worktrees/wt/modules/common/worktrees/x", true),
+            (
+                "/main/.git/worktrees/wt/modules/lib/sub/worktrees/sub-feature",
+                true,
+            ),
+            // A submodule checked out in a linked worktree.
+            ("../../../main/.git/worktrees/wt/modules/lib/sub", false),
+            (
+                "..\\..\\..\\main\\.git\\worktrees\\wt\\modules\\lib\\sub",
+                false,
+            ),
+            ("../../main/.git/worktrees/wt/modules/common", false),
+            ("C:/main/.git/worktrees/wt/modules/common/", false),
+            ("../.git/worktrees/wt/modules/a/modules/b", false),
+            // Past a worktree's own entry.
+            ("../.git/worktrees/wt/extra", false),
+            ("../.git/worktrees/wt/extra/", false),
+            // A submodule's checkout, and what names no worktree.
+            ("../.git/modules/common", false),
+            ("../.git/modules/a/modules/b", false),
+            ("../.git/worktrees", false),
+            ("../.git/worktrees/", false),
+            ("worktrees/x", false),
+            ("../store/main.git/worktrees/nested", false),
+            ("", false),
+            // As upstream's pattern reads them: a worktree of a nested
+            // submodule, or of one whose name holds a separator, in a main
+            // checkout.
+            ("../.git/modules/a/modules/b/worktrees/x", false),
+            ("../.git/modules/lib/sub/worktrees/x", false),
+        ] {
+            assert_eq!(names_a_worktree(gitdir), worktree, "{gitdir:?}");
+        }
+    }
+
+    /// Whether [`is_linked_worktree_dir`] reads the directory `relative`
+    /// below `root`, its `.git` a file holding `gitdir: <gitdir>`, as a
+    /// linked worktree.
+    fn reads_as_a_worktree(root: &Path, relative: &str, gitdir: &str) -> bool {
+        let dir = root.join(relative);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".git"), format!("gitdir: {gitdir}\n")).unwrap();
+        is_linked_worktree_dir(&dir, relative)
+    }
+
+    /// git names a submodule by its path, so one whose path ends in
+    /// `worktrees/<x>` points at `.git/modules/<path>`, or at
+    /// `.git/worktrees/<wt>/modules/<path>` in a project that is a linked
+    /// worktree, which ends at `worktrees/<x>` as a worktree's gitdir does.
+    /// A gitdir ending at `modules/` and then a tail of the directory's own
+    /// path, one segment or more compared whole, is that submodule; a
+    /// worktree checked out at any other path is still a worktree.
+    #[test]
+    fn a_gitdir_ending_at_the_directorys_own_path_is_a_submodule() {
+        let root = temp_dir("worktree-or-submodule");
+        let mut wrong = Vec::new();
+        for (relative, gitdir, worktree) in [
+            // A submodule whose path ends in `worktrees/<x>`, in a main
+            // checkout and in a project that is a linked worktree.
+            (
+                "deps/worktrees/three",
+                "../../../.git/modules/deps/worktrees/three",
+                false,
+            ),
+            ("worktrees/two", "../../.git/modules/worktrees/two", false),
+            (
+                "deps/worktrees/three",
+                "../../../../main/.git/worktrees/wt/modules/deps/worktrees/three",
+                false,
+            ),
+            (
+                "worktrees/two",
+                "../../../main/.git/worktrees/wt/modules/worktrees/two",
+                false,
+            ),
+            (
+                "deps/worktrees/three",
+                "C:\\main\\.git\\worktrees\\wt\\modules\\deps\\worktrees\\three\\",
+                false,
+            ),
+            // A nested submodule's, its gitdir ending at the path below the
+            // submodule that holds it.
+            (
+                "lib/inner/worktrees/x",
+                "../../../../.git/modules/lib/modules/inner/worktrees/x",
+                false,
+            ),
+            (
+                "lib/inner/worktrees/x",
+                "/main/.git/worktrees/wt/modules/lib/modules/inner/worktrees/x",
+                false,
+            ),
+            // A worktree checked out at a path other than its module's.
+            (
+                "elsewhere/three",
+                "../../.git/modules/deps/worktrees/three",
+                true,
+            ),
+            ("three", "../.git/modules/deps/worktrees/three", true),
+            (
+                "xdeps/worktrees/three",
+                "../../../.git/modules/deps/worktrees/three",
+                true,
+            ),
+            (
+                "elsewhere/two",
+                "/main/.git/worktrees/wt/modules/worktrees/two/worktrees/two",
+                true,
+            ),
+            ("wt", "/repo/.git/worktrees/wt", true),
+            ("wt", "../.git/worktrees/wt/", true),
+        ] {
+            if reads_as_a_worktree(&root, relative, gitdir) != worktree {
+                wrong.push(format!(
+                    "{relative} -> {gitdir:?}: want worktree={worktree}"
+                ));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }

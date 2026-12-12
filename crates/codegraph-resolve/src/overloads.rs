@@ -694,12 +694,16 @@ pub(crate) fn paren_list_after(
     }
     let text = facts.join_lines(start, end, "\n");
     let rest = text.get(column..)?;
-    let at = Regex::new(&format!(
-        r"(?-u:\b){}\s*(?:<[^<>()]*>)?\s*\(",
-        regex::escape(name)
-    ))
-    .ok()?
-    .find(rest)?;
+    // The pattern writes the name: text without it has no list after it.
+    if !rest.contains(name) {
+        return None;
+    }
+    let at = context
+        .compiled_regex(&format!(
+            r"(?-u:\b){}\s*(?:<[^<>()]*>)?\s*\(",
+            regex::escape(name)
+        ))?
+        .find(rest)?;
     let open = column + at.end() - 1;
     let mut depth = 0usize;
     for (offset, ch) in text[open..].char_indices() {

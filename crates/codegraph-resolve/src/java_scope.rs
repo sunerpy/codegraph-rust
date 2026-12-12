@@ -469,7 +469,7 @@ pub(crate) fn binds_an_outside_import(
         .split('.')
         .next()
         .unwrap_or_default();
-    let mappings = context.get_import_mappings(&reference.file_path, reference.language);
+    let mappings = context.get_import_mappings_shared(&reference.file_path, reference.language);
     let Some(binding) = mappings.iter().find(|mapping| mapping.local_name == head) else {
         return false;
     };
@@ -516,6 +516,38 @@ fn first_in_file(
         .into_iter()
         .filter(|node| node.file_path == file && keep(node))
         .min_by_key(|node| node.start_line)
+}
+
+/// The node of `candidate`'s file named `owner_qualified` that owns it: the
+/// one whose span, lines and columns, holds it, a Java type before any
+/// other; with none, a Java type of that name, else the first by line. Which
+/// same-named field, constant or method comes first does not decide whether
+/// it is nested, nor does a same-named type that opens on its line after it
+/// (`built { class L { } }, X; interface built { }`).
+fn owner_in_file(
+    owner_qualified: &str,
+    candidate: &Node,
+    context: &dyn ResolutionContext,
+) -> Option<Arc<Node>> {
+    let holds = |node: &Node| {
+        (node.start_line, node.start_column) <= (candidate.start_line, candidate.start_column)
+            && (candidate.end_line, candidate.end_column) <= (node.end_line, node.end_column)
+    };
+    context
+        .get_nodes_by_qualified_name_shared(owner_qualified)
+        .into_iter()
+        .filter(|node| {
+            node.file_path == candidate.file_path
+                && !matches!(node.kind, NodeKind::Namespace | NodeKind::File)
+        })
+        .min_by(|a, b| {
+            (!holds(a), !is_java_type_kind(a.kind), a.start_line, &a.id).cmp(&(
+                !holds(b),
+                !is_java_type_kind(b.kind),
+                b.start_line,
+                &b.id,
+            ))
+        })
 }
 
 /// The type an anonymous class instantiates: `NodeFilter` of
@@ -732,17 +764,12 @@ impl<'r> JavaTypeSite<'r> {
             return true;
         }
         // Nested only inside a type the file declares; a class local to a
-        // method is the lexical rule's to judge.
+        // method is the lexical rule's to judge. A same-named constant,
+        // field or method declared before the owning type leaves the type
+        // nested.
         let owner_qualified = segments[..segments.len().saturating_sub(1)].join("::");
         let owner = (segments.len() > 1)
-            .then(|| {
-                first_in_file(
-                    &owner_qualified,
-                    &candidate.file_path,
-                    |node| !matches!(node.kind, NodeKind::Namespace | NodeKind::File),
-                    context,
-                )
-            })
+            .then(|| owner_in_file(&owner_qualified, candidate, context))
             .flatten();
         if owner
             .as_ref()
@@ -811,12 +838,19 @@ impl<'r> JavaTypeSite<'r> {
             if !line.contains('.') {
                 return Written::default();
             }
+            // And both write the name; the references of a file name the
+            // same few, so the shapes compile once a pass.
+            if !line.contains(self.reference.reference_name.as_str()) {
+                return Written::default();
+            }
             let name = regex::escape(&self.reference.reference_name);
-            let through_new = Regex::new(&format!(r"\.\s*new\s+{name}(?-u:\b)"))
-                .is_ok_and(|shape| shape.is_match(line));
-            let qualifiers = Regex::new(&format!(
-                r"([A-Za-z_$][A-Za-z0-9_$.]*)\s*\.\s*(?:@[A-Za-z0-9_.]+(?:\([^)]*\))?\s+)*{name}(?-u:\b)"
-            ))
+            let through_new = context
+                .compiled_regex(&format!(r"\.\s*new\s+{name}(?-u:\b)"))
+                .is_some_and(|shape| shape.is_match(line));
+            let qualifiers = context
+                .compiled_regex(&format!(
+                    r"([A-Za-z_$][A-Za-z0-9_$.]*)\s*\.\s*(?:@[A-Za-z0-9_.]+(?:\([^)]*\))?\s+)*{name}(?-u:\b)"
+                ))
             .map(|shape| {
                 shape
                     .captures_iter(line)

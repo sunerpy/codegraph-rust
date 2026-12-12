@@ -39,6 +39,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, OnceLock};
 
 use codegraph_core::types::Language;
+use codegraph_extract::engine::{clamped_end_position, clamped_start_byte, clamped_start_position};
 use regex::Regex;
 use tree_sitter::{Node, Point};
 
@@ -477,8 +478,8 @@ fn call_site_in_tree(
         arg_list: parts,
         status,
         span: Some(SiteSpan {
-            start: point(call.start_position()),
-            end: point(call.end_position()),
+            start: point(clamped_start_position(call, source)),
+            end: point(clamped_end_position(call, source)),
         }),
         within: enclosing_call_text(call, source),
     })
@@ -510,7 +511,7 @@ fn call_at<'t>(
     };
     let want = callee.map(last_piece);
     for col in columns {
-        let Some(start) = innermost_at(root, row, col) else {
+        let Some(start) = innermost_at(root, source, row, col) else {
             continue;
         };
         let mut node = Some(start);
@@ -599,13 +600,13 @@ fn strip_leading_word<'s>(text: &'s str, words: &[&str]) -> &'s str {
 fn callee_chain_text(call: Node<'_>, container: Node<'_>, source: &str) -> String {
     // Kotlin and Swift wrap the arguments in a `call_suffix`; the callee is
     // everything before that suffix.
-    let mut end = container.start_byte();
+    let mut end = clamped_start_byte(container, source);
     if let Some(suffix) = container.parent()
         && suffix.kind() == "call_suffix"
     {
-        end = suffix.start_byte();
+        end = clamped_start_byte(suffix, source);
     }
-    let start = call.start_byte();
+    let start = clamped_start_byte(call, source);
     let before = source.get(start..end.max(start)).unwrap_or("");
     let collapsed = collapse(before);
     let mut text = strip_leading_word(&collapsed, &["await", "new", "yield", "return"]);
@@ -1044,7 +1045,7 @@ fn trigger_in_tree(
     }
     let row = line - 1;
     let col = column.unwrap_or_else(|| first_non_blank_column(source, row));
-    let mut node = innermost_at(root, row, col);
+    let mut node = innermost_at(root, source, row, col);
     let mut previous: Option<Node<'_>> = None;
     // Whether the climb crossed an inline function: `onPress={() => go()}`
     // fires later, `behavior={isAndroid() ? 'a' : 'b'}` runs at render.
@@ -1194,7 +1195,7 @@ fn loops_in_tree(
     }
     let row = line - 1;
     let col = column.unwrap_or_else(|| first_non_blank_column(source, row));
-    let Some(mut node) = innermost_at(root, row, col) else {
+    let Some(mut node) = innermost_at(root, source, row, col) else {
         return Vec::new();
     };
     let mut found: Vec<SiteLoop> = Vec::new();
@@ -1221,7 +1222,7 @@ fn loops_in_tree(
                 found.push(SiteLoop {
                     text,
                     kind,
-                    branch: branch_key(parent),
+                    branch: branch_key(parent, source),
                 });
             }
         }
@@ -1255,7 +1256,7 @@ fn loop_header(node: Node<'_>, source: &str) -> String {
     });
     let raw = match body {
         Some(body) if body.start_byte() > node.start_byte() => source
-            .get(node.start_byte()..body.start_byte())
+            .get(clamped_start_byte(node, source)..clamped_start_byte(body, source))
             .unwrap_or(""),
         _ => text_of(node, source),
     };
@@ -1334,7 +1335,7 @@ fn definition_at<'t>(root: Node<'t>, source: &str, line: usize) -> Option<Node<'
         return None;
     }
     let row = line - 1;
-    let mut node = innermost_at(root, row, first_non_blank_column(source, row));
+    let mut node = innermost_at(root, source, row, first_non_blank_column(source, row));
     for _ in 0..12 {
         let here = node?;
         if DEFINITION_TYPES.contains(&here.kind()) {
@@ -1417,7 +1418,7 @@ fn collect_returns(node: Node<'_>, source: &str, out: &mut Vec<ReturnSite>) {
                     .is_none_or(|label| label.id() != expression.id())
             });
             if let Some(expression) = expression {
-                let start = child.start_position();
+                let start = clamped_start_position(child, source);
                 out.push(ReturnSite {
                     line: start.row + 1,
                     column: start.column,
@@ -1559,7 +1560,7 @@ fn member_types_in_tree(root: Node<'_>, source: &str, line: usize) -> BTreeMap<S
         return out;
     }
     let row = line - 1;
-    let mut node = innermost_at(root, row, first_non_blank_column(source, row));
+    let mut node = innermost_at(root, source, row, first_non_blank_column(source, row));
     let mut class = None;
     for _ in 0..16 {
         let Some(here) = node else {

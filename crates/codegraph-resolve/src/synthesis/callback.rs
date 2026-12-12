@@ -8,6 +8,7 @@ use std::hash::Hash;
 use std::sync::LazyLock;
 
 use anyhow::Result;
+use codegraph_core::file_class::is_manual_mock_hidden_from;
 use codegraph_core::types::{Edge, EdgeKind, Language, Node, NodeKind};
 use codegraph_store::queries::ReferenceSite;
 use regex::Regex;
@@ -475,10 +476,15 @@ pub(super) enum NamedHandler {
 /// has from one several have, which the React Native event channel falls
 /// back on differently (W7-21).
 pub(super) fn named_handler(view: &View<'_>, name: &str, file: &str) -> Result<NamedHandler> {
+    // A manual mock's function is a handler only test code registers
+    // (upstream #2790): a registration outside a test never names it.
     let candidates: Vec<Node> = view
         .nodes_named(name)?
         .into_iter()
-        .filter(|node| matches!(node.kind, NodeKind::Function | NodeKind::Method))
+        .filter(|node| {
+            matches!(node.kind, NodeKind::Function | NodeKind::Method)
+                && !is_manual_mock_hidden_from(&node.file_path, file)
+        })
         .collect();
     let in_file: Vec<&Node> = candidates
         .iter()

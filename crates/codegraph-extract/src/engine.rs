@@ -11,12 +11,13 @@ use codegraph_core::project_path::{is_stored_name, stored_name, stored_relative}
 use codegraph_core::types::{ExtractionResult, Language};
 use rayon::prelude::*;
 use regex::Regex;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
-use tree_sitter::Parser;
+use tree_sitter::{Node as SyntaxNode, Parser, Point};
 
 use crate::ext_config::ExtensionOverrides;
 use crate::lang::{cpp_code_mask, spec_for_language};
@@ -24,7 +25,7 @@ use crate::links::LinkWalk;
 use crate::lua_loaders::LuaLoaders;
 use crate::walker::TreeSitterWalker;
 use codegraph_core::source_file::{
-    CONFIG_READ_LIMIT, SourceText, read_regular_file, read_source_file,
+    CONFIG_READ_LIMIT, ReadFailure, SourceText, read_regular_file, read_source_file,
 };
 
 /// Stable diagnostic fragment used when a supported grammar reports parse
@@ -298,7 +299,10 @@ pub fn detect_language_of(
 }
 
 /// `language` refined by `source` when `file_path` is a `.h` header of it:
-/// C++ or Objective-C content makes the header that language.
+/// C++ or Objective-C content makes the header that language, and so does a
+/// declaration only C++ writes, asked after Objective-C, whose generics and
+/// block parameters share its shapes (upstream #3401,
+/// [`crate::cpp_declaration_header::find_cpp_declaration_syntax`]).
 fn sniff_header_language(file_path: &str, language: Language, source: &str) -> Language {
     let header = Path::new(file_path)
         .extension()
@@ -310,6 +314,8 @@ fn sniff_header_language(file_path: &str, language: Language, source: &str) -> L
         Language::Cpp
     } else if looks_like_objc(source) {
         Language::ObjC
+    } else if crate::cpp_declaration_header::find_cpp_declaration_syntax(source).is_some() {
+        Language::Cpp
     } else {
         language
     }
@@ -569,7 +575,9 @@ fn extract_source_with_settings(
         };
     }
     observer(ExtractionStage::TreeSitterParse);
-    let Some(tree) = parser.parse(&parsed_source, None) else {
+    // The walker reads `parsed_source` and `source`, never the parser's own
+    // text (see `parser_input`): every position and text is the file's.
+    let Some(tree) = parser.parse(parser_input(&parsed_source, language).as_ref(), None) else {
         return ExtractionResult {
             nodes: Vec::new(),
             edges: Vec::new(),
@@ -611,6 +619,80 @@ fn extract_source_with_settings(
         ));
     }
     result
+}
+
+/// The text tree-sitter reads for `source` in `language`: `source` itself,
+/// except a Kotlin text that does not end in `'\n'`, which the parser reads
+/// with one `'\n'` appended. tree-sitter-kotlin-ng 1.1.0's external scanner
+/// does not return on a text that ends in `@` or an annotation after a
+/// property or a class head: two of its loops skip to the next whitespace
+/// or newline, and at the end of the text the lookahead stays 0. Both stop
+/// at a `'\n'`.
+///
+/// Only the parser reads the appended newline. What reads the tree reads
+/// `source`, its positions and text through [`clamped_start_position`],
+/// [`clamped_end_position`], [`clamped_start_byte`], [`clamped_end_byte`]
+/// and [`clamped_text`]: every byte before the newline is `source`'s own, at
+/// its own offset, so only a node that ends (or starts) on the newline lies
+/// past `source`, and those helpers move it back to `source`'s end.
+pub fn parser_input(source: &str, language: Language) -> Cow<'_, str> {
+    if language == Language::Kotlin && !source.ends_with('\n') {
+        let mut padded = String::with_capacity(source.len() + 1);
+        padded.push_str(source);
+        padded.push('\n');
+        Cow::Owned(padded)
+    } else {
+        Cow::Borrowed(source)
+    }
+}
+
+/// `byte`, an offset in a tree parsed from [`parser_input`]'s text, no
+/// further than the end of `source`.
+pub fn clamped_byte(byte: usize, source: &str) -> usize {
+    byte.min(source.len())
+}
+
+/// `node`'s start byte in `source` (see [`parser_input`]).
+pub fn clamped_start_byte(node: SyntaxNode<'_>, source: &str) -> usize {
+    clamped_byte(node.start_byte(), source)
+}
+
+/// `node`'s end byte in `source` (see [`parser_input`]).
+pub fn clamped_end_byte(node: SyntaxNode<'_>, source: &str) -> usize {
+    clamped_byte(node.end_byte(), source)
+}
+
+/// Where `node` starts in `source`: tree-sitter's row and byte column, or
+/// the end of `source` for a node that starts past it (see
+/// [`parser_input`]).
+pub fn clamped_start_position(node: SyntaxNode<'_>, source: &str) -> Point {
+    clamped_point(node.start_position(), node.start_byte(), source)
+}
+
+/// Where `node` ends in `source`, as [`clamped_start_position`] reads its
+/// start.
+pub fn clamped_end_position(node: SyntaxNode<'_>, source: &str) -> Point {
+    clamped_point(node.end_position(), node.end_byte(), source)
+}
+
+/// `node`'s text in `source`, between [`clamped_start_byte`] and
+/// [`clamped_end_byte`]; `None` when either falls inside a character.
+pub fn clamped_text<'s>(node: SyntaxNode<'_>, source: &'s str) -> Option<&'s str> {
+    source.get(clamped_start_byte(node, source)..clamped_end_byte(node, source))
+}
+
+/// `point`, the tree's position of `byte`, or, when `byte` lies past the
+/// end of `source`, that end: the last line, at a column of that line's
+/// length in bytes, the unit of tree-sitter's columns.
+fn clamped_point(point: Point, byte: usize, source: &str) -> Point {
+    if byte <= source.len() {
+        return point;
+    }
+    let last_line = source.rfind('\n').map_or(0, |newline| newline + 1);
+    Point {
+        row: source.bytes().filter(|&byte| byte == b'\n').count(),
+        column: source.len() - last_line,
+    }
 }
 
 /// Extract one file under the DEFAULT options (no project config). Kept for
@@ -685,7 +767,7 @@ pub fn extraction_of(
             errors: Vec::new(),
             duration_ms: 0,
         },
-        SourceText::Unreadable(kind) => read_failure_result(*kind),
+        SourceText::Unreadable(failure) => read_failure_result(*failure),
     }
 }
 
@@ -695,14 +777,60 @@ const READ_FAILURE_PREFIX: &str = "read failed: ";
 
 /// What extraction makes of a file the index could not read
 /// ([`SourceText::Unreadable`]): no node, and the one error
-/// `read failed: <kind>`, the kind as Rust names it (`PermissionDenied`).
-pub fn read_failure_result(kind: std::io::ErrorKind) -> ExtractionResult {
+/// `read failed: <failure>`. The failure is named by the kind of its error as
+/// Rust names it (`PermissionDenied`); a kind Rust does not name keeps the
+/// operating system's code after that name (`Uncategorized (os error 5)`),
+/// and on Windows a sharing violation and a lock violation are
+/// `SharingViolation` and `LockViolation`.
+pub fn read_failure_result(failure: ReadFailure) -> ExtractionResult {
     ExtractionResult {
         nodes: Vec::new(),
         edges: Vec::new(),
         unresolved_references: Vec::new(),
-        errors: vec![format!("{READ_FAILURE_PREFIX}{kind:?}")],
+        errors: vec![format!(
+            "{READ_FAILURE_PREFIX}{}",
+            read_failure_label(failure.kind, failure.raw_os_error)
+        )],
         duration_ms: 0,
+    }
+}
+
+/// The `Debug` name of the kind Rust gives an error it does not categorize
+/// (`io::ErrorKind::Uncategorized`, which stable Rust cannot name in code).
+const UNNAMED_KIND: &str = "Uncategorized";
+
+/// How the row of a file the index could not read names the failure, from
+/// the error's `kind` and the code the operating system gave it: the kind as
+/// Rust names it (`PermissionDenied`), and for a kind Rust does not name,
+/// that name and the code, as the error's own message ends it
+/// (`Uncategorized (os error 5)`). On Windows a sharing violation and a lock
+/// violation are named by their code first (`windows_failure_name`), so
+/// their names do not change if a later Rust gives them a kind.
+fn read_failure_label(kind: std::io::ErrorKind, raw_os_error: Option<i32>) -> String {
+    #[cfg(windows)]
+    if let Some(name) = raw_os_error.and_then(windows_failure_name) {
+        return name.to_string();
+    }
+    let name = format!("{kind:?}");
+    match raw_os_error {
+        Some(code) if name == UNNAMED_KIND => format!("{name} (os error {code})"),
+        _ => name,
+    }
+}
+
+/// The index's own name for a Windows error a read can fail with that Rust
+/// gives no kind of its own (Rust 1.98 decodes both as `Uncategorized`): a
+/// sharing violation, when another handle holds the file open without
+/// sharing it, and a lock violation, when another handle has locked the
+/// part of the file the read asked for.
+#[cfg(windows)]
+fn windows_failure_name(code: i32) -> Option<&'static str> {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    match code {
+        ERROR_SHARING_VIOLATION => Some("SharingViolation"),
+        ERROR_LOCK_VIOLATION => Some("LockViolation"),
+        _ => None,
     }
 }
 
@@ -718,18 +846,19 @@ pub fn is_read_failure_row(file: &codegraph_core::types::FileRecord) -> bool {
             .any(|error| error.starts_with(READ_FAILURE_PREFIX))
 }
 
-/// Whether `file` is the row a file whose read failed with `kind` gets, so
-/// that recording the failure again would change nothing: the stamp no file
-/// has, an empty content hash, and that failure's error.
+/// Whether `file` is the row a file whose read failed with `failure` gets,
+/// so that recording the failure again would change nothing: the stamp no
+/// file has, an empty content hash, and that failure's error, compared as
+/// [`read_failure_result`] writes it.
 pub fn records_read_failure(
     file: &codegraph_core::types::FileRecord,
-    kind: std::io::ErrorKind,
+    failure: ReadFailure,
 ) -> bool {
     file.size == codegraph_core::source_file::UNREADABLE_SIZE
         && file.modified_at == codegraph_core::source_file::UNREADABLE_MODIFIED_AT
         && file.content_hash.is_empty()
         && file.node_count == 0
-        && file.errors == read_failure_result(kind).errors
+        && file.errors == read_failure_result(failure).errors
 }
 
 pub fn extract_project(
@@ -776,6 +905,12 @@ pub struct ScanProjectResult {
     /// stored exactly (a backslash, or not valid Unicode), sorted. Nothing
     /// at or below such an entry is scanned; the list is only reported.
     pub unstorable: Vec<PathBuf>,
+    /// Logical path of every directory left out as a linked worktree nested
+    /// in the project ([`codegraph_core::config::is_linked_worktree_dir`]),
+    /// sorted. Nothing below one is scanned; the git fast path for pending
+    /// status records the list, since git lists no change when a `.git`
+    /// pointer comes or goes.
+    pub linked_worktrees: Vec<String>,
 }
 
 /// How many skipped names [`unstorable_notice`] lists before it elides the rest.
@@ -893,6 +1028,8 @@ impl ScanScope {
         let include = IncludeSet::new(&self.include, &self.exclude);
         let rules = ScanRules {
             root: &self.root,
+            build_output: ignored_dirs.contains("build"),
+            default_readings: codegraph_core::config::is_default_ignore_dirs(&self.ignore_dirs),
             ignored_dirs: &ignored_dirs,
             reserved_roots: &self.reserved_roots,
             pattern_sets: &pattern_sets,
@@ -941,7 +1078,10 @@ fn membership_by(
             return Membership::Unknown;
         }
         let is_dir = metadata.is_dir();
-        if rules.prunes_by_name(&parent, &path, name, &partial, || is_dir) {
+        if rules
+            .prunes_by_name(&parent, &path, name, &partial, || is_dir)
+            .is_some()
+        {
             return Membership::Rejected;
         }
         let last = index + 1 == components.len();
@@ -1000,6 +1140,8 @@ pub fn scan_project_with_stats(root: &Path, options: &ExtractOptions) -> Result<
     let mut walk = ScanWalk {
         rules: ScanRules {
             root,
+            build_output: ignored_dirs.contains("build"),
+            default_readings: codegraph_core::config::is_default_ignore_dirs(&options.ignore_dirs),
             ignored_dirs: &ignored_dirs,
             reserved_roots: &reserved_roots,
             pattern_sets: &pattern_sets,
@@ -1014,6 +1156,7 @@ pub fn scan_project_with_stats(root: &Path, options: &ExtractOptions) -> Result<
         linked_dirs: Vec::new(),
         file_links: Vec::new(),
         unstorable: Vec::new(),
+        linked_worktrees: Vec::new(),
     };
     let canonical_root = walk
         .links
@@ -1038,12 +1181,30 @@ pub fn scan_project_with_stats(root: &Path, options: &ExtractOptions) -> Result<
 /// that single-path membership cannot drift from what the walk yields.
 struct ScanRules<'a> {
     root: &'a Path,
+    /// Whether `ignore_dirs` prunes `build`, so that a `build` folder below
+    /// `src/` it walks keeps only hand-written source
+    /// ([`is_build_output_below_src`]).
+    build_output: bool,
+    /// Whether `ignore_dirs` is the default list, whose `addons` is skipped
+    /// only in a Godot project and whose directory globs apply
+    /// ([`codegraph_core::config::is_default_ignore_dirs`]).
+    default_readings: bool,
     ignored_dirs: &'a HashSet<&'a str>,
     reserved_roots: &'a std::collections::BTreeSet<PathBuf>,
     pattern_sets: &'a [&'a [String]],
     gitignore: &'a RootGitignore,
     include: &'a IncludeSet<'a>,
     overrides: &'a ExtensionOverrides,
+}
+
+/// Why [`ScanRules::prunes_by_name`] prunes an entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Prune {
+    /// `.git` under the root, a reserved index root, an `ignore_dirs` name or
+    /// a default directory glob.
+    ByName,
+    /// A linked worktree nested in the project.
+    LinkedWorktree,
 }
 
 /// The scan's verdict on one entry whose kind is known.
@@ -1059,10 +1220,19 @@ enum EntryDecision {
 }
 
 impl ScanRules<'_> {
-    /// Whether the entry `name` at `path` inside `dir` is pruned before its
-    /// kind is read: `.git` directly under the root, an exact reserved index
-    /// root at any depth, or an `ignore_dirs` name — except a `build` that is a
-    /// JVM package segment under a conventional source root (#1642).
+    /// Why the entry `name` at `path` inside `dir` is pruned before its kind
+    /// is read, or `None` when it is not: `.git` directly under the root, an
+    /// exact reserved index root at any depth, or an `ignore_dirs` name —
+    /// except a `build` directory that is a JVM package segment under a
+    /// conventional source root (#1642) or one below `src/` (upstream #2681),
+    /// whose files [`Self::decide`] holds to [`is_build_output_below_src`],
+    /// and the default list's `addons` outside a Godot project
+    /// ([`codegraph_core::config::is_godot_addons_dir`]); with the default
+    /// list, also a directory a default glob matches
+    /// ([`codegraph_core::config::is_default_ignore_dir_glob`]); and any
+    /// directory that is a linked worktree nested in the project
+    /// ([`codegraph_core::config::is_linked_worktree_dir`]), a second copy of
+    /// a tree (upstream #848, #945), which alone is [`Prune::LinkedWorktree`].
     fn prunes_by_name(
         &self,
         dir: &Path,
@@ -1070,7 +1240,7 @@ impl ScanRules<'_> {
         name: &str,
         relative: &str,
         resolves_to_dir: impl FnOnce() -> bool,
-    ) -> bool {
+    ) -> Option<Prune> {
         // Skip `.git` (a direct child of the scan root) and any directory whose
         // FULL path is a resolved reserved index root — matched at any depth, so
         // a nested configured root like `<root>/cache/index` is pruned exactly,
@@ -1079,15 +1249,49 @@ impl ScanRules<'_> {
             (dir == self.root && name == ".git") || self.reserved_roots.contains(path);
         // `build` is also a legal JVM package segment: keep it under a
         // conventional source root while still pruning build output (#1642).
-        let jvm_package = name == "build"
-            && codegraph_core::config::is_jvm_source_build_dir(relative)
-            && resolves_to_dir();
-        is_reserved_root_here || (self.ignored_dirs.contains(name) && !jvm_package)
+        // Below `src/` it is walked too, for the source a project keeps there
+        // (upstream #2681).
+        if is_reserved_root_here {
+            return Some(Prune::ByName);
+        }
+        // Whether the entry is a directory, read once and only when asked.
+        let mut resolves_to_dir = Some(resolves_to_dir);
+        let mut known = None;
+        let mut is_dir = || {
+            *known.get_or_insert_with(|| resolves_to_dir.take().is_some_and(|resolve| resolve()))
+        };
+        let by_name = if !self.ignored_dirs.contains(name) {
+            // The default globs upstream ignores name directories only.
+            self.default_readings
+                && codegraph_core::config::is_default_ignore_dir_glob(name)
+                && is_dir()
+        } else if name == "build"
+            && (codegraph_core::config::is_jvm_source_build_dir(relative)
+                || codegraph_core::config::is_build_dir_below_src(relative))
+        {
+            !is_dir()
+        } else {
+            // The default `addons` is a Godot project's vendored plugins, and
+            // first-party code anywhere else (OD-B17).
+            !(self.default_readings
+                && name == codegraph_core::config::GODOT_ADDONS_DIR
+                && !codegraph_core::config::is_godot_addons_dir(dir))
+        };
+        if by_name {
+            Some(Prune::ByName)
+        } else if is_dir() && codegraph_core::config::is_linked_worktree_dir(path, relative) {
+            Some(Prune::LinkedWorktree)
+        } else {
+            None
+        }
     }
 
     fn decide(&self, relative: &str, is_dir: bool, above: GitignoreAncestry) -> EntryDecision {
         let own = self.gitignore.matched(relative, is_dir);
-        let ignored = is_path_ignored(relative, self.pattern_sets, above.decide(own));
+        let ignored = is_path_ignored(relative, self.pattern_sets, above.decide(own))
+            || (!is_dir
+                && self.build_output
+                && is_build_output_below_src(relative, self.gitignore));
         if is_dir {
             // A model-ignored dir is normally pruned before descent, so a FILE
             // include under a gitignored ancestor would never be reached.
@@ -1125,6 +1329,8 @@ struct ScanWalk<'a> {
     file_links: Vec<(String, PathBuf)>,
     /// Entries skipped because their names cannot be stored exactly.
     unstorable: Vec<PathBuf>,
+    /// Directories pruned as nested linked worktrees.
+    linked_worktrees: Vec<String>,
 }
 
 impl ScanWalk<'_> {
@@ -1155,10 +1361,15 @@ impl ScanWalk<'_> {
                 self.unstorable.push(below_root.to_path_buf());
                 continue;
             };
-            if self.rules.prunes_by_name(dir, &path, name, &relative, || {
+            match self.rules.prunes_by_name(dir, &path, name, &relative, || {
                 resolves_to_dir(&entry, &path)
             }) {
-                continue;
+                Some(Prune::LinkedWorktree) => {
+                    self.linked_worktrees.push(relative);
+                    continue;
+                }
+                Some(Prune::ByName) => continue,
+                None => {}
             }
             let file_type = entry.file_type()?;
             // A symlink is judged at its logical path by what it resolves to
@@ -1227,6 +1438,7 @@ impl ScanWalk<'_> {
             .sort_by(|left, right| left.relative.cmp(&right.relative));
         self.linked_dirs.sort();
         self.unstorable.sort();
+        self.linked_worktrees.sort();
         // A file link aliases its target's logical path when the target sits
         // in a scanned directory, so an edit there can re-index the link too.
         let mut file_aliases = BTreeMap::<String, Vec<String>>::new();
@@ -1258,6 +1470,7 @@ impl ScanWalk<'_> {
             linked_dirs: self.linked_dirs,
             file_aliases,
             unstorable: self.unstorable,
+            linked_worktrees: self.linked_worktrees,
         }
     }
 }
@@ -1383,7 +1596,7 @@ impl RootGitignore {
         {
             for line in text.lines() {
                 // An invalid glob drops only its own line; the rest still apply.
-                let _ = builder.add_line(None, line);
+                let _ = builder.add_line(None, &git_asterisk_runs(line));
             }
         }
         let matcher = builder.build().ok().filter(|matcher| !matcher.is_empty());
@@ -1404,6 +1617,22 @@ impl RootGitignore {
         above.decide(self.matched(relative, is_dir))
     }
 
+    /// Whether a `!` rule re-includes the file `relative` itself, or one of
+    /// the folders above it from `folder` (a folder `relative` is in) down.
+    pub fn reincludes_from(&self, relative: &str, folder: &str) -> bool {
+        if self.matcher.is_none() {
+            return false;
+        }
+        if self.matched(relative, false) == Some(false) {
+            return true;
+        }
+        relative
+            .match_indices('/')
+            .map(|(end, _)| &relative[..end])
+            .filter(|dir| dir.len() >= folder.len())
+            .any(|dir| self.matched(dir, true) == Some(false))
+    }
+
     /// The last rule matching `relative` itself, ignoring its ancestors.
     fn matched(&self, relative: &str, is_dir: bool) -> Option<bool> {
         match self.matcher.as_ref()?.matched(relative, is_dir) {
@@ -1412,6 +1641,41 @@ impl RootGitignore {
             ignore::Match::Whitelist(_) => Some(false),
         }
     }
+}
+
+/// `line` with every run of three or more unescaped `*` written `**`, the
+/// one rewrite the `ignore` crate needs to read a pattern as git does
+/// (upstream #3050). git's wildmatch reads a run of two or more asterisks
+/// that fills a path segment as a globstar, crossing any number of folders,
+/// none included, and any other run as one `*`; the crate reads only `**`
+/// that way and a longer run as that many `*`, so `a/***/z` skipped `a/z`.
+/// A run beside other characters reads as one `*` either way. A `\`
+/// escapes the character after it, which is kept as written.
+fn git_asterisk_runs(line: &str) -> Cow<'_, str> {
+    if !line.contains("***") {
+        return Cow::Borrowed(line);
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                out.push(ch);
+                if let Some(escaped) = chars.next() {
+                    out.push(escaped);
+                }
+            }
+            '*' => {
+                let mut run = 1;
+                while chars.next_if_eq(&'*').is_some() {
+                    run += 1;
+                }
+                out.push_str(if run >= 2 { "**" } else { "*" });
+            }
+            _ => out.push(ch),
+        }
+    }
+    Cow::Owned(out)
 }
 
 /// What the root `.gitignore` decided for the directories above a path.
@@ -1463,6 +1727,26 @@ fn is_path_ignored(relative: &str, pattern_sets: &[&[String]], gitignore: Option
         }
     }
     gitignore.unwrap_or(ignored)
+}
+
+/// Whether the file `relative` is what a build step may have written into a
+/// `build` folder below `src/` that the default `build` prune walks
+/// (upstream #2681 `excludeBuildOutputUnderSrc`): it sits in such a folder
+/// ([`codegraph_core::config::src_build_folder_of`]), its name has an
+/// extension, and it is no hand-written source
+/// ([`codegraph_core::config::is_hand_written_build_source`]). The project's
+/// root rules decide first: a file the root `.gitignore` re-includes by
+/// name, or whose folder it re-includes from the `build` folder down
+/// (`!src/build/`), keeps every type. The scan reads it as an ignore rule
+/// below the other pattern sets, so `include` still forces such a file in;
+/// the watcher reads the same function.
+pub fn is_build_output_below_src(relative: &str, gitignore: &RootGitignore) -> bool {
+    let name = relative.rsplit('/').next().unwrap_or(relative);
+    if !name.contains('.') || codegraph_core::config::is_hand_written_build_source(name) {
+        return false;
+    }
+    codegraph_core::config::src_build_folder_of(relative)
+        .is_some_and(|folder| !gitignore.reincludes_from(relative, folder))
 }
 
 fn pattern_matches(relative: &str, pattern: &str) -> bool {
@@ -1796,7 +2080,11 @@ mod tests {
             modified_at: UNREADABLE_MODIFIED_AT,
             indexed_at: 0,
             node_count: 0,
-            errors: read_failure_result(std::io::ErrorKind::PermissionDenied).errors,
+            errors: read_failure_result(ReadFailure {
+                kind: std::io::ErrorKind::PermissionDenied,
+                raw_os_error: None,
+            })
+            .errors,
             generated: false,
         };
         assert!(is_read_failure_row(&unreadable), "{unreadable:?}");
@@ -1850,7 +2138,11 @@ mod tests {
             modified_at: UNREADABLE_MODIFIED_AT,
             indexed_at: 0,
             node_count: 0,
-            errors: read_failure_result(std::io::ErrorKind::PermissionDenied).errors,
+            errors: read_failure_result(ReadFailure {
+                kind: std::io::ErrorKind::PermissionDenied,
+                raw_os_error: None,
+            })
+            .errors,
             generated: false,
         };
         for language in [
@@ -1883,6 +2175,145 @@ mod tests {
             missing_symbols(&named_like_one),
             Some(MissingSymbols::ParseError)
         );
+    }
+
+    /// The errors extraction records for a file whose read failed with
+    /// `error`: what every indexing pass writes in its row.
+    #[track_caller]
+    fn read_failure_errors(error: &std::io::Error) -> Vec<String> {
+        let source = SourceText::of_failed_read(error)
+            .unwrap_or_else(|| panic!("a read that failed with {error:?} leaves no row"));
+        extraction_of("src/a.ts", &source, &ExtractOptions::default(), |_| {}).errors
+    }
+
+    /// A read failure whose kind Rust does not name keeps the code the
+    /// operating system gave it after that name, as the error's own message
+    /// ends: an I/O error (EIO, 5 on Linux and macOS), and EDOM (33 there),
+    /// the code of a lock violation on Windows.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_failure_rust_names_no_kind_for_keeps_its_os_error_code() {
+        for (code, recorded) in [
+            (5, "read failed: Uncategorized (os error 5)"),
+            (33, "read failed: Uncategorized (os error 33)"),
+        ] {
+            assert_eq!(
+                read_failure_errors(&std::io::Error::from_raw_os_error(code)),
+                [recorded],
+                "os error {code}"
+            );
+        }
+    }
+
+    /// A read failure of a kind Rust names is recorded by that name alone,
+    /// whether or not the operating system gave it a code: a denied read
+    /// (EACCES on Unix, ERROR_ACCESS_DENIED on Windows), and on Linux and
+    /// macOS a broken pipe (EPIPE, 32 there), the code of a sharing
+    /// violation on Windows.
+    #[test]
+    fn a_read_failure_of_a_kind_rust_names_is_recorded_by_that_name() {
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            read_failure_errors(&denied),
+            ["read failed: PermissionDenied"]
+        );
+        let denied_code = if cfg!(windows) { 5 } else { 13 };
+        assert_eq!(
+            read_failure_errors(&std::io::Error::from_raw_os_error(denied_code)),
+            ["read failed: PermissionDenied"],
+            "os error {denied_code}"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            read_failure_errors(&std::io::Error::from_raw_os_error(32)),
+            ["read failed: BrokenPipe"]
+        );
+    }
+
+    /// On Windows a sharing violation and a lock violation, whose kind Rust
+    /// does not name, are recorded by names of their own; another failure
+    /// Rust names no kind for keeps its code there too (ERROR_IO_DEVICE).
+    #[cfg(windows)]
+    #[test]
+    fn a_sharing_or_lock_violation_is_recorded_by_its_own_name_on_windows() {
+        for (code, recorded) in [
+            (32, "read failed: SharingViolation"),
+            (33, "read failed: LockViolation"),
+            (1117, "read failed: Uncategorized (os error 1117)"),
+        ] {
+            assert_eq!(
+                read_failure_errors(&std::io::Error::from_raw_os_error(code)),
+                [recorded],
+                "os error {code}"
+            );
+        }
+    }
+
+    /// A read failure's name is a function of its kind and OS code alone:
+    /// the kind as Rust names it, with the code beside a kind Rust does not
+    /// name. Only on Windows do the codes of a sharing and a lock violation
+    /// name the failure, before whatever kind comes with them.
+    #[test]
+    fn a_read_failure_is_named_from_its_kind_and_os_code_alone() {
+        use std::io::ErrorKind;
+        let unnamed = std::io::Error::from_raw_os_error(i32::MAX).kind();
+        assert_eq!(format!("{unnamed:?}"), UNNAMED_KIND);
+        for (kind, code, name) in [
+            (ErrorKind::PermissionDenied, None, "PermissionDenied"),
+            (ErrorKind::PermissionDenied, Some(13), "PermissionDenied"),
+            (unnamed, None, "Uncategorized"),
+            (unnamed, Some(5), "Uncategorized (os error 5)"),
+        ] {
+            assert_eq!(read_failure_label(kind, code), name, "{kind:?} {code:?}");
+        }
+        let (sharing, lock, busy) = if cfg!(windows) {
+            ("SharingViolation", "LockViolation", "SharingViolation")
+        } else {
+            (
+                "Uncategorized (os error 32)",
+                "Uncategorized (os error 33)",
+                "ResourceBusy",
+            )
+        };
+        assert_eq!(read_failure_label(unnamed, Some(32)), sharing);
+        assert_eq!(read_failure_label(unnamed, Some(33)), lock);
+        assert_eq!(read_failure_label(ErrorKind::ResourceBusy, Some(32)), busy);
+    }
+
+    /// The row a read failure leaves records that failure, as the check
+    /// compares the text the row was written with: a failure Rust names no
+    /// kind for is told by its OS code, and one of a kind Rust names by that
+    /// name, whether or not an OS code came with it.
+    #[test]
+    fn a_read_failure_row_records_the_failure_it_was_written_for() {
+        use codegraph_core::source_file::{UNREADABLE_MODIFIED_AT, UNREADABLE_SIZE};
+        use codegraph_core::types::FileRecord;
+        let row = |failure: ReadFailure| FileRecord {
+            path: "src/a.ts".to_string(),
+            content_hash: String::new(),
+            language: Language::TypeScript,
+            size: UNREADABLE_SIZE,
+            modified_at: UNREADABLE_MODIFIED_AT,
+            indexed_at: 0,
+            node_count: 0,
+            errors: read_failure_result(failure).errors,
+            generated: false,
+        };
+        let failure = |code: i32| ReadFailure::of(&std::io::Error::from_raw_os_error(code));
+        // Codes Rust names no kind for: EIO and EDOM on Unix, an I/O device
+        // error and a CRC error on Windows.
+        let (one, other) = if cfg!(windows) { (1117, 23) } else { (5, 33) };
+        assert_eq!(failure(one).kind, failure(other).kind);
+        assert!(records_read_failure(&row(failure(one)), failure(one)));
+        assert!(!records_read_failure(&row(failure(one)), failure(other)));
+        let denied = ReadFailure {
+            kind: std::io::ErrorKind::PermissionDenied,
+            raw_os_error: None,
+        };
+        let denied_with_code = failure(if cfg!(windows) { 5 } else { 13 });
+        assert!(records_read_failure(&row(denied), denied_with_code));
+        assert!(records_read_failure(&row(denied_with_code), denied));
+        assert!(!records_read_failure(&row(denied), failure(one)));
     }
 
     use super::*;
@@ -1992,12 +2423,35 @@ mod tests {
         fs::remove_dir_all(&project).ok();
     }
 
-    /// A real directory scan of a Godot project skips the regenerated `.godot/`
-    /// engine cache and the vendored `addons/` plugin tree while still finding
-    /// first-party `.gd` business code.
+    /// Upstream #3050: a run of three or more asterisks is written `**`, an
+    /// escaped character is kept with its backslash, and a line with no such
+    /// run is the line itself.
+    #[test]
+    fn a_gitignore_line_keeps_git_asterisk_runs() {
+        for (line, read) in [
+            ("stars/***/z.ts", "stars/**/z.ts"),
+            ("a/****/z", "a/**/z"),
+            ("***/z.ts", "**/z.ts"),
+            ("d/***", "d/**"),
+            ("a***b.ts", "a**b.ts"),
+            ("a/**/z", "a/**/z"),
+            ("\\***x", "\\***x"),
+            ("\\*\\*\\*", "\\*\\*\\*"),
+            ("*.log", "*.log"),
+        ] {
+            assert_eq!(git_asterisk_runs(line), read, "{line}");
+        }
+        assert!(matches!(git_asterisk_runs("a/**/z"), Cow::Borrowed(_)));
+    }
+
+    /// A real directory scan of a Godot project (a `project.godot` beside
+    /// `addons/`) skips the regenerated `.godot/` engine cache and the
+    /// vendored `addons/` plugin tree while still finding first-party `.gd`
+    /// business code.
     #[test]
     fn scan_ignores_godot_cache_and_addons_by_default() {
         let project = unique_project("godot");
+        touch(&project, "project.godot", "config_version=5\n");
         touch(&project, "player.gd", "extends Node");
         touch(&project, ".godot/imported/icon.png-abc.ctex", "cache");
         touch(&project, ".godot/global_script_class_cache.cfg", "[]");
@@ -2610,6 +3064,53 @@ mod tests {
         fs::remove_dir_all(&project).ok();
     }
 
+    /// The root `.gitignore` lines the ignore crate's line reader decides,
+    /// as git reads them: a line's trailing spaces are dropped unless escaped
+    /// (`kept\  ` keeps `kept `), a tab is part of the pattern, and a bare `!`
+    /// is a line that says nothing.
+    #[test]
+    fn a_root_gitignore_rule_and_its_trailing_whitespace() {
+        let project = unique_project("gitignore_trailing_space");
+        touch(
+            &project,
+            ".gitignore",
+            "notes.txt \nnotes.md\t\nspaced\\ \nkept\\  \n",
+        );
+        let gitignore = RootGitignore::load(&project);
+        let verdicts: Vec<(&str, Option<bool>)> = [
+            "notes.txt",
+            "notes.txt ",
+            "notes.md",
+            "notes.md\t",
+            "spaced ",
+            "spaced",
+            "kept ",
+            "kept",
+            "kept\\",
+        ]
+        .into_iter()
+        .map(|path| (path, gitignore.verdict(path, false)))
+        .collect();
+        assert_eq!(
+            verdicts,
+            [
+                ("notes.txt", Some(true)),
+                ("notes.txt ", None),
+                ("notes.md", None),
+                ("notes.md\t", Some(true)),
+                ("spaced ", Some(true)),
+                ("spaced", None),
+                ("kept ", Some(true)),
+                ("kept", None),
+                ("kept\\", None),
+            ]
+        );
+        touch(&project, ".gitignore", "*.log\n!\n");
+        let gitignore = RootGitignore::load(&project);
+        assert_eq!(gitignore.verdict("debug.log", false), Some(true));
+        fs::remove_dir_all(&project).ok();
+    }
+
     /// An explicit root `.gitignore` still decides a JVM package named `build`
     /// (upstream #1642): a bare `build/` hides it as git does, while Android's
     /// anchored `/build` and Spring Initializr's `build/` plus
@@ -2941,6 +3442,74 @@ mod tests {
                 result.errors
             );
         }
+    }
+
+    /// A Kotlin file that ends in `@` or an annotation after a class head or
+    /// a property, with no newline after it, is extracted:
+    /// tree-sitter-kotlin-ng 1.1.0's scanner never returns on one. Each file
+    /// is extracted on a thread of its own, so a parse that does not return
+    /// fails the test instead of hanging the test binary. Every node stays
+    /// within the file's own two lines.
+    #[test]
+    fn a_kotlin_file_ending_in_an_annotation_without_a_newline_is_extracted() {
+        use codegraph_core::types::NodeKind;
+        use std::sync::mpsc::{RecvTimeoutError, channel};
+        use std::time::{Duration, Instant};
+        let files = [
+            ("class A\n@", Some((NodeKind::Class, "A"))),
+            ("val x = 1\n@Suppress", None),
+            ("interface I\n@", Some((NodeKind::Interface, "I"))),
+            ("class A\n@Suppress(\"x\"", Some((NodeKind::Class, "A"))),
+        ];
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let results: Vec<_> = files
+            .iter()
+            .map(|&(source, _)| {
+                let (sender, receiver) = channel();
+                std::thread::spawn(move || {
+                    let _ = sender.send(extract_source("src/a.kt", source, None));
+                });
+                receiver
+            })
+            .collect();
+        let mut hung = Vec::new();
+        for (&(source, declared), receiver) in files.iter().zip(results) {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            let result = match receiver.recv_timeout(wait) {
+                Ok(result) => result,
+                Err(RecvTimeoutError::Timeout) => {
+                    hung.push(source);
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => panic!("extracting {source:?} panicked"),
+            };
+            let file = result
+                .nodes
+                .iter()
+                .find(|node| node.kind == NodeKind::File)
+                .unwrap_or_else(|| panic!("{source:?}: no file node: {:?}", result.nodes));
+            assert_eq!(file.end_line, 2, "{source:?}: the file node's last line");
+            for node in &result.nodes {
+                assert!(
+                    node.end_line <= 2,
+                    "{source:?}: a node ends past the file's last line: {node:?}"
+                );
+            }
+            if let Some((kind, name)) = declared {
+                assert!(
+                    result
+                        .nodes
+                        .iter()
+                        .any(|node| node.kind == kind && node.name == name),
+                    "{source:?}: no {kind:?} {name}: {:?}",
+                    result.nodes
+                );
+            }
+        }
+        assert!(
+            hung.is_empty(),
+            "extracting {hung:?} did not return within 10 s"
+        );
     }
 
     #[test]

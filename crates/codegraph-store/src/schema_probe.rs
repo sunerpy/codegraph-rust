@@ -24,6 +24,7 @@ use rusqlite::{Connection, OptionalExtension};
 
 use crate::connection::{
     SchemaVersionReadError, SqliteImage, database_sidecar_path, deserialize_read_only,
+    read_image_in_place, readable_in_place,
 };
 
 /// What a database file holds, as its next opener would read it.
@@ -70,27 +71,33 @@ pub(crate) fn probe_schema_version(db_path: &Path) -> Result<ProbedSchema, Schem
     if image.len() < 100 || !image.starts_with(b"SQLite format 3\0") {
         return Ok(ProbedSchema::NotSqlite);
     }
+    let read_version = |conn: &Connection| {
+        let has_table = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_versions'",
+                [],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !has_table {
+            return Ok(ProbedSchema::Version(0));
+        }
+        let version = conn.query_row("SELECT MAX(version) FROM schema_versions", [], |row| {
+            row.get::<_, Option<i64>>(0)
+        })?;
+        Ok(ProbedSchema::Version(version.unwrap_or(0)))
+    };
+    if readable_in_place(&image) {
+        return Ok(read_image_in_place(&mut image, read_version)?);
+    }
     let mut conn = Connection::open_in_memory()?;
     let image = SqliteImage::copy_from(&image).map_err(|source| SchemaVersionReadError::Io {
         path: db_path.to_path_buf(),
         source,
     })?;
     deserialize_read_only(&mut conn, image)?;
-    let has_table = conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_versions'",
-            [],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some();
-    if !has_table {
-        return Ok(ProbedSchema::Version(0));
-    }
-    let version = conn.query_row("SELECT MAX(version) FROM schema_versions", [], |row| {
-        row.get::<_, Option<i64>>(0)
-    })?;
-    Ok(ProbedSchema::Version(version.unwrap_or(0)))
+    Ok(read_version(&conn)?)
 }
 
 const WAL_HEADER_LEN: usize = 32;
@@ -278,6 +285,37 @@ mod tests {
 
     fn frame_len(wal: &[u8]) -> usize {
         WAL_FRAME_HEADER_LEN + be32(wal, 8) as usize
+    }
+
+    /// SQLite reads an assembled image where it is: the query answers from
+    /// it, only this private copy's WAL format bytes change, and a buffer
+    /// not aligned as `sqlite3_malloc64` aligns one is refused.
+    #[test]
+    fn an_image_is_read_in_place() {
+        let work = Dir::new("in-place");
+        let (main, wal) = wal_only_newer(&work.0);
+        let mut image = main.clone();
+        apply_committed_frames(&mut image, &wal);
+        assert_eq!(&image[18..20], &[2, 2], "a WAL database's header");
+        let before = image.clone();
+        assert!(readable_in_place(&image));
+        let version = read_image_in_place(&mut image, |conn| {
+            conn.query_row("SELECT MAX(version) FROM schema_versions", [], |row| {
+                row.get::<_, i64>(0)
+            })
+        })
+        .unwrap();
+        assert_eq!(version, 11);
+        assert_eq!(&image[18..20], &[1, 1]);
+        assert_eq!(image[..18], before[..18]);
+        assert_eq!(image[20..], before[20..]);
+
+        let mut shifted = vec![0u8; before.len() + 1];
+        shifted[1..].copy_from_slice(&before);
+        let unaligned = &mut shifted[1..];
+        assert!(!readable_in_place(unaligned));
+        assert!(read_image_in_place(unaligned, |_| Ok(())).is_err());
+        assert!(!readable_in_place(&[]));
     }
 
     #[test]

@@ -46,6 +46,7 @@ pub mod go_packages;
 mod go_scope;
 pub mod go_std_methods;
 pub mod import_resolver;
+mod java_records;
 pub mod java_scope;
 mod js_store;
 mod jsx_tags;
@@ -73,6 +74,7 @@ pub mod ruby_scope;
 mod rust_lexical;
 pub mod rust_scope;
 pub mod scala_scope;
+mod self_loops;
 pub mod sfc_scripts;
 mod shopify_themes;
 pub mod snapshot_context;
@@ -85,6 +87,7 @@ pub mod synthesis;
 #[cfg(all(test, unix))]
 #[path = "../../codegraph-core/src/test_fifo.rs"]
 mod test_fifo;
+mod ts_global_scope;
 mod type_parameters;
 pub mod types;
 pub mod workspace_packages;

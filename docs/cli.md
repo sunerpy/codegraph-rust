@@ -80,7 +80,10 @@ whenever git might not see a change:
 - there is no record, the commit no longer exists, or the repository has no commit;
 - the scope changed: config, root `.gitignore`, `.git/info/exclude`, extension
   overrides, index root, or binary version;
-- the index was built through symlinks, or the repository has submodules;
+- the index was built through symlinks, or the repository has submodules. A
+  symlink in the project that leads to a linked worktree counts too, though
+  indexing skips it as it skips the worktree, without walking it: the full
+  inventory answers while the link is there;
 - an untracked nested repository or an `assume-unchanged` or `skip-worktree` entry
   is present;
 - the sparse checkout changed since the record: its patterns file (the one
@@ -115,6 +118,17 @@ whenever git might not see a change:
   `config/` or `layout/` directory beside a `templates/` or `sections/` folder),
   or a theme the index records has lost every marker: a marker's coming or
   going makes the theme's unchanged JSON templates source or not;
+- a folder's `.git` pointer came or went, so that the folder became a linked
+  worktree, which indexing skips ([nested linked worktrees](#live-file-watch)),
+  or stopped being one: a folder on the way to an indexed file now holds a
+  `.git` file naming a linked worktree, a folder the last full `index` or
+  `sync` skipped as one is still there and no longer is, or the watcher has
+  handed a sync a `.git` below the project root since then. Git never lists a
+  path named `.git`, so the folder's unchanged files have no candidate. The
+  watcher's sync keeps or drops them, but only a full `index` or `sync` records
+  the folders it skips, so the full inventory answers until the next full
+  `index` or `sync`. A skipped worktree removed whole while no watcher runs
+  changes nothing;
 - git is missing, or has not exited with its output closed within 10 seconds. A
   process git leaves running that holds its output open, such as a background job
   a `core.fsmonitor` hook or a `git` wrapper script starts, counts as git still
@@ -122,9 +136,9 @@ whenever git might not see a change:
   every other git command's stderr goes to the null device, so a process holding
   it open delays nothing.
 
-The fast path misses one change the full inventory reports: a file that can no
-longer be read while its size and modification time stay the same, when git does
-not list the file (see
+One change the full inventory reports is known to get past the fast path: a file
+that can no longer be read while its size and modification time stay the same,
+when git does not list the file (see
 [Source files the index cannot read](#source-files-the-index-cannot-read)); the
 next `sync` still finds it.
 
@@ -930,11 +944,10 @@ or test-support folder: `test/`, `tests/`, `spec/`, `specs/` and `e2e/` at any
 depth; `__tests__/`, `testlib/` and `testing/` below another folder (a file
 directly under a top-level `__tests__/` or `testing/` is not marked, as
 upstream); and test-support folders such as `testdata/`, `fakes/`, `mocks/`,
-`__mocks__/` or a `*-test` module. A unit-test folder, `unittests/` or one named `<name>_unittest/`,
-`<name>-unittest/`, `<name>_unittests/` or `<name>-unittests/`, does not by
-itself make a file a test file: upstream's rule for those folders (#2484) is not
-ported yet. A file in one whose own name reads as a test, such as
-`unittests/foo_unittest.cc`, still is. `codegraph node <file>` says
+`__mocks__/` or a `*-test` module. A unit-test folder, `unittests/` or one named
+`<name>_unittest/`, `<name>-unittest/`, `<name>_unittests/` or
+`<name>-unittests/`, counts too, as upstream's (#2484); a bare `unittest/` does
+not. `codegraph node <file>` says
 `· test file` after the path in the header of a test file.
 
 ### Files by package
@@ -1301,12 +1314,12 @@ stored path, which always uses `/`:
 | `/tests/*.py` or `./tests/*.py` | from the project root only: `tests/a.py`                                 | `other/tests/a.py`, `tests/unit/a.py`         |
 | `tests/`                        | everything under any `tests/` folder: `tests/a.py`, `other/tests/b/c.md` | `tests.py`, `contests/a.py`                   |
 
-`*` and `?` stay inside one folder, and so does a class that leaves out its
-members, `[!a]` or `[^a]`: none of them matches a `/`. A class such as `[ab]`
-matches a `/` only when it names one, as `[/]` or the range `[.-0]` does. A
-`**` that is a whole folder name, as in `tests/**/*.py` or `tests/**`, crosses
-any number of folders, none included; one beside other characters, as in
-`tests/**.py`, is a `*`. A name that starts with a dot is matched like any
+`*`, `?` and every class stay inside one folder: none of them matches a `/`,
+not a class that leaves out its members (`[!a]`, `[^a]`), nor one that names
+it (`[/]`, or the range `[.-0]`). A POSIX class inside the brackets, as in
+`[[:digit:]]`, is the characters it names. A `**` that is a whole folder name,
+as in `tests/**/*.py` or `tests/**`, crosses any number of folders, none
+included; one beside other characters, as in `tests/**.py`, is a `*`. A name that starts with a dot is matched like any
 other, and upper and lower case differ. `?` and a class such as `[abc]` or
 `[!a]` match one byte, not one character, so they are reliable for ASCII names
 only: `src/?.ts` does not match `src/é.ts`, whose `é` takes two bytes in UTF-8,
@@ -1325,11 +1338,11 @@ name in brackets, such as a Next.js route folder `[id]`, and a stored path is
 its own filter. Each reading covers the whole glob: `[ab]{c,d}` matches `ac`
 and the name `[ab]{c,d}`, but not `[ab]c`. A glob with a `{` or a `}` that has
 no pair, an inverted range such as `[z-a]`, or braces nested too deeply to
-compile has the literal reading only. Braces nested more than 200 deep are
-never compiled as glob syntax; when every level holds a comma or more than the
-next pair of braces, as in `{a,{b,{c,…}}}`, the regex they compile to reaches
-its own nesting limit well before that depth, so they stop compiling sooner. A
-`[` that no `]` closes is literal.
+compile has the literal reading only. Braces nested more than 100 deep are
+never compiled as glob syntax; when every level holds both a comma and more
+than the next pair of braces, as in `{a,b{a,b{…}}}`, the regex they compile to
+reaches its own nesting limit sooner, past 83 levels. A `[` that no `]` closes
+is literal.
 
 A `\` reads as `/`, as Windows writes a path, so `tests\*.py` is `tests/*.py`
 on every platform. The glob therefore has no escape character; `[*]` matches a
@@ -2192,10 +2205,64 @@ pruning `node_modules`, `.venv`, `__pycache__`, `target`, `dist`, `.godot`,
 any nesting depth, so a `node_modules` buried several levels deep is never walked.
 A `build` directory that is a Java, Kotlin or Scala package under a source root
 (`src/<sourceSet>/{java,kotlin,scala}/…/build`) is source rather than build
-output, so it stays indexed and watched. The root `.gitignore` prunes the index
+output, so it stays indexed and watched. A `build` directory below a `src`
+directory (`src/build/`, `packages/app/src/core/build/`; `src` in any case,
+`build` as written) is walked too, for the source a project keeps there: only
+its TypeScript (`.ts`, `.tsx`, `.mts`, `.cts`, `.ets`, not a `.d.ts`), JSX, Vue,
+Svelte, Astro, Go and C# files are indexed, and what a build writes there
+(JavaScript, declarations, CSS, source maps) stays out. A root `.gitignore`
+line that re-includes such a file, or its folder from the `build` folder down
+(`!src/build/`), keeps every type, and `indexing.include` still forces a file
+in. The default `addons` skips a folder only where the directory holding it has
+a `project.godot` (a Godot project's vendored plugins, see
+[`godot.md`](godot.md)); an `addons/` anywhere else is indexed, and one moves in
+or out of the index as its `project.godot` goes or comes. The defaults also
+skip, at any depth, a directory named `*.egg-info`, `cmake-build-*` or
+`bazel-*` (a `*` standing for any run of characters): setuptools' metadata,
+CLion's CMake build trees and Bazel's output links. A custom
+`indexing.ignore_dirs` list replaces the defaults, these readings with them.
+A linked worktree nested in the project (one `git worktree add` made inside
+it, such as an agent's `.claude/worktrees/<name>/`) is a second copy of a tree,
+so indexing and the watcher skip it whole, whatever the ignore settings: a
+directory whose `.git` is a regular file, not a link, of at most 4 KiB whose
+first line is `gitdir: <path>`, the path ending at a worktree's own entry,
+`worktrees/<name>`, and running through `.git/worktrees/` or a submodule's
+`.git/modules/<module>/worktrees/`, with `/` or `\`, a drive prefix such as
+`C:/` and a trailing separator. Only the text is read, so a pointer into
+another repository's worktrees counts too. A submodule's checkout stays
+indexed, in a main checkout (`.git/modules/<path>`) and in a project that is
+itself a linked worktree (`.git/worktrees/<wt>/modules/<path>`): git names a
+submodule's git directory by the submodule's name, which is its path unless
+`git submodule add --name` or a later `git mv` made them differ, so a gitdir
+that ends at `modules/` and then the last
+one or more segments of the directory's own path, each compared whole, is read
+as the submodule checked out there, even at a path such as
+`deps/worktrees/three` that ends like a worktree's entry. A worktree checked
+out at a path whose last segments repeat its gitdir after `modules/` (the
+worktree `three` of the submodule `deps` checked out at
+`deps/worktrees/three`) is indexed for that reason. In a project that is a
+folder below its repository's root, git names a submodule by its path from the
+repository's root, which holds more than the directory's path in the project,
+so a submodule there whose path ends in `worktrees/<name>` is skipped in a
+linked worktree, and in a main checkout when the project folder sits directly
+below the repository's root and the submodule at `worktrees/<name>`. A
+submodule whose name differs from its path and ends in `worktrees/<name>` is
+skipped as well. An
+embedded clone (a `.git` directory) and a directory whose `.git` is a link,
+larger, unreadable, or without such a first line stay indexed too. In a main
+checkout, a worktree of a nested submodule or of a submodule whose name holds a
+`/` is indexed too, as upstream's pattern reads it. A folder moves out of or
+into the index when only its `.git` comes, goes or changes: the watcher watches
+a skipped worktree's folder itself, not below it, for its `.git`, and hands a
+changed `.git` to the next sync, which keeps or drops the folder's files as
+indexing would, and watches the folder again once it is back.
+The root `.gitignore` prunes the index
 and the watcher alike, with git's own rules: a slash-less rule applies at any
 depth, a leading or inner `/` anchors it to the project root, `*` and `**` glob,
-and `!` re-includes a path unless a directory above it is ignored. The
+and `!` re-includes a path unless a directory above it is ignored. A backslash
+escape, a POSIX class such as `[[:digit:]]`, a `]` or `!` first in a bracket,
+trailing spaces and a run of three or more asterisks read as git reads them,
+and a lone `!` line is no rule. The
 repository's own `.git/info/exclude` prunes them the same way. git ranks a
 `.gitignore` above it, so a `.gitignore` rule wins a conflict with an exclude
 rule. It is read only from a real `.git` directory at the project root, never
@@ -2403,7 +2470,7 @@ Three escape hatches:
 | `CODEGRAPH_WATCH_SENTINEL_MS`       | `60000`      | 0 or 1000–3600000             | Windows only: how often an idle watcher checks the index for changes no event reported; `0` disables. Empty or malformed values use the default                                                                                                                                                    |
 | `CODEGRAPH_NO_WATCH`                | —            | —                             | Disable the live file watcher (equivalent to `serve --no-watch`)                                                                                                                                                                                                                                   |
 | `CODEGRAPH_FORCE_WATCH`             | —            | —                             | Override WSL2 `/mnt/` auto-disable; does not override `NO_WATCH`                                                                                                                                                                                                                                   |
-| `CODEGRAPH_NO_WAL_DEFER`            | —            | `1` enables opt-out           | Keep SQLite's default WAL autocheckpoint interval during bulk indexing                                                                                                                                                                                                                             |
+| `CODEGRAPH_NO_WAL_DEFER`            | —            | `1` enables opt-out           | Keep SQLite's default WAL autocheckpoint interval during bulk indexing and incremental syncs, so a sync's committed transactions become durable against power loss at each 1000-page checkpoint ([data model](data-model.md))                                                                      |
 | `CODEGRAPH_WAL_VALVE_MB`            | `256`        | >0; invalid→default           | Shared MB threshold for the active WAL valve, resetting `journal_size_limit`, and `status` WAL warning                                                                                                                                                                                             |
 | `CODEGRAPH_PHASE_TIMINGS`           | —            | `1` enables                   | Print one stderr line per timed phase of `init`, `index`, and `sync`, in microseconds (see [Index diagnostics](#index-diagnostics))                                                                                                                                                                |
 | `CODEGRAPH_MCP_TOOL_TIMEOUT_SECS`   | `60`         | ≥0; `0` disables              | How long an MCP client waits for one tool call, in seconds; past it the call returns an `isError` result while its work finishes in the background. Empty or malformed values use the default                                                                                                      |
@@ -2536,7 +2603,7 @@ name at any depth, with everything under such a folder, and a literal path also
 covers everything under it; globset compiles each of these forms as a glob of
 its own. A glob that globset cannot compile, such as one whose braces nest too
 deeply for its regex, is skipped with a warning of its own, and the rule's other
-globs and the other rules still apply. A rule whose braces nest more than 200
+globs and the other rules still apply. A rule whose braces nest more than 100
 deep is not handed to globset at all: it is skipped whole, with one warning. A
 rule longer than 4,096 bytes once normalized (with surrounding whitespace and a
 leading `!`, `./` or `/` removed, backslashes read as `/`, doubled slashes
@@ -2752,9 +2819,12 @@ content, index the rest of the project and exit 0, unless they come to a
 directory they cannot list (see below). The file has no symbols and the one
 error `read failed: <kind>`, the error's kind as Rust names it, such as
 `PermissionDenied`; [`data-model.md`](data-model.md#files) describes its row.
-Rust names no kind for some failures, such as an I/O error (`EIO`) on Linux or
-a sharing or lock violation on Windows, and they are recorded as
-`read failed: Uncategorized`.
+Rust names no kind for some failures, such as an I/O error (`EIO`) on Linux.
+Such a failure is recorded with the operating system's error code after
+`Uncategorized`, as in `read failed: Uncategorized (os error 5)`. On Windows a
+sharing violation (another program holds the file open without sharing it) and
+a lock violation (another program has locked it) are recorded as
+`read failed: SharingViolation` and `read failed: LockViolation`.
 `init` and `index` count it among the skipped files of their summary, which
 opens with `No files could be indexed` when every source file was skipped. Each
 of the three commands prints one line on stderr that counts such files and
@@ -2960,7 +3030,11 @@ the readers.
   4 MiB, or (where it is read as text) is not UTF-8 counts as absent, as a
   missing file does. A reader that already had a size limit keeps it. Godot
   scenes and their `.gd.uid` sidecars are read from regular files only, with no
-  size limit.
+  size limit. A workspace member is a folder inside the project: a `workspaces`
+  or `pnpm-workspace.yaml` entry that leaves it (`../shared`, `../*`, an
+  absolute path) names none, and no `package.json` or folder outside the
+  project is read for one
+  ([`architecture.md`](architecture.md#resolution)).
 - **The project `config.toml`.** The selected index root's `config.toml` gives
   the defaults when it is missing, a dangling link included. When it is not a
   regular file or is larger than 4 MiB, the command fails, as it already does

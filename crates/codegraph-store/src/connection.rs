@@ -1863,6 +1863,60 @@ pub(crate) fn deserialize_read_only(
     Ok(())
 }
 
+/// Whether SQLite can read `bytes` in place ([`read_image_in_place`]): a
+/// non-empty buffer aligned to eight bytes, as `sqlite3_malloc64` aligns one.
+pub(crate) fn readable_in_place(bytes: &[u8]) -> bool {
+    !bytes.is_empty() && (bytes.as_ptr() as usize).is_multiple_of(8)
+}
+
+/// Run `read` over a read-only in-memory database whose image is `bytes`, a
+/// caller's private copy (the schema probe's main file and log), which SQLite
+/// reads where it is: copying a whole database into a SQLite-owned buffer
+/// first cost as much as reading it. Its WAL format bytes are normalized in
+/// place, as [`deserialize_read_only`] normalizes its image's. `bytes` must be
+/// [`readable_in_place`].
+pub(crate) fn read_image_in_place<T>(
+    bytes: &mut [u8],
+    read: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    if !readable_in_place(bytes) {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_MISUSE),
+            None,
+        ));
+    }
+    let (_, size) = deserialize_sizes(bytes.len())?;
+    if bytes.len() >= 20 && bytes.starts_with(b"SQLite format 3\0") {
+        bytes[18] = 1;
+        bytes[19] = 1;
+    }
+    let conn = Connection::open_in_memory()?;
+    let schema = c"main";
+    // SAFETY: `conn.handle()` is live for this call, and `bytes` holds `size`
+    // bytes that outlive `conn`, which is dropped before this function
+    // returns. READONLY forbids SQLite from writing them; without FREEONCLOSE
+    // or RESIZEABLE it neither frees nor reallocates them.
+    let result = unsafe {
+        rusqlite::ffi::sqlite3_deserialize(
+            conn.handle(),
+            schema.as_ptr(),
+            bytes.as_mut_ptr(),
+            size,
+            size,
+            rusqlite::ffi::SQLITE_DESERIALIZE_READONLY,
+        )
+    };
+    if result != rusqlite::ffi::SQLITE_OK {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(result),
+            None,
+        ));
+    }
+    let answer = read(&conn);
+    drop(conn);
+    answer
+}
+
 fn deserialize_sizes(len: usize) -> rusqlite::Result<(u64, i64)> {
     let allocation_size = u64::try_from(len).map_err(|_| rusqlite::Error::InvalidQuery)?;
     let image_size = i64::try_from(len).map_err(|_| rusqlite::Error::InvalidQuery)?;

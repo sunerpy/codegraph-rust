@@ -63,7 +63,7 @@ pub use dart::DART_SPEC;
 pub(crate) use dart::{
     dart_arrow_tail, dart_member_wrappers, dart_misparsed_call_start, dart_prefix,
     dart_supertype_name, dart_writes_a_type, is_dart_field_declaration,
-    is_dart_field_or_top_level_entry,
+    is_dart_field_or_top_level_entry, is_dart_invoked_named_constructor_type,
 };
 pub use erlang::ERLANG_SPEC;
 pub(crate) use erlang::{
@@ -74,7 +74,7 @@ pub(crate) use erlang::{
 };
 pub use gdscript::GDSCRIPT_SPEC;
 pub use go::GO_SPEC;
-pub use java::JAVA_SPEC;
+pub use java::{IMPLICIT_RECORD_ACCESSOR_DOC, JAVA_SPEC, RECORD_ACCESSOR_DECORATOR};
 pub(crate) use java::{
     LOMBOK_LOG_ANNOTATIONS, has_word, lombok_annotation_names, lombok_getter_name,
     lombok_setter_name, modifier_text, normalize_java_type,

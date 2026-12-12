@@ -24,11 +24,19 @@ impl LanguageSpec for JavaSpec {
     fn function_types(&self) -> &'static [&'static str] {
         &[]
     }
+    /// A `record_declaration` (Java 16+) is a class: its body holds
+    /// methods, constructors, static fields and nested types (upstream
+    /// `3a93f57a`).
     fn class_types(&self) -> &'static [&'static str] {
-        &["class_declaration"]
+        &["class_declaration", "record_declaration"]
     }
+    /// `compact_constructor_declaration` is a record's `Point { … }`.
     fn method_types(&self) -> &'static [&'static str] {
-        &["method_declaration", "constructor_declaration"]
+        &[
+            "method_declaration",
+            "constructor_declaration",
+            "compact_constructor_declaration",
+        ]
     }
     fn interface_types(&self) -> &'static [&'static str] {
         &["interface_declaration", "annotation_type_declaration"]
@@ -54,8 +62,10 @@ impl LanguageSpec for JavaSpec {
     fn variable_types(&self) -> &'static [&'static str] {
         &["local_variable_declaration"]
     }
+    /// An interface's constants (`Helper HELPER = new Helper();`) are
+    /// fields too (upstream `bc9291af`).
     fn field_types(&self) -> &'static [&'static str] {
-        &["field_declaration"]
+        &["field_declaration", "constant_declaration"]
     }
     fn package_types(&self) -> &'static [&'static str] {
         &["package_declaration"]
@@ -101,15 +111,19 @@ impl LanguageSpec for JavaSpec {
         })
     }
 
+    /// An interface constant is implicitly `public static final`.
     fn is_static(&self, node: Node<'_>, _source: &str) -> bool {
-        modifier_kinds(node).is_some_and(|kinds| kinds.iter().any(|kind| *kind == "static"))
+        node.kind() == "constant_declaration"
+            || modifier_kinds(node).is_some_and(|kinds| kinds.iter().any(|kind| *kind == "static"))
     }
 
-    /// A `static final` field is a constant (upstream #897); an instance or
-    /// `final`-only field stays a field.
+    /// A `static final` field is a constant (upstream #897), and so is an
+    /// interface's constant; an instance or `final`-only field stays a
+    /// field.
     fn is_const(&self, node: Node<'_>) -> bool {
-        modifier_kinds(node)
-            .is_some_and(|kinds| kinds.contains(&"static") && kinds.contains(&"final"))
+        node.kind() == "constant_declaration"
+            || modifier_kinds(node)
+                .is_some_and(|kinds| kinds.contains(&"static") && kinds.contains(&"final"))
     }
 
     fn extract_package(&self, node: Node<'_>, source: &str) -> Option<String> {
@@ -130,6 +144,15 @@ impl LanguageSpec for JavaSpec {
         })
     }
 }
+
+/// The docstring of a Java record's implicit component accessor (upstream
+/// `IMPLICIT_RECORD_ACCESSOR_DOC`, `3a93f57a`).
+pub const IMPLICIT_RECORD_ACCESSOR_DOC: &str = "Implicit record component accessor";
+
+/// The decorator that marks a Java record's implicit component accessor, as
+/// `lombok` marks a member Lombok generates: name-only resolution never
+/// settles on one.
+pub const RECORD_ACCESSOR_DECORATOR: &str = "record";
 
 /// A Java type's class name as a receiver type (upstream
 /// `normalizeJavaType`): `List` of `java.util.List<Foo>`; none for a
@@ -302,6 +325,61 @@ mod tests {
         assert_eq!(lombok_getter_name("x", false), "getX");
         assert_eq!(lombok_getter_name("_id", false), "get_id");
         assert_eq!(lombok_getter_name("état", false), "getÉtat");
+    }
+
+    /// `(kind, qualified name, static)` of each node of `source` that is no
+    /// file, namespace or import node, sorted.
+    fn kinds(source: &str) -> Vec<(codegraph_core::types::NodeKind, String, bool)> {
+        use codegraph_core::types::NodeKind;
+        let mut out: Vec<_> =
+            crate::engine::extract_source("p/A.java", source, Some(Language::Java))
+                .nodes
+                .into_iter()
+                .filter(|node| {
+                    !matches!(
+                        node.kind,
+                        NodeKind::File | NodeKind::Namespace | NodeKind::Import
+                    )
+                })
+                .map(|node| (node.kind, node.qualified_name, node.is_static))
+                .collect();
+        out.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.as_str().cmp(b.0.as_str())));
+        out
+    }
+
+    /// Upstream `3a93f57a`: a record is a class, its compact constructor a
+    /// method, each component a field and an accessor method.
+    #[test]
+    fn a_record_is_a_class_with_component_members() {
+        use codegraph_core::types::NodeKind;
+        let found = kinds("package p;\npublic record P(int x) {\n    public P {}\n}\n");
+        assert_eq!(
+            found,
+            [
+                (NodeKind::Class, "p::P".to_string(), false),
+                (NodeKind::Method, "p::P::P".to_string(), false),
+                (NodeKind::Field, "p::P::x".to_string(), false),
+                (NodeKind::Method, "p::P::x".to_string(), false),
+            ]
+        );
+    }
+
+    /// Upstream `bc9291af`: an interface's `constant_declaration` is a
+    /// constant, implicitly static, one per declarator.
+    #[test]
+    fn an_interface_constant_is_a_static_constant() {
+        use codegraph_core::types::NodeKind;
+        let found =
+            kinds("package p;\npublic interface I {\n    int A = 1, B = 2;\n    void m();\n}\n");
+        assert_eq!(
+            found,
+            [
+                (NodeKind::Interface, "p::I".to_string(), false),
+                (NodeKind::Constant, "p::I::A".to_string(), true),
+                (NodeKind::Constant, "p::I::B".to_string(), true),
+                (NodeKind::Method, "p::I::m".to_string(), false),
+            ]
+        );
     }
 
     #[test]

@@ -95,25 +95,24 @@ colby behaviors are intentionally NOT ported in v1:
   (`crates/codegraph-resolve/src/synthesis/`); the others draw no edge here
   yet. colby reads no Expo Router `<Link href>`, `<Redirect href>` or
   `Stack.Screen` name either (`frameworks/expo-router.ts`, "Not covered
-  yet"). The link passes keep `b635dd46`'s view of their inputs:
-  #2769's escaping of a wrapper's name in the React Router prefilter, and
-  #2484's `unittests/` and `*_unittest(s)/` test directories, are PORT rows
-  of the 2026-10-22 audit, left to the next round. Two colby readings are
+  yet"). Two colby readings are
   ported as they behave: a Next.js `href={{ pathname }}` names nothing, as
   colby's sticky key, started at an offset of the whole source in a slice
   that starts there, never matches; and an Expo helper is the one function
   of its name in the navigation's file, else the project's, colby's step
   between them reading an import mapping's `resolvedPath`, which nothing
-  sets. The ported passes and the merge keep `b635dd46`'s view of Jest/Vitest
-  manual mocks: #2790's skip of a `__mocks__/` handler for production code
-  is a PORT row of the 2026-10-22 audit, left with the rest of that row to
-  the next round. The C++ override pass is `b635dd46`'s too: #2609's skip of
+  sets. The C++ override pass is `b635dd46`'s: #2609's skip of
   a member template's explicit specialization, which shares the template's
-  name, is a PORT row of the same audit, left with its extraction half. A
-  TypeScript abstract method and an ArkTS interface's method
-  signature are no nodes here (#2653, a PORT row of the same audit, and the
-  ArkTS spec's missing `method_signature`), so a call through either reaches
-  no implementation.
+  name, is a PORT row of the same audit, left with its extraction half. An
+  ArkTS interface's method signature is no node here (the ArkTS spec's
+  missing `method_signature`), so a call through it reaches no
+  implementation, and an ArkTS interface's `extends` clause yields no
+  supertype: #2726 reads the clause here for TypeScript and TSX only, where
+  upstream reads it in every grammar that has it, the ArkTS one included.
+  An ArkTS typed call takes neither #2726's method from its type's own
+  supertypes nor its walk by name along classes only, both of which
+  upstream applies to ArkTS: an ArkTS `struct` component would lose the walk
+  by name it has today.
 - **Razor `@using` cascade resolution** — `resolveRazorUsing` / `getRazorUsings`
   (`index.ts:1116-1158`), tied to the Razor framework layer.
 
@@ -177,8 +176,8 @@ text-formatting / relevance-ordering differences. Six of the eight shared tools 
 `codegraph_callees`, `codegraph_impact`, `codegraph_node` symbol+file modes,
 `codegraph_files` tree/flat/grouped) are byte-identical; the diffs below are
 confined to `codegraph_explore` and `codegraph_status`, apart from the
-`files` entries below (`codegraph_files`, the file view of `codegraph_node` and
-CLI `files --json`) in cases the mini golden does not hold.
+`files` entries below (`codegraph_files` and CLI `files --json`) in cases the
+mini golden does not hold.
 
 - **`codegraph_explore` follows colby's gather, ranking, Flow spine and
   skeletons, with these differences of mechanism.** The port gathers the
@@ -275,14 +274,12 @@ CLI `files --json`) in cases the mini golden does not hold.
   - The low-value files (the hard filter drops them, and a link into one
     through an end the query did not name goes last) are colby's #2557
     reading, ported: the engine's wide test predicate, a singular
-    `__test__/`, and `icon`, `icons` and `i18n` as whole words. Where the
-    port's narrow half of that predicate (`is_test_path`) still differs from
-    colby's `isTestPath`, explore differs with it: the port has no rule for
-    unit-test folders, which colby reads as tests: a `unittests/` folder
-    (LLVM's, Breakpad's) and one named `<name>_unittest/`, `<name>-unittest/`,
-    `<name>_unittests/` or `<name>-unittests/` (glog's `dcheck_unittest/`).
-    A harness there with no test-like name stays in the answer. A bare
-    `unittest/` is no test folder to either.
+    `__test__/`, and `icon`, `icons` and `i18n` as whole words. The narrow
+    half of that predicate (`is_test_path`) reads colby's unit-test folders
+    (#2484) as `isTestPath` does: a `unittests/` folder (LLVM's, Breakpad's)
+    and one named `<name>_unittest/`, `<name>-unittest/`, `<name>_unittests/`
+    or `<name>-unittests/` (glog's `dcheck_unittest/`). A bare `unittest/` is
+    no test folder to either.
   - The blast radius's Rust test reading (#3265, #3343) parses a caller's
     file, and the parent module files that declare it, only when the file is
     inside the project, matches the index and is at most 256 KiB. colby too
@@ -379,17 +376,6 @@ CLI `files --json`) in cases the mini golden does not hold.
     members. The port prices members on their rendered windows (#2062) and has
     no window after the shrink, so porting the rule needs that mechanism too,
     and the fragment rule above with it.
-- **The test-file marks of `files` and of the file view read no unit-test
-  folder as tests (`b6ea6179`).** The `isTest` of CLI `files --json`, its
-  `--tests` and `--no-tests` filters and the `· test file` in the header of the
-  file view of `codegraph node` and `codegraph_node` read the port's
-  `is_test_path` (`crates/codegraph-core/src/file_class.rs`), where colby's read
-  `isTestPath`. As under `codegraph_explore` above, the port has no rule for
-  colby's unit-test folders (#2484): a file under `unittests/` or under a folder
-  named `<name>_unittest/`, `<name>-unittest/`, `<name>_unittests/` or
-  `<name>-unittests/`, whose own name does not read as a test, is no test file
-  to the port and one to colby
-  ([CLI reference](../cli.md#codegraph-files--list-indexed-files)).
 - **`codegraph_files` refuses a format it does not know (`17d5426d`).** An
   absent, `null` or empty `format` is the tree to both. Any other value that is
   not one of the four format names, a number or a boolean included, is an
@@ -947,12 +933,42 @@ to match.
   else; colby takes the first variable or constant of the name anywhere in
   node order, so `$page` from `$app/stores` reached any project `page`
   (`svelte.rs`).
-- **A capitalized call in a Svelte app (W7-12).** A component call binds the
-  one component of its name in the calling file's directory or below, else
-  the one of the project; several in the directory, or several in the
-  project and none there, is none. colby takes the first component under the
-  directory's path prefix, so `src/ui/List.svelte` reached a `Card` in
-  `src/ui-kit/` (`svelte.rs`).
+- **A component's own blocks after a self-closing `<script />` (#2989,
+  #3070, OD-C74).** What a Svelte instance `<script>` or a Vue `<script setup>`
+  declares is the component's own, and the blocks are the `<script>`
+  elements the extractors read, in any case: a self-closing
+  `<script src=… />` opens none. colby's `isSfcPrivate` reads lines, and
+  opens a block at such a tag that runs to the next `</script>`, so the
+  `<script setup>` after a `<script src="./legacy.js" />`, which the
+  extractors read on their own since `61776927` and `de0a4eb3`, would be a
+  plain, exportable script whose functions another file reaches by name,
+  and a Svelte `<script module>` after a self-closing head script would be
+  private. The same element reading opens a block whose opening tag spans
+  several lines (`<script\n  lang="ts"\n>`) and a `<script>` that follows
+  `</script>` on the same line; colby's line reader opens neither, so it
+  judges their declarations private, while here a plain or module script
+  written that way stays exportable (`sfc_scripts.rs`).
+- **A component name with several definitions in one folder (W7-12,
+  #3020).** The React, Vue, Astro and Svelte component resolvers bind the
+  one definition of the name in the referencing file's folder or a folder
+  below it, the folder compared whole, else (React) the one in a component
+  folder, else the one of the project. Several in one of these tiers link
+  none, whichever the index lists first: a name a file uses goes on to name
+  matching, and a React Router route's layout, which no name match follows,
+  stays unresolved (a layout the route file declares itself binds before the
+  tiers, next entry); colby takes the first of the folder's, and of React's
+  component folders (`component_folder.rs`, `react.rs`, `vue.rs`,
+  `astro.rs`, `svelte.rs`).
+- **The layout a React Router route file declares itself (W7-12).** A
+  route's layout the route file does not import is, after a module-level
+  value of the name, the function, class or component the route file
+  declares at its top level, the first by position, as the file's tags take
+  it; a name the file declares only as something else (a type alias, an
+  enum) is no other file's component, and only a name it does not declare
+  goes to the component tiers. colby's `layoutComponent` hands such a name
+  to `resolveComponent`, whose folder tier takes the first definition the
+  index lists, so a route file's own `Shell` lost to a `Shell` in
+  `src/components/` that the index listed first (`react.rs`).
 - **A tag imported from a module that exports no component under its name
   (W7-09e).** A JSX tag imported from a module of the project renders what
   the module exports under the name, as colby's (#2563); when the module
@@ -964,11 +980,11 @@ to match.
   middleware, controller and service patterns and Astro's component names
   resolve only through their one candidate: two declarations of a middleware
   name in the reference's file, two methods whose paths name the controller or
-  the service, or two components of the name whose paths start with the
-  file's directory answer nothing, and the reference goes on to import and
-  name resolution as if the framework were not detected. colby takes the first
-  in its store's order, so its edge follows the order the files were indexed
-  in (`express.rs`, `astro.rs`).
+  the service, or two components of the name in the file's folder answer
+  nothing, and the reference goes on to import and name resolution as if the
+  framework were not detected. colby takes the first in its store's order, so
+  its edge follows the order the files were indexed in (`express.rs`,
+  `astro.rs`).
 - **Express middleware without its suffix (W7-19a).** colby's middleware
   resolution falls back to the name without a `Middleware` suffix when no
   declaration carries the whole name. The port does not: a whole name passes
@@ -1236,18 +1252,23 @@ to match.
   `0.95` answer for `NativeModules.Mod.m()`, which colby returns before the
   gate, is (`frameworks/react_native.rs`). The other frameworks' low
   answers in the two branches stay a difference.
-- **The single-candidate shortcut counts before the scope filters (#211).**
-  An exact-name match whose candidates the scope filters narrow to one (an
-  Objective-C message to `self` kept to its sender's hierarchy, a Swift
-  call's shape, a bare JavaScript call kept to what its file binds) scores
-  `0.4` or `0.7` when the name had several candidates before them, where
-  colby's `name-matcher.ts` at `e8ddc4e2` counts after them (11874-11884)
-  and gives the one left `0.9`, or `0.5` across languages. The count before
-  the filters keeps a filtered-out rival from turning a match the ranking
-  would decline into a `0.9` one (a GDScript `extends Node` reaching a Rust
-  `struct Node`). Counting after them moves confidences in every language
-  and the goldens, so it is left to the next round with the other audit rows
-  of OD-A1 (OD-B29, `name_matcher.rs`).
+- **A lone survivor of the scope filters where a language has no code family
+  (#211).** An exact-name match whose scope filters narrow several
+  candidates to one in another language family is declined when that
+  language or the reference's has no code family, as GDScript and the config
+  and markup formats have none, where colby's `name-matcher.ts` at
+  `461a5d87` scores the one left `0.5` (`matchByExactName`, 16107-16116).
+  colby's language gate after the pipeline judges a match only between two
+  code families, so it lets such a match through: a GDScript `extends Node`
+  would reach a Rust `struct Node` once its same-named enum entry was
+  filtered out. When both languages have a code family, Rust scores the
+  survivor `0.5` as colby does and leaves it to the same gate, which drops
+  it across two code families unless a bridge (cgo, `extern "C"`) vouches
+  for it. The decline is exact-name matching's: fuzzy matching after it can
+  still link a function, method or class survivor at `0.3`, as it could
+  when the shortcut counted before the filters. Every other survivor, and a
+  lone candidate the filters did not narrow to, score as colby's do
+  (`name_matcher.rs`).
 - **No Expo export is bridge evidence (#2032).** colby's language gate takes
   an exported Swift or Kotlin `expo-module:` node as bridge evidence for a
   web `calls` reference (`hasBridgeEvidence`, `name-matcher.ts` at
@@ -1290,13 +1311,81 @@ to match.
   macros then decide whether a call is a macro expansion. Such a file comes
   and goes without changing the index, so no sync would resolve the import
   again (`import_resolver.rs`, `c_macro_visibility.rs`).
+- **npm, Yarn and pnpm workspace members (#3351, #2638).** An entry is
+  normalized lexically before it is expanded, so `packages/*/..` names
+  `packages`, where colby walks the `..` segment as a folder name and finds no
+  member. An entry with a drive (`C:/x`, `C:x`) names no member on any host,
+  and neither does a folder at the root named like a drive
+  (`C:web`, an ordinary name on Linux and macOS), written out or found by a
+  glob: the loader applies the lexical rule the other project readers apply
+  (`pathutil::lexical_relative`), where colby on Linux and macOS takes `C:/x`
+  for a folder `C:` of the project. A glob's `?` matches one character, where
+  colby's expression matches one UTF-16 code unit, and the walk skips a folder
+  whose name the index cannot store, as the scan does (`workspace_packages.rs`).
+- **One folder and matching budget per workspace load (#2638).** One load
+  reads each workspace entry once, by its normalized text, lists each folder
+  once however many globs reach it, and reads each folder's manifest once. Its
+  globs share one budget of 10,000 distinct folders, queued in the order the
+  globs walk them, a folder counted when a walk queues it to list (a walk that
+  stops leaves what it queued unlisted, and no walk lists a folder after one
+  stops), and the load counts its work against one budget of 200,000 steps: a
+  glob matching one folder's
+  name, each place a negated glob may be at matching one folder of a member's
+  path, and an exact entry, or a `**` that matches no folder, naming its
+  folder each take one; a wildcard match takes one for each 32 of its byte
+  pairs (its segment's bytes times the name's), the first of them that step;
+  compiling a wildcard segment's expression, a positive or a negated glob's,
+  takes 500 for each 32 bytes of the segment; and probing a member folder's
+  manifest, or an ohpm member's for its `main`, takes 18, its first 4 KiB
+  included, and each further 4 KiB it reads 220. The rates follow the costs measured: the worst for a match, a
+  compile and a piece, and a small manifest's for a probe. So one load
+  compiles at most 12,800 bytes of segment and 400 expressions, matches at
+  most 6.4 million byte pairs beyond the first 32 of each match, probes at
+  most about 10,500 member manifests (each after the step that names its
+  folder) and, with ohpm members' probes, which take no such step, at most
+  11,111 manifests (200,000 / 18), and reads at most about 3.6 MiB of them
+  past their first 4 KiB, however many entries it reads, and a monorepo whose
+  members' manifests each pass 4 KiB stops at the budget after about 840
+  members (each takes 1 + 18 + 220 steps or more). A probe's first 4 KiB is
+  counted at a small manifest's rate, while 4 KiB of dense JSON, an object
+  of short keys or an array of numbers, costs a probe many times that to
+  parse, and 4 KiB of an ohpm manifest more still, its comments and
+  trailing commas stripped first. So a load that probes one such member
+  manifest through the many paths links inside the project can give it, or
+  many such ohpm manifests, each its own file (an ohpm manifest is read once
+  a load however many paths name it), does more work than its steps count.
+  A charge past those first steps is taken only when the budget holds it
+  whole; otherwise its work is not done: a walk stops there and no later
+  walk lists a folder, a folder whose negation check, probe or read the
+  budget refuses is no member, no import of an ohpm name whose `main` probe
+  or read it refuses resolves, though its folder stays a member's, and later
+  entries go on with the steps left. Once a budget
+  is spent, the walks stop where they are, as a single glob's does at its
+  folder budget, and list no more folders. A load that stops at either
+  budget makes the process warn once for each project. colby gives each glob its own budget
+  of 10,000 folders, lists a folder for each glob that reaches it and bounds
+  neither a glob's matching, a negated glob's or an exact entry's, nor its
+  compiles or manifest reads, so a root manifest that repeats `**`, lists
+  many globs, exact entries or negated globs over the same folders, or writes
+  long wildcard segments, multiplies what one load lists, matches, compiles
+  and reads, and entries that together pass either budget find members a
+  Rust load does not (`workspace_packages.rs`).
 - **ohpm workspace members (W7-24a1).** The walk for `oh-package.json5` lists
   each directory in name order, where colby reads `readdir` order, which
   decides what its directory budget cuts; it follows no link to a directory
   or a manifest; a manifest over the file-size limit is not read; and a
   manifest that does not parse once its comments and trailing commas are
   stripped reads as none, where colby's `jsonc-parser` recovers a partial
-  value (`workspace_packages.rs`).
+  value. A member's manifest is read for its `main` under the workspace
+  load's step budget, once a load for each file however many names, or paths
+  through links inside the project, point at it, where colby reads it whole
+  for each name; no import of a name whose manifest probe or read the budget
+  refuses resolves, neither the bare name nor a path into its folder, so
+  nothing is guessed there, and no shorter member's folder takes its
+  imports, while the folder, which the `file:` dependency names without the
+  read, stays a member's: the ArkUI router and emitter bridges scope its
+  files by it, and the member map's digest names it, as when the read fits
+  (`workspace_packages.rs`, `synthesis/arkui.rs`).
 - **Erlang macro uses (W7-24d, OD-B58).** A `?X` or `?X(…)` use binds only a
   `-define` of its name: the file's own, else that of the one header
   (`.hrl`) defining it. A same-named type, record or function never answers
@@ -1305,6 +1394,75 @@ to match.
   name like any other reference: on rebar3, 833 `?config(…)` uses (Common
   Test's macro, from a header outside the project) bound a vendored
   module's `-type config()` (`name_matcher.rs`).
+- **A JavaScript class's member-expression base (G26).** A JavaScript or
+  JSX class's `extends` is a reference to its base as written: a name
+  (`extends Base`) or a member expression (`extends React.Component`); a
+  call (`extends mixin(Base)`) builds a class and names none. colby reads
+  only a name there (`tree-sitter.ts`'s `class_heritage` branch takes an
+  `identifier` or a `type_identifier`), so a member-expression base is no
+  reference at all. Here it
+  resolves through the file's imports like any other reference
+  ([`languages.md`](../languages.md)): `base.Base` under
+  `import * as base from './base'` is an `extends` edge to that module's
+  `Base`. A head bound from a package (`React` from `react`), or one nothing
+  binds, leaves the reference unresolved, even when the project declares a
+  class of its last segment's name, so a React class component adds an
+  unresolved reference and no edge. It is kept because the base is the one
+  the source writes, and a member-expression base that names a project
+  module's class gets the `extends` edge colby's graph lacks (`walker.rs`).
+- **A JavaScript walk by a type's name (#2726).** A JavaScript or JSX
+  typed call whose type lacks the method climbs only edges, and only for a
+  type the call's own file writes: a typed local, a field or a `new`
+  expression. When that file declares a class or interface of the name, the
+  walk is that declaration's own (`esInheritedMethod`) and nothing else.
+  Otherwise it starts from the one class the file can see. A file that
+  imports the name sees only the class the import binds, however many
+  classes share the name, and only when that class has the name as the file
+  writes it and the call's language (an `import { Widget as W }` walks
+  nothing for `W`, and a `.jsx` file's import of a `.js` class nothing, as
+  in colby); it sees none when the import is a package's, resolves to
+  nothing or binds a function or another value. A file that declares the
+  name itself as no class sees none; any other file sees the only class of
+  the name in the call's language, and none among several. From there it
+  climbs each class's own `extends` edge, and a class whose `extends`
+  resolves to nothing ends the walk. A value imported from another module
+  or awaited from another module's function walks nothing (next entry).
+  colby falls back to `esClassSupertypes`, which unions the supertypes of
+  every class of the name at every level: a value of an imported `Widget`
+  reached another module's `Widget` base, the first by name, a `Widget`
+  imported as another module's function or declared as the file's own
+  reached the project class `Widget`'s base, a class two levels up was any
+  class of its base's name, and a known class whose bases lack the method
+  gave way to a namesake's. A `Widget` imported from a package walks
+  nothing in colby either (`tsOutsideTypeDeclaration`). Only a JavaScript
+  or JSX walk climbs this way; a TypeScript, TSX, Vue, Svelte or Astro walk
+  of a type the call's own file writes keeps colby's union
+  (`name_matcher.rs`).
+- **An imported TS/JS value, or one awaited from another module's
+  function, walks no supertype (#2641, #2644, #2726).** A typed call in
+  JavaScript, TypeScript, their JSX forms or a Vue, Svelte or Astro script
+  whose type lacks the method walks the type's supertypes only for a type
+  the call's own file writes. A value imported from another module
+  (`w.render()` on the `new Widget()` of `./m`) climbs nothing, even when
+  that module imports the class back from the call's own file, and when its
+  class lacks the method the call keeps its import edge, where colby walks
+  from the class that module's import names (the declaring file #2641 and
+  #2644 pass to `esInheritedMethod`). A value awaited from a function
+  another module declares (`const w = await make()`,
+  `make(): Promise<Widget>` imported from `./factory`) takes only a method
+  its class declares, even when the annotation names the call file's own
+  class imported back, where colby walks from the class the return
+  annotation names. Which class each has depends on the value's module or
+  the awaited function's: their imports, a barrel they import through, a
+  file that appears and answers their import, a `lib.ts` that comes ahead
+  of `lib/index.ts`, a function `Widget` added beside the value. The call's
+  file points to none of them, so an incremental sync that edits only those
+  files could not be kept equal to a fresh index. A value awaited from a
+  function the call's own file declares walks as a typed local of that file
+  does: the file's annotation and imports name its class. A method the
+  class declares itself is still reached, through the class that module
+  names. The walk stays off until a sync can follow those import answers
+  (`name_matcher.rs`).
 
 ### Synthesis
 
@@ -1325,6 +1483,37 @@ to match.
   `synthesis_inputs` table is never written, so #2565's and #2688's filter
   of its rows has nothing to filter (`synthesis/mod.rs`,
   `codegraph-watch/src/sync.rs`).
+- **Jest and Vitest manual mocks (#2790).** Code that is no test resolves as
+  if no `__mocks__/` file were indexed, and the Vue template pass, the
+  emitter's handler lookup and the merge leave a mock out for it, as colby's
+  `e69546e4` does. colby's `jsxChild` filters mocks in a lookup of its own;
+  the JSX pass here draws `jsx-render` only along a `references` edge
+  resolution drew, which the mockless view already decided, so it has no rule
+  of its own. The React Native event channel shares the emitter's handler
+  lookup here (`named_handler`), so a handler name only a mock declares falls
+  back to the enclosing function, as a name no callable has does, where
+  colby's channel names the mock and its merge then drops the edge. The other
+  passes that pick a target by name (the object registry, the cross-tier and
+  link passes, and the framework passes) have no mock filter, here as in
+  colby, so a mock stays among a name's candidates, and the merge can drop an
+  edge but not supply one. When a mock re-declares a name
+  (`src/__mocks__/commands.ts` beside `src/commands.ts`) and no candidate in
+  the same file or imported by it decides, a pass that needs a single
+  candidate draws no edge from production code, where the tree without the
+  mock has one. colby's cross-tier handler lookup and Expo link helper need a
+  single candidate too, so colby draws none there either; its object registry
+  and the framework passes marked KEEP-RUST take the first candidate by path
+  instead: the edge reaches the mock, which its merge then drops, when the
+  mock sorts first, and reaches the module when the module sorts first.
+  As in colby, the view covers the lookups by name, lower name,
+  qualified name and kind (and the method and callable lookups built on
+  them), not those by file, id, file list or basename, so a Vue component
+  found by its file's basename (`resolveComponent`) and an inherited member
+  found by its class's name are read off the whole graph, and the
+  conformance pass of chained calls resolves on the whole graph; the merge
+  leaves the prerequisite steps' edges as they are
+  (`crates/codegraph-resolve/src/context.rs`, `snapshot_context.rs`,
+  `synthesis/stage.rs`).
 - **The handler a name means (W7-14).** An emitter handler named `h` is the
   one function or method `h` of the registering file, else the one of the
   project, and nothing when either has several: an ambiguous name stays
@@ -1438,8 +1627,9 @@ to match.
   name (`jsxChild`, `declaredComponent` and its local-binding and export
   lookups). The tags are the ones the syntax tree gives in tsx, jsx and
   JavaScript files (`extract_jsx_component_ref`, `walker.rs`, W7-28); a
-  Vue or Svelte `<script>` block's are none, as in colby, which folds a
-  block into its component's language and reads no tag of it. In a
+  Vue or Svelte `<script>` block's are none, a Vue `lang="tsx"` block's
+  included, as in colby, which folds a block into its component's
+  language and reads no tag of it. In a
   JavaScript file only a tag takes React's component rules (the file's
   own value, the module a project import names, a local's tag), as
   colby's Pattern 1 reads tsx and jsx references alone
@@ -1453,12 +1643,7 @@ to match.
   (`synthesis/jsx.rs`). colby's default-import fallback (#2137) takes the
   imported file's component only when that file declares exactly one; a
   default import here binds the first component the file exports
-  (`import_resolver.rs`). React's Pattern 1 takes the first component of
-  a tag's name in the file's directory (`resolve_component`,
-  `frameworks/react.rs`), so a file that declares the component itself
-  can render a namesake from another file there; colby's `jsxChild`
-  takes the file's own declaration first. This holds for tsx, jsx and
-  JavaScript tags alike and is left for the next round (OD-B67).
+  (`import_resolver.rs`).
 - **A file that drifted since it was indexed (W7-14).** The stage reads a
   file only while its size and modification time, or its content hash, are
   the ones its file row records, the MCP engine's freshness probe; a drifted
@@ -1550,6 +1735,61 @@ to match.
   none. A Swift property's type annotation is a reference too (W2-03c), which in
   `extension Socket.Option { static let none: Option = … }` reaches
   `Socket::Option`, an edge colby's graph lacks.
+- **Java record accessors (`3a93f57a`).** A record component's implicit
+  accessor carries a `record` decorator beside colby's docstring
+  `Implicit record component accessor`, as a Lombok member carries `lombok`;
+  the name-only gate reads both (`walker.rs`, `java_records.rs`). colby's
+  accessor has no decorator. A known limitation shared with colby: a value
+  reference's target keeps one id per name in a file, the last declared, as
+  colby's `fileScopeValues.set(name, id)` does, so two local records named
+  alike that each declare a same-named constant (gson `Java17RecordTest.java`'s
+  two `LocalRecord`s and `thrownException`) both read the later one
+  (`value_refs.rs`); left for a later round.
+- **JVM initializers (#1802).** A comment between a Kotlin property's `=`
+  and its initializer is skipped, so the initializer is walked; colby takes
+  the comment for the initializer and walks nothing (`walker.rs`). colby
+  builds a class for a Kotlin object expression (`object_literal`), whose
+  members are its methods. The port builds none yet: the members of an object
+  expression a property holds, a function an accessor declares and a class a
+  lambda in the initializer declares are nodes under the property
+  (`Tasks::job::run`). What a Java field's or constant's initializer, a Kotlin
+  property's code or a Scala value's initializer declares, and what that
+  nests (`F::r::Helper`, `Holders::built::Local::Deep`, `V::built::Loc`), is
+  reached by name only from inside the declaration's own lines
+  (`name_matcher.rs`); colby's `lexicalScopeOf` scopes a declaration only by
+  a function or method around it, so a bare name elsewhere in the file or in
+  another package reaches these. As for a type a method declares, a static
+  member of a Java local class, record or enum written through the type's
+  name (`Helper.make()`, `Rec.of()`, `FEnum.first()`), and a member of a
+  Scala value's local class or `object` written through its name
+  (`Solo.s()`), is still reached from anywhere: neither the partial match of
+  a qualified name
+  (`match_by_qualified_name`, any node whose qualified name ends with the
+  written one, as colby's `matchByQualifiedName`) nor the receiver-word guess
+  (the one method of the name, its owner sharing a word with the receiver)
+  reads a scope. A chained call or one through a typed receiver still
+  reaches the local type's members. A local `object` in a Scala value's block
+  is a module, which the scope does not cover, as one in a `def` body: a
+  `new Loc()` elsewhere, which the scoped `class Loc` no longer answers,
+  reaches a local `object Loc` of the same name. The scope is read by lines
+  alone: a same-named field or constant that shares a line with a nested type
+  (`static int built = 0; static class built { static class L { } }`)
+  confines that type's members to the line too, so `new F.built.L()` and an
+  `import p.F.built.L` elsewhere stay unresolved. Building the Kotlin class,
+  scoping the partial qualified-name match, scoping a module under a JVM
+  property and reading the scope by columns are left for a later round.
+- **Java nested-type owner (#2236).** A type nested in a Java type stays
+  nested when a field, constant or method named like the owning type comes
+  before it (`int built = 0; interface built { class L { } }`): its owner is
+  the node of that qualified name whose span, lines and columns, holds it, a
+  Java type first (`owner_in_file`, `java_scope.rs`), so a class in an enum
+  constant's body keeps the constant beside a same-named type that opens on
+  its line after it (`built { class L { } }, X; interface built { }`).
+  Incremental sync touches the class's name when its owner turns between a
+  type and another node at the same lines. colby's `isJavaTypeVisible` takes
+  the first node of the name that `getNodesInFile` lists, so a constant, field
+  or method listed before the owning type makes `L` reachable by a bare
+  `new L()` from the package and from another package with no import.
 - **C/C++ alias signatures (W4-CPP-04, owner 2026-10-12, OD-8).** A
   `type_alias` node's `signature` is its declaration as written; colby records
   no aliased type (`walker.rs`).
@@ -1603,16 +1843,73 @@ to match.
 
 ### Scan scope
 
-- **`addons` skipped by default (Godot; W7-16c, OD-B17).** The default
-  `indexing.ignore_dirs` adds `addons`, a Godot project's vendored editor
-  plugins, to colby's default directories (with `.godot`, the engine's
-  regenerated cache). Like every entry it is a directory name skipped at any
-  depth in any project, so first-party code under a directory of that name is
-  not indexed either: a GoFrame app's addon modules (`addons/<name>/`, which
-  the GoFrame pass's addon tier tells apart) and a core directory such as
-  hotgo's `api/admin/addons/`. colby indexes them. A project re-includes them
-  with a custom `ignore_dirs` list in `.codegraph/config.toml`
-  ([`godot.md`](../godot.md); `codegraph-core/src/config.rs`).
+- **`addons` skipped by default in a Godot project (Godot; W7-16c, OD-B17).**
+  The default `indexing.ignore_dirs` adds `addons`, a Godot project's vendored
+  editor plugins, to colby's default directories (with `.godot`, the engine's
+  regenerated cache). It skips an `addons` directory only when the directory
+  holding it has a `project.godot`, at the root or in a Godot project in a
+  subfolder; any other `addons` is first-party code and is indexed, as colby
+  indexes every one: a GoFrame app's addon modules (`addons/<name>/`, which the
+  GoFrame pass's addon tier tells apart) and a core directory such as hotgo's
+  `api/admin/addons/`. A `project.godot` that arrives or goes moves the folder
+  out of or into the index on the next sync, and the watcher watches it again
+  once it is back. A custom `ignore_dirs` list in `.codegraph/config.toml`
+  replaces the defaults, this reading with them: its `addons` entry, if any, is
+  a plain name skipped everywhere ([`godot.md`](../godot.md);
+  `codegraph-core/src/config.rs` `is_godot_addons_dir`).
+- **A `.gitignore` negation keeps no default directory (upstream #2858).**
+  colby merges its default ignores with the root `.gitignore` in one matcher,
+  so a `!packages/legacy/dist/` line re-includes a `dist/` folder its defaults
+  leave out. The port's `indexing.ignore_dirs` names are a structural prune
+  the scan and the watcher apply before any pattern, so no `.gitignore` line
+  re-includes such a folder; a project indexes one with its own
+  `ignore_dirs` list. A `build` folder below `src/`, which the default prune
+  walks for its hand-written source, is the one place a `!` line keeps the
+  other files (`engine.rs` `is_build_output_below_src`,
+  [CLI reference](../cli.md#live-file-watch)).
+- **No rule above the project root (upstream #2858).** A project in a
+  subfolder of its repository reads only its own root `.gitignore` and none
+  of the repository's: colby takes the paths git ignores from
+  `git ls-files -o -i --exclude-standard --directory`, which applies the
+  repository root's `.gitignore` (`/proj/#tmp/`, `/proj/!keep/`) to the
+  project's folders. The port reads no `.gitignore` above the project root,
+  so the scan, the watcher and a full sync judge the project by files inside
+  it alone; git's answer is used only to decide whether the git fast path
+  may run (`git_pending.rs`).
+- **A linked worktree is read from the `.git` file of every directory
+  (upstream #848, #945).** colby lists a checked-out submodule's files with
+  `git ls-files --recurse-submodules` and asks `classifyGitDir` only of an
+  untracked nested repository and of a gitlink git did not expand, matching
+  the gitdir against
+  `/(^|[\\/])\.git[\\/](modules[\\/][^\\/]+[\\/])?worktrees[\\/]/`
+  anywhere in it. The port asks no git and reads the `.git` file of every
+  directory the scan and the watcher meet, so it also requires the gitdir to
+  end at the worktree's own entry, `worktrees/<name>`: a submodule checked
+  out in a project that is itself a linked worktree points at
+  `.git/worktrees/<wt>/modules/<module>`, which colby's pattern matches
+  though git lists the submodule, and the port indexes it as colby does.
+  git names a submodule's git directory by its name, by default its path,
+  so a submodule at `worktrees/two` or
+  `deps/worktrees/three` points at `.git/modules/<path>` (or
+  `.git/worktrees/<wt>/modules/<path>`), which also ends at a worktree's
+  entry. The port reads a gitdir that ends at `modules/` and then the last
+  one or more segments of the directory's project path, each compared whole,
+  as the submodule checked out there and indexes it, as colby does from
+  `ls-files`. The reading differs from colby's in three cases. A worktree
+  checked out at a path whose last segments repeat its gitdir after
+  `modules/` (the worktree `three` of the submodule `deps` checked out at
+  `deps/worktrees/three`) is indexed, where colby leaves it out. In a
+  project below its repository's root the module name is the path from the
+  repository's root, where the project's folder, not `modules`, comes before
+  the directory's project path, so a submodule whose path ends in
+  `worktrees/<name>` is skipped in a linked worktree, and in a main checkout
+  when the project sits directly below the repository's root and the
+  submodule at `worktrees/<name>`, where colby indexes it from `ls-files`.
+  A submodule whose name differs from its path (`git submodule add --name`,
+  or moved with `git mv`) and ends in `worktrees/<name>` is skipped too,
+  where colby indexes it
+  (`codegraph-core/src/config.rs` `is_linked_worktree_dir`,
+  [CLI reference](../cli.md#live-file-watch)).
 
 ### Ranking
 
@@ -1681,7 +1978,9 @@ levels and three re-export hops.
   `v1.6.4` colby keeps an anonymous class's written supertype path
   (`25144678`) and walks an anonymous class's resolved supertypes from its body
   (`25776014`), so this description of colby is probably out of date; the
-  v1.6.4 audit (rows 112 and 81) did not confirm it on upstream.
+  v1.6.4 audit (rows 112 and 81) did not confirm it on upstream. An anonymous
+  class a field initializer builds is the field's (`T::anonClass::<Runnable$anon@5>`),
+  as colby's has been since #1802 (`walker.rs`).
 - **Solidity `is` clauses.** A `//` comment drops only the rest of its line;
   colby joins the lines first, so a comment in a head drops the bases below it
   (`solidity_scope.rs`).

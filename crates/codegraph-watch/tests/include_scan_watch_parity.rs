@@ -157,10 +157,13 @@ fn configured_exclude_applies_with_empty_include() {
 
 /// A configured `ignore_dirs` entry is STRUCTURAL: `scan_dir` prunes it with a
 /// bare `continue` before any pattern set is evaluated, so a `.gitignore`
-/// negation can never resurface it. The watcher must agree.
+/// negation can never resurface it. The watcher must agree. The default
+/// `addons` is pruned in a Godot project, so the project has a
+/// `project.godot`.
 #[test]
 fn gitignore_negation_cannot_reinclude_a_configured_ignore_dir() {
     let project = unique_project("negate_ignore_dir");
+    touch(&project, "project.godot", "config_version=5\n");
     touch(&project, ".gitignore", "!addons/\n");
     touch(&project, "src/app.ts", "export const a = 1;");
     touch(
@@ -920,3 +923,6 @@ fn an_incremental_sync_stores_no_name_the_index_cannot_store() {
         "the incremental sync stored rows for names the index cannot store"
     );
 }
+
+#[path = "scope/scan_watch_scope.rs"]
+mod scan_watch_scope;

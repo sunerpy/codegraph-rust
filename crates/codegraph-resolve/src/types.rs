@@ -223,6 +223,9 @@ pub struct ResolvedRef {
     /// What a framework resolver adds to the edges this resolution draws;
     /// `None` for a plain edge of the reference's own kind.
     pub edge: Option<Box<EdgeShape>>,
+    /// Picked by a name-only strategy, the receiver's word rather than its
+    /// type (upstream `byName`, `3a93f57a`). Not persisted.
+    pub by_name: bool,
 }
 
 impl ResolvedRef {
@@ -240,7 +243,16 @@ impl ResolvedRef {
             confidence,
             resolved_by,
             edge: None,
+            by_name: false,
         }
+    }
+
+    /// This resolution as a name-only strategy picked it: a guess from the
+    /// receiver's word, not from its type.
+    #[must_use]
+    pub fn guessed_by_name(mut self) -> Self {
+        self.by_name = true;
+        self
     }
 
     /// This resolution drawing the edges `edge` describes.
@@ -597,8 +609,33 @@ pub trait ResolutionContext {
         Vec::new()
     }
 
+    /// Whether [`Self::get_supertype_nodes`] reads the edges (upstream's
+    /// `getSupertypeNodes?` being present): a context without edge access
+    /// walks supertypes by name ([`Self::get_supertypes`]) alone.
+    fn reads_supertype_nodes(&self) -> bool {
+        false
+    }
+
+    /// The nodes the `implements`/`extends` edges of the node `id` point to,
+    /// in the order its clauses write them (`getSupertypeNodes`, upstream
+    /// `e97012eb`). Like [`Self::get_supertypes`], empty before the edges
+    /// are persisted.
+    fn get_supertype_nodes(&self, _id: &str) -> Vec<Arc<Node>> {
+        Vec::new()
+    }
+
     /// Cached import mappings for a file (`getImportMappings`).
     fn get_import_mappings(&self, file_path: &str, language: Language) -> Vec<ImportMapping>;
+
+    /// [`Self::get_import_mappings`], shared: a context that keeps a file's
+    /// mappings hands out the one list rather than a copy per call.
+    fn get_import_mappings_shared(
+        &self,
+        file_path: &str,
+        language: Language,
+    ) -> Arc<Vec<ImportMapping>> {
+        Arc::new(self.get_import_mappings(file_path, language))
+    }
 
     /// Project tsconfig/jsconfig path aliases (`getProjectAliases?`). `None`
     /// when the project declares none (`types.ts:96-103`).
@@ -791,6 +828,17 @@ pub trait ResolutionContext {
         Arc::new(build())
     }
 
+    /// `pattern` compiled by [`regex::Regex::new`], `None` when it does not
+    /// compile: for the patterns a resolution writes per name (a type
+    /// parameter's bounds, a call's argument list), which recur within a
+    /// file. A compiled regex is the same whichever call compiled it, so a
+    /// context that resolves one sync's references in turn keeps them for its
+    /// pass; the default, and a context shared by a parallel pass, compiles
+    /// each time.
+    fn compiled_regex(&self, pattern: &str) -> Option<regex::Regex> {
+        regex::Regex::new(pattern).ok()
+    }
+
     /// The CFML `extends` chains of one resolution pass (W4-CF-01).
     fn cfml_tables(&self) -> Arc<crate::cfml_scope::CfmlTables> {
         Arc::new(crate::cfml_scope::CfmlTables::new())
@@ -933,6 +981,19 @@ pub trait ResolutionContext {
         files: &[String],
     ) -> Vec<(String, Arc<crate::frameworks::react_native::BridgeFacts>)> {
         crate::frameworks::react_native::bridge_facts_from_text(self, files)
+    }
+
+    /// The view of the graph a reference from `from_file` is resolved in
+    /// when that is not this context (upstream #2790): for code that is no
+    /// test, in a project that indexes Jest or Vitest manual mocks
+    /// (`__mocks__/`), a twin of this context whose lookups by name, lower
+    /// name, qualified name and kind answer as if no mock were indexed. A
+    /// mock re-declares its module's names and stands in for the module only
+    /// while a test runs, so production code means what it would mean were
+    /// the mocks not there. `None`, the default and every twin's answer,
+    /// resolves on this context.
+    fn mockless_view(&self, _from_file: &str) -> Option<&dyn ResolutionContext> {
+        None
     }
 }
 

@@ -9,6 +9,7 @@
 )]
 
 mod commonjs_requires;
+mod cpp_declaration_header;
 pub mod embedded;
 pub mod engine;
 pub mod ext_config;

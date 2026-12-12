@@ -822,8 +822,12 @@ fn backend_to_journal(text: &str) -> Vec<String> {
 fn status_counts_a_file_the_index_could_not_read() {
     let project = setup_mini_project();
     write_store(project.path(), |store| {
-        let unread =
-            codegraph_extract::engine::read_failure_result(std::io::ErrorKind::PermissionDenied);
+        let unread = codegraph_extract::engine::read_failure_result(
+            codegraph_core::source_file::ReadFailure {
+                kind: std::io::ErrorKind::PermissionDenied,
+                raw_os_error: None,
+            },
+        );
         store
             .upsert_file(&codegraph_core::types::FileRecord {
                 path: "src/locked.ts".to_string(),
@@ -853,7 +857,10 @@ fn status_counts_a_file_the_index_could_not_read() {
 /// that yielded only its file node.
 fn store_lua_rows(store: &codegraph_store::Store, with_an_empty_one: bool) {
     let unread =
-        codegraph_extract::engine::read_failure_result(std::io::ErrorKind::PermissionDenied);
+        codegraph_extract::engine::read_failure_result(codegraph_core::source_file::ReadFailure {
+            kind: std::io::ErrorKind::PermissionDenied,
+            raw_os_error: None,
+        });
     let locked = codegraph_core::types::FileRecord {
         path: "tools/locked.lua".to_string(),
         content_hash: String::new(),

@@ -32,7 +32,9 @@ const TEST_DIR_SEGMENTS: &[&str] = &["test", "tests", "__tests__", "spec", "e2e"
 /// Google's C++ one (`foo_unittest.cc`, upstream #2434).
 const TEST_FILE_MARKERS: &[&str] = &[".test.", ".spec.", "_test.", "_unittest."];
 
-/// Whether `path` names a test file, by directory segment or filename marker.
+/// Whether `path` names a test file, by directory segment or filename marker:
+/// a test tree's folder (`tests/`, `e2e/`, a `unittests/` or `foo_unittest/`
+/// tree) or a test file's name (`foo_test.go`, `foo.spec.ts`).
 ///
 /// The union of the two predicates this replaces. Callers that also honor an
 /// explicit user-supplied glob (the CLI's `affected --filter`) must apply that
@@ -42,6 +44,7 @@ pub fn is_test_file(path: &str) -> bool {
         || TEST_DIR_SEGMENTS
             .iter()
             .any(|seg| contains_path_segment(path, seg))
+        || directories(path).any(is_unit_test_directory)
 }
 
 /// Whether `path` names a test, the narrow reading of upstream's `isTestPath`
@@ -50,7 +53,7 @@ pub fn is_test_file(path: &str) -> bool {
 /// `foo_unittest.cc`, `FooTest.kt`, `BarTests.swift`) or one under a test or
 /// test-support directory (`tests/`, `__tests__/`, `spec/`, `e2e/`,
 /// `testing/`, `jvmTest/`, `testdata/`, `fakes/`, `mocks/`, a `*-test`
-/// module).
+/// module, a `unittests/` or `foo_unittest/` tree).
 pub fn is_test_path(path: &str) -> bool {
     let lower = path.to_lowercase();
     let file_name = path.rsplit('/').next().unwrap_or(path);
@@ -85,12 +88,16 @@ pub fn is_test_path(path: &str) -> bool {
         || ROOTS.iter().any(|root| lower.starts_with(root))
         || directories(path).any(is_camel_test_directory)
         || directories(&lower).any(is_test_support_directory)
+        || directories(path).any(is_unit_test_directory)
 }
 
 /// Whether `path` is a test suite, as opposed to test-support code a project
 /// ships (`testing/`, `fakes/`, a `*-test` module), which its own code may use
 /// (upstream #2209 `isTestSuitePath`). `…Spec.java` alone is no test (halo's
-/// `IndexSpecs`, okhttp's `ConnectionSpec`), nor is `useTests.ts`, a hook.
+/// `IndexSpecs`, okhttp's `ConnectionSpec`), nor is `useTests.ts`, a hook. A
+/// `unittests/` tree is a suite, as `tests/` is, and so is a `foo_unittest/`
+/// folder, as a `foo_unittest.cc` file is: glog builds each one as a test
+/// program of its own (upstream #2484).
 pub fn is_test_suite_path(path: &str) -> bool {
     if !is_test_path(path) {
         return false;
@@ -122,6 +129,48 @@ pub fn is_test_suite_path(path: &str) -> bool {
             "test" | "tests" | "__tests__" | "spec" | "specs" | "e2e"
         )
     }) || directories(path).any(is_camel_test_directory)
+        || directories(path).any(is_unit_test_directory)
+}
+
+/// Whether `path` is a Jest or Vitest manual mock: a file under a
+/// `__mocks__/` directory, in any case (upstream #2790 `isManualMockPath`).
+/// A mock stands in for a module only while a test runs.
+pub fn is_manual_mock_path(path: &str) -> bool {
+    directories(path).any(|dir| dir.eq_ignore_ascii_case("__mocks__"))
+}
+
+/// Whether a declaration in `candidate` is a manual mock that a reference
+/// from `from`, which is no test, cannot mean (upstream #2790
+/// `isManualMockHiddenFrom`): production code means what it would mean were
+/// the mocks not indexed. Test code, a mock included ([`is_test_path`] reads
+/// a `__mocks__/` file as test support), still reaches a mock.
+pub fn is_manual_mock_hidden_from(candidate: &str, from: &str) -> bool {
+    is_manual_mock_path(candidate) && !is_test_path(from)
+}
+
+/// A unit-test tree by its name, in any case (upstream #2484): LLVM's and
+/// Breakpad's `unittests/`, or glog's `dcheck_unittest/` and a
+/// `net-unittests/`, whose name before the `_` or `-` is made of letters,
+/// digits, `_` and `.`. Not a bare `unittest/`: CPython's `Lib/unittest/` is
+/// the framework itself, and LLVM vendors googletest under
+/// `third-party/unittest/`.
+fn is_unit_test_directory(dir: &str) -> bool {
+    if dir.eq_ignore_ascii_case("unittests") {
+        return true;
+    }
+    ["unittests", "unittest"].iter().any(|suffix| {
+        let Some(cut) = dir.len().checked_sub(suffix.len()) else {
+            return false;
+        };
+        dir.is_char_boundary(cut)
+            && dir[cut..].eq_ignore_ascii_case(suffix)
+            && dir[..cut].strip_suffix(['-', '_']).is_some_and(|prefix| {
+                !prefix.is_empty()
+                    && prefix
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+            })
+    })
 }
 
 /// The directory segments of `path`: every `/`-delimited segment but the
@@ -384,6 +433,76 @@ mod tests {
         // A `conftest.py` names a suite only where a test path already does.
         assert!(!is_test_path("pkg/conftest.py"));
         assert!(is_test_file("src/cpp/stack_unittest.cc"));
+    }
+
+    /// Upstream #2484 (`is-test-file.test.ts` at `461a5d87`): LLVM's and
+    /// Breakpad's `unittests/` trees hold helpers with no test-like name, and
+    /// glog builds each `*_unittest/` directory as a test program, so every
+    /// file in one is a test, and a suite. A bare `unittest/` is CPython's
+    /// framework, as is the googletest LLVM vendors under
+    /// `third-party/unittest/`, and `unittest2` its backport.
+    #[test]
+    fn unittests_directories_are_test_suites_and_a_bare_unittest_is_not() {
+        for file in [
+            "llvm/unittests/ADT/CountCopyAndMove.h",
+            "unittests/ADT/FoldingSet.cpp",
+            "clang-tools-extra/clangd/unittests/Annotations.cpp",
+            "src/client/windows/unittests/dump_analysis.cc",
+            "src/dcheck_unittest/glog_dcheck.cc",
+            "src/includes_unittest/glog_includes_logging.cc",
+            "tools/net-unittests/fake_socket.py",
+        ] {
+            assert!(is_test_path(file), "{file}");
+            assert!(is_test_suite_path(file), "{file}");
+            assert!(is_test_file(file), "{file}");
+        }
+        for file in [
+            "Lib/unittest/mock.py",
+            "Lib/unittest/__init__.py",
+            "third-party/unittest/googletest/src/gtest.cc",
+            "unittest2/case.py",
+        ] {
+            assert!(!is_test_path(file), "{file}");
+            assert!(!is_test_suite_path(file), "{file}");
+            assert!(!is_test_file(file), "{file}");
+        }
+    }
+
+    /// Upstream #2790: a manual mock is a file under a `__mocks__/`
+    /// directory in any case, and only code that is no test is kept from it.
+    #[test]
+    fn manual_mocks_are_files_under_a_mocks_directory() {
+        for mock in [
+            "__mocks__/fs.ts",
+            "src/__mocks__/api.ts",
+            "packages/api/__mocks__/acme-shared.tsx",
+            "src/components/__mocks__/Badge.vue",
+            "src/__MOCKS__/api.ts",
+            "src/__mocks__/nested/deep.ts",
+        ] {
+            assert!(is_manual_mock_path(mock), "{mock}");
+            assert!(is_manual_mock_hidden_from(mock, "src/page.ts"), "{mock}");
+            assert!(
+                !is_manual_mock_hidden_from(mock, "src/page.test.ts"),
+                "{mock}"
+            );
+            assert!(!is_manual_mock_hidden_from(mock, mock), "{mock}");
+        }
+        for not_a_mock in [
+            "src/__mocks__.ts",
+            "src/mocks/api.ts",
+            "src/mock/api.ts",
+            "src/__mock__/api.ts",
+            "src/x__mocks__/api.ts",
+            "src/__mocks__x/api.ts",
+            "src/api.ts",
+        ] {
+            assert!(!is_manual_mock_path(not_a_mock), "{not_a_mock}");
+            assert!(
+                !is_manual_mock_hidden_from(not_a_mock, "src/page.ts"),
+                "{not_a_mock}"
+            );
+        }
     }
 
     use super::*;

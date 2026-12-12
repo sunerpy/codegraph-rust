@@ -149,13 +149,92 @@ pub(crate) fn declared_supertypes(class: &Node, context: &dyn ResolutionContext)
             return crate::objc_scope::objc_supertypes_of(&class.name, context).to_vec();
         }
         Language::Scala => return scala_supertypes_of(&class.name, context),
+        Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => {
+            return ts_head_supertypes(&head_lines(class, TS_HEAD_LINES, " ", context), class);
+        }
         _ => {}
     }
     three_line_supertypes(class.language, &head_lines(class, 3, " ", context))
 }
 
-/// The supertypes the first three lines of a Pascal, Python, Ruby, PHP or
-/// TS/JS type declaration, `head`, name.
+/// How many lines from its first a TS/JS declaration's head is read over
+/// (upstream `tsClassHead`'s `startLine - 1 .. startLine + 7`).
+const TS_HEAD_LINES: usize = 8;
+
+/// The supertype a TS/JS class or interface head `text` (its lines from the
+/// declaration's first, joined) names after `extends` (upstream #2648,
+/// `d3a778d0`): the head is read from the `class` or `interface` keyword
+/// before the declaration's name to its body, below any decorator, with
+/// type parameter lists, type arguments and parenthesized text left out,
+/// so the first `extends` of `class A<T extends Base> extends Real` is
+/// `Real`, not a constraint.
+fn ts_head_supertypes(text: &str, decl: &Node) -> Vec<String> {
+    static EXTENDS: OnceLock<Regex> = OnceLock::new();
+    let head = ts_class_head(text, &decl.name);
+    EXTENDS
+        .get_or_init(|| Regex::new(r"\bextends\s+([\w.\\]+)").expect("extends head"))
+        .captures(&head)
+        .map(|c| head_names(&c[1]))
+        .unwrap_or_default()
+}
+
+/// Where the first `class` or `interface` keyword followed by white space
+/// and the word `name` starts in `text` (`\b(?:class|interface)\s+name\b`,
+/// read without compiling a pattern per declaration).
+fn keyword_before(text: &str, name: &str) -> Option<usize> {
+    let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
+    let bounded_before = |at: usize| !text[..at].chars().next_back().is_some_and(is_word);
+    ["class", "interface"]
+        .into_iter()
+        .filter_map(|keyword| {
+            text.match_indices(keyword).find_map(|(at, _)| {
+                let rest = &text[at + keyword.len()..];
+                let after = rest.trim_start();
+                (bounded_before(at)
+                    && after.len() < rest.len()
+                    && after.starts_with(name)
+                    && !after[name.len()..].chars().next().is_some_and(is_word))
+                .then_some(at)
+            })
+        })
+        .min()
+}
+
+/// `text` from the `class` (or `interface`) keyword before `name`, else the
+/// first `class`, else its start, up to the body's `{`, without what angle
+/// brackets and parentheses enclose (upstream `tsClassHead`). A `>` after
+/// `=` is an arrow's, inside a type parameter's constraint.
+fn ts_class_head(text: &str, name: &str) -> String {
+    static CLASS: OnceLock<Regex> = OnceLock::new();
+    let start = keyword_before(text, name)
+        .or_else(|| {
+            CLASS
+                .get_or_init(|| Regex::new(r"\bclass\b").expect("class keyword"))
+                .find(text)
+                .map(|m| m.start())
+        })
+        .unwrap_or(0);
+    let mut head = String::new();
+    let mut angles = 0usize;
+    let mut parens = 0usize;
+    let mut previous = '\0';
+    for ch in text[start..].chars() {
+        match ch {
+            '<' => angles += 1,
+            '>' if angles > 0 && previous != '=' => angles -= 1,
+            '(' => parens += 1,
+            ')' if parens > 0 => parens -= 1,
+            '{' if angles == 0 && parens == 0 => break,
+            _ if angles == 0 && parens == 0 => head.push(ch),
+            _ => {}
+        }
+        previous = ch;
+    }
+    head
+}
+
+/// The supertypes the first three lines of a Pascal, Python, Ruby or PHP
+/// type declaration, `head`, name.
 fn three_line_supertypes(language: Language, head: &str) -> Vec<String> {
     static PASCAL: OnceLock<Regex> = OnceLock::new();
     static PYTHON: OnceLock<Regex> = OnceLock::new();
@@ -180,11 +259,7 @@ fn three_line_supertypes(language: Language, head: &str) -> Vec<String> {
             .get_or_init(|| Regex::new(r"\bclass\s+[\w:]+\s*<\s*([\w:]+)").expect("ruby head"))
             .captures(head)
             .map(|c| c[1].to_string()),
-        Language::Php
-        | Language::TypeScript
-        | Language::Tsx
-        | Language::JavaScript
-        | Language::Jsx => EXTENDS
+        Language::Php => EXTENDS
             .get_or_init(|| Regex::new(r"\bextends\s+([\w.\\]+)").expect("extends head"))
             .captures(head)
             .map(|c| c[1].to_string()),
@@ -224,15 +299,14 @@ pub fn declaration_heads(facts: &SourceFacts, decl: &Node) -> Option<Vec<String>
                 .collect()
         }),
         Language::Scala => is_scala_type(decl).then(|| scala_declaration_supertypes(facts, decl)),
-        Language::Pascal
-        | Language::Python
-        | Language::Ruby
-        | Language::Php
-        | Language::TypeScript
-        | Language::Tsx
-        | Language::JavaScript
-        | Language::Jsx => is_method_owner_kind(decl)
-            .then(|| three_line_supertypes(decl.language, &facts_lines(facts, decl, 3, " "))),
+        Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => {
+            is_method_owner_kind(decl)
+                .then(|| ts_head_supertypes(&facts_lines(facts, decl, TS_HEAD_LINES, " "), decl))
+        }
+        Language::Pascal | Language::Python | Language::Ruby | Language::Php => {
+            is_method_owner_kind(decl)
+                .then(|| three_line_supertypes(decl.language, &facts_lines(facts, decl, 3, " ")))
+        }
         _ => None,
     }
 }
@@ -663,11 +737,19 @@ mod tests {
             ),
             Some(vec!["Base".to_string()])
         );
-        // Past the third line a TS/JS head is not read.
+        // A TS/JS head is read to its body over eight lines (upstream
+        // #2648), not past them.
         assert_eq!(
             heads(
                 "export class User\n\n\nextends Base {}\n",
                 &decl(TypeScript, NodeKind::Class, "User", (1, 4))
+            ),
+            Some(vec!["Base".to_string()])
+        );
+        assert_eq!(
+            heads(
+                "export class User\n\n\n\n\n\n\n\nextends Base {}\n",
+                &decl(TypeScript, NodeKind::Class, "User", (1, 9))
             ),
             Some(Vec::new())
         );
@@ -746,6 +828,58 @@ mod tests {
         );
         assert!(name_supertypes(Language::ObjC, "UIViewController", true).is_empty());
         assert!(name_supertypes(Language::Python, "Collection", false).is_empty());
+    }
+
+    /// Upstream #2648 (`d3a778d0`): a TS/JS head is read from its `class`
+    /// (or `interface`) keyword to its body, over up to eight lines, below
+    /// its decorators, with type parameter lists and type arguments left
+    /// out: the first `extends` of `class A<T extends Base> extends Real` is
+    /// a constraint, not the class it extends.
+    #[test]
+    fn a_ts_head_extends_the_class_after_its_type_parameters() {
+        use Language::*;
+        let class = |text: &str, lines: (i64, i64)| {
+            heads(text, &decl(TypeScript, NodeKind::Class, "A", lines))
+        };
+        assert_eq!(
+            class("class A<T extends Base> extends Real {}\n", (1, 1)),
+            Some(vec!["Real".to_string()])
+        );
+        assert_eq!(
+            class(
+                "export abstract class A<M extends object = object> extends Composite<M> {\n}\n",
+                (1, 2)
+            ),
+            Some(vec!["Composite".to_string()])
+        );
+        // A head over several lines, below a decorator whose argument holds
+        // `class:`, with an arrow type in a constraint.
+        assert_eq!(
+            class(
+                "@Decorate({ host: { class: 'view' } })\nexport class A<\n  R extends (value: string) => void,\n  S extends object = object\n>\n  extends ns.Disposable {\n  x = 1;\n}\n",
+                (1, 8)
+            ),
+            Some(vec!["Disposable".to_string()])
+        );
+        // An `extends` inside the body is not the head's.
+        assert_eq!(
+            class("class A { m<T extends Base>() {} }\n", (1, 1)),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            heads(
+                "interface I<T extends Base> extends Real {}\n",
+                &decl(TypeScript, NodeKind::Interface, "I", (1, 1))
+            ),
+            Some(vec!["Real".to_string()])
+        );
+        assert_eq!(
+            heads(
+                "class A<T extends Base> extends Real {}\n",
+                &decl(JavaScript, NodeKind::Class, "A", (1, 1))
+            ),
+            Some(vec!["Real".to_string()])
+        );
     }
 
     #[test]

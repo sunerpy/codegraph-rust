@@ -10,7 +10,16 @@
 //! name and the supertypes its own head writes
 //! ([`codegraph_resolve::class_heads::declaration_heads`]). A sync compares
 //! each changed file's row with its new text; the type names whose entries
-//! came, went or changed are the seeds. For each seed:
+//! came, went or changed are the seeds. So is a TS/JS type whose head reads
+//! the same but whose `extends` or `implements` references, resolved again
+//! over the store the sync has written, lead to other nodes than its edges
+//! did (an import naming another module, or one removed), in a changed file
+//! or in an unchanged one the sync re-resolves whole (an importer of a
+//! barrel whose re-exports moved, of a file that now answers its import),
+//! compared once every lane has sent its files whole
+//! ([`ClassHeadRefresh::compare_dependents`]): the types those edges led to
+//! and lead to count among its supertypes, the edges into a changed file's
+//! types that went with its old nodes included. For each seed:
 //!
 //! - the receivers whose walk reads the seed's head are the seed and the
 //!   types below it, at most four levels down the rows' heads, before or
@@ -21,7 +30,11 @@
 //!   cross-file and same-file;
 //! - the unresolved references written through a receiver (`X.m`, `X::m`)
 //!   are retried at their sites, however many there are (the shared tail
-//!   lookup caps them).
+//!   lookup caps them);
+//! - the parked calls through any receiver named like a TS/JS target's
+//!   method (`s.area` for `Shape::area`) are retried at their sites, however
+//!   many there are: a typed call climbs its type's own `extends` and
+//!   `implements` edges (upstream #2726), from a declaration below the seed.
 //!
 //! The rows are written last, with the other rows. An index without the
 //! marker at [`VERSION`] re-resolves every file such a walk reads once and
@@ -33,7 +46,8 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use codegraph_core::source_file::{SourceText, read_stored_source};
-use codegraph_core::types::{Language, Node, NodeKind};
+use codegraph_core::types::{EdgeKind, Language, Node, NodeKind, UnresolvedRef};
+use codegraph_resolve::ReferenceResolver;
 pub use codegraph_resolve::class_heads::{HeadEntry, HeadsRow, ROW_KEY_PREFIX, row_key};
 use codegraph_resolve::class_heads::{declaration_heads, name_supertypes};
 use codegraph_resolve::source_facts::SourceFacts;
@@ -43,7 +57,7 @@ use codegraph_store::queries::{FileReferenceSite, ReferenceSite};
 /// Metadata key present when no sync left a class-name call unrefreshed.
 pub const VERSION_KEY: &str = "class_heads_version";
 /// Value of [`VERSION_KEY`].
-pub const VERSION: &str = "1";
+pub const VERSION: &str = "2";
 
 /// How many levels up a walk from a class name goes (`inheritedClassMethod`).
 const WALK_LEVELS: usize = 5;
@@ -71,6 +85,21 @@ fn may_declare(language: Language) -> bool {
             | Language::Ruby
             | Language::Php
             | Language::TypeScript
+            | Language::Tsx
+            | Language::JavaScript
+            | Language::Jsx
+            | Language::Vue
+            | Language::Svelte
+            | Language::Astro
+    )
+}
+
+/// Whether a declaration of `language` is a TS/JS one, whose typed calls
+/// also climb its own `extends`/`implements` edges.
+fn is_es_language(language: Language) -> bool {
+    matches!(
+        language,
+        Language::TypeScript
             | Language::Tsx
             | Language::JavaScript
             | Language::Jsx
@@ -148,21 +177,31 @@ fn read_row(store: &Store, path: &str) -> Result<Option<HeadsRow>> {
 struct Change {
     old_row: Option<HeadsRow>,
     new_row: Option<HeadsRow>,
+    /// The nodes each TS/JS type of the old row reached through its
+    /// declarations' `extends` and `implements` edges before the change.
+    old_supertypes: BTreeMap<TypeKey, BTreeSet<String>>,
 }
 
 /// What a sync's changed files held for this lane.
 #[derive(Debug, Default)]
 pub(crate) struct ClassHeadChanges {
     changes: BTreeMap<String, Change>,
+    /// The `extends` and `implements` edges into the changed files' TS/JS
+    /// declarations before the change, by source node: each target and its
+    /// type. They went with the old nodes, and a dependent's walk climbed
+    /// them.
+    old_incoming: BTreeMap<String, BTreeSet<(String, TypeKey)>>,
 }
 
 impl ClassHeadChanges {
-    /// `path` changed (its old row still in the store) to `new` (its
-    /// language, text and nodes), or left the index (`None`).
+    /// `path` changed (its old row, nodes and edges still in the store, its
+    /// old nodes `old_nodes`) to `new` (its language, text and nodes), or
+    /// left the index (`None`).
     pub(crate) fn note(
         &mut self,
         store: &Store,
         path: &str,
+        old_nodes: &[Node],
         new: Option<(Language, &SourceText, &[Node])>,
     ) -> Result<()> {
         let new_row = new.and_then(|(language, source, nodes)| row_of(language, source, nodes));
@@ -176,10 +215,92 @@ impl ClassHeadChanges {
         if old_row.is_none() && new_row.is_none() {
             return Ok(());
         }
-        self.changes
-            .insert(path.to_string(), Change { old_row, new_row });
+        // A removed file's types are seeds already: they went.
+        let old_supertypes = match (&old_row, &new_row) {
+            (Some(old_row), Some(_)) => es_supertype_targets(store, old_row, old_nodes)?,
+            _ => BTreeMap::new(),
+        };
+        if let Some(old_row) = &old_row {
+            let declarations = es_declarations(old_row, old_nodes);
+            if !declarations.is_empty() {
+                let ids: Vec<String> = declarations.keys().map(|id| (*id).to_string()).collect();
+                for kind in [EdgeKind::Extends, EdgeKind::Implements] {
+                    for edge in store.edges_by_targets_kind(&ids, kind)? {
+                        if let Some(key) = declarations.get(edge.target.as_str()) {
+                            self.old_incoming
+                                .entry(edge.source)
+                                .or_default()
+                                .insert((edge.target, key.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        self.changes.insert(
+            path.to_string(),
+            Change {
+                old_row,
+                new_row,
+                old_supertypes,
+            },
+        );
         Ok(())
     }
+}
+
+/// Whether `node` is a declaration a row's entry records (a class, struct,
+/// union or interface).
+fn is_owner_kind(node: &Node) -> bool {
+    matches!(
+        node.kind,
+        NodeKind::Class | NodeKind::Struct | NodeKind::Union | NodeKind::Interface
+    )
+}
+
+/// The TS/JS types `row` declares, among `nodes`: each type's declarations
+/// by node id.
+fn es_declarations<'n>(row: &HeadsRow, nodes: &'n [Node]) -> HashMap<&'n str, TypeKey> {
+    let types: BTreeSet<TypeKey> = row
+        .entries
+        .iter()
+        .filter(|entry| is_es_language(entry.language))
+        .map(entry_key)
+        .collect();
+    if types.is_empty() {
+        return HashMap::new();
+    }
+    nodes
+        .iter()
+        .filter(|node| is_es_language(node.language) && is_owner_kind(node))
+        .filter_map(|node| {
+            let key = (node.language.as_str(), node.name.clone());
+            types.contains(&key).then_some((node.id.as_str(), key))
+        })
+        .collect()
+}
+
+/// The nodes each TS/JS type of `row` reaches through its declarations'
+/// `extends` and `implements` edges in the store, the declarations being
+/// among `nodes`.
+fn es_supertype_targets(
+    store: &Store,
+    row: &HeadsRow,
+    nodes: &[Node],
+) -> Result<BTreeMap<TypeKey, BTreeSet<String>>> {
+    let declarations = es_declarations(row, nodes);
+    let mut out: BTreeMap<TypeKey, BTreeSet<String>> = BTreeMap::new();
+    if declarations.is_empty() {
+        return Ok(out);
+    }
+    let ids: Vec<String> = declarations.keys().map(|id| (*id).to_string()).collect();
+    for kind in [EdgeKind::Extends, EdgeKind::Implements] {
+        for edge in store.edges_by_sources_kind(&ids, kind)? {
+            if let Some(key) = declarations.get(edge.source.as_str()) {
+                out.entry(key.clone()).or_default().insert(edge.target);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// What a sync's class-head lane calls for.
@@ -198,9 +319,64 @@ pub(crate) struct ClassHeadRefresh {
     rows: BTreeMap<String, Option<HeadsRow>>,
     /// Whether every row was rebuilt, so the prefix is cleared first.
     rebuilt: bool,
+    /// The seeds so far: the changed files' and the moved dependents'.
+    seeded: BTreeSet<TypeKey>,
+    /// The dependents whose supertype edges were compared
+    /// ([`Self::compare_dependents`]).
+    compared: BTreeSet<String>,
+}
+
+/// What a moved dependent's types call for: the names whose edges
+/// re-resolve at their sites, and the references to retry at theirs.
+#[derive(Debug, Default)]
+pub(crate) struct ClassHeadSpread {
+    pub(crate) names: BTreeSet<String>,
+    pub(crate) sites: Vec<FileReferenceSite>,
 }
 
 impl ClassHeadRefresh {
+    /// Compare the TS/JS supertype edges of the files of `dependents` not
+    /// compared yet ([`moved_dependent_supertypes`]), and spread what the
+    /// moved types call for. `None` when every one was compared already, or
+    /// the rows were rebuilt (every file a walk reads re-resolves whole
+    /// then). A sync calls it after every lane that sends a file whole,
+    /// again for the files its spread sent whole, until it returns `None`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn compare_dependents(
+        &mut self,
+        store: &Store,
+        changes: &ClassHeadChanges,
+        dependents: &BTreeSet<String>,
+        reindexed: &std::collections::HashSet<String>,
+        removed: &BTreeSet<String>,
+        resolver: &ReferenceResolver,
+        refs_of: &dyn Fn(&str) -> Result<Option<Vec<UnresolvedRef>>>,
+    ) -> Result<Option<ClassHeadSpread>> {
+        if self.rebuilt {
+            return Ok(None);
+        }
+        let fresh: BTreeSet<String> = dependents.difference(&self.compared).cloned().collect();
+        if fresh.is_empty() {
+            return Ok(None);
+        }
+        self.compared.extend(fresh.iter().cloned());
+        let moved =
+            moved_dependent_supertypes(store, changes, &fresh, &self.seeded, resolver, refs_of)?;
+        if moved.is_empty() {
+            return Ok(Some(ClassHeadSpread::default()));
+        }
+        let seeds: BTreeSet<TypeKey> = moved.keys().cloned().collect();
+        self.seeded.extend(seeds.iter().cloned());
+        let unchanged = |path: &str| !reindexed.contains(path) && !removed.contains(path);
+        Ok(Some(spread(store, changes, &seeds, &moved, &unchanged)?))
+    }
+
+    /// Whether every file of `dependents` had its supertype edges compared,
+    /// or none needed it (the rows were rebuilt).
+    pub(crate) fn compared_every(&self, dependents: &BTreeSet<String>) -> bool {
+        self.rebuilt || dependents.is_subset(&self.compared)
+    }
+
     /// Write the rows. Called after the sync's resolution is persisted.
     pub(crate) fn write_rows(&self, store: &Store) -> Result<()> {
         if self.rebuilt {
@@ -326,10 +502,195 @@ fn member_owner_name(qualified_name: &str) -> &str {
         .unwrap_or_default()
 }
 
+/// The TS/JS types of the changed files whose heads read as before but whose
+/// `extends` or `implements` references now lead elsewhere, `resolver`
+/// asked over the store the sync has written (an import that names another
+/// module now, or one removed), each with the types its edges led to before
+/// and lead to now: a typed call climbs the edges, not the names (upstream
+/// #2726). A type whose heads changed is a seed already.
+fn moved_supertypes(
+    store: &Store,
+    changes: &ClassHeadChanges,
+    seeds: &BTreeSet<TypeKey>,
+    resolver: &ReferenceResolver,
+) -> Result<BTreeMap<TypeKey, BTreeSet<TypeKey>>> {
+    let mut moved: BTreeMap<TypeKey, BTreeSet<TypeKey>> = BTreeMap::new();
+    let mut context = None;
+    for (path, change) in &changes.changes {
+        let (Some(old_row), Some(new_row)) = (&change.old_row, &change.new_row) else {
+            continue;
+        };
+        let old = heads_by_type(Some(old_row));
+        let new = heads_by_type(Some(new_row));
+        let kept: BTreeSet<TypeKey> = new_row
+            .entries
+            .iter()
+            .filter(|entry| is_es_language(entry.language))
+            .map(entry_key)
+            .filter(|key| !seeds.contains(key) && old.get(key) == new.get(key))
+            .collect();
+        if kept.is_empty() {
+            continue;
+        }
+        let nodes = store.nodes_by_file_path(path)?;
+        let declarations = es_declarations(new_row, &nodes);
+        let mut now: BTreeMap<TypeKey, BTreeSet<String>> = BTreeMap::new();
+        if !declarations.is_empty() {
+            let context = context.get_or_insert_with(|| resolver.store_context(store));
+            for reference in store.unresolved_refs_by_files(std::slice::from_ref(path))? {
+                if !matches!(
+                    reference.reference_kind,
+                    EdgeKind::Extends | EdgeKind::Implements
+                ) {
+                    continue;
+                }
+                if let Some(key) = declarations.get(reference.from_node_id.as_str()) {
+                    now.entry(key.clone())
+                        .or_default()
+                        .extend(resolver.targets_of(&reference, &*context));
+                }
+            }
+        }
+        for key in kept {
+            let before = change.old_supertypes.get(&key);
+            let after = now.get(&key);
+            if (before.is_none_or(BTreeSet::is_empty) && after.is_none_or(BTreeSet::is_empty))
+                || before == after
+            {
+                continue;
+            }
+            let mut led_to = BTreeSet::new();
+            for id in before.into_iter().chain(after).flatten() {
+                if let Some(node) = store.node_by_id(id)? {
+                    led_to.insert((node.language.as_str(), node.name));
+                }
+            }
+            moved.insert(key, led_to);
+        }
+    }
+    Ok(moved)
+}
+
+/// The TS/JS types of `dependents` (unchanged files the sync re-resolves
+/// whole, among them every importer of a barrel whose re-exports moved, or
+/// of a file that now answers its import) whose `extends` or `implements`
+/// references, `resolver` asked over the
+/// store the sync has written, lead to other nodes than their edges did,
+/// each with the types its edges led to and lead to: a middle type whose
+/// import names a barrel that now forwards another module's `Shape` moves
+/// a typed call that climbs it (upstream #2726), though no head changed.
+/// `refs_of` gives a dependent's references, `None` for one gone or
+/// unreadable. A type already a seed is left to its seed.
+fn moved_dependent_supertypes(
+    store: &Store,
+    changes: &ClassHeadChanges,
+    dependents: &BTreeSet<String>,
+    seeds: &BTreeSet<TypeKey>,
+    resolver: &ReferenceResolver,
+    refs_of: &dyn Fn(&str) -> Result<Option<Vec<UnresolvedRef>>>,
+) -> Result<BTreeMap<TypeKey, BTreeSet<TypeKey>>> {
+    let mut moved: BTreeMap<TypeKey, BTreeSet<TypeKey>> = BTreeMap::new();
+    let mut context = None;
+    for path in dependents {
+        if changes.changes.contains_key(path) {
+            continue;
+        }
+        let Some(row) = read_row(store, path)? else {
+            continue;
+        };
+        if !row
+            .entries
+            .iter()
+            .any(|entry| is_es_language(entry.language))
+        {
+            continue;
+        }
+        let nodes = store.nodes_by_file_path(path)?;
+        let declarations = es_declarations(&row, &nodes);
+        if declarations.is_empty() {
+            continue;
+        }
+        // Before: the edges the declarations hold, and those into a changed
+        // file's declarations, gone with its old nodes.
+        let mut before: BTreeMap<TypeKey, BTreeMap<String, Option<TypeKey>>> = BTreeMap::new();
+        let ids: Vec<String> = declarations.keys().map(|id| (*id).to_string()).collect();
+        for kind in [EdgeKind::Extends, EdgeKind::Implements] {
+            for edge in store.edges_by_sources_kind(&ids, kind)? {
+                if let Some(key) = declarations.get(edge.source.as_str()) {
+                    before
+                        .entry(key.clone())
+                        .or_default()
+                        .insert(edge.target, None);
+                }
+            }
+        }
+        for (id, key) in &declarations {
+            for (target, typed) in changes.old_incoming.get(*id).into_iter().flatten() {
+                before
+                    .entry(key.clone())
+                    .or_default()
+                    .insert(target.clone(), Some(typed.clone()));
+            }
+        }
+        let Some(refs) = refs_of(path)? else {
+            continue;
+        };
+        let mut after: BTreeMap<TypeKey, BTreeSet<String>> = BTreeMap::new();
+        for reference in &refs {
+            if !matches!(
+                reference.reference_kind,
+                EdgeKind::Extends | EdgeKind::Implements
+            ) {
+                continue;
+            }
+            if let Some(key) = declarations.get(reference.from_node_id.as_str()) {
+                let context = context.get_or_insert_with(|| resolver.store_context(store));
+                after
+                    .entry(key.clone())
+                    .or_default()
+                    .extend(resolver.targets_of(reference, &*context));
+            }
+        }
+        let keys: BTreeSet<&TypeKey> = before.keys().chain(after.keys()).collect();
+        for key in keys {
+            if seeds.contains(key) {
+                continue;
+            }
+            let led = before.get(key);
+            let leads = after.get(key);
+            let led_ids: BTreeSet<&String> = led.into_iter().flat_map(BTreeMap::keys).collect();
+            let lead_ids: BTreeSet<&String> = leads.into_iter().flatten().collect();
+            if led_ids == lead_ids {
+                continue;
+            }
+            let led_to = moved.entry(key.clone()).or_default();
+            for (id, typed) in led.into_iter().flatten() {
+                match typed {
+                    Some(typed) => {
+                        led_to.insert(typed.clone());
+                    }
+                    None => {
+                        if let Some(node) = store.node_by_id(id)? {
+                            led_to.insert((node.language.as_str(), node.name));
+                        }
+                    }
+                }
+            }
+            for id in leads.into_iter().flatten() {
+                if let Some(node) = store.node_by_id(id)? {
+                    led_to.insert((node.language.as_str(), node.name));
+                }
+            }
+        }
+    }
+    Ok(moved)
+}
+
 /// Read what this lane calls for, after every changed file is re-extracted
 /// (the store holds the new nodes; the rows are still the old ones). With
 /// `bootstrap`, every row is rebuilt from disk instead and every file a walk
 /// reads re-resolves.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn class_head_refresh(
     store: &Store,
     project_root: &Path,
@@ -338,6 +699,7 @@ pub(crate) fn class_head_refresh(
     reindexed: &std::collections::HashSet<String>,
     removed: &BTreeSet<String>,
     bootstrap: bool,
+    resolver: &ReferenceResolver,
 ) -> Result<ClassHeadRefresh> {
     let mut refresh = ClassHeadRefresh::default();
     let unchanged = |path: &str| !reindexed.contains(path) && !removed.contains(path);
@@ -366,10 +728,32 @@ pub(crate) fn class_head_refresh(
     for (path, change) in &changes.changes {
         refresh.rows.insert(path.clone(), change.new_row.clone());
     }
-    let seeds = seeds(changes);
+    let mut seeds = seeds(changes);
+    let moved = moved_supertypes(store, changes, &seeds, resolver)?;
+    seeds.extend(moved.keys().cloned());
+    refresh.seeded.clone_from(&seeds);
     if seeds.is_empty() {
         return Ok(refresh);
     }
+    let ClassHeadSpread { names, sites } = spread(store, changes, &seeds, &moved, &unchanged)?;
+    refresh.names = names;
+    refresh.sites = sites;
+    Ok(refresh)
+}
+
+/// What the `seeds` call for (`moved`: the types a moved type's edges led
+/// to and lead to): the names of the methods a walk through one can reach,
+/// and the references written through a receiver below one, or parked under
+/// a TS/JS target's method name, to retry at their sites in the files
+/// `unchanged` holds.
+fn spread(
+    store: &Store,
+    changes: &ClassHeadChanges,
+    seeds: &BTreeSet<TypeKey>,
+    moved: &BTreeMap<TypeKey, BTreeSet<TypeKey>>,
+    unchanged: &dyn Fn(&str) -> bool,
+) -> Result<ClassHeadSpread> {
+    let mut refresh = ClassHeadSpread::default();
     let stored: Vec<(String, HeadsRow)> = store
         .project_metadata_with_prefix(ROW_KEY_PREFIX)?
         .into_iter()
@@ -401,13 +785,23 @@ pub(crate) fn class_head_refresh(
     let (up_after, down_after) = links(after_rows());
     let mut receivers: BTreeSet<TypeKey> = BTreeSet::new();
     let mut targets: BTreeSet<TypeKey> = BTreeSet::new();
-    for seed in &seeds {
+    for seed in seeds {
         receivers.insert(seed.clone());
         for down in [&down_before, &down_after] {
             receivers.extend(reached(down, seed, WALK_LEVELS - 1));
         }
         for up in [&up_before, &up_after] {
             targets.extend(reached(up, seed, WALK_LEVELS));
+        }
+    }
+    // A moved type's supertypes are the types its edges led to and lead to,
+    // whatever its heads write (an `implements` no row holds), and theirs.
+    for led_to in moved.values() {
+        for target in led_to {
+            targets.insert(target.clone());
+            for up in [&up_before, &up_after] {
+                targets.extend(reached(up, target, WALK_LEVELS - 1));
+            }
         }
     }
     // The methods of the targets, in the files declaring one now (the store
@@ -427,6 +821,9 @@ pub(crate) fn class_head_refresh(
             })
             .map(|(path, _)| path)
             .collect();
+    // The TS/JS ones among them, which a typed call reaches through its
+    // type's own supertypes as well.
+    let mut es_names: BTreeSet<String> = BTreeSet::new();
     for path in declaring {
         for node in store.nodes_by_file_path(path)? {
             if node.kind == NodeKind::Method
@@ -435,8 +832,22 @@ pub(crate) fn class_head_refresh(
                     member_owner_name(&node.qualified_name).to_string(),
                 ))
             {
+                if is_es_language(node.language) {
+                    es_names.insert(node.name.clone());
+                }
                 refresh.names.insert(node.name);
             }
+        }
+    }
+    // A TS/JS call on a value whose type is declared below a seed (`s.area()`
+    // on an interface over one that now extends `Shape`) reaches a target's
+    // method through that declaration's own supertypes (upstream #2726).
+    // Parked under the method's name, whatever its receiver, it is retried at
+    // its site, however many calls share the name.
+    let es_names: Vec<String> = es_names.into_iter().collect();
+    for call in store.unresolved_calls_by_tails(&es_names, None)? {
+        if call.reference_name.contains('.') && unchanged(&call.site.file_path) {
+            refresh.sites.push(call.site);
         }
     }
     // A call written through a receiver waits for its method's name, which
@@ -543,6 +954,7 @@ mod tests {
                         entry(Language::Python, "New", &[]),
                     ],
                 }),
+                old_supertypes: BTreeMap::new(),
             },
         );
         let names: Vec<String> = seeds(&changes).into_iter().map(|(_, name)| name).collect();

@@ -512,9 +512,12 @@ fn collect_watch_tree(root: &Path, policy: &WatchPolicy) -> (Vec<PathBuf>, bool)
                 // what keeps us out of node_modules/.venv/__pycache__/.git/etc.
                 // An ignored `config/` or `layout/` is still watched, not below
                 // it, for a Shopify theme marker, which counts wherever it is
-                // (W4-LIQ-01).
+                // (W4-LIQ-01), and a nested linked worktree for its `.git`,
+                // whose going brings it back.
                 Some(relative) if !policy.should_watch_dir(&relative) => {
-                    if policy.watches_for_theme_markers(&relative) {
+                    if policy.watches_for_theme_markers(&relative)
+                        || policy.watches_for_git_pointer(&relative)
+                    {
                         dirs.push(path);
                     }
                     continue;
@@ -554,7 +557,8 @@ struct TreeWalk {
 /// directory created in it afterwards has an event of its own and one created
 /// earlier is listed (upstream's `watchTree(dir, markExisting)` before #2025).
 /// An ignored `config/` or `layout/` is read for its files, which may mark a
-/// Shopify theme (W4-LIQ-01), and nothing below it. Symlinks are only noted,
+/// Shopify theme (W4-LIQ-01), and nothing below it; a nested linked worktree
+/// is registered for its `.git` and nothing below it. Symlinks are only noted,
 /// as there. Once it has taken one file past `limit`, the walk takes no more
 /// and only lists the remaining directories. A directory that cannot be read
 /// is skipped.
@@ -591,7 +595,9 @@ fn collect_arrived_tree(
                 }
                 match policy.normalize_relative(&path) {
                     Some(relative) if !policy.should_watch_dir(&relative) => {
-                        if policy.watches_for_theme_markers(&relative) {
+                        if policy.watches_for_theme_markers(&relative)
+                            || policy.watches_for_git_pointer(&relative)
+                        {
                             stack.push((path, false));
                         }
                     }
@@ -839,7 +845,8 @@ fn register_new_dirs_with(
 /// per-directory backends, ignoring a failure as [`register_new_dirs`] does; a
 /// no-op on the recursive ones. `dir` is a directory the walk of an arriving
 /// tree is about to read ([`collect_arrived_tree`]), or a new ignored one
-/// watched for a Shopify theme marker (W4-LIQ-01).
+/// watched for a Shopify theme marker (W4-LIQ-01) or a new nested linked
+/// worktree watched for its `.git`.
 fn register_dir_alone(watcher: &SharedWatcher, dir: &Path) {
     if watch_registration(platform_watch_backend()) == WatchRegistration::SingleRootRecursive {
         return;
@@ -2396,7 +2403,50 @@ fn event_loop(ctx: EventLoopCtx) {
                     }
                 }
 
-                for (path, relative, is_control) in normalized {
+                // A `.git` below the root that came, went or changed as a
+                // file may make the directory holding it a linked worktree,
+                // pruned whole, or no longer one (upstream #848, #945), though
+                // none of its files changed: the `.git` goes to the sync,
+                // which reclassifies the directory's files. A `.git`
+                // directory created or changed in place, an embedded clone at
+                // work, moves nothing.
+                let git_pointers = normalized
+                    .iter()
+                    .filter(|(path, _, is_control)| {
+                        !is_control && !(creates_or_modifies && path.is_dir())
+                    })
+                    .filter_map(|(_, relative, _)| {
+                        let dir = runtime_scope.policy.git_pointer_dir(relative)?;
+                        Some((relative.clone(), dir))
+                    })
+                    .collect::<BTreeMap<_, _>>();
+                // A `project.godot` that came or went moves the `addons/`
+                // beside it in or out of scope (OD-B17), and such a `.git` its
+                // directory: the folder is met as if it had an event of its
+                // own, so a folder back in scope is watched again, and walked
+                // when the watcher does not know it; the sync handed the
+                // `project.godot` or the `.git` reclassifies its files. Met
+                // with none of the batch's removal hint, mount, unmount or
+                // metadata change: the folder is there or not whatever
+                // removed the file, and what came to the file came to it
+                // alone.
+                let moved_folders = normalized
+                    .iter()
+                    .filter(|(_, _, is_control)| !is_control)
+                    .filter_map(|(_, relative, _)| {
+                        runtime_scope.policy.godot_addons_beside(relative)
+                    })
+                    .chain(git_pointers.values().cloned())
+                    .filter(|folder| normalized.iter().all(|(_, relative, _)| relative != folder))
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .map(|folder| (project_root.join(&folder), folder, false, true))
+                    .collect::<Vec<_>>();
+                for (path, relative, is_control, moved_folder) in normalized
+                    .into_iter()
+                    .map(|(path, relative, is_control)| (path, relative, is_control, false))
+                    .chain(moved_folders)
+                {
                     if is_control || !runtime_scope.enabled {
                         continue;
                     }
@@ -2417,7 +2467,7 @@ fn event_loop(ctx: EventLoopCtx) {
                     // backend drops events, only a full scan finds the change.
                     // The directory stays known, so below it is watched again
                     // when still there, and is a removed directory when gone.
-                    if unmount && known_dirs.contains(&relative) {
+                    if unmount && !moved_folder && known_dirs.contains(&relative) {
                         full_sync_pending = true;
                         begin_lost_event_recovery(
                             &degraded,
@@ -2432,7 +2482,7 @@ fn event_loop(ctx: EventLoopCtx) {
                     // A file system mounted at a watched directory brings the
                     // files it holds without an event each, and covers what
                     // was there: only a full scan finds either change.
-                    if mount && known_dirs.contains(&relative) {
+                    if mount && !moved_folder && known_dirs.contains(&relative) {
                         full_sync_pending = true;
                         begin_lost_event_recovery(
                             &degraded,
@@ -2441,7 +2491,11 @@ fn event_loop(ctx: EventLoopCtx) {
                             &format!("a file system was mounted at {}", escape_name(&relative)),
                         );
                     }
-                    let removal = effective_removal(removal, &relative, &known_dirs, path.is_dir());
+                    let removal = if moved_folder {
+                        RemovalHint::None
+                    } else {
+                        effective_removal(removal, &relative, &known_dirs, path.is_dir())
+                    };
                     if classify_removed_directory(removal, &relative, &mut known_dirs) {
                         if runtime_scope.policy.should_watch_dir(&relative) {
                             full_sync_pending = true;
@@ -2467,6 +2521,7 @@ fn event_loop(ctx: EventLoopCtx) {
                     // for a removed directory, only the full scan finds what
                     // changed. No event was lost, so this is no recovery.
                     if metadata
+                        && !moved_folder
                         && known_dirs.contains(&relative)
                         && runtime_scope.policy.should_watch_dir(&relative)
                     {
@@ -2499,6 +2554,18 @@ fn event_loop(ctx: EventLoopCtx) {
                                 queue_path(&mut pending, marker, now, &mut scheduled);
                             }
                         }
+                    }
+                    // A new nested linked worktree is watched for its `.git`
+                    // alone, whose going brings the worktree back into scope.
+                    if path.is_dir()
+                        && !runtime_scope.policy.should_watch_dir(&relative)
+                        && runtime_scope.policy.watches_for_git_pointer(&relative)
+                        && !known_dirs.contains(&relative)
+                        && !fs::symlink_metadata(&path)
+                            .is_ok_and(|meta| meta.file_type().is_symlink())
+                    {
+                        register_dir_alone(&watcher, &path);
+                        known_dirs.insert(relative.clone());
                     }
                     if path.is_dir() && runtime_scope.policy.should_watch_dir(&relative) {
                         // A new link is the scan's to follow (above); a new real
@@ -2621,7 +2688,8 @@ fn event_loop(ctx: EventLoopCtx) {
                         &control_paths,
                         &relative,
                         path.is_dir(),
-                    ) {
+                    ) || git_pointers.contains_key(&relative)
+                    {
                         queue_with_aliases(
                             &mut pending,
                             &link_state,
@@ -6002,6 +6070,294 @@ mod tests {
                 .iter()
                 .any(|paths| paths.iter().any(|p| p == "config/settings_data.json")),
             "JSON that marks no theme is not handed on: {synced:?}"
+        );
+    }
+
+    /// Upstream #848: a linked worktree nested in the project is no part of
+    /// it, so the watcher watches nothing below it and an edit there reaches
+    /// no sync, while one beside it does.
+    #[test]
+    fn an_edit_in_a_nested_linked_worktree_reaches_no_sync() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-nested-worktree");
+        fs::create_dir_all(dir.path().join("wt/src")).unwrap();
+        fs::write(
+            dir.path().join("wt/.git"),
+            format!("gitdir: {}/.git/worktrees/wt\n", dir.path().display()),
+        )
+        .unwrap();
+        fs::write(dir.path().join("wt/src/a.ts"), "export const a = 1;\n").unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(dir.path().join("src/a.ts"), "export const a = 1;\n").unwrap();
+        let (watcher, synced) = pointer_watcher(dir.path());
+
+        std::thread::sleep(Duration::from_millis(150));
+        fs::write(dir.path().join("wt/src/a.ts"), "export const a = 2;\n").unwrap();
+        fs::write(dir.path().join("wt/src/b.ts"), "export const b = 2;\n").unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        fs::write(dir.path().join("src/a.ts"), "export const a = 2;\n").unwrap();
+        let mut seen = false;
+        for _ in 0..60 {
+            if synced
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|paths| paths.iter().any(|p| p == "src/a.ts"))
+            {
+                seen = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        watcher.stop();
+        let synced = synced.lock().unwrap().clone();
+        assert!(
+            seen,
+            "the edit beside the worktree reaches a sync: {synced:?}"
+        );
+        assert!(
+            !synced
+                .iter()
+                .any(|paths| paths.iter().any(|p| p.starts_with("wt/"))),
+            "no edit in the worktree reaches a sync: {synced:?}"
+        );
+    }
+
+    /// Starts a watcher on `root` whose sync records the paths it is handed,
+    /// with a wait for a path to reach one. It has handled its setup's events
+    /// ([`fence_setup_events`]), with what it recorded until then cleared:
+    /// FSEvents can report a file the setup wrote after the start.
+    fn pointer_watcher(root: &Path) -> (ProjectWatcher, Arc<Mutex<Vec<Vec<String>>>>) {
+        let (completed, on_sync_complete) = sync_completions();
+        let synced = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let recorder = Arc::clone(&synced);
+        let sync_fn: SyncFn = Arc::new(move |paths| {
+            recorder.lock().unwrap().push(paths.clone());
+            Ok(SyncOutcome {
+                files_checked: paths.len(),
+                ..Default::default()
+            })
+        });
+        let watcher = ProjectWatcher::start(
+            root,
+            WatchOptions {
+                debounce: Duration::from_millis(50),
+                sync_fn: Some(sync_fn),
+                on_sync_complete: Some(on_sync_complete),
+                ..WatchOptions::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        fence_setup_events(root, &completed);
+        synced.lock().unwrap().clear();
+        (watcher, synced)
+    }
+
+    /// Whether `file` reaches a sync `synced` records within three seconds.
+    fn pointer_reaches_sync(synced: &Mutex<Vec<Vec<String>>>, file: &str) -> bool {
+        for _ in 0..60 {
+            if synced
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|paths| paths.iter().any(|p| p == file))
+            {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    /// Upstream #848: when only the `.git` pointer of a nested linked
+    /// worktree goes, the folder is no worktree any more, though none of its
+    /// files changed: the pointer reaches the sync, which reclassifies the
+    /// folder's files, the watcher walks the folder's directories, and a file
+    /// written there later reaches a sync.
+    #[test]
+    fn a_nested_worktree_whose_pointer_goes_is_watched_again() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-worktree-pointer-goes");
+        fs::create_dir_all(dir.path().join("wt/src")).unwrap();
+        fs::write(
+            dir.path().join("wt/.git"),
+            format!("gitdir: {}/.git/worktrees/wt\n", dir.path().display()),
+        )
+        .unwrap();
+        fs::write(dir.path().join("wt/src/only.ts"), "export const o = 1;\n").unwrap();
+        fs::write(dir.path().join("main.ts"), "export const m = 1;\n").unwrap();
+        let (watcher, synced) = pointer_watcher(dir.path());
+
+        std::thread::sleep(Duration::from_millis(150));
+        fs::remove_file(dir.path().join("wt/.git")).unwrap();
+        let pointer_seen = pointer_reaches_sync(&synced, "wt/.git");
+        let walked = pointer_reaches_sync(&synced, "wt/src/only.ts");
+        std::thread::sleep(Duration::from_millis(150));
+        fs::write(dir.path().join("wt/src/later.ts"), "export const l = 1;\n").unwrap();
+        let later_seen = pointer_reaches_sync(&synced, "wt/src/later.ts");
+        watcher.stop();
+        let synced = synced.lock().unwrap().clone();
+        assert!(
+            pointer_seen,
+            "the removed pointer reaches a sync: {synced:?}"
+        );
+        assert!(walked, "the folder's files reach a sync: {synced:?}");
+        assert!(
+            later_seen,
+            "a file written there later reaches a sync: {synced:?}"
+        );
+    }
+
+    /// Upstream #848: a `.git` pointer naming a worktree written into a
+    /// watched folder makes it a linked worktree, though none of its files
+    /// changed: the pointer reaches the sync, which drops the folder's files,
+    /// and an edit there afterwards reaches none.
+    #[test]
+    fn a_pointer_written_into_a_watched_folder_reaches_a_sync() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-worktree-pointer-arrives");
+        fs::create_dir_all(dir.path().join("wt/src")).unwrap();
+        fs::write(dir.path().join("wt/src/a.ts"), "export const a = 1;\n").unwrap();
+        fs::write(dir.path().join("main.ts"), "export const m = 1;\n").unwrap();
+        let (watcher, synced) = pointer_watcher(dir.path());
+
+        std::thread::sleep(Duration::from_millis(150));
+        fs::write(
+            dir.path().join("wt/.git"),
+            format!("gitdir: {}/.git/worktrees/wt\n", dir.path().display()),
+        )
+        .unwrap();
+        let pointer_seen = pointer_reaches_sync(&synced, "wt/.git");
+        std::thread::sleep(Duration::from_millis(150));
+        fs::write(dir.path().join("wt/src/a.ts"), "export const a = 2;\n").unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        fs::write(dir.path().join("main.ts"), "export const m = 2;\n").unwrap();
+        let beside_seen = pointer_reaches_sync(&synced, "main.ts");
+        watcher.stop();
+        let synced = synced.lock().unwrap().clone();
+        assert!(
+            pointer_seen,
+            "the written pointer reaches a sync: {synced:?}"
+        );
+        assert!(beside_seen, "an edit beside it reaches a sync: {synced:?}");
+        assert!(
+            !synced
+                .iter()
+                .any(|paths| paths.iter().any(|p| p == "wt/src/a.ts")),
+            "no edit in the worktree reaches a sync: {synced:?}"
+        );
+    }
+
+    /// Upstream #848: a nested linked worktree that arrives whole, its
+    /// pointer in place, by itself or inside a folder that arrives, is
+    /// watched for its `.git` alone, so the pointer's going later reaches a
+    /// sync and the worktree's files with it; a `.git` directory made in a
+    /// watched folder, an embedded clone, hands nothing on.
+    #[test]
+    fn a_nested_worktree_that_arrives_whole_is_watched_for_its_pointer() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-worktree-arrives-whole");
+        let staging = dir.path().join(".codegraph-staging");
+        for worktree in ["wt", "group/inner"] {
+            fs::create_dir_all(staging.join(worktree).join("src")).unwrap();
+            fs::write(
+                staging.join(worktree).join(".git"),
+                format!(
+                    "gitdir: {}/.git/worktrees/{}\n",
+                    dir.path().display(),
+                    worktree.rsplit('/').next().unwrap()
+                ),
+            )
+            .unwrap();
+            fs::write(
+                staging.join(worktree).join("src/only.ts"),
+                "export const o = 1;\n",
+            )
+            .unwrap();
+        }
+        fs::create_dir_all(dir.path().join("vendored")).unwrap();
+        fs::write(dir.path().join("vendored/lib.ts"), "export const v = 1;\n").unwrap();
+        fs::write(dir.path().join("main.ts"), "export const m = 1;\n").unwrap();
+        let (watcher, synced) = pointer_watcher(dir.path());
+
+        std::thread::sleep(Duration::from_millis(150));
+        fs::rename(staging.join("wt"), dir.path().join("wt")).unwrap();
+        fs::rename(staging.join("group"), dir.path().join("group")).unwrap();
+        fs::create_dir_all(dir.path().join("vendored/.git/objects")).unwrap();
+        fs::write(dir.path().join("main.ts"), "export const m = 2;\n").unwrap();
+        let arrival_handled = pointer_reaches_sync(&synced, "main.ts");
+        std::thread::sleep(Duration::from_millis(150));
+        fs::remove_file(dir.path().join("wt/.git")).unwrap();
+        fs::remove_file(dir.path().join("group/inner/.git")).unwrap();
+        let seen = [
+            "wt/.git",
+            "wt/src/only.ts",
+            "group/inner/.git",
+            "group/inner/src/only.ts",
+        ]
+        .map(|file| (file, pointer_reaches_sync(&synced, file)));
+        watcher.stop();
+        let synced = synced.lock().unwrap().clone();
+        assert!(
+            arrival_handled,
+            "the edit beside it reaches a sync: {synced:?}"
+        );
+        for (file, reached) in seen {
+            assert!(reached, "{file} reaches a sync: {synced:?}");
+        }
+        assert!(
+            !synced
+                .iter()
+                .any(|paths| paths.iter().any(|p| p.starts_with("vendored/"))),
+            "an embedded clone's `.git` hands nothing on: {synced:?}"
+        );
+    }
+
+    /// OD-B17: the default `addons` is skipped only beside a `project.godot`,
+    /// so once a Godot project's `project.godot` goes, the `addons/` beside
+    /// it is first-party code: the watcher walks it, hands its files to the
+    /// sync and watches it, so a file written there later reaches a sync.
+    #[test]
+    fn addons_is_watched_once_its_project_godot_goes() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-godot-addons");
+        fs::write(dir.path().join("project.godot"), "config_version=5\n").unwrap();
+        fs::create_dir_all(dir.path().join("addons/tool")).unwrap();
+        fs::write(
+            dir.path().join("addons/tool/plugin.ts"),
+            "export const p = 1;\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("main.ts"), "export const m = 1;\n").unwrap();
+
+        let (watcher, synced) = pointer_watcher(dir.path());
+        fs::write(
+            dir.path().join("addons/tool/vendored.ts"),
+            "export const v = 1;\n",
+        )
+        .unwrap();
+        fs::remove_file(dir.path().join("project.godot")).unwrap();
+        let removal_seen = pointer_reaches_sync(&synced, "project.godot");
+        let walked = pointer_reaches_sync(&synced, "addons/tool/plugin.ts");
+        std::thread::sleep(Duration::from_millis(150));
+        fs::write(
+            dir.path().join("addons/tool/later.ts"),
+            "export const l = 1;\n",
+        )
+        .unwrap();
+        let later_seen = pointer_reaches_sync(&synced, "addons/tool/later.ts");
+        watcher.stop();
+        let synced = synced.lock().unwrap().clone();
+        assert!(
+            removal_seen,
+            "the removed project.godot reaches a sync: {synced:?}"
+        );
+        assert!(walked, "the folder's files reach a sync: {synced:?}");
+        assert!(
+            later_seen,
+            "a file written there later reaches a sync: {synced:?}"
         );
     }
 
@@ -9616,6 +9972,111 @@ mod tests {
             incremental,
             vec![vec!["src/sub/c.ts".to_string()]],
             "the file's permission change syncs that file alone"
+        );
+    }
+
+    /// A `.git` file's metadata change is a file's: the folder holding it is
+    /// met as if it had an event of its own, but that is no metadata change
+    /// of the folder, so the `.git` goes to a path-scoped sync and no full
+    /// sync runs.
+    #[test]
+    fn a_git_pointer_metadata_change_runs_no_full_sync() {
+        use notify::event::MetadataKind;
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-git-pointer-metadata");
+        fs::create_dir_all(dir.path().join("lib/src")).unwrap();
+        fs::write(dir.path().join("lib/src/a.ts"), "export const a = 1;\n").unwrap();
+        fs::write(dir.path().join("lib/.git"), "gitdir: ../.git/modules/lib\n").unwrap();
+        let root = w729_root(dir.path());
+        let (watcher, log) = logging_watcher(
+            dir.path(),
+            WatchOptions {
+                debounce: Duration::from_millis(50),
+                ..WatchOptions::default()
+            },
+            || Ok(()),
+        );
+        for (shape, kind) in [
+            ("a `.git` file's metadata change", MetadataKind::Any),
+            (
+                "a `.git` file's permission change",
+                MetadataKind::Permissions,
+            ),
+            ("a `.git` file's owner change", MetadataKind::Ownership),
+        ] {
+            watcher.ingest_notify_event_for_tests(Ok(Event::new(EventKind::Modify(
+                ModifyKind::Metadata(kind),
+            ))
+            .add_path(root.join("lib/.git"))));
+            watcher.flush_for_tests();
+            assert!(
+                log.full.recv_timeout(Duration::from_millis(300)).is_err(),
+                "{shape} runs no full sync"
+            );
+        }
+        watcher.stop();
+        let incremental = log.incremental.lock().unwrap().clone();
+        assert!(
+            incremental
+                .iter()
+                .any(|paths| paths.iter().any(|p| p == "lib/.git")),
+            "the `.git` reaches a path-scoped sync: {incremental:?}"
+        );
+    }
+
+    /// A mount or an unmount reported at a `.git` file, a file bind-mounted
+    /// in place or taken away, changes that file alone: the folder holding it
+    /// is met as if it had an event of its own, but no file system came to
+    /// or went from the folder, so no full sync runs.
+    #[test]
+    fn a_mount_or_unmount_at_a_git_pointer_runs_no_full_sync() {
+        use notify::event::CreateKind;
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-git-pointer-mount");
+        fs::create_dir_all(dir.path().join("lib/src")).unwrap();
+        fs::write(dir.path().join("lib/src/a.ts"), "export const a = 1;\n").unwrap();
+        fs::write(dir.path().join("lib/.git"), "gitdir: ../.git/modules/lib\n").unwrap();
+        let root = w729_root(dir.path());
+        let (watcher, log) = logging_watcher(
+            dir.path(),
+            WatchOptions {
+                debounce: Duration::from_millis(50),
+                ..WatchOptions::default()
+            },
+            || Ok(()),
+        );
+        for (shape, event) in [
+            (
+                "an inotify unmount at a `.git` file",
+                unmount_event(root.join("lib/.git")),
+            ),
+            (
+                "an FSEvents unmount at a `.git` file",
+                Event::new(EventKind::Remove(RemoveKind::Other))
+                    .add_path(root.join("lib/.git"))
+                    .set_info("mount"),
+            ),
+            (
+                "a mount at a `.git` file",
+                Event::new(EventKind::Create(CreateKind::Other))
+                    .add_path(root.join("lib/.git"))
+                    .set_info("mount"),
+            ),
+        ] {
+            watcher.ingest_notify_event_for_tests(Ok(event));
+            watcher.flush_for_tests();
+            assert!(
+                log.full.recv_timeout(Duration::from_millis(300)).is_err(),
+                "{shape} runs no full sync"
+            );
+        }
+        watcher.stop();
+        let incremental = log.incremental.lock().unwrap().clone();
+        assert!(
+            incremental
+                .iter()
+                .any(|paths| paths.iter().any(|p| p == "lib/.git")),
+            "the `.git` reaches a path-scoped sync: {incremental:?}"
         );
     }
 

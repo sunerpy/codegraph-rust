@@ -48,7 +48,7 @@ pub fn is_member_class_kind(kind: NodeKind) -> bool {
 
 /// Words that can stand where a declaration's type does without being one
 /// (upstream `MEMBER_TYPE_NON_TYPES`).
-const MEMBER_TYPE_NON_TYPES: [&str; 46] = [
+const MEMBER_TYPE_NON_TYPES: [&str; 48] = [
     "return",
     "new",
     "case",
@@ -95,6 +95,10 @@ const MEMBER_TYPE_NON_TYPES: [&str; 46] = [
     "virtual",
     "delegate",
     "event",
+    // Java's `sealed interface Shape permits Circle, Square` and `void run()
+    // throws Failure {` (upstream `3a93f57a`).
+    "permits",
+    "throws",
 ];
 
 /// A Java / C# type's optional type arguments (one level of nesting) and
@@ -482,6 +486,10 @@ pub fn member_type_in_lines(
     name: &str,
     language: Language,
 ) -> Option<String> {
+    // Both patterns write the name: lines without it match neither.
+    if !lines.iter().any(|(text, _)| text.contains(name)) {
+        return None;
+    }
     let r = regex::escape(name);
     let pattern = if matches!(language, Language::Kotlin | Language::Swift) {
         Regex::new(&format!(
@@ -615,29 +623,77 @@ fn type_parameter_bound_in(
     if !uppercase {
         return TypeParameterBound::NotParameter;
     }
+    let heads: Vec<String> = decls
+        .iter()
+        .map(|decl| head_before_brace(decl, 6, context))
+        .collect();
+    bound_in_heads(type_name, &heads, context)
+}
+
+/// [`type_parameter_bound_in`] over the declarations' heads.
+fn bound_in_heads(
+    type_name: &str,
+    heads: &[String],
+    context: &dyn ResolutionContext,
+) -> TypeParameterBound {
+    // Each pattern below writes the name and, past whitespace (`\s` is
+    // Unicode's White_Space, as `trim_start` reads it), `extends` or `:`
+    // (a bound; a `where` clause's after a `where`) or `,` or `>` (a
+    // declaration): one compiles only where a head could match it, and one
+    // that no head could match matches none. Each compiles for any such name.
+    let writes = |head: &str, next: &dyn Fn(&str) -> bool| {
+        crate::name_matcher::occurrences(head, type_name)
+            .any(|at| next(head[at + type_name.len()..].trim_start()))
+    };
+    let may_bound = |head: &str| {
+        writes(head, &|rest| {
+            rest.starts_with("extends") || rest.starts_with(':')
+        })
+    };
+    let may_where =
+        |head: &str| head.contains("where") && writes(head, &|rest| rest.starts_with(':'));
+    let may_declare = |head: &str| writes(head, &|rest| rest.starts_with([',', '>']));
+    let wanted = |may: &dyn Fn(&str) -> bool| heads.iter().any(|head| may(head));
     let t = regex::escape(type_name);
     let variance = r"(?:in\s+|out\s+|reified\s+)?";
-    let (Ok(bound), Ok(where_bound), Ok(declared)) = (
-        Regex::new(&format!(
-            r"[<,]\s*{variance}{t}\s*(?:extends|:)\s*([A-Z][A-Za-z0-9_.]*)"
-        )),
-        Regex::new(&format!(r"(?-u:\b)where\s+{t}\s*:\s*([A-Z][A-Za-z0-9_.]*)")),
-        Regex::new(&format!(r"[<,]\s*{variance}{t}\s*[,>]")),
+    let compile = |needed: bool, pattern: String| {
+        if needed {
+            context.compiled_regex(&pattern).map(Some)
+        } else {
+            Some(None)
+        }
+    };
+    let (Some(bound), Some(where_bound), Some(declared)) = (
+        compile(
+            wanted(&may_bound),
+            format!(r"[<,]\s*{variance}{t}\s*(?:extends|:)\s*([A-Z][A-Za-z0-9_.]*)"),
+        ),
+        compile(
+            wanted(&may_where),
+            format!(r"(?-u:\b)where\s+{t}\s*:\s*([A-Z][A-Za-z0-9_.]*)"),
+        ),
+        compile(
+            wanted(&may_declare),
+            format!(r"[<,]\s*{variance}{t}\s*[,>]"),
+        ),
     ) else {
         return TypeParameterBound::NotParameter;
     };
     let mut is_declared = false;
-    for decl in decls {
-        let head = head_before_brace(decl, 6, context);
+    for head in heads {
         let found = bound
-            .captures(&head)
-            .or_else(|| where_bound.captures(&head))
+            .as_ref()
+            .and_then(|bound| bound.captures(head))
+            .or_else(|| where_bound.as_ref().and_then(|bound| bound.captures(head)))
             .map(|caps| caps[1].to_string());
         if let Some(found) = found {
             let last = found.rsplit('.').next().unwrap_or(&found).to_string();
             return TypeParameterBound::Bound(last);
         }
-        if declared.is_match(&head) {
+        if declared
+            .as_ref()
+            .is_some_and(|declared| declared.is_match(head))
+        {
             is_declared = true;
         }
     }
@@ -843,6 +899,171 @@ mod tests {
             type_parameters: Vec::new(),
             return_type: None,
             updated_at: 0,
+        }
+    }
+
+    /// One Java file's source, for the type-parameter heads, and the
+    /// patterns compiled through it.
+    struct OneSource(&'static str, std::cell::RefCell<Vec<String>>);
+
+    impl ResolutionContext for OneSource {
+        fn compiled_regex(&self, pattern: &str) -> Option<Regex> {
+            self.1.borrow_mut().push(pattern.to_string());
+            Regex::new(pattern).ok()
+        }
+        fn get_nodes_in_file(&self, _file_path: &str) -> Vec<Node> {
+            Vec::new()
+        }
+        fn get_nodes_by_name(&self, _name: &str) -> Vec<Node> {
+            Vec::new()
+        }
+        fn get_nodes_by_qualified_name(&self, _qualified_name: &str) -> Vec<Node> {
+            Vec::new()
+        }
+        fn get_nodes_by_kind(&self, _kind: NodeKind) -> Vec<Node> {
+            Vec::new()
+        }
+        fn file_exists(&self, _file_path: &str) -> bool {
+            true
+        }
+        fn read_file(&self, _file_path: &str) -> Option<String> {
+            Some(self.0.to_string())
+        }
+        fn get_project_root(&self) -> &str {
+            "/proj"
+        }
+        fn get_all_files(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn get_nodes_by_lower_name(&self, _lower_name: &str) -> Vec<Node> {
+            Vec::new()
+        }
+        fn get_node_by_id(&self, _id: &str) -> Option<Node> {
+            None
+        }
+        fn get_import_mappings(
+            &self,
+            _file_path: &str,
+            _language: Language,
+        ) -> Vec<crate::types::ImportMapping> {
+            Vec::new()
+        }
+    }
+
+    /// A type parameter's bound is read from the heads of the declarations
+    /// around a call, and a name no head writes is no type parameter.
+    #[test]
+    fn a_type_parameter_bound_is_read_from_the_heads_that_name_it() {
+        let context = OneSource(
+            "class Box<T extends Number> {\n  <U> void put(U u, T t) {\n    t.intValue();\n  }\n}\n",
+            Default::default(),
+        );
+        let mut class = test_node("Box");
+        class.file_path = "Box.java".to_string();
+        class.language = Language::Java;
+        class.end_line = 5;
+        let mut method = class.clone();
+        method.kind = NodeKind::Method;
+        method.name = "put".to_string();
+        method.start_line = 2;
+        method.end_line = 4;
+        let decls = [Arc::new(class), Arc::new(method)];
+        let bound = |name: &str| type_parameter_bound_in(name, &decls, &context);
+        assert_eq!(bound("T"), TypeParameterBound::Bound("Number".to_string()));
+        assert_eq!(bound("U"), TypeParameterBound::Unbounded);
+        assert_eq!(bound("Number"), TypeParameterBound::NotParameter);
+        assert_eq!(bound("Missing"), TypeParameterBound::NotParameter);
+        assert_eq!(bound("lower"), TypeParameterBound::NotParameter);
+        assert_eq!(
+            type_parameter_bound_in("T", &[], &context),
+            TypeParameterBound::NotParameter
+        );
+    }
+
+    /// A head that writes the name only as a type argument
+    /// (`new TypeAdapter<Number>()`) compiles the declaration's pattern alone.
+    #[test]
+    fn a_type_parameter_bound_compiles_only_what_a_head_could_match() {
+        let context = OneSource("", Default::default());
+        let heads = ["new TypeAdapter<Number>() ".to_string()];
+        assert_eq!(
+            bound_in_heads("Number", &heads, &context),
+            TypeParameterBound::Unbounded
+        );
+        assert_eq!(
+            *context.1.borrow(),
+            [r"[<,]\s*(?:in\s+|out\s+|reified\s+)?Number\s*[,>]"]
+        );
+        context.1.borrow_mut().clear();
+        assert_eq!(
+            bound_in_heads("Missing", &heads, &context),
+            TypeParameterBound::NotParameter
+        );
+        assert!(context.1.borrow().is_empty());
+    }
+
+    /// [`bound_in_heads`] answers as compiling all three patterns and trying
+    /// each on every head does, whichever of them its checks skip.
+    #[test]
+    fn a_type_parameter_bound_skips_only_patterns_no_head_could_match() {
+        fn every_pattern(type_name: &str, heads: &[String]) -> TypeParameterBound {
+            let t = regex::escape(type_name);
+            let variance = r"(?:in\s+|out\s+|reified\s+)?";
+            let bound = Regex::new(&format!(
+                r"[<,]\s*{variance}{t}\s*(?:extends|:)\s*([A-Z][A-Za-z0-9_.]*)"
+            ))
+            .unwrap();
+            let where_bound =
+                Regex::new(&format!(r"(?-u:\b)where\s+{t}\s*:\s*([A-Z][A-Za-z0-9_.]*)")).unwrap();
+            let declared = Regex::new(&format!(r"[<,]\s*{variance}{t}\s*[,>]")).unwrap();
+            let mut is_declared = false;
+            for head in heads {
+                let found = bound
+                    .captures(head)
+                    .or_else(|| where_bound.captures(head))
+                    .map(|caps| caps[1].to_string());
+                if let Some(found) = found {
+                    let last = found.rsplit('.').next().unwrap_or(&found).to_string();
+                    return TypeParameterBound::Bound(last);
+                }
+                is_declared |= declared.is_match(head);
+            }
+            if is_declared {
+                TypeParameterBound::Unbounded
+            } else {
+                TypeParameterBound::NotParameter
+            }
+        }
+        let heads = [
+            "class Box<T extends Number> ",
+            "class Box<T>",
+            "class Pair<K, V>",
+            "class Pair<out K\u{3000}, in V\u{a0}>",
+            "fun <T : Comparable<T>> max(a: T, b: T): T ",
+            "class Repo<T> where T\u{2003}: Entity, T : Named",
+            "public static <TT extends Map.Entry> TT first(TT a) ",
+            "new TypeAdapter<Number>() ",
+            "class Wrapper<T,U extends T>",
+            "interface I<reified T:Base>",
+            "class Plain extends Base",
+            "void put(T t, U u)",
+            "",
+        ]
+        .map(str::to_string);
+        let context = OneSource("", Default::default());
+        for name in [
+            "T", "U", "K", "V", "TT", "Number", "Base", "Entity", "Missing",
+        ] {
+            for take in 0..=heads.len() {
+                for skip in 0..heads.len() {
+                    let around: Vec<String> = heads.iter().skip(skip).take(take).cloned().collect();
+                    assert_eq!(
+                        bound_in_heads(name, &around, &context),
+                        every_pattern(name, &around),
+                        "{name} over {around:?}"
+                    );
+                }
+            }
         }
     }
 

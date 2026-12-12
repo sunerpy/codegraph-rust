@@ -2233,6 +2233,31 @@ impl ReferenceResolver {
         resolved
     }
 
+    /// The nodes the stored `reference` would link to over `context` now:
+    /// the target [`Self::resolve_one`] finds and any other its resolution
+    /// names, none when it stays unresolved. Records no deferred intent: a
+    /// sync asks it what a changed file's reference will mean, to compare
+    /// with the edges the reference held before the change.
+    pub fn targets_of(
+        &self,
+        reference: &UnresolvedRef,
+        context: &dyn ResolutionContext,
+    ) -> Vec<String> {
+        let (resolved, _) = self.resolve_one_pure(&to_ref_view(reference), context);
+        resolved.map_or_else(Vec::new, |resolved| {
+            let mut targets = vec![resolved.target_node_id];
+            if let Some(shape) = resolved.edge {
+                targets.extend(
+                    shape
+                        .also_targets
+                        .into_iter()
+                        .map(|also| also.target_node_id),
+                );
+            }
+            targets
+        })
+    }
+
     /// Read-only twin of [`Self::resolve_one`] for the parallel resolve path.
     ///
     /// Identical resolution logic, but instead of pushing to the resolver's
@@ -2246,6 +2271,13 @@ impl ReferenceResolver {
         reference: &RefView,
         context: &dyn ResolutionContext,
     ) -> (Option<ResolvedRef>, Option<DeferredIntent>) {
+        // Code that is no test resolves as if the project's manual mocks
+        // were not indexed (upstream #2790 `resolveOne`): every strategy
+        // below reads the graph through the view. A view answers `None`
+        // itself, so this recurses once at most.
+        if let Some(view) = context.mockless_view(&reference.file_path) {
+            return self.resolve_one_pure(reference, view);
+        }
         // A PHP function called from the global namespace (`\helper()`) is
         // `helper` (upstream #2103's form). KEEP-RUST: the extractor keeps
         // the `\` in the name, upstream's records the name without it.
@@ -2254,6 +2286,9 @@ impl ReferenceResolver {
         }
         let (resolved, deferred) = self.resolve_one_pure_inner(reference, context);
         let resolved = self.gate_target_kind(resolved, reference, context);
+        // A Java record's implicit accessor is no name-only answer from
+        // outside the record (upstream `3a93f57a`).
+        let resolved = crate::java_records::gate_record_accessor(resolved, reference, context);
         // A Swift type reference never lands on an `extension X {}` node, nor
         // on a nested type it cannot name bare (upstream #2107).
         let resolved =
@@ -3711,7 +3746,8 @@ impl ReferenceResolver {
         // 0..N-1 here is byte-identical to a fresh per-chunk store rebuild — but
         // without that rebuild's per-chunk query storm. Holds only Implements/
         // Extends, so it stays small (inheritance edges, not Calls/References).
-        let mut base_adjacency: HashMap<String, Vec<(String, EdgeKind)>> = HashMap::new();
+        let mut base_adjacency: HashMap<String, Vec<crate::snapshot_context::AdjacentEdge>> =
+            HashMap::new();
 
         let mut aggregate = ResolutionResult {
             stats: ResolutionStats {
@@ -3811,7 +3847,7 @@ impl ReferenceResolver {
                         base_adjacency
                             .entry(edge.source.clone())
                             .or_default()
-                            .push((edge.target.clone(), edge.kind));
+                            .push(crate::snapshot_context::AdjacentEdge::of(edge));
                     }
                 }
                 timings.create_edges += started.elapsed();
@@ -3889,7 +3925,7 @@ impl ReferenceResolver {
         &self,
         store: &Store,
         node_snapshot: &mut Option<SnapshotResolutionContext>,
-        base_adjacency: &mut HashMap<String, Vec<(String, EdgeKind)>>,
+        base_adjacency: &mut HashMap<String, Vec<crate::snapshot_context::AdjacentEdge>>,
         timings: &mut ResolutionTimings,
     ) -> anyhow::Result<SnapshotResolutionContext> {
         let started = Instant::now();

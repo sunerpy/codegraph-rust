@@ -1091,6 +1091,330 @@ fn a_shopify_theme_marker_declines() {
     );
 }
 
+/// OD-B17: the default `ignore_dirs` skips `addons` only beside a
+/// `project.godot`, so a `project.godot` among git's candidates declines:
+/// its coming or going moves the unchanged files of the `addons/` beside it
+/// in or out of scope, which git never reports. An edit of the file once
+/// committed stays a candidate that declines; other edits stay fast.
+#[test]
+fn a_godot_project_file_declines() {
+    let _hooks = hooks_guard();
+    if !git_available() {
+        return;
+    }
+    let repo = Repo::new("godot");
+    repo.write("src/app.ts", "export const app = 1;\n");
+    repo.write("addons/helper.ts", "export const helper = 1;\n");
+    repo.commit("init");
+    repo.sync();
+    assert!(repo.assert_fast("no Godot project").is_empty());
+
+    repo.write("src/app.ts", "export const app = 2;\n");
+    assert_eq!(
+        repo.assert_fast("an edit beside no project.godot").modified,
+        paths(&["src/app.ts"])
+    );
+    repo.commit("edit");
+    repo.sync();
+
+    repo.write("project.godot", "config_version=5\n");
+    assert_eq!(
+        repo.assert_declines("an added project.godot").removed,
+        paths(&["addons/helper.ts"])
+    );
+    repo.commit("make it a Godot project");
+    repo.sync();
+    assert!(repo.assert_fast("the project file, committed").is_empty());
+
+    fs::remove_file(repo.root.join("project.godot")).unwrap();
+    assert_eq!(
+        repo.assert_declines("a removed project.godot").added,
+        paths(&["addons/helper.ts"])
+    );
+}
+
+/// Writes into the folder `dir` the `.git` file `git worktree add` leaves in
+/// a linked worktree, naming one of this repository's worktrees. Git never
+/// lists a path named `.git`, so this is no candidate.
+fn write_worktree_pointer(repo: &Repo, dir: &str) {
+    let name = dir.rsplit('/').next().unwrap();
+    repo.write(
+        &format!("{dir}/.git"),
+        &format!("gitdir: {}/.git/worktrees/{name}\n", git_path(&repo.top)),
+    );
+}
+
+/// A committed project whose folder `dir` holds a tracked source, beside
+/// `src/a.ts`.
+fn with_a_tracked_folder(tag: &str, dir: &str) -> Repo {
+    let repo = Repo::new(tag);
+    repo.write("src/a.ts", "export const a = 1;\n");
+    repo.write(&format!("{dir}/src/w.ts"), "export const w = 1;\n");
+    repo.commit("init");
+    repo
+}
+
+/// The answer must be the full inventory's, `expected` of `kind`, with the
+/// fast path declined: git lists no candidate for the change.
+fn assert_declines_with(repo: &Repo, kind: &str, expected: &[&str], context: &str) {
+    let (pending, source) = repo.pending();
+    let reported = match kind {
+        "added" => pending.added.clone(),
+        "removed" => pending.removed.clone(),
+        _ => unreachable!("a kind of change: {kind}"),
+    };
+    assert_eq!(reported, paths(expected), "{context}: {kind}");
+    assert_eq!(pending, repo.full(), "{context}: the inventory agrees");
+    assert_eq!(source, PendingSource::FullInventory, "{context}: declined");
+}
+
+/// A `.git` file naming a linked worktree, written into a folder whose files
+/// the repository tracks: the scan leaves the folder out from then on, so its
+/// files read as removed, though git lists no candidate there (no path named
+/// `.git`, and the files are unchanged). The fast path declines; a full sync
+/// drops the files, and the fast path answers again with the pointer in
+/// place. At the root and deeper.
+#[test]
+fn a_worktree_pointer_written_into_a_tracked_folder_reads_its_files_as_removed() {
+    let _hooks = hooks_guard();
+    if !git_available() {
+        skip("git is not installed");
+        return;
+    }
+    for dir in ["wt", "packages/tools/wt"] {
+        let repo = with_a_tracked_folder(&format!("pointer-in-{}", dir.replace('/', "-")), dir);
+        repo.sync();
+        assert!(
+            repo.assert_fast(&format!("{dir}/ is no worktree"))
+                .is_empty()
+        );
+
+        write_worktree_pointer(&repo, dir);
+        let context = format!("a worktree pointer written into {dir}/");
+        assert_declines_with(&repo, "removed", &[&format!("{dir}/src/w.ts")], &context);
+        assert_sync_matches_a_fresh_index(&repo, &context);
+        assert!(repo.assert_fast(&format!("{context}, synced")).is_empty());
+    }
+}
+
+/// The other way: a tracked folder the scan left out as a linked worktree
+/// loses its `.git` pointer, or has it rewritten to name a submodule's git
+/// directory, which is no worktree. Its files come back into scope unchanged,
+/// again with no candidate. The fast path declines until a full sync.
+#[test]
+fn a_worktree_pointer_taken_from_a_tracked_folder_reads_its_files_as_added() {
+    let _hooks = hooks_guard();
+    if !git_available() {
+        skip("git is not installed");
+        return;
+    }
+    for undo in ["removed", "rewritten"] {
+        let repo = with_a_tracked_folder(&format!("pointer-{undo}"), "wt");
+        write_worktree_pointer(&repo, "wt");
+        repo.sync();
+        assert!(
+            repo.assert_fast("a tracked folder the scan leaves out")
+                .is_empty()
+        );
+
+        let pointer = repo.root.join("wt/.git");
+        match undo {
+            "removed" => fs::remove_file(&pointer).unwrap(),
+            _ => fs::write(&pointer, "gitdir: ../.git/modules/wt\n").unwrap(),
+        }
+        let context = format!("the worktree pointer {undo}");
+        assert_declines_with(&repo, "added", &["wt/src/w.ts"], &context);
+        assert_sync_matches_a_fresh_index(&repo, &context);
+        assert!(repo.assert_fast(&format!("{context}, synced")).is_empty());
+    }
+}
+
+/// A linked worktree nested in the project, removed whole: nothing it held
+/// comes back into scope, so once git stops listing the worktree the fast
+/// path answers again, before any sync.
+#[test]
+fn a_nested_worktree_removed_whole_keeps_the_fast_path() {
+    let _hooks = hooks_guard();
+    let Some(repo) = indexed("nested-worktree-removed") else {
+        skip("git is not installed");
+        return;
+    };
+    let nested = repo.root.join("wt");
+    repo.git(&["worktree", "add", "-q", "-b", "nested", &git_path(&nested)]);
+    repo.sync();
+    assert!(
+        repo.assert_declines("git lists the nested worktree")
+            .is_empty()
+    );
+
+    repo.git(&["worktree", "remove", "--force", &git_path(&nested)]);
+    assert!(!nested.exists(), "the nested worktree is gone");
+    assert!(repo.assert_fast("the nested worktree removed").is_empty());
+}
+
+/// A tracked folder made a linked worktree, with its new `.git` pointer
+/// handed to an incremental sync, as the watcher does: the sync drops the
+/// folder's files, while only a full sync records the folder the scan now
+/// leaves out, so the record names the pointer alone, among its paths.
+fn with_a_pointer_an_incremental_sync_took_in(tag: &str, dir: &str) -> Repo {
+    let repo = with_a_tracked_folder(tag, dir);
+    repo.sync();
+    write_worktree_pointer(&repo, dir);
+    let pointer = format!("{dir}/.git");
+    repo.sync_paths(&[&pointer]);
+    assert_eq!(
+        repo.record().expect("a git record")["worktrees"],
+        serde_json::json!([]),
+        "{tag}: an incremental sync records no folder the scan leaves out"
+    );
+    assert!(
+        repo.dirty().contains(&pointer),
+        "{tag}: the record names the pointer"
+    );
+    let (pending, _) = repo.pending();
+    assert!(pending.is_empty(), "{tag}: the folder's files are dropped");
+    assert_eq!(pending, repo.full(), "{tag}: the inventory agrees");
+    repo
+}
+
+/// That pointer, then taken away or rewritten to name a submodule's git
+/// directory while no watcher runs: the folder's files come back unchanged,
+/// and the record names neither the folder nor them, only the pointer, which
+/// git never lists. A nested `.git` among the candidates declines. At the
+/// root and deeper.
+#[test]
+fn a_worktree_pointer_an_incremental_sync_took_in_then_taken_away_reads_its_files_as_added() {
+    let _hooks = hooks_guard();
+    if !git_available() {
+        skip("git is not installed");
+        return;
+    }
+    for dir in ["wt", "packages/tools/wt"] {
+        for undo in ["removed", "rewritten"] {
+            let tag = format!("pointer-synced-{undo}-{}", dir.replace('/', "-"));
+            let repo = with_a_pointer_an_incremental_sync_took_in(&tag, dir);
+            let pointer = repo.root.join(dir).join(".git");
+            match undo {
+                "removed" => fs::remove_file(&pointer).unwrap(),
+                _ => fs::write(&pointer, "gitdir: ../.git/modules/wt\n").unwrap(),
+            }
+            let context = format!("{tag}: the worktree pointer {undo}");
+            assert_declines_with(&repo, "added", &[&format!("{dir}/src/w.ts")], &context);
+            assert_sync_matches_a_fresh_index(&repo, &context);
+            assert!(repo.assert_fast(&format!("{context}, synced")).is_empty());
+        }
+    }
+}
+
+/// The record keeps the pointer among its paths until the next full sync, so
+/// the fast path declines until then, though nothing is pending; that sync
+/// records the folder instead, and the fast path answers again with the
+/// pointer in place, its removal then declining through the recorded folder.
+#[test]
+fn a_worktree_pointer_an_incremental_sync_took_in_declines_until_a_full_sync() {
+    let _hooks = hooks_guard();
+    if !git_available() {
+        skip("git is not installed");
+        return;
+    }
+    let repo = with_a_pointer_an_incremental_sync_took_in("pointer-synced-kept", "wt");
+    assert!(
+        repo.assert_declines("the record names the pointer")
+            .is_empty()
+    );
+
+    repo.sync();
+    assert_eq!(
+        repo.record().expect("a git record")["worktrees"],
+        serde_json::json!(["wt"]),
+        "a full sync records the folder"
+    );
+    assert!(
+        !repo.dirty().contains("wt/.git"),
+        "a full sync drops the pointer from the record's paths"
+    );
+    assert!(repo.assert_fast("after a full sync").is_empty());
+
+    fs::remove_file(repo.root.join("wt/.git")).unwrap();
+    assert_declines_with(
+        &repo,
+        "added",
+        &["wt/src/w.ts"],
+        "the pointer removed after a full sync",
+    );
+}
+
+/// A project that is itself a linked worktree holds its own `.git` pointer
+/// at the root, which makes no folder of the project one: handed to an
+/// incremental sync, it keeps the fast path.
+#[test]
+fn a_linked_worktree_projects_own_pointer_keeps_the_fast_path() {
+    let _hooks = hooks_guard();
+    if !git_available() {
+        skip("git is not installed");
+        return;
+    }
+    let main = Repo::new("own-pointer");
+    main.write("src/a.ts", "export const a = 1;\n");
+    main.commit("init");
+    let path = main.top.with_extension("linked");
+    main.git(&["worktree", "add", "-q", "-b", "linked", &git_path(&path)]);
+    let top = path.canonicalize().unwrap();
+    let linked = Repo {
+        root: top.clone(),
+        top,
+    };
+    assert!(
+        linked.root.join(".git").is_file(),
+        "the project's own pointer"
+    );
+    linked.sync();
+    assert!(linked.assert_fast("a linked worktree project").is_empty());
+
+    linked.sync_paths(&[".git"]);
+    assert!(
+        linked.dirty().contains(".git"),
+        "the record names the project's own pointer"
+    );
+    assert!(
+        linked
+            .assert_fast("its own pointer among the record's paths")
+            .is_empty()
+    );
+}
+
+/// A record an older codegraph wrote (version 3) names no folder its scan
+/// left out as a linked worktree, so it cannot tell one losing its pointer:
+/// status takes the full inventory, and the next full sync writes a record
+/// the fast path takes. A version 3 record that carries the list proves
+/// nothing either.
+#[test]
+fn a_record_from_before_worktree_folders_were_recorded_declines_until_a_full_sync() {
+    let _hooks = hooks_guard();
+    for carries_the_list in [false, true] {
+        let Some(repo) = indexed(&format!("record-v3-{carries_the_list}")) else {
+            skip("git is not installed");
+            return;
+        };
+        let mut record = raw_record(&repo.root).expect("a record");
+        let fields = record.as_object_mut().unwrap();
+        fields.insert("v".to_string(), serde_json::json!(3));
+        fields.remove("worktrees");
+        if carries_the_list {
+            fields.insert("worktrees".to_string(), serde_json::json!([]));
+        }
+        write_raw_record(&repo.root, &record);
+
+        let context = format!("a version 3 record, carrying the list: {carries_the_list}");
+        assert!(repo.assert_declines(&context).is_empty());
+        repo.sync();
+        assert!(
+            repo.assert_fast(&format!("{context}, after a full sync"))
+                .is_empty()
+        );
+    }
+}
+
 /// W4-LIQ-01: a Shopify theme marker counts though git ignores it, so git
 /// hiding one (an ignored marker, or an ignored `config/` beside a theme's
 /// JSON folders) declines: `git status` never reports its coming or going,

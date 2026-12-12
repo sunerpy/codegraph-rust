@@ -16,7 +16,7 @@
     "kind": "extends",
     "line": 2,
     "metadata": {
-      "confidence": 0.4,
+      "confidence": 0.9,
       "resolvedBy": "exact-match"
     },
     "provenance": null,

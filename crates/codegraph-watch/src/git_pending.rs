@@ -18,7 +18,11 @@
 //! leaving the full inventory to answer, whenever git might not see a change:
 //!
 //! - there is no record, or its scope fingerprint differs from now;
-//! - the index was built through symlinks, or the repository has submodules;
+//! - the index was built through symlinks, or the repository has submodules.
+//!   A symlink in the project that leads to a linked worktree counts too,
+//!   though the scan leaves it out as it leaves the worktree, without walking
+//!   it: the record lists it among those folders, and a link on the way to
+//!   one declines;
 //! - git is missing, slow (10 s, until it exits and its output ends), loud
 //!   (64 MiB), or has no HEAD;
 //! - git writes anything on stderr while it walks the work tree (`git status`,
@@ -46,13 +50,20 @@
 //!   ignored marker, or an ignored `config/` or `layout/` beside a theme's
 //!   JSON folders), or a theme the index records whose markers are all gone:
 //!   a marker's coming or going makes the theme's unchanged JSON templates
-//!   source or not (W4-LIQ-01).
+//!   source or not (W4-LIQ-01);
+//! - a folder's `.git` pointer came or went, making it a linked worktree the
+//!   scan leaves out or one no more: a folder on the way to an indexed file
+//!   is now one, one the record's scan left out is still there and is no
+//!   longer one, or a `.git` below the root is among the candidates. Git
+//!   never lists a path named `.git`, so the folder's unchanged files have no
+//!   candidate; an incremental sync handed the `.git` keeps or drops them but
+//!   records no folder, so its path stays in the record until a full sync.
 //!
-//! One change gets past it. A file that became unreadable with its size and
-//! modification time unchanged is a candidate only when git lists its mode
-//! change, which git misses under `core.trustctime=false` and can miss within
-//! the second of the change time it recorded for the file. The next sync
-//! still records it.
+//! One change is known to get past it. A file that became unreadable with
+//! its size and modification time unchanged is a candidate only when git
+//! lists its mode change, which git misses under `core.trustctime=false` and
+//! can miss within the second of the change time it recorded for the file.
+//! The next sync still records it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -68,7 +79,7 @@ use codegraph_core::node_id::hash_content;
 use codegraph_core::project_path::is_stored_form;
 use codegraph_core::source_file::{CONFIG_READ_LIMIT, read_regular_file_nofollow};
 use codegraph_extract::ExtractOptions;
-use codegraph_extract::engine::{Membership, scan_membership, scan_project};
+use codegraph_extract::engine::{Membership, scan_membership, scan_project_with_stats};
 use codegraph_store::{CURRENT_EXTRACTION_VERSION, Store};
 use serde::{Deserialize, Serialize};
 
@@ -81,9 +92,10 @@ use crate::sync::{
 pub const GIT_PENDING_KEY: &str = "git_pending_state";
 
 /// 2 adds the sparse checkout and the hidden entries, 3 the stored rows the
-/// recorded commit does not hold to `dirty`; a record of another version, or
-/// one missing a field, proves nothing.
-const RECORD_VERSION: u32 = 3;
+/// recorded commit does not hold to `dirty`, 4 the folders the scan left out
+/// as linked worktrees; a record of another version, or one missing a field,
+/// proves nothing.
+const RECORD_VERSION: u32 = 4;
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 const GIT_MAX_STDOUT: u64 = 64 * 1024 * 1024;
 /// How much of git's stderr is kept for the log; the rest is read and dropped,
@@ -114,6 +126,11 @@ struct Record {
     /// (git 2.36 and later drop the skip-worktree bit of a file they find in
     /// the work tree), so the record proves nothing about it.
     hidden: bool,
+    /// The folders the record's scan left out as linked worktrees nested in
+    /// the project
+    /// ([`codegraph_extract::engine::ScanProjectResult::linked_worktrees`]),
+    /// sorted.
+    worktrees: Vec<String>,
 }
 
 /// A stable identity of everything that decides scan membership. A record
@@ -575,6 +592,149 @@ fn index_flags(root: &Path, repo: &Repo) -> Option<IndexFlags> {
     Some(flags)
 }
 
+/// Whether a candidate is a `project.godot` while the default `ignore_dirs`
+/// reads `addons` by it: its coming or going moves the unchanged files of
+/// the `addons/` beside it in or out of scope (OD-B17).
+fn moves_godot_addons(options: &ExtractOptions, candidates: &BTreeSet<String>) -> bool {
+    codegraph_core::config::is_default_ignore_dirs(&options.ignore_dirs)
+        && candidates
+            .iter()
+            .any(|path| path.rsplit('/').next() == Some(codegraph_core::config::GODOT_PROJECT_FILE))
+}
+
+/// Whether a candidate is a `.git` below the root. Git never lists one, so
+/// it comes from the record: an incremental sync was handed it, and may have
+/// moved the files of the folder holding it out of or into scope, while only
+/// a full sync records the folder the scan leaves out as a linked worktree.
+/// The pointer's later change then has no other candidate. The record keeps
+/// the path until the next full sync, which records the folder.
+fn moves_a_nested_worktree_pointer(candidates: &BTreeSet<String>) -> bool {
+    candidates.iter().any(|path| path.ends_with("/.git"))
+}
+
+/// What one entry under the project is, read without following a link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Entry {
+    /// A real directory.
+    Folder,
+    /// Nothing there, or a file: nothing can lie below it.
+    Missing,
+    /// A link, which is not followed.
+    Link,
+}
+
+/// [`Entry`] for `path`; an error other than a missing entry is returned.
+fn entry_at(path: &Path) -> std::io::Result<Entry> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Ok(Entry::Link),
+        Ok(metadata) if metadata.is_dir() => Ok(Entry::Folder),
+        Ok(_) => Ok(Entry::Missing),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(Entry::Missing)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// [`Entry`] for the project-relative folder `dir`, read entry by entry from
+/// the root: the first that is not a real directory answers.
+fn folder_at(root: &Path, dir: &str) -> std::io::Result<Entry> {
+    let mut path = root.to_path_buf();
+    for name in dir.split('/') {
+        path.push(name);
+        match entry_at(&path)? {
+            Entry::Folder => {}
+            other => return Ok(other),
+        }
+    }
+    Ok(Entry::Folder)
+}
+
+/// Whether a `.git` pointer may have come or gone since the record, making a
+/// folder a linked worktree the scan leaves out
+/// ([`codegraph_core::config::is_linked_worktree_dir`]) or one no more. Git
+/// never lists a path named `.git`, and the folder's files may be unchanged
+/// and tracked, so no candidate names them. Read only from the root down
+/// through real directories, never through a link, and only at stored-form
+/// paths, so nothing outside the project is probed:
+///
+/// - a folder the record's scan left out must still be one, or be gone with
+///   all it held; a link on its way, a name that is not in stored form, or
+///   an entry that cannot be read declines;
+/// - no real directory on the way to a stored row may be one now. Below a
+///   link or a missing entry nothing is read: a stored row there is gone or
+///   behind a link, which git or the record names and the fast path then
+///   classifies or declines. An entry that cannot be read declines.
+///
+/// Two `lstat`s a folder: the folder's own and its `.git`'s.
+fn a_worktree_pointer_moved(root: &Path, store: &Store, recorded: &[String]) -> Result<bool> {
+    Ok(a_recorded_worktree_changed(root, recorded)
+        || stored_rows_reach_a_worktree(root, store.file_paths()?))
+}
+
+/// Whether a folder of `recorded` (relative to `root`) is still there and no
+/// longer a linked worktree, has a link on its way, is not in stored form, or
+/// cannot be read. One that is gone, with all it held, changes nothing.
+fn a_recorded_worktree_changed(root: &Path, recorded: &[String]) -> bool {
+    recorded.iter().any(|dir| {
+        !is_stored_form(dir)
+            || match folder_at(root, dir) {
+                Ok(Entry::Missing) => false,
+                Ok(Entry::Folder) => {
+                    !codegraph_core::config::is_linked_worktree_dir(&root.join(dir), dir)
+                }
+                Ok(Entry::Link) | Err(_) => true,
+            }
+    })
+}
+
+/// Whether a real directory on the way to one of the `stored` rows (each
+/// relative to `root`; one not in stored form is skipped) is a linked
+/// worktree, or one of them cannot be read. A folder is read once, after its
+/// parent (a parent sorts before its children), and nothing below a link or
+/// a missing entry is read.
+fn stored_rows_reach_a_worktree(root: &Path, stored: impl IntoIterator<Item = String>) -> bool {
+    let mut folders = BTreeSet::new();
+    for path in stored {
+        if !is_stored_form(&path) {
+            continue;
+        }
+        let mut end = 0;
+        while let Some(at) = path[end..].find('/') {
+            end += at;
+            folders.insert(path[..end].to_string());
+            end += 1;
+        }
+    }
+    let mut unread = BTreeSet::<&str>::new();
+    for dir in &folders {
+        if dir
+            .rsplit_once('/')
+            .is_some_and(|(parent, _)| unread.contains(parent))
+        {
+            unread.insert(dir);
+            continue;
+        }
+        match entry_at(&root.join(dir)) {
+            Ok(Entry::Folder) => {
+                if codegraph_core::config::is_linked_worktree_dir(&root.join(dir), dir) {
+                    return true;
+                }
+            }
+            Ok(Entry::Missing | Entry::Link) => {
+                unread.insert(dir);
+            }
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
 /// The project-relative paths of the files under the project in the commit
 /// [`Repo::read`] found at HEAD, the one a record names. A commit never
 /// changes, so this holds however HEAD and git's index move while a build
@@ -723,9 +883,8 @@ impl GitIndexCapture {
             }
             stored_paths.insert(file.path);
         }
-        let fresh = scan_project(root, options)?
-            .into_iter()
-            .collect::<BTreeSet<_>>();
+        let scan = scan_project_with_stats(root, options)?;
+        let fresh = scan.files.into_iter().collect::<BTreeSet<_>>();
         dirty.extend(fresh.symmetric_difference(&stored_paths).cloned());
         let record = Record {
             v: RECORD_VERSION,
@@ -736,6 +895,7 @@ impl GitIndexCapture {
             submodules: self.submodules,
             sparse: self.sparse,
             hidden: self.hidden,
+            worktrees: scan.linked_worktrees,
         };
         store.set_project_metadata(GIT_PENDING_KEY, &serde_json::to_string(&record)?)?;
         Ok(())
@@ -840,6 +1000,9 @@ pub(crate) fn git_fast_pending(
         .iter()
         .any(|path| codegraph_extract::embedded::shopify::is_shopify_theme_marker(path))
         || crate::shopify_themes::a_recorded_theme_lost_its_marker(store, root)?
+        || moves_godot_addons(options, &candidates)
+        || moves_a_nested_worktree_pointer(&candidates)
+        || a_worktree_pointer_moved(root, store, &record.worktrees)?
     {
         return Ok(None);
     }
@@ -1012,6 +1175,138 @@ pub mod test_hooks {
             hook(root);
         }
         let _ = root;
+    }
+}
+
+#[cfg(test)]
+mod worktree_pointer_tests {
+    use super::*;
+
+    /// A fresh directory for one case, removed on drop.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "cg-worktree-pointer-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        /// A `.git` file in `dir` naming a linked worktree.
+        fn pointer(&self, dir: &str) {
+            fs::create_dir_all(self.0.join(dir)).unwrap();
+            fs::write(
+                self.0.join(dir).join(".git"),
+                "gitdir: /elsewhere/.git/worktrees/wt\n",
+            )
+            .unwrap();
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn rows(paths: &[&str]) -> Vec<String> {
+        paths.iter().map(|path| (*path).to_string()).collect()
+    }
+
+    #[test]
+    fn a_pointer_on_the_way_to_a_stored_row_is_found_at_any_depth() {
+        let root = Scratch::new("found");
+        fs::create_dir_all(root.0.join("src")).unwrap();
+        assert!(!stored_rows_reach_a_worktree(
+            &root.0,
+            rows(&["src/a.ts", "a/b/c/d.ts", "top.ts"])
+        ));
+        root.pointer("a/b");
+        assert!(stored_rows_reach_a_worktree(
+            &root.0,
+            rows(&["src/a.ts", "a/b/c/d.ts", "top.ts"])
+        ));
+    }
+
+    /// A row not in stored form is never probed, and nor is a recorded
+    /// folder, which declines instead.
+    #[test]
+    fn a_name_not_in_stored_form_is_not_probed() {
+        let root = Scratch::new("stored-form");
+        let project = root.0.join("project");
+        fs::create_dir_all(&project).unwrap();
+        root.pointer("outside");
+        assert!(!stored_rows_reach_a_worktree(
+            &project,
+            rows(&["../outside/a.ts"])
+        ));
+        assert!(a_recorded_worktree_changed(
+            &project,
+            &rows(&["../outside"])
+        ));
+    }
+
+    #[test]
+    fn a_recorded_worktree_still_there_or_gone_changes_nothing() {
+        let root = Scratch::new("recorded");
+        root.pointer("wt");
+        assert!(!a_recorded_worktree_changed(
+            &root.0,
+            &rows(&["wt", "gone/wt"])
+        ));
+        fs::remove_file(root.0.join("wt/.git")).unwrap();
+        assert!(a_recorded_worktree_changed(&root.0, &rows(&["wt"])));
+    }
+
+    /// Nothing below a link is read: a pointer behind one is not found, and a
+    /// recorded folder behind one declines.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_on_the_way_is_not_followed() {
+        let root = Scratch::new("link");
+        root.pointer("real/wt");
+        std::os::unix::fs::symlink(root.0.join("real"), root.0.join("link")).unwrap();
+        assert!(!stored_rows_reach_a_worktree(
+            &root.0,
+            rows(&["link/wt/a.ts"])
+        ));
+        assert!(a_recorded_worktree_changed(&root.0, &rows(&["link/wt"])));
+        assert!(!a_recorded_worktree_changed(&root.0, &rows(&["real/wt"])));
+    }
+
+    /// A folder whose entries cannot be read declines, on the way to a stored
+    /// row and to a recorded folder alike.
+    #[cfg(unix)]
+    #[test]
+    fn an_entry_that_cannot_be_read_declines() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = Scratch::new("unreadable");
+        root.pointer("locked/wt");
+        let locked = root.0.join("locked");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = fs::symlink_metadata(locked.join("wt")).is_ok();
+        let found = stored_rows_reach_a_worktree(&root.0, rows(&["locked/wt/a.ts"]));
+        let changed = a_recorded_worktree_changed(&root.0, &rows(&["locked/wt"]));
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        if readable {
+            eprintln!("skipped: this user reads a folder without its search bit");
+            return;
+        }
+        assert!(
+            found,
+            "an unreadable entry on the way to a stored row declines"
+        );
+        assert!(
+            changed,
+            "an unreadable entry on the way to a recorded folder declines"
+        );
     }
 }
 

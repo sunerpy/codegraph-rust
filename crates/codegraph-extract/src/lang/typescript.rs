@@ -39,10 +39,13 @@ impl LanguageSpec for TypeScriptSpec {
     }
 
     fn method_types(&self) -> &'static [&'static str] {
+        // An abstract class's `abstract send(): void;` is a method of its
+        // class, as an interface's signature is (upstream #2653).
         &[
             "method_definition",
             "public_field_definition",
             "method_signature",
+            "abstract_method_signature",
         ]
     }
 

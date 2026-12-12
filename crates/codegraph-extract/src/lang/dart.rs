@@ -56,7 +56,7 @@ impl LanguageSpec for DartSpec {
     }
 
     fn enum_member_types(&self) -> &'static [&'static str] {
-        &["enum_constant"]
+        &["enum_entry"]
     }
 
     fn type_alias_types(&self) -> &'static [&'static str] {
@@ -266,11 +266,52 @@ impl LanguageSpec for DartSpec {
     }
 
     fn extract_bare_call(&self, node: Node<'_>, source: &str) -> Option<String> {
-        if matches!(node.kind(), "new_expression" | "const_object_expression") {
-            return dart_constructed_callee(node, source);
+        match node.kind() {
+            "new_expression" | "const_object_expression" => dart_constructed_callee(node, source),
+            "constructor_invocation" => dart_invoked_constructor_callee(node, source),
+            _ => None,
         }
-        None
     }
+}
+
+/// What a call written as a `constructor_invocation` calls. tree-sitter-dart
+/// 0.3.0 writes a constructor called through a type with type arguments
+/// (`T<A>.m(…)`, `p.T<A>.m(…)`, `T<A>.new(…)`) and one called as `new`
+/// (`T.new(…)`, `p.T.new(…)`) as this node, where 0.2.0 wrote a call of a
+/// member access or of a tear-off; each is named as that call was. A named
+/// constructor behind type arguments is its name alone (`m`), the member of
+/// an instantiation, which the chain reader types by the instantiation it is
+/// written on; `new` behind them is the tear-off as written (`T<A>.new`);
+/// `new` with no type arguments is a member of the class (`T.new`). KEEP-RUST
+/// with the first: upstream records `T.m`.
+pub(crate) fn dart_invoked_constructor_callee(node: Node<'_>, source: &str) -> Option<String> {
+    let class = node
+        .children_by_field_name("type", &mut node.walk())
+        .filter(|child| child.kind() == "type_identifier")
+        .last()?;
+    if let Some(constructor) = node.child_by_field_name("constructor") {
+        if constructor.kind() == "identifier" {
+            return Some(node_text(constructor, source));
+        }
+        return Some(source[node.start_byte()..constructor.end_byte()].to_string());
+    }
+    node.children(&mut node.walk())
+        .any(|child| child.kind() == "new")
+        .then(|| format!("{}.new", node_text(class, source)))
+}
+
+/// Whether `node`, a `type_identifier`, is the class or an import prefix of
+/// a `constructor_invocation` that calls a named constructor (`T` and `p` of
+/// `p.T<A>.m(…)`): the call names that class, as a `new` or `const` call
+/// names its own, and tree-sitter-dart 0.2.0 wrote them as names of the
+/// call's member access, which reference nothing.
+pub(crate) fn is_dart_invoked_named_constructor_type(node: Node<'_>) -> bool {
+    node.parent().is_some_and(|parent| {
+        parent.kind() == "constructor_invocation"
+            && parent
+                .child_by_field_name("constructor")
+                .is_some_and(|constructor| constructor.kind() == "identifier")
+    })
 }
 
 /// The class, and the named constructor, a `new` or `const` constructor call
@@ -318,14 +359,16 @@ pub(crate) fn dart_writes_a_type(name: &str) -> bool {
         .is_some_and(|c| c.is_ascii_uppercase())
 }
 
-/// The expression an arrow function's body ends with, when this grammar ended
+/// The expression an arrow function's body ends with, when the grammar ended
 /// the arrow in front of a call or member access on that expression
-/// (KEEP-RUST, the crate grammar's misparse; upstream #2375 reads a receiver
-/// past the arrow the same way): `(ref) => createDio()` parses as a call of
-/// `(ref) => createDio`, and `(ref) => ref.read(p)` as `.read(p)` on
-/// `(ref) => ref`. Dart writes a call or member access on a function literal
-/// itself in parentheses, so a function expression in that place is never
-/// the literal. Any other node is itself.
+/// (KEEP-RUST, tree-sitter-dart 0.2.0's misparse; upstream #2375 reads a
+/// receiver past the arrow the same way): 0.2.0 parsed `(ref) => createDio()`
+/// as a call of `(ref) => createDio`, and `(ref) => ref.read(p)` as
+/// `.read(p)` on `(ref) => ref`. 0.3.0 ends those arrows after the call, so
+/// its trees reach this with no such function expression. Dart writes a call
+/// or member access on a function literal itself in parentheses, so a
+/// function expression in that place is never the literal. Any other node is
+/// itself.
 pub(crate) fn dart_arrow_tail(node: Node<'_>) -> Node<'_> {
     if node.kind() != "function_expression" {
         return node;
@@ -374,14 +417,14 @@ fn is_dart_member_body(kind: &str) -> bool {
 
 /// Whether a Dart `declaration` declares fields of the type around it
 /// (`final Report report;`, `static const zero = Score(0);`): it sits in a
-/// member body, inside the `class_member` this grammar wraps it in, and
-/// names variables rather than a constructor or an abstract method.
+/// member body, inside the `member_declaration` this grammar wraps it in,
+/// and names variables rather than a constructor or an abstract method.
 pub(crate) fn is_dart_field_declaration(node: Node<'_>) -> bool {
     if node.kind() != "declaration" {
         return false;
     }
     let body = match node.parent() {
-        Some(parent) if parent.kind() == "class_member" => parent.parent(),
+        Some(parent) if parent.kind() == "member_declaration" => parent.parent(),
         parent => parent,
     };
     body.is_some_and(|body| is_dart_member_body(body.kind()))
@@ -413,7 +456,7 @@ pub(crate) fn is_dart_field_or_top_level_entry(node: Node<'_>) -> bool {
 /// The wrappers tree-sitter-dart puts around a member, innermost first: the
 /// `declaration` a member with no body opens (`Foo._();`, `void m();`,
 /// `external int f();`), the `external_function_declaration` of a top-level
-/// `external` function, and the `class_member` every class, mixin and
+/// `external` function, and the `member_declaration` every class, mixin and
 /// extension member sits in. The member's annotations are written inside
 /// them, before it, and its dartdoc before the outermost one (#2382). A
 /// wrapper counts only while nothing but annotations, comments and
@@ -424,7 +467,7 @@ pub(crate) fn dart_member_wrappers(node: Node<'_>) -> Vec<Node<'_>> {
     while let Some(parent) = inner.parent() {
         let wraps = match parent.kind() {
             "declaration" | "external_function_declaration" => wrappers.is_empty(),
-            "class_member" => true,
+            "member_declaration" => true,
             _ => false,
         };
         if !wraps
@@ -435,7 +478,7 @@ pub(crate) fn dart_member_wrappers(node: Node<'_>) -> Vec<Node<'_>> {
             break;
         }
         wrappers.push(parent);
-        if parent.kind() == "class_member" {
+        if parent.kind() == "member_declaration" {
             break;
         }
         inner = parent;
@@ -461,8 +504,9 @@ fn dart_is_member_prefix(kind: &str) -> bool {
 
 /// The name of a supertype written in a Dart heritage list (G12): a `type`
 /// holding the `type_identifier` it names, the last one past an import
-/// prefix (`p.Base`). Its type arguments are `type` siblings that open with
-/// `<` and hold no `type_identifier` of their own, so they name nothing.
+/// prefix (`p.Base`). Its type arguments (`p.Base<T>`) are a `type_arguments`
+/// child of that same `type`, not one of its `type_identifier`s, so they name
+/// nothing.
 pub(crate) fn dart_supertype_name(node: Node<'_>) -> Option<Node<'_>> {
     match node.kind() {
         "type_identifier" => Some(node),

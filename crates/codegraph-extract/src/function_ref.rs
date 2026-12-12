@@ -312,7 +312,7 @@ const DART_SPEC: FnRefSpec = FnRefSpec {
     dispatch: &[
         ("arguments", CaptureMode::Args, None),
         ("assignment_expression", CaptureMode::Rhs, Some("right")),
-        ("pair", CaptureMode::Value, Some("value")),
+        ("map_element", CaptureMode::Value, Some("value")),
         ("list_literal", CaptureMode::List, None),
         ("static_final_declaration", CaptureMode::VarInit, None),
     ],
@@ -555,10 +555,11 @@ pub fn capture_fn_ref_candidates(
             if nref.name.is_empty() || NAME_STOPLIST.contains(&nref.name.as_str()) {
                 continue;
             }
+            let start = crate::engine::clamped_start_position(nref.node, source);
             out.push(FnRefCandidate {
                 name: nref.name,
-                line: nref.node.start_position().row as i64 + 1,
-                column: nref.node.start_position().column as i64,
+                line: start.row as i64 + 1,
+                column: start.column as i64,
                 mode,
                 explicit_ref,
                 skip_gate: nref.skip_gate,

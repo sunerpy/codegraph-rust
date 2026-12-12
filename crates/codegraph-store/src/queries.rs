@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use codegraph_core::file_class::is_manual_mock_path;
 use codegraph_core::types::{
     Edge, EdgeKind, FileRecord, Language, Node, NodeKind, ReferenceSubkind, UnresolvedRef,
 };
@@ -64,9 +65,46 @@ fn wal_valve_threshold_bytes_from_raw(raw: Option<&str>) -> u64 {
         .unwrap_or(DEFAULT_WAL_VALVE_MB * 1024 * 1024)
 }
 
+/// SQLite's compiled-in `wal_autocheckpoint` interval, in pages.
+const SQLITE_DEFAULT_AUTOCHECKPOINT_PAGES: i64 = 1000;
+
+/// The `wal_autocheckpoint` interval of an incremental sync
+/// ([`Store::defer_wal_checkpoints_to_valve`]): `threshold_bytes` in pages of
+/// `page_size` bytes, never below SQLite's default.
+fn sync_autocheckpoint_pages(threshold_bytes: u64, page_size: i64) -> i64 {
+    let pages = u64::try_from(page_size)
+        .ok()
+        .filter(|&size| size > 0)
+        .map_or(0, |size| threshold_bytes / size);
+    i64::try_from(pages)
+        .unwrap_or(i64::MAX)
+        .max(SQLITE_DEFAULT_AUTOCHECKPOINT_PAGES)
+}
+
 #[cfg(test)]
 mod wal_valve_threshold_tests {
-    use super::{DEFAULT_WAL_VALVE_MB, wal_valve_threshold_bytes_from_raw};
+    use super::{
+        DEFAULT_WAL_VALVE_MB, SQLITE_DEFAULT_AUTOCHECKPOINT_PAGES, sync_autocheckpoint_pages,
+        wal_valve_threshold_bytes_from_raw,
+    };
+
+    #[test]
+    fn sync_autocheckpoint_interval_is_the_valve_in_pages_and_never_below_the_default() {
+        let valve = DEFAULT_WAL_VALVE_MB * 1024 * 1024;
+        assert_eq!(sync_autocheckpoint_pages(valve, 4096), 65_536);
+        assert_eq!(sync_autocheckpoint_pages(valve, 65_536), 4096);
+        // A valve smaller than SQLite's default interval keeps the default.
+        assert_eq!(
+            sync_autocheckpoint_pages(1024 * 1024, 4096),
+            SQLITE_DEFAULT_AUTOCHECKPOINT_PAGES
+        );
+        for page_size in [0, -1] {
+            assert_eq!(
+                sync_autocheckpoint_pages(valve, page_size),
+                SQLITE_DEFAULT_AUTOCHECKPOINT_PAGES
+            );
+        }
+    }
 
     #[test]
     fn raw_threshold_resolver_accepts_positive_megabytes() {
@@ -1965,6 +2003,29 @@ impl Store {
         rows.collect()
     }
 
+    /// The paths of the Jest or Vitest manual mocks, the files
+    /// [`is_manual_mock_path`] names, in path order: what the synthesis
+    /// merge guards against. A mock's directory segment is followed by `/`,
+    /// so its lower-cased path holds `__mocks__/`, and only such rows leave
+    /// SQLite; a project without a mock reads none. `instr` matches no
+    /// wildcard (`LIKE` reads `_` as any character) and `lower` makes the
+    /// match independent of `PRAGMA case_sensitive_like`; the predicate then
+    /// drops a row whose segment only ends in the name (`x__mocks__/`).
+    pub fn manual_mock_file_paths(&self) -> rusqlite::Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT path FROM files WHERE instr(lower(path), '__mocks__/') > 0 ORDER BY path",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut paths = Vec::new();
+        for path in rows {
+            let path = path?;
+            if is_manual_mock_path(&path) {
+                paths.push(path);
+            }
+        }
+        Ok(paths)
+    }
+
     /// The distinct languages of the files (upstream
     /// `getDistinctFileLanguages`), which gate the synthesis passes.
     pub fn file_languages(&self) -> rusqlite::Result<Vec<Language>> {
@@ -3008,6 +3069,32 @@ impl Store {
             self.conn.pragma_update(None, "wal_autocheckpoint", 0)?;
         }
         Ok(())
+    }
+
+    /// Let THIS incremental-sync connection's WAL grow to the WAL valve
+    /// threshold (`CODEGRAPH_WAL_VALVE_MB`, never below SQLite's default 1000
+    /// pages) before SQLite checkpoints it on its own. A sync ends with
+    /// [`Store::finish_current_mutation`]'s `wal_checkpoint(TRUNCATE)`, which
+    /// folds every frame the sync wrote, so the default 1000-page
+    /// auto-checkpoints before it only copied pages that later transactions of
+    /// the same sync wrote again, each with its own WAL and database `fsync`.
+    /// Commit points and `synchronous=NORMAL` are unchanged, and a crash still
+    /// leaves the committed prefix of the sync's transactions, as it could
+    /// before the first auto-checkpoint. A per-connection setting, so the next
+    /// open starts from the default again. Set `CODEGRAPH_NO_WAL_DEFER=1` to
+    /// keep the default interval.
+    pub fn defer_wal_checkpoints_to_valve(&self) -> rusqlite::Result<()> {
+        if wal_defer_disabled() {
+            return Ok(());
+        }
+        let page_size: i64 = self
+            .conn
+            .query_row("PRAGMA page_size", [], |row| row.get(0))?;
+        self.conn.pragma_update(
+            None,
+            "wal_autocheckpoint",
+            sync_autocheckpoint_pages(wal_valve_threshold_bytes(), page_size),
+        )
     }
 
     /// Size in bytes of the `-wal` sidecar, or 0 when it does not exist (non-WAL
@@ -7564,6 +7651,51 @@ mod tests {
         let mut languages = store.file_languages().unwrap();
         languages.sort_by_key(|language| language.as_str());
         assert_eq!(languages, [Language::Python, Language::Rust]);
+    }
+
+    /// The query keeps exactly the paths `is_manual_mock_path` names, in
+    /// path order, whatever `PRAGMA case_sensitive_like` says: `_` is no
+    /// wildcard (`xxmocksxx/`), the segment is whole (`x__mocks__/`), a
+    /// file named `__mocks__.ts` is no mock, and the case is ASCII's any.
+    #[test]
+    fn manual_mock_file_paths_are_the_files_under_a_mocks_directory() {
+        let store = store("manual-mock-paths");
+        let paths = [
+            "__mocks__/fs.ts",
+            "__mock__/x.ts",
+            "mocks/x.ts",
+            "src/__MOCKS__/x.ts",
+            "src/__Mocks__/nested/deep.ts",
+            "src/__mocks__.ts",
+            "src/__mocks__/x.ts",
+            "src/__mocks__x/x.ts",
+            "src/x__mocks__/x.ts",
+            "src/xxmocksxx/x.ts",
+            "src/xxmocksxx__mocks__.ts",
+        ];
+        for path in paths {
+            store.upsert_file(&file(path)).unwrap();
+        }
+        let expected: Vec<&str> = paths
+            .iter()
+            .copied()
+            .filter(|path| is_manual_mock_path(path))
+            .collect();
+        assert_eq!(
+            expected,
+            [
+                "__mocks__/fs.ts",
+                "src/__MOCKS__/x.ts",
+                "src/__Mocks__/nested/deep.ts",
+                "src/__mocks__/x.ts",
+            ]
+        );
+        assert_eq!(store.manual_mock_file_paths().unwrap(), expected);
+        store
+            .conn
+            .execute_batch("PRAGMA case_sensitive_like = ON")
+            .unwrap();
+        assert_eq!(store.manual_mock_file_paths().unwrap(), expected);
     }
 
     #[test]

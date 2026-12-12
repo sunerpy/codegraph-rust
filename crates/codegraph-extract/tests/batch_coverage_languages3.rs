@@ -476,6 +476,35 @@ void setup() {
     );
 }
 
+// Dart: a map literal's value that names a function is a function value; its
+// key is data. tree-sitter-dart 0.2.0 writes the entry as a `pair`, 0.3.0 as
+// a `map_element`; both carry the `key` and `value` fields.
+#[test]
+fn dart_function_ref_map_value() {
+    let source = r#"
+void onOpen() {}
+void onClose() {}
+
+void setup() {
+  var handlers = {'open': onOpen, 'close': onClose};
+}
+"#;
+    let result = extract_source("lib/app.dart", source, Some(Language::Dart));
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let refs = &result.unresolved_references;
+    let mut values: Vec<&str> = refs
+        .iter()
+        .filter(|reference| reference.is_function_ref)
+        .map(|reference| reference.reference_name.as_str())
+        .collect();
+    values.sort_unstable();
+    assert_eq!(values, ["onClose", "onOpen"], "refs={refs:#?}");
+    assert!(
+        has_fn_ref(refs, "onOpen") && has_fn_ref(refs, "onClose"),
+        "dart map-value fn-ref; refs={refs:#?}"
+    );
+}
+
 // Lua/Luau: arguments + expression_list layer + assignment rhs + field value.
 #[test]
 fn lua_function_ref_arg_and_assignment() {

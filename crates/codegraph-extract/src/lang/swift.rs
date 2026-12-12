@@ -1,7 +1,7 @@
 //! Swift `LanguageSpec`.
 //!
 //! Ports `upstream extraction/languages/swift.ts:43-138` onto
-//! `tree-sitter-swift = 0.7.3` (the same alex-pinkus grammar family as
+//! `tree-sitter-swift = 0.7.4` (the same alex-pinkus grammar family as
 //! the upstream WASM build; docs/grammar-manifest.md tier-a PASS against core 0.26,
 //! so no vendored `cc` build is required).
 
@@ -371,6 +371,154 @@ mod tests {
         let tree = parse(src);
         let func = first_of_kind(tree.root_node(), "function_declaration").unwrap();
         assert!(SWIFT_SPEC.get_return_type(func, src).is_none());
+    }
+
+    /// The names of the calls `source` records, in source order.
+    fn calls(source: &str) -> Vec<String> {
+        crate::extract_source("Kit.swift", source, Some(Language::Swift))
+            .unresolved_references
+            .into_iter()
+            .filter(|reference| reference.reference_kind == codegraph_core::types::EdgeKind::Calls)
+            .map(|reference| reference.reference_name)
+            .collect()
+    }
+
+    /// A literal's methods are the language's builtins, so a call on the
+    /// `nil` literal records no call, as one on any other literal records
+    /// none. tree-sitter-swift 0.7.3 writes `nil` as an anonymous token,
+    /// which leaves such a member access no name to record; 0.7.4 names it a
+    /// `nil_literal`.
+    #[test]
+    fn a_call_on_the_nil_literal_records_no_call() {
+        let source =
+            "func paint() {\n    _ = nil.foo()\n    _ = \"x\".count()\n    _ = value.bar()\n}\n";
+        assert_eq!(calls(source), ["value.bar"]);
+    }
+
+    // Upstream `__tests__/swift-try-await-condition.test.ts` (#3212, at
+    // 461a5d87): tree-sitter-swift 0.7.3 read the `{` that opens the body of
+    // `if try await f() {` as a trailing closure on `f(…)`, so the condition
+    // became an ERROR node, the method could run past its own closing brace
+    // and calls were recorded under names made of source text. 0.7.4 parses
+    // it. Upstream runs each case on two engines; this port has one.
+
+    /// The issue's larger sample: the condition spans two lines.
+    const KIT: &str = "struct Kit {\n    func restore() {\n        for d in ds {\n            if try await best(h, s: s,\n                              n: n) { r += 1 }\n        }\n        _ = try await cas(p: a)\n    }\n    func received() {\n    }\n}\n";
+
+    /// The issue's smaller sample.
+    const SMALL: &str = "struct Kit {\n    func restore() {\n        if try await best(h) { r += 1 }\n        try await cas()\n    }\n    func received() {\n    }\n}\n";
+
+    /// The other conditions the issue names, and a call wrapped in Swift
+    /// 6.2's `unsafe`.
+    const OTHERS: &str = "func load() async throws {\n    if try await fetch() { go() }\n    while try await next() { step() }\n    if let v = try await load(x) { use(v) }\n    let p = unsafe pointer.advanced(by: 1)\n    unsafe Foo.make().bar()\n}\n";
+
+    #[test]
+    fn the_try_await_samples_parse_without_an_error() {
+        for source in [KIT, SMALL, OTHERS] {
+            assert!(!parse(source).root_node().has_error(), "{source}");
+        }
+    }
+
+    #[test]
+    fn each_method_keeps_to_its_own_lines_and_its_calls_to_their_names() {
+        for (source, restore_end, received) in [(KIT, 8, (9, 10)), (SMALL, 5, (6, 7))] {
+            let result = crate::extract_source("Kit.swift", source, Some(Language::Swift));
+            let mut methods: Vec<String> = result
+                .nodes
+                .iter()
+                .filter(|node| matches!(node.kind, NodeKind::Method | NodeKind::Function))
+                .map(|node| {
+                    format!(
+                        "{} {} {}-{}",
+                        node.kind, node.qualified_name, node.start_line, node.end_line
+                    )
+                })
+                .collect();
+            methods.sort();
+            assert_eq!(
+                methods,
+                [
+                    format!("method Kit::received {}-{}", received.0, received.1),
+                    format!("method Kit::restore 2-{restore_end}"),
+                ]
+            );
+            let mut names = calls(source);
+            names.sort();
+            assert_eq!(names, ["best", "cas"]);
+        }
+    }
+
+    /// Upstream's assertion. `unsafe Foo.make().bar()` is
+    /// `(unsafe Foo.make()).bar()`, and upstream reads the chain through the
+    /// wrapper, as it reads one through `try` and `await`.
+    #[test]
+    #[ignore = "B-SW1: a call's receiver is read through try, await and unsafe (upstream #2686)"]
+    fn the_calls_in_the_other_conditions_and_through_unsafe_are_read() {
+        let mut names = calls(OTHERS);
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "Foo.make",
+                "Foo.make().bar",
+                "fetch",
+                "go",
+                "load",
+                "next",
+                "pointer.advanced",
+                "step",
+                "use"
+            ]
+        );
+    }
+
+    /// The part of upstream's assertion this extractor holds now: each call
+    /// of the other conditions and the ones `unsafe` wraps are recorded by
+    /// their names, none by source text. The chain's last call is recorded
+    /// as well; its name is the wrapper's (B-SW1).
+    #[test]
+    fn the_calls_in_the_other_conditions_and_through_unsafe_are_recorded_by_name() {
+        let names = calls(OTHERS);
+        for name in [
+            "Foo.make",
+            "fetch",
+            "go",
+            "load",
+            "next",
+            "pointer.advanced",
+            "step",
+            "use",
+        ] {
+            assert!(names.iter().any(|call| call == name), "{name}: {names:?}");
+        }
+        assert_eq!(names.len(), 9, "{names:?}");
+        assert!(
+            names
+                .iter()
+                .all(|name| !name.contains(char::is_whitespace) && !name.contains('{')),
+            "{names:?}"
+        );
+    }
+
+    /// tree-sitter-swift 0.7.4 reads a member access after an infix `+` or
+    /// a prefix `!` as the operand it is (`x + (Theme.primary)`), where 0.7.3
+    /// read it as a member of the operator expression (`(x + Theme).primary`),
+    /// so a type read written there references the type.
+    #[test]
+    fn a_type_read_after_an_operator_references_the_type() {
+        let source = "enum Theme {\n    static let primary = 1\n    static var isDark = false\n}\n\nfunc paint(x: Int) -> Int {\n    let flag = !Theme.isDark\n    _ = flag\n    return x + Theme.primary\n}\n";
+        let result = crate::extract_source("Paint.swift", source, Some(Language::Swift));
+        let mut lines: Vec<i64> = result
+            .unresolved_references
+            .iter()
+            .filter(|reference| {
+                reference.reference_kind == codegraph_core::types::EdgeKind::References
+                    && reference.reference_name == "Theme"
+            })
+            .map(|reference| reference.line)
+            .collect();
+        lines.sort_unstable();
+        assert_eq!(lines, [7, 9], "{:#?}", result.unresolved_references);
     }
 }
 

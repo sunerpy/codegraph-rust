@@ -200,7 +200,10 @@ constant or variable of the same file that the symbol reads (upstream #895,
 `{"valueRef": true}` and no location. Only a constant or variable declared at
 file, class, module, struct or enum scope with a distinctive name (three or more
 characters, one of them an uppercase letter or `_`) is a target, and none whose
-name the file binds again in an inner scope. Generated files have none. The
+name the file binds again in an inner scope. In Java, a constant's name read
+through a qualifier (`Other.PARSER`) counts only when the qualifier is `this`
+or the name of the type that declares the constant (upstream #3189); a bare
+read counts as in every language. Generated files have none. The
 languages are TypeScript, JavaScript, TSX, ArkTS, Go, Python, PHP, Scala, Rust,
 Ruby, C, Pascal (whose targets are its `const`s only), Java, C#, Kotlin, Swift
 and Dart, and the scripts of Vue, Svelte and Astro components through the
@@ -242,10 +245,12 @@ stamp that no file on disk has: `size` `-1`, meaning its content is unknown,
 `modified_at` `0`, an empty `content_hash`, and the `language` and `generated`
 flag its path alone gives. Its `node_count` is `0` and `errors` holds the one
 error `read failed: <kind>`, where `<kind>` is the name Rust gives the error's
-`std::io::ErrorKind`, such as `PermissionDenied`, or `Uncategorized` for a
-failure Rust names no kind for, such as an I/O error (`EIO`) on Linux or a
-sharing or lock violation on Windows. The file has no nodes, and no
-lane in `project_metadata` keeps a row for it. A full index, a migration rebuild
+`std::io::ErrorKind`, such as `PermissionDenied`. A failure Rust names no kind
+for, such as an I/O error (`EIO`) on Linux, is `Uncategorized` followed by the
+operating system's error code, such as `Uncategorized (os error 5)`. On Windows
+a sharing violation and a lock violation are `SharingViolation` and
+`LockViolation`, names CodeGraph gives them itself. The file has no nodes, and
+no lane in `project_metadata` keeps a row for it. A full index, a migration rebuild
 and a sync write the same row for the same failure. The stamp never matches, so
 every sync reads the file again: once the read succeeds the row is replaced
 like any changed file's, and while it fails the same way the sync keeps the row.
@@ -549,6 +554,19 @@ another version, or a row it cannot read, withdraws the marker before changing
 anything, re-resolves every Dart file and rebuilds the rows. Neither is a
 canonical surface.
 
+Class-head rows record what a call through a class name (`User.create()`) reads
+of a file's type declarations: `class_heads:<path>` holds the JSON `{"entries":
+[{"language", "name", "heads"}]}`, one entry per type declaration of the Java,
+C#, Kotlin, Dart, Swift, Objective-C, Scala, Pascal, Python, Ruby, PHP,
+TypeScript and JavaScript families, sorted, with the supertypes its own head
+names. A Vue, Svelte or Astro script's declarations carry the component's
+language and have no entry. A TypeScript or JavaScript head is read from its
+keyword to its body, past its type parameters, over at most eight lines. A file
+with no such declaration has no row. They are written, withdrawn and checked
+like the head rows under `class_heads_version` (2); a sync that finds it missing
+or at another version re-resolves every file such a walk reads once and rebuilds
+the rows. Neither is a canonical surface.
+
 Lua module rows record what a Lua call in another file reads of a Lua file:
 `lua_module:<path>` holds the JSON `{"locals", "reads", "globals", "surface"}`:
 every `local` declaration in source order as `[name, kind, line]`, the modules
@@ -692,7 +710,14 @@ files, which are no source files: `control_inputs:<kind>`, one row for each kind
 `swift`), holds a JSON object from each input's path (project-relative, or the
 absolute path its reader used for one outside the project) to the sha256 of its
 text or of a listed folder's names, `null` for one that is missing or for a
-project path that could leave the root and that none of its readers reads.
+project path that could leave the root and that none of its readers reads. The
+`js` row also holds `workspace:members`, the sha256 of the workspace member map
+the loader found, and `"trigger"` for each folder a workspace glob's walk lists,
+each workspace manifest the loader finds missing, and each manifest a walk
+probes in a folder that names no member: a value no sync compares, which only
+has the kind read again. Of the manifests the loader reads, the root's
+`package.json` and `pnpm-workspace.yaml`, the ohpm manifests and each member's
+own `package.json` hold their digests.
 `frameworks_detected` holds the detected frameworks, sorted, and, when a
 framework runs only in its own apps, a digest of where it runs. A full index, a
 migration and every sync write the rows, last. `control_inputs_version` (1) is
@@ -864,6 +889,17 @@ memory mapping off (`mmap_size=0`, so database pages are not held twice), and
 normally disables WAL autocheckpoint; a fallible finalizer restores defaults,
 compacts, and publishes the completed namespace. Early failure leaves the
 building namespace unreadable rather than publishing a partial database.
+
+An incremental sync's writer raises `wal_autocheckpoint` from SQLite's 1000
+pages to the WAL valve threshold in pages (never below 1000), unless
+`CODEGRAPH_NO_WAL_DEFER=1`. The sync ends with a `wal_checkpoint(TRUNCATE)` that
+folds every frame it wrote, so a checkpoint before it repeated work the closing
+one does anyway: pages later transactions rewrote, plus a WAL and a database
+fsync each. Commit points and `synchronous=NORMAL` stay as they are, so a crash
+still leaves a committed prefix of the sync's transactions. Until the closing
+checkpoint the WAL can grow to the valve threshold, and after a power loss the
+sync's committed transactions are durable only once that checkpoint has run
+(before, at each 1000-page checkpoint); the next sync redoes what was lost.
 
 Readers and writers are state-gated. The permanent lock file is a capability tied
 to the resolved database parent; a path string or stale PID alone is not write

@@ -18,6 +18,7 @@
 use codegraph_core::types::Language;
 use tree_sitter::{Node, Parser};
 
+use crate::engine::{clamped_byte, clamped_text, parser_input};
 use crate::lang::spec_for_language;
 use crate::spec::LanguageSpec;
 
@@ -172,7 +173,7 @@ fn definition_types(spec: &dyn LanguageSpec) -> Vec<&'static str> {
 }
 
 struct Walk<'a> {
-    source: &'a [u8],
+    source: &'a str,
     out: Vec<SyntaxSpan>,
     def_types: Vec<&'static str>,
     name_field: &'static str,
@@ -182,6 +183,10 @@ struct Walk<'a> {
 
 impl Walk<'_> {
     fn emit(&mut self, start: usize, end: usize, class: SyntaxClass) {
+        // A node of a padded parse can end past the text (see
+        // `crate::engine::parser_input`): a span stops at its end.
+        let start = clamped_byte(start, self.source);
+        let end = clamped_byte(end, self.source);
         if end <= start {
             return;
         }
@@ -202,7 +207,7 @@ impl Walk<'_> {
     }
 
     fn text(&self, node: Node<'_>) -> &str {
-        std::str::from_utf8(&self.source[node.start_byte()..node.end_byte()]).unwrap_or("")
+        clamped_text(node, self.source).unwrap_or("")
     }
 
     fn visit(&mut self, node: Node<'_>, in_string: bool) {
@@ -286,7 +291,7 @@ pub fn classify_tree(
 ) -> Vec<SyntaxSpan> {
     let spec = spec_for_language(language);
     let mut walk = Walk {
-        source: source.as_bytes(),
+        source,
         out: Vec::new(),
         def_types: spec.map(definition_types).unwrap_or_default(),
         name_field: spec.map(|s| s.name_field()).unwrap_or("name"),
@@ -304,11 +309,6 @@ pub struct SyntaxRegion {
     pub start: usize,
     pub end: usize,
     pub language: Language,
-}
-
-fn find_ci(haystack: &str, needle: &str, from: usize) -> Option<usize> {
-    let lower = haystack.get(from..)?.to_ascii_lowercase();
-    lower.find(&needle.to_ascii_lowercase()).map(|i| i + from)
 }
 
 /// The sub-language regions of a file, or `None` when the file is one language.
@@ -360,45 +360,22 @@ pub fn syntax_regions_for(source: &str, language: Language) -> Option<Vec<Syntax
             }
         }
     }
-    let mut from = 0;
-    while let Some(open) = find_ci(source, "<script", from) {
-        let after = open + "<script".len();
-        // `<script` must end the tag name: whitespace or `>`.
-        let next = source[after..].chars().next();
-        if !matches!(next, Some(c) if c == '>' || c.is_whitespace()) {
-            from = after;
+    // The extractors' own script element, read in any case here; a
+    // self-closing `<script … />` has no body and runs on to nothing.
+    for element in crate::embedded::sfc_script_elements_any_case(source) {
+        let Some((start, body)) = element.body else {
+            continue;
+        };
+        if body.trim().is_empty() {
             continue;
         }
-        let Some(tag_end) = source[after..].find('>').map(|i| i + after) else {
-            break;
-        };
-        let attrs = &source[after..tag_end];
-        let body_start = tag_end + 1;
-        let Some(close) = find_ci(source, "</script>", body_start) else {
-            break;
-        };
-        let body = &source[body_start..close];
-        if !body.trim().is_empty() {
-            let lower = attrs.to_ascii_lowercase();
-            let is_ts = [
-                "lang=\"ts\"",
-                "lang='ts'",
-                "lang=\"typescript\"",
-                "lang='typescript'",
-            ]
-            .iter()
-            .any(|p| lower.replace(' ', "").contains(p));
-            regions.push(SyntaxRegion {
-                start: body_start,
-                end: close,
-                language: if is_ts {
-                    Language::TypeScript
-                } else {
-                    Language::JavaScript
-                },
-            });
-        }
-        from = close + "</script>".len();
+        regions.push(SyntaxRegion {
+            start,
+            end: start + body.len(),
+            // The grammar the block's `lang` names: the extractor's for Vue
+            // and Svelte; Astro's extractor reads every script as TypeScript.
+            language: crate::embedded::sfc_script_language(element.attrs, language),
+        });
     }
     Some(regions)
 }
@@ -416,7 +393,9 @@ fn tokenize_region(source: &str, language: Language, offset: usize) -> Option<Ve
     parser
         .set_language(&spec.tree_sitter_language_for_source(source))
         .ok()?;
-    let tree = parser.parse(source, None)?;
+    // Classified against `source`, not the parser's own text (see
+    // `parser_input`): every span lies within it.
+    let tree = parser.parse(parser_input(source, language).as_ref(), None)?;
     Some(classify_tree(tree.root_node(), source, language, offset))
 }
 
@@ -577,5 +556,77 @@ mod tests {
         assert!(tokenize_source("a: 1\n", Language::Yaml).is_none());
         assert_eq!(grammar_for(Language::Yaml), None);
         assert_eq!(grammar_for(Language::Svelte), Some(Language::TypeScript));
+    }
+
+    /// A Kotlin slice that stops on an annotation after a property, with no
+    /// newline after it, as a viewer code block cut at that line does, is
+    /// classified: tree-sitter-kotlin-ng 1.1.0's scanner never returns on
+    /// one. The slice is classified on a thread of its own, so a parse that
+    /// does not return fails the test instead of hanging the test binary.
+    /// Every span lies within the slice's 48 bytes.
+    #[test]
+    fn a_kotlin_slice_ending_in_an_annotation_without_a_newline_is_classified() {
+        let source = "class Repo {\n    val cache = 1\n    @Synchronized";
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(tokenize_source(source, Language::Kotlin));
+        });
+        let result = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("classifying the slice returns within 10 s")
+            .expect("grammar");
+        assert_eq!(source.len(), 48);
+        assert!(
+            result.spans.iter().all(|span| span.end <= source.len()),
+            "{:?}",
+            result.spans
+        );
+        let spans: Vec<(usize, usize, &str)> = result
+            .spans
+            .iter()
+            .map(|span| (span.start, span.end, span.class.name()))
+            .collect();
+        assert_eq!(
+            spans,
+            [
+                (0, 5, "keyword"),
+                (6, 10, "def"),
+                (11, 12, "other"),
+                (17, 20, "keyword"),
+                (21, 26, "ident"),
+                (27, 28, "other"),
+                (29, 30, "number"),
+                (35, 36, "other"),
+                (36, 48, "ident"),
+            ]
+        );
+    }
+
+    /// A Kotlin slice whose last node runs onto the newline the parser reads
+    /// after it (see `crate::engine::parser_input`) is classified within its
+    /// own bytes: a string or a block comment left open at its end, and an
+    /// empty slice, whose root is a zero-width node after that newline.
+    #[test]
+    fn a_kotlin_slice_whose_last_node_runs_onto_the_appended_newline_stays_within_it() {
+        let spans = |source: &str| -> Vec<(usize, usize, &'static str)> {
+            tokenize_source(source, Language::Kotlin)
+                .expect("grammar")
+                .spans
+                .iter()
+                .map(|span| (span.start, span.end, span.class.name()))
+                .collect()
+        };
+        assert_eq!(
+            spans("val s = \"abc"),
+            [
+                (0, 3, "keyword"),
+                (4, 5, "ident"),
+                (6, 7, "other"),
+                (8, 9, "other"),
+                (9, 12, "string"),
+            ]
+        );
+        assert_eq!(spans("/* unterminated"), [(0, 15, "other")]);
+        assert_eq!(spans(""), []);
     }
 }

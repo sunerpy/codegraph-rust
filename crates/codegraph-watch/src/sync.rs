@@ -579,8 +579,8 @@ pub(crate) fn tracked_change(
     reread: bool,
 ) -> Option<PendingChange> {
     let failed = |error: &std::io::Error| match SourceText::of_failed_read(error) {
-        Some(SourceText::Unreadable(kind))
-            if codegraph_extract::engine::records_read_failure(stored, kind) =>
+        Some(SourceText::Unreadable(failure))
+            if codegraph_extract::engine::records_read_failure(stored, failure) =>
         {
             None
         }
@@ -914,7 +914,12 @@ fn open_sync_writer(paths: &IndexPaths, cancel: Option<&SyncCancellation>) -> Re
     let cancelled = || cancel.is_some_and(SyncCancellation::is_cancelled);
     let lease = IndexLease::acquire_or_create_exclusive(paths, deadline, cancelled)?;
     match Store::open_for_write(paths, lease, StoreWritePurpose::IncrementalSync)? {
-        StoreWriteOpen::Current(store) => Ok(SyncWriter::Incremental(store)),
+        StoreWriteOpen::Current(store) => {
+            // The sync's closing TRUNCATE checkpoint folds what it writes; no
+            // auto-checkpoint before it copies pages the sync writes again.
+            store.defer_wal_checkpoints_to_valve()?;
+            Ok(SyncWriter::Incremental(store))
+        }
         StoreWriteOpen::FullRebuildRequired(authorization) => {
             Ok(SyncWriter::MigrationRequired(authorization))
         }
@@ -1207,6 +1212,24 @@ fn sync_paths_with_store(
     if tests::FAIL_AFTER_SHOPIFY_REFRESH.with(std::cell::Cell::get) {
         bail!("injected sync failure after the theme lane's refresh");
     }
+    // A `project.godot` that came or went moves the `addons/` beside it in
+    // or out of scope (OD-B17): its files join the paths, which the pass
+    // below keeps or drops as the scan would.
+    paths.extend(crate::godot_addons::files_beside_changed_projects(
+        store,
+        project_root,
+        &policy,
+        requested.iter().map(String::as_str),
+    )?);
+    // A nested `.git` file that came, went or changed may make the folder
+    // holding it a linked worktree, pruned whole, or no longer one (upstream
+    // #848, #945): its files join the paths the same way.
+    paths.extend(crate::godot_addons::files_below_changed_git_pointers(
+        store,
+        project_root,
+        &policy,
+        requested.iter().map(String::as_str),
+    )?);
     // The project's custom Lua loaders and module roots (#1617), compared
     // with the settings the index records before anything changes, once
     // every marker the first change withdraws is read: new settings
@@ -1793,8 +1816,10 @@ fn sync_paths_with_store(
         // What a call through a class name reads of the heads its walk climbs
         // (upstream #2180, W5-07): the edges to the methods the walk through a
         // changed head can reach re-resolve at their sites, in either file, and
-        // the calls parked through a receiver below it are retried.
-        let class_heads = crate::class_heads::class_head_refresh(
+        // the calls parked through a receiver below it are retried. The
+        // dependents' moved `extends` edges are compared below, once every
+        // lane has sent its files whole.
+        let mut class_heads = crate::class_heads::class_head_refresh(
             store,
             project_root,
             scope.options.max_file_size,
@@ -1802,28 +1827,17 @@ fn sync_paths_with_store(
             &reindexed,
             &changed_names.removed_files,
             class_heads_bootstrap,
+            &resolver,
         )?;
-        for file in &class_heads.files {
-            dependent_sites.remove(file);
-            dependent_fallbacks.insert(file.clone());
-        }
-        for affected in &class_heads.sites {
-            merge_dependent_site(
-                &mut dependent_sites,
-                &mut dependent_fallbacks,
-                affected.clone(),
-            );
-        }
-        let head_target_names: Vec<String> = class_heads.names.iter().cloned().collect();
-        for affected in store
-            .reference_sites_of_edges_to_named_targets(&head_target_names)?
-            .into_iter()
-            .chain(store.reference_sites_of_same_file_edges_to_named_targets(&head_target_names)?)
-        {
-            if !reindexed.contains(&affected.file_path) {
-                merge_dependent_site(&mut dependent_sites, &mut dependent_fallbacks, affected);
-            }
-        }
+        merge_class_head_sites(
+            store,
+            &class_heads.files,
+            &class_heads.sites,
+            &class_heads.names,
+            &reindexed,
+            &mut dependent_sites,
+            &mut dependent_fallbacks,
+        )?;
         // What a bare Dart call reads of the class heads of a changed file's
         // types, and a core method name of an extension's `on` type
         // (W4-DART-01).
@@ -2511,6 +2525,59 @@ fn sync_paths_with_store(
             &mut dependent_sites,
             &mut dependent_fallbacks,
         )?;
+        // So does a TS/JS type's `extends` edge that moves in a dependent the
+        // sync re-resolves whole, though no head changed: the importers of a
+        // barrel that moved, of a file that now answers a parked import
+        // (#2392) or comes ahead of a resolved one's answer (W7-27), of an
+        // edited module's unresolved binding (#2450). Every lane above has
+        // sent its files whole by now, and none of the dependents' edges has
+        // gone yet; the files the moved types' sites send whole are compared
+        // in turn, until none joins.
+        loop {
+            let dependent_refs = |path: &str| {
+                class_head_dependent_refs(
+                    project_root,
+                    store,
+                    scope,
+                    &resolver,
+                    stored_refs_marker.is_some(),
+                    path,
+                )
+            };
+            let Some(spread) = class_heads.compare_dependents(
+                store,
+                &changed_names.class_heads,
+                &dependent_fallbacks,
+                &reindexed,
+                &changed_names.removed_files,
+                &resolver,
+                &dependent_refs,
+            )?
+            else {
+                break;
+            };
+            merge_class_head_sites(
+                store,
+                &BTreeSet::new(),
+                &spread.sites,
+                &spread.names,
+                &reindexed,
+                &mut dependent_sites,
+                &mut dependent_fallbacks,
+            )?;
+        }
+        // No lane sends a file whole past this point: a lane that sends one
+        // goes above, where its supertype edges are compared. The refresh
+        // below still re-resolves whole a site dependent whose site matches
+        // no stored reference (`needs_fallback`); its `extends` target moves
+        // only with an import answer that moved, whose lane sent the file
+        // whole above, or with a name the changed files' rows and the moved
+        // types already retry.
+        let dependent_fallbacks = dependent_fallbacks;
+        debug_assert!(
+            class_heads.compared_every(&dependent_fallbacks),
+            "a file went whole after the class-head lane compared the dependents"
+        );
         let (mut scope_sites, fallback_files) = refresh_dependent_refs(
             project_root,
             store,
@@ -2638,6 +2705,11 @@ fn sync_paths_with_store(
             &scope.framework,
             stored_refs_marker.as_deref(),
         )?;
+    } else {
+        // Nothing moved, yet a folder a workspace glob's walk lists may have
+        // come or gone and named no member: the row that lists it is
+        // written as a fresh index writes it, and no file re-resolves.
+        control.write_trigger_rows(store)?;
     }
     // A sync with nothing to resolve spent its time on the files alone.
     let rest = lap.take();
@@ -3069,6 +3141,60 @@ fn reference_matches_site(
         && reference.col == site.col
 }
 
+/// Send what the class-head lane calls for to the dependents: the `files`
+/// it gives whole, the references it retries at their `sites`, and the
+/// edges to the methods of its `names`, at their sites, cross-file and
+/// same-file, in the files the sync did not re-extract.
+fn merge_class_head_sites(
+    store: &Store,
+    files: &BTreeSet<String>,
+    sites: &[FileReferenceSite],
+    names: &BTreeSet<String>,
+    reindexed: &HashSet<String>,
+    dependent_sites: &mut BTreeMap<String, BTreeSet<ReferenceSite>>,
+    dependent_fallbacks: &mut BTreeSet<String>,
+) -> Result<()> {
+    for file in files {
+        dependent_sites.remove(file);
+        dependent_fallbacks.insert(file.clone());
+    }
+    for affected in sites {
+        merge_dependent_site(dependent_sites, dependent_fallbacks, affected.clone());
+    }
+    let names: Vec<String> = names.iter().cloned().collect();
+    for affected in store
+        .reference_sites_of_edges_to_named_targets(&names)?
+        .into_iter()
+        .chain(store.reference_sites_of_same_file_edges_to_named_targets(&names)?)
+    {
+        if !reindexed.contains(&affected.file_path) {
+            merge_dependent_site(dependent_sites, dependent_fallbacks, affected);
+        }
+    }
+    Ok(())
+}
+
+/// A whole-file dependent's references, as [`refresh_dependent_refs`]
+/// reads them: its stored ones while the marker holds (`stored_refs`) and
+/// no framework's extraction of it reads other files, else its extraction;
+/// `None` for one gone, unreadable or not in stored form.
+fn class_head_dependent_refs(
+    project_root: &Path,
+    store: &Store,
+    scope: &ProjectScope,
+    resolver: &ReferenceResolver,
+    stored_refs: bool,
+    path: &str,
+) -> Result<Option<Vec<codegraph_core::types::UnresolvedRef>>> {
+    if !is_stored_form(path) {
+        return Ok(None);
+    }
+    if stored_refs && !resolver.framework_extraction_reads_other_files(path) {
+        return Ok(Some(store.stored_refs_of_file(path)?));
+    }
+    Ok(extract_dependent_refs(project_root, path, scope, resolver))
+}
+
 fn merge_dependent_site(
     dependent_sites: &mut BTreeMap<String, BTreeSet<ReferenceSite>>,
     fallback_files: &mut BTreeSet<String>,
@@ -3403,8 +3529,8 @@ fn sync_one(
     // `upstream extraction/index.ts:1326-1337,1465-1483`. A file that still
     // cannot be read is unchanged while its row records the same failure.
     let unchanged = |file: &FileRecord| match &source {
-        SourceText::Unreadable(kind) => {
-            codegraph_extract::engine::records_read_failure(file, *kind)
+        SourceText::Unreadable(failure) => {
+            codegraph_extract::engine::records_read_failure(file, *failure)
         }
         _ => file.content_hash == content_hash,
     };
@@ -3618,7 +3744,9 @@ fn remove_tracked_file(
     changed_names.objc.note(store, relative, None)?;
     changed_names.go.note(store, relative, None)?;
     changed_names.php.note(store, relative, &old_nodes, None)?;
-    changed_names.class_heads.note(store, relative, None)?;
+    changed_names
+        .class_heads
+        .note(store, relative, &old_nodes, None)?;
     changed_names.terraform.note(store, relative, None)?;
     changed_names.lua.note(store, relative, None)?;
     changed_names.dart.note(store, relative, None)?;
@@ -4096,6 +4224,7 @@ fn reextract_into_store(
     changed_names.class_heads.note(
         store,
         relative,
+        &old_nodes,
         Some((file.language, source, &result.nodes)),
     )?;
     changed_names.terraform.note(
@@ -4699,25 +4828,32 @@ impl ChangedNames {
 
     /// Record each name whose nodes differ between `before` and `after` as a ref
     /// outside the file sees them, comparing the two sides as multisets of
-    /// [`candidate_key`]s.
+    /// [`candidate_key`]s, each with what scopes its node ([`ScopeHolders`])
+    /// and, for a Java type, whether its owner is a type
+    /// ([`ScopeHolders::owner_is_type`]).
     fn note_candidates(&mut self, before: &[Node], after: &[Node]) {
         // No resolution reads a Dart import node (W4-DART-02; see
         // `reextract_into_store`): an edited directive touches nothing by its
         // URI.
         let candidate =
             |node: &&Node| !(node.language == Language::Dart && node.kind == NodeKind::Import);
-        let mut keys: BTreeMap<&str, (Vec<String>, Vec<String>)> = BTreeMap::new();
+        type Keyed = Vec<(String, Holders, Option<bool>)>;
+        let mut keys: BTreeMap<&str, (Keyed, Keyed)> = BTreeMap::new();
+        let holders = ScopeHolders::new(before);
         for node in before.iter().filter(candidate) {
-            keys.entry(&node.name)
-                .or_default()
-                .0
-                .push(candidate_key(node));
+            keys.entry(&node.name).or_default().0.push((
+                candidate_key(node),
+                holders.around(node),
+                holders.owner_is_type(node),
+            ));
         }
+        let holders = ScopeHolders::new(after);
         for node in after.iter().filter(candidate) {
-            keys.entry(&node.name)
-                .or_default()
-                .1
-                .push(candidate_key(node));
+            keys.entry(&node.name).or_default().1.push((
+                candidate_key(node),
+                holders.around(node),
+                holders.owner_is_type(node),
+            ));
         }
         let mut touched: HashSet<&str> = HashSet::new();
         for (name, (mut old, mut new)) in keys {
@@ -4779,6 +4915,132 @@ impl ChangedNames {
     }
 }
 
+/// How many steps out through a node's qualified name the nearest function
+/// or method of its file whose lines hold it sits, and the nearest Java
+/// field or constant or Kotlin or Scala field, constant or variable: what
+/// `candidate_scope` (`codegraph-resolve`) reads to keep a node from a ref in
+/// another file, which no [`candidate_key`] records. A class a property's
+/// initializer declares keeps its key when a type of the same name takes
+/// its lines (`static Runnable built = () -> { class L {} }` →
+/// `static class built { class L {} }`), and only this pair moves.
+type Holders = (Option<usize>, Option<usize>);
+
+/// One file's functions, methods and JVM properties by qualified name, and
+/// its nodes but namespaces and files by qualified name.
+struct ScopeHolders<'a> {
+    by_qualified: HashMap<&'a str, Vec<&'a Node>>,
+    named: HashMap<&'a str, Vec<&'a Node>>,
+}
+
+impl<'a> ScopeHolders<'a> {
+    fn new(nodes: &'a [Node]) -> Self {
+        let mut by_qualified: HashMap<&str, Vec<&Node>> = HashMap::new();
+        let mut named: HashMap<&str, Vec<&Node>> = HashMap::new();
+        for node in nodes {
+            if is_callable(node) || is_jvm_property(node) {
+                by_qualified
+                    .entry(node.qualified_name.as_str())
+                    .or_default()
+                    .push(node);
+            }
+            if !matches!(node.kind, NodeKind::Namespace | NodeKind::File) {
+                named
+                    .entry(node.qualified_name.as_str())
+                    .or_default()
+                    .push(node);
+            }
+        }
+        Self {
+            by_qualified,
+            named,
+        }
+    }
+
+    /// For a Java class, interface or enum, whether the node of its owner's
+    /// qualified name that owns it is a Java type, chosen as `owner_in_file`
+    /// (`codegraph-resolve`) chooses: the one whose span, lines and columns,
+    /// holds it, a Java type first; with none, a Java type of that name, else
+    /// the first by line. Whether a bare name reaches a Java type nested in
+    /// its file turns on this alone, which neither its [`candidate_key`] nor
+    /// its [`Holders`] records: a class moving at its line between an enum
+    /// constant's body and a nested type of the constant's name
+    /// (`built { class L { } }, X; interface built { }` →
+    /// `built { }, X; interface built { class L { } }`) changes only this.
+    fn owner_is_type(&self, node: &Node) -> Option<bool> {
+        if node.language != Language::Java || !is_java_type(node) {
+            return None;
+        }
+        let (owner, _) = node.qualified_name.rsplit_once("::")?;
+        let holds = |holder: &Node| {
+            (holder.start_line, holder.start_column) <= (node.start_line, node.start_column)
+                && (node.end_line, node.end_column) <= (holder.end_line, holder.end_column)
+        };
+        self.named
+            .get(owner)?
+            .iter()
+            .min_by(|a, b| {
+                (!holds(a), !is_java_type(a), a.start_line, &a.id).cmp(&(
+                    !holds(b),
+                    !is_java_type(b),
+                    b.start_line,
+                    &b.id,
+                ))
+            })
+            .map(|owner| is_java_type(owner))
+    }
+
+    /// The [`Holders`] of `node`, walking out through its qualified name as
+    /// `lexical_scope_of` and `property_scope_of` do.
+    fn around(&self, node: &Node) -> Holders {
+        let (mut callable, mut property) = (None, None);
+        let mut qualified = node.qualified_name.as_str();
+        let mut steps = 0;
+        while let Some((up, _)) = qualified.rsplit_once("::") {
+            qualified = up;
+            steps += 1;
+            for holder in self.by_qualified.get(qualified).into_iter().flatten() {
+                if holder.start_line <= node.start_line && holder.end_line >= node.end_line {
+                    if is_callable(holder) {
+                        callable.get_or_insert(steps);
+                    } else {
+                        property.get_or_insert(steps);
+                    }
+                }
+            }
+            if callable.is_some() && property.is_some() {
+                break;
+            }
+        }
+        (callable, property)
+    }
+}
+
+fn is_callable(node: &Node) -> bool {
+    matches!(node.kind, NodeKind::Function | NodeKind::Method)
+}
+
+/// A Java class, interface or enum, as `is_java_type_kind`
+/// (`codegraph-resolve`) reads its kind.
+fn is_java_type(node: &Node) -> bool {
+    matches!(
+        node.kind,
+        NodeKind::Class | NodeKind::Interface | NodeKind::Enum
+    )
+}
+
+/// A JVM declaration whose initializer the extractor walks with it on the
+/// stack, as `is_jvm_property` (`codegraph-resolve`) reads it.
+fn is_jvm_property(node: &Node) -> bool {
+    match node.language {
+        Language::Java => matches!(node.kind, NodeKind::Field | NodeKind::Constant),
+        Language::Kotlin | Language::Scala => matches!(
+            node.kind,
+            NodeKind::Field | NodeKind::Constant | NodeKind::Variable
+        ),
+        _ => false,
+    }
+}
+
 /// Whether C# `source` may declare an extension method: a parameter list
 /// that opens with a `this` parameter, attributes allowed before it
 /// (`IsEnum(this Type type)`). Over-approximates (`if (this is X)`), which
@@ -4823,9 +5085,20 @@ fn positioned_candidate_keys(nodes: &[Node]) -> BTreeMap<&str, Vec<String>> {
 /// A node as a ref in ANOTHER file sees it during resolution: every field but
 /// its id, its position and its timestamp. Two nodes with equal keys are
 /// interchangeable candidates for such a ref wherever they sit in their own
-/// file, since name matching reads a candidate's line only when the candidate
-/// shares the ref's file. A node that cannot be serialized keys by its id, so a
-/// move still counts as a change.
+/// file but for what holds them. For a ref in another file, name matching
+/// reads a candidate's position only to find the nodes of the candidate's
+/// file that hold it: the nearest function, method or JVM property whose
+/// lines hold it, which can scope it ([`Holders`], which
+/// [`ChangedNames::note_candidates`] reads apart), and, for a nested Java
+/// type, the node of its owner's qualified name whose span, lines and
+/// columns, holds it, which decides whether it is nested (`owner_in_file`,
+/// `codegraph-resolve`): a same-named type that opens on its line after it
+/// (`built { class L { } }, X; interface built { }`) does not hold it. Which
+/// same-named node comes first is never read. A class moving at its line
+/// between an enum constant's body and such a type moves neither key nor
+/// [`Holders`], only whether its owner is a type, which
+/// [`ScopeHolders::owner_is_type`] records apart. A node that cannot be
+/// serialized keys by its id, so a move still counts as a change.
 pub(crate) fn candidate_key(node: &Node) -> String {
     let mut key = node.clone();
     key.id.clear();
@@ -5329,6 +5602,29 @@ pub(crate) mod tests {
             _outside: outside,
             expected,
         }
+    }
+
+    /// An incremental sync's writer auto-checkpoints at the WAL valve, in
+    /// pages, not every 1000 pages: the sync's closing TRUNCATE checkpoint
+    /// folds what it writes. No test of this crate sets `CODEGRAPH_NO_WAL_DEFER`.
+    #[test]
+    fn an_incremental_sync_writer_defers_auto_checkpoints_to_the_valve() {
+        let dir = TestDir::new("sync-wal-defer");
+        let paths = index_paths(dir.path()).unwrap();
+        let SyncWriter::Incremental(store) = open_sync_writer(&paths, None).unwrap() else {
+            panic!("a published Current namespace opens for an incremental sync");
+        };
+        let pragma = |name: &str| -> i64 {
+            store
+                .connection()
+                .query_row(&format!("PRAGMA {name}"), [], |row| row.get(0))
+                .unwrap()
+        };
+        let valve_pages = i64::try_from(codegraph_store::wal_valve_threshold_bytes()).unwrap()
+            / pragma("page_size");
+        assert_eq!(pragma("wal_autocheckpoint"), valve_pages.max(1000));
+        assert_eq!(pragma("synchronous"), 1, "synchronous stays NORMAL");
+        store.finish_current_mutation().unwrap();
     }
 
     /// Whatever order the probes finish in, the full inventory must report

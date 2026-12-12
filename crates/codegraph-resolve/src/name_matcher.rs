@@ -229,6 +229,20 @@ pub fn same_language_family(a: Language, b: Language) -> bool {
     }
 }
 
+/// Whether name matching ranks `a` and `b` as one language
+/// (`sameRankingLanguage`, upstream #3052). C, C++ and Objective-C files share
+/// one table of names: a C function is called by its bare name from C++ and
+/// Objective-C alike, and a `.h` file is C, C++ or Objective-C only as far
+/// as reading its text can tell. Every other language ranks as itself: its
+/// files reach each other's names through imports, and a name-only pick
+/// across TypeScript and TSX, or Java and Kotlin, went to a namesake in the
+/// next file more often than to the one meant (upstream #1662). Swift stays
+/// out, though its family is theirs.
+fn same_ranking_language(a: Language, b: Language) -> bool {
+    const C_LINKED: [Language; 3] = [Language::C, Language::Cpp, Language::ObjC];
+    a == b || (C_LINKED.contains(&a) && C_LINKED.contains(&b))
+}
+
 /// The code family of `lang` (`CODE_FAMILY`): a multi-language family, or a
 /// singleton for every other programming language. Config and markup formats
 /// have none, so their transitions stay open.
@@ -476,7 +490,9 @@ fn candidate_scope(candidate: &Node, context: &dyn ResolutionContext) -> Option<
     if matches!(candidate.language, Language::C | Language::Cpp) {
         return None;
     }
-    lexical_scope_of(candidate, context)
+    // What a JVM field's or property's code declares is filed under it,
+    // which no function encloses: its lines are the scope.
+    lexical_scope_of(candidate, context).or_else(|| property_scope_of(candidate, context))
 }
 
 /// The lines a variable declaration is in scope for when it is local
@@ -594,6 +610,67 @@ fn lexical_scope_of(candidate: &Node, context: &dyn ResolutionContext) -> Option
         return Some(container);
     }
     None
+}
+
+/// The lines of the innermost JVM property a declaration is filed under,
+/// walking out through its qualified name as [`lexical_scope_of`] does
+/// (`Holders::built` for `Holders::built::Local::Deep`): a Java field or
+/// constant, or a Kotlin or Scala field, constant or variable, of the
+/// candidate's own file whose lines hold it. The property's initializer (and
+/// a Kotlin property's delegate and accessors) is walked from it, so what
+/// that code declares is filed under it: a member of a Kotlin object
+/// expression (no anonymous class is built for one), a function an accessor
+/// declares, a class or record a lambda or block declares, an anonymous
+/// class, and what those nest. Each is in scope in the property's lines
+/// alone, never a bare name's guess from elsewhere.
+///
+/// The answer is kept for the pass by the candidate's id: a name heuristic
+/// asks it of every candidate of a name for each reference of that name, and
+/// the walk reads every node of each enclosing qualified name up to the
+/// package.
+fn property_scope_of(candidate: &Node, context: &dyn ResolutionContext) -> Option<(i64, i64)> {
+    if !matches!(
+        candidate.language,
+        Language::Java | Language::Kotlin | Language::Scala
+    ) {
+        return None;
+    }
+    context
+        .name_matcher_tables()
+        .property_scope(&candidate.id, || {
+            let mut qualified = candidate.qualified_name.as_str();
+            while let Some((up, _)) = qualified.rsplit_once("::") {
+                qualified = up;
+                let around = context
+                    .get_nodes_by_qualified_name_shared(qualified)
+                    .iter()
+                    .find(|property| {
+                        property.file_path == candidate.file_path
+                            && is_jvm_property(property)
+                            && property.start_line <= candidate.start_line
+                            && property.end_line >= candidate.end_line
+                    })
+                    .map(|property| (property.start_line, property.end_line));
+                if around.is_some() {
+                    return around;
+                }
+            }
+            None
+        })
+}
+
+/// Whether a node is a JVM declaration whose initializer the extractor walks
+/// with it on the stack: a Java field or constant, a Kotlin or Scala field,
+/// constant or variable.
+fn is_jvm_property(node: &Node) -> bool {
+    match node.language {
+        Language::Java => matches!(node.kind, NodeKind::Field | NodeKind::Constant),
+        Language::Kotlin | Language::Scala => matches!(
+            node.kind,
+            NodeKind::Field | NodeKind::Constant | NodeKind::Variable
+        ),
+        _ => false,
+    }
 }
 
 /// The lines of the first function or method of `file_path` named
@@ -744,6 +821,9 @@ pub struct NameMatcherTables {
     holders: Memo<String, Arc<HoldersByPath>>,
     /// The declarations of a language and name that own methods.
     owners: Memo<(Language, String), Arc<Vec<Arc<Node>>>>,
+    /// The lines of the JVM property each candidate is filed under, by the
+    /// candidate's id ([`property_scope_of`]).
+    property_scopes: Memo<String, Option<(i64, i64)>>,
 }
 
 /// Constants and variables by the path each is reached by, each path's in
@@ -869,6 +949,16 @@ impl NameMatcherTables {
         memo_or(&self.owners, (language, name.to_string()), || {
             Arc::new(compute())
         })
+    }
+
+    /// The lines of the JVM property the node `id` is filed under, computed
+    /// once per pass.
+    fn property_scope(
+        &self,
+        id: &str,
+        compute: impl FnOnce() -> Option<(i64, i64)>,
+    ) -> Option<(i64, i64)> {
+        memo_or_str(&self.property_scopes, id, compute)
     }
 
     /// The nodes named `name`, as `nodes` lists them, each with its
@@ -3253,6 +3343,12 @@ pub fn match_by_exact_name(
         })
         .cloned()
         .collect();
+    // A supertype a TS/JS module names bare without importing it is its own
+    // declaration or a global one, never another module's or a namespace's,
+    // ahead of the ranking, so a global `interface Window` in a `declare
+    // global` still wins (upstream #2726).
+    let candidates =
+        crate::ts_global_scope::ts_global_type_candidates(reference, candidates, context);
     let candidates = if kotlin_bare {
         kotlin_site.lexical(candidates, context)
     } else if dart_bare {
@@ -3279,19 +3375,31 @@ pub fn match_by_exact_name(
         return None;
     }
 
-    // Branch on the PRE-FILTER count. The single-candidate shortcut skips
-    // `find_best_match`, and with it the cross-language penalty that makes a
-    // genuinely ambiguous reference decline — so letting the kind filter collapse
-    // a multi-candidate set into that shortcut would CREATE an edge the scored
-    // path refused (a GDScript `extends Node` binding a Rust `struct Node` once
-    // its same-named enum-member rival was filtered out). These gates only ever
-    // remove an edge, so the ranking branch is chosen by how ambiguous the
-    // reference actually was, and only the CANDIDATES are narrowed.
-    if reachable.len() == 1 {
-        let is_cross_language = candidates[0].language != reference.language;
+    // The one candidate the scope filters leave is the match, counted after
+    // them as upstream's `matchByExactName` counts it (`name-matcher.ts` at
+    // `461a5d87`, 16107-16116): 0.9, or 0.5 in another language family (a
+    // `.tsx` component calling the one `.ts` helper is not one, upstream
+    // #3052). A lone survivor they cut out of several candidates, in another
+    // language family, stays declined, though, when its language or the
+    // reference's has no code family (KEEP-RUST, KNOWN_DIFFS #211, where
+    // upstream gives 0.5): the language gate after the pipeline judges a
+    // pair only when both have one, so a GDScript `extends Node` would bind a
+    // Rust `struct Node` once its same-named enum member was filtered out.
+    // Between two code families the 0.5 match is left to the gate, as
+    // upstream's is, which keeps it across a bridge (an Objective-C call to
+    // the Go function cgo exports to C).
+    if let [candidate] = candidates.as_slice() {
+        let is_cross_language = !same_language_family(candidate.language, reference.language);
+        if is_cross_language
+            && reachable.len() > 1
+            && (code_family(candidate.language).is_none()
+                || code_family(reference.language).is_none())
+        {
+            return None;
+        }
         return Some(ResolvedRef::new(
             reference.clone(),
-            candidates[0].id.clone(),
+            candidate.id.clone(),
             if is_cross_language { 0.5 } else { 0.9 },
             ResolvedBy::ExactMatch,
         ));
@@ -3302,18 +3410,30 @@ pub fn match_by_exact_name(
     if candidates.len() > ambiguous_name_ceiling() {
         return None;
     }
-    if let Some(best) = find_best_match(reference, &candidates) {
-        let proximity = compute_path_proximity(&reference.file_path, &best.file_path);
-        let confidence = if proximity >= 30.0 { 0.7 } else { 0.4 };
-        return Some(ResolvedRef::new(
-            reference.clone(),
-            best.id.clone(),
-            confidence,
-            ResolvedBy::ExactMatch,
-        ));
-    }
-
-    None
+    let best = find_best_match(reference, &candidates)?;
+    // The pick the call site's own file settles scores as a lone candidate
+    // does (upstream `cde4cd74`). When every candidate is a copy of one
+    // symbol and this is the caller's own, the name is not in doubt, only
+    // which copy: above a proximity guess, below a settled pick (upstream
+    // `81559dcc`). The copies are those `find_best_match` weighs, where a
+    // namesake in another language never wins while one in the reference's
+    // own exists; the caller's own copy being the caller is no evidence, as
+    // for a same-file match. Any other pick scores by how near it is.
+    let confidence = if is_decisive_same_file_match(best, reference, &candidates, context) {
+        0.9
+    } else if best.id != reference.from_node_id && is_closest_copy(best, reference, &candidates) {
+        0.8
+    } else if compute_path_proximity(&reference.file_path, &best.file_path) >= 30.0 {
+        0.7
+    } else {
+        0.4
+    };
+    Some(ResolvedRef::new(
+        reference.clone(),
+        best.id.clone(),
+        confidence,
+        ResolvedBy::ExactMatch,
+    ))
 }
 
 /// Try to resolve by qualified name (`matchByQualifiedName`,
@@ -3627,6 +3747,76 @@ pub(crate) fn resolve_method_on_type(
     preferred_fqn: Option<&str>,
     depth: u32,
 ) -> Option<ResolvedRef> {
+    method_on_type(
+        type_name,
+        method_name,
+        reference,
+        context,
+        confidence,
+        resolved_by,
+        preferred_fqn,
+        depth,
+        Supertypes::Walk,
+    )
+}
+
+/// [`resolve_method_on_type`] for a call through a value another TS/JS
+/// module exports (`resolve_imported_instance_member`'s value), whose class
+/// `preferred_fqn` names by the file declaring it: such a call walks no
+/// supertype where the context reads the edges
+/// ([`Supertypes::ImportedValue`]).
+pub(crate) fn resolve_method_on_imported_value(
+    type_name: &str,
+    method_name: &str,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+    confidence: f64,
+    resolved_by: ResolvedBy,
+    preferred_fqn: Option<&str>,
+) -> Option<ResolvedRef> {
+    method_on_type(
+        type_name,
+        method_name,
+        reference,
+        context,
+        confidence,
+        resolved_by,
+        preferred_fqn,
+        0,
+        Supertypes::ImportedValue,
+    )
+}
+
+/// Whether [`method_on_type`] may take the member from the type's
+/// supertypes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Supertypes {
+    /// When the type declares no such member, from its supertypes
+    /// ([`resolve_method_on_type`]).
+    Walk,
+    /// The value comes from another module
+    /// ([`resolve_method_on_imported_value`]): as [`Self::Walk`], except
+    /// that a TS/JS-family call walks nothing where the context reads the
+    /// supertype edges.
+    ImportedValue,
+    /// Only a member the type declares.
+    Skip,
+}
+
+/// [`resolve_method_on_type`], walking the type's supertypes as
+/// [`Supertypes`] says.
+#[allow(clippy::too_many_arguments)]
+fn method_on_type(
+    type_name: &str,
+    method_name: &str,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+    confidence: f64,
+    resolved_by: ResolvedBy,
+    preferred_fqn: Option<&str>,
+    depth: u32,
+    supertypes: Supertypes,
+) -> Option<ResolvedRef> {
     let method_candidates = nodes_named(context, method_name);
     let want = format!("{type_name}::{method_name}");
     let matches: Vec<Arc<Node>> = method_candidates
@@ -3665,8 +3855,70 @@ pub(crate) fn resolve_method_on_type(
 
     if matches.is_empty() {
         // Conformance fallback via supertypes (name-matcher.ts:289-305).
-        if depth < 4 {
-            for supertype in context.get_supertypes(type_name, reference.language) {
+        if supertypes != Supertypes::Skip && depth < 4 {
+            // A TS/JS type the call's own file declares takes the member its
+            // own supertypes declare before any type of the same name
+            // elsewhere is asked; the walk by name then follows classes'
+            // supertypes only (upstream #2726).
+            let es = is_js_family(reference.language);
+            // KEEP-RUST: a TS/JS walk (JavaScript, TypeScript, their JSX
+            // forms and the components' scripts) is only for a type the
+            // call's own file writes (a typed local, a field, a `new`
+            // expression). A value imported from another module walks
+            // nothing, whichever file its module's import of the class leads
+            // to, the call's own included through a cycle: a sync that edits
+            // only that module or what its import reaches would leave the
+            // call as it was. Such a call says so itself
+            // ([`Supertypes::ImportedValue`]); the file `preferred_fqn`
+            // names does not decide, so a typed local may pass the file
+            // declaring its class and keep its walk. An awaited value walks
+            // nothing either when another module declares the awaited
+            // function ([`Supertypes::Skip`]). Colby walks both.
+            // A context that reads no edges walks by name as before.
+            let edge_walk = depth == 0 && context.reads_supertype_nodes();
+            if edge_walk && es && supertypes == Supertypes::ImportedValue {
+                return None;
+            }
+            // A JavaScript or JSX walk climbs edges only.
+            let js_walk =
+                edge_walk && matches!(reference.language, Language::JavaScript | Language::Jsx);
+            if depth == 0
+                && es
+                && let Some(inherited) = es_inherited_method(
+                    type_name,
+                    method_name,
+                    &reference.file_path,
+                    reference,
+                    context,
+                )
+            {
+                return Some(ResolvedRef::new(
+                    reference.clone(),
+                    inherited.id.clone(),
+                    confidence,
+                    resolved_by,
+                ));
+            }
+            // From the one class the call can see: never the other classes of
+            // a name it reached.
+            if js_walk {
+                return es_class_walk(type_name, method_name, reference, context).map(
+                    |inherited| {
+                        ResolvedRef::new(
+                            reference.clone(),
+                            inherited.id.clone(),
+                            confidence,
+                            resolved_by,
+                        )
+                    },
+                );
+            }
+            let supertypes = if es {
+                es_class_supertypes(type_name, reference.language, context)
+            } else {
+                context.get_supertypes(type_name, reference.language)
+            };
+            for supertype in supertypes {
                 if let Some(via) = resolve_method_on_type(
                     &supertype,
                     method_name,
@@ -3756,6 +4008,218 @@ pub(crate) fn resolve_method_on_type(
     ))
 }
 
+/// The method `method_name` a TS/JS class or interface `type_name` declared
+/// in `file` gets from its supertypes, through that declaration's own
+/// `extends` and `implements` edges (upstream `esInheritedMethod`, #2726):
+/// [`es_method_above`] from the declarations `file` holds. The walk by name
+/// ([`es_class_supertypes`]) unions the supertypes of every type of the
+/// name and looks the method up by its name again, so a supertype declared
+/// in many files (vscode's `IDisposable`, in eleven) gave whichever came
+/// first, another app's included. `None` when `file` declares no such type,
+/// none of its supertypes has the member, or the context reads no edges.
+fn es_inherited_method(
+    type_name: &str,
+    method_name: &str,
+    file: &str,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Option<Arc<Node>> {
+    if !context.reads_supertype_nodes() {
+        return None;
+    }
+    es_method_above(
+        &es_declarations_in(type_name, file, context),
+        method_name,
+        reference,
+        context,
+    )
+}
+
+/// The TS/JS classes and interfaces named `type_name` that `file` declares.
+fn es_declarations_in(
+    type_name: &str,
+    file: &str,
+    context: &dyn ResolutionContext,
+) -> Vec<Arc<Node>> {
+    nodes_named(context, type_name)
+        .into_iter()
+        .filter(|n| n.file_path == file && matches!(n.kind, NodeKind::Class | NodeKind::Interface))
+        .collect()
+}
+
+/// The method `method_name` the supertypes of the declarations `starts`
+/// declare, through each declaration's own `extends` and `implements`
+/// edges: the member a supertype's own declaration has, each supertype and
+/// then its own supertypes, in the order the clauses write them, four
+/// levels up. A supertype whose edges lead nowhere ends its branch; no
+/// other type of its name is asked.
+fn es_method_above(
+    starts: &[Arc<Node>],
+    method_name: &str,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Option<Arc<Node>> {
+    fn inherited(
+        decl: &Node,
+        depth: u32,
+        want: &str,
+        reference: &RefView,
+        seen: &mut HashSet<String>,
+        methods: &[Arc<Node>],
+        context: &dyn ResolutionContext,
+    ) -> Option<Arc<Node>> {
+        for base in context.get_supertype_nodes(&decl.id) {
+            if !seen.insert(base.id.clone()) {
+                continue;
+            }
+            let qualified = format!("{}::{want}", base.name);
+            let own = methods.iter().find(|m| {
+                same_language_family(m.language, reference.language)
+                    && (m.qualified_name == qualified
+                        || m.qualified_name.ends_with(&format!("::{qualified}")))
+                    && m.file_path == base.file_path
+                    && m.start_line >= base.start_line
+                    && m.end_line <= base.end_line
+            });
+            if let Some(own) = own {
+                return Some(Arc::clone(own));
+            }
+            if depth < 3
+                && let Some(above) =
+                    inherited(&base, depth + 1, want, reference, seen, methods, context)
+            {
+                return Some(above);
+            }
+        }
+        None
+    }
+    if starts.is_empty() {
+        return None;
+    }
+    let methods: Vec<Arc<Node>> = nodes_named(context, method_name)
+        .into_iter()
+        .filter(|m| m.kind == NodeKind::Method)
+        .collect();
+    let mut seen: HashSet<String> = starts.iter().map(|decl| decl.id.clone()).collect();
+    starts.iter().find_map(|decl| {
+        inherited(
+            decl,
+            0,
+            method_name,
+            reference,
+            &mut seen,
+            &methods,
+            context,
+        )
+    })
+}
+
+/// The method `method_name` a JavaScript or JSX value of the class
+/// `type_name` gets from a base, when the call's own file, which names the
+/// type, declares no class or interface of the name ([`es_inherited_method`]
+/// walked one it declares already): the one class that file can see,
+/// climbing each class's own `extends` edge ([`es_method_above`]). A file
+/// that imports the name sees only the class the import binds, when that
+/// class has the name and the call's language, whatever other classes the
+/// project has of the name: a package's, one that doesn't resolve, or
+/// another module's function is no class (upstream's
+/// `tsOutsideTypeDeclaration` gate, for a package's). A file that declares
+/// the name itself, as no class, sees none. A file that does neither sees
+/// the one class of the name in the call's language. Upstream unions the
+/// bases of every class of the name at each level (`esClassSupertypes`),
+/// so a value of one `Widget` took another module's `Widget`'s base. A
+/// class or interface the file declares, none visible, or more than one
+/// walks nothing.
+fn es_class_walk(
+    type_name: &str,
+    method_name: &str,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Option<Arc<Node>> {
+    let file = reference.file_path.as_str();
+    if !es_declarations_in(type_name, file, context).is_empty() {
+        return None;
+    }
+    let language = reference.language;
+    let classes = context
+        .get_nodes_by_name_shared(type_name)
+        .into_iter()
+        .filter(|class| class.language == language && class.kind == NodeKind::Class);
+    let start: Vec<Arc<Node>> =
+        match imported_binding(type_name, file, language, reference, context) {
+            Some(bound) => classes
+                .filter(|class| bound.as_ref().is_some_and(|node| node.id == class.id))
+                .collect(),
+            None if declares_binding(type_name, file, context) => return None,
+            None => {
+                let classes: Vec<Arc<Node>> = classes.collect();
+                if classes.len() != 1 {
+                    return None;
+                }
+                classes
+            }
+        };
+    es_method_above(&start, method_name, reference, context)
+}
+
+/// Whether `file_path` declares a value or type that is no class or
+/// interface under the name `written` starts with (a function, a variable,
+/// a constant, an enum or a type alias), as a JavaScript file's own
+/// `function Widget() {}` does. A class or interface of the name ends
+/// [`es_class_walk`] before it asks.
+fn declares_binding(written: &str, file_path: &str, context: &dyn ResolutionContext) -> bool {
+    let Some(binding) =
+        leading_dotted_identifier(written.trim()).and_then(|name| name.split('.').next())
+    else {
+        return false;
+    };
+    context
+        .get_nodes_by_name_shared(binding)
+        .iter()
+        .any(|node| {
+            node.file_path == file_path
+                && matches!(
+                    node.kind,
+                    NodeKind::Function
+                        | NodeKind::Variable
+                        | NodeKind::Constant
+                        | NodeKind::Enum
+                        | NodeKind::TypeAlias
+                )
+        })
+}
+
+/// The supertypes, by name, of the TS/JS classes named `type_name` (upstream
+/// `esClassSupertypes`, #2726): the walk by name without an interface's
+/// supertypes, which only [`es_inherited_method`] reads, from the
+/// interface's own declaration. Through any interface of the name, a type
+/// from a package or a global namespace (`NodeJS.ReadableStream`) reached
+/// the supertypes of the project's own `ReadableStream`, and a type whose
+/// import doesn't resolve those of whichever app declares one. A context
+/// that reads no edges walks by name as before. A JavaScript or JSX walk
+/// reads none of this: it climbs edges ([`es_class_walk`]).
+fn es_class_supertypes(
+    type_name: &str,
+    language: Language,
+    context: &dyn ResolutionContext,
+) -> Vec<String> {
+    if !context.reads_supertype_nodes() {
+        return context.get_supertypes(type_name, language);
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for class in context.get_nodes_by_name_shared(type_name) {
+        if class.language != language || class.kind != NodeKind::Class {
+            continue;
+        }
+        for supertype in context.get_supertype_nodes(&class.id) {
+            if !supertype.name.is_empty() && supertype.name != type_name {
+                names.insert(supertype.name.clone());
+            }
+        }
+    }
+    names.into_iter().collect()
+}
+
 /// The file declaring the type `file_path` imports under the name `written`
 /// starts with (`Store`, `async.Delayer`), or `None` when that file imports
 /// no such name or the import names a file or the file itself (upstream
@@ -3770,6 +4234,21 @@ pub(crate) fn ts_imported_type_file(
     reference: &RefView,
     context: &dyn ResolutionContext,
 ) -> Option<String> {
+    let node = imported_binding(written, file_path, language, reference, context)??;
+    (node.kind != NodeKind::File && node.file_path != file_path).then(|| node.file_path.clone())
+}
+
+/// The node `file_path`'s import binds under the name `written` starts
+/// with, resolved as resolution resolves it from `file_path`: `None` when
+/// that file imports no such name, `Some(None)` when the import binds no
+/// project node (a package's, or one that doesn't resolve).
+fn imported_binding(
+    written: &str,
+    file_path: &str,
+    language: Language,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Option<Option<Arc<Node>>> {
     let name = leading_dotted_identifier(written.trim())?;
     let binding = name.split('.').next()?;
     if !context
@@ -3787,9 +4266,10 @@ pub(crate) fn ts_imported_type_file(
         language,
         ..reference.clone()
     };
-    let imported = crate::import_resolver::resolve_via_import(&view, context)?;
-    let node = context.get_node_by_id_shared(&imported.target_node_id)?;
-    (node.kind != NodeKind::File && node.file_path != file_path).then(|| node.file_path.clone())
+    Some(
+        crate::import_resolver::resolve_via_import(&view, context)
+            .and_then(|imported| context.get_node_by_id_shared(&imported.target_node_id)),
+    )
 }
 
 /// The longest leading `a.b.c` run of JavaScript identifiers in `text`
@@ -4669,6 +5149,40 @@ pub(crate) fn normalize_inferred_type_name(raw: &str) -> Option<String> {
     Some(seg.to_string())
 }
 
+/// How many receiver-type patterns Java has ([`java_receiver_pattern`]).
+const JAVA_RECEIVER_PATTERNS: usize = 3;
+
+/// Receiver-type patterns, each with the check its match needs.
+type PatternSet = Vec<(Regex, PatternCheck)>;
+
+/// Java's receiver-type pattern `index` for the escaped receiver `r`, in
+/// [`local_receiver_type_patterns`]' order: an assignment of `new T`, a
+/// typed declaration or parameter, an enhanced-for variable.
+fn java_receiver_pattern(index: usize, r: &str) -> String {
+    match index {
+        0 => format!(r"\b{r}\b\s*=\s*new\s+([A-Za-z_][\w.]*)"),
+        1 => format!(r"\b([A-Z][\w.]*)\s*{TYPE_ARGS}\s+{r}\b\s*[=;,)]"),
+        _ => format!(r"\bfor\s*\(\s*(?:final\s+)?([A-Z][\w.]*)\s*{TYPE_ARGS}\s+{r}\s*:"),
+    }
+}
+
+/// Whether `line` could match Java's receiver pattern `index` for
+/// `receiver` (unescaped); never false where it does. Each pattern writes
+/// the receiver, then past whitespace (`\s` is Unicode's White_Space, as
+/// `trim_start` reads it): `=` and `new`; `=`, `;`, `,` or `)`; `:` after a
+/// `for`.
+fn java_line_may_match(index: usize, line: &str, receiver: &str) -> bool {
+    match index {
+        0 => writes_assignment_of(line, receiver, "new"),
+        1 => writes_before_terminator(line, receiver),
+        _ => {
+            line.contains("for")
+                && occurrences(line, receiver)
+                    .any(|at| line[at + receiver.len()..].trim_start().starts_with(':'))
+        }
+    }
+}
+
 /// Per-language patterns recovering a local variable's (or typed parameter's)
 /// declared type from its declaration/initializer line. Each regex captures the
 /// type in group 1; `r` is the already-escaped receiver name. Ordered
@@ -4779,11 +5293,9 @@ fn local_receiver_type_patterns_tagged(language: Language, r: &str) -> Vec<(Rege
         ],
         // A generic or array type (`Pair<L, R> pair`, `String[] args`) and an
         // enhanced-for variable (upstream #2171).
-        Language::Java => vec![
-            format!(r"\b{r}\b\s*=\s*new\s+([A-Za-z_][\w.]*)"),
-            format!(r"\b([A-Z][\w.]*)\s*{TYPE_ARGS}\s+{r}\b\s*[=;,)]"),
-            format!(r"\bfor\s*\(\s*(?:final\s+)?([A-Z][\w.]*)\s*{TYPE_ARGS}\s+{r}\s*:"),
-        ],
+        Language::Java => (0..JAVA_RECEIVER_PATTERNS)
+            .map(|index| java_receiver_pattern(index, r))
+            .collect(),
         Language::Kotlin => vec![
             format!(r"\b{r}\b\s*=\s*([A-Z][\w.]*)\s*\("),
             format!(r"\b{r}\b\s*:\s*([A-Z][\w.]*)"),
@@ -4979,6 +5491,20 @@ pub(crate) fn infer_local_receiver_declaration(
             )
         })
     };
+    // Java's patterns compile one at a time, once a line could match that
+    // one ([`java_line_may_match`]): a parameter list (`JsonWriter out,`)
+    // needs only the second, and each costs about half a millisecond.
+    let java_compiled: [OnceCell<Arc<PatternSet>>; JAVA_RECEIVER_PATTERNS] = Default::default();
+    let java_pattern = |index: usize| {
+        java_compiled[index].get_or_init(|| {
+            context.compiled_patterns(&format!("receiver:java:{escaped}:{index}"), &|| {
+                Regex::new(&java_receiver_pattern(index, &escaped))
+                    .ok()
+                    .map(|re| vec![(re, PatternCheck::None)])
+                    .unwrap_or_default()
+            })
+        })
+    };
     // The file's lines, `split('\n')` with each `\r` trimmed, from its
     // cached facts rather than a copy split per call (W5-08).
     let facts = context.source_facts(&reference.file_path)?;
@@ -5007,19 +5533,26 @@ pub(crate) fn infer_local_receiver_declaration(
         if !line_may_declare(reference.language, line, scan_receiver) {
             return None;
         }
-        for (re, check) in patterns().iter() {
-            if let Some(caps) = re.captures(line) {
-                if let (Some(whole), Some(m)) = (caps.get(0), caps.get(1)) {
-                    if !check.passes(line, whole, m) {
-                        continue;
-                    }
-                    if let Some(ty) = normalize_inferred_type_name(m.as_str()) {
-                        return Some((ty, m.as_str().to_string()));
-                    }
-                }
+        let declared = |re: &Regex, check: PatternCheck| {
+            let caps = re.captures(line)?;
+            let (whole, m) = (caps.get(0)?, caps.get(1)?);
+            if !check.passes(line, whole, m) {
+                return None;
             }
+            normalize_inferred_type_name(m.as_str()).map(|ty| (ty, m.as_str().to_string()))
+        };
+        if reference.language == Language::Java {
+            return (0..JAVA_RECEIVER_PATTERNS)
+                .filter(|&index| java_line_may_match(index, line, scan_receiver))
+                .find_map(|index| {
+                    java_pattern(index)
+                        .iter()
+                        .find_map(|(re, check)| declared(re, *check))
+                });
         }
-        None
+        patterns()
+            .iter()
+            .find_map(|(re, check)| declared(re, *check))
     };
     // The nearest declaration above the call, each line of the scope read
     // once per receiver however many calls ask (table 9.1 row 24).
@@ -5175,7 +5708,7 @@ fn writes_before_terminator(line: &str, name: &str) -> bool {
 
 /// The byte offsets where `needle` starts in `text`, overlapping ones
 /// included (`aa` twice in `aaa`).
-fn occurrences<'t>(text: &'t str, needle: &'t str) -> impl Iterator<Item = usize> + 't {
+pub(crate) fn occurrences<'t>(text: &'t str, needle: &'t str) -> impl Iterator<Item = usize> + 't {
     let step = needle.chars().next().map_or(1, char::len_utf8);
     let mut from = 0;
     std::iter::from_fn(move || {
@@ -6290,12 +6823,29 @@ pub fn match_method_call(
                 crate::awaited::AwaitedInference::Inferred {
                     type_name,
                     file_path,
+                    factory_file,
                 } => {
                     // Resolve on the awaited type from its own file, and accept
                     // only a method that file's type declares (upstream v1.6.1).
+                    // KEEP-RUST: a TS/JS call walks the type's supertypes only
+                    // when the call's own file declares the awaited function:
+                    // then its return annotation and that file's imports name
+                    // the type, as for a typed local. A function of another
+                    // module names the type through that module's annotation
+                    // and imports, which a sync of the call's file does not
+                    // read again, so the call takes only a method the type
+                    // declares itself (a TS/JS walk starts only at a type the
+                    // call's own file writes). Colby walks both.
                     let mut at_type = reference.clone();
                     at_type.file_path = file_path.clone();
-                    let typed = resolve_method_on_type(
+                    let supertypes = if is_js_family(reference.language)
+                        && factory_file != reference.file_path
+                    {
+                        Supertypes::Skip
+                    } else {
+                        Supertypes::Walk
+                    };
+                    let typed = method_on_type(
                         &type_name,
                         &method_name,
                         &at_type,
@@ -6304,6 +6854,7 @@ pub fn match_method_call(
                         ResolvedBy::InstanceMethod,
                         None,
                         0,
+                        supertypes,
                     )?;
                     let target = context.get_node_by_id_shared(&typed.target_node_id)?;
                     if target.qualified_name.starts_with(&format!("{type_name}::"))
@@ -6619,12 +7170,15 @@ pub fn match_method_call(
                         callable_on_a_value(method, reference, context)
                     })
                 {
-                    return Some(ResolvedRef::new(
-                        reference.clone(),
-                        method_node.id,
-                        0.8,
-                        ResolvedBy::InstanceMethod,
-                    ));
+                    return Some(
+                        ResolvedRef::new(
+                            reference.clone(),
+                            method_node.id,
+                            0.8,
+                            ResolvedBy::InstanceMethod,
+                        )
+                        .guessed_by_name(),
+                    );
                 }
             }
         }
@@ -6762,12 +7316,27 @@ pub fn match_method_call(
             && !crate::ruby_scope::is_self_receiver(&object_or_class)
             && !names_owner(&target_methods[0]))
     {
-        return Some(ResolvedRef::new(
-            reference.clone(),
-            target_methods[0].id.clone(),
-            0.7,
-            ResolvedBy::InstanceMethod,
-        ));
+        // A wrapper handing its call on to another object
+        // (`wrapped.unbind(value)` inside `unbind`) names its own method by
+        // a shared word: that guess is the caller itself, and no answer, as
+        // in the scorer below (upstream `0b194448`).
+        if crate::self_loops::is_foreign_receiver_self_loop(
+            &target_methods[0],
+            &object_or_class,
+            reference,
+            context,
+        ) {
+            return None;
+        }
+        return Some(
+            ResolvedRef::new(
+                reference.clone(),
+                target_methods[0].id.clone(),
+                0.7,
+                ResolvedBy::InstanceMethod,
+            )
+            .guessed_by_name(),
+        );
     }
 
     if target_methods.len() > 1 {
@@ -6823,12 +7392,15 @@ pub fn match_method_call(
         // (upstream #2221).
         if let Some(best) = best_match {
             if best_score >= 2 && best.id != reference.from_node_id {
-                return Some(ResolvedRef::new(
-                    reference.clone(),
-                    best.id.clone(),
-                    0.65,
-                    ResolvedBy::InstanceMethod,
-                ));
+                return Some(
+                    ResolvedRef::new(
+                        reference.clone(),
+                        best.id.clone(),
+                        0.65,
+                        ResolvedBy::InstanceMethod,
+                    )
+                    .guessed_by_name(),
+                );
             }
         }
     }
@@ -7442,6 +8014,65 @@ fn drop_last(path: &str) -> Vec<&str> {
     }
 }
 
+/// Whether [`find_best_match`] picked `best` because it is THE definition in
+/// the call site's own file (`isDecisiveSameFileMatch`, upstream `cde4cd74`),
+/// so the match scores as a lone candidate does (0.9) rather than by how many
+/// folders the paths share: a shallow file's own function read as a guess
+/// across unrelated modules (0.4), and lost to a framework's naming guess
+/// that sent the name to another file (ASP.NET's took a Blazor component's
+/// `ToastService` property for the `ToastService` class). Decisive only when:
+///
+/// - `best` is the only candidate in that file: line distance is what
+///   separates several, and it is no evidence;
+/// - `best` is not the caller itself: `super.onCreate()`,
+///   `parent::__construct()` and `json.dumps` inside `dumps` arrive here
+///   without their receiver, and recursion cannot be told apart from them;
+/// - a member of a type, module or namespace belongs to one the caller is
+///   inside: a bare call does not reach a sibling class's method because the
+///   file declares it, nor is okhttp's `Dns()` in one class the `Dns` entry
+///   of the enum beside it. A method's owner is always such a scope; another
+///   member's owner is one only when the file declares it as something other
+///   than a function or method, whose nested definitions lexical
+///   reachability already scoped.
+fn is_decisive_same_file_match(
+    best: &Node,
+    reference: &RefView,
+    candidates: &[Arc<Node>],
+    context: &dyn ResolutionContext,
+) -> bool {
+    if best.file_path != reference.file_path || best.id == reference.from_node_id {
+        return false;
+    }
+    if candidates
+        .iter()
+        .any(|c| c.id != best.id && c.file_path == reference.file_path)
+    {
+        return false;
+    }
+    let Some(sep) = best.qualified_name.rfind("::").filter(|&sep| sep > 0) else {
+        return best.kind != NodeKind::Method;
+    };
+    let owner = &best.qualified_name[..sep];
+    if best.kind != NodeKind::Method {
+        let owner_name = owner.rfind("::").map_or(owner, |cut| &owner[cut + 2..]);
+        let only_callables = context
+            .get_nodes_by_qualified_name_shared(owner)
+            .iter()
+            .filter(|n| n.file_path == best.file_path && n.name == owner_name)
+            .all(|n| matches!(n.kind, NodeKind::Function | NodeKind::Method));
+        if only_callables {
+            return true;
+        }
+    }
+    context
+        .get_node_by_id_shared(&reference.from_node_id)
+        .is_some_and(|from| {
+            from.qualified_name
+                .strip_prefix(owner)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+        })
+}
+
 /// Find the best matching node among multiple candidates (`findBestMatch`,
 /// `name-matcher.ts:973-1055`).
 pub(crate) fn find_best_match<'a, T: Borrow<Node>>(
@@ -7450,6 +8081,8 @@ pub(crate) fn find_best_match<'a, T: Borrow<Node>>(
 ) -> Option<&'a Node> {
     let mut best_score = -1.0f64;
     let mut best_node: Option<&Node> = None;
+    // The later candidates scoring `best_score`, beside `best_node`.
+    let mut tied: Vec<&Node> = Vec::new();
 
     for candidate in candidates {
         let candidate = candidate.borrow();
@@ -7459,8 +8092,15 @@ pub(crate) fn find_best_match<'a, T: Borrow<Node>>(
             score += 100.0;
         }
         score += compute_path_proximity(&reference.file_path, &candidate.file_path);
-        if candidate.language == reference.language {
-            score += 50.0;
+        // C, C++ and Objective-C rank as one language; between them the very
+        // language adds a point, which only breaks a tie: a directory nearer
+        // counts 15 (upstream #3052).
+        if same_ranking_language(candidate.language, reference.language) {
+            score += if candidate.language == reference.language {
+                51.0
+            } else {
+                50.0
+            };
         } else {
             score -= 80.0;
         }
@@ -7512,10 +8152,80 @@ pub(crate) fn find_best_match<'a, T: Borrow<Node>>(
         if score > best_score {
             best_score = score;
             best_node = Some(candidate);
+            tied.clear();
+        } else if score == best_score {
+            tied.push(candidate);
         }
     }
 
+    // Proximity is capped, so on a deep tree two copies of one symbol in
+    // sibling modules tie: the caller's own copy, when it is uniquely
+    // closest, wins (upstream `81559dcc`).
+    if !tied.is_empty() {
+        let tied: Vec<&Node> = best_node.into_iter().chain(tied).collect();
+        if let Some(copy) = closest_copy(reference, &tied) {
+            return Some(copy);
+        }
+    }
     best_node
+}
+
+/// Whether `best` is the [`closest_copy`] among the `candidates`
+/// [`find_best_match`] weighs: those it ranks as the reference's own
+/// language ([`same_ranking_language`]) when one is.
+fn is_closest_copy(best: &Node, reference: &RefView, candidates: &[Arc<Node>]) -> bool {
+    let own_language = candidates
+        .iter()
+        .any(|c| same_ranking_language(c.language, reference.language));
+    let weighed: Vec<&Node> = candidates
+        .iter()
+        .filter(|c| !own_language || same_ranking_language(c.language, reference.language))
+        .map(AsRef::as_ref)
+        .collect();
+    closest_copy(reference, &weighed).is_some_and(|copy| copy.id == best.id)
+}
+
+/// The leading directory segments two file paths share, uncapped
+/// (`sharedDirDepth`).
+fn shared_dir_depth(file_path1: &str, file_path2: &str) -> usize {
+    drop_last(file_path1)
+        .iter()
+        .zip(drop_last(file_path2).iter())
+        .take_while(|(a, b)| a == b)
+        .count()
+}
+
+/// When every candidate is a copy of one symbol — the same qualified name,
+/// kind and file name, as when a module is duplicated under another source
+/// root (`rc2/…` beside `rcpro2/…`) — the copy whose file shares the longest
+/// directory prefix with the reference: the one in the caller's own module
+/// (`closestCopy`, upstream `81559dcc`). `None` when the candidates are not
+/// all copies or no copy is uniquely closest.
+fn closest_copy<'a>(reference: &RefView, candidates: &[&'a Node]) -> Option<&'a Node> {
+    let (first, _) = candidates
+        .split_first()
+        .filter(|(_, rest)| !rest.is_empty())?;
+    let base = crate::pathutil::basename(&first.file_path);
+    let mut best: Option<&'a Node> = None;
+    let mut best_depth = 0usize;
+    let mut unique = false;
+    for &candidate in candidates {
+        if candidate.qualified_name != first.qualified_name
+            || candidate.kind != first.kind
+            || crate::pathutil::basename(&candidate.file_path) != base
+        {
+            return None;
+        }
+        let depth = shared_dir_depth(&reference.file_path, &candidate.file_path);
+        if best.is_none() || depth > best_depth {
+            best_depth = depth;
+            best = Some(candidate);
+            unique = true;
+        } else if depth == best_depth {
+            unique = false;
+        }
+    }
+    best.filter(|_| unique)
 }
 
 /// Fuzzy match — last resort with lower confidence (`matchFuzzy`,
@@ -7746,6 +8456,9 @@ pub fn match_fuzzy(reference: &RefView, context: &dyn ResolutionContext) -> Opti
         && is_out_of_repo_binding(&reference.reference_name, reference, context);
     if bare_js_rejects
         || out_of_repo
+        // A bare supertype its ES module doesn't import is the module's own
+        // or a global one, here as in exact matching (upstream #2726).
+        || crate::ts_global_scope::is_out_of_scope_bare_supertype(candidate, reference, context)
         || (candidate.kind == NodeKind::Method
             && (is_bare_go_call(reference, context) || rust_shape == Some(RustCallShape::Bare)))
         // A bare PHP call is a function call (case-insensitive, so fuzzy may
@@ -7759,7 +8472,9 @@ pub fn match_fuzzy(reference: &RefView, context: &dyn ResolutionContext) -> Opti
     {
         return None;
     }
-    let is_cross_language = candidate.language != reference.language;
+    // Another language family's candidate is the weaker guess (upstream
+    // #3052): a `.tsx` file's call into `.ts` is not one.
+    let is_cross_language = !same_language_family(candidate.language, reference.language);
     Some(ResolvedRef::new(
         reference.clone(),
         candidate.id.clone(),
@@ -9729,7 +10444,13 @@ mod tests {
         files: std::collections::HashSet<String>,
         file_content: HashMap<String, String>,
         supertypes: HashMap<(String, Language), Vec<String>>,
+        /// A node id's `extends`/`implements` targets; any entry makes the
+        /// context read the edges ([`ResolutionContext::reads_supertype_nodes`]).
+        supertype_nodes: HashMap<String, Vec<Node>>,
         imports: HashMap<String, Vec<ImportMapping>>,
+        /// The keys of the pattern sets compiled through this context, in
+        /// order ([`ResolutionContext::compiled_patterns`]).
+        pattern_keys: std::cell::RefCell<Vec<String>>,
     }
 
     impl Ctx {
@@ -9770,6 +10491,10 @@ mod tests {
             self.imports.insert(path.to_string(), mappings);
             self
         }
+        fn supertype_nodes(mut self, id: &str, sups: Vec<Node>) -> Self {
+            self.supertype_nodes.insert(id.to_string(), sups);
+            self
+        }
         /// Declare `type_name` imported into `path`, ADDING to any mappings the
         /// file already has. A real ESM file that names a type from another file
         /// carries this import statement; the mock reports none unless a test
@@ -9791,6 +10516,14 @@ mod tests {
     }
 
     impl ResolutionContext for Ctx {
+        fn compiled_patterns(
+            &self,
+            key: &str,
+            build: &dyn Fn() -> Vec<(regex::Regex, PatternCheck)>,
+        ) -> Arc<Vec<(regex::Regex, PatternCheck)>> {
+            self.pattern_keys.borrow_mut().push(key.to_string());
+            Arc::new(build())
+        }
         fn get_nodes_in_file(&self, file_path: &str) -> Vec<Node> {
             self.in_file.get(file_path).cloned().unwrap_or_default()
         }
@@ -9833,6 +10566,15 @@ mod tests {
         fn get_import_mappings(&self, file_path: &str, _language: Language) -> Vec<ImportMapping> {
             self.imports.get(file_path).cloned().unwrap_or_default()
         }
+        fn reads_supertype_nodes(&self) -> bool {
+            !self.supertype_nodes.is_empty()
+        }
+        fn get_supertype_nodes(&self, id: &str) -> Vec<Arc<Node>> {
+            self.supertype_nodes
+                .get(id)
+                .map(|nodes| nodes.iter().cloned().map(Arc::new).collect())
+                .unwrap_or_default()
+        }
     }
 
     // ---- Node / RefView builders --------------------------------------------
@@ -9861,6 +10603,81 @@ mod tests {
             return_type: None,
             updated_at: 0,
         }
+    }
+
+    /// Java's receiver patterns compile one at a time, once a line could
+    /// match that one: a parameter (`JsonWriter out,`) compiles the typed
+    /// declaration's pattern alone, and finds the type the whole set finds.
+    #[test]
+    fn java_receiver_patterns_compile_only_what_a_line_could_match() {
+        let source = "class W {\n  void write(JsonWriter out, Number value) {\n    out.value(value);\n  }\n}\n";
+        let mut method = mk(
+            "method:write",
+            NodeKind::Method,
+            "write",
+            "W::write",
+            "W.java",
+            Language::Java,
+        );
+        method.start_line = 2;
+        method.end_line = 4;
+        let ctx = Ctx::default()
+            .file("W.java", source)
+            .nodes_in_file("W.java", vec![method]);
+        let r = refv("out.value", EdgeKind::Calls, "W.java", Language::Java, 3);
+        assert_eq!(
+            infer_local_receiver_type("out", &r, &ctx).as_deref(),
+            Some("JsonWriter")
+        );
+        assert_eq!(*ctx.pattern_keys.borrow(), ["receiver:java:out:1"]);
+        let whole = local_receiver_type_patterns(Language::Java, "out");
+        let line = "  void write(JsonWriter out, Number value) {";
+        let found = whole
+            .iter()
+            .find_map(|(re, _)| re.captures(line).map(|caps| caps[1].to_string()));
+        assert_eq!(found.as_deref(), Some("JsonWriter"));
+    }
+
+    /// [`java_line_may_match`] never says no where its pattern matches, with
+    /// Unicode whitespace between the parts too.
+    #[test]
+    fn java_line_may_match_holds_wherever_its_pattern_matches() {
+        let templates = [
+            "Foo {r} = new Bar();",
+            "{r}\u{3000}=\u{a0}new Bar()",
+            "{r}=new Bar()",
+            "final List<String> {r} = new ArrayList<>();",
+            "JsonWriter {r}, Number v",
+            "void f(JsonWriter {r})",
+            "Map<K, V>[] {r};",
+            "Foo\t{r}\u{2003};",
+            "for (Item {r} : items)",
+            "for(final Map.Entry<K, V> {r}\u{a0}: map.entrySet())",
+            "for (int[] {r}: rows)",
+            "{r}.call(); x = {r}",
+            "{r} == new X",
+            "{r} += 1",
+            "for (Item a{r} : items)",
+            "Foo a{r} = new Bar();",
+        ];
+        let mut matched = [0usize; JAVA_RECEIVER_PATTERNS];
+        for receiver in ["out", "value", "e", "x$y", "\u{e9}t\u{e9}"] {
+            let escaped = regex_escape(receiver);
+            for (index, count) in matched.iter_mut().enumerate() {
+                let re = Regex::new(&java_receiver_pattern(index, &escaped)).unwrap();
+                for template in templates {
+                    let line = template.replace("{r}", receiver);
+                    if re.is_match(&line) {
+                        *count += 1;
+                        assert!(
+                            java_line_may_match(index, &line, receiver),
+                            "pattern {index} matches `{line}`"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(matched.iter().all(|&count| count > 0), "{matched:?}");
     }
 
     fn refv(name: &str, kind: EdgeKind, path: &str, lang: Language, line: i64) -> RefView {
@@ -10239,26 +11056,87 @@ mod tests {
 
     #[test]
     fn exact_name_single_cross_language_half_confidence() {
-        // Single candidate but a different language within the same family (web)
-        // — passes the gate for Calls (other kind) yet is cross-language.
+        // Single candidate in another language family (Python calling C):
+        // name matching gives it 0.5; the gate on the chosen result judges
+        // the code boundary afterwards.
         let n = mk(
             "function:x",
             NodeKind::Function,
             "run",
             "run",
-            "src/a.jsx",
-            Language::Jsx,
+            "native/run.c",
+            Language::C,
         );
         let ctx = Ctx::default().name("run", vec![n]);
-        let r = refv("run", EdgeKind::Calls, "src/b.ts", Language::TypeScript, 1);
+        let r = refv("run", EdgeKind::Calls, "app/b.py", Language::Python, 1);
         let res = match_by_exact_name(&r, &ctx).expect("single cross match");
         assert!((res.confidence - 0.5).abs() < 1e-9);
     }
 
+    /// #3052: the one candidate of a name in another language of the
+    /// reference's family is no cross-language guess: a `.jsx` helper
+    /// called from `.ts`, `.ts` from `.tsx`, Java from Kotlin, C from
+    /// Objective-C, Swift from Objective-C.
+    #[test]
+    fn c14_a_lone_candidate_in_the_references_family_scores_0_9() {
+        for (candidate_path, candidate_language, reference_path, reference_language) in [
+            ("src/a.jsx", Language::Jsx, "src/b.ts", Language::TypeScript),
+            ("src/a.ts", Language::TypeScript, "src/b.tsx", Language::Tsx),
+            ("src/A.java", Language::Java, "src/B.kt", Language::Kotlin),
+            ("src/a.c", Language::C, "src/b.m", Language::ObjC),
+            ("src/A.swift", Language::Swift, "src/b.m", Language::ObjC),
+        ] {
+            let n = mk(
+                "function:x",
+                NodeKind::Function,
+                "run",
+                "run",
+                candidate_path,
+                candidate_language,
+            );
+            let ctx = Ctx::default().name("run", vec![n]);
+            let r = refv(
+                "run",
+                EdgeKind::Calls,
+                reference_path,
+                reference_language,
+                1,
+            );
+            let res = match_by_exact_name(&r, &ctx).expect("single family match");
+            assert_eq!(
+                (reference_path, res.confidence),
+                (reference_path, 0.9),
+                "{candidate_path}"
+            );
+        }
+    }
+
+    /// #3052: judging a lone candidate by family lets no Go call into C
+    /// through: the two are no family, so the match stays a 0.5 guess, and
+    /// the gate on the chosen result still wants the cgo bridge.
+    #[test]
+    fn c14_a_go_call_into_c_still_needs_the_cgo_bridge() {
+        let add = mk(
+            "function:add",
+            NodeKind::Function,
+            "add",
+            "add",
+            "native/add.c",
+            Language::C,
+        );
+        let ctx = Ctx::default()
+            .name("add", vec![add.clone()])
+            .node_by_id(add);
+        let r = refv("add", EdgeKind::Calls, "cmd/main.go", Language::Go, 3);
+        let res = match_by_exact_name(&r, &ctx).expect("single cross match");
+        assert!((res.confidence - 0.5).abs() < 1e-9, "{}", res.confidence);
+        assert!(gate_language_match(Some(res), &r, &ctx).is_none());
+    }
+
     #[test]
     fn exact_name_multi_candidate_ranks_same_file_high_confidence() {
-        // Multiple candidates; the same-file one wins and shares >=2 leading dir
-        // segments with the ref (proximity 2*15=30 >= 30) => confidence 0.7.
+        // Multiple candidates; the same-file one wins, and as the one candidate
+        // in the reference's own file it is a settled pick => confidence 0.9.
         let same = mk(
             "function:same",
             NodeKind::Function,
@@ -10285,6 +11163,39 @@ mod tests {
         );
         let res = match_by_exact_name(&r, &ctx).expect("multi match");
         assert_eq!(res.target_node_id, "function:same");
+        assert!((res.confidence - 0.9).abs() < 1e-9);
+    }
+
+    #[test]
+    fn exact_name_multi_candidate_near_pick_high_confidence() {
+        // Multiple candidates; the winner, in another file, shares >=2 leading
+        // dir segments with the ref (proximity 2*15=30 >= 30) => confidence 0.7.
+        let near = mk(
+            "function:near",
+            NodeKind::Function,
+            "run",
+            "run",
+            "src/app/a.ts",
+            Language::TypeScript,
+        );
+        let other = mk(
+            "function:other",
+            NodeKind::Function,
+            "run",
+            "run",
+            "far/away/x.ts",
+            Language::TypeScript,
+        );
+        let ctx = Ctx::default().name("run", vec![near, other]);
+        let r = refv(
+            "run",
+            EdgeKind::Calls,
+            "src/app/b.ts",
+            Language::TypeScript,
+            5,
+        );
+        let res = match_by_exact_name(&r, &ctx).expect("multi near match");
+        assert_eq!(res.target_node_id, "function:near");
         assert!((res.confidence - 0.7).abs() < 1e-9);
     }
 
@@ -10317,6 +11228,598 @@ mod tests {
         );
         let res = match_by_exact_name(&r, &ctx).expect("multi far match");
         assert!((res.confidence - 0.4).abs() < 1e-9);
+    }
+
+    // ---- exact-name confidence: what decided the pick scores it ------------
+
+    /// `node` starting and ending at `line`.
+    fn at_line(mut node: Node, line: i64) -> Node {
+        node.start_line = line;
+        node.end_line = line;
+        node
+    }
+
+    /// `node` spanning `start..=end`.
+    fn spanning(mut node: Node, start: i64, end: i64) -> Node {
+        node.start_line = start;
+        node.end_line = end;
+        node
+    }
+
+    /// `reference` written inside the node `from`.
+    fn from(mut reference: RefView, from: &str) -> RefView {
+        reference.from_node_id = from.to_string();
+        reference
+    }
+
+    #[track_caller]
+    fn assert_match(result: Option<ResolvedRef>, target: &str, confidence: f64) {
+        let result =
+            result.unwrap_or_else(|| panic!("no match; expected {target} at {confidence}"));
+        assert_eq!(
+            (result.target_node_id.as_str(), result.confidence),
+            (target, confidence)
+        );
+    }
+
+    /// #211: the one candidate the scope filters leave is the match, counted
+    /// after them: a Rust `impl Error` whose enum-member namesake the
+    /// supertype filter drops reaches the trait at 0.9, not at the proximity
+    /// score of a pick between two.
+    #[test]
+    fn x12_the_survivor_of_the_scope_filters_scores_as_a_lone_candidate() {
+        let member = mk(
+            "enum_member:Error",
+            NodeKind::EnumMember,
+            "Error",
+            "MapperError::Error",
+            "src/lib.rs",
+            Language::Rust,
+        );
+        let trait_node = mk(
+            "trait:Error",
+            NodeKind::Trait,
+            "Error",
+            "Error",
+            "src/ports.rs",
+            Language::Rust,
+        );
+        let ctx = Ctx::default().name("Error", vec![member, trait_node]);
+        let r = refv(
+            "Error",
+            EdgeKind::Implements,
+            "src/lib.rs",
+            Language::Rust,
+            8,
+        );
+        assert_match(match_by_exact_name(&r, &ctx), "trait:Error", 0.9);
+    }
+
+    /// #211: a survivor the filters cut out of several candidates, in
+    /// another language of the reference's code family, is a 0.5 guess: a
+    /// bare Lua call reaches no table's method, which leaves the Luau
+    /// function.
+    #[test]
+    fn x12_a_survivor_in_another_language_of_the_code_family_is_a_guess() {
+        let method = mk(
+            "method:M::shared",
+            NodeKind::Method,
+            "shared",
+            "M::shared",
+            "lib/mod.lua",
+            Language::Lua,
+        );
+        let luau = mk(
+            "function:shared",
+            NodeKind::Function,
+            "shared",
+            "shared",
+            "lib/util.luau",
+            Language::Luau,
+        );
+        let ctx = Ctx::default().name("shared", vec![method, luau]);
+        let r = refv("shared", EdgeKind::Calls, "main.lua", Language::Lua, 2);
+        assert_match(match_by_exact_name(&r, &ctx), "function:shared", 0.5);
+    }
+
+    /// KEEP-RUST (#211): a survivor the filters cut out of several candidates,
+    /// in another language, is declined, where upstream gives it 0.5, when
+    /// its language or the reference's has no code family: the language gate
+    /// after the pipeline judges a pair only when both languages have one. A
+    /// GDScript `extends Node` is no C++ struct, and a Python class extending
+    /// `Node` no GDScript class, once the enum entry of the name is filtered
+    /// out. (A GDScript `extends` and a Rust struct: see
+    /// `kind_filter_does_not_reach_the_single_candidate_shortcut`.)
+    #[test]
+    fn x12_a_survivor_where_a_language_has_no_code_family_is_declined() {
+        let cases = [
+            (
+                "scripts/effect_manager.gd",
+                Language::Gdscript,
+                mk(
+                    "enum_member:Kind::Node",
+                    NodeKind::EnumMember,
+                    "Node",
+                    "Kind::Node",
+                    "native/kind.h",
+                    Language::Cpp,
+                ),
+                mk(
+                    "struct:Node",
+                    NodeKind::Struct,
+                    "Node",
+                    "Node",
+                    "native/node.h",
+                    Language::Cpp,
+                ),
+            ),
+            (
+                "app/tree.py",
+                Language::Python,
+                mk(
+                    "enum_member:Kind::Node",
+                    NodeKind::EnumMember,
+                    "Node",
+                    "Kind::Node",
+                    "app/kinds.py",
+                    Language::Python,
+                ),
+                mk(
+                    "class:Node",
+                    NodeKind::Class,
+                    "Node",
+                    "Node",
+                    "scripts/node.gd",
+                    Language::Gdscript,
+                ),
+            ),
+        ];
+        for (path, language, member, survivor) in cases {
+            let ctx = Ctx::default().name("Node", vec![member, survivor]);
+            let r = refv("Node", EdgeKind::Extends, path, language, 1);
+            assert_eq!(
+                match_by_exact_name(&r, &ctx).map(|res| res.target_node_id),
+                None,
+                "{path}"
+            );
+        }
+    }
+
+    /// #211: a survivor the filters cut out of several candidates, in another
+    /// code family than the reference's, scores 0.5 as upstream's does, and
+    /// the language gate after the pipeline keeps it only across a bridge: a
+    /// Python class extending `Node` is no C++ struct once the enum entry of
+    /// the name is filtered out.
+    #[test]
+    fn x12_a_survivor_from_another_code_family_is_left_to_the_language_gate() {
+        let member = mk(
+            "enum_member:Kind::Node",
+            NodeKind::EnumMember,
+            "Node",
+            "Kind::Node",
+            "native/kind.h",
+            Language::Cpp,
+        );
+        let strukt = mk(
+            "struct:Node",
+            NodeKind::Struct,
+            "Node",
+            "Node",
+            "native/node.h",
+            Language::Cpp,
+        );
+        let ctx = Ctx::default()
+            .name("Node", vec![member.clone(), strukt.clone()])
+            .node_by_id(member)
+            .node_by_id(strukt);
+        let r = refv(
+            "Node",
+            EdgeKind::Extends,
+            "app/tree.py",
+            Language::Python,
+            3,
+        );
+        assert_match(match_by_exact_name(&r, &ctx), "struct:Node", 0.5);
+        let picked = match_reference(&r, &ctx);
+        assert_match(picked.clone(), "struct:Node", 0.5);
+        // No bridge joins Python and C++, so the gate drops the pick.
+        assert_eq!(gate_language_match(picked, &r, &ctx), None);
+    }
+
+    /// `cde4cd74`: of several candidates, the one definition in the call
+    /// site's own file is a settled pick and scores 0.9 however shallow the
+    /// path.
+    #[test]
+    fn n58_the_one_definition_in_the_call_sites_file_is_a_settled_pick() {
+        let own = mk(
+            "function:x.helper",
+            NodeKind::Function,
+            "helper",
+            "helper",
+            "x.py",
+            Language::Python,
+        );
+        let other = mk(
+            "function:other.helper",
+            NodeKind::Function,
+            "helper",
+            "helper",
+            "pkg/other.py",
+            Language::Python,
+        );
+        let ctx = Ctx::default().name("helper", vec![other, own]);
+        let r = refv("helper", EdgeKind::Calls, "x.py", Language::Python, 5);
+        assert_match(match_by_exact_name(&r, &ctx), "function:x.helper", 0.9);
+    }
+
+    /// `cde4cd74`: a pick the file does not settle keeps the proximity score:
+    /// a second candidate in the file, where line distance decides, or the
+    /// caller itself, which a call that lost its receiver reaches too.
+    #[test]
+    fn n58_a_pick_the_file_does_not_settle_keeps_the_proximity_score() {
+        let first = at_line(
+            mk(
+                "function:helper@2",
+                NodeKind::Function,
+                "helper",
+                "helper",
+                "x.c",
+                Language::C,
+            ),
+            2,
+        );
+        let second = at_line(
+            mk(
+                "function:helper@4",
+                NodeKind::Function,
+                "helper",
+                "helper",
+                "x.c",
+                Language::C,
+            ),
+            4,
+        );
+        let other = mk(
+            "function:other.helper",
+            NodeKind::Function,
+            "helper",
+            "helper",
+            "lib/other.c",
+            Language::C,
+        );
+        let ctx = Ctx::default().name("helper", vec![other, first, second]);
+        let r = refv("helper", EdgeKind::Calls, "x.c", Language::C, 6);
+        assert_match(match_by_exact_name(&r, &ctx), "function:helper@4", 0.4);
+
+        let walk = mk(
+            "function:walk",
+            NodeKind::Function,
+            "walk",
+            "walk",
+            "x.py",
+            Language::Python,
+        );
+        let other = mk(
+            "function:other.walk",
+            NodeKind::Function,
+            "walk",
+            "walk",
+            "pkg/other.py",
+            Language::Python,
+        );
+        let ctx = Ctx::default().name("walk", vec![other, walk]);
+        let r = from(
+            refv("walk", EdgeKind::Calls, "x.py", Language::Python, 2),
+            "function:walk",
+        );
+        assert_match(match_by_exact_name(&r, &ctx), "function:walk", 0.4);
+    }
+
+    /// `cde4cd74`: the file settles a method only for a caller inside the
+    /// method's class, and another member only for a caller inside its
+    /// owner, unless the file declares that owner as nothing but a function
+    /// or method (lexical reachability scoped the member already) or not at
+    /// all. A sibling class's method and the entry of an enum beside the
+    /// caller keep the proximity score.
+    #[test]
+    fn n58_a_member_is_settled_only_inside_its_owner() {
+        let run = mk(
+            "method:A::run",
+            NodeKind::Method,
+            "run",
+            "A::run",
+            "x.cpp",
+            Language::Cpp,
+        );
+        let free = mk(
+            "function:run",
+            NodeKind::Function,
+            "run",
+            "run",
+            "pkg/other.h",
+            Language::Cpp,
+        );
+        let in_class = mk(
+            "method:A::go",
+            NodeKind::Method,
+            "go",
+            "A::go",
+            "x.cpp",
+            Language::Cpp,
+        );
+        let outside = mk(
+            "function:go",
+            NodeKind::Function,
+            "go",
+            "go",
+            "x.cpp",
+            Language::Cpp,
+        );
+        let ctx = Ctx::default()
+            .name("run", vec![free, run])
+            .node_by_id(in_class)
+            .node_by_id(outside);
+        let call = refv("run", EdgeKind::Calls, "x.cpp", Language::Cpp, 5);
+        assert_match(
+            match_by_exact_name(&from(call.clone(), "method:A::go"), &ctx),
+            "method:A::run",
+            0.9,
+        );
+        assert_match(
+            match_by_exact_name(&from(call, "function:go"), &ctx),
+            "method:A::run",
+            0.4,
+        );
+
+        // An enum's entry, read beside the enum by a function outside it.
+        let entry = mk(
+            "enum_member:Param::Dns",
+            NodeKind::EnumMember,
+            "Dns",
+            "Param::Dns",
+            "x.cpp",
+            Language::Cpp,
+        );
+        let class = mk(
+            "class:Dns",
+            NodeKind::Class,
+            "Dns",
+            "Dns",
+            "dns.h",
+            Language::Cpp,
+        );
+        let param = mk(
+            "enum:Param",
+            NodeKind::Enum,
+            "Param",
+            "Param",
+            "x.cpp",
+            Language::Cpp,
+        );
+        let make = mk(
+            "function:make",
+            NodeKind::Function,
+            "make",
+            "make",
+            "x.cpp",
+            Language::Cpp,
+        );
+        let ctx = Ctx::default()
+            .name("Dns", vec![class, entry])
+            .qualified("Param", vec![param])
+            .node_by_id(make);
+        let read = from(
+            refv("Dns", EdgeKind::References, "x.cpp", Language::Cpp, 6),
+            "function:make",
+        );
+        assert_match(
+            match_by_exact_name(&read, &ctx),
+            "enum_member:Param::Dns",
+            0.4,
+        );
+
+        // An owner the file declares only as a function, or not at all: the
+        // caller's whereabouts do not matter.
+        let inner = mk(
+            "function:outer::inner",
+            NodeKind::Function,
+            "inner",
+            "outer::inner",
+            "x.ts",
+            Language::TypeScript,
+        );
+        let elsewhere = mk(
+            "function:inner",
+            NodeKind::Function,
+            "inner",
+            "inner",
+            "lib/inner.ts",
+            Language::TypeScript,
+        );
+        let outer = spanning(
+            mk(
+                "function:outer",
+                NodeKind::Function,
+                "outer",
+                "outer",
+                "x.ts",
+                Language::TypeScript,
+            ),
+            1,
+            10,
+        );
+        let ctx = Ctx::default()
+            .name("inner", vec![elsewhere.clone(), inner])
+            .qualified("outer", vec![outer]);
+        let call = refv("inner", EdgeKind::Calls, "x.ts", Language::TypeScript, 5);
+        assert_match(
+            match_by_exact_name(&call, &ctx),
+            "function:outer::inner",
+            0.9,
+        );
+        let undeclared = mk(
+            "function:ns::helper",
+            NodeKind::Function,
+            "helper",
+            "ns::helper",
+            "x.cpp",
+            Language::Cpp,
+        );
+        let free = mk(
+            "function:helper",
+            NodeKind::Function,
+            "helper",
+            "helper",
+            "lib/helper.h",
+            Language::Cpp,
+        );
+        let ctx = Ctx::default().name("helper", vec![free, undeclared]);
+        let call = refv("helper", EdgeKind::Calls, "x.cpp", Language::Cpp, 5);
+        assert_match(match_by_exact_name(&call, &ctx), "function:ns::helper", 0.9);
+    }
+
+    /// `81559dcc`: proximity is capped, so on a deep tree two copies of one
+    /// symbol tie; the caller's own copy, uniquely closest, wins, and exact
+    /// matching scores it 0.8: the name is not in doubt, only which copy.
+    #[test]
+    fn n61_a_tie_among_copies_goes_to_the_callers_own_copy() {
+        let rc2 = mk(
+            "function:rc2.compute",
+            NodeKind::Function,
+            "compute",
+            "compute",
+            "a/b/c/d/e/f/rc2/util.py",
+            Language::Python,
+        );
+        let rcpro2 = mk(
+            "function:rcpro2.compute",
+            NodeKind::Function,
+            "compute",
+            "compute",
+            "a/b/c/d/e/f/rcpro2/util.py",
+            Language::Python,
+        );
+        let r = refv(
+            "compute",
+            EdgeKind::Calls,
+            "a/b/c/d/e/f/rcpro2/main.py",
+            Language::Python,
+            2,
+        );
+        let pool = [rc2.clone(), rcpro2.clone()];
+        assert_eq!(
+            find_best_match(&r, &pool).map(|best| best.id.as_str()),
+            Some("function:rcpro2.compute")
+        );
+        let ctx = Ctx::default().name("compute", vec![rc2, rcpro2]);
+        assert_match(
+            match_by_exact_name(&r, &ctx),
+            "function:rcpro2.compute",
+            0.8,
+        );
+    }
+
+    /// `81559dcc`: without a copy uniquely closest, or when the tied
+    /// candidates are not all copies of one symbol, the first of the tie
+    /// keeps the pick and the proximity score; the caller's own copy being
+    /// the caller keeps the proximity score too.
+    #[test]
+    fn n61_without_a_uniquely_closest_copy_the_pick_stays() {
+        let copy = |id: &str, path: &str| {
+            mk(
+                id,
+                NodeKind::Function,
+                "compute",
+                "compute",
+                path,
+                Language::Python,
+            )
+        };
+        let rc2 = copy("function:rc2", "a/b/c/d/e/f/rc2/util.py");
+        let rcpro2 = copy("function:rcpro2", "a/b/c/d/e/f/rcpro2/util.py");
+        let ctx = Ctx::default().name("compute", vec![rc2.clone(), rcpro2]);
+        let top = refv(
+            "compute",
+            EdgeKind::Calls,
+            "a/b/c/d/e/f/top.py",
+            Language::Python,
+            2,
+        );
+        assert_match(match_by_exact_name(&top, &ctx), "function:rc2", 0.7);
+
+        // Another file name: not a copy.
+        let tools = copy("function:tools", "a/b/c/d/e/f/rcpro2/tools.py");
+        let ctx = Ctx::default().name("compute", vec![rc2, tools]);
+        let r = refv(
+            "compute",
+            EdgeKind::Calls,
+            "a/b/c/d/e/f/rcpro2/main.py",
+            Language::Python,
+            2,
+        );
+        assert_match(match_by_exact_name(&r, &ctx), "function:rc2", 0.7);
+
+        let walk = |id: &str, path: &str| {
+            mk(
+                id,
+                NodeKind::Function,
+                "walk",
+                "walk",
+                path,
+                Language::Python,
+            )
+        };
+        let ctx = Ctx::default().name(
+            "walk",
+            vec![
+                walk("function:rc2.walk", "a/b/c/d/e/f/rc2/walk.py"),
+                walk("function:rcpro2.walk", "a/b/c/d/e/f/rcpro2/walk.py"),
+            ],
+        );
+        let r = from(
+            refv(
+                "walk",
+                EdgeKind::Calls,
+                "a/b/c/d/e/f/rcpro2/walk.py",
+                Language::Python,
+                2,
+            ),
+            "function:rcpro2.walk",
+        );
+        assert_match(match_by_exact_name(&r, &ctx), "function:rcpro2.walk", 0.7);
+    }
+
+    /// `81559dcc`: the tie rule is `find_best_match`'s, so an Erlang call
+    /// into a header two copies of an application define reaches the
+    /// caller's own copy too; its score stays the header pick's proximity
+    /// score, the 0.8 being exact matching's alone.
+    #[test]
+    fn n61_an_erlang_header_pick_takes_the_callers_own_copy() {
+        let header = |id: &str, path: &str| {
+            mk(
+                id,
+                NodeKind::Function,
+                "f",
+                "defs::f/1",
+                path,
+                Language::Erlang,
+            )
+        };
+        let ctx = Ctx::default().name(
+            "f",
+            vec![
+                header("function:rc2.f", "a/b/c/d/e/f/rc2/include/defs.hrl"),
+                header("function:rcpro2.f", "a/b/c/d/e/f/rcpro2/include/defs.hrl"),
+            ],
+        );
+        let r = refv(
+            "f/1",
+            EdgeKind::Calls,
+            "a/b/c/d/e/f/rcpro2/src/app.erl",
+            Language::Erlang,
+            3,
+        );
+        assert_match(match_reference(&r, &ctx), "function:rcpro2.f", 0.7);
     }
 
     // ================= match_by_qualified_name ================================
@@ -11441,7 +12944,25 @@ mod tests {
 
     #[test]
     fn fuzzy_single_cross_language_lower_confidence() {
-        // Only a cross-language (same family) callable => confidence 0.3.
+        // Only a callable in another language family => confidence 0.3.
+        let n = mk(
+            "function:x",
+            NodeKind::Function,
+            "run",
+            "run",
+            "src/A.java",
+            Language::Java,
+        );
+        let ctx = Ctx::default().lower("run", vec![n]);
+        let r = refv("run", EdgeKind::Calls, "src/b.ts", Language::TypeScript, 1);
+        let res = match_fuzzy(&r, &ctx).expect("fuzzy cross");
+        assert!((res.confidence - 0.3).abs() < 1e-9);
+    }
+
+    /// #3052: fuzzy matching judges its one candidate by family too: a
+    /// `.jsx` callable for a `.ts` call is no cross-language guess.
+    #[test]
+    fn c14_fuzzy_judges_its_candidate_by_family() {
         let n = mk(
             "function:x",
             NodeKind::Function,
@@ -11452,8 +12973,8 @@ mod tests {
         );
         let ctx = Ctx::default().lower("run", vec![n]);
         let r = refv("run", EdgeKind::Calls, "src/b.ts", Language::TypeScript, 1);
-        let res = match_fuzzy(&r, &ctx).expect("fuzzy cross");
-        assert!((res.confidence - 0.3).abs() < 1e-9);
+        let res = match_fuzzy(&r, &ctx).expect("fuzzy family");
+        assert!((res.confidence - 0.5).abs() < 1e-9, "{}", res.confidence);
     }
 
     #[test]
@@ -11611,6 +13132,153 @@ mod tests {
         let pool = [cross, same];
         let best = find_best_match(&r, &pool).expect("best");
         assert_eq!(best.id, "function:s");
+    }
+
+    /// #3052: C, C++ and Objective-C rank as one language. An Objective-C
+    /// call reaches the nearer of two C definitions, which both scored as
+    /// cross-language and declined before; a C++ call the C definition a
+    /// folder nearer than the C++ one, the very language only breaking a
+    /// tie: between a C and an Objective-C definition equally near, a C
+    /// call takes C's.
+    #[test]
+    fn c14_c_cpp_and_objc_rank_as_one_language() {
+        let function = |id: &str, name: &str, path: &str, language: Language| {
+            mk(id, NodeKind::Function, name, name, path, language)
+        };
+        let pool = [
+            function(
+                "function:win",
+                "setTls",
+                "native/win/win32_thread.c",
+                Language::C,
+            ),
+            function(
+                "function:posix",
+                "setTls",
+                "native/app/posix_thread.c",
+                Language::C,
+            ),
+        ];
+        let objc = refv(
+            "setTls",
+            EdgeKind::Calls,
+            "native/app/window.m",
+            Language::ObjC,
+            4,
+        );
+        assert_eq!(
+            find_best_match(&objc, &pool).map(|best| best.id.as_str()),
+            Some("function:posix")
+        );
+        let ctx = Ctx::default().name("setTls", pool.to_vec());
+        assert_match(match_by_exact_name(&objc, &ctx), "function:posix", 0.7);
+
+        let pool = [
+            function(
+                "function:cpp",
+                "getTime",
+                "native/lib/clock.cpp",
+                Language::Cpp,
+            ),
+            function("function:c", "getTime", "native/app/clock.c", Language::C),
+        ];
+        let cpp = refv(
+            "getTime",
+            EdgeKind::Calls,
+            "native/app/main.cpp",
+            Language::Cpp,
+            2,
+        );
+        assert_eq!(
+            find_best_match(&cpp, &pool).map(|best| best.id.as_str()),
+            Some("function:c")
+        );
+
+        let pool = [
+            function(
+                "function:objc",
+                "inputError",
+                "native/app/a.m",
+                Language::ObjC,
+            ),
+            function("function:c", "inputError", "native/app/b.c", Language::C),
+        ];
+        let plain = refv(
+            "inputError",
+            EdgeKind::Calls,
+            "native/app/main.c",
+            Language::C,
+            2,
+        );
+        assert_eq!(
+            find_best_match(&plain, &pool).map(|best| best.id.as_str()),
+            Some("function:c")
+        );
+    }
+
+    /// #3052: the ranking group is C, C++ and Objective-C alone. Swift, of
+    /// their family, stays a cross-language candidate for an Objective-C
+    /// call, and TypeScript and TSX rank as their own languages: a `.ts`
+    /// call takes the `.ts` definition over a nearer `.tsx` one.
+    #[test]
+    fn c14_only_c_cpp_and_objc_rank_as_one_language() {
+        let swift = mk(
+            "function:swift",
+            NodeKind::Function,
+            "tally",
+            "tally",
+            "native/app/Tally.swift",
+            Language::Swift,
+        );
+        let c = mk(
+            "function:c",
+            NodeKind::Function,
+            "tally",
+            "tally",
+            "native/lib/tally.c",
+            Language::C,
+        );
+        let objc = refv(
+            "tally",
+            EdgeKind::Calls,
+            "native/app/window.m",
+            Language::ObjC,
+            4,
+        );
+        let pool = [swift, c];
+        assert_eq!(
+            find_best_match(&objc, &pool).map(|best| best.id.as_str()),
+            Some("function:c")
+        );
+
+        let tsx = mk(
+            "method:App::scheduleCapture",
+            NodeKind::Method,
+            "scheduleCapture",
+            "App::scheduleCapture",
+            "web/components/App.tsx",
+            Language::Tsx,
+        );
+        let ts = mk(
+            "method:Store::scheduleCapture",
+            NodeKind::Method,
+            "scheduleCapture",
+            "Store::scheduleCapture",
+            "web/store/store.ts",
+            Language::TypeScript,
+        );
+        let r = refv(
+            "scheduleCapture",
+            EdgeKind::Calls,
+            "web/components/App.clipboard.ts",
+            Language::TypeScript,
+            4,
+        );
+        let pool = [tsx, ts];
+        assert_eq!(
+            find_best_match(&r, &pool).map(|best| best.id.as_str()),
+            Some("method:Store::scheduleCapture")
+        );
     }
 
     // ================= match_scoped_call_chain ================================
@@ -11928,6 +13596,79 @@ mod tests {
         )
         .expect("fqn disambiguation");
         assert_eq!(res.target_node_id, "method:a");
+    }
+
+    /// A TS call on a type its own file declares walks the declaration's
+    /// `extends` edges whether or not the caller names the file declaring
+    /// the class (`preferred_fqn`, which a typed local may pass): only a
+    /// call through a value another module exports stops the walk, and it
+    /// says so itself rather than through the file it passes.
+    #[test]
+    fn method_on_type_walks_a_ts_type_s_edges_whatever_file_the_caller_names() {
+        let widget = Node {
+            start_line: 2,
+            end_line: 2,
+            ..mk(
+                "class:widget",
+                NodeKind::Class,
+                "Widget",
+                "Widget",
+                "src/c.ts",
+                Language::TypeScript,
+            )
+        };
+        let zeta = Node {
+            start_line: 1,
+            end_line: 5,
+            ..mk(
+                "class:zeta",
+                NodeKind::Class,
+                "Zeta",
+                "Zeta",
+                "src/zeta.ts",
+                Language::TypeScript,
+            )
+        };
+        let render = Node {
+            start_line: 2,
+            end_line: 4,
+            ..mk(
+                "method:render",
+                NodeKind::Method,
+                "render",
+                "Zeta::render",
+                "src/zeta.ts",
+                Language::TypeScript,
+            )
+        };
+        let ctx = Ctx::default()
+            .name("render", vec![render])
+            .name("Widget", vec![widget])
+            .supertype_nodes("class:widget", vec![zeta]);
+        let r = refv(
+            "w.render",
+            EdgeKind::Calls,
+            "src/c.ts",
+            Language::TypeScript,
+            4,
+        );
+        for preferred in [None, Some("src/c.ts")] {
+            let res = resolve_method_on_type(
+                "Widget",
+                "render",
+                &r,
+                &ctx,
+                0.85,
+                ResolvedBy::InstanceMethod,
+                preferred,
+                0,
+            );
+            assert_eq!(
+                res.map(|res| res.target_node_id).as_deref(),
+                Some("method:render"),
+                "preferred_fqn {preferred:?}"
+            );
+        }
     }
 
     // ================= match_function_ref =====================================
@@ -16154,11 +17895,11 @@ mod tests {
     fn kind_filter_does_not_reach_the_single_candidate_shortcut() {
         // Measured on this repo: a GDScript `extends Node` had two same-named
         // rivals — an `enum_member Node` and a cross-language Rust `struct Node` —
-        // and `find_best_match` correctly declined both (the −80 cross-language
-        // penalty sinks every score below the −1.0 floor). Filtering the enum
-        // member out must NOT hand the survivor to the single-candidate shortcut,
-        // which skips that penalty and would fabricate the edge the scored path
-        // refused. These gates only ever remove an edge.
+        // and `find_best_match` declined both (the −80 cross-language penalty
+        // sinks every score below the −1.0 floor). The single-candidate branch
+        // counts after the filters, so the struct the kind filter leaves reaches
+        // it, and must be declined there: GDScript has no code family, so the
+        // language gate after the pipeline would let the edge through.
         let member = mk(
             "enum_member:Node",
             NodeKind::EnumMember,

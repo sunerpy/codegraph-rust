@@ -111,7 +111,11 @@ classifications:
 - `.metal`, `.cu`, and `.cuh` use the C++ grammar with dialect-specific preparse;
 - `.kt` and `.kts` pass a preparse that rewrites syntax newer than
   `tree-sitter-kotlin-ng` (`when` guards, multi-dollar strings) to same-length
-  equivalents; revisit it when the grammar learns them;
+  equivalents; revisit it when the grammar learns them; a Kotlin text that does
+  not end in a newline (a file, the source a branch-guard label reads, a viewer
+  code-block slice) is parsed with one newline appended, which only the parser
+  reads, because the grammar's 1.1.0 scanner does not return on a trailing `@`
+  or annotation; node positions and text still come from the original;
 - a JavaScript or JSX file whose leading comments carry Flow's `@flow` pragma
   (not `@noflow`) is TSX, parsed with the TSX grammar after the TypeScript
   spec's preparse blanks Flow-only syntax in `.js`, `.jsx`, `.mjs` and `.cjs`
@@ -147,12 +151,20 @@ packaging; the Rust crate ABI and actual fixtures decide compatibility.
 
 ## Held grammar versions
 
-`tree-sitter-swift` is pinned exactly to 0.7.3. Its scanner builds the `try!`
-entry of a 64-bit mask as `1UL << 32`, which a compiler with 32-bit `long`
-(MSVC) folds to 0, so the Windows build reads `try! Foo()` as a call of `! Foo`
-(upstream #2683). 0.7.4 fixes that line but regenerates the grammar: a call
-after an infix or prefix operator (`a + b.c()`, `!a.b()`) comes out as another
-tree, which the walker does not yet recognize as a member call. Upgrade it
-together with that walker change; the probe
-`pr2683_a_call_after_try_bang_links_what_it_calls`, ignored on Windows until
-then, is the acceptance test.
+`tree-sitter-swift` and `tree-sitter-scala` are pinned exactly (`=` in
+`crates/codegraph-extract/Cargo.toml`), and Dependabot leaves both alone
+(`.github/dependabot.yml`): each moves by hand, together with the extraction
+change its new trees need.
+
+`tree-sitter-swift` is pinned to 0.7.4. Its scanner writes the `try!` entry of a
+64-bit mask as `1ULL << FAKE_TRY_BANG` (bit 33 in 0.7.4), so an MSVC build reads
+`try! Foo()` as the other platforms do (upstream #2683; 0.7.3 wrote `1UL << 32`,
+which a compiler with a 32-bit `long` folds to 0). The grammar is regenerated:
+`if try await f() {` parses, `nil` is a `nil_literal`, and a member call after
+an infix or prefix operator (`a + b.c()`, `!a.b()`) is a call of the operator
+expression, which the walker names as 0.7.3's tree named it. The probe
+`pr2683_a_call_after_try_bang_links_what_it_calls` runs on every platform.
+
+`tree-sitter-scala` is held at 0.26.3. The later releases change two node
+types (`vararg`'s children and `arguments`' `indented_cases`) and grow the
+parser's tables, and no Scala extraction rule here needs them.

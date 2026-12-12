@@ -34,6 +34,8 @@ mod cases;
 mod literal;
 #[cfg(unix)]
 mod unreadable;
+#[cfg(windows)]
+mod unreadable_windows;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -43,6 +45,47 @@ use codegraph_bench::oracle::{canonicalize_db, diff_canonical};
 use codegraph_core::types::Language;
 
 use support::{Graph, Indexed, Project};
+
+/// The metadata rows [`run_case`] compares beside the canonical rows, by key
+/// prefix: what the cases that build their trees themselves (`unreadable`,
+/// `unreadable_windows`) and those that run their own flow (a framework or
+/// Lua loader change that finds a stored file gone, in `cases`) compare as
+/// well.
+const METADATA_PREFIXES: &[&str] = &[
+    "js_module_surface",
+    "cpp_type_surface",
+    "cpp_namespace_surface",
+    "java_type_heads",
+    "kotlin_surface",
+    "scala_surface",
+    "csharp_surface",
+    "member_surface",
+    "ruby_heads",
+    "cfml_heads",
+    "solidity_heads",
+    "swift_heads",
+    "objc_heads",
+    "go_heads",
+    "php_heads",
+    "lua_module",
+    "dart_heads",
+    "dart_library",
+    "shopify_themes",
+    "class_heads",
+    "control_inputs",
+    "frameworks_",
+    "dart_pubspec",
+    "synthesis_unindexed_inputs",
+    "synthesis_pass",
+    "play_routes",
+    "laravel_routes",
+    "drupal_refs",
+    "vapor_routes",
+    "rust_crate_roots",
+    "rn_bridge",
+    "binding_facts",
+    "lua_loaders",
+];
 
 /// The kind of change a case applies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -63,10 +106,13 @@ pub enum Change {
     /// A project control file changes: one resolution reads (`package.json`,
     /// `tsconfig.json`, `jsconfig.json` or a config it extends, a workspace
     /// member's manifest, a `.csproj` or `.props`, a `Cargo.toml`, a `go.mod`,
-    /// a Tauri config, an Angular workspace's `angular.json` or `nx.json`),
+    /// a Tauri config, an Angular workspace's `angular.json` or `nx.json`,
+    /// a folder a workspace glob's walk lists),
     /// the root `.gitignore`, `.git/info/exclude`, the index root's
-    /// `config.toml` or `codegraph.json`, or a Shopify theme marker
-    /// (`layout/theme.liquid`, `config/settings_schema.json`).
+    /// `config.toml` or `codegraph.json`, a Shopify theme marker
+    /// (`layout/theme.liquid`, `config/settings_schema.json`), or a file
+    /// that moves a folder's unchanged files in or out of scope (a
+    /// `project.godot`, a nested `.git` pointer).
     ControlFile,
     /// A `.h` header changes from C to C++ content, or an `.inc` include
     /// between PHP and Pascal content.
@@ -102,6 +148,8 @@ pub enum Op {
     Replace(&'static str, &'static str),
     Remove(&'static str),
     Rename(&'static str, &'static str),
+    /// Create one directory, whose parent exists: a watcher event names it.
+    Mkdir(&'static str),
     /// Write a file under a literal name, whose components may hold a `\`
     /// ([`literal::relative`]).
     #[cfg(unix)]
@@ -118,11 +166,18 @@ pub enum Op {
 /// No fixture file starts with a NUL.
 const LINK_MARKER: &str = "\0symlink -> ";
 
+/// How the final tree records a directory an edit made and left with no
+/// entry: an empty directory is in no other entry's path.
+const DIR_MARKER: &str = "\0directory";
+
 impl Op {
     /// The paths a watcher event batch for this operation names.
     fn paths(&self) -> Vec<&'static str> {
         match *self {
-            Self::Write(path, _) | Self::Replace(path, _) | Self::Remove(path) => vec![path],
+            Self::Write(path, _)
+            | Self::Replace(path, _)
+            | Self::Remove(path)
+            | Self::Mkdir(path) => vec![path],
             Self::Rename(from, to) => vec![from, to],
             #[cfg(unix)]
             Self::Literal(path, _) | Self::RemoveLiteral(path) | Self::Link(path, _) => {
@@ -145,6 +200,7 @@ pub struct Case {
     edit: Vec<Op>,
     edges_before: Vec<EdgeSpec>,
     edges_after: Vec<EdgeSpec>,
+    absent_before: Vec<EdgeSpec>,
     absent_after: Vec<EdgeSpec>,
     metadata_before: Vec<MetadataSpec>,
     metadata_after: Vec<MetadataSpec>,
@@ -154,6 +210,10 @@ pub struct Case {
     names_after: Vec<(&'static str, &'static str)>,
     detected_before: Vec<(&'static str, bool)>,
     detected_after: Vec<(&'static str, bool)>,
+    /// Files on disk the `before` index must not hold.
+    unindexed_before: Vec<&'static str>,
+    /// Files on disk no index of the final tree may hold, fresh or synced.
+    unindexed_after: Vec<&'static str>,
     /// Edits after the first, each applied and synced in turn.
     later: Vec<Vec<Op>>,
     /// The synthesis steps the last sync must run again (W9-00 row 27).
@@ -162,6 +222,8 @@ pub struct Case {
     keeps: Vec<&'static str>,
     /// Whether the last sync must run the synthesis stage whole.
     whole: bool,
+    /// Whether the last sync must run no synthesis step again.
+    reruns_nothing: bool,
     /// The paths written under a literal name, `before` or by an edit.
     literal: Vec<&'static str>,
     /// Files written beside the project root, in its parent directory, for
@@ -180,6 +242,7 @@ impl Case {
             edit: Vec::new(),
             edges_before: Vec::new(),
             edges_after: Vec::new(),
+            absent_before: Vec::new(),
             absent_after: Vec::new(),
             metadata_before: Vec::new(),
             metadata_after: Vec::new(),
@@ -189,10 +252,13 @@ impl Case {
             names_after: Vec::new(),
             detected_before: Vec::new(),
             detected_after: Vec::new(),
+            unindexed_before: Vec::new(),
+            unindexed_after: Vec::new(),
             later: Vec::new(),
             reruns: Vec::new(),
             keeps: Vec::new(),
             whole: false,
+            reruns_nothing: false,
             literal: Vec::new(),
             beside: Vec::new(),
         }
@@ -233,6 +299,13 @@ impl Case {
         self
     }
 
+    /// The last sync runs no synthesis step again: the stage does not run,
+    /// or keeps every step's output.
+    pub fn reruns_nothing(mut self) -> Self {
+        self.reruns_nothing = true;
+        self
+    }
+
     /// This case's `before` tree with a bystander beside it, and one edit
     /// that appends a comment line to the bystander alone: the sync runs the
     /// synthesis stage, and `step`, which reads no YAML file, keeps its
@@ -269,6 +342,7 @@ impl Case {
         self.reruns.clear();
         self.keeps = vec![step];
         self.whole = false;
+        self.reruns_nothing = false;
         self
     }
 
@@ -299,6 +373,13 @@ impl Case {
     /// Edit: move a file.
     pub fn rename(mut self, from: &'static str, to: &'static str) -> Self {
         self.current().push(Op::Rename(from, to));
+        self
+    }
+
+    /// Edit: create the directory `path`, whose parent exists (see
+    /// [`Op::Mkdir`]).
+    pub fn mkdir(mut self, path: &'static str) -> Self {
+        self.current().push(Op::Mkdir(path));
         self
     }
 
@@ -338,7 +419,6 @@ impl Case {
 
     /// A file every tree of this case holds beside its project root, at
     /// `path` under the root's parent directory.
-    #[cfg(unix)]
     pub fn beside(mut self, path: &'static str, contents: &'static str) -> Self {
         self.beside.push((path, contents));
         self
@@ -376,7 +456,11 @@ impl Case {
     /// link.
     fn storable(&self, tree: &BTreeMap<String, String>) -> BTreeSet<String> {
         tree.iter()
-            .filter(|(path, contents)| !self.is_literal(path) && !contents.starts_with(LINK_MARKER))
+            .filter(|(path, contents)| {
+                !self.is_literal(path)
+                    && !contents.starts_with(LINK_MARKER)
+                    && *contents != DIR_MARKER
+            })
             .map(|(path, _)| path.clone())
             .collect()
     }
@@ -400,6 +484,17 @@ impl Case {
         target: &'static str,
     ) -> Self {
         self.edges_after.push((source, kind, target));
+        self
+    }
+
+    /// An edge the `before` index must NOT hold, between nodes it does hold.
+    pub fn no_edge_before(
+        mut self,
+        source: &'static str,
+        kind: &'static str,
+        target: &'static str,
+    ) -> Self {
+        self.absent_before.push((source, kind, target));
         self
     }
 
@@ -451,6 +546,20 @@ impl Case {
         value: &'static str,
     ) -> Self {
         self.metadata_after.push((edge, key, value));
+        self
+    }
+
+    /// A file of the `before` tree its index must not hold: one the scan
+    /// leaves out.
+    pub fn unindexed_before(mut self, path: &'static str) -> Self {
+        self.unindexed_before.push(path);
+        self
+    }
+
+    /// A file of the final tree that neither a fresh index nor a synced one
+    /// may hold: one the scan leaves out.
+    pub fn unindexed_after(mut self, path: &'static str) -> Self {
+        self.unindexed_after.push(path);
         self
     }
 
@@ -550,6 +659,26 @@ impl Case {
                 Op::Link(path, target) => {
                     tree.insert(path.to_string(), format!("{LINK_MARKER}{target}"));
                 }
+                Op::Mkdir(path) => {
+                    assert!(
+                        tree.insert(path.to_string(), DIR_MARKER.to_string())
+                            .is_none(),
+                        "makes the directory {path} over an existing entry"
+                    );
+                }
+            }
+        }
+        // A directory an edit made is recorded only while it holds nothing:
+        // an entry below it records it too.
+        let made: Vec<String> = tree
+            .iter()
+            .filter(|(_, contents)| *contents == DIR_MARKER)
+            .map(|(path, _)| path.clone())
+            .collect();
+        for dir in made {
+            let prefix = format!("{dir}/");
+            if tree.keys().any(|path| path.starts_with(&prefix)) {
+                tree.remove(&dir);
             }
         }
         tree
@@ -578,6 +707,12 @@ impl Case {
             support::write_file(&parent, path, contents, support::base_mtime());
         }
         for (path, contents) in entries {
+            if contents == DIR_MARKER {
+                let dir = project.root().join(support::checked_relative(path));
+                fs::create_dir_all(&dir)
+                    .unwrap_or_else(|err| panic!("create {}: {err}", dir.display()));
+                continue;
+            }
             #[cfg(unix)]
             {
                 if let Some(target) = contents.strip_prefix(LINK_MARKER) {
@@ -632,6 +767,11 @@ impl Case {
                 Op::Link(path, target) => {
                     literal::link(project.root(), path, target);
                 }
+                Op::Mkdir(path) => {
+                    let dir = project.root().join(support::checked_relative(path));
+                    fs::create_dir(&dir)
+                        .unwrap_or_else(|err| panic!("create {}: {err}", dir.display()));
+                }
             }
             for path in op.paths() {
                 if !changed.contains(&path) {
@@ -656,7 +796,9 @@ fn run_case(name: &str, case: &Case) {
     if case.writes_unstorable(&before_tree) {
         expect_stored_files(name, "before", cli.graph(), &case.storable(&before_tree));
     }
+    expect_unindexed(name, "before", cli.graph(), &case.unindexed_before);
     expect_edges(name, "before", cli.graph(), &case.edges_before);
+    expect_no_edges(name, "before", cli.graph(), &case.absent_before);
     expect_edge_metadata(name, "before", cli.graph(), &case.metadata_before);
     expect_names(name, "before", cli.graph(), &case.names_before);
     expect_detected(name, "before", &cli.db(), &case.detected_before);
@@ -689,6 +831,9 @@ fn run_case(name: &str, case: &Case) {
         for (label, project) in [("fresh", &fresh), ("cli", &cli), ("watch", &watch)] {
             expect_stored_files(name, label, project.graph(), &storable);
         }
+    }
+    for (label, project) in [("fresh", &fresh), ("cli", &cli), ("watch", &watch)] {
+        expect_unindexed(name, label, project.graph(), &case.unindexed_after);
     }
     expect_edges(name, "fresh", fresh.graph(), &case.edges_after);
     expect_no_edges(name, "fresh", fresh.graph(), &case.absent_after);
@@ -982,44 +1127,6 @@ fn run_case(name: &str, case: &Case) {
     );
 }
 
-/// The metadata rows [`run_case`] compares beside the canonical rows, by key
-/// prefix: what a case that runs its own flow compares too.
-const METADATA_PREFIXES: &[&str] = &[
-    "js_module_surface",
-    "cpp_type_surface",
-    "cpp_namespace_surface",
-    "java_type_heads",
-    "kotlin_surface",
-    "scala_surface",
-    "csharp_surface",
-    "member_surface",
-    "ruby_heads",
-    "cfml_heads",
-    "solidity_heads",
-    "swift_heads",
-    "objc_heads",
-    "go_heads",
-    "php_heads",
-    "lua_module",
-    "dart_heads",
-    "dart_library",
-    "shopify_themes",
-    "class_heads",
-    "control_inputs",
-    "frameworks_",
-    "dart_pubspec",
-    "synthesis_unindexed_inputs",
-    "synthesis_pass",
-    "play_routes",
-    "laravel_routes",
-    "drupal_refs",
-    "vapor_routes",
-    "rust_crate_roots",
-    "rn_bridge",
-    "binding_facts",
-    "lua_loaders",
-];
-
 /// The `prefix` rows of `db`, a control-input row's keys outside the project
 /// (absolute paths) dropped.
 fn comparable_rows(db: &Path, prefix: &str) -> Vec<(String, String)> {
@@ -1082,6 +1189,19 @@ fn event_path(root: &Path, path: &str) -> PathBuf {
         return root.join(literal::relative(path));
     }
     root.join(support::checked_relative(path))
+}
+
+/// None of `paths` may be a file row of `graph`.
+#[track_caller]
+fn expect_unindexed(name: &str, label: &str, graph: &Graph, paths: &[&'static str]) {
+    let held = paths
+        .iter()
+        .filter(|path| graph.files.iter().any(|file| file.path == **path))
+        .collect::<Vec<_>>();
+    assert!(
+        held.is_empty(),
+        "[{name}] the {label} index holds {held:?}, which the scan leaves out"
+    );
 }
 
 /// The paths of `graph`'s file rows must be exactly `expected`.
@@ -1200,6 +1320,15 @@ fn cli_sync(project: &mut Indexed) -> StageRun {
 
 /// The case's expectations of the last sync's synthesis stage.
 fn expect_stage(name: &str, driver: &str, case: &Case, stage: &StageRun) {
+    if case.reruns_nothing
+        && let Some((rerun, kept)) = &stage.ran
+    {
+        assert!(
+            rerun.is_empty(),
+            "[{name}] the {driver} driver's last sync ran {rerun:?} again (kept {kept:?}); it \
+             must run no step again"
+        );
+    }
     if case.reruns.is_empty() && case.keeps.is_empty() && !case.whole {
         return;
     }
@@ -1384,13 +1513,29 @@ fn assert_tree(name: &str, root: &Path, expected: &BTreeMap<String, String>) {
             }
         }
     }
+    // A directory an edit made is on disk; it holds no file to compare.
+    let mut files = expected.clone();
+    files.retain(|path, contents| {
+        if contents != DIR_MARKER {
+            return true;
+        }
+        assert!(
+            paths
+                .project()
+                .join(support::checked_relative(path))
+                .is_dir(),
+            "[{name}] the directory {path} an edit made is not under {}",
+            root.display()
+        );
+        false
+    });
     assert!(
-        actual == *expected,
+        actual == files,
         "[{name}] the tree under {} is not the tree the fresh index was built from\n\
          on disk: {:?}\nexpected: {:?}",
         root.display(),
         actual.keys().collect::<Vec<_>>(),
-        expected.keys().collect::<Vec<_>>()
+        files.keys().collect::<Vec<_>>()
     );
 }
 
@@ -1470,6 +1615,7 @@ fn describe_edit(edit: &[Op]) -> String {
             Op::Replace(path, _) => format!("replace {path}, its mtime kept"),
             Op::Remove(path) => format!("remove {path}"),
             Op::Rename(from, to) => format!("rename {from} -> {to}"),
+            Op::Mkdir(path) => format!("make the directory {path}"),
             #[cfg(unix)]
             Op::Literal(path, _) => format!("write the literal name {path:?}"),
             #[cfg(unix)]
@@ -1546,6 +1692,15 @@ matrix! {
     lua_module_root_target_appears_and_takes_over,
     lua_file_literal_target_appears,
     typescript_out_of_repo_call_ignores_an_added_namesake,
+    typescript_manual_mock_appears,
+    typescript_manual_mock_deleted,
+    typescript_manual_mock_deleted_then_restored,
+    typescript_real_module_arrives_after_its_manual_mock,
+    typescript_production_edit_beside_a_manual_mock,
+    vue_manual_mock_components_appear,
+    vue_manual_mock_components_deleted,
+    typescript_emitter_manual_mock_appears,
+    typescript_emitter_manual_mock_deleted,
     svelte_lib_alias_call_reaches_an_added_module,
     vue_bare_call_ignores_an_added_interface_property,
     javascript_unexported_namesake_appears,
@@ -1561,10 +1716,14 @@ matrix! {
     tsx_tag_becomes_a_parameter_body_edit,
     tsx_route_element_body_edit,
     tsx_wrapper_value_body_edit,
+    non_ascii_constant_value_edited,
     tsx_framework_edge_keeps_its_resolvers_name,
     typescript_interface_moves_into_a_declare_module_body,
     vue_options_api_this_call_body_edit,
     vue_template_call_reaches_an_added_composable,
+    vue_self_closing_script_gains_body,
+    svelte_self_closing_script_removed,
+    vue_script_lang_ts_to_tsx,
     javascript_fetch_body_call_ignores_an_added_method,
     python_bare_call_ignores_an_added_method,
     python_outside_import_ignores_an_added_function,
@@ -1651,9 +1810,75 @@ matrix! {
     python_inherited_classmethod_of_an_added_base,
     typescript_test_suite_namesake_appears,
     java_overload_delegation_body_edit,
+    java_field_initializer_call_moves,
+    java_field_initializer_call_moves_and_back,
+    kotlin_lazy_delegate_call_moves,
+    kotlin_function_moves_into_a_property_s_object,
+    kotlin_function_moves_out_of_a_property_s_object,
+    java_class_moves_into_a_field_s_lambda,
+    java_class_moves_out_of_a_field_s_lambda,
+    scala_class_moves_into_a_val_s_block,
+    scala_class_moves_out_of_a_val_s_block,
+    kotlin_property_becomes_an_object_whose_class_an_import_names,
+    kotlin_object_becomes_a_property_whose_class_an_import_names,
+    kotlin_property_becomes_an_object_whose_nested_class_a_bare_call_reaches,
+    kotlin_function_becomes_an_object_whose_class_an_import_names,
+    kotlin_function_becomes_an_object_whose_nested_class_a_bare_call_reaches,
+    scala_val_becomes_an_object_whose_class_an_import_names,
+    scala_object_becomes_a_val_whose_class_an_import_names,
+    scala_def_becomes_an_object_whose_class_an_import_names,
+    java_class_moves_from_a_field_to_its_same_named_class,
+    java_class_moves_from_a_class_to_its_same_named_field,
+    java_class_moves_from_a_method_to_its_same_named_class,
+    kotlin_class_moves_from_a_property_to_its_same_named_object,
+    kotlin_class_moves_from_an_object_to_its_same_named_property,
+    kotlin_class_moves_from_a_function_to_its_same_named_object,
+    kotlin_class_moves_from_a_var_to_its_same_named_object,
+    kotlin_class_moves_from_a_factory_to_its_same_named_class,
+    scala_class_moves_from_a_val_to_its_same_named_class,
+    scala_class_moves_from_a_class_to_its_same_named_val,
+    scala_class_moves_from_a_def_to_its_same_named_class,
+    java_constant_added_before_a_same_named_nested_interface,
+    java_constant_removed_before_a_same_named_nested_interface,
+    java_constant_moves_before_a_same_named_nested_interface,
+    java_constant_moves_after_a_same_named_nested_interface,
+    java_lambda_constant_added_before_a_same_named_nested_interface,
+    java_lambda_constant_removed_before_a_same_named_nested_interface,
+    java_constant_renamed_like_a_nested_interface,
+    java_constant_renamed_away_from_a_nested_interface,
+    java_field_added_before_a_same_named_nested_class,
+    java_field_removed_before_a_same_named_nested_class,
+    java_method_added_before_a_same_named_nested_class,
+    java_method_removed_before_a_same_named_nested_class,
+    java_field_moves_before_a_same_named_nested_class,
+    java_field_moves_after_a_same_named_nested_class,
+    java_enum_constant_s_class_gains_a_same_named_nested_class,
+    java_enum_constant_s_class_loses_a_same_named_nested_class,
+    java_enum_constant_s_class_gains_a_same_named_type_on_its_line,
+    java_enum_constant_s_class_loses_a_same_named_type_on_its_line,
+    java_one_line_enum_constant_s_class_gains_a_same_named_type,
+    java_one_line_enum_constant_s_class_loses_a_same_named_type,
+    java_field_lambda_class_gains_a_same_named_type_on_its_line,
+    java_field_lambda_class_loses_a_same_named_type_on_its_line,
+    java_method_class_gains_a_same_named_type_on_its_line,
+    java_method_class_loses_a_same_named_type_on_its_line,
+    java_one_line_enum_constant_s_class_moves_into_a_same_named_type,
+    java_one_line_same_named_type_s_class_moves_into_the_enum_constant,
+    java_enum_constant_s_class_moves_into_a_same_named_type_on_its_line,
+    java_same_named_type_s_class_moves_into_the_enum_constant_on_its_line,
+    java_enum_constant_s_class_becomes_a_same_named_nested_class_s,
+    java_same_named_nested_class_s_class_becomes_an_enum_constant_s,
+    scala_val_initializer_call_moves,
+    java_record_component_added_reaches_typed_caller,
+    java_record_component_added_and_removed,
+    java_interface_constant_renamed,
     python_call_ignores_a_react_hook_body_edit,
     typescript_type_parameter_added_body_edit,
     typescript_local_receiver_declared_above_repeated_calls,
+    wrapper_receiver_becomes_this,
+    wrapper_receiver_becomes_this_and_back,
+    wrapper_call_reaches_an_added_class_named_after_its_receiver,
+    wrapper_call_leaves_a_removed_class_named_after_its_receiver,
     python_function_value_bound_by_an_added_parameter,
     javascript_minified_script_becomes_readable,
     javascript_readable_script_becomes_minified,
@@ -1875,6 +2100,43 @@ matrix! {
     objc_class_message_follows_a_base_change_in_another_file,
     pascal_class_function_call_follows_a_base_change_in_another_file,
     typescript_static_call_through_an_imported_subclass_reads_no_head,
+    typescript_interface_gains_an_extends_moves_a_typed_call,
+    typescript_interface_loses_its_extends_drops_a_typed_call,
+    typescript_interface_gains_an_extends_moves_a_typed_call_past_the_tail_ceiling,
+    typescript_generic_class_head_changes_its_base,
+    javascript_subclass_base_renamed,
+    typescript_parameterized_implements_of_an_added_file,
+    typescript_abstract_method_added,
+    typescript_middle_interface_import_moves_a_typed_call,
+    typescript_middle_class_import_moves_a_typed_call,
+    typescript_middle_interface_import_moves_a_typed_call_two_levels_down,
+    typescript_middle_interface_import_removed_drops_a_typed_call,
+    typescript_middle_class_implements_import_moves_a_typed_call,
+    typescript_middle_interface_import_moves_a_typed_call_past_the_tail_ceiling,
+    typescript_middle_class_barrel_moves_a_typed_call,
+    typescript_middle_interface_barrel_moves_a_typed_call,
+    typescript_middle_interface_star_barrel_moves_a_typed_call,
+    typescript_middle_class_barrel_two_levels_up_moves_a_typed_call,
+    typescript_middle_class_barrel_appears_and_moves_a_typed_call,
+    typescript_middle_interface_barrel_appears_and_moves_a_typed_call,
+    javascript_middle_class_barrel_appears_and_moves_a_call,
+    typescript_middle_class_module_ahead_of_its_folder_moves_a_typed_call,
+    javascript_imported_value_file_declares_its_type_as_a_function,
+    javascript_imported_value_file_exports_its_type_as_a_function,
+    javascript_imported_value_file_type_import_answered_by_a_new_barrel,
+    javascript_imported_value_type_import_answered_by_the_call_file,
+    javascript_imported_value_type_module_ahead_of_its_folder_names_the_call_file,
+    javascript_awaited_value_type_import_moves,
+    typescript_imported_value_file_type_import_answered_by_a_new_barrel,
+    typescript_imported_value_type_module_ahead_of_its_folder_names_another_class,
+    typescript_imported_value_type_import_answered_by_the_call_file,
+    tsx_imported_value_file_type_import_answered_by_a_new_barrel,
+    typescript_awaited_value_type_import_moves,
+    typescript_awaited_value_type_barrel_moves,
+    typescript_same_file_factory_awaited_value_follows_its_barrel,
+    typescript_same_file_factory_awaited_value_type_import_answered_by_a_new_barrel,
+    typescript_same_file_factory_awaited_value_type_module_ahead_of_its_folder,
+    typescript_same_file_factory_awaited_value_type_changes_its_base,
     python_inherited_classmethod_leaves_a_deleted_base,
     python_inherited_classmethod_follows_a_middle_class_base_change,
     python_inherited_classmethod_leaves_a_base_pushed_past_five_levels,
@@ -1952,6 +2214,8 @@ matrix! {
     kotlin_infix_function_appears_in_another_file,
     kotlin_number_bitwise_extension_appears_in_another_file,
     kotlin_when_guard_keeps_the_class_around_it,
+    kotlin_file_ends_in_an_annotation_without_a_newline,
+    kotlin_file_ending_in_an_annotation_is_restored,
     java_nested_type_follows_a_base_change_in_another_file,
     java_nested_type_ignores_an_added_namesake,
     java_import_package_appears_in_the_project,
@@ -2134,6 +2398,11 @@ matrix! {
     python_django_model_gains_a_namesake_in_the_directory,
     python_django_model_loses_its_namesake_in_the_directory,
     python_django_model_gains_a_second_candidate_in_its_tier,
+    cpp_exact_match_member_moves_into_caller_class,
+    cpp_exact_match_member_moves_out_of_caller_class,
+    python_exact_match_copy_file_added,
+    python_exact_match_copy_file_removed,
+    objc_namesake_of_a_cpp_function_added,
     python_django_model_loses_its_second_candidate,
     python_django_model_moves_into_a_function_body,
     python_django_model_moves_under_tests,
@@ -2413,6 +2682,18 @@ matrix! {
     typescript_workspace_member_manifest_is_deleted,
     typescript_workspace_glob_gains_a_member,
     typescript_workspace_member_directory_appears,
+    typescript_workspaces_entry_comes_to_leave_the_project,
+    typescript_workspaces_entry_leaves_the_project_and_comes_back,
+    typescript_nested_workspace_member_gains_its_manifest,
+    typescript_negated_workspace_glob_comes_to_leave_a_member_out,
+    typescript_workspace_walk_gains_folders_that_name_no_member,
+    typescript_workspace_walk_gains_a_member_folder,
+    typescript_workspace_walk_gains_a_manifest_that_names_no_member,
+    typescript_workspace_walk_loses_a_manifest_that_named_no_member,
+    typescript_workspace_walk_gains_a_copy_of_a_members_manifest,
+    typescript_workspace_walk_member_renames_its_package,
+    typescript_workspace_walk_member_manifest_gains_exports,
+    typescript_workspace_member_manifest_the_budget_refused_shrinks,
     tauri_config_marker_appears,
     tauri_command_attribute_makes_an_invoke_call_its_edge,
     tauri_command_body_edit_keeps_the_invoke_edges_resolver_name,
@@ -2748,6 +3029,10 @@ matrix! {
     arkts_ohpm_dependency_retargets,
     arkts_ohpm_main_changes,
     arkts_ohpm_manifest_appears,
+    arkts_ohpm_main_manifest_the_budget_refused_shrinks,
+    arkts_ohpm_main_manifest_the_budget_refused_beside_an_index_shrinks,
+    arkts_ohpm_main_manifest_the_budget_refused_keeps_its_module_and_shrinks,
+    arkts_ohpm_main_manifest_grows_past_the_budget_and_keeps_its_module,
     arkts_relative_import_target_appears,
     arkts_extend_decorator_added_elsewhere,
     arkts_extend_decorator_removed_elsewhere,
@@ -2879,6 +3164,31 @@ matrix! {
     row27_a_file_starts_to_emit,
     row27_a_dispatcher_body_changes_its_field,
     row27_a_framework_change_runs_the_stage_whole,
+    swift_operator_member_call_body_edit,
+    swift_try_operator_member_call_body_edit,
+    dart_constructor_invocation_body_edit,
+    csharp_preprocessor_branch_body_edit,
+    cfml_function_with_a_numeric_attribute_body_edit,
+    erlang_local_call_body_edit,
+    php_cast_and_clone_body_edit,
+    tsx_same_folder_namesake_added,
+    tsx_own_declaration_removed,
+    vue_sibling_folder_component_added,
+    tsx_folder_gains_a_second_namesake,
+    tsx_dollar_named_wrapper_comes_to_wrap_a_link,
+    tsx_route_layout_namesake_added,
+    typescript_feature_arrives_in_src_build,
+    typescript_feature_leaves_src_build,
+    javascript_build_output_in_src_build_stays_out,
+    godot_project_file_arrives_beside_addons,
+    godot_project_file_leaves_beside_addons,
+    c_cmake_build_tree_stays_out,
+    c_header_gains_cpp_declaration_syntax,
+    typescript_gitignore_globstar_of_three_asterisks_arrives,
+    typescript_nested_worktree_arrives,
+    typescript_nested_worktree_leaves,
+    typescript_nested_worktree_pointer_goes,
+    typescript_nested_worktree_pointer_arrives,
 }
 
 // X08 (OD-B15): Unix-only cases outside the matrix, since a directory named
@@ -2924,10 +3234,10 @@ fn typescript_angular_drive_letter_directory_source_leaves() {
     );
 }
 
-// A workspace member in a directory named `C:web`, Unix-only for the same
-// reason: the workspace loader reads its manifest, so the manifest's edits,
-// deletion and arrival must reach the sync. Each sync must equal a fresh
-// index.
+// A workspace entry naming a directory `C:web`, Unix-only for the same
+// reason: the workspace loader refuses it by the same lexical rule, so the
+// manifest's edits, deletion and arrival move no member. Each sync must
+// equal a fresh index.
 #[cfg(unix)]
 #[test]
 fn typescript_drive_named_workspace_member_renames_its_package() {
