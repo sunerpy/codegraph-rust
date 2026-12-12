@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use codegraph_core::config::Config;
 use codegraph_core::deprioritize::DeprioritizeMatcher;
 use codegraph_core::display::{escape_name, node_name, node_qualified_name, path_readings};
-use codegraph_core::file_class::{is_generated_file, is_test_file};
+use codegraph_core::file_class::{is_generated_file, is_test_file, is_test_path};
 use codegraph_core::types::{Edge, EdgeKind, FileRecord, Language, Node, NodeKind};
 use codegraph_graph::branch_guards::{guard_label, guards_at, supports_branch_guards};
 use codegraph_graph::graph::{
@@ -1499,6 +1499,13 @@ impl CodeGraphEngine {
         };
         // The path as the text below names it.
         let shown = escape_name(&file_path);
+        // What a test file's header says after its path (upstream
+        // `b6ea6179`), by the predicate `codegraph files --json` reports.
+        let test_label = if is_test_path(&file_path) {
+            " · test file"
+        } else {
+            ""
+        };
         // Before either mode: a file outside the project root gets neither its
         // source nor its symbol map.
         if let Some(reason) = self.outside_root(&file_path) {
@@ -1529,7 +1536,7 @@ impl CodeGraphEngine {
         if symbols_only {
             let mut out = vec![
                 format!(
-                    "**{}** — {} symbol{}, {}",
+                    "**{}**{test_label} — {} symbol{}, {}",
                     shown,
                     nodes.len(),
                     plural(nodes.len()),
@@ -1556,7 +1563,7 @@ impl CodeGraphEngine {
             None => {
                 let mut out = vec![
                     format!(
-                        "**{shown}** — could not read from disk (it may have moved since indexing). {dep_summary}"
+                        "**{shown}**{test_label} — could not read from disk (it may have moved since indexing). {dep_summary}"
                     ),
                     String::new(),
                 ];
@@ -1575,7 +1582,7 @@ impl CodeGraphEngine {
         let total = file_lines.len();
         if offset > total {
             return Ok(ToolResult::text(format!(
-                "**{shown}** has {total} line{} — offset {offset} is past the end. {dep_summary}",
+                "**{shown}**{test_label} has {total} line{} — offset {offset} is past the end. {dep_summary}",
                 plural(total)
             )));
         }
@@ -1593,7 +1600,7 @@ impl CodeGraphEngine {
         }
 
         let header = format!(
-            "**{shown}** — {total} lines, {} symbol{} · {dep_summary}",
+            "**{shown}**{test_label} — {total} lines, {} symbol{} · {dep_summary}",
             nodes.len(),
             plural(nodes.len())
         );

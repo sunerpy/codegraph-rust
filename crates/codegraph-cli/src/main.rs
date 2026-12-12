@@ -22,6 +22,7 @@ use codegraph_core::deprioritize::DeprioritizeMatcher;
 use codegraph_core::display::{
     escape_name, escape_node_name, node_name, node_qualified_name, path_readings, unescape_name,
 };
+use codegraph_core::file_class::is_test_path;
 use codegraph_core::generated_header::detect_generated_file;
 use codegraph_core::logger::{LoggerConfig, init_logger};
 use codegraph_core::root_guard::{self, Refused, RootRefusal};
@@ -382,6 +383,12 @@ enum Command {
         language: Option<String>,
         #[arg(long)]
         pattern: Option<String>,
+        /// Show only test files.
+        #[arg(long, overrides_with = "no_tests")]
+        tests: bool,
+        /// Leave test files out.
+        #[arg(long, overrides_with = "tests")]
+        no_tests: bool,
         #[arg(long, value_enum, default_value_t = FilesFormat::Tree)]
         format: FilesFormat,
         #[arg(long)]
@@ -860,10 +867,21 @@ fn run(cli: Cli) -> Result<()> {
             filter,
             language,
             pattern,
+            tests,
+            no_tests,
             format,
             max_depth,
             json,
-        } => cmd_files(path, filter, language, pattern, format, max_depth, json),
+        } => {
+            let filters = FilesFilters {
+                filter,
+                language,
+                pattern,
+                // `overrides_with` leaves only the last of the two set.
+                tests: (tests || no_tests).then_some(tests),
+            };
+            cmd_files(path, filters, format, max_depth, json)
+        }
         Command::Serve {
             path,
             mcp,
@@ -3601,15 +3619,33 @@ fn format_search_result_line(result: &SearchResult) -> String {
     format!("{:<12}{}", result.node.kind, node_name(&result.node))
 }
 
+/// The filters of `codegraph files`, applied before any output format.
+struct FilesFilters {
+    /// A path prefix (`--filter`).
+    filter: Option<String>,
+    /// A language name (`--language`).
+    language: Option<String>,
+    /// A glob (`--pattern`).
+    pattern: Option<String>,
+    /// Only the test files (`Some(true)`, `--tests`) or none of them
+    /// (`Some(false)`, `--no-tests`), by the predicate `--json` reports as
+    /// `isTest`.
+    tests: Option<bool>,
+}
+
 fn cmd_files(
     path: Option<PathBuf>,
-    filter: Option<String>,
-    language: Option<String>,
-    pattern: Option<String>,
+    filters: FilesFilters,
     format: FilesFormat,
     max_depth: Option<usize>,
     json_output: bool,
 ) -> Result<()> {
+    let FilesFilters {
+        filter,
+        language,
+        pattern,
+        tests,
+    } = filters;
     let project = resolve_required_project(path)?;
     let store = open_store(&project)?;
     let mut files = store.all_files()?;
@@ -3635,6 +3671,9 @@ fn cmd_files(
                 .iter()
                 .any(|pattern| glob_matches(pattern, &f.path))
         });
+    }
+    if let Some(tests) = tests {
+        files.retain(|f| is_test_path(&f.path) == tests);
     }
     for file in &mut files {
         file.node_count = store.node_count_by_file_path(&file.path)?;
@@ -11317,6 +11356,9 @@ impl<'a> From<&'a SearchResult> for SearchOutput<'a> {
 #[serde(rename_all = "camelCase")]
 struct FileOutput<'a> {
     path: &'a str,
+    /// Whether the file is a test file ([`is_test_path`], upstream's
+    /// `isTestPath`), as `--tests` and `--no-tests` read it.
+    is_test: bool,
     language: Language,
     node_count: i64,
     size: i64,
@@ -11329,6 +11371,7 @@ impl<'a> From<&'a FileRecord> for FileOutput<'a> {
     fn from(file: &'a FileRecord) -> Self {
         Self {
             path: &file.path,
+            is_test: is_test_path(&file.path),
             language: file.language,
             node_count: file.node_count,
             size: file.size,
