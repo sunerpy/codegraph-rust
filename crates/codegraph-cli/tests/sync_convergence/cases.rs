@@ -1330,6 +1330,248 @@ pub fn scala_def_becomes_an_object_whose_class_an_import_names() -> Case {
         .edge_after("method W::a", "instantiates", "class V::built::Loc")
 }
 
+const JAVA_SAMENAME_FIELD: &str = "package p;\n\npublic class F {\n    static Runnable built = () -> {\n        class L { }\n    };\n    static class built { }\n}\n";
+const JAVA_SAMENAME_METHOD: &str = "package p;\n\npublic class F {\n    static void built() {\n        class L { }\n    }\n    static class built { }\n}\n";
+const JAVA_SAMENAME_CLASS: &str = "package p;\n\npublic class F {\n    static class built {\n        class L { }\n    }\n    static int built = 0;\n}\n";
+const JAVA_SAMENAME_CLASS_BY_METHOD: &str = "package p;\n\npublic class F {\n    static class built {\n        class L { }\n    }\n    static void built() { }\n}\n";
+const JAVA_SAMENAME_IMPORT_USE: &str = "package q;\n\nimport p.F.built.L;\n\npublic class U {\n    Object use() { return new L(); }\n}\n";
+const JAVA_SAMENAME_WILDCARD_USE: &str = "package r;\n\nimport p.F.built.*;\n\npublic class X {\n    Object use() { return new L(); }\n}\n";
+
+/// A Java class moves from a field's lambda to the nested class of the same
+/// name, at the same line: its node, id and qualified name hold, and only
+/// what holds its lines changes. Unchanged files' single-type and wildcard
+/// imports of it now reach it, as on a fresh index.
+pub fn java_class_moves_from_a_field_to_its_same_named_class() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Java])
+        .file("src/q/U.java", JAVA_SAMENAME_IMPORT_USE)
+        .file("src/r/X.java", JAVA_SAMENAME_WILDCARD_USE)
+        .file("src/p/F.java", JAVA_SAMENAME_FIELD)
+        .write("src/p/F.java", JAVA_SAMENAME_CLASS)
+        .no_edge_before("method q::U::use", "instantiates", "class p::F::built::L")
+        .edge_after("method q::U::use", "instantiates", "class p::F::built::L")
+        .edge_after("method r::X::use", "instantiates", "class p::F::built::L")
+}
+
+/// The reverse move: the class is the field's lambda's again, and the
+/// unchanged files' imports no longer reach it.
+pub fn java_class_moves_from_a_class_to_its_same_named_field() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Java])
+        .file("src/q/U.java", JAVA_SAMENAME_IMPORT_USE)
+        .file("src/r/X.java", JAVA_SAMENAME_WILDCARD_USE)
+        .file("src/p/F.java", JAVA_SAMENAME_CLASS)
+        .write("src/p/F.java", JAVA_SAMENAME_FIELD)
+        .edge_before("method q::U::use", "instantiates", "class p::F::built::L")
+        .no_edge_after("method q::U::use", "instantiates", "class p::F::built::L")
+        .no_edge_after("method r::X::use", "instantiates", "class p::F::built::L")
+}
+
+/// A Java class moves from a method's body to the nested class of the same
+/// name, at the same line: the unchanged files' imports now reach it.
+pub fn java_class_moves_from_a_method_to_its_same_named_class() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Java])
+        .file("src/q/U.java", JAVA_SAMENAME_IMPORT_USE)
+        .file("src/r/X.java", JAVA_SAMENAME_WILDCARD_USE)
+        .file("src/p/F.java", JAVA_SAMENAME_METHOD)
+        .write("src/p/F.java", JAVA_SAMENAME_CLASS_BY_METHOD)
+        .no_edge_before("method q::U::use", "instantiates", "class p::F::built::L")
+        .edge_after("method q::U::use", "instantiates", "class p::F::built::L")
+        .edge_after("method r::X::use", "instantiates", "class p::F::built::L")
+}
+
+const KOTLIN_SAMENAME_PROPERTY: &str = "package a\n\nobject Holders {\n    val built = run {\n        class Local { class Deep }\n        Local()\n    }\n    object built { }\n}\n";
+const KOTLIN_SAMENAME_FUNCTION: &str = "package a\n\nobject Holders {\n    fun built(): Any = run {\n        class Local { class Deep }\n        Local()\n    }\n    object built { }\n}\n";
+const KOTLIN_SAMENAME_OBJECT: &str = "package a\n\nobject Holders {\n    object built {\n        class Local { class Deep }\n        val o = 1\n    }\n    val built = 0\n}\n";
+const KOTLIN_SAMENAME_OBJECT_BY_FUNCTION: &str = "package a\n\nobject Holders {\n    object built {\n        class Local { class Deep }\n        val o = 1\n    }\n    fun built(): Int = 0\n}\n";
+const KOTLIN_SAMENAME_BARE_USE: &str =
+    "package a\n\nfun use(): Any = Local()\nfun use2(): Any = Deep()\n";
+const KOTLIN_SAMENAME_WILDCARD_USE: &str = "package d\n\nimport a.Holders.built.*\n\nfun use(): Any = Local()\nfun use2(): Any = Local.Deep()\n";
+
+/// A Kotlin class moves from a property's initializer to the `object` of the
+/// same name, at the same line: unchanged files' import, wildcard import and
+/// same-package bare calls now reach it and the class it nests, as on a
+/// fresh index.
+pub fn kotlin_class_moves_from_a_property_to_its_same_named_object() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Kotlin])
+        .file("src/c/U.kt", KOTLIN_HOLDER_IMPORT_USE)
+        .file("src/d/W.kt", KOTLIN_SAMENAME_WILDCARD_USE)
+        .file("src/a/B.kt", KOTLIN_SAMENAME_BARE_USE)
+        .file("src/a/N.kt", KOTLIN_SAMENAME_PROPERTY)
+        .write("src/a/N.kt", KOTLIN_SAMENAME_OBJECT)
+        .no_edge_before(
+            "function c::use",
+            "instantiates",
+            "class a::Holders::built::Local",
+        )
+        .edge_after(
+            "function c::use",
+            "instantiates",
+            "class a::Holders::built::Local",
+        )
+        .edge_after(
+            "function d::use",
+            "instantiates",
+            "class a::Holders::built::Local",
+        )
+        .edge_after(
+            "function a::use",
+            "instantiates",
+            "class a::Holders::built::Local",
+        )
+        .edge_after(
+            "function a::use2",
+            "instantiates",
+            "class a::Holders::built::Local::Deep",
+        )
+}
+
+/// The reverse move: the class is the property's again, and the unchanged
+/// files no longer reach it.
+pub fn kotlin_class_moves_from_an_object_to_its_same_named_property() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Kotlin])
+        .file("src/c/U.kt", KOTLIN_HOLDER_IMPORT_USE)
+        .file("src/d/W.kt", KOTLIN_SAMENAME_WILDCARD_USE)
+        .file("src/a/B.kt", KOTLIN_SAMENAME_BARE_USE)
+        .file("src/a/N.kt", KOTLIN_SAMENAME_OBJECT)
+        .write("src/a/N.kt", KOTLIN_SAMENAME_PROPERTY)
+        .edge_before(
+            "function c::use",
+            "instantiates",
+            "class a::Holders::built::Local",
+        )
+        .no_edge_after(
+            "function c::use",
+            "instantiates",
+            "class a::Holders::built::Local",
+        )
+        .no_edge_after(
+            "function a::use2",
+            "instantiates",
+            "class a::Holders::built::Local::Deep",
+        )
+}
+
+/// A Kotlin class moves from a function's body to the `object` of the same
+/// name, at the same line: the unchanged files now reach it.
+pub fn kotlin_class_moves_from_a_function_to_its_same_named_object() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Kotlin])
+        .file("src/c/U.kt", KOTLIN_HOLDER_IMPORT_USE)
+        .file("src/d/W.kt", KOTLIN_SAMENAME_WILDCARD_USE)
+        .file("src/a/B.kt", KOTLIN_SAMENAME_BARE_USE)
+        .file("src/a/N.kt", KOTLIN_SAMENAME_FUNCTION)
+        .write("src/a/N.kt", KOTLIN_SAMENAME_OBJECT_BY_FUNCTION)
+        .no_edge_before(
+            "function c::use",
+            "instantiates",
+            "class a::Holders::built::Local",
+        )
+        .edge_after(
+            "function c::use",
+            "instantiates",
+            "class a::Holders::built::Local",
+        )
+        .edge_after(
+            "function a::use2",
+            "instantiates",
+            "class a::Holders::built::Local::Deep",
+        )
+}
+
+const KOTLIN_SAMENAME_VAR: &str = "package a\n\nobject Holders {\n    var built = run {\n        class Local { class Deep }\n        Local()\n    }\n    object built { }\n}\n";
+const KOTLIN_SAMENAME_OBJECT_BY_VAR: &str = "package a\n\nobject Holders {\n    object built {\n        class Local { class Deep }\n        val o = 1\n    }\n    var built = 0\n}\n";
+
+/// The same move from a `var`'s initializer: the unchanged files now reach
+/// the class.
+pub fn kotlin_class_moves_from_a_var_to_its_same_named_object() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Kotlin])
+        .file("src/c/U.kt", KOTLIN_HOLDER_IMPORT_USE)
+        .file("src/a/B.kt", KOTLIN_SAMENAME_BARE_USE)
+        .file("src/a/N.kt", KOTLIN_SAMENAME_VAR)
+        .write("src/a/N.kt", KOTLIN_SAMENAME_OBJECT_BY_VAR)
+        .no_edge_before(
+            "function c::use",
+            "instantiates",
+            "class a::Holders::built::Local",
+        )
+        .edge_after(
+            "function c::use",
+            "instantiates",
+            "class a::Holders::built::Local",
+        )
+        .edge_after(
+            "function a::use2",
+            "instantiates",
+            "class a::Holders::built::Local::Deep",
+        )
+}
+
+const KOTLIN_TOP_FACTORY: &str =
+    "package a\n\nfun built(): Any {\n    class Local\n    return Local()\n}\nclass built\n";
+const KOTLIN_TOP_CLASS: &str =
+    "package a\n\nclass built {\n    class Local\n    val o = 1\n}\nfun built(): Int = 0\n";
+const KOTLIN_TOP_IMPORT_USE: &str =
+    "package c\n\nimport a.built.Local\n\nfun use(): Any = Local()\n";
+const KOTLIN_TOP_BARE_USE: &str = "package a\n\nfun use(): Any = Local()\n";
+
+/// A Kotlin class moves from a top-level factory function's body to the
+/// class of the same name, at the same line: the unchanged files' import
+/// and same-package bare call now reach it.
+pub fn kotlin_class_moves_from_a_factory_to_its_same_named_class() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Kotlin])
+        .file("src/c/U.kt", KOTLIN_TOP_IMPORT_USE)
+        .file("src/a/B.kt", KOTLIN_TOP_BARE_USE)
+        .file("src/a/N.kt", KOTLIN_TOP_FACTORY)
+        .write("src/a/N.kt", KOTLIN_TOP_CLASS)
+        .no_edge_before("function c::use", "instantiates", "class a::built::Local")
+        .edge_after("function c::use", "instantiates", "class a::built::Local")
+        .edge_after("function a::use", "instantiates", "class a::built::Local")
+}
+
+const SCALA_SAMENAME_VAL: &str = "package p\n\nobject V {\n  val built = {\n    class Loc\n    new Loc()\n  }\n  class built\n}\n";
+const SCALA_SAMENAME_DEF: &str = "package p\n\nobject V {\n  def built(): Any = {\n    class Loc\n    new Loc()\n  }\n  class built\n}\n";
+const SCALA_SAMENAME_CLASS: &str = "package p\n\nobject V {\n  class built {\n    class Loc\n    val o = 1\n  }\n  val built = 0\n}\n";
+const SCALA_SAMENAME_CLASS_BY_DEF: &str = "package p\n\nobject V {\n  class built {\n    class Loc\n    val o = 1\n  }\n  def built(): Int = 0\n}\n";
+const SCALA_SAMENAME_BARE_USE: &str = "package p\n\nobject Y {\n  def a(): Any = new Loc()\n}\n";
+
+/// A Scala class moves from a value's block to the class of the same name,
+/// at the same line: an unchanged file's import and a same-package bare
+/// `new` now reach it, as on a fresh index.
+pub fn scala_class_moves_from_a_val_to_its_same_named_class() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Scala])
+        .file("src/q/W.scala", SCALA_HOLDER_IMPORT_USE)
+        .file("src/p/Y.scala", SCALA_SAMENAME_BARE_USE)
+        .file("src/p/V.scala", SCALA_SAMENAME_VAL)
+        .write("src/p/V.scala", SCALA_SAMENAME_CLASS)
+        .no_edge_before("method W::a", "instantiates", "class V::built::Loc")
+        .edge_after("method W::a", "instantiates", "class V::built::Loc")
+        .edge_after("method Y::a", "instantiates", "class V::built::Loc")
+}
+
+/// The reverse move: the class is the value's again, and the unchanged
+/// files no longer reach it.
+pub fn scala_class_moves_from_a_class_to_its_same_named_val() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Scala])
+        .file("src/q/W.scala", SCALA_HOLDER_IMPORT_USE)
+        .file("src/p/Y.scala", SCALA_SAMENAME_BARE_USE)
+        .file("src/p/V.scala", SCALA_SAMENAME_CLASS)
+        .write("src/p/V.scala", SCALA_SAMENAME_VAL)
+        .edge_before("method W::a", "instantiates", "class V::built::Loc")
+        .no_edge_after("method W::a", "instantiates", "class V::built::Loc")
+        .no_edge_after("method Y::a", "instantiates", "class V::built::Loc")
+}
+
+/// A Scala class moves from a `def`'s body to the class of the same name,
+/// at the same line: the unchanged files now reach it.
+pub fn scala_class_moves_from_a_def_to_its_same_named_class() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Scala])
+        .file("src/q/W.scala", SCALA_HOLDER_IMPORT_USE)
+        .file("src/p/Y.scala", SCALA_SAMENAME_BARE_USE)
+        .file("src/p/V.scala", SCALA_SAMENAME_DEF)
+        .write("src/p/V.scala", SCALA_SAMENAME_CLASS_BY_DEF)
+        .no_edge_before("method W::a", "instantiates", "class V::built::Loc")
+        .edge_after("method W::a", "instantiates", "class V::built::Loc")
+        .edge_after("method Y::a", "instantiates", "class V::built::Loc")
+}
+
 /// Upstream #1802: a Scala `val`'s initializer call is the value's, and
 /// moves with it.
 pub fn scala_val_initializer_call_moves() -> Case {
