@@ -762,6 +762,134 @@ fn status_matches_golden() {
     );
 }
 
+/// Change the mini project's database through the store, holding the index
+/// lease the way a writer does, and fold the write back into the database so
+/// no `-wal`/`-shm` stays beside it.
+fn write_store(project: &Path, write: impl FnOnce(&codegraph_store::Store)) {
+    let paths = codegraph_core::IndexPaths::resolve(project, None).unwrap();
+    let _lease = codegraph_store::IndexLease::acquire_exclusive_existing(
+        &paths,
+        std::time::Instant::now() + std::time::Duration::from_secs(10),
+        || false,
+    )
+    .expect("hold the index lease");
+    let store = codegraph_store::Store::open(&paths.current_db()).expect("open the database");
+    write(&store);
+    store.restore_default_pragmas().expect("checkpoint");
+}
+
+/// The mini project's `project_metadata` value for `key`, read the way a
+/// reader opens the index.
+fn stored_metadata(project: &Path, key: &str) -> Option<String> {
+    let paths = codegraph_core::IndexPaths::resolve(project, None).unwrap();
+    let store = codegraph_store::Store::open_for_read(
+        &paths,
+        std::time::Instant::now() + std::time::Duration::from_secs(10),
+        || false,
+    )
+    .expect("open the index for a read");
+    store.get_project_metadata(key).expect("read metadata")
+}
+
+fn status_text(project: &Path) -> String {
+    let (req, _) = load_golden("codegraph_status");
+    let resp = roundtrip(project, req);
+    assert_ne!(resp["result"]["isError"], json!(true), "{resp}");
+    resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("status text")
+        .to_string()
+}
+
+/// The status lines from `**Backend:**` on, up to and including
+/// `**Journal mode:**`.
+fn backend_to_journal(text: &str) -> Vec<String> {
+    text.lines()
+        .skip_while(|line| !line.starts_with("**Backend:**"))
+        .skip(1)
+        .take_while(|line| !line.starts_with("**Journal mode:**"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// A file the index could not read is stored as indexing records one: the
+/// size no file has, no nodes, and the one `read failed: <kind>` error. The
+/// row is written through the store, so no platform's permissions are needed.
+#[test]
+fn status_counts_a_file_the_index_could_not_read() {
+    let project = setup_mini_project();
+    write_store(project.path(), |store| {
+        let unread =
+            codegraph_extract::engine::read_failure_result(std::io::ErrorKind::PermissionDenied);
+        store
+            .upsert_file(&codegraph_core::types::FileRecord {
+                path: "src/locked.ts".to_string(),
+                content_hash: String::new(),
+                language: codegraph_core::types::Language::TypeScript,
+                size: codegraph_core::source_file::UNREADABLE_SIZE,
+                modified_at: codegraph_core::source_file::UNREADABLE_MODIFIED_AT,
+                indexed_at: 1,
+                node_count: 0,
+                errors: unread.errors,
+                generated: false,
+            })
+            .expect("store the unreadable file's row");
+    });
+
+    let text = status_text(project.path());
+    assert!(
+        text.lines().any(|line| line
+            .contains("1 file could not be read, so its symbols are missing: src/locked.ts")),
+        "{text}"
+    );
+}
+
+/// Between the backend and the journal mode, status names the CodeGraph and
+/// extraction version that built the index, the ones running, and whether a
+/// re-index is recommended: upstream `handleStatus`'s three lines.
+#[test]
+fn status_names_the_version_that_built_the_index_and_the_one_running() {
+    let project = setup_mini_project();
+    let built_with = stored_metadata(project.path(), "indexed_with_version")
+        .expect("the mini index records the version that built it");
+    let ev = codegraph_store::CURRENT_EXTRACTION_VERSION;
+
+    let text = status_text(project.path());
+    assert_eq!(
+        backend_to_journal(&text),
+        [
+            format!("**Index built with:** CodeGraph v{built_with} (extraction {ev})"),
+            format!(
+                "**Running CodeGraph:** v{} (extraction {ev})",
+                env!("CARGO_PKG_VERSION")
+            ),
+            "**Re-index recommended:** no".to_string(),
+        ],
+        "{text}"
+    );
+}
+
+#[test]
+fn status_names_an_index_whose_builder_did_not_record_its_version() {
+    let project = setup_mini_project();
+    write_store(project.path(), |store| {
+        store
+            .delete_project_metadata("indexed_with_version")
+            .expect("drop the recorded version");
+    });
+    let ev = codegraph_store::CURRENT_EXTRACTION_VERSION;
+
+    let text = status_text(project.path());
+    assert_eq!(
+        backend_to_journal(&text).first().map(String::as_str),
+        Some(
+            format!("**Index built with:** an earlier CodeGraph version (extraction {ev})")
+                .as_str()
+        ),
+        "{text}"
+    );
+}
+
 #[test]
 fn files_tree_matches_golden() {
     run_tool_case("codegraph_files");
