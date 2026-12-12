@@ -1343,7 +1343,9 @@ name; for an item whose restricted `pub` changed reach (`pub(super)` to `pub`), 
 `mod` line that came or went in the root of a binary, a test, an example, a bench or a build script
 (`src/main.rs` too, and one named `lib.rs` or `mod.rs`: `tests/lib.rs`, `[[test]] path =
 "tests/mod.rs"`), whose modules the resolver reads by those lines alone, what the file it names and
-the files below it pass on, and those files re-resolve whole, as for a file that came or went; a name a module neither holds nor passes on needs no touch when
+the files below it pass on, and those files re-resolve whole, as for a file that came or went (the file
+looked for in the root's own directory and, for a root not named `mod.rs`, in the directory of its name:
+`tests/lib/` for `tests/lib.rs` under `mod lib;` in `tests/it.rs`); a name a module neither holds nor passes on needs no touch when
 the module's file comes or goes or its braces flip, since a walk through a module the project
 does not hold finds nothing, as through an empty one or one that can't be told; a module holds, and has
 inside it, the Rust files below the directory the resolver places its modules in, the directory of its
@@ -1351,7 +1353,11 @@ name for a file's own module (`src/sync/` for `src/sync.rs` and `src/sync/mod.rs
 root's own directory whatever the file is named (`src/` for `src/lib.rs`, `lib/` for `[lib] path =
 "lib/root.rs"`, `tools/` for `[[bin]] path = "tools/x.rs"`), and for such a root named neither
 `lib.rs`, `main.rs` nor `mod.rs` the directory of its name as well, where the modules of the module another root's
-`mod` line makes of it live (`src/bin/cli/` for `src/bin/cli.rs` under `mod cli;` in `src/bin/tool.rs`),
+`mod` line makes of it live (`src/bin/cli/` for `src/bin/cli.rs` under `mod cli;` in `src/bin/tool.rs`;
+a root named `lib.rs` or `main.rs` can be such a module too, `tests/lib/` for `tests/lib.rs` under `mod
+lib;` in `tests/it.rs` and `src/main/` for `src/main.rs` that the library reads as `crate::main`, a
+directory below the root's own, so inside it, where of these rules only the `mod` line rule looks for
+such a root's modules),
 while a `lib.rs` or a `main.rs` that is no target's root is a module of that name, and the root of a
 test, a bench, an example, a build script
 or a binary the manifest doesn't place (`tests/it.rs`, `src/bin/tool.rs`, `build.rs`) has inside it

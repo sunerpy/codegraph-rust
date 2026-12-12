@@ -110,7 +110,10 @@
 //!   `lib.rs` or `mod.rs`: `tests/lib.rs`, `[[test]] path =
 //!   "tests/mod.rs"`), whose modules the resolver reads by those lines
 //!   alone: the file it names becomes a module of it, or stops being one,
-//!   as if it came or went (below);
+//!   as if it came or went (below), in the root's own directory and, for a
+//!   root not named `mod.rs`, in the directory of its name, where the
+//!   modules of the module another file makes of the root live
+//!   (`tests/lib/` for `tests/lib.rs` under `mod lib;` in `tests/it.rs`);
 //! - an item whose restricted `pub` changed reach (`pub(super)` to `pub`):
 //!   its name, which a glob from outside its module sees in other places;
 //! - an inline module that came or went, or braces that stopped closing or a
@@ -166,6 +169,14 @@
 //! of its name that another root's `mod` line makes of it (`mod cli;` in
 //! `src/bin/tool.rs` for `src/bin/cli.rs`), whose modules live in the
 //! directory of its name (`src/bin/cli/`): its modules are read in both.
+//! A root named `lib.rs` or `main.rs` can be such a module too (`mod lib;`
+//! in `tests/it.rs` for `tests/lib.rs`, `mod main;` in `src/bin/tool.rs`
+//! for `src/bin/main.rs`, the library's `crate::main` for `src/main.rs`),
+//! whose modules the resolver places in the directory of its name
+//! (`tests/lib/`) too. That directory is below the root's own, all of which
+//! is inside it; the `mod` line rule looks for the file a `mod` line names
+//! there as well, and the other rules that place a root's modules
+//! ([`Roots::alt_dir`]) take its own directory alone.
 //! A `lib.rs` or a `main.rs` that is no target's root is a module of that
 //! name. The
 //! root of a test, a bench, an example, a build script or a binary the
