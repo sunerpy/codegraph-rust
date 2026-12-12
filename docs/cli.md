@@ -2655,13 +2655,13 @@ the answer lists both files, and `audit --impact` stops with an error that
 names both.
 
 JSON output keeps the stored name: the `--json` of `search`, `callers`,
-`callees`, `impact`, `files`, `status`, `check` and `audit`, and `affected`,
-`export` and `context --format json`. `node --json` and `explore --json` are
-the exception: they print `{command, query, output, isError}`, where `output`
-is the Markdown `codegraph_node` or `codegraph_explore` returns, escaped as
-text output is, and `query` echoes the argument as given. For a file's exact
-stored path, read `node.filePath` from `search --json` or `path` from
-`files --json`.
+`callees`, `impact`, `files`, `status`, `check`, `cycles` and `audit`, and
+`affected`, `export` and `context --format json`. `node --json` and
+`explore --json` are the exception: they print
+`{command, query, output, isError}`, where `output` is the Markdown
+`codegraph_node` or `codegraph_explore` returns, escaped as text output is,
+and `query` echoes the argument as given. For a file's exact stored path, read
+`node.filePath` from `search --json` or `path` from `files --json`.
 
 ### Output to a closed pipe
 
