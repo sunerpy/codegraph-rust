@@ -31199,9 +31199,10 @@ mod synthesis {
     }
 
     /// The languages outside upstream's set link nothing through the pass:
-    /// a `.tsx` class implementing an interface, a Python subclass and a
-    /// C++ one (whose overrides are the C++ pass's); neither does a class
-    /// without methods.
+    /// a Python subclass and a C++ one (whose overrides are the C++
+    /// pass's); neither does a class without methods. A `.tsx` class
+    /// implementing a `.ts` interface links, as a `.ts` one does (upstream
+    /// #2828 put TSX and JSX in the set).
     #[test]
     fn w714c_other_languages_and_empty_classes_link_nothing() {
         let project = Project::new()
@@ -31238,7 +31239,7 @@ mod synthesis {
         }
         assert_eq!(
             interface_links(graph),
-            Vec::<String>::new(),
+            ["Shape::area -> Square::area"],
             "{}",
             graph.report()
         );
