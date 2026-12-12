@@ -917,17 +917,35 @@ const LOCKED_LUA: &str = "tools/locked.lua";
 /// refuses every read, indexed.
 #[cfg(unix)]
 fn with_an_unreadable_lua_file(scratch: &Scratch, name: &str, files: &[(&str, &str)]) -> PathBuf {
+    with_unreadable_lua_files(scratch, name, &[LOCKED_LUA], files)
+}
+
+/// `files`, a TypeScript file with a symbol and the Lua files `locked`, each
+/// with a function and a mode that refuses every read, indexed.
+#[cfg(unix)]
+fn with_unreadable_lua_files(
+    scratch: &Scratch,
+    name: &str,
+    locked: &[&str],
+    files: &[(&str, &str)],
+) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let mut files = files.to_vec();
     files.push(("src/app.ts", APP_TS));
-    files.push((LOCKED_LUA, "local function locked()\n  return 4\nend\n"));
-    let project = scratch.project(name, &files);
-    let locked = project.join(LOCKED_LUA);
-    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-    assert!(
-        fs::File::open(&locked).is_err(),
-        "the mode change must refuse a read"
+    files.extend(
+        locked
+            .iter()
+            .map(|path| (*path, "local function locked()\n  return 4\nend\n")),
     );
+    let project = scratch.project(name, &files);
+    for path in locked {
+        let path = project.join(path);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(
+            fs::File::open(&path).is_err(),
+            "the mode change must refuse a read"
+        );
+    }
     let init = scratch.run(&["init"], &project);
     assert!(init.status.success(), "init: {}", describe(&init));
     project
@@ -935,8 +953,15 @@ fn with_an_unreadable_lua_file(scratch: &Scratch, name: &str, files: &[(&str, &s
 
 #[cfg(unix)]
 fn restore_lua_mode(project: &Path) {
+    restore_lua_modes(project, &[LOCKED_LUA]);
+}
+
+#[cfg(unix)]
+fn restore_lua_modes(project: &Path, locked: &[&str]) {
     use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(project.join(LOCKED_LUA), fs::Permissions::from_mode(0o644));
+    for path in locked {
+        let _ = fs::set_permissions(project.join(path), fs::Permissions::from_mode(0o644));
+    }
 }
 
 /// A language whose only file the index could not read is not one that yielded
@@ -982,7 +1007,8 @@ fn strict_status_passes_a_language_whose_only_file_it_could_not_read() {
 }
 
 /// A file of the same language the index read, and which yielded no symbol,
-/// still makes the language one that yielded none.
+/// still makes the language one that yielded none, and the warning names that
+/// file, not the unreadable ones whose paths sort before it.
 #[cfg(unix)]
 #[test]
 fn strict_status_fails_a_language_whose_readable_file_yielded_no_symbols_beside_an_unreadable_one()
@@ -993,18 +1019,20 @@ fn strict_status_fails_a_language_whose_readable_file_yielded_no_symbols_beside_
         return;
     }
     let scratch = Scratch::new("unreadable-and-empty");
-    let project = with_an_unreadable_lua_file(
+    let locked = ["tools/a.lua", "tools/b.lua", LOCKED_LUA];
+    let project = with_unreadable_lua_files(
         &scratch,
         "unreadable-and-empty",
+        &locked,
         &[("tools/x.lua", COMMENT_ONLY_LUA)],
     );
 
     let status = scratch.run(&["status"], &project);
     let strict = scratch.run(&["status", "--strict"], &project);
     let json = scratch.run(&["status", "--json"], &project);
-    restore_lua_mode(&project);
+    restore_lua_modes(&project, &locked);
     assert!(
-        stdout(&status).contains("1 file could not be read"),
+        stdout(&status).contains("3 files could not be read"),
         "{}",
         describe(&status)
     );
@@ -1014,9 +1042,15 @@ fn strict_status_fails_a_language_whose_readable_file_yielded_no_symbols_beside_
         .map(str::to_string)
         .unwrap_or_else(|| panic!("a warning names the language: {}", describe(&status)));
     assert!(
-        warning.contains("tools/x.lua"),
-        "the warning names the file: {warning}"
+        warning.ends_with("otherwise its parser isn't working: tools/x.lua"),
+        "the warning names only the file the index read: {warning}"
     );
+    for path in locked {
+        assert!(
+            !warning.contains(path),
+            "the warning names no file it could not read: {warning}"
+        );
+    }
     assert_exit(&strict, 1, "the Lua file the index read yielded no symbol");
     assert!(
         String::from_utf8_lossy(&strict.stderr).contains("no symbols came from lua"),
