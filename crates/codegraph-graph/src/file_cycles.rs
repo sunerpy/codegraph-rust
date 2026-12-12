@@ -6,7 +6,8 @@
 //! ([`crate::graph::GraphTraverser::find_circular_dependencies`]), which
 //! reads every cross-file edge kind and reports one list per back edge.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 
 use codegraph_core::collation::locale_compare;
 use codegraph_store::Store;
@@ -30,15 +31,16 @@ pub fn circular_imports(store: &Store) -> rusqlite::Result<Vec<Vec<String>>> {
 /// distinct loops that run through it, which depends on the order they are
 /// walked in.
 ///
-/// `pairs` are `(importer, imported)`. Files are sorted inside a group, and
-/// groups by size, then by first file, so the report does not depend on the
-/// order the pairs come in.
+/// `pairs` are `(importer, imported)`. Files are sorted inside a group by
+/// UTF-16 code units, as JavaScript's `sort()` orders them, and groups by
+/// size, then by first file, so the report does not depend on the order the
+/// pairs come in.
 pub fn find_file_cycles<'a, I>(pairs: I) -> Vec<Vec<&'a str>>
 where
     I: IntoIterator<Item = (&'a str, &'a str)>,
 {
-    let mut adjacency: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    let mut all: BTreeSet<&str> = BTreeSet::new();
+    let mut adjacency: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut all: HashSet<&str> = HashSet::new();
     for (source, target) in pairs {
         adjacency.entry(source).or_default().push(target);
         all.insert(source);
@@ -46,17 +48,18 @@ where
     }
     // Deterministic iteration: SQLite's DISTINCT ordering is not a contract.
     for list in adjacency.values_mut() {
-        list.sort_unstable();
+        list.sort_unstable_by(|a, b| utf16_order(a, b));
         list.dedup();
     }
-    let nodes: Vec<&str> = all.into_iter().collect();
+    let mut nodes: Vec<&str> = all.into_iter().collect();
+    nodes.sort_unstable_by(|a, b| utf16_order(a, b));
     let mut cycles: Vec<Vec<&str>> = tarjan(&nodes, |id| {
         adjacency.get(id).map(Vec::as_slice).unwrap_or(&[])
     })
     .into_iter()
     .filter(|component| component.len() > 1)
     .map(|mut component| {
-        component.sort_unstable();
+        component.sort_unstable_by(|a, b| utf16_order(a, b));
         component
     })
     .collect();
@@ -69,6 +72,11 @@ where
         })
     });
     cycles
+}
+
+/// JavaScript's default `sort()` order for strings: by UTF-16 code units.
+fn utf16_order(a: &str, b: &str) -> Ordering {
+    a.encode_utf16().cmp(b.encode_utf16())
 }
 
 /// Tarjan's strongly connected components, iterative so a deep graph cannot
