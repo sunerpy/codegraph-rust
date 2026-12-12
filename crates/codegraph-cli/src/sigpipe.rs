@@ -57,6 +57,7 @@ fn writes_to_sockets(command: &Command) -> bool {
         | Command::Implementations { .. }
         | Command::Affected { .. }
         | Command::Check { .. }
+        | Command::Cycles { .. }
         | Command::Audit { .. }
         | Command::Export { .. }
         | Command::Explore { .. }
@@ -111,6 +112,7 @@ mod tests {
             &["implementations", "Store"],
             &["context", "add a counter"],
             &["files"],
+            &["cycles"],
             &["status"],
             &["init"],
             &["index"],

@@ -3821,6 +3821,32 @@ impl Store {
         rows.collect()
     }
 
+    /// Ports `getFileImportPairs` (upstream #3099): every ordered pair of
+    /// distinct files where the first imports the second, once each, sorted
+    /// by importer, then imported file. The graph circular imports are read
+    /// from (`codegraph_graph::file_cycles`).
+    ///
+    /// Only `imports` edges, which import resolution made from a statement in
+    /// the file, and not the synthesis stage's. Every other cross-file edge
+    /// says something ran or was mentioned there, and a loop of those is not
+    /// a circular import: an interface's call fans out to a test's fake that
+    /// implements it, two pages link to each other, and the files of one Go
+    /// package call each other freely.
+    pub fn file_import_pairs(&self) -> rusqlite::Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(&format!(
+            r#"SELECT DISTINCT src.file_path, tgt.file_path
+            FROM edges e
+            JOIN nodes src ON src.id = e.source
+            JOIN nodes tgt ON tgt.id = e.target
+            WHERE e.kind = 'imports'
+              AND src.file_path <> tgt.file_path
+              AND NOT ({SYNTHESIZED_E})
+            ORDER BY src.file_path, tgt.file_path"#
+        ))?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect()
+    }
+
     /// The Godot path-keyed reverse-dependency lane for `dependent_file_paths`:
     /// files carrying an `unresolved_refs` row whose normalized `reference_name`
     /// targets `file_path`, restricted to the Godot structural subkinds
@@ -8832,6 +8858,53 @@ mod tests {
                 "server/routes.test.js",
             ],
             "only the edges whose metadata carries a `tier` are skipped"
+        );
+    }
+
+    #[test]
+    fn file_import_pairs_lists_each_cross_file_import_once_in_order() {
+        let mut store = store("file-import-pairs");
+        store
+            .upsert_nodes(&[
+                node("file:src/a.ts", "a.ts", "src/a.ts"),
+                node("function:a", "a", "src/a.ts"),
+                node("function:a2", "a2", "src/a.ts"),
+                node("file:src/b.ts", "b.ts", "src/b.ts"),
+                node("function:b", "b", "src/b.ts"),
+                node("function:c", "c", "src/c.ts"),
+                node("function:d", "d", "src/d.ts"),
+            ])
+            .unwrap();
+        let at = |source: &str, target: &str, kind: EdgeKind, line: i64| Edge {
+            line: Some(line),
+            ..edge(source, target, kind)
+        };
+        store
+            .insert_edges(&[
+                // b imports a, twice over and from two of its nodes: one pair.
+                at("file:src/b.ts", "file:src/a.ts", EdgeKind::Imports, 1),
+                at("file:src/b.ts", "function:a", EdgeKind::Imports, 1),
+                at("function:b", "function:a2", EdgeKind::Imports, 2),
+                at("file:src/a.ts", "function:b", EdgeKind::Imports, 1),
+                // A same-file import is no pair.
+                at("function:a", "function:a2", EdgeKind::Imports, 3),
+                // Other kinds are not imports.
+                at("function:a", "function:c", EdgeKind::Calls, 4),
+                at("function:c", "function:a", EdgeKind::References, 1),
+                at("function:d", "function:a", EdgeKind::Implements, 1),
+                // Nor is an `imports` edge the synthesis stage made.
+                Edge {
+                    metadata: Some(serde_json::json!({"synthesizedBy": "callback"})),
+                    ..at("function:c", "function:b", EdgeKind::Imports, 2)
+                },
+            ])
+            .unwrap();
+        assert_eq!(
+            store.file_import_pairs().unwrap(),
+            [
+                ("src/a.ts".to_string(), "src/b.ts".to_string()),
+                ("src/b.ts".to_string(), "src/a.ts".to_string()),
+            ]
         );
     }
 
