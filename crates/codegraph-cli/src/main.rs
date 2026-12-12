@@ -11333,12 +11333,14 @@ fn glob_match_bytes(pattern: &[u8], value: &[u8]) -> bool {
 }
 
 /// An explicit `--filter` glob fully REPLACES the heuristic — a user who names
-/// their test files takes precedence over any pattern table.
+/// their test files takes precedence over any pattern table. Without one, a
+/// test is what upstream's `affected` reads with `isTestPath` (#1507):
+/// [`codegraph_core::file_class::is_test_path`].
 fn is_test_file(file: &str, filter: Option<&AffectedFilter>) -> bool {
     if let Some(filter) = filter {
         return filter.matches(file);
     }
-    codegraph_core::file_class::is_test_file(file)
+    codegraph_core::file_class::is_test_path(file)
 }
 
 fn print_json(value: &serde_json::Value) -> Result<()> {
@@ -12667,6 +12669,34 @@ mod pure_helper_tests {
         assert!(is_test_file("tests/mod.rs", None));
         assert!(!is_test_file("internal/latest.go", None));
         assert!(!is_test_file("src/route2e2e.ts", None));
+    }
+
+    #[test]
+    fn is_test_file_default_reads_upstream_is_test_path() {
+        // Names and folders upstream's `isTestPath` reads as tests outside a
+        // test folder.
+        for test in [
+            "pkg/test_util.py",
+            "src/FooTest.kt",
+            "Sources/BarTests.swift",
+            "api/specs/a.rb",
+            "pkg/testdata/a.go",
+            "src/fakes/clock.ts",
+            "src/mocks/api.ts",
+            "lib/testing/a.py",
+        ] {
+            assert!(is_test_file(test, None), "{test}");
+        }
+        // A file directly under a top-level `__tests__/` or `testing/` is
+        // not one, as upstream; nor is a `.test.` that does not end the stem.
+        for not_test in [
+            "__tests__/a.js",
+            "testing/a.py",
+            "src/a.test.helpers.js",
+            "src/latest.ts",
+        ] {
+            assert!(!is_test_file(not_test, None), "{not_test}");
+        }
     }
 
     #[test]
