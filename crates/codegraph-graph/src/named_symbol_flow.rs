@@ -22,7 +22,7 @@ use codegraph_core::types::{Edge, EdgeKind, Node, NodeKind};
 use codegraph_store::Store;
 
 use crate::graph::{GraphTraverser, NodeEdge};
-use crate::query::scoring::is_test_file;
+use crate::query::scoring::{is_query_name_token, is_test_file, split_at_cjk_switches};
 use crate::symbol_lookup::{GoPackages, find_all_symbol_nodes_in};
 
 /// Chain length ceiling, in NODES. Explore's Flow section has always used 7.
@@ -89,47 +89,23 @@ pub fn normalize_token(token: &str) -> String {
     strip_file_extension(token).trim().to_string()
 }
 
-/// `^[A-Za-z_$][\w$]*(?:(?:::|\.)[\w$]+)*$`, ASCII as in JavaScript.
-fn is_symbol_shaped(token: &str) -> bool {
-    let b = token.as_bytes();
-    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$';
-    let Some(&first) = b.first() else {
-        return false;
-    };
-    if !(first.is_ascii_alphabetic() || first == b'_' || first == b'$') {
-        return false;
-    }
-    let mut i = 1;
-    while i < b.len() && word(b[i]) {
-        i += 1;
-    }
-    while i < b.len() {
-        if b[i] == b'.' {
-            i += 1;
-        } else if b[i] == b':' && b.get(i + 1) == Some(&b':') {
-            i += 2;
-        } else {
-            return false;
-        }
-        let start = i;
-        while i < b.len() && word(b[i]) {
-            i += 1;
-        }
-        if i == start {
-            return false;
-        }
-    }
-    true
-}
-
-/// The symbol-shaped tokens of a query, deduped and capped.
+/// The name tokens of a query, deduped and capped at 16: split on spaces,
+/// commas and brackets, a source-file extension dropped (`Program.cs` names
+/// `Program`), cut where Han, kana or Hangul meets another script
+/// (`NavMeshAgent类型`), and kept when written like a plain or qualified name
+/// in any script, two characters in Han, kana or Hangul (`入口`, `로그인`) and
+/// three elsewhere (upstream `flowTokens` and explore's `exploreQueryTokens`,
+/// #1262). A name is joined only by `.` or `::`, so a word holding a single
+/// colon names nothing.
 pub fn flow_tokens(query: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for raw in query.split(|c: char| c.is_whitespace() || matches!(c, ',' | '(' | ')' | '[' | ']'))
     {
         let token = strip_file_extension(raw).trim();
-        if token.len() >= 3 && is_symbol_shaped(token) && !out.iter().any(|t| t == token) {
-            out.push(token.to_string());
+        for part in split_at_cjk_switches(token) {
+            if is_query_name_token(part) && !out.iter().any(|t| t == part) {
+                out.push(part.to_string());
+            }
         }
     }
     out.truncate(MAX_TOKENS);

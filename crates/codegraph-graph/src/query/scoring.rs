@@ -1,12 +1,124 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
+use std::sync::LazyLock;
 
 use codegraph_core::types::NodeKind;
+use regex::Regex;
 
 pub fn normalize_name_token(raw: &str) -> String {
     raw.to_lowercase()
         .chars()
         .filter(|c| c.is_alphanumeric())
         .collect()
+}
+
+/// A Han, Hiragana, Katakana or Hangul character: scripts that write a word
+/// in one or two characters and put no space between words. By script
+/// extension, so the marks they share, like Japanese's prolonged sound mark
+/// `ー` and the iteration mark `々`, count with the word they sit in
+/// (upstream `CJK_CHAR`, `src/search/query-utils.ts` @ `461a5d87`).
+static CJK_CHAR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"[\p{Script_Extensions=Han}\p{Script_Extensions=Hiragana}\p{Script_Extensions=Katakana}\p{Script_Extensions=Hangul}]",
+    )
+    .expect("CJK character class")
+});
+static LETTER_OR_DIGIT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[\p{L}\p{N}]").expect("letter or digit class"));
+static COMBINING_MARK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\p{M}").expect("combining mark class"));
+/// A name in any script, plain or joined by `.` or `::` (upstream
+/// `isQueryNameToken`'s pattern).
+static QUERY_NAME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[\p{L}\p{Nl}_$][\p{L}\p{N}\p{M}_$]*(?:(?:::|\.)[\p{L}\p{N}\p{M}_$]+)*$")
+        .expect("query name pattern")
+});
+static WORD_RUN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[\p{L}\p{N}\p{M}]+").expect("word run pattern"));
+
+fn char_is(class: &Regex, c: char) -> bool {
+    class.is_match(c.encode_utf8(&mut [0; 4]))
+}
+
+/// Does `text` hold a Han, kana or Hangul character?
+pub fn has_cjk(text: &str) -> bool {
+    CJK_CHAR.is_match(text)
+}
+
+/// `text` cut where a Han, kana or Hangul letter meets a letter or digit of
+/// another script: `NavMeshAgent类型` → `NavMeshAgent`, `类型` (upstream
+/// `splitAtCjkSwitches`, #1262). Chinese and Japanese put no space between
+/// a name and the words around it, so the script switch is the only
+/// boundary such a query has. Any other character, like `.`, `::` or `_`,
+/// ends a run without a cut, so `寻路服务.计算路径` stays whole. Text without
+/// Han, kana or Hangul comes back as it is.
+pub fn split_at_cjk_switches(text: &str) -> Vec<&str> {
+    if !has_cjk(text) {
+        return vec![text];
+    }
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut prev_cjk: Option<bool> = None;
+    for (at, c) in text.char_indices() {
+        if char_is(&LETTER_OR_DIGIT, c) {
+            let cjk = char_is(&CJK_CHAR, c);
+            if prev_cjk.is_some_and(|prev| prev != cjk) {
+                parts.push(&text[start..at]);
+                start = at;
+            }
+            prev_cjk = Some(cjk);
+        } else if !char_is(&COMBINING_MARK, c) {
+            prev_cjk = None;
+        }
+    }
+    parts.push(&text[start..]);
+    parts.retain(|part| !part.is_empty());
+    parts
+}
+
+/// Is `word` long enough to search for? Two characters in Han, kana or
+/// Hangul, where one or two make a word (`入口`, `寻路`, `로그`); three
+/// UTF-16 code units in any other script, so short words like English `is`
+/// or Russian `на` stay out (upstream `meetsQueryWordFloor`).
+pub fn meets_query_word_floor(word: &str) -> bool {
+    if has_cjk(word) {
+        word.chars().count() >= 2
+    } else {
+        word.encode_utf16().count() >= 3
+    }
+}
+
+/// Is `token` written like a name, in any script: `Session.request`,
+/// `pkg::run`, `로그인`, `寻路服务`, `寻路服务.计算路径`, `état` (upstream
+/// `isQueryNameToken`, #516, #1262)? It meets the word floor, so two
+/// characters do in Han, kana or Hangul and three elsewhere. An ASCII token
+/// reads as the ASCII-only test it replaces read it.
+pub fn is_query_name_token(token: &str) -> bool {
+    meets_query_word_floor(token) && QUERY_NAME.is_match(token)
+}
+
+/// `text` with every word that has a non-ASCII letter but no Han, kana or
+/// Hangul blanked to spaces, for the patterns that only know ASCII letters:
+/// their `\b` reads `é` as a gap, so `état` gave `tat`. Such words are taken
+/// whole elsewhere. Han, kana and Hangul stay, as no ASCII pattern matches
+/// inside them and their edge rightly ends the ASCII name beside them
+/// (`NavMeshAgent类型`; upstream `blankNonAsciiWords`).
+pub fn blank_non_ascii_words(text: &str) -> Cow<'_, str> {
+    if text.is_ascii() {
+        return Cow::Borrowed(text);
+    }
+    WORD_RUN.replace_all(text, |run: &regex::Captures<'_>| {
+        split_at_cjk_switches(&run[0])
+            .into_iter()
+            .map(|part| {
+                if !part.is_ascii() && !has_cjk(part) {
+                    " ".repeat(part.encode_utf16().count())
+                } else {
+                    part.to_string()
+                }
+            })
+            .collect::<String>()
+    })
 }
 
 /// Minimum length for a scoring token (#1372).
@@ -649,9 +761,16 @@ pub fn name_segments_contain_run(name: &str, query: &str) -> bool {
     have.windows(want.len()).any(|w| w == want.as_slice())
 }
 
+/// Whether a query token reads as a name the user chose rather than a plain
+/// word: an underscore or a digit, an uppercase letter after the first, or
+/// a Han, kana or Hangul character, as such a name has no case or underscore
+/// to show it is one (upstream `isDistinctiveIdentifier`, #516, #1262).
 pub fn is_distinctive_identifier(token: &str) -> bool {
     if token.is_empty() {
         return false;
+    }
+    if has_cjk(token) {
+        return true;
     }
     if token.chars().any(|c| c == '_' || c.is_ascii_digit()) {
         return true;

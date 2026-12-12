@@ -24,7 +24,7 @@ use codegraph_graph::graph::{
     call_site_lines, format_call_site_lines, group_definitions,
 };
 use codegraph_graph::named_symbol_flow::{
-    FlowStep, NamedSymbolFlow, NamedSymbolFlowOptions, resolve_named_symbol_flow_in,
+    FlowStep, NamedSymbolFlow, NamedSymbolFlowOptions, flow_tokens, resolve_named_symbol_flow_in,
 };
 use codegraph_graph::query::scoring::normalize_name_token;
 use codegraph_graph::query::{
@@ -147,9 +147,6 @@ const ANCHOR_LINE_CONTEXT: usize = 15;
 /// Most lines an oversize exact body is windowed on beyond its head: the
 /// anchored line inside it and its calls into the question's other symbols.
 const MAX_BODY_FOCUS_LINES: usize = 6;
-
-/// Query tokens consulted for qualified exact targets — upstream's seeder cap.
-const MAX_EXACT_SYMBOL_TOKENS: usize = 16;
 
 /// The most symbol names, and search terms, of one query that explore's
 /// entry-point search hands the index (upstream `MAX_QUERY_SYMBOLS` and
@@ -7265,41 +7262,19 @@ fn has_camel_hump(token: &str) -> bool {
         .any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase())
 }
 
-/// File extensions the seeder strips from a token (upstream `FILE_EXT`), so
-/// `compiler.py` reads as `compiler`.
-static SEEDER_FILE_EXT: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(
-        r"(?i)\.(?:java|kt|kts|ts|tsx|js|jsx|mjs|cjs|cs|py|go|rb|php|swift|rs|cpp|cc|cxx|c|h|hpp|scala|lua|dart|vue|svelte|astro|erl|hrl)$",
-    )
-    .expect("seeder file-extension regex is valid")
-});
-
-/// A token shaped like a symbol name (upstream's seeder test), ASCII only as in
-/// JavaScript's `\w`: `get_select`, `SQLCompiler.as_sql`, `Engine::ServeHTTP`.
+/// A word shaped like an ASCII symbol name, `get_select`, `SQLCompiler.as_sql`,
+/// `Engine::ServeHTTP`: the names [`explore_search_query`]'s bound counts
+/// (`MAX_QUERY_SYMBOLS`).
 static SEEDER_SYMBOL_TOKEN: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"^[A-Za-z_$][A-Za-z0-9_$]*(?:(?:::|\.)[A-Za-z0-9_$]+)*$")
         .expect("seeder symbol-token regex is valid")
 });
 
-/// The query's symbol-shaped tokens, split as upstream's named-symbol seeder
-/// splits them, in order, deduped and capped.
+/// The query's name tokens as upstream's named-symbol seeder reads them
+/// (`exploreQueryTokens`), in order, deduped and capped: the Flow's
+/// ([`flow_tokens`]), names in any script included.
 fn exact_symbol_tokens(query: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for raw in query.split(|c: char| c.is_whitespace() || matches!(c, ',' | '(' | ')' | '[' | ']'))
-    {
-        let token = SEEDER_FILE_EXT.replace(raw, "");
-        let token = token.trim();
-        if token.len() < 3 || !SEEDER_SYMBOL_TOKEN.is_match(token) {
-            continue;
-        }
-        if !out.iter().any(|seen| seen == token) {
-            out.push(token.to_string());
-        }
-        if out.len() >= MAX_EXACT_SYMBOL_TOKENS {
-            break;
-        }
-    }
-    out
+    flow_tokens(query)
 }
 
 /// A query word without the punctuation around it that no identifier holds
@@ -9078,6 +9053,7 @@ mod tests {
 
     #[test]
     fn exact_symbol_tokens_split_like_the_seeder() {
+        // A name in any script is a name (#516, #1262): `é.a` is one.
         assert_eq!(
             exact_symbol_tokens(
                 "SQLCompiler.as_sql, get_select() compiler.py Engine::ServeHTTP of x é.a get_select"
@@ -9087,6 +9063,7 @@ mod tests {
                 "get_select",
                 "compiler",
                 "Engine::ServeHTTP",
+                "é.a",
             ]
         );
     }
