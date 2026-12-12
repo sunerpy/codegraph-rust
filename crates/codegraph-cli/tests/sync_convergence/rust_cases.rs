@@ -11099,3 +11099,168 @@ pub fn rust_path_below_a_lib_rs_module_that_is_no_root_converges_as_its_parent_g
         .edge_before("function go_k", "calls", "function w @src/a/q.rs")
         .no_edge_after("function go_k", "calls", "function w @src/a/q.rs")
 }
+
+/// `src/bin/tool.rs` declares `mod cli;`, so `src/bin/cli.rs`, a binary's
+/// root of its own, is also its module `cli`, whose modules live in
+/// `src/bin/cli/`; `cli.rs` gains `pub mod args;`, and `tool.rs` calls
+/// `cli::args::parse()` in `src/bin/cli/args.rs`.
+pub fn rust_path_into_a_binary_root_a_sibling_root_declares_converges_as_its_pub_mod_line_comes()
+-> Case {
+    Case::new(Change::AddImportTarget, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/bin/cli.rs", "pub fn run() {}\n")
+        .file("src/bin/cli/args.rs", "pub fn parse() {}\n")
+        .file(
+            "src/bin/tool.rs",
+            "mod cli;\n\nfn main() {\n    cli::args::parse();\n}\n",
+        )
+        .file("src/lib.rs", "pub fn parse() {}\n")
+        .write("src/bin/cli.rs", "pub mod args;\npub fn run() {}\n")
+        .no_edge_before(
+            "function main",
+            "calls",
+            "function parse @src/bin/cli/args.rs",
+        )
+        .edge_after(
+            "function main",
+            "calls",
+            "function parse @src/bin/cli/args.rs",
+        )
+}
+
+/// And as it goes.
+pub fn rust_path_into_a_binary_root_a_sibling_root_declares_converges_as_its_pub_mod_line_goes()
+-> Case {
+    Case::new(Change::DeleteImportedModule, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/bin/cli.rs", "pub mod args;\npub fn run() {}\n")
+        .file("src/bin/cli/args.rs", "pub fn parse() {}\n")
+        .file(
+            "src/bin/tool.rs",
+            "mod cli;\n\nfn main() {\n    cli::args::parse();\n}\n",
+        )
+        .file("src/lib.rs", "pub fn parse() {}\n")
+        .write("src/bin/cli.rs", "pub fn run() {}\n")
+        .edge_before(
+            "function main",
+            "calls",
+            "function parse @src/bin/cli/args.rs",
+        )
+        .no_edge_after(
+            "function main",
+            "calls",
+            "function parse @src/bin/cli/args.rs",
+        )
+}
+
+/// `tests/it.rs` declares `mod common;`, so `tests/common.rs`, a test's
+/// root of its own, is also its module `common`, whose modules live in
+/// `tests/common/`; `common.rs` gains `pub mod args;`, and `it.rs` calls
+/// `common::args::parse()` in `tests/common/args.rs`.
+pub fn rust_path_into_a_test_root_a_sibling_test_declares_converges_as_its_pub_mod_line_comes()
+-> Case {
+    Case::new(Change::AddImportTarget, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub fn parse() {}\n")
+        .file("tests/common.rs", "pub fn setup() {}\n")
+        .file("tests/common/args.rs", "pub fn parse() {}\n")
+        .file(
+            "tests/it.rs",
+            "mod common;\n\n#[test]\nfn go() {\n    common::args::parse();\n}\n",
+        )
+        .write("tests/common.rs", "pub mod args;\npub fn setup() {}\n")
+        .no_edge_before(
+            "function go",
+            "calls",
+            "function parse @tests/common/args.rs",
+        )
+        .edge_after(
+            "function go",
+            "calls",
+            "function parse @tests/common/args.rs",
+        )
+}
+
+/// And as it goes.
+pub fn rust_path_into_a_test_root_a_sibling_test_declares_converges_as_its_pub_mod_line_goes()
+-> Case {
+    Case::new(Change::DeleteImportedModule, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub fn parse() {}\n")
+        .file("tests/common.rs", "pub mod args;\npub fn setup() {}\n")
+        .file("tests/common/args.rs", "pub fn parse() {}\n")
+        .file(
+            "tests/it.rs",
+            "mod common;\n\n#[test]\nfn go() {\n    common::args::parse();\n}\n",
+        )
+        .write("tests/common.rs", "pub fn setup() {}\n")
+        .edge_before(
+            "function go",
+            "calls",
+            "function parse @tests/common/args.rs",
+        )
+        .no_edge_after(
+            "function go",
+            "calls",
+            "function parse @tests/common/args.rs",
+        )
+}
+
+/// `src/bin/cli.rs`, a binary's root and the module `cli` of
+/// `src/bin/tool.rs`, trades `pub mod args;` for an inline `pub mod args {
+/// … }`, which shadows `src/bin/cli/args.rs`, the file `cli::args::parse()`
+/// in `tool.rs` reached.
+pub fn rust_path_into_a_binary_root_a_sibling_root_declares_converges_as_an_inline_module_shadowing_a_file_module_comes()
+-> Case {
+    Case::new(Change::AddCompetitor, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/bin/cli.rs", "pub mod args;\npub fn run() {}\n")
+        .file("src/bin/cli/args.rs", "pub fn parse() {}\n")
+        .file(
+            "src/bin/tool.rs",
+            "mod cli;\n\nfn main() {\n    cli::args::parse();\n}\n",
+        )
+        .file("src/lib.rs", "pub fn parse() {}\n")
+        .write(
+            "src/bin/cli.rs",
+            "pub mod args {\n    pub fn other() {}\n}\npub fn run() {}\n",
+        )
+        .edge_before(
+            "function main",
+            "calls",
+            "function parse @src/bin/cli/args.rs",
+        )
+        .no_edge_after(
+            "function main",
+            "calls",
+            "function parse @src/bin/cli/args.rs",
+        )
+}
+
+/// And as it goes.
+pub fn rust_path_into_a_binary_root_a_sibling_root_declares_converges_as_an_inline_module_shadowing_a_file_module_goes()
+-> Case {
+    Case::new(Change::DeleteImportedModule, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file(
+            "src/bin/cli.rs",
+            "pub mod args {\n    pub fn other() {}\n}\npub fn run() {}\n",
+        )
+        .file("src/bin/cli/args.rs", "pub fn parse() {}\n")
+        .file(
+            "src/bin/tool.rs",
+            "mod cli;\n\nfn main() {\n    cli::args::parse();\n}\n",
+        )
+        .file("src/lib.rs", "pub fn parse() {}\n")
+        .write("src/bin/cli.rs", "pub mod args;\npub fn run() {}\n")
+        .no_edge_before(
+            "function main",
+            "calls",
+            "function parse @src/bin/cli/args.rs",
+        )
+        .edge_after(
+            "function main",
+            "calls",
+            "function parse @src/bin/cli/args.rs",
+        )
+}
