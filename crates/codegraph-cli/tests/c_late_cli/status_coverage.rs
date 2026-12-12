@@ -458,6 +458,39 @@ fn strict_status_fails_while_another_process_writes_the_index() {
     assert_exit(&strict, 1, "another process holds the index lease");
 }
 
+/// An index nothing may read, which `status` reports without failing: a
+/// database whose state slots are gone, and a current one beside the uninit
+/// tombstone.
+#[test]
+fn strict_status_fails_an_index_nothing_may_read() {
+    let scratch = Scratch::new("blocked");
+    let stateless = scratch.indexed("stateless", &[("src/app.ts", APP_TS)]);
+    for slot in index_paths(&stateless).state_slots() {
+        let _ = fs::remove_file(slot);
+    }
+    let tombstoned = scratch.indexed("tombstoned", &[("src/app.ts", APP_TS)]);
+    fs::write(index_paths(&tombstoned).tombstone(), b"uninitialized\n").unwrap();
+
+    for (project, state) in [
+        (&stateless, "State:   missing"),
+        (
+            &tombstoned,
+            "State:   current (blocked by the uninit tombstone)",
+        ),
+    ] {
+        let plain = scratch.run(&["status"], project);
+        assert_exit(&plain, 0, "a plain status of a blocked index");
+        assert!(stdout(&plain).contains(state), "{}", describe(&plain));
+        let strict = scratch.run(&["status", "--strict"], project);
+        assert_exit(&strict, 1, state);
+        assert_eq!(
+            stdout(&strict),
+            stdout(&plain),
+            "--strict prints what status prints"
+        );
+    }
+}
+
 /// Stage the index state of `project` as one an older extraction version
 /// published: the authoritative slot names it, as an index built before an
 /// upgrade does.
