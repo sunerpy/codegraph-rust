@@ -32,6 +32,17 @@ const LANGUAGES: [Language; 10] = [
     Language::ArkTs,
 ];
 
+/// The languages whose static and instance methods override only their own
+/// kind (upstream `STATIC_SPLIT_LANGS`, #2761): a JS/TS class's statics are
+/// inherited and overridden by the subclass's statics, its instance methods
+/// by instance methods.
+const STATIC_SPLIT: [Language; 4] = [
+    Language::TypeScript,
+    Language::Tsx,
+    Language::JavaScript,
+    Language::Jsx,
+];
+
 /// The languages whose files open the pass (upstream's `ifaceEdges` gate).
 pub(super) fn gate(languages: &HashSet<Language>) -> bool {
     [
@@ -419,9 +430,19 @@ pub(super) fn interface_override_edges(view: &View<'_>) -> Result<Vec<Edge>> {
                     if added >= MAX_CALLBACKS_PER_CHANNEL {
                         break;
                     }
-                    if base_method.id == method.id
-                        || !seen.insert((base_method.id.clone(), method.id.clone()))
+                    if base_method.id == method.id {
+                        continue;
+                    }
+                    // A JS/TS static method overrides only a static one, and
+                    // an instance method only an instance one (#2761): B's
+                    // `s()` and the `static s()` of `class A extends B` are
+                    // unrelated, and a call to one never runs the other.
+                    if STATIC_SPLIT.contains(&method.language)
+                        && base_method.is_static != method.is_static
                     {
+                        continue;
+                    }
+                    if !seen.insert((base_method.id.clone(), method.id.clone())) {
                         continue;
                     }
                     edges.push(synthesized(

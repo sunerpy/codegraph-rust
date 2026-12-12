@@ -127,6 +127,13 @@ impl LanguageSpec for JavaScriptSpec {
         has_direct_child_kind(node, "async")
     }
 
+    /// A `static` method or field, as in TypeScript (upstream #2761): the
+    /// keyword is a child of its own, so a method named `static()` stays an
+    /// instance one.
+    fn is_static(&self, node: Node<'_>, _source: &str) -> bool {
+        has_direct_child_kind(node, "static")
+    }
+
     fn is_const(&self, node: Node<'_>) -> bool {
         node.kind() == "lexical_declaration" && has_direct_child_kind(node, "const")
     }
