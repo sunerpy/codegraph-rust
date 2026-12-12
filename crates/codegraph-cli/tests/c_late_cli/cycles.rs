@@ -10,7 +10,9 @@
 //!   each other are not circular imports;
 //! - it exits 1 when there is a group and 0 when there is none, and `--json`
 //!   prints `{count, cycles}`;
-//! - the report does not depend on the order the index stores its edges in.
+//! - the report does not depend on the order the index stores its edges in;
+//! - text output escapes the control characters of a file name, and `--json`
+//!   keeps the stored name.
 //!
 //! Every `codegraph` here runs with a private `HOME`, registries of its own,
 //! no daemon and no watcher.
@@ -418,4 +420,47 @@ fn an_edit_reverted_and_synced_gives_the_same_report_byte_for_byte() {
     assert_exit(&text, 1);
     assert_eq!(text.stdout, fresh_text.stdout, "{}", describe(&text));
     assert_eq!(json_output.stdout, fresh_json.stdout);
+}
+
+/// Linux and macOS let a file name hold an ESC or a DEL; the index stores it
+/// exactly. Text output writes them as `\u{XXXX}`, so a name cannot run an
+/// escape sequence in a terminal, and `--json` keeps the stored name.
+#[cfg(unix)]
+#[test]
+fn text_escapes_the_control_characters_of_a_file_name_and_json_keeps_them() {
+    let escape = "src/c\u{1b}d.ts";
+    let delete = "src/e\u{7f}f.ts";
+    let fixture = Fixture::indexed(&[
+        (
+            escape,
+            "import { e } from './e\u{7f}f';\nexport function c() { return e(); }\n",
+        ),
+        (
+            delete,
+            "import { c } from './c\u{1b}d';\nexport function e() { return c(); }\n",
+        ),
+    ]);
+
+    let text = fixture.cycles();
+    assert_exit(&text, 1);
+    let stdout = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        stdout.contains("  1. 2 files: src/c\\u{001B}d.ts, src/e\\u{007F}f.ts\n"),
+        "{}",
+        describe(&text)
+    );
+    assert!(
+        !stdout.contains(['\u{1b}', '\u{7f}']),
+        "a raw name in the text: {}",
+        describe(&text)
+    );
+
+    let (json_output, report) = fixture.cycles_json();
+    assert_exit(&json_output, 1);
+    assert_eq!(report, json!({ "count": 1, "cycles": [[escape, delete]] }));
+    assert!(
+        !String::from_utf8_lossy(&json_output.stdout).contains("\\u{"),
+        "an escaped name in the JSON: {}",
+        describe(&json_output)
+    );
 }
