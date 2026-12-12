@@ -1344,7 +1344,12 @@ name; for an item whose restricted `pub` changed reach (`pub(super)` to `pub`), 
 (`src/main.rs` too), whose modules the resolver reads by those lines alone, what the file it names and
 the files below it pass on, and those files re-resolve whole, as for a file that came or went; a name a module neither holds nor passes on needs no touch when
 the module's file comes or goes or its braces flip, since a walk through a module the project
-does not hold finds nothing, as through an empty one or one that can't be told; wherever these rules read what a
+does not hold finds nothing, as through an empty one or one that can't be told; a module holds, and has
+inside it, the Rust files below the directory the resolver places its modules in, the directory of its
+name for a file's own module (`src/sync/` for `src/sync.rs` and `src/sync/mod.rs`) and a Cargo target's
+root's own directory whatever the file is named (`src/` for `src/lib.rs`, `lib/` for `[lib] path =
+"lib/root.rs"`, `tools/` for `[[bin]] path = "tools/x.rs"`), while a `lib.rs` or a `main.rs` that is
+no target's root is a module of that name; wherever these rules read what a
 module passes on, or what it and the files below it hold, they read what a path through the module
 finds there, as the resolver reads it for the paths the rule moves (written in the module of a `use`
 or glob with no `pub` that came or went, unless an import with a `pub` written there reads it and

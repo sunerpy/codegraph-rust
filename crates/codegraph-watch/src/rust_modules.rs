@@ -154,6 +154,14 @@
 //! the import for those paths anyway (a test module's `use super::*;`):
 //! what they find there is among the names already.
 //!
+//! A module holds, and has inside it, the Rust files below the directory
+//! the resolver places its modules in ([`Roots`]): the directory of its
+//! name for a file's own module (`src/sync/` for `src/sync.rs` and
+//! `src/sync/mod.rs`), a Cargo target's root's own directory whatever the
+//! file is named (`src/` for `src/lib.rs`, `lib/` for `[lib] path =
+//! "lib/root.rs"`, `tools/` for `[[bin]] path = "tools/x.rs"`). A `lib.rs`
+//! or a `main.rs` that is no target's root is a module of that name.
+//!
 //! A name a `use` renames (`use crate::util::take as consume`), or a local
 //! that holds an item by its path (`let f = crate::util::take;`), waits on
 //! its path's item: when that item's name is touched, by this lane or by a
@@ -329,14 +337,37 @@ fn read_text(project_root: &Path, path: &str, max_file_size: u64) -> Option<Sour
         .map(|(_, source)| source)
 }
 
-/// The directory the modules a Rust file declares live in: `src/sync` for
-/// `src/sync/mod.rs` and `src/sync.rs` alike, a crate root's own directory.
-fn module_dir(path: &str) -> String {
-    let (dir, base) = path.rsplit_once('/').unwrap_or(("", path));
-    if matches!(base, "mod.rs" | "lib.rs" | "main.rs") {
-        dir.to_string()
-    } else {
-        path.strip_suffix(".rs").unwrap_or(path).to_string()
+/// The Rust files that are a Cargo target's root
+/// ([`RustCrateGraph::is_target_root`]), read once. A root's modules live in
+/// its own directory, as the resolver's module tree places them, whatever
+/// the file is named: `lib/` for `[lib] path = "lib/root.rs"`, `tools/` for
+/// `[[bin]] path = "tools/x.rs"`, as `src/` for `src/lib.rs`.
+#[derive(Debug, Default)]
+struct Roots(BTreeSet<String>);
+
+impl Roots {
+    fn of(graph: &RustCrateGraph, files: &[String]) -> Self {
+        Self(
+            files
+                .iter()
+                .filter(|file| graph.is_target_root(file))
+                .cloned()
+                .collect(),
+        )
+    }
+
+    /// The directory the modules a Rust file declares live in, as the
+    /// resolver reads a file's module: `src/sync` for `src/sync/mod.rs` and
+    /// `src/sync.rs` alike, a target root's own directory (`src` for
+    /// `src/lib.rs`, `lib` for a library root the manifest places at
+    /// `lib/root.rs`).
+    fn module_dir(&self, path: &str) -> String {
+        let (dir, base) = path.rsplit_once('/').unwrap_or(("", path));
+        if base == "mod.rs" || self.0.contains(path) {
+            dir.to_string()
+        } else {
+            path.strip_suffix(".rs").unwrap_or(path).to_string()
+        }
     }
 }
 
@@ -362,8 +393,8 @@ fn module_name(path: &str) -> Option<&str> {
 /// Whether the file `inner` is the module of the file `outer` or one inside
 /// it: a glob written in `inner` over `outer`'s module sees what `outer`
 /// keeps private, as the resolver's lookup does.
-fn is_within(inner: &str, outer: &str) -> bool {
-    let dir = module_dir(outer);
+fn is_within(inner: &str, outer: &str, roots: &Roots) -> bool {
+    let dir = roots.module_dir(outer);
     inner == outer || dir.is_empty() || inner.starts_with(&format!("{dir}/"))
 }
 
@@ -414,13 +445,13 @@ impl Readers {
     /// `pub` (`public`) or where they are all inside `module`, those inside
     /// it alone where some are elsewhere (written anywhere, or inside a
     /// module around `module`), none where none is inside it.
-    fn of(&self, module: &Target, public: bool) -> Seen {
+    fn of(&self, module: &Target, public: bool, roots: &Roots) -> Seen {
         if public {
             return Seen::By(self.clone());
         }
         match &self.module {
-            Some(at) if within(at, module) => Seen::By(self.clone()),
-            Some(at) if !within(module, at) => Seen::Hidden,
+            Some(at) if within(at, module, roots) => Seen::By(self.clone()),
+            Some(at) if !within(module, at, roots) => Seen::Hidden,
             _ => Seen::Inside,
         }
     }
@@ -436,26 +467,29 @@ impl Target {
 
     /// Whether a glob written in the file `path` sees all of this module:
     /// `path` is its file, or a file of a module inside it.
-    fn holds(&self, path: &str) -> bool {
+    fn holds(&self, path: &str, roots: &Roots) -> bool {
         if self.block.is_empty() {
-            return is_within(path, &self.file);
+            return is_within(path, &self.file, roots);
         }
         path == self.file
-            || path.starts_with(&format!("{}/", join(&module_dir(&self.file), &self.block)))
+            || path.starts_with(&format!(
+                "{}/",
+                join(&roots.module_dir(&self.file), &self.block)
+            ))
     }
 
     /// The directory the files of the modules this one declares live in,
     /// at any depth: its file's module directory, or that of its inline
     /// module.
-    fn tree_dir(&self) -> String {
-        module_block_dir(&self.file, &self.block)
+    fn tree_dir(&self, roots: &Roots) -> String {
+        module_block_dir(&self.file, &self.block, roots)
     }
 }
 
 /// The directory the files of the modules declared at `block` of the file
 /// `path` (its top level for an empty `block`) live in.
-fn module_block_dir(path: &str, block: &str) -> String {
-    let dir = module_dir(path);
+fn module_block_dir(path: &str, block: &str, roots: &Roots) -> String {
+    let dir = roots.module_dir(path);
     if block.is_empty() {
         dir
     } else {
@@ -465,13 +499,13 @@ fn module_block_dir(path: &str, block: &str) -> String {
 
 /// Whether the module `inner` is `outer` or one declared inside it, inline
 /// or in a file below its directory.
-fn within(inner: &Target, outer: &Target) -> bool {
+fn within(inner: &Target, outer: &Target, roots: &Roots) -> bool {
     if inner.file == outer.file {
         return outer.block.is_empty()
             || inner.block == outer.block
             || inner.block.starts_with(&format!("{}/", outer.block));
     }
-    outer.holds(&inner.file)
+    outer.holds(&inner.file, roots)
 }
 
 /// Whether `name` is a reference written through a module path
@@ -495,6 +529,9 @@ struct Rows {
     /// The Rust files that came or went in this sync.
     moved: BTreeSet<String>,
     graph: Option<RustCrateGraph>,
+    /// The target roots among `files`, whose modules live in their own
+    /// directory ([`Roots`]).
+    roots: Roots,
     /// Each name a `use` renames something to → the names it renames.
     renamed: Option<BTreeMap<String, BTreeSet<String>>>,
     /// Each name an inline module is declared by → those modules.
@@ -526,7 +563,7 @@ struct Rows {
 type HeldUse = (Target, Vec<String>, Option<String>, bool);
 
 impl Rows {
-    fn load(store: &Store, changes: &RustModuleChanges) -> Result<Self> {
+    fn load(store: &Store, changes: &RustModuleChanges, project_root: &Path) -> Result<Self> {
         let stored = store
             .project_metadata_with_prefix(MODULE_ROW_KEY_PREFIX)?
             .into_iter()
@@ -560,13 +597,16 @@ impl Rows {
             .chain(changes.changes.keys().cloned())
             .collect::<BTreeSet<_>>()
             .into_iter()
-            .collect();
+            .collect::<Vec<_>>();
+        let graph = RustCrateGraph::load(&project_root.to_string_lossy(), &files);
+        let roots = Roots::of(&graph, &files);
         Ok(Self {
             stored,
             changed,
             files,
             moved: BTreeSet::new(),
-            graph: None,
+            graph: Some(graph),
+            roots,
             renamed: None,
             inline: None,
             outside: None,
@@ -715,7 +755,7 @@ impl Rows {
             }
             // From inside the module the glob sees all of it, from outside
             // what it makes `pub` (of any reach).
-            let inside = target.holds(path);
+            let inside = target.holds(path, &self.roots);
             let rows = self.of(&target.file);
             if rows
                 .iter()
@@ -754,7 +794,7 @@ impl Rows {
             // alone, `mod` line or not, as the resolver reads it; a root of
             // another target, only those its `mod` lines declare.
             if inside && !self.graph(project_root).is_other_root(&target.file) {
-                brought.extend(self.file_modules(&target.tree_dir()));
+                brought.extend(self.file_modules(&target.tree_dir(&self.roots)));
             }
             self.tree_names(&target, readers, project_root, out);
             for (segs, local, visible) in next {
@@ -822,21 +862,20 @@ impl Rows {
         name: &str,
         project_root: &Path,
     ) -> Vec<(Target, String)> {
-        let own_dir = join(&target.tree_dir(), name);
+        let own_dir = join(&target.tree_dir(&self.roots), name);
         let own_block = if target.block.is_empty() {
             name.to_string()
         } else {
             format!("{}/{name}", target.block)
         };
-        let namesake = self
-            .files
-            .iter()
-            .any(|file| module_name(file) == Some(name) && module_dir(file) != own_dir)
-            || self
+        let namesake =
+            self.files.iter().any(|file| {
+                module_name(file) == Some(name) && self.roots.module_dir(file) != own_dir
+            }) || self
                 .inline_named(name)
                 .iter()
                 .any(|inline| inline.file != target.file || inline.block != own_block)
-            || self.module_names(name).len() > 1;
+                || self.module_names(name).len() > 1;
         if !namesake {
             return Vec::new();
         }
@@ -998,7 +1037,7 @@ impl Rows {
                         || out
                             .iter()
                             .any(|(known, passes)| *known == globber && (*passes || !is_pub))
-                        || !(*public || within(&globber, seen))
+                        || !(*public || within(&globber, seen, &self.roots))
                         || !self.may_name(&globber, &segs, seen, project_root)
                     {
                         continue;
@@ -1020,8 +1059,8 @@ impl Rows {
     /// and every Rust file below its directory.
     fn held_files(&self, module: &Target) -> Vec<String> {
         let mut files = vec![module.file.clone()];
-        for file in self.below(&module.tree_dir()) {
-            if file != module.file && module.holds(&file) {
+        for file in self.below(&module.tree_dir(&self.roots)) {
+            if file != module.file && module.holds(&file, &self.roots) {
                 files.push(file);
             }
         }
@@ -1057,7 +1096,7 @@ impl Rows {
                         file: file.clone(),
                         block: block.to_string(),
                     };
-                    if within(&writer, module) {
+                    if within(&writer, module, &self.roots) {
                         found.push((
                             writer,
                             segs.iter()
@@ -1223,7 +1262,7 @@ impl Rows {
                         file: file.clone(),
                         block: block.to_string(),
                     };
-                    if within(&writer, module) {
+                    if within(&writer, module, &self.roots) {
                         found.push((
                             writer,
                             segs.iter()
@@ -1256,7 +1295,7 @@ impl Rows {
     /// its `mod` line declares), or one a `#[path]` or a `cfg_attr` path
     /// places, which can't be followed either way.
     fn shadows_globs(&mut self, module: &Target, name: &str, project_root: &Path) -> bool {
-        let at = join(&module.tree_dir(), name);
+        let at = join(&module.tree_dir(&self.roots), name);
         let file = [format!("{at}.rs"), join(&at, "mod.rs")]
             .into_iter()
             .any(|file| self.files.binary_search(&file).is_ok() && !self.moved.contains(&file));
@@ -1360,7 +1399,7 @@ impl Rows {
                         file: file.clone(),
                         block: block.to_string(),
                     };
-                    let seen_by = match readers.of(&module, is_pub) {
+                    let seen_by = match readers.of(&module, is_pub, &self.roots) {
                         Seen::By(seen_by) => Some(seen_by),
                         Seen::Inside => None,
                         Seen::Hidden => continue,
@@ -1405,7 +1444,7 @@ impl Rows {
                     Some(seen_by) => {
                         for target in targets {
                             for next in std::iter::once(target.file.clone())
-                                .chain(self.below(&target.tree_dir()))
+                                .chain(self.below(&target.tree_dir(&self.roots)))
                             {
                                 at.push((next, seen_by.clone()));
                             }
@@ -1414,7 +1453,7 @@ impl Rows {
                     None if !targets.is_empty() => {
                         let mut next = Vec::new();
                         for target in targets {
-                            next.extend(self.below(&target.tree_dir()));
+                            next.extend(self.below(&target.tree_dir(&self.roots)));
                             next.push(target.file);
                         }
                         inside.push((file.clone(), block, next, readers.clone()));
@@ -1458,7 +1497,7 @@ impl Rows {
         out: &mut BTreeSet<String>,
     ) {
         let mut files = vec![target.file.clone()];
-        files.extend(self.below(&target.tree_dir()));
+        files.extend(self.below(&target.tree_dir(&self.roots)));
         self.path_names(files, readers, project_root, out);
     }
 
@@ -1475,7 +1514,7 @@ impl Rows {
         out: &mut BTreeSet<String>,
     ) {
         for target in self.glob_targets(path, block, segs, project_root) {
-            let public_only = !target.holds(path);
+            let public_only = !target.holds(path, &self.roots);
             self.glob_view(
                 &target,
                 public_only,
@@ -1530,7 +1569,7 @@ impl Rows {
         }
         for segs in globs {
             for next in self.glob_targets(&path, &target.block, &segs, project_root) {
-                let public_only = !next.holds(&path);
+                let public_only = !next.holds(&path, &self.roots);
                 self.glob_view(&next, public_only, project_root, depth + 1, seen, out);
             }
         }
@@ -1561,7 +1600,7 @@ impl Rows {
             }
         }
         let below: Vec<String> = self
-            .below(&target.tree_dir())
+            .below(&target.tree_dir(&self.roots))
             .into_iter()
             .filter(|below| *below != target.file)
             .collect();
@@ -1698,7 +1737,7 @@ impl Rows {
             if !seen.insert((target.file.clone(), target.block.clone())) {
                 continue;
             }
-            let at = join(&target.tree_dir(), name);
+            let at = join(&target.tree_dir(&self.roots), name);
             for file in [format!("{at}.rs"), join(&at, "mod.rs")] {
                 if self.files.binary_search(&file).is_ok() {
                     self.path_names(vec![file], readers, project_root, out);
@@ -1729,7 +1768,7 @@ impl Rows {
             }
             // The glob sees the module's `use`s and globs with no `pub` only
             // from inside it.
-            let inside = target.holds(path);
+            let inside = target.holds(path, &self.roots);
             for (segs, glob, is_pub) in next {
                 if !(is_pub || inside) {
                     continue;
@@ -1835,7 +1874,7 @@ impl Rows {
                 block: outer.to_string(),
             }];
         }
-        let dir = module_dir(&target.file);
+        let dir = self.roots.module_dir(&target.file);
         let parent = dir.rsplit_once('/').map_or("", |(parent, _)| parent);
         [
             join(parent, "mod.rs"),
@@ -1965,7 +2004,7 @@ fn seeds(
     scoped: &mut Vec<(Target, BTreeSet<String>)>,
     whole: &mut BTreeSet<String>,
 ) {
-    let dir = module_dir(path);
+    let dir = rows.roots.module_dir(path);
     // A module-level `use` that came or went: the name it binds, the item
     // its path ends in and, for one that binds a module, what that module
     // passes on; a glob, what it brings in.
@@ -2056,12 +2095,12 @@ fn seeds(
                 if readable {
                     scoped.push((module, reached));
                 } else {
-                    whole.insert(module_block_dir(path, block));
+                    whole.insert(module_block_dir(path, block, &rows.roots));
                 }
             } else {
                 names.extend(reached);
                 if !readable {
-                    whole.insert(module_block_dir(path, block));
+                    whole.insert(module_block_dir(path, block, &rows.roots));
                 }
             }
             // A `pub` glob (of any reach) passes those modules on to a path
@@ -2246,7 +2285,7 @@ fn seeds(
         } else {
             format!("{block}/{name}")
         };
-        let at = join(&module_block_dir(path, block), name);
+        let at = join(&module_block_dir(path, block, &rows.roots), name);
         for file in [format!("{at}.rs"), join(&at, "mod.rs")] {
             if rows.files.binary_search(&file).is_ok() {
                 rows.path_names(vec![file], &Readers::ANYWHERE, project_root, names);
@@ -2430,7 +2469,7 @@ pub(crate) fn rust_module_refresh(
         }
     }
     let mut rows = if walks {
-        let mut rows = Rows::load(store, changes)?;
+        let mut rows = Rows::load(store, changes, project_root)?;
         rows.moved = came_or_went.iter().map(|file| (*file).clone()).collect();
         Some(rows)
     } else {
@@ -2509,7 +2548,7 @@ pub(crate) fn rust_module_refresh(
                 }
             }
             let below: Vec<String> = rows
-                .below(&module_dir(file))
+                .below(&rows.roots.module_dir(file))
                 .into_iter()
                 .filter(|below| below != file)
                 .collect();
@@ -2599,7 +2638,7 @@ pub(crate) fn rust_module_refresh(
     if !names.is_empty() || !moved_items.is_empty() || !touched.is_empty() {
         let mut rows = match rows {
             Some(rows) => rows,
-            None => Rows::load(store, changes)?,
+            None => Rows::load(store, changes, project_root)?,
         };
         let mut renamed = BTreeSet::new();
         for path in &rows.files {
@@ -2680,21 +2719,56 @@ pub(crate) fn rust_module_refresh(
 mod tests {
     use super::*;
 
+    /// The target roots of `files` in a project no manifest describes: its
+    /// `lib.rs` and `main.rs` files.
+    fn roots_of(files: &[&str]) -> Roots {
+        let files: Vec<String> = files.iter().map(|file| (*file).to_string()).collect();
+        Roots::of(&RustCrateGraph::default(), &files)
+    }
+
     #[test]
     fn a_file_is_known_by_its_module_name() {
+        let roots = roots_of(&["src/lib.rs", "lib.rs"]);
         assert_eq!(module_name("src/glob.rs"), Some("glob"));
         assert_eq!(module_name("src/walk/mod.rs"), Some("walk"));
         assert_eq!(module_name("src/lib.rs"), None);
         assert_eq!(module_name("mod.rs"), None);
-        assert_eq!(module_dir("src/sync/mod.rs"), "src/sync");
-        assert_eq!(module_dir("src/sync.rs"), "src/sync");
-        assert_eq!(module_dir("src/lib.rs"), "src");
-        assert!(is_within("src/sync/mod.rs", "src/lib.rs"));
-        assert!(is_within("src/sync/child.rs", "src/sync/mod.rs"));
-        assert!(is_within("src/sync/mod.rs", "src/sync/mod.rs"));
-        assert!(!is_within("src/sync/mod.rs", "src/sync/mutex.rs"));
-        assert!(!is_within("src/run.rs", "src/sync/mod.rs"));
-        assert!(is_within("src/a.rs", "lib.rs"));
+        assert_eq!(roots.module_dir("src/sync/mod.rs"), "src/sync");
+        assert_eq!(roots.module_dir("src/sync.rs"), "src/sync");
+        assert_eq!(roots.module_dir("src/lib.rs"), "src");
+        assert!(is_within("src/sync/mod.rs", "src/lib.rs", &roots));
+        assert!(is_within("src/sync/child.rs", "src/sync/mod.rs", &roots));
+        assert!(is_within("src/sync/mod.rs", "src/sync/mod.rs", &roots));
+        assert!(!is_within("src/sync/mod.rs", "src/sync/mutex.rs", &roots));
+        assert!(!is_within("src/run.rs", "src/sync/mod.rs", &roots));
+        assert!(is_within("src/a.rs", "lib.rs", &roots));
+    }
+
+    /// A target root holds the modules of its own directory whatever the
+    /// file is named, as the resolver places them; a `lib.rs` or a
+    /// `main.rs` that is no root is a module named so, whose modules live
+    /// in the directory of its name.
+    #[test]
+    fn a_target_root_holds_its_own_directory_whatever_its_name() {
+        let roots = Roots(BTreeSet::from([
+            "lib/root.rs".to_string(),
+            "tools/x.rs".to_string(),
+        ]));
+        assert_eq!(roots.module_dir("lib/root.rs"), "lib");
+        assert_eq!(roots.module_dir("tools/x.rs"), "tools");
+        assert!(is_within("lib/t.rs", "lib/root.rs", &roots));
+        assert!(is_within("lib/t/k.rs", "lib/root.rs", &roots));
+        assert!(!is_within("src/t.rs", "lib/root.rs", &roots));
+        let root = Target::file("lib/root.rs".to_string());
+        assert_eq!(root.tree_dir(&roots), "lib");
+        assert!(root.holds("lib/t/k.rs", &roots));
+        assert!(within(
+            &Target::file("tools/t/k.rs".to_string()),
+            &Target::file("tools/x.rs".to_string()),
+            &roots
+        ));
+        assert_eq!(roots.module_dir("src/a/lib.rs"), "src/a/lib");
+        assert!(!is_within("src/a/b.rs", "src/a/lib.rs", &roots));
     }
 
     /// A change of `mod` lines or of the braces alone takes no other row to
@@ -2774,13 +2848,14 @@ mod tests {
             file: "src/a.rs".to_string(),
             block: "outer/inner".to_string(),
         };
-        assert!(inner.holds("src/a.rs"));
-        assert!(inner.holds("src/a/outer/inner/child.rs"));
-        assert!(!inner.holds("src/a/outer.rs"));
-        assert!(!inner.holds("src/prelude.rs"));
+        let roots = roots_of(&["src/lib.rs"]);
+        assert!(inner.holds("src/a.rs", &roots));
+        assert!(inner.holds("src/a/outer/inner/child.rs", &roots));
+        assert!(!inner.holds("src/a/outer.rs", &roots));
+        assert!(!inner.holds("src/prelude.rs", &roots));
         let own = Target::file("src/sync/mod.rs".to_string());
-        assert!(own.holds("src/sync/child.rs"));
-        assert!(!own.holds("src/run.rs"));
+        assert!(own.holds("src/sync/child.rs", &roots));
+        assert!(!own.holds("src/run.rs", &roots));
     }
 
     /// The files below a module are those of the modules it declares, at
@@ -2788,27 +2863,31 @@ mod tests {
     /// inline module; a crate root's are its directory's.
     #[test]
     fn a_module_tree_is_the_directory_below_it() {
-        assert_eq!(Target::file("src/lib.rs".to_string()).tree_dir(), "src");
-        assert_eq!(module_block_dir("src/lib.rs", "tests"), "src/tests");
+        let roots = roots_of(&["src/lib.rs"]);
         assert_eq!(
-            Target::file("src/util/mod.rs".to_string()).tree_dir(),
+            Target::file("src/lib.rs".to_string()).tree_dir(&roots),
+            "src"
+        );
+        assert_eq!(module_block_dir("src/lib.rs", "tests", &roots), "src/tests");
+        assert_eq!(
+            Target::file("src/util/mod.rs".to_string()).tree_dir(&roots),
             "src/util"
         );
         assert_eq!(
-            Target::file("src/util.rs".to_string()).tree_dir(),
+            Target::file("src/util.rs".to_string()).tree_dir(&roots),
             "src/util"
         );
         assert_eq!(
-            module_block_dir("src/util/mod.rs", "inner"),
+            module_block_dir("src/util/mod.rs", "inner", &roots),
             "src/util/inner"
         );
         let inner = Target {
             file: "src/a.rs".to_string(),
             block: "outer/inner".to_string(),
         };
-        assert_eq!(inner.tree_dir(), "src/a/outer/inner");
-        assert!(inner.holds("src/a/outer/inner/child.rs"));
-        assert!(!inner.holds("src/a/outerx/inner/child.rs"));
+        assert_eq!(inner.tree_dir(&roots), "src/a/outer/inner");
+        assert!(inner.holds("src/a/outer/inner/child.rs", &roots));
+        assert!(!inner.holds("src/a/outerx/inner/child.rs", &roots));
     }
 
     #[test]
