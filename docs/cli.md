@@ -1676,8 +1676,8 @@ A language's file count says what its files are, not whether anything came of
 them, so `status` also counts, for each language, the files that yielded a
 symbol, a node other than the file's own (upstream #3096). A row gains
 `(N with symbols)` only when the two counts differ, and a language none of whose
-files yielded a symbol gets a warning that names up to three of them, in path
-order and escaped:
+files yielded a symbol gets a warning that names up to three of the files it was
+judged by (below), in path order and escaped:
 
 ```text
 Files by Language:
@@ -1692,7 +1692,8 @@ file with no code in it reads the same as a parser that is not working, and the
 file names tell them apart. Files whose parse failed and files the index could
 not read have warnings of their own and are left out of this judgment: a
 language all of whose files are among them gets no such warning, though its row
-still counts them. A file over `max_file_size` counts as a file but not
+still counts them, and the warning names, and counts past three, only the
+language's other files. A file over `max_file_size` counts as a file but not
 as one that yielded a symbol. The file-level-only languages above, XML (where
 only MyBatis mappers yield symbols) and files of no known language are not
 expected to yield symbols: their rows gain no count and they get no warning.

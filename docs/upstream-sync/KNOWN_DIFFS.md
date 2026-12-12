@@ -402,7 +402,8 @@ confined to `codegraph_explore` and `codegraph_status`.
   fails. The port leaves files whose parse failed and files the index could not
   read out of that judgment (`LanguageCoverage::of`, `index_health.rs`): they
   have warnings of their own, and, by the owner's decision, one bad file should
-  not fail a whole project. The row counts, `filesByLanguage` and
+  not fail a whole project; the warning names only the files the judgment
+  counted. The row counts, `filesByLanguage` and
   `parsedFilesByLanguage` still count every file
   ([CLI reference](../cli.md#codegraph-status--files-missing-their-symbols)).
 - **`codegraph_status` omits the git-worktree-mismatch warning.** This entry

@@ -3255,7 +3255,7 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<Vec<String>> {
     }
     let missing_symbols = health.warnings();
     let mut warnings = missing_symbols.clone();
-    warnings.extend(coverage.warnings(&store)?);
+    warnings.extend(coverage.warnings());
     if !warnings.is_empty() {
         println!();
         for line in &warnings {

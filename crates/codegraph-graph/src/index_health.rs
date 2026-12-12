@@ -107,6 +107,9 @@ pub struct LanguageCoverage {
     /// Of those, the languages with files none of which yielded a symbol, in
     /// language order, judged by the files with no recorded error only.
     pub unparsed_languages: Vec<Language>,
+    /// For each of [`Self::unparsed_languages`], in the same order, its files
+    /// with no recorded error, sorted: the ones that made it unparsed.
+    unparsed_files: Vec<Vec<String>>,
 }
 
 impl LanguageCoverage {
@@ -130,13 +133,17 @@ impl LanguageCoverage {
             coverage
                 .parsed_files_by_language
                 .push((count.language, count.parsed));
-            if count.parsed == 0
-                && store
-                    .file_paths_of_language(count.language)?
-                    .iter()
-                    .any(|path| !errored.contains(path.as_str()))
-            {
+            if count.parsed > 0 {
+                continue;
+            }
+            let judged: Vec<String> = store
+                .file_paths_of_language(count.language)?
+                .into_iter()
+                .filter(|path| !errored.contains(path.as_str()))
+                .collect();
+            if !judged.is_empty() {
                 coverage.unparsed_languages.push(count.language);
+                coverage.unparsed_files.push(judged);
             }
         }
         Ok(coverage)
@@ -155,18 +162,20 @@ impl LanguageCoverage {
     }
 
     /// One warning per language none of whose files yielded a symbol, naming
-    /// up to three of them: a config stub with nothing to extract reads just
-    /// like a parser that is not working, and the names tell them apart.
-    pub fn warnings(&self, store: &Store) -> rusqlite::Result<Vec<String>> {
+    /// up to three of its files with no recorded error, the ones the judgment
+    /// counted: a config stub with nothing to extract reads just like a parser
+    /// that is not working, and the names tell them apart.
+    #[must_use]
+    pub fn warnings(&self) -> Vec<String> {
         self.unparsed_languages
             .iter()
-            .map(|language| {
-                let paths = store.file_paths_of_language(*language)?;
-                Ok(format!(
+            .zip(&self.unparsed_files)
+            .map(|(language, paths)| {
+                format!(
                     "No symbols came from any {} file — fine if they hold no code, otherwise its parser isn't working: {}",
                     language.as_str(),
-                    sample_paths(&paths)
-                ))
+                    sample_paths(paths)
+                )
             })
             .collect()
     }
@@ -332,12 +341,34 @@ mod tests {
         let coverage = LanguageCoverage {
             parsed_files_by_language: vec![(Language::Lua, 0), (Language::TypeScript, 2)],
             unparsed_languages: vec![Language::Lua],
+            unparsed_files: vec![vec!["tools/x.lua".to_string()]],
         };
         assert_eq!(coverage.parsed_short_of("lua", 1), Some(0));
         assert_eq!(coverage.parsed_short_of("typescript", 3), Some(2));
         assert_eq!(coverage.parsed_short_of("typescript", 2), None);
         // A file-level language has no entry, so its row is never noted.
         assert_eq!(coverage.parsed_short_of("yaml", 4), None);
+    }
+
+    /// A language's warning names, and counts past three, only the files its
+    /// judgment counted, which `of` keeps; no file with a recorded error is
+    /// among them.
+    #[test]
+    fn a_language_warning_names_the_files_it_was_judged_by() {
+        let coverage = LanguageCoverage {
+            parsed_files_by_language: vec![(Language::Lua, 0), (Language::Ruby, 0)],
+            unparsed_languages: vec![Language::Lua, Language::Ruby],
+            unparsed_files: vec![paths(5, "tools/z"), vec!["lib/x.rb".to_string()]],
+        };
+        assert_eq!(
+            coverage.warnings(),
+            [
+                "No symbols came from any lua file — fine if they hold no code, otherwise its \
+                 parser isn't working: tools/z0.ts, tools/z1.ts, tools/z2.ts (+2 more)",
+                "No symbols came from any ruby file — fine if they hold no code, otherwise its \
+                 parser isn't working: lib/x.rb",
+            ]
+        );
     }
 
     #[test]
