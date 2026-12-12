@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.58.0](https://github.com/sunerpy/codegraph-rust/compare/v0.57.1...v0.58.0) (2026-12-12)
+
+
+### Features
+
+* **cli:** affected stops at a process boundary unless --cross-tier is given ([#448](https://github.com/sunerpy/codegraph-rust/issues/448)) ([c3599f5](https://github.com/sunerpy/codegraph-rust/commit/c3599f5cc9cafca612bb7d9f6e5c323465a9e948))
+* **cli:** files groups by package with --format package and marks test files in --json ([#447](https://github.com/sunerpy/codegraph-rust/issues/447)) ([8c99f99](https://github.com/sunerpy/codegraph-rust/commit/8c99f9931edc6f50358e0e8c86bb295baae2d590))
+* **cli:** status --strict, per-language symbol coverage, and the index's build and unreadable files ([#446](https://github.com/sunerpy/codegraph-rust/issues/446)) ([01bbea4](https://github.com/sunerpy/codegraph-rust/commit/01bbea4bd87c0bb844df8593f474dff0c8ffccb8))
+* **mcp:** give hosts the server's title and icon ([#434](https://github.com/sunerpy/codegraph-rust/issues/434)) ([86088bf](https://github.com/sunerpy/codegraph-rust/commit/86088bfbf0c575ed6f28b547bffee0eb8bac1952))
+
+
+### Bug Fixes
+
+* **explore:** count the tests and examples the engine knows, Rust #[cfg(test)] callers included ([#436](https://github.com/sunerpy/codegraph-rust/issues/436)) ([55b18e4](https://github.com/sunerpy/codegraph-rust/commit/55b18e4fa4437751d847668c1ffeb8cf995a7508))
+* **explore:** keep every Flow route no other route beats and read CJK names ([#445](https://github.com/sunerpy/codegraph-rust/issues/445)) ([9bb1959](https://github.com/sunerpy/codegraph-rust/commit/9bb19598a965f48329bb41c84714be63fcddd6d5))
+* **explore:** render a named definition before search hits and say which lines a window elides ([#442](https://github.com/sunerpy/codegraph-rust/issues/442)) ([5c631e0](https://github.com/sunerpy/codegraph-rust/commit/5c631e0aaf8fb14eb71f5d3934c6bcce222bda8d))
+* **explore:** walk subtypes and supertypes apart and keep type-to-type references out of entry ranking ([#443](https://github.com/sunerpy/codegraph-rust/issues/443)) ([95f5eef](https://github.com/sunerpy/codegraph-rust/commit/95f5eef97e381ddee13b592db0afdc56e43b9e8c))
+* **mcp:** find a symbol written with its package or as a Nix option path ([#441](https://github.com/sunerpy/codegraph-rust/issues/441)) ([1a935b1](https://github.com/sunerpy/codegraph-rust/commit/1a935b1f80e7cef488a0816c032ed2dd7065fc59))
+* **mcp:** list every call site of a caller, keep every language in a node answer and cut impact at a budget ([#444](https://github.com/sunerpy/codegraph-rust/issues/444)) ([667cca2](https://github.com/sunerpy/codegraph-rust/commit/667cca2259bd1a2bfb05fccff4cf7f73a3d15ae6))
+* **mcp:** state explore's real maxFiles default and name tools as OpenCode lists them ([#439](https://github.com/sunerpy/codegraph-rust/issues/439)) ([709c16e](https://github.com/sunerpy/codegraph-rust/commit/709c16e449e6078ebe526b3df26bbc8ad9c2699b))
+* **search:** split on FTS syntax, filter before each limit and cap a long query ([#440](https://github.com/sunerpy/codegraph-rust/issues/440)) ([01e9c23](https://github.com/sunerpy/codegraph-rust/commit/01e9c23d663aaddc5ffbf4b58bf37faf211d73b0))
+
 ## [0.57.1](https://github.com/sunerpy/codegraph-rust/compare/v0.57.0...v0.57.1) (2026-12-09)
 
 
