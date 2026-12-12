@@ -23,6 +23,7 @@ use codegraph_graph::graph::{
     CALL_SITES_SHOWN, CallSiteDirection, CallSiteRow, GodotReach, GraphTraverser, ImpactBudget,
     call_site_lines, format_call_site_lines, group_definitions,
 };
+use codegraph_graph::index_health::FilesMissingSymbols;
 use codegraph_graph::named_symbol_flow::{
     FlowStep, NamedSymbolFlow, NamedSymbolFlowOptions, flow_tokens, resolve_named_symbol_flow_in,
 };
@@ -3948,8 +3949,10 @@ impl CodeGraphEngine {
     // === codegraph_status ================================================
 
     /// `handleStatus` (`tools.ts:2863-2948`). Renders counts + nodes-by-kind +
-    /// languages. Pending-sync (watcher) + worktree-mismatch sections are
-    /// daemon-only (see KNOWN_DIFFS.md), so a static index omits them.
+    /// languages, then the pending changes and the files whose symbols are
+    /// missing (the CLI's warnings, [`FilesMissingSymbols`]) when there are
+    /// any. The worktree-mismatch section is daemon-only (see KNOWN_DIFFS.md),
+    /// so a static index omits it.
     fn handle_status(&self, _args: &Value) -> anyhow::Result<ToolResult> {
         let counts = self.store.counts()?;
         let pending = codegraph_watch::pending_project_changes(&self.project_root, &self.store)?;
@@ -4012,6 +4015,15 @@ impl CodeGraphEngine {
                     lines.push(format!("- {label}: {}", escape_name(path)));
                 }
             }
+        }
+        // The files whose symbols are missing, with the CLI's warnings: the
+        // content hash behind the pending list cannot see a wiped row or a
+        // parse that collapsed, and nothing lists a file the index could not
+        // read as pending while that lasts. Absent on a healthy index.
+        let missing_symbols = FilesMissingSymbols::of(&self.store)?.warnings();
+        if !missing_symbols.is_empty() {
+            lines.push(String::new());
+            lines.extend(missing_symbols.iter().map(|line| format!("⚠ {line}")));
         }
         // #1187: only appended when the interrupted-resolution marker is set, so a
         // healthy status is byte-identical to a pre-#1187 build. Tells the agent

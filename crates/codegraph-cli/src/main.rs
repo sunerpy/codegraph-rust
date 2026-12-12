@@ -32,6 +32,7 @@ use codegraph_graph::graph::{
     CALL_SITES_SHOWN, CallSiteDirection, GodotReach, GraphTraverser, ImpactBudget, call_site_lines,
     format_call_site_lines, group_definitions,
 };
+use codegraph_graph::index_health::FilesMissingSymbols;
 use codegraph_graph::query::{SearchOptions, search_nodes};
 use codegraph_graph::{segment_match, segments};
 use codegraph_mcp::{McpServer, RunUntilAdoption};
@@ -3107,103 +3108,6 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
         println!();
     }
     Ok(())
-}
-
-/// Indexed files whose symbols are missing, grouped by what to do about them:
-/// those whose content is current (upstream #2336), and those the index could
-/// not read. Paths are sorted.
-struct FilesMissingSymbols {
-    needs_reindex: Vec<String>,
-    parse_errors: Vec<String>,
-    read_errors: Vec<String>,
-}
-
-impl FilesMissingSymbols {
-    fn of(store: &Store) -> Result<Self> {
-        let mut health = Self {
-            needs_reindex: Vec::new(),
-            parse_errors: Vec::new(),
-            read_errors: Vec::new(),
-        };
-        for file in store.files_without_nodes_or_with_errors()? {
-            match codegraph_extract::engine::missing_symbols(&file) {
-                Some(codegraph_extract::engine::MissingSymbols::NeedsReindex) => {
-                    health.needs_reindex.push(file.path);
-                }
-                Some(codegraph_extract::engine::MissingSymbols::ParseError) => {
-                    health.parse_errors.push(file.path);
-                }
-                Some(codegraph_extract::engine::MissingSymbols::ReadError) => {
-                    health.read_errors.push(file.path);
-                }
-                None => {}
-            }
-        }
-        Ok(health)
-    }
-
-    /// One line per non-empty group: what is wrong, what to do, and up to
-    /// three of the files. A hash-based `sync` does not revisit a row whose
-    /// content is current, so a wiped row needs `codegraph index`.
-    fn warnings(&self) -> Vec<String> {
-        let sample = |paths: &[String]| {
-            let mut text = paths
-                .iter()
-                .take(3)
-                .map(|path| escape_name(path))
-                .collect::<Vec<_>>()
-                .join(", ");
-            if paths.len() > 3 {
-                text.push_str(&format!(
-                    " (+{} more)",
-                    format_number(paths.len() as i64 - 3)
-                ));
-            }
-            text
-        };
-        let mut lines = Vec::new();
-        let reindex = self.needs_reindex.len();
-        if reindex > 0 {
-            lines.push(format!(
-                "{} {} symbols — run `codegraph index` to rebuild {}: {}",
-                format_number(reindex as i64),
-                if reindex == 1 {
-                    "file is missing its"
-                } else {
-                    "files are missing their"
-                },
-                if reindex == 1 { "it" } else { "them" },
-                sample(&self.needs_reindex)
-            ));
-        }
-        let unparsed = self.parse_errors.len();
-        if unparsed > 0 {
-            lines.push(format!(
-                "{} {} missing: {} — `codegraph files --json` shows the errors",
-                format_number(unparsed as i64),
-                if unparsed == 1 {
-                    "file could not be parsed, so its symbols are"
-                } else {
-                    "files could not be parsed, so their symbols are"
-                },
-                sample(&self.parse_errors)
-            ));
-        }
-        let unread = self.read_errors.len();
-        if unread > 0 {
-            lines.push(format!(
-                "{} {} missing: {} — `codegraph files --json` shows the errors",
-                format_number(unread as i64),
-                if unread == 1 {
-                    "file could not be read, so its symbols are"
-                } else {
-                    "files could not be read, so their symbols are"
-                },
-                sample(&self.read_errors)
-            ));
-        }
-        lines
-    }
 }
 
 fn print_wal_status(wal_size: u64, db_size: u64) {

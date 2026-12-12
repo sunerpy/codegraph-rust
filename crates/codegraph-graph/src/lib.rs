@@ -7,6 +7,7 @@ pub mod export;
 pub mod flow_boundary;
 pub mod graph;
 pub mod hierarchy;
+pub mod index_health;
 pub mod named_symbol_flow;
 pub mod query;
 pub mod relevance;
