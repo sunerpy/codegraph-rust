@@ -924,18 +924,12 @@ cleanly). A file the index could not read has `size` `-1` and the one error
 ([source files the index cannot read](#source-files-the-index-cannot-read)).
 `--json` ignores `--format`.
 
-`isTest` is `true` for a file named as a test (`test_foo.py`, `foo_test.go`,
-`foo.spec.ts`, `foo_unittest.cc`, `FooTest.kt`, `BarTests.swift`) or under a test
-or test-support folder: `test/`, `tests/`, `spec/`, `specs/` and `e2e/` at any
-depth; `__tests__/`, `testlib/` and `testing/` below another folder (a file
-directly under a top-level `__tests__/` or `testing/` is not marked, as
-upstream); and test-support folders such as `testdata/`, `fakes/`, `mocks/`,
-`__mocks__/` or a `*-test` module. A unit-test folder, `unittests/` or one named `<name>_unittest/`,
-`<name>-unittest/`, `<name>_unittests/` or `<name>-unittests/`, does not by
-itself make a file a test file: upstream's rule for those folders (#2484) is not
-ported yet. A file in one whose own name reads as a test, such as
-`unittests/foo_unittest.cc`, still is. `codegraph node <file>` says
-`· test file` after the path in the header of a test file.
+`isTest` is `true` for a file the
+[default test reading](#the-default-test-reading) of `affected` counts as a test:
+a name that reads as one (`test_foo.py`, `foo.spec.ts`, `FooTest.kt`) or a test
+or test-support folder (`tests/`, `e2e/`, `mocks/`, `testdata/`). That section
+lists the rules. `codegraph node <file>` says `· test file` after the path in
+the header of a test file.
 
 ### Files by package
 
@@ -1399,7 +1393,7 @@ Without `--filter`, a file counts as a test when its name reads as one
 (`test_foo.py`, `foo_test.go`, `foo.spec.ts`, `foo_unittest.cc`, `FooTest.kt`,
 `BarTests.swift`) or it is under a test or test-support folder: `test/`,
 `tests/`, `spec/`, `specs/` and `e2e/` at any depth; `__tests__/`, `testlib/`
-and `testing/` below another folder (a file directly under a top-level
+and `testing/` below another folder (a file anywhere under a top-level
 `__tests__/` or `testing/` is not a test, as upstream); and test-support folders
 such as `testdata/`, `testutil/`, `fakes/`, `mocks/`, `__mocks__/`, `stubs/` or
 a `*-test` module. Case does not matter in these folder names, in a `test_`
@@ -1419,7 +1413,8 @@ or `_unittest.` anywhere and the `test/`, `tests/`, `__tests__/`, `spec/` and
 folder to it. The default `affectedTests` now also holds, for example, a
 `test_util.py` or a `FooTest.kt` outside a test folder and the files under
 `specs/`, `testdata/`, `fakes/`, `mocks/` or `Tests/`. It no longer holds a file
-directly under a top-level `__tests__/` folder, or one such as
+anywhere under a top-level `__tests__/` folder whose name does not read as a
+test, or one such as
 `a.test.helpers.js`, whose `.test.` does not end its name before the extension.
 
 The walk does not go on past a file it counts as a test, as upstream's does
@@ -1430,7 +1425,7 @@ result changes in both directions. A file under `mocks/`, `fakes/`,
 one, such as `ConnectionSpec.js`, `IndexSpecs.java` or `useTests.ts`. The walk
 stops at such a file: a test that reaches the change only through it is no
 longer selected, and a change to the file itself selects only that file. A
-helper directly under a top-level `__tests__/` folder goes the other way: it is
+helper anywhere under a top-level `__tests__/` folder goes the other way: it is
 no test now, so the walk goes on through it and selects the tests that use it,
 where it selected the helper before. To keep the walk going through such
 files, as it did before, give `--filter` a glob that names only the project's
