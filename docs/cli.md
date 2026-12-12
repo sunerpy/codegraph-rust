@@ -36,7 +36,7 @@
 | `callers`         | Who calls a symbol (along calls/references/imports)                                                                           | `<symbol>`, `-p`, `-l`, `-j`, `--strict`, `--file <FILE>`                                                                                  |
 | `callees`         | What a symbol calls                                                                                                           | `<symbol>`, `-p`, `-l`, `-j`, `--strict`, `--file <FILE>`                                                                                  |
 | `impact`          | Blast radius of changing a symbol (incoming deps, transitive)                                                                 | `<symbol>`, `-p`, `-d/--depth`, `-j`, `--strict`, `--file <FILE>`                                                                          |
-| `affected`        | Given changed files, the affected symbol set                                                                                  | `[files...]`, `-p`, `-d/--depth`, `--filter <GLOB>`                                                                                        |
+| `affected`        | Given changed files, the files and tests that depend on them, stopping at a process boundary                                  | `[files...]`, `-p`, `-d/--depth`, `--filter <GLOB>`, `--cross-tier`                                                                        |
 | `check`           | Detect circular dependencies (each cycle as `a.ts -> b.ts -> a.ts`)                                                           | `-p/--path`, `-j/--json`                                                                                                                   |
 | `audit`           | Read-only Godot resource audit: orphan resources, dangling references, impact                                                 | `-p`, `--orphans`, `--dangling`, `--impact <path>` (≥1 required), `--verify-plan`, `--include <PREFIX>`, `--exclude <PREFIX>`, `-j/--json` |
 | `export`          | Export the whole code graph as NetworkX node-link JSON                                                                        | `-p/--path`, `-o/--out <file>`, `--no-centrality`                                                                                          |
@@ -245,7 +245,7 @@ the query, and absolute, `..`, or symlink-escaping paths are never followed.
 > **`affected` output fields.** `codegraph affected` always emits JSON on stdout
 > (there is no `--json` flag). Its keys are `changedFiles` (the input files),
 > `affectedTests` (only the traversed dependents that look like test files, per
-> `--filter` or the default test-path heuristics; see
+> `--filter` or the default test reading; see
 > [which files count as tests](#codegraph-affected--which-files-count-as-tests)),
 > `affectedFiles` (the sorted+deduped union of ALL traversed dependents plus the
 > test set, so `affectedFiles ⊇ affectedTests`), and `totalDependentsTraversed`
@@ -924,18 +924,12 @@ cleanly). A file the index could not read has `size` `-1` and the one error
 ([source files the index cannot read](#source-files-the-index-cannot-read)).
 `--json` ignores `--format`.
 
-`isTest` is `true` for a file named as a test (`test_foo.py`, `foo_test.go`,
-`foo.spec.ts`, `foo_unittest.cc`, `FooTest.kt`, `BarTests.swift`) or under a test
-or test-support folder: `test/`, `tests/`, `spec/`, `specs/` and `e2e/` at any
-depth; `__tests__/`, `testlib/` and `testing/` below another folder (a file
-directly under a top-level `__tests__/` or `testing/` is not marked, as
-upstream); and test-support folders such as `testdata/`, `fakes/`, `mocks/`,
-`__mocks__/` or a `*-test` module. A unit-test folder, `unittests/` or one named `<name>_unittest/`,
-`<name>-unittest/`, `<name>_unittests/` or `<name>-unittests/`, does not by
-itself make a file a test file: upstream's rule for those folders (#2484) is not
-ported yet. A file in one whose own name reads as a test, such as
-`unittests/foo_unittest.cc`, still is. `codegraph node <file>` says
-`· test file` after the path in the header of a test file.
+`isTest` is `true` for a file the
+[default test reading](#the-default-test-reading) of `affected` counts as a test:
+a name that reads as one (`test_foo.py`, `foo.spec.ts`, `FooTest.kt`) or a test
+or test-support folder (`tests/`, `e2e/`, `mocks/`, `testdata/`). That section
+lists the rules. `codegraph node <file>` says `· test file` after the path in
+the header of a test file.
 
 ### Files by package
 
@@ -1289,8 +1283,10 @@ unchanged.
 `affected <files...>` follows the files that depend on the changed ones, up to
 `--depth` levels (5 by default), and prints JSON: `affectedFiles` lists them
 all and `affectedTests` the tests among them, a changed file that is a test
-included. A file counts as a test by the default test-path heuristics or, with
-`--filter <GLOB>`, by the glob alone. The glob is matched against the whole
+included. The walk stops at a process boundary unless `--cross-tier` is given
+([links across a process boundary](#links-across-a-process-boundary)). A file
+counts as a test by the [default test reading](#the-default-test-reading) or,
+with `--filter <GLOB>`, by the glob alone. The glob is matched against the whole
 stored path, which always uses `/`:
 
 | `--filter`                      | Matches                                                                  | Does not match                                |
@@ -1336,7 +1332,7 @@ on every platform. The glob therefore has no escape character; `[*]` matches a
 literal `*`. The filter reads an escaped control character back as every path
 argument does ([path arguments](#color-and-progress-output)).
 
-`--filter ""` is no filter: the default heuristics decide. Otherwise the filter
+`--filter ""` is no filter: the default reading decides. Otherwise the filter
 is used as given, not trimmed. One that ends with a line break (CR or LF), such
 as the CR that `"$(cat file)"` keeps from a file with CRLF line endings, stops
 the command before it reads the project: it exits 1 with
@@ -1369,6 +1365,72 @@ differently:
 - `--filter ""` counted no file as a test. It is now no filter.
 - A filter that ends with a line break matched no stored path. It now stops
   the command with the error above.
+
+### Links across a process boundary
+
+By default the walk does not follow a link whose stored metadata carries a
+`tier`: a client's HTTP call onto the route that serves it, and a socket event
+between a client and its server, in either direction. A test on the other side
+of such a link mocks that boundary, so a change to a route selects the server's
+tests and not those of a client that calls it. `--cross-tier` follows these
+links as well. Every other link between files is followed either way, among
+them a queue job onto its consumer and an in-process event onto its handler,
+which carry no `tier`. Upstream's links for those carry none either, so its
+`affected` follows them by default too, although its `--cross-tier` help names
+them. Only `affected` stops at the boundary: the file view of `codegraph node`
+and `codegraph_node`, dead-code detection and the viewer's file details still
+count every link as a dependent.
+
+Before, `affected` always followed these links, as `--cross-tier` does now. In
+a project where the index links a client to its server, the default
+`affectedTests`, `affectedFiles` and `totalDependentsTraversed` of a change no
+longer count the files reached only through such a link; `--cross-tier` gives
+the old answer.
+
+### The default test reading
+
+Without `--filter`, a file counts as a test when its name reads as one
+(`test_foo.py`, `foo_test.go`, `foo.spec.ts`, `foo_unittest.cc`, `FooTest.kt`,
+`BarTests.swift`) or it is under a test or test-support folder: `test/`,
+`tests/`, `spec/`, `specs/` and `e2e/` at any depth; `__tests__/`, `testlib/`
+and `testing/` below another folder (a file anywhere under a top-level
+`__tests__/` or `testing/` is not a test, as upstream); and test-support folders
+such as `testdata/`, `testutil/`, `fakes/`, `mocks/`, `__mocks__/`, `stubs/` or
+a `*-test` module. Case does not matter in these folder names, in a `test_`
+prefix or in a suffix after a `.`, `_` or `-`: `Tests/` and `TESTS/` count as
+`tests/` does, and `Foo.Spec.js` as `foo.spec.js`. A file under a CamelCase
+source-set folder whose name ends in `Test`, `Tests` or `Spec`, such as
+`androidTest/`, `jvmTest/` or `MyLibTests/`, is a test too. A unit-test folder,
+`unittests/` or one named `<name>_unittest/`, `<name>-unittest/`,
+`<name>_unittests/` or `<name>-unittests/`, does not by itself make a file a
+test: upstream's rule for those folders (#2484) is not ported yet, and upstream
+counts such a file as a test. A file in one whose own name reads as a test,
+such as `unittests/foo_unittest.cc`, still is.
+
+This reading replaced one that took a name holding `.test.`, `.spec.`, `_test.`
+or `_unittest.` anywhere and the `test/`, `tests/`, `__tests__/`, `spec/` and
+`e2e/` folders at any depth, each in lower case only, so `Tests/` was no test
+folder to it. The default `affectedTests` now also holds, for example, a
+`test_util.py` or a `FooTest.kt` outside a test folder and the files under
+`specs/`, `testdata/`, `fakes/`, `mocks/` or `Tests/`. It no longer holds a file
+anywhere under a top-level `__tests__/` folder whose name does not read as a
+test, or one such as
+`a.test.helpers.js`, whose `.test.` does not end its name before the extension.
+
+The walk does not go on past a file it counts as a test, as upstream's does
+not, so the new reading also moves where the walk stops, and the default
+result changes in both directions. A file under `mocks/`, `fakes/`,
+`testdata/`, `testutil/`, `stubs/`, a `testing/` below another folder or a
+`*-test` module is a test now, and so is a production file whose name reads as
+one, such as `ConnectionSpec.js`, `IndexSpecs.java` or `useTests.ts`. The walk
+stops at such a file: a test that reaches the change only through it is no
+longer selected, and a change to the file itself selects only that file. A
+helper anywhere under a top-level `__tests__/` folder goes the other way: it is
+no test now, so the walk goes on through it and selects the tests that use it,
+where it selected the helper before. To keep the walk going through such
+files, as it did before, give `--filter` a glob that names only the project's
+tests, such as `*.test.js`: the walk then stops only at the files the glob
+matches.
 
 ---
 

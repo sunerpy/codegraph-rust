@@ -379,17 +379,21 @@ CLI `files --json`) in cases the mini golden does not hold.
     members. The port prices members on their rendered windows (#2062) and has
     no window after the shrink, so porting the rule needs that mechanism too,
     and the fragment rule above with it.
-- **The test-file marks of `files` and of the file view read no unit-test
-  folder as tests (`b6ea6179`).** The `isTest` of CLI `files --json`, its
-  `--tests` and `--no-tests` filters and the `· test file` in the header of the
-  file view of `codegraph node` and `codegraph_node` read the port's
-  `is_test_path` (`crates/codegraph-core/src/file_class.rs`), where colby's read
-  `isTestPath`. As under `codegraph_explore` above, the port has no rule for
-  colby's unit-test folders (#2484): a file under `unittests/` or under a folder
-  named `<name>_unittest/`, `<name>-unittest/`, `<name>_unittests/` or
+- **The test-file marks of `files` and of the file view, and the default test
+  reading of `affected`, read no unit-test folder as tests (`b6ea6179`,
+  `532a3657`).** The `isTest` of CLI `files --json`, its `--tests` and
+  `--no-tests` filters, the `· test file` in the header of the file view of
+  `codegraph node` and `codegraph_node`, and the tests CLI `affected` selects
+  without `--filter` read the port's `is_test_path`
+  (`crates/codegraph-core/src/file_class.rs`), where colby's read `isTestPath`.
+  As under `codegraph_explore` above, the port has no rule for colby's
+  unit-test folders (#2484): a file under `unittests/` or under a folder named
+  `<name>_unittest/`, `<name>-unittest/`, `<name>_unittests/` or
   `<name>-unittests/`, whose own name does not read as a test, is no test file
-  to the port and one to colby
-  ([CLI reference](../cli.md#codegraph-files--list-indexed-files)).
+  to the port and one to colby. So colby's `affected` selects such a file as a
+  test and its walk stops there, where the port's walk goes on through it
+  ([CLI reference](../cli.md#codegraph-files--list-indexed-files),
+  [`affected`](../cli.md#the-default-test-reading)).
 - **`codegraph_files` refuses a format it does not know (`17d5426d`).** An
   absent, `null` or empty `format` is the tree to both. Any other value that is
   not one of the four format names, a number or a boolean included, is an

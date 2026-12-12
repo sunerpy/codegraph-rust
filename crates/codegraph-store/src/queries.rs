@@ -3232,6 +3232,32 @@ impl Store {
         rows.collect()
     }
 
+    /// [`Self::dependent_file_paths`] without the edges that cross a process
+    /// boundary: those whose metadata carries a `tier`, which the tier pass
+    /// writes on a client's HTTP call onto its route and on a socket event
+    /// between a client and its server. A queue job's or an in-process
+    /// event's edge carries none and is still followed. Ports
+    /// `getDependentFilePaths(filePath, { skipTiers: true })` (upstream
+    /// `db/queries.ts` @ `461a5d87`, #3402), which `affected` walks by
+    /// default: a test on the other side of such an edge mocks that boundary.
+    pub fn dependent_file_paths_within_process(
+        &self,
+        file_path: &str,
+    ) -> rusqlite::Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            r#"SELECT DISTINCT src.file_path AS fp
+            FROM edges e
+            JOIN nodes tgt ON tgt.id = e.target
+            JOIN nodes src ON src.id = e.source
+            WHERE tgt.file_path = ?1
+              AND e.kind != 'contains'
+              AND src.file_path != ?1
+              AND (e.metadata IS NULL OR json_extract(e.metadata, '$.tier') IS NULL)"#,
+        )?;
+        let rows = stmt.query_map([file_path], |row| row.get::<_, String>(0))?;
+        rows.collect()
+    }
+
     /// Source-site groups of every cross-file non-`contains` edge INTO a node in
     /// `file_path`, captured before that target file's node cascade. A NULL edge
     /// coordinate is returned as a whole-file fallback instead of being invented.
@@ -8739,6 +8765,74 @@ mod tests {
             vec!["b.rs".to_string()]
         );
         assert!(store.dependent_file_paths("a.rs").unwrap().is_empty());
+    }
+
+    #[test]
+    fn dependent_file_paths_within_process_skips_only_edges_with_a_tier() {
+        let mut store = store("file-deps-within-process");
+        store
+            .upsert_nodes(&[
+                node("route:items", "GET /api/items", "server/routes.js"),
+                node("function:fetch", "loadItems", "client/api.js"),
+                node("function:socket", "onChat", "client/chat.js"),
+                node("function:job", "enqueue", "jobs/producer.js"),
+                node("function:emit", "emitSaved", "server/events.js"),
+                node("function:test", "listsItems", "server/routes.test.js"),
+                node("function:local", "listItems", "server/routes.js"),
+            ])
+            .unwrap();
+        let with = |source: &str, metadata: serde_json::Value| Edge {
+            metadata: Some(metadata),
+            ..edge(source, "route:items", EdgeKind::Calls)
+        };
+        store
+            .insert_edges(&[
+                with(
+                    "function:fetch",
+                    serde_json::json!({"synthesizedBy": "http-client", "channel": "http", "tier": "client→server"}),
+                ),
+                with(
+                    "function:socket",
+                    serde_json::json!({"synthesizedBy": "event-bus", "channel": "socket", "tier": "server→client"}),
+                ),
+                with(
+                    "function:job",
+                    serde_json::json!({"synthesizedBy": "queue-job", "channel": "queue"}),
+                ),
+                with(
+                    "function:emit",
+                    serde_json::json!({"synthesizedBy": "event-bus", "channel": "event"}),
+                ),
+                edge("function:test", "route:items", EdgeKind::Calls),
+                edge("function:local", "route:items", EdgeKind::Calls),
+            ])
+            .unwrap();
+
+        let mut every = store.dependent_file_paths("server/routes.js").unwrap();
+        every.sort();
+        assert_eq!(
+            every,
+            [
+                "client/api.js",
+                "client/chat.js",
+                "jobs/producer.js",
+                "server/events.js",
+                "server/routes.test.js",
+            ]
+        );
+        let mut within = store
+            .dependent_file_paths_within_process("server/routes.js")
+            .unwrap();
+        within.sort();
+        assert_eq!(
+            within,
+            [
+                "jobs/producer.js",
+                "server/events.js",
+                "server/routes.test.js",
+            ],
+            "only the edges whose metadata carries a `tier` are skipped"
+        );
     }
 
     #[test]

@@ -508,6 +508,12 @@ enum Command {
         /// `tests/` everything under the folder.
         #[arg(short, long, value_name = "GLOB")]
         filter: Option<String>,
+        /// Also follow links across a process boundary: a client's HTTP call
+        /// to its server's route and a socket event between a client and its
+        /// server. Without it the walk stops there, since a test on the
+        /// other side mocks that boundary.
+        #[arg(long)]
+        cross_tier: bool,
     },
     // New analysis surface (not in the v1.0.1 pin): forward file-dependency
     // cycle detection. Ports `findCircularDependencies`
@@ -920,7 +926,8 @@ fn run(cli: Cli) -> Result<()> {
             path,
             depth,
             filter,
-        } => cmd_affected(files, path, depth, filter),
+            cross_tier,
+        } => cmd_affected(files, path, depth, filter, cross_tier),
         Command::Check { path, json } => cmd_check(path, json),
         Command::Audit {
             path,
@@ -7525,6 +7532,7 @@ fn cmd_affected(
     path: Option<PathBuf>,
     depth: usize,
     filter: Option<String>,
+    cross_tier: bool,
 ) -> Result<()> {
     // An empty filter is none, as upstream's `if (options.filter)` reads it.
     // One that cannot be used stops the command before the project is read.
@@ -7559,7 +7567,14 @@ fn cmd_affected(
             if current_depth >= depth {
                 continue;
             }
-            let mut dependents = store.dependent_file_paths(&current)?;
+            // A test on the other side of an HTTP call or a socket event
+            // mocks that boundary, so the walk stops there by default
+            // (upstream #3320).
+            let mut dependents = if cross_tier {
+                store.dependent_file_paths(&current)?
+            } else {
+                store.dependent_file_paths_within_process(&current)?
+            };
             dependents.extend(godot_reverse_referrers(&store, &current)?);
             dependents.sort();
             dependents.dedup();
@@ -11318,12 +11333,14 @@ fn glob_match_bytes(pattern: &[u8], value: &[u8]) -> bool {
 }
 
 /// An explicit `--filter` glob fully REPLACES the heuristic — a user who names
-/// their test files takes precedence over any pattern table.
+/// their test files takes precedence over any pattern table. Without one, a
+/// test is what upstream's `affected` reads with `isTestPath` (#1507):
+/// [`codegraph_core::file_class::is_test_path`].
 fn is_test_file(file: &str, filter: Option<&AffectedFilter>) -> bool {
     if let Some(filter) = filter {
         return filter.matches(file);
     }
-    codegraph_core::file_class::is_test_file(file)
+    codegraph_core::file_class::is_test_path(file)
 }
 
 fn print_json(value: &serde_json::Value) -> Result<()> {
@@ -12652,6 +12669,34 @@ mod pure_helper_tests {
         assert!(is_test_file("tests/mod.rs", None));
         assert!(!is_test_file("internal/latest.go", None));
         assert!(!is_test_file("src/route2e2e.ts", None));
+    }
+
+    #[test]
+    fn is_test_file_default_reads_upstream_is_test_path() {
+        // Names and folders upstream's `isTestPath` reads as tests outside a
+        // test folder.
+        for test in [
+            "pkg/test_util.py",
+            "src/FooTest.kt",
+            "Sources/BarTests.swift",
+            "api/specs/a.rb",
+            "pkg/testdata/a.go",
+            "src/fakes/clock.ts",
+            "src/mocks/api.ts",
+            "lib/testing/a.py",
+        ] {
+            assert!(is_test_file(test, None), "{test}");
+        }
+        // A file directly under a top-level `__tests__/` or `testing/` is
+        // not one, as upstream; nor is a `.test.` that does not end the stem.
+        for not_test in [
+            "__tests__/a.js",
+            "testing/a.py",
+            "src/a.test.helpers.js",
+            "src/latest.ts",
+        ] {
+            assert!(!is_test_file(not_test, None), "{not_test}");
+        }
     }
 
     #[test]

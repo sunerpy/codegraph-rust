@@ -288,3 +288,356 @@ fn affected_filter_glob_still_overrides_the_heuristic() {
         "a filtered-out test file must remain reachable, got: {affected_files:?}"
     );
 }
+
+/// Upstream's `cli-affected-cross-tier.test.ts` (#3402) fixture, verbatim: an
+/// Express route with a test that calls its handler, and a client that
+/// `fetch`es that route with a test that calls the client. The tier pass links
+/// the client's call onto the route, an edge whose metadata carries a `tier`.
+fn indexed_cross_tier_project(label: &str) -> (TestDir, PathBuf) {
+    let dir = TestDir::new(label);
+    let project = dir.path().join("shop");
+    let write = |rel: &str, content: &str| {
+        let path = project.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    };
+    write(
+        "package.json",
+        r#"{"name":"shop","dependencies":{"express":"^4.0.0"}}"#,
+    );
+    write(
+        "server/routes.js",
+        "const app = require('express')()\n\
+         function listItems (req, res) { res.json([]) }\n\
+         app.get('/api/items', listItems)\n\
+         module.exports = { listItems }\n",
+    );
+    write(
+        "server/routes.test.js",
+        "const { listItems } = require('./routes')\n\
+         test('lists items', () => listItems({}, { json () {} }))\n",
+    );
+    write(
+        "client/api.js",
+        "export async function loadItems () { return fetch('/api/items') }\n",
+    );
+    write(
+        "client/api.test.js",
+        "import { loadItems } from './api'\n\
+         test('loads items', () => loadItems())\n",
+    );
+    let p = project.to_str().unwrap();
+    let (out, err, ok) = cli(&["init", p]);
+    assert!(ok, "init failed: stdout={out} stderr={err}");
+    (dir, project)
+}
+
+/// A server change selects only the server's test by default: the client's
+/// test mocks the HTTP boundary it calls across, so it is not affected
+/// (upstream #3320). Before, the walk followed the tier edge from the client's
+/// call onto the route and listed the client's test too.
+#[test]
+fn affected_stops_at_a_process_boundary_by_default() {
+    let (_dir, project) = indexed_cross_tier_project("tier-default");
+    let p = project.to_str().unwrap();
+
+    let value = affected_json(p, "server/routes.js", &[]);
+
+    assert_eq!(
+        string_array(&value, "affectedTests"),
+        ["server/routes.test.js"],
+        "a server change must not select the client's test by default: {value}"
+    );
+}
+
+/// `--cross-tier` follows the client's call to the route again, so both tests
+/// are selected, as upstream's flag does.
+#[test]
+fn affected_cross_tier_follows_the_client_call_to_the_route() {
+    let (_dir, project) = indexed_cross_tier_project("tier-cross");
+    let p = project.to_str().unwrap();
+
+    let value = affected_json(p, "server/routes.js", &["--cross-tier"]);
+
+    assert_eq!(
+        string_array(&value, "affectedTests"),
+        ["client/api.test.js", "server/routes.test.js"],
+        "--cross-tier must follow the HTTP call across the boundary: {value}"
+    );
+    assert_eq!(
+        string_array(&value, "affectedFiles"),
+        [
+            "client/api.js",
+            "client/api.test.js",
+            "server/routes.test.js"
+        ],
+        "--cross-tier must list every file the walk reached: {value}"
+    );
+    assert_eq!(value["totalDependentsTraversed"], 3, "{value}");
+}
+
+/// A change to the client itself selects the client's test with or without
+/// `--cross-tier`: the tier edge leaves the client, so nothing on the server
+/// depends on it, as in upstream.
+#[test]
+fn affected_of_the_client_selects_its_own_test_with_or_without_cross_tier() {
+    let (_dir, project) = indexed_cross_tier_project("tier-client");
+    let p = project.to_str().unwrap();
+
+    for extra in [&[][..], &["--cross-tier"][..]] {
+        let value = affected_json(p, "client/api.js", extra);
+        assert_eq!(
+            string_array(&value, "affectedTests"),
+            ["client/api.test.js"],
+            "args {extra:?}: {value}"
+        );
+        assert_eq!(
+            string_array(&value, "affectedFiles"),
+            ["client/api.test.js"],
+            "args {extra:?}: {value}"
+        );
+        assert_eq!(
+            value["totalDependentsTraversed"], 1,
+            "args {extra:?}: {value}"
+        );
+    }
+}
+
+/// The default result's contract: the four keys keep their names and shapes,
+/// and a walk stopped at the process boundary neither lists nor counts the
+/// files beyond it.
+#[test]
+fn affected_default_lists_and_counts_only_the_files_inside_the_process() {
+    let (_dir, project) = indexed_cross_tier_project("tier-contract");
+    let p = project.to_str().unwrap();
+
+    let value = affected_json(p, "server/routes.js", &[]);
+
+    let mut keys = value
+        .as_object()
+        .expect("affected prints a JSON object")
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>();
+    keys.sort();
+    assert_eq!(
+        keys,
+        [
+            "affectedFiles",
+            "affectedTests",
+            "changedFiles",
+            "totalDependentsTraversed"
+        ],
+        "{value}"
+    );
+    assert_eq!(string_array(&value, "changedFiles"), ["server/routes.js"]);
+    assert_eq!(
+        string_array(&value, "affectedFiles"),
+        ["server/routes.test.js"],
+        "{value}"
+    );
+    assert_eq!(value["totalDependentsTraversed"], 1, "{value}");
+}
+
+/// The default test reading is upstream's `isTestPath`, which `affected` reads
+/// (upstream #1507): a Python `test_*.py` outside a test folder and a JVM
+/// `FooTest.kt` are tests. Before, the walk reached both and listed them in
+/// `affectedFiles` but not as tests.
+#[test]
+fn affected_counts_test_named_python_and_kotlin_files_as_tests() {
+    let dir = TestDir::new("test-path");
+    let project = dir.path().join("mixed");
+    let write = |rel: &str, content: &str| {
+        let path = project.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    };
+    write("pkg/__init__.py", "");
+    write("pkg/util.py", "def helper():\n    return 1\n");
+    write(
+        "pkg/test_util.py",
+        "from pkg.util import helper\n\n\ndef test_helper():\n    assert helper() == 1\n",
+    );
+    write(
+        "src/Foo.kt",
+        "package shop\n\nclass Foo {\n    fun bar(): Int = 1\n}\n",
+    );
+    write(
+        "src/FooTest.kt",
+        "package shop\n\nclass FooTest {\n    fun testBar() {\n        val foo = Foo()\n        foo.bar()\n    }\n}\n",
+    );
+    let p = project.to_str().unwrap();
+    let (out, err, ok) = cli(&["init", p]);
+    assert!(ok, "init failed: stdout={out} stderr={err}");
+
+    for (changed, test) in [
+        ("pkg/util.py", "pkg/test_util.py"),
+        ("src/Foo.kt", "src/FooTest.kt"),
+    ] {
+        let value = affected_json(p, changed, &[]);
+        assert!(
+            string_array(&value, "affectedFiles").contains(&test.to_string()),
+            "the walk must reach {test} from {changed}: {value}"
+        );
+        assert_eq!(
+            string_array(&value, "affectedTests"),
+            [test],
+            "{test} must count as a test of {changed}: {value}"
+        );
+    }
+}
+
+/// Writes `files` into a new project and indexes it.
+fn indexed_project_of(label: &str, files: &[(&str, &str)]) -> (TestDir, PathBuf) {
+    let dir = TestDir::new(label);
+    let project = dir.path().join("app");
+    for (rel, content) in files {
+        let path = project.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+    let p = project.to_str().unwrap();
+    let (out, err, ok) = cli(&["init", p]);
+    assert!(ok, "init failed: stdout={out} stderr={err}");
+    (dir, project)
+}
+
+/// The fields of an `affected` answer the walk decides.
+fn walk_result(value: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "affectedTests": value["affectedTests"],
+        "affectedFiles": value["affectedFiles"],
+        "totalDependentsTraversed": value["totalDependentsTraversed"],
+    })
+}
+
+/// A mock beside the code it stands in for, and a helper directly under a
+/// top-level `__tests__/` folder: `src/mocks/db.js` wraps `src/db.js` for
+/// `src/app.test.js`, and `__tests__/helpers.js` wraps it for
+/// `src/seed.test.js`.
+const MOCK_AND_TOP_LEVEL_HELPER: &[(&str, &str)] = &[
+    ("src/db.js", "export function query () { return 1 }\n"),
+    (
+        "src/mocks/db.js",
+        "import { query } from '../db'\n\
+         export function fakeQuery () { return query() }\n",
+    ),
+    (
+        "src/app.test.js",
+        "import { fakeQuery } from './mocks/db'\n\
+         test('app', () => fakeQuery())\n",
+    ),
+    (
+        "__tests__/helpers.js",
+        "import { query } from '../src/db'\n\
+         export function seed () { return query() }\n",
+    ),
+    (
+        "src/seed.test.js",
+        "import { seed } from '../__tests__/helpers'\n\
+         test('seed', () => seed())\n",
+    ),
+];
+
+/// The walk does not go on past a test, so the default test reading decides
+/// where it stops, in both directions. A file under `mocks/` is a test now:
+/// the walk stops there and `src/app.test.js`, which reaches the change only
+/// through it, is not selected. A helper directly under a top-level
+/// `__tests__/` is no test now: the walk goes on through it to
+/// `src/seed.test.js`. Before, the answer was the other way round, the mock
+/// walked through and the helper selected as a test. A `--filter` glob that
+/// names the tests walks through both.
+#[test]
+fn affected_stops_at_a_mock_and_walks_through_a_top_level_tests_helper() {
+    let (_dir, project) = indexed_project_of("mock-walk", MOCK_AND_TOP_LEVEL_HELPER);
+    let p = project.to_str().unwrap();
+
+    let value = affected_json(p, "src/db.js", &[]);
+    assert_eq!(
+        walk_result(&value),
+        serde_json::json!({
+            "affectedTests": ["src/mocks/db.js", "src/seed.test.js"],
+            "affectedFiles": ["__tests__/helpers.js", "src/mocks/db.js", "src/seed.test.js"],
+            "totalDependentsTraversed": 3,
+        }),
+        "{value}"
+    );
+
+    let value = affected_json(p, "src/db.js", &["--filter", "*.test.js"]);
+    assert_eq!(
+        walk_result(&value),
+        serde_json::json!({
+            "affectedTests": ["src/app.test.js", "src/seed.test.js"],
+            "affectedFiles": [
+                "__tests__/helpers.js",
+                "src/app.test.js",
+                "src/mocks/db.js",
+                "src/seed.test.js"
+            ],
+            "totalDependentsTraversed": 4,
+        }),
+        "{value}"
+    );
+}
+
+/// A change to a file the default reading counts as a test selects only that
+/// file: the walk does not start from a test. Before, the mock under `mocks/`
+/// was walked through to the test that uses it.
+#[test]
+fn affected_of_a_mock_selects_only_the_mock() {
+    let (_dir, project) = indexed_project_of("mock-changed", MOCK_AND_TOP_LEVEL_HELPER);
+    let p = project.to_str().unwrap();
+
+    let value = affected_json(p, "src/mocks/db.js", &[]);
+    assert_eq!(
+        walk_result(&value),
+        serde_json::json!({
+            "affectedTests": ["src/mocks/db.js"],
+            "affectedFiles": ["src/mocks/db.js"],
+            "totalDependentsTraversed": 0,
+        }),
+        "{value}"
+    );
+}
+
+/// A production file whose name reads as a test, as okhttp's `ConnectionSpec`
+/// does, is a test to the default reading, as to upstream's `isTestPath`, so
+/// the walk stops at it and `src/client.test.js`, which reaches `src/tls.js`
+/// only through it, is not selected. Before, the walk went on through
+/// `src/ConnectionSpec.js` and `src/client.js` to `src/client.test.js`.
+#[test]
+fn affected_stops_at_a_production_file_whose_name_reads_as_a_test() {
+    let (_dir, project) = indexed_project_of(
+        "spec-name",
+        &[
+            ("src/tls.js", "export function handshake () { return 1 }\n"),
+            (
+                "src/ConnectionSpec.js",
+                "import { handshake } from './tls'\n\
+                 export function connect () { return handshake() }\n",
+            ),
+            (
+                "src/client.js",
+                "import { connect } from './ConnectionSpec'\n\
+                 export function request () { return connect() }\n",
+            ),
+            (
+                "src/client.test.js",
+                "import { request } from './client'\n\
+                 test('request', () => request())\n",
+            ),
+        ],
+    );
+    let p = project.to_str().unwrap();
+
+    let value = affected_json(p, "src/tls.js", &[]);
+    assert_eq!(
+        walk_result(&value),
+        serde_json::json!({
+            "affectedTests": ["src/ConnectionSpec.js"],
+            "affectedFiles": ["src/ConnectionSpec.js"],
+            "totalDependentsTraversed": 1,
+        }),
+        "{value}"
+    );
+}

@@ -19,8 +19,9 @@
 //! the viewer use: [`is_test_path`] plus the `examples/`, `samples/`,
 //! `fixtures/`, `benchmarks/`, `demos/` and `integration/` folders of a
 //! project's layout above `src/`. Folding that into [`is_test_file`] would
-//! change what `affected` and the MCP engine call a test rather than converge
-//! a duplicate.
+//! change what the MCP engine calls a test rather than converge a duplicate.
+//! The CLI's `affected` reads [`is_test_path`], as upstream's reads
+//! `isTestPath`.
 
 /// Path segments that mark a test tree. Matched as whole `/`-delimited
 /// segments, so a repo-root `e2e/` counts and a `route2e2e.ts` filename
@@ -34,9 +35,7 @@ const TEST_FILE_MARKERS: &[&str] = &[".test.", ".spec.", "_test.", "_unittest."]
 
 /// Whether `path` names a test file, by directory segment or filename marker.
 ///
-/// The union of the two predicates this replaces. Callers that also honor an
-/// explicit user-supplied glob (the CLI's `affected --filter`) must apply that
-/// glob FIRST and skip this heuristic entirely.
+/// The union of the two predicates this replaces.
 pub fn is_test_file(path: &str) -> bool {
     TEST_FILE_MARKERS.iter().any(|m| path.contains(m))
         || TEST_DIR_SEGMENTS
@@ -50,7 +49,8 @@ pub fn is_test_file(path: &str) -> bool {
 /// `foo_unittest.cc`, `FooTest.kt`, `BarTests.swift`) or one under a test or
 /// test-support directory (`tests/`, `__tests__/`, `spec/`, `e2e/`,
 /// `testing/`, `jvmTest/`, `testdata/`, `fakes/`, `mocks/`, a `*-test`
-/// module).
+/// module). The CLI's `affected` reads it only without an explicit
+/// `--filter` glob, which replaces it.
 pub fn is_test_path(path: &str) -> bool {
     let lower = path.to_lowercase();
     let file_name = path.rsplit('/').next().unwrap_or(path);
