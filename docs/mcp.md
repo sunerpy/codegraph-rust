@@ -948,8 +948,9 @@ read from disk when asked, exactly as
 [`codegraph files --format package`](cli.md#files-by-package) reads them. Its
 headings follow `grouped`: `## Files by Package (3 files, 2 packages)`, then
 `### @acme/api in apps/api (1 file)` for each package and
-`### no owning package (1 file)` last. A `format` it does not know, a value that
-is not a string included, is an `isError` result naming the formats:
+`### no owning package (1 file)` last. An absent, `null` or empty `format` is
+the tree. Any value other than those and the four names, a value that is not
+a string included, is an `isError` result naming the formats it allows:
 `Error: Unknown format "bogus": use one of tree, flat, grouped, package.`
 
 ---

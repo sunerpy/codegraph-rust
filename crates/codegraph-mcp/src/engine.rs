@@ -4119,11 +4119,13 @@ impl CodeGraphEngine {
     // === codegraph_files =================================================
 
     /// `handleFiles` (`tools.ts:2953-3010`). tree/flat/grouped formats, and
-    /// the by-package listing (upstream #3090). A format it does not know is
-    /// an error that names the formats it does.
+    /// the by-package listing (upstream #3090). An absent, null or empty
+    /// format is the tree, as colby's `args.format || 'tree'`; any other
+    /// format it does not know is an error that names the formats it does.
     fn handle_files(&self, args: &Value) -> anyhow::Result<ToolResult> {
         let format = match args.get("format") {
             None | Some(Value::Null) => "tree",
+            Some(Value::String(format)) if format.is_empty() => "tree",
             Some(Value::String(format)) if FILES_FORMATS.contains(&format.as_str()) => {
                 format.as_str()
             }
