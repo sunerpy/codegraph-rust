@@ -5708,7 +5708,7 @@ fn writes_before_terminator(line: &str, name: &str) -> bool {
 
 /// The byte offsets where `needle` starts in `text`, overlapping ones
 /// included (`aa` twice in `aaa`).
-fn occurrences<'t>(text: &'t str, needle: &'t str) -> impl Iterator<Item = usize> + 't {
+pub(crate) fn occurrences<'t>(text: &'t str, needle: &'t str) -> impl Iterator<Item = usize> + 't {
     let step = needle.chars().next().map_or(1, char::len_utf8);
     let mut from = 0;
     std::iter::from_fn(move || {

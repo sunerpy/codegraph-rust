@@ -838,12 +838,19 @@ impl<'r> JavaTypeSite<'r> {
             if !line.contains('.') {
                 return Written::default();
             }
+            // And both write the name; the references of a file name the
+            // same few, so the shapes compile once a pass.
+            if !line.contains(self.reference.reference_name.as_str()) {
+                return Written::default();
+            }
             let name = regex::escape(&self.reference.reference_name);
-            let through_new = Regex::new(&format!(r"\.\s*new\s+{name}(?-u:\b)"))
-                .is_ok_and(|shape| shape.is_match(line));
-            let qualifiers = Regex::new(&format!(
-                r"([A-Za-z_$][A-Za-z0-9_$.]*)\s*\.\s*(?:@[A-Za-z0-9_.]+(?:\([^)]*\))?\s+)*{name}(?-u:\b)"
-            ))
+            let through_new = context
+                .compiled_regex(&format!(r"\.\s*new\s+{name}(?-u:\b)"))
+                .is_some_and(|shape| shape.is_match(line));
+            let qualifiers = context
+                .compiled_regex(&format!(
+                    r"([A-Za-z_$][A-Za-z0-9_$.]*)\s*\.\s*(?:@[A-Za-z0-9_.]+(?:\([^)]*\))?\s+)*{name}(?-u:\b)"
+                ))
             .map(|shape| {
                 shape
                     .captures_iter(line)
