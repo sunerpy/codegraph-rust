@@ -2415,9 +2415,12 @@ pub fn rust_block_use_converges_as_a_module_file_goes_beside_a_glob_of_a_cfg_att
         .no_edge_before("function go", "calls", "function take")
 }
 
-/// `use log::take;` at the root of a 2015 crate; `log` globs the root's
-/// `cfg_attr`-path `sync`, and a second `use` of `log` is cut short, so
-/// its contents can't be told. A `take` elsewhere matches the name.
+/// `use log::take;` at the root of a 2015 crate; `log` holds the glob `pub
+/// use sync::*;` of the root's `cfg_attr`-path `sync`, and a second `use`
+/// of `log` is cut short, so its contents can't be told. A `take`
+/// elsewhere matches the name. The glob is `pub`: a path from outside a
+/// module reads none of its private imports, as Rust keeps them to the
+/// module and those inside it.
 pub fn rust_use_converges_as_a_use_is_cut_short_beside_a_glob_of_a_cfg_attr_path_module() -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
         .file("Cargo.toml", RUST_APP_MANIFEST)
@@ -2428,8 +2431,8 @@ pub fn rust_use_converges_as_a_use_is_cut_short_beside_a_glob_of_a_cfg_attr_path
         )
         .file("src/sync.rs", "pub fn other() {}\n")
         .file("src/imp/mod.rs", "pub fn take() {}\n")
-        .file("src/log/mod.rs", "use sync::*;\n")
-        .write("src/log/mod.rs", "use sync::*;\nuse log::*")
+        .file("src/log/mod.rs", "pub use sync::*;\n")
+        .write("src/log/mod.rs", "pub use sync::*;\nuse log::*")
         .no_edge_after("function go", "calls", "function take")
 }
 
