@@ -1005,7 +1005,11 @@ constant or variable, that its qualified name is filed under and whose lines
 hold it: a class moving from a property's initializer, a value's block or a
 function's body to an `object` or class of the same name at the same lines)
 touches its name, though nothing else of it changed, since a holder keeps a
-node from a reference elsewhere; a Python import statement that comes or goes counts the names it
+node from a reference elsewhere; a Java type whose owner, the node of its
+owner's qualified name whose span holds it, turns between a type and another
+node at the same lines (a class moving between an enum constant's body and a
+nested type of the constant's name) touches its name, since a bare name
+elsewhere does not reach a type nested in a type; a Python import statement that comes or goes counts the names it
 can re-export as changed (what it binds, and for a star import every name the
 module offers, as deep as the re-export walk looks), since an importer's name
 then moves with no node of it changing; and a changed Python file refreshes the

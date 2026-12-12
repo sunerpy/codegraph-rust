@@ -5081,15 +5081,19 @@ fn positioned_candidate_keys(nodes: &[Node]) -> BTreeMap<&str, Vec<String>> {
 /// its id, its position and its timestamp. Two nodes with equal keys are
 /// interchangeable candidates for such a ref wherever they sit in their own
 /// file but for what holds them. For a ref in another file, name matching
-/// reads a candidate's lines only to find the nodes of the candidate's file
-/// whose lines hold it: the nearest function, method or JVM property, which
-/// can scope it ([`Holders`], which [`ChangedNames::note_candidates`] reads
-/// apart), and, for a nested Java type, the node of its owner's qualified name
-/// that holds it, which decides whether it is nested (`owner_in_file`,
-/// `codegraph-resolve`). Which same-named node comes first is never read. A
-/// holder changing in place between such a type and an enum constant's body
-/// moves neither key nor [`Holders`]. A node that cannot be serialized keys by
-/// its id, so a move still counts as a change.
+/// reads a candidate's position only to find the nodes of the candidate's
+/// file that hold it: the nearest function, method or JVM property whose
+/// lines hold it, which can scope it ([`Holders`], which
+/// [`ChangedNames::note_candidates`] reads apart), and, for a nested Java
+/// type, the node of its owner's qualified name whose span, lines and
+/// columns, holds it, which decides whether it is nested (`owner_in_file`,
+/// `codegraph-resolve`): a same-named type that opens on its line after it
+/// (`built { class L { } }, X; interface built { }`) does not hold it. Which
+/// same-named node comes first is never read. A class moving at its line
+/// between an enum constant's body and such a type moves neither key nor
+/// [`Holders`], only whether its owner is a type, which
+/// [`ScopeHolders::owner_is_type`] records apart. A node that cannot be
+/// serialized keys by its id, so a move still counts as a change.
 pub(crate) fn candidate_key(node: &Node) -> String {
     let mut key = node.clone();
     key.id.clear();
