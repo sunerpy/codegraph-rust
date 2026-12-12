@@ -1749,9 +1749,9 @@ const JAVA_ENUM_BODY_CLASS: &str = "package p;\n\npublic enum F {\n    built {\n
 const JAVA_ENUM_BODY_CLASS_BESIDE_NAMESAKE: &str = "package p;\n\npublic enum F {\n    built {\n        class L { }\n    };\n    static class built { }\n}\n";
 
 /// A class declared in an enum constant's body (`F.built.L`) under the
-/// unchanged readers of a nested type; a nested class of the constant's
-/// name appears in the enum, holding none of the class's lines. What owns
-/// the class is still the constant whose lines hold it.
+/// unchanged readers of a nested type; a nested type of the constant's
+/// name appears in the enum, its span holding none of the class. What owns
+/// the class is still the constant whose span holds it.
 fn java_enum_constant_class_case(before: &'static str, after: &'static str) -> Case {
     Case::new(Change::AddCompetitor, &[Language::Java])
         .file("src/p/G.java", JAVA_OWNED_BARE_USE)
@@ -1770,6 +1770,110 @@ pub fn java_enum_constant_s_class_gains_a_same_named_nested_class() -> Case {
 /// The nested class is renamed away again.
 pub fn java_enum_constant_s_class_loses_a_same_named_nested_class() -> Case {
     java_enum_constant_class_case(JAVA_ENUM_BODY_CLASS_BESIDE_NAMESAKE, JAVA_ENUM_BODY_CLASS)
+}
+
+const JAVA_ENUM_BODY_CLASS_ALONE: &str =
+    "package p;\n\npublic enum F {\n    built {\n        class L { }\n    }, X;\n}\n";
+const JAVA_ENUM_BODY_CLASS_TYPE_ON_ITS_LINE: &str = "package p;\n\npublic enum F {\n    built {\n        class L { } }, X; interface built {\n    }\n}\n";
+const JAVA_ENUM_ONE_LINE_BODY_CLASS: &str =
+    "package p;\n\npublic enum F {\n    built { class L { } }, X;\n}\n";
+const JAVA_ENUM_ONE_LINE_BODY_CLASS_TYPE_AFTER: &str =
+    "package p;\n\npublic enum F {\n    built { class L { } }, X; interface built { }\n}\n";
+
+/// A nested interface of the constant's name opens on the class's line
+/// after it, the class keeping its line: the lines of both hold the class,
+/// its columns only the constant's.
+pub fn java_enum_constant_s_class_gains_a_same_named_type_on_its_line() -> Case {
+    java_enum_constant_class_case(
+        JAVA_ENUM_BODY_CLASS_ALONE,
+        JAVA_ENUM_BODY_CLASS_TYPE_ON_ITS_LINE,
+    )
+}
+
+/// The interface goes again.
+pub fn java_enum_constant_s_class_loses_a_same_named_type_on_its_line() -> Case {
+    java_enum_constant_class_case(
+        JAVA_ENUM_BODY_CLASS_TYPE_ON_ITS_LINE,
+        JAVA_ENUM_BODY_CLASS_ALONE,
+    )
+}
+
+/// The constant, its class and the interface all on one line.
+pub fn java_one_line_enum_constant_s_class_gains_a_same_named_type() -> Case {
+    java_enum_constant_class_case(
+        JAVA_ENUM_ONE_LINE_BODY_CLASS,
+        JAVA_ENUM_ONE_LINE_BODY_CLASS_TYPE_AFTER,
+    )
+}
+
+/// The interface goes again from the one line.
+pub fn java_one_line_enum_constant_s_class_loses_a_same_named_type() -> Case {
+    java_enum_constant_class_case(
+        JAVA_ENUM_ONE_LINE_BODY_CLASS_TYPE_AFTER,
+        JAVA_ENUM_ONE_LINE_BODY_CLASS,
+    )
+}
+
+const JAVA_FIELD_LAMBDA_CLASS: &str = "package p;\n\npublic class F {\n    static Runnable built = () -> {\n        class L { } };\n}\n";
+const JAVA_FIELD_LAMBDA_CLASS_TYPE_ON_ITS_LINE: &str = "package p;\n\npublic class F {\n    static Runnable built = () -> {\n        class L { } }; static class built {\n    }\n}\n";
+const JAVA_METHOD_CLASS: &str =
+    "package p;\n\npublic class F {\n    static void built() {\n        class L { } }\n}\n";
+const JAVA_METHOD_CLASS_TYPE_ON_ITS_LINE: &str = "package p;\n\npublic class F {\n    static void built() {\n        class L { } } static class built {\n    }\n}\n";
+
+/// A class a field's lambda or a method declares (`F.built.L`) under the
+/// unchanged readers of a nested type; a nested class of their name opens
+/// on the class's line after it. The field or the method keeps the class
+/// to itself throughout: no reader reaches it.
+fn java_local_class_beside_a_type_case(before: &'static str, after: &'static str) -> Case {
+    let target = "class p::F::built::L";
+    let mut case = Case::new(Change::AddCompetitor, &[Language::Java])
+        .file("src/p/G.java", JAVA_OWNED_BARE_USE)
+        .file("src/p/H.java", JAVA_OWNED_QUALIFIED_USE)
+        .file("src/q/U.java", JAVA_SAMENAME_IMPORT_USE)
+        .file("src/r/X.java", JAVA_SAMENAME_WILDCARD_USE)
+        .file("src/s/Z.java", JAVA_OWNED_FOREIGN_USE)
+        .file("src/p/F.java", before)
+        .write("src/p/F.java", after);
+    for reader in [
+        "method p::G::use",
+        "method p::H::use",
+        "method q::U::use",
+        "method r::X::use",
+        "method s::Z::use",
+    ] {
+        case = case
+            .no_edge_before(reader, "instantiates", target)
+            .no_edge_after(reader, "instantiates", target);
+    }
+    case
+}
+
+/// A nested class of the field's name opens on the line of the class its
+/// lambda declares.
+pub fn java_field_lambda_class_gains_a_same_named_type_on_its_line() -> Case {
+    java_local_class_beside_a_type_case(
+        JAVA_FIELD_LAMBDA_CLASS,
+        JAVA_FIELD_LAMBDA_CLASS_TYPE_ON_ITS_LINE,
+    )
+}
+
+/// The nested class goes again.
+pub fn java_field_lambda_class_loses_a_same_named_type_on_its_line() -> Case {
+    java_local_class_beside_a_type_case(
+        JAVA_FIELD_LAMBDA_CLASS_TYPE_ON_ITS_LINE,
+        JAVA_FIELD_LAMBDA_CLASS,
+    )
+}
+
+/// A nested class of the method's name opens on the line of the class the
+/// method declares.
+pub fn java_method_class_gains_a_same_named_type_on_its_line() -> Case {
+    java_local_class_beside_a_type_case(JAVA_METHOD_CLASS, JAVA_METHOD_CLASS_TYPE_ON_ITS_LINE)
+}
+
+/// The nested class goes again.
+pub fn java_method_class_loses_a_same_named_type_on_its_line() -> Case {
+    java_local_class_beside_a_type_case(JAVA_METHOD_CLASS_TYPE_ON_ITS_LINE, JAVA_METHOD_CLASS)
 }
 
 /// Upstream #1802: a Scala `val`'s initializer call is the value's, and

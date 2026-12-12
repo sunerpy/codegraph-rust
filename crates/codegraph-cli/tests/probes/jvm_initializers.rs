@@ -1342,14 +1342,90 @@ fn a_method_named_like_a_nested_class_leaves_it_the_owner() {
 }
 
 /// An enum constant whose body shares the line of a nested interface of
-/// its name: the lines of both hold the class, and the nested interface
-/// owns it. (A field, constant or method on that line scopes the class to
-/// itself instead.)
+/// its name: the lines of both hold the class, its columns only the
+/// interface's, and the nested interface owns it. (A field, constant or
+/// method on that line scopes the class to itself instead.)
 #[test]
 fn an_enum_constant_on_a_nested_interface_s_line_leaves_it_the_owner() {
     assert_owned_type_stays_nested(
         "package p;\n\npublic enum F {\n    built { }; interface built { class L { } }\n}\n",
     );
+}
+
+/// The callers of [`JAVA_OWNED_READERS`] that reach `p::F::built::L` with
+/// `f_java` as `F.java`.
+fn owned_type_readers(f_java: &str) -> Vec<&'static str> {
+    let mut project = Project::new().file("src/p/F.java", f_java);
+    for (path, source) in JAVA_OWNED_READERS {
+        project = project.file(path, source);
+    }
+    let project = project.index();
+    let graph = project.graph();
+    assert_eq!(
+        graph.nodes_matching("class p::F::built::L").len(),
+        1,
+        "one class p::F::built::L:\n{}",
+        graph.report()
+    );
+    [
+        "method p::G::use",
+        "method p::H::use",
+        "method q::U::use",
+        "method r::X::use",
+        "method s::Z::use",
+    ]
+    .into_iter()
+    .filter(|caller| {
+        !graph
+            .edges_matching(caller, "instantiates", "class p::F::built::L")
+            .is_empty()
+    })
+    .collect()
+}
+
+/// A class declared in an enum constant's body, beside a nested interface
+/// of the constant's name that opens on the class's line after it, on its
+/// own line or all on one: the lines of both hold the class, its columns
+/// only the constant's, and the constant stays its owner. Every reader
+/// reaches it or not as without the interface.
+#[test]
+fn an_enum_constant_s_class_keeps_the_constant_beside_a_type_on_its_line() {
+    for (alone, beside) in [
+        (
+            "package p;\n\npublic enum F {\n    built {\n        class L { }\n    }, X;\n}\n",
+            "package p;\n\npublic enum F {\n    built {\n        class L { } }, X; interface built {\n    }\n}\n",
+        ),
+        (
+            "package p;\n\npublic enum F {\n    built { class L { } }, X;\n}\n",
+            "package p;\n\npublic enum F {\n    built { class L { } }, X; interface built { }\n}\n",
+        ),
+    ] {
+        assert_eq!(
+            owned_type_readers(beside),
+            owned_type_readers(alone),
+            "the readers of the constant's class beside the interface:\n{beside}"
+        );
+    }
+}
+
+/// A class a field's lambda or a method declares, beside a nested class of
+/// their name that opens on the class's line after it: the field or the
+/// method keeps it to itself, with the nested class there or not, and no
+/// reader elsewhere reaches it.
+#[test]
+fn a_field_s_or_method_s_class_stays_theirs_beside_a_type_on_its_line() {
+    for f_java in [
+        "package p;\n\npublic class F {\n    static Runnable built = () -> {\n        class L { } };\n}\n",
+        "package p;\n\npublic class F {\n    static Runnable built = () -> {\n        class L { } }; static class built {\n    }\n}\n",
+        "package p;\n\npublic class F {\n    static void built() {\n        class L { } }\n}\n",
+        "package p;\n\npublic class F {\n    static void built() {\n        class L { } } static class built {\n    }\n}\n",
+    ] {
+        assert_eq!(
+            owned_type_readers(f_java),
+            Vec::<&str>::new(),
+            "the readers of the local class:\n{f_java}"
+        );
+    }
 }
 
 const SCALA_VALUE_ELSEWHERE: &str = "package a
