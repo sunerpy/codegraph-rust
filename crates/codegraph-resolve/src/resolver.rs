@@ -5185,6 +5185,33 @@ mod tests {
         assert!(r.is_built_in_or_external(&mk_ref("printf", EdgeKind::Calls, Language::C)));
     }
 
+    /// Upstream #2499: where the class expressions are hidden, a name only
+    /// they carry is no possible match, alone or as a part of a dotted or
+    /// scoped name; every other known name still is.
+    #[test]
+    fn a_name_only_hidden_class_expressions_carry_is_no_possible_match() {
+        let names: BTreeSet<String> = ["HTMLElement", "appendChild", "Formatter"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let only: std::collections::HashSet<String> = ["HTMLElement", "appendChild"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let hidden = Known {
+            names: &names,
+            only: Some(&only),
+        };
+        assert!(!hidden.contains("HTMLElement"));
+        assert!(!hidden.contains("appendChild"));
+        assert!(hidden.contains("Formatter"));
+        let whole = Known {
+            names: &names,
+            only: None,
+        };
+        assert!(whole.contains("HTMLElement"));
+    }
+
     #[test]
     fn has_any_possible_match_none_known_returns_true() {
         // Without warmed caches, everything is a possible match.
