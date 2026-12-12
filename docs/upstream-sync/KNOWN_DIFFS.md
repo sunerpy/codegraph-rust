@@ -1472,9 +1472,13 @@ to match.
   reaches the local type's members. A local `object` in a Scala value's block
   is a module, which the scope does not cover, as one in a `def` body: a
   `new Loc()` elsewhere, which the scoped `class Loc` no longer answers,
-  reaches a local `object Loc` of the same name. Building the Kotlin class,
-  scoping the partial qualified-name match and scoping a module under a JVM
-  property are left for a later round.
+  reaches a local `object Loc` of the same name. The scope is read by lines
+  alone: a same-named field or constant that shares a line with a nested type
+  (`static int built = 0; static class built { static class L { } }`)
+  confines that type's members to the line too, so `new F.built.L()` and an
+  `import p.F.built.L` elsewhere stay unresolved. Building the Kotlin class,
+  scoping the partial qualified-name match, scoping a module under a JVM
+  property and reading the scope by columns are left for a later round.
 - **Java nested-type owner (#2236).** A type nested in a Java type stays
   nested when a field, constant or method named like the owning type comes
   before it (`int built = 0; interface built { class L { } }`): its owner is
