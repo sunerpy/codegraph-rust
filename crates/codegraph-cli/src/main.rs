@@ -32,6 +32,7 @@ use codegraph_graph::graph::{
     CALL_SITES_SHOWN, CallSiteDirection, GodotReach, GraphTraverser, ImpactBudget, call_site_lines,
     format_call_site_lines, group_definitions,
 };
+use codegraph_graph::index_health::{FilesMissingSymbols, IndexBuild, LanguageCoverage};
 use codegraph_graph::query::{SearchOptions, search_nodes};
 use codegraph_graph::{segment_match, segments};
 use codegraph_mcp::{McpServer, RunUntilAdoption};
@@ -340,6 +341,11 @@ enum Command {
         path: Option<PathBuf>,
         #[arg(short = 'j', long = "json")]
         json: bool,
+        /// Exit 1 unless the index is complete: built, current, not being
+        /// written or partial, with no pending change, no file missing its
+        /// symbols, and symbols from every language expected to yield them.
+        #[arg(long)]
+        strict: bool,
     },
     // Upstream `query` flags/output shape: upstream bin/codegraph.ts:831-837,
     // 849-887. `search` is the canonical CLI name; `query` stays compatible.
@@ -829,7 +835,16 @@ fn run(cli: Cli) -> Result<()> {
             quiet,
             diagnostics,
         } => cmd_sync(path, quiet, diagnostics),
-        Command::Status { path, json } => cmd_status(path, json),
+        Command::Status { path, json, strict } => {
+            let incomplete = cmd_status(path, json)?;
+            if strict && !incomplete.is_empty() {
+                bail!(
+                    "codegraph status --strict: the index is not complete: {}",
+                    incomplete.join("; ")
+                );
+            }
+            Ok(())
+        }
         Command::Search {
             search,
             path,
@@ -2014,6 +2029,10 @@ fn authorize_daemon_startup(project_root: &Path) -> Result<codegraph_daemon::Sta
             } else {
                 "absent"
             };
+            // Beside the uninit tombstone, which `sync` refuses, the store's
+            // own recovery would name `sync`; the refusal names `init` instead.
+            let error = codegraph_store::refusal_beside_the_uninit_tombstone(&paths, &error)
+                .unwrap_or_else(|| error.to_string());
             let refusal = format!(
                 "refusing to start a daemon for {}: {error}; index state is {status} and its \
                  uninitialized tombstone is {tombstone}. This daemon did not publish a pid or \
@@ -2252,6 +2271,98 @@ mod daemon_gate_tests {
         assert!(answer.is_err());
         let served = answer_a_replaced_database_once(|| Ok(()), |_| panic!("nothing to rebuild"));
         assert!(served.is_ok());
+    }
+
+    /// A new project whose index the previous extraction version built: its
+    /// permanent lock and a `current` state slot at that version. The gate
+    /// refuses such an index as outdated before it looks for a database, so
+    /// none is made.
+    fn outdated_project(label: &str) -> (PathBuf, codegraph_core::IndexPaths) {
+        use codegraph_store::{
+            CURRENT_STORAGE_PROTOCOL, IndexLease, StatePhase, checksum_hex, publish_index_state,
+        };
+        let root = std::env::temp_dir().join(format!(
+            "codegraph-cli-daemon-gate-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let paths = codegraph_core::IndexPaths::resolve(&root, None).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let lease = IndexLease::create_exclusive(&paths, deadline, || false).expect("create");
+        for phase in [StatePhase::Building, StatePhase::Current] {
+            publish_index_state(&paths, &lease, phase).expect("publish the state");
+        }
+        drop(lease);
+        let built = codegraph_store::CURRENT_EXTRACTION_VERSION - 1;
+        let (sequence, identity) = (3, paths.project_identity());
+        let checksum = checksum_hex(
+            sequence,
+            CURRENT_STORAGE_PROTOCOL,
+            built,
+            "current",
+            identity,
+        );
+        let [slot0, slot1] = paths.state_slots();
+        fs::write(
+            &slot0,
+            format!(
+                "{{\"sequence\":{sequence},\"storageProtocol\":{CURRENT_STORAGE_PROTOCOL},\
+                 \"extractionVersion\":{built},\"phase\":\"current\",\
+                 \"projectIdentity\":\"{identity}\",\"checksum\":\"{checksum}\"}}\n"
+            ),
+        )
+        .unwrap();
+        let _ = fs::remove_file(&slot1);
+        assert_eq!(
+            Store::extraction_status(&paths),
+            ExtractionStatus::Outdated { built }
+        );
+        (root, paths)
+    }
+
+    /// The gate's refusal of the project at `root`, the line a daemon that
+    /// does not start ends its log with.
+    fn startup_refusal(root: &Path) -> String {
+        match authorize_daemon_startup(root) {
+            Ok(_) => panic!("the gate admitted an outdated index"),
+            Err(refusal) => refusal.to_string(),
+        }
+    }
+
+    /// `sync` refuses an index that still carries the uninit tombstone, and
+    /// only `init` rebuilds it, so the gate's refusal of such an outdated
+    /// index names `init`, as a read command's refusal does.
+    #[test]
+    fn the_gate_names_init_for_an_outdated_index_beside_the_uninit_tombstone() {
+        let (root, paths) = outdated_project("tombstone");
+        fs::write(paths.tombstone(), b"uninitialized\n").unwrap();
+        let refusal = startup_refusal(&root);
+        assert!(
+            refusal.contains("run `codegraph init` to rebuild it"),
+            "{refusal}"
+        );
+        assert!(!refusal.contains("codegraph sync"), "{refusal}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Without the tombstone the refusal names the `sync` that upgrades the
+    /// index.
+    #[test]
+    fn the_gate_names_sync_for_an_outdated_index_without_the_tombstone() {
+        let (root, _paths) = outdated_project("no-tombstone");
+        let refusal = startup_refusal(&root);
+        assert!(
+            refusal.contains(
+                "run `codegraph sync` to rebuild the index with the running CodeGraph version"
+            ),
+            "{refusal}"
+        );
+        assert!(!refusal.contains("codegraph init"), "{refusal}");
+        fs::remove_dir_all(&root).unwrap();
     }
 }
 
@@ -2585,7 +2696,11 @@ fn paths_json(paths: &[PathBuf]) -> serde_json::Value {
     paths.iter().map(|path| path_json(path)).collect()
 }
 
-fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
+/// Print the status of the project at `path`, and return why `status
+/// --strict` fails it: nothing for a complete index. A parse error or a file
+/// the index could not read does not fail it, since one bad file should not
+/// fail a whole project.
+fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<Vec<String>> {
     let start = given_path(path.unwrap_or_else(|| PathBuf::from(".")))?;
     let project = resolve_project_path_optional(&start);
     // Fail closed on an unsafe/aliased/overlapping configured root: status must
@@ -2655,7 +2770,7 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
                 );
                 println!("\n{detail}");
             }
-            return Ok(());
+            return Ok(vec!["the index database has no state slots".to_string()]);
         }
         Err(error @ codegraph_store::StoreError::CurrentWithDatabaseSidecar { .. }) => {
             if json_output {
@@ -2694,7 +2809,7 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
                     if daemon_running { "running" } else { "stopped" }
                 );
             }
-            return Ok(());
+            return Ok(vec!["a SQLite sidecar blocks the index".to_string()]);
         }
         // Current beside the uninit tombstone (an `init` that published Current
         // but could not remove it) is unreadable until another `init`; report
@@ -2741,7 +2856,7 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
                     "\nRecovery: run `{recovery}` to rebuild the index; only `init` removes the uninit tombstone."
                 );
             }
-            return Ok(());
+            return Ok(vec!["the uninit tombstone blocks the index".to_string()]);
         }
         // A database a newer codegraph wrote (OD-19) is unreadable here, and
         // nothing may write it; report which versions disagree instead of
@@ -2804,7 +2919,7 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
                     );
                 }
             }
-            return Ok(());
+            return Ok(vec!["a newer CodeGraph wrote the index".to_string()]);
         }
         Err(error) => return Err(error.into()),
     };
@@ -2841,7 +2956,10 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
                 writer.map_or("rebuilding", IndexWriter::doing)
             );
         }
-        return Ok(());
+        return Ok(vec![format!(
+            "another process is {} the index",
+            writer.map_or("rebuilding", IndexWriter::doing)
+        )]);
     }
     let extraction_status = status_open
         .status
@@ -2966,7 +3084,10 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
                 }
             }
         }
-        return Ok(());
+        return Ok(vec![match &extraction_status {
+            ExtractionStatus::Missing => "no index has been built".to_string(),
+            status => format!("the index is {}", extraction_status_name(status)),
+        }]);
     }
 
     let store = store.expect("Current status retains its corroborated read store");
@@ -2974,24 +3095,54 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
     let nodes_by_kind = store.node_counts_by_kind()?;
     let files_by_language = store.file_counts_by_language()?;
     let last_indexed = latest_indexed_at(&store)?;
-    let built_with_version = store.get_project_metadata("indexed_with_version")?;
-    let built_with_extraction_version = store
-        .get_project_metadata(codegraph_store::EXTRACTION_VERSION_KEY)?
-        .and_then(|v| v.parse::<u64>().ok());
-    let reindex_recommended = last_indexed.is_some()
-        && built_with_extraction_version
-            .is_none_or(|v| v < codegraph_store::CURRENT_EXTRACTION_VERSION);
+    let build = IndexBuild::of(&store)?;
+    let reindex_recommended = build.reindex_recommended(last_indexed.is_some());
     let resolution_incomplete = store.is_resolution_incomplete()?;
     let pending = codegraph_watch::pending_project_changes(&project, &store)?;
     // Files whose content is current but whose symbols are missing: the content
     // hash behind "up to date" cannot see them (upstream #2336). So are files
     // the index could not read: nothing lists them pending while that lasts.
     let health = FilesMissingSymbols::of(&store)?;
+    // Beside each language's file count, how many of its files yielded
+    // symbols: a language can be listed in full with nothing in the graph.
+    // Files whose parse failed or that could not be read have warnings of
+    // their own and do not make a language one without symbols.
+    let coverage = LanguageCoverage::of(&store, &health)?;
+    // What `--strict` fails. A file the index has not stored yet has no row
+    // and so no zero to count, only a pending change, which is why pending
+    // changes fail it as much as a language without symbols does.
+    let mut incomplete = Vec::new();
+    if resolution_incomplete {
+        incomplete.push("a resolution pass was interrupted".to_string());
+    }
+    if !pending.is_empty() {
+        incomplete.push(format!(
+            "{} source change(s) are pending",
+            format_number(pending.total() as i64)
+        ));
+    }
+    if !health.needs_reindex.is_empty() {
+        incomplete.push(format!(
+            "{} file(s) are missing their symbols",
+            format_number(health.needs_reindex.len() as i64)
+        ));
+    }
+    if !coverage.unparsed_languages.is_empty() {
+        incomplete.push(format!(
+            "no symbols came from {}",
+            coverage
+                .unparsed_languages
+                .iter()
+                .map(|language| language.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
 
     if json_output {
         let mut index_obj = json!({
-            "builtWithVersion": built_with_version,
-            "builtWithExtractionVersion": built_with_extraction_version,
+            "builtWithVersion": build.version,
+            "builtWithExtractionVersion": build.extraction_version,
             "currentExtractionVersion": codegraph_store::CURRENT_EXTRACTION_VERSION,
             "reindexRecommended": reindex_recommended,
             "filesNeedingReindex": health.needs_reindex.len(),
@@ -3017,6 +3168,19 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
             "journalMode": journal_mode(&store)?,
             "nodesByKind": map_counts(nodes_by_kind.clone()),
             "languages": files_by_language.iter().filter(|(_, c)| *c > 0).map(|(l, _)| l).collect::<Vec<_>>(),
+            "filesByLanguage": map_counts(files_by_language.iter().filter(|(_, c)| *c > 0).cloned().collect()),
+            // Files that yielded a symbol, for the languages expected to.
+            "parsedFilesByLanguage": coverage
+                .parsed_files_by_language
+                .iter()
+                .map(|(language, parsed)| (language.as_str().to_string(), json!(parsed)))
+                .collect::<serde_json::Map<_, _>>(),
+            // Of those, the languages with files and no symbols at all.
+            "unparsedLanguages": coverage
+                .unparsed_languages
+                .iter()
+                .map(|language| language.as_str())
+                .collect::<Vec<_>>(),
             "pendingChanges": {
                 "added": pending.added.len(),
                 "modified": pending.modified.len(),
@@ -3042,7 +3206,7 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
             status["walSizeBytes"] = json!(wal_size);
         }
         print_json(&status)?;
-        return Ok(());
+        return Ok(incomplete);
     }
 
     println!("\nCodeGraph Status\n");
@@ -3066,7 +3230,11 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
     }
     println!("\nFiles by Language:");
     for (language, count) in files_by_language {
-        println!("  {language:15} {}", format_number(count));
+        let with_symbols = coverage
+            .parsed_short_of(&language, count)
+            .map(|parsed| format!("  ({} with symbols)", format_number(parsed)))
+            .unwrap_or_default();
+        println!("  {language:15} {}{with_symbols}", format_number(count));
     }
     if !pending.is_empty() {
         println!(
@@ -3086,9 +3254,11 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
         }
     }
     let missing_symbols = health.warnings();
-    if !missing_symbols.is_empty() {
+    let mut warnings = missing_symbols.clone();
+    warnings.extend(coverage.warnings());
+    if !warnings.is_empty() {
         println!();
-        for line in &missing_symbols {
+        for line in &warnings {
             println!("⚠ {line}");
         }
     }
@@ -3106,104 +3276,7 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
     } else {
         println!();
     }
-    Ok(())
-}
-
-/// Indexed files whose symbols are missing, grouped by what to do about them:
-/// those whose content is current (upstream #2336), and those the index could
-/// not read. Paths are sorted.
-struct FilesMissingSymbols {
-    needs_reindex: Vec<String>,
-    parse_errors: Vec<String>,
-    read_errors: Vec<String>,
-}
-
-impl FilesMissingSymbols {
-    fn of(store: &Store) -> Result<Self> {
-        let mut health = Self {
-            needs_reindex: Vec::new(),
-            parse_errors: Vec::new(),
-            read_errors: Vec::new(),
-        };
-        for file in store.files_without_nodes_or_with_errors()? {
-            match codegraph_extract::engine::missing_symbols(&file) {
-                Some(codegraph_extract::engine::MissingSymbols::NeedsReindex) => {
-                    health.needs_reindex.push(file.path);
-                }
-                Some(codegraph_extract::engine::MissingSymbols::ParseError) => {
-                    health.parse_errors.push(file.path);
-                }
-                Some(codegraph_extract::engine::MissingSymbols::ReadError) => {
-                    health.read_errors.push(file.path);
-                }
-                None => {}
-            }
-        }
-        Ok(health)
-    }
-
-    /// One line per non-empty group: what is wrong, what to do, and up to
-    /// three of the files. A hash-based `sync` does not revisit a row whose
-    /// content is current, so a wiped row needs `codegraph index`.
-    fn warnings(&self) -> Vec<String> {
-        let sample = |paths: &[String]| {
-            let mut text = paths
-                .iter()
-                .take(3)
-                .map(|path| escape_name(path))
-                .collect::<Vec<_>>()
-                .join(", ");
-            if paths.len() > 3 {
-                text.push_str(&format!(
-                    " (+{} more)",
-                    format_number(paths.len() as i64 - 3)
-                ));
-            }
-            text
-        };
-        let mut lines = Vec::new();
-        let reindex = self.needs_reindex.len();
-        if reindex > 0 {
-            lines.push(format!(
-                "{} {} symbols — run `codegraph index` to rebuild {}: {}",
-                format_number(reindex as i64),
-                if reindex == 1 {
-                    "file is missing its"
-                } else {
-                    "files are missing their"
-                },
-                if reindex == 1 { "it" } else { "them" },
-                sample(&self.needs_reindex)
-            ));
-        }
-        let unparsed = self.parse_errors.len();
-        if unparsed > 0 {
-            lines.push(format!(
-                "{} {} missing: {} — `codegraph files --json` shows the errors",
-                format_number(unparsed as i64),
-                if unparsed == 1 {
-                    "file could not be parsed, so its symbols are"
-                } else {
-                    "files could not be parsed, so their symbols are"
-                },
-                sample(&self.parse_errors)
-            ));
-        }
-        let unread = self.read_errors.len();
-        if unread > 0 {
-            lines.push(format!(
-                "{} {} missing: {} — `codegraph files --json` shows the errors",
-                format_number(unread as i64),
-                if unread == 1 {
-                    "file could not be read, so its symbols are"
-                } else {
-                    "files could not be read, so their symbols are"
-                },
-                sample(&self.read_errors)
-            ));
-        }
-        lines
-    }
+    Ok(incomplete)
 }
 
 fn print_wal_status(wal_size: u64, db_size: u64) {
@@ -10690,8 +10763,10 @@ fn resolve_required_project(path: Option<PathBuf>) -> Result<PathBuf> {
             project.display(),
             project.display()
         ),
+        // `sync` is the supported upgrade (docs/cli.md, Extraction-version
+        // upgrades): it rebuilds the index with this version.
         ExtractionStatus::Outdated { built } => bail!(
-            "CodeGraph index in {} is outdated (built with extraction version {built}); run `codegraph index --force {}` to rebuild it",
+            "CodeGraph index in {} is outdated (built with extraction version {built}); run `codegraph sync {}` to rebuild it with this version",
             project.display(),
             project.display()
         ),

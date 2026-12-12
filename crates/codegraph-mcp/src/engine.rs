@@ -23,6 +23,7 @@ use codegraph_graph::graph::{
     CALL_SITES_SHOWN, CallSiteDirection, CallSiteRow, GodotReach, GraphTraverser, ImpactBudget,
     call_site_lines, format_call_site_lines, group_definitions,
 };
+use codegraph_graph::index_health::{FilesMissingSymbols, IndexBuild, LanguageCoverage};
 use codegraph_graph::named_symbol_flow::{
     FlowStep, NamedSymbolFlow, NamedSymbolFlowOptions, flow_tokens, resolve_named_symbol_flow_in,
 };
@@ -223,6 +224,21 @@ pub struct CodeGraphEngine {
     note_paths: RefCell<Option<PathTable>>,
 }
 
+/// `refusal`, the read gate's answer for the index at `paths`, with the
+/// recovery that works there: beside the uninit tombstone, which `sync`
+/// refuses, an outdated index names `codegraph init`, as the CLI's read
+/// commands do ([`codegraph_store::refusal_beside_the_uninit_tombstone`]).
+/// Every other refusal stays the store's error.
+fn refusal_naming_its_recovery(
+    paths: &codegraph_core::IndexPaths,
+    refusal: codegraph_store::StoreError,
+) -> anyhow::Error {
+    match codegraph_store::refusal_beside_the_uninit_tombstone(paths, &refusal) {
+        Some(message) => anyhow::anyhow!(message),
+        None => refusal.into(),
+    }
+}
+
 impl CodeGraphEngine {
     const READ_LEASE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -255,7 +271,8 @@ impl CodeGraphEngine {
         let paths = Self::index_paths(project_root)?;
         let config = Config::load_for_paths(None, &paths)?;
         let deprioritize = Arc::new(DeprioritizeMatcher::load_for_paths(&paths, &config));
-        let store = Store::open_for_read(&paths, Instant::now() + lease_timeout, || false)?;
+        let store = Store::open_for_read(&paths, Instant::now() + lease_timeout, || false)
+            .map_err(|refusal| refusal_naming_its_recovery(&paths, refusal))?;
         Ok(Self {
             store,
             project_root: project_root.to_path_buf(),
@@ -3947,9 +3964,13 @@ impl CodeGraphEngine {
 
     // === codegraph_status ================================================
 
-    /// `handleStatus` (`tools.ts:2863-2948`). Renders counts + nodes-by-kind +
-    /// languages. Pending-sync (watcher) + worktree-mismatch sections are
-    /// daemon-only (see KNOWN_DIFFS.md), so a static index omits them.
+    /// `handleStatus` (`tools.ts:2863-2948`). Renders counts, the versions
+    /// that built the index and run now, nodes-by-kind and languages (with the
+    /// languages that yielded no symbols, [`LanguageCoverage`]), then the
+    /// pending changes and the files whose symbols are
+    /// missing (the CLI's warnings, [`FilesMissingSymbols`]) when there are
+    /// any. The worktree-mismatch section is daemon-only (see KNOWN_DIFFS.md),
+    /// so a static index omits it.
     fn handle_status(&self, _args: &Value) -> anyhow::Result<ToolResult> {
         let counts = self.store.counts()?;
         let pending = codegraph_watch::pending_project_changes(&self.project_root, &self.store)?;
@@ -3965,6 +3986,27 @@ impl CodeGraphEngine {
             db_size as f64 / 1024.0 / 1024.0
         ));
         lines.push("**Backend:** node:sqlite (Node built-in) — full WAL + FTS5".to_string());
+        // Upstream's three version lines, in its place (`tools.ts:8763-8767`).
+        // The read gate admits only a current index, whose extraction version
+        // is the running one, so the third line reads `no` in practice; the
+        // judgment is still the CLI's (`reindexRecommended`). Upstream's
+        // one-time stale-index warning has no counterpart: an older index is
+        // upgraded before it is read, or refused (KNOWN_DIFFS.md).
+        let build = IndexBuild::of(&self.store)?;
+        lines.push(format!("**Index built with:** {}", build.describe()));
+        lines.push(format!(
+            "**Running CodeGraph:** v{} (extraction {})",
+            env!("CARGO_PKG_VERSION"),
+            codegraph_store::CURRENT_EXTRACTION_VERSION
+        ));
+        lines.push(format!(
+            "**Re-index recommended:** {}",
+            if build.reindex_recommended(counts.file_count > 0) {
+                "yes — the user can run `codegraph index`"
+            } else {
+                "no"
+            }
+        ));
         lines.push("**Journal mode:** wal (concurrent reads safe)".to_string());
         match codegraph_watch::watch_health(&self.project_root) {
             Some(codegraph_watch::WatchHealth::Healthy) => {
@@ -3988,12 +4030,37 @@ impl CodeGraphEngine {
             }
         }
         let by_lang = self.store.file_counts_by_language()?;
+        // Beside a language's file count, how many of its files yielded
+        // symbols when that is not all of them (upstream #3096), and the
+        // languages none of whose files did, judged as `codegraph status`
+        // judges them: files whose parse failed or that could not be read
+        // have warnings of their own and are left out.
+        let missing = FilesMissingSymbols::of(&self.store)?;
+        let coverage = LanguageCoverage::of(&self.store, &missing)?;
         if !by_lang.is_empty() {
             lines.push(String::new());
             lines.push("### Languages:".to_string());
             for (lang, count) in by_lang {
-                lines.push(format!("- {lang}: {count}"));
+                match coverage.parsed_short_of(&lang, count) {
+                    Some(parsed) => {
+                        lines.push(format!("- {lang}: {count} ({parsed} with symbols)"))
+                    }
+                    None => lines.push(format!("- {lang}: {count}")),
+                }
             }
+        }
+        if !coverage.unparsed_languages.is_empty() {
+            lines.push(String::new());
+            lines.push(format!(
+                "**No symbols from:** {} — those files are indexed, but nothing in them can be \
+                 searched or traced; Read them directly.",
+                coverage
+                    .unparsed_languages
+                    .iter()
+                    .map(|language| language.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
         }
         if !pending.is_empty() {
             lines.push(String::new());
@@ -4012,6 +4079,15 @@ impl CodeGraphEngine {
                     lines.push(format!("- {label}: {}", escape_name(path)));
                 }
             }
+        }
+        // The files whose symbols are missing, with the CLI's warnings: the
+        // content hash behind the pending list cannot see a wiped row or a
+        // parse that collapsed, and nothing lists a file the index could not
+        // read as pending while that lasts. Absent on a healthy index.
+        let missing_symbols = missing.warnings();
+        if !missing_symbols.is_empty() {
+            lines.push(String::new());
+            lines.extend(missing_symbols.iter().map(|line| format!("⚠ {line}")));
         }
         // #1187: only appended when the interrupted-resolution marker is set, so a
         // healthy status is byte-identical to a pre-#1187 build. Tells the agent

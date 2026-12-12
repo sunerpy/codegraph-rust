@@ -733,32 +733,239 @@ fn node_file_mode_matches_golden() {
 fn status_matches_golden() {
     // Status text differs only in `Database size` MB (the upstream checkpointed its
     // WAL; our copy carries a slightly larger on-disk file). Compare every line
-    // EXCEPT the size line, which is a documented text-formatting diff.
+    // EXCEPT the size line, which is a documented text-formatting diff. The two
+    // version lines compare with their values made placeholders, and those values
+    // are checked against the running crate and extraction version instead.
     let project = setup_mini_project();
     let (req, golden_resp) = load_golden("codegraph_status");
     let resp = roundtrip(project.path(), req);
+    let golden_text = golden_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    let actual_text = resp["result"]["content"][0]["text"].as_str().unwrap();
     let strip_size = |t: &str| -> Vec<String> {
         t.lines()
             .filter(|l| !l.starts_with("**Database size:**"))
-            .map(str::to_string)
+            .map(parity::normalize_status_versions)
             .collect()
     };
-    let g = strip_size(
-        golden_resp["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap(),
-    );
-    let a = strip_size(resp["result"]["content"][0]["text"].as_str().unwrap());
+    let g = strip_size(golden_text);
+    let a = strip_size(actual_text);
     assert_eq!(
         g, a,
         "status text (excluding DB size) must match the golden"
     );
+    parity::assert_status_versions(golden_text, actual_text, "codegraph_status.json");
     assert!(
         resp["result"]["content"][0]["text"]
             .as_str()
             .unwrap()
             .contains("**Database size:**"),
         "status still renders a Database size line"
+    );
+}
+
+/// Change the mini project's database through the store, holding the index
+/// lease the way a writer does, and fold the write back into the database so
+/// no `-wal`/`-shm` stays beside it.
+fn write_store(project: &Path, write: impl FnOnce(&codegraph_store::Store)) {
+    let paths = codegraph_core::IndexPaths::resolve(project, None).unwrap();
+    let _lease = codegraph_store::IndexLease::acquire_exclusive_existing(
+        &paths,
+        std::time::Instant::now() + std::time::Duration::from_secs(10),
+        || false,
+    )
+    .expect("hold the index lease");
+    let store = codegraph_store::Store::open(&paths.current_db()).expect("open the database");
+    write(&store);
+    store.restore_default_pragmas().expect("checkpoint");
+}
+
+/// The mini project's `project_metadata` value for `key`, read the way a
+/// reader opens the index.
+fn stored_metadata(project: &Path, key: &str) -> Option<String> {
+    let paths = codegraph_core::IndexPaths::resolve(project, None).unwrap();
+    let store = codegraph_store::Store::open_for_read(
+        &paths,
+        std::time::Instant::now() + std::time::Duration::from_secs(10),
+        || false,
+    )
+    .expect("open the index for a read");
+    store.get_project_metadata(key).expect("read metadata")
+}
+
+fn status_text(project: &Path) -> String {
+    let (req, _) = load_golden("codegraph_status");
+    let resp = roundtrip(project, req);
+    assert_ne!(resp["result"]["isError"], json!(true), "{resp}");
+    resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("status text")
+        .to_string()
+}
+
+/// The status lines from `**Backend:**` on, up to and including
+/// `**Journal mode:**`.
+fn backend_to_journal(text: &str) -> Vec<String> {
+    text.lines()
+        .skip_while(|line| !line.starts_with("**Backend:**"))
+        .skip(1)
+        .take_while(|line| !line.starts_with("**Journal mode:**"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// A file the index could not read is stored as indexing records one: the
+/// size no file has, no nodes, and the one `read failed: <kind>` error. The
+/// row is written through the store, so no platform's permissions are needed.
+#[test]
+fn status_counts_a_file_the_index_could_not_read() {
+    let project = setup_mini_project();
+    write_store(project.path(), |store| {
+        let unread =
+            codegraph_extract::engine::read_failure_result(std::io::ErrorKind::PermissionDenied);
+        store
+            .upsert_file(&codegraph_core::types::FileRecord {
+                path: "src/locked.ts".to_string(),
+                content_hash: String::new(),
+                language: codegraph_core::types::Language::TypeScript,
+                size: codegraph_core::source_file::UNREADABLE_SIZE,
+                modified_at: codegraph_core::source_file::UNREADABLE_MODIFIED_AT,
+                indexed_at: 1,
+                node_count: 0,
+                errors: unread.errors,
+                generated: false,
+            })
+            .expect("store the unreadable file's row");
+    });
+
+    let text = status_text(project.path());
+    assert!(
+        text.lines().any(|line| line
+            .contains("1 file could not be read, so its symbols are missing: src/locked.ts")),
+        "{text}"
+    );
+}
+
+/// The Lua rows [`status_names_no_language_whose_only_file_it_could_not_read`]
+/// and [`status_names_a_language_whose_readable_file_yielded_no_symbol`] store:
+/// one the index could not read, and, with `with_an_empty_one`, one it read
+/// that yielded only its file node.
+fn store_lua_rows(store: &codegraph_store::Store, with_an_empty_one: bool) {
+    let unread =
+        codegraph_extract::engine::read_failure_result(std::io::ErrorKind::PermissionDenied);
+    let locked = codegraph_core::types::FileRecord {
+        path: "tools/locked.lua".to_string(),
+        content_hash: String::new(),
+        language: codegraph_core::types::Language::Lua,
+        size: codegraph_core::source_file::UNREADABLE_SIZE,
+        modified_at: codegraph_core::source_file::UNREADABLE_MODIFIED_AT,
+        indexed_at: 1,
+        node_count: 0,
+        errors: unread.errors,
+        generated: false,
+    };
+    store
+        .upsert_file(&locked)
+        .expect("store the unreadable file's row");
+    if with_an_empty_one {
+        store
+            .upsert_file(&codegraph_core::types::FileRecord {
+                path: "tools/x.lua".to_string(),
+                content_hash: "0".repeat(64),
+                size: 38,
+                modified_at: 1,
+                node_count: 1,
+                errors: Vec::new(),
+                ..locked
+            })
+            .expect("store the empty file's row");
+    }
+}
+
+/// A language whose only file the index could not read is not one that yielded
+/// no symbols; its row still counts the file.
+#[test]
+fn status_names_no_language_whose_only_file_it_could_not_read() {
+    let project = setup_mini_project();
+    write_store(project.path(), |store| store_lua_rows(store, false));
+
+    let text = status_text(project.path());
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines.contains(&"- lua: 1 (0 with symbols)"), "{text}");
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.starts_with("**No symbols from:**")),
+        "{text}"
+    );
+    assert!(
+        text.contains("1 file could not be read, so its symbols are missing: tools/locked.lua"),
+        "{text}"
+    );
+}
+
+/// A file of the same language the index read, and which yielded no symbol,
+/// still names the language.
+#[test]
+fn status_names_a_language_whose_readable_file_yielded_no_symbol() {
+    let project = setup_mini_project();
+    write_store(project.path(), |store| store_lua_rows(store, true));
+
+    let text = status_text(project.path());
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines.contains(&"- lua: 2 (0 with symbols)"), "{text}");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("**No symbols from:** lua —")),
+        "{text}"
+    );
+}
+
+/// Between the backend and the journal mode, status names the CodeGraph and
+/// extraction version that built the index, the ones running, and whether a
+/// re-index is recommended: upstream `handleStatus`'s three lines.
+#[test]
+fn status_names_the_version_that_built_the_index_and_the_one_running() {
+    let project = setup_mini_project();
+    let built_with = stored_metadata(project.path(), "indexed_with_version")
+        .expect("the mini index records the version that built it");
+    let ev = codegraph_store::CURRENT_EXTRACTION_VERSION;
+
+    let text = status_text(project.path());
+    assert_eq!(
+        backend_to_journal(&text),
+        [
+            format!("**Index built with:** CodeGraph v{built_with} (extraction {ev})"),
+            format!(
+                "**Running CodeGraph:** v{} (extraction {ev})",
+                env!("CARGO_PKG_VERSION")
+            ),
+            "**Re-index recommended:** no".to_string(),
+        ],
+        "{text}"
+    );
+}
+
+#[test]
+fn status_names_an_index_whose_builder_did_not_record_its_version() {
+    let project = setup_mini_project();
+    write_store(project.path(), |store| {
+        store
+            .delete_project_metadata("indexed_with_version")
+            .expect("drop the recorded version");
+    });
+    let ev = codegraph_store::CURRENT_EXTRACTION_VERSION;
+
+    let text = status_text(project.path());
+    assert_eq!(
+        backend_to_journal(&text).first().map(String::as_str),
+        Some(
+            format!("**Index built with:** an earlier CodeGraph version (extraction {ev})")
+                .as_str()
+        ),
+        "{text}"
     );
 }
 

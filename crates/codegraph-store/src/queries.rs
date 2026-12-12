@@ -96,6 +96,15 @@ mod wal_valve_threshold_tests {
     }
 }
 
+/// The files of one language: how many there are, and how many yielded a
+/// symbol ([`Store::parsed_file_counts`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParsedFileCount {
+    pub language: Language,
+    pub files: i64,
+    pub parsed: i64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StoreCounts {
     pub node_count: i64,
@@ -3170,6 +3179,35 @@ impl Store {
             .prepare("SELECT language, COUNT(*) as count FROM files GROUP BY language")?;
         let rows = stmt.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        rows.collect()
+    }
+
+    /// For each language, in language order, how many files it has and how
+    /// many yielded a symbol: a node other than the file's own (upstream
+    /// `getParsedFileCounts`, #3096). A stored node count above one settles a
+    /// row, so `nodes` is probed only for the rest, such as a file whose one
+    /// symbol a framework pass added. Only `status` runs it.
+    pub fn parsed_file_counts(&self) -> rusqlite::Result<Vec<ParsedFileCount>> {
+        let mut stmt = self.conn.prepare(
+            r#"SELECT f.language, COUNT(*),
+                SUM(CASE
+                    WHEN f.node_count > 1 THEN 1
+                    WHEN EXISTS (
+                        SELECT 1 FROM nodes n WHERE n.file_path = f.path AND n.kind <> 'file'
+                    ) THEN 1
+                    ELSE 0
+                END)
+            FROM files f
+            GROUP BY f.language
+            ORDER BY f.language"#,
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(ParsedFileCount {
+                language: parse_language(row.get::<_, String>(0)?)?,
+                files: row.get(1)?,
+                parsed: row.get(2)?,
+            })
         })?;
         rows.collect()
     }
@@ -7453,6 +7491,58 @@ mod tests {
         assert_eq!(store.file_by_path("src/a.rs").unwrap(), None);
         assert_eq!(store.node_count_by_file_path("src/a.rs").unwrap(), 0);
         assert_eq!(store.all_files().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn parsed_file_counts_count_the_files_that_yielded_a_symbol() {
+        let mut store = store("parsed-file-counts");
+        let mut with_symbols = file("src/a.ts");
+        with_symbols.language = Language::TypeScript;
+        with_symbols.node_count = 2;
+        // One stored node: the file's own, unless a later pass added one.
+        let mut file_node_only = file("src/b.ts");
+        file_node_only.language = Language::TypeScript;
+        file_node_only.node_count = 1;
+        let mut framework_symbol = file("src/c.ts");
+        framework_symbol.language = Language::TypeScript;
+        framework_symbol.node_count = 1;
+        let mut lua = file("tools/x.lua");
+        lua.language = Language::Lua;
+        lua.node_count = 1;
+        // Over the size limit: stored without being read.
+        let mut huge = file("src/huge.ts");
+        huge.language = Language::TypeScript;
+        huge.node_count = 0;
+        for record in [
+            &with_symbols,
+            &file_node_only,
+            &framework_symbol,
+            &lua,
+            &huge,
+        ] {
+            store.upsert_file(record).unwrap();
+        }
+        let mut file_node = node("file:src/b.ts", "b.ts", "src/b.ts");
+        file_node.kind = NodeKind::File;
+        store
+            .upsert_nodes(&[file_node, node("function:c", "c", "src/c.ts")])
+            .unwrap();
+
+        assert_eq!(
+            store.parsed_file_counts().unwrap(),
+            [
+                ParsedFileCount {
+                    language: Language::Lua,
+                    files: 1,
+                    parsed: 0,
+                },
+                ParsedFileCount {
+                    language: Language::TypeScript,
+                    files: 4,
+                    parsed: 2,
+                },
+            ]
+        );
     }
 
     #[test]

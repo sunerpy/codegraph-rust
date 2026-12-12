@@ -970,7 +970,7 @@ fn building_state_recovery_reports_exact_per_state_query_diagnostics() {
                 "CodeGraph index removal was interrupted in {project_display}; run `codegraph init {project_display}` to rebuild it"
             ),
             "outdated" => format!(
-                "CodeGraph index in {project_display} is outdated (built with extraction version {}); run `codegraph index --force {project_display}` to rebuild it",
+                "CodeGraph index in {project_display} is outdated (built with extraction version {}); run `codegraph sync {project_display}` to rebuild it with this version",
                 CURRENT_EXTRACTION_VERSION - 1
             ),
             "future" => format!(
