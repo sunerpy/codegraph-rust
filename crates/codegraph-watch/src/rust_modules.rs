@@ -160,7 +160,14 @@
 //! `src/sync/mod.rs`), a Cargo target's root's own directory whatever the
 //! file is named (`src/` for `src/lib.rs`, `lib/` for `[lib] path =
 //! "lib/root.rs"`, `tools/` for `[[bin]] path = "tools/x.rs"`). A `lib.rs`
-//! or a `main.rs` that is no target's root is a module of that name.
+//! or a `main.rs` that is no target's root is a module of that name. The
+//! root of a test, a bench, an example, a build script or a binary the
+//! manifest doesn't place (`tests/it.rs`, `src/bin/tool.rs`, `build.rs`)
+//! has inside it only the files below the directory of its name
+//! (`tests/it/`), whose paths alone reach it, by `super`: no other file's
+//! path names it as its crate. A path through such a root walks into the
+//! modules its `mod` lines declare, in its own directory, and those below
+//! the directory of its name.
 //!
 //! A name a `use` renames (`use crate::util::take as consume`), or a local
 //! that holds an item by its path (`let f = crate::util::take;`), waits on
@@ -342,18 +349,38 @@ fn read_text(project_root: &Path, path: &str, max_file_size: u64) -> Option<Sour
 /// its own directory, as the resolver's module tree places them, whatever
 /// the file is named: `lib/` for `[lib] path = "lib/root.rs"`, `tools/` for
 /// `[[bin]] path = "tools/x.rs"`, as `src/` for `src/lib.rs`.
+///
+/// A root of a test, a bench, an example, a build script or a binary the
+/// manifest doesn't place (`tests/it.rs`, `src/bin/tool.rs`, `build.rs`) is
+/// narrow: no other file's path names it as its crate (theirs is their
+/// own, or none), and only a path from below the directory of its name
+/// (`tests/it/`) climbs up to it by `super`, so only those are inside it;
+/// and as the root of a target other than the library, its modules are
+/// those its `mod` lines declare, which alone a path through it walks
+/// into.
 #[derive(Debug, Default)]
-struct Roots(BTreeSet<String>);
+struct Roots {
+    all: BTreeSet<String>,
+    narrow: BTreeSet<String>,
+}
 
 impl Roots {
     fn of(graph: &RustCrateGraph, files: &[String]) -> Self {
-        Self(
-            files
-                .iter()
-                .filter(|file| graph.is_target_root(file))
-                .cloned()
-                .collect(),
-        )
+        let mut roots = Self::default();
+        for file in files {
+            if !graph.is_target_root(file) {
+                continue;
+            }
+            let base = file.rsplit('/').next().unwrap_or(file);
+            if !matches!(base, "lib.rs" | "main.rs")
+                && graph.is_other_root(file)
+                && !graph.crate_roots_of(file).contains(file)
+            {
+                roots.narrow.insert(file.clone());
+            }
+            roots.all.insert(file.clone());
+        }
+        roots
     }
 
     /// The directory the modules a Rust file declares live in, as the
@@ -363,10 +390,21 @@ impl Roots {
     /// `lib/root.rs`).
     fn module_dir(&self, path: &str) -> String {
         let (dir, base) = path.rsplit_once('/').unwrap_or(("", path));
-        if base == "mod.rs" || self.0.contains(path) {
+        if base == "mod.rs" || self.all.contains(path) {
             dir.to_string()
         } else {
             path.strip_suffix(".rs").unwrap_or(path).to_string()
+        }
+    }
+
+    /// The directory the files inside a Rust file's module are below: its
+    /// module directory ([`Self::module_dir`]), but for a narrow root the
+    /// directory of its name (`tests/it` for `tests/it.rs`).
+    fn inside_dir(&self, path: &str) -> String {
+        if self.narrow.contains(path) {
+            path.strip_suffix(".rs").unwrap_or(path).to_string()
+        } else {
+            self.module_dir(path)
         }
     }
 }
@@ -394,7 +432,7 @@ fn module_name(path: &str) -> Option<&str> {
 /// it: a glob written in `inner` over `outer`'s module sees what `outer`
 /// keeps private, as the resolver's lookup does.
 fn is_within(inner: &str, outer: &str, roots: &Roots) -> bool {
-    let dir = roots.module_dir(outer);
+    let dir = roots.inside_dir(outer);
     inner == outer || dir.is_empty() || inner.starts_with(&format!("{dir}/"))
 }
 
@@ -483,6 +521,16 @@ impl Target {
     /// module.
     fn tree_dir(&self, roots: &Roots) -> String {
         module_block_dir(&self.file, &self.block, roots)
+    }
+}
+
+/// The directory the files inside the module at `block` of the file `path`
+/// (its top level for an empty `block`) are below ([`Roots::inside_dir`]).
+fn held_dir(path: &str, block: &str, roots: &Roots) -> String {
+    if block.is_empty() {
+        roots.inside_dir(path)
+    } else {
+        module_block_dir(path, block, roots)
     }
 }
 
@@ -1059,7 +1107,7 @@ impl Rows {
     /// and every Rust file below its directory.
     fn held_files(&self, module: &Target) -> Vec<String> {
         let mut files = vec![module.file.clone()];
-        for file in self.below(&module.tree_dir(&self.roots)) {
+        for file in self.below(&held_dir(&module.file, &module.block, &self.roots)) {
             if file != module.file && module.holds(&file, &self.roots) {
                 files.push(file);
             }
@@ -1314,6 +1362,41 @@ impl Rows {
             })
     }
 
+    /// The Rust files below the module `target` that a path through it may
+    /// walk into: those below the directory its modules live in; for a
+    /// narrow root ([`Roots`]), whose modules are those its `mod` lines
+    /// declare, the files of those modules and those below the directory of
+    /// its name.
+    fn tree_files(&self, target: &Target) -> Vec<String> {
+        if !target.block.is_empty() || !self.roots.narrow.contains(&target.file) {
+            return self.below(&target.tree_dir(&self.roots));
+        }
+        let dir = self.roots.module_dir(&target.file);
+        let mut names: BTreeSet<&str> = BTreeSet::new();
+        for row in self.of(&target.file) {
+            names.extend(row.mods.iter().map(String::as_str));
+            names.extend(
+                row.blocks
+                    .iter()
+                    .map(|block| block.split('/').next().unwrap_or(block)),
+            );
+        }
+        let mut files: BTreeSet<String> = self
+            .below(&self.roots.inside_dir(&target.file))
+            .into_iter()
+            .collect();
+        for name in names {
+            let at = join(&dir, name);
+            for file in [format!("{at}.rs"), join(&at, "mod.rs")] {
+                if self.files.binary_search(&file).is_ok() {
+                    files.insert(file);
+                }
+            }
+            files.extend(self.below(&at));
+        }
+        files.into_iter().collect()
+    }
+
     /// The Rust files below the directory `dir`, at any depth.
     fn below(&self, dir: &str) -> Vec<String> {
         let prefix = if dir.is_empty() {
@@ -1443,8 +1526,8 @@ impl Rows {
                 match seen_by {
                     Some(seen_by) => {
                         for target in targets {
-                            for next in std::iter::once(target.file.clone())
-                                .chain(self.below(&target.tree_dir(&self.roots)))
+                            for next in
+                                std::iter::once(target.file.clone()).chain(self.tree_files(&target))
                             {
                                 at.push((next, seen_by.clone()));
                             }
@@ -1453,7 +1536,7 @@ impl Rows {
                     None if !targets.is_empty() => {
                         let mut next = Vec::new();
                         for target in targets {
-                            next.extend(self.below(&target.tree_dir(&self.roots)));
+                            next.extend(self.tree_files(&target));
                             next.push(target.file);
                         }
                         inside.push((file.clone(), block, next, readers.clone()));
@@ -1497,7 +1580,7 @@ impl Rows {
         out: &mut BTreeSet<String>,
     ) {
         let mut files = vec![target.file.clone()];
-        files.extend(self.below(&target.tree_dir(&self.roots)));
+        files.extend(self.tree_files(target));
         self.path_names(files, readers, project_root, out);
     }
 
@@ -1600,7 +1683,7 @@ impl Rows {
             }
         }
         let below: Vec<String> = self
-            .below(&target.tree_dir(&self.roots))
+            .tree_files(target)
             .into_iter()
             .filter(|below| *below != target.file)
             .collect();
@@ -2095,12 +2178,12 @@ fn seeds(
                 if readable {
                     scoped.push((module, reached));
                 } else {
-                    whole.insert(module_block_dir(path, block, &rows.roots));
+                    whole.insert(held_dir(path, block, &rows.roots));
                 }
             } else {
                 names.extend(reached);
                 if !readable {
-                    whole.insert(module_block_dir(path, block, &rows.roots));
+                    whole.insert(held_dir(path, block, &rows.roots));
                 }
             }
             // A `pub` glob (of any reach) passes those modules on to a path
@@ -2548,7 +2631,7 @@ pub(crate) fn rust_module_refresh(
                 }
             }
             let below: Vec<String> = rows
-                .below(&rows.roots.module_dir(file))
+                .below(&rows.roots.inside_dir(file))
                 .into_iter()
                 .filter(|below| below != file)
                 .collect();
@@ -2750,10 +2833,10 @@ mod tests {
     /// in the directory of its name.
     #[test]
     fn a_target_root_holds_its_own_directory_whatever_its_name() {
-        let roots = Roots(BTreeSet::from([
-            "lib/root.rs".to_string(),
-            "tools/x.rs".to_string(),
-        ]));
+        let roots = Roots {
+            all: BTreeSet::from(["lib/root.rs".to_string(), "tools/x.rs".to_string()]),
+            narrow: BTreeSet::new(),
+        };
         assert_eq!(roots.module_dir("lib/root.rs"), "lib");
         assert_eq!(roots.module_dir("tools/x.rs"), "tools");
         assert!(is_within("lib/t.rs", "lib/root.rs", &roots));
@@ -2769,6 +2852,23 @@ mod tests {
         ));
         assert_eq!(roots.module_dir("src/a/lib.rs"), "src/a/lib");
         assert!(!is_within("src/a/b.rs", "src/a/lib.rs", &roots));
+    }
+
+    /// A test's root (a narrow one) places its modules in its own
+    /// directory but has inside it only the files below the directory of
+    /// its name.
+    #[test]
+    fn a_narrow_root_holds_the_directory_of_its_name() {
+        let roots = Roots {
+            all: BTreeSet::from(["tests/it.rs".to_string()]),
+            narrow: BTreeSet::from(["tests/it.rs".to_string()]),
+        };
+        assert_eq!(roots.module_dir("tests/it.rs"), "tests");
+        assert_eq!(roots.inside_dir("tests/it.rs"), "tests/it");
+        assert!(is_within("tests/it/y.rs", "tests/it.rs", &roots));
+        assert!(!is_within("tests/other.rs", "tests/it.rs", &roots));
+        assert_eq!(held_dir("tests/it.rs", "", &roots), "tests/it");
+        assert_eq!(held_dir("tests/it.rs", "m", &roots), "tests/m");
     }
 
     /// A change of `mod` lines or of the braces alone takes no other row to

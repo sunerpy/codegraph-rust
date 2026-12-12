@@ -1349,7 +1349,11 @@ inside it, the Rust files below the directory the resolver places its modules in
 name for a file's own module (`src/sync/` for `src/sync.rs` and `src/sync/mod.rs`) and a Cargo target's
 root's own directory whatever the file is named (`src/` for `src/lib.rs`, `lib/` for `[lib] path =
 "lib/root.rs"`, `tools/` for `[[bin]] path = "tools/x.rs"`), while a `lib.rs` or a `main.rs` that is
-no target's root is a module of that name; wherever these rules read what a
+no target's root is a module of that name, and the root of a test, a bench, an example, a build script
+or a binary the manifest doesn't place (`tests/it.rs`, `src/bin/tool.rs`, `build.rs`) has inside it
+only the files below the directory of its name, whose paths alone reach it (by `super`; no other file's
+path names it as its crate), and a path through it walks into the modules its `mod` lines declare and
+those files; wherever these rules read what a
 module passes on, or what it and the files below it hold, they read what a path through the module
 finds there, as the resolver reads it for the paths the rule moves (written in the module of a `use`
 or glob with no `pub` that came or went, unless an import with a `pub` written there reads it and
