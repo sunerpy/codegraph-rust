@@ -2010,7 +2010,9 @@ how a path is compared are in [`mcp.md`](../mcp.md#sensitive-folders).
   version built, the session's own project is upgraded before it is served (by
   its daemon, or by the catch-up of a session without one), and any other
   refusal names `codegraph sync` (`state_rejected_recovery`,
-  `crates/codegraph-store/src/connection.rs`). `codegraph_status` gives colby's
+  `crates/codegraph-store/src/connection.rs`), or `codegraph init` while the
+  index still carries the uninit tombstone, which `sync` refuses
+  (`CodeGraphEngine::open_within`, `crates/codegraph-mcp/src/engine.rs`). `codegraph_status` gives colby's
   three version lines, and `Re-index recommended` reads `no` for every index it
   answers from ([MCP reference](../mcp.md#tool-usage-notes)).
 

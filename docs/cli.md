@@ -2637,6 +2637,11 @@ Error: CodeGraph index in /path/to/project is outdated (built with extraction ve
 An MCP tool call refused for an outdated index, as when a session without a
 daemon names such a project in `projectPath`, ends its answer with
 ``run `codegraph sync` to rebuild the index with the running CodeGraph version``.
+An outdated index that still carries the uninit tombstone is not a `sync`
+upgrade, since `sync` refuses an index beside the tombstone: the read command
+says the index ``still carries an uninit tombstone; run `codegraph init <path>`
+to rebuild it``, and the MCP answer ends with
+``still carries an uninit tombstone; run `codegraph init` to rebuild it``.
 An MCP session upgrades a complete older index
 as well:
 in the default daemon mode the project's daemon rebuilds it the same way before it

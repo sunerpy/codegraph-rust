@@ -224,6 +224,35 @@ pub struct CodeGraphEngine {
     note_paths: RefCell<Option<PathTable>>,
 }
 
+/// `refusal`, the read gate's answer for the index at `paths`, with the
+/// recovery that works. `sync` refuses an index that still carries the uninit
+/// tombstone and only `init` rebuilds it, so an outdated one beside it names
+/// `codegraph init`, as the CLI's read commands do; every other refusal names
+/// what the store's message names. The tombstone is looked for in the index
+/// root `paths` resolved, as the read gate looks for it beside a current
+/// index; when its presence cannot be told, `init` is named, since it
+/// recovers either way.
+fn refusal_naming_its_recovery(
+    paths: &codegraph_core::IndexPaths,
+    refusal: codegraph_store::StoreError,
+) -> anyhow::Error {
+    match refusal {
+        codegraph_store::StoreError::StateRejected {
+            status: status @ codegraph_store::ExtractionStatus::Outdated { .. },
+        } if !matches!(
+            fs::symlink_metadata(paths.tombstone()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        ) =>
+        {
+            anyhow::anyhow!(
+                "state-gated Store open rejected index state {status} and still carries an uninit \
+                 tombstone; run `codegraph init` to rebuild it"
+            )
+        }
+        refusal => refusal.into(),
+    }
+}
+
 impl CodeGraphEngine {
     const READ_LEASE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -256,7 +285,8 @@ impl CodeGraphEngine {
         let paths = Self::index_paths(project_root)?;
         let config = Config::load_for_paths(None, &paths)?;
         let deprioritize = Arc::new(DeprioritizeMatcher::load_for_paths(&paths, &config));
-        let store = Store::open_for_read(&paths, Instant::now() + lease_timeout, || false)?;
+        let store = Store::open_for_read(&paths, Instant::now() + lease_timeout, || false)
+            .map_err(|refusal| refusal_naming_its_recovery(&paths, refusal))?;
         Ok(Self {
             store,
             project_root: project_root.to_path_buf(),
