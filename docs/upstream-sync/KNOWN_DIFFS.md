@@ -641,6 +641,36 @@ differ:
 - CLI only. colby's other entry point is its JavaScript library API
   (`CodeGraph.buildContext`); neither side has an MCP context tool.
 
+## `codegraph implementations` (Tier-2 content differences)
+
+`codegraph implementations <symbol>` follows colby's command (`08b187aa`,
+`src/bin/codegraph.ts` @ `461a5d87`): the same lookup, `--file` and `--depth`
+rules, the same hierarchy walk and bounds, and colby's JSON fields. The
+differences:
+
+- **The `[test]` reading reads only a file the index still holds.** colby
+  reads the current file on disk, at any size and wherever a link takes it.
+  The port reads a file only when it lies inside the project through its
+  links, has the size and modification time it was indexed with, and is at
+  most 256 KiB; any other file is judged by its path and qualified name, so a
+  mock in a `#[cfg(test)]` module of a file edited since the last sync is not
+  marked until `codegraph sync` runs.
+- **An unknown name is answered as `callers` answers it**: exit status 1 and
+  ``Error: Symbol "X" not found. Run `codegraph search X` to search for fuzzy
+  matches.`` on stderr. colby prints `Symbol "X" not found` with up to three
+  suggestions on stdout and exits 0.
+- **A name that is not a type keeps `--json` output JSON**: an answer with no
+  definitions whose `note` is the sentence colby prints as text.
+- The text answer writes ` - ` where colby writes ` — `, pads the kind to 12
+  columns where colby pads it to 10, and starts the line for an unmatched
+  `--file` with `Note:`, as `impact` does, where colby starts it with a warning
+  glyph; it prints the not-a-type sentence without colby's info glyph. JSON
+  carries `file` and `note` as `null` when they are not set, where colby leaves
+  them out.
+- `--file` has no `-f` short form, as on `callers` and `impact`, and a
+  `--depth` that is not a number is a usage error (exit status 2), where colby
+  reads it as 1.
+
 ## Custom Lua module loaders (Rust-original, #1617)
 
 colby issue #1617 asks for Lua loader functions (`{"lua": {"loaderFunctions":
