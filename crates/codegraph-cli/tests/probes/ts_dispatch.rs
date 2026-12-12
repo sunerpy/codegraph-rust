@@ -795,6 +795,99 @@ fn a_typescript_class_expressions_name_reaches_it_from_inside_alone() {
     a_class_expressions_name_reaches_it_from_inside_alone("ts");
 }
 
+/// An ArkTS class expression's name reaches it from inside alone, as a
+/// TypeScript one's does (#2499): outside the expressions, `new Widget()`,
+/// `w.extra()` and `new PanelImpl()` stay unresolved; inside them, the
+/// supertypes and the `this` and `new` calls link. The fixture writes no
+/// `super.m()`: ArkTS has no super rule (upstream `js-super-calls.ts`
+/// leaves `arkts` out), so the shared probe's super calls read otherwise.
+#[test]
+fn an_arkts_class_expressions_name_reaches_it_from_inside_alone() {
+    let indexed = Project::new()
+        .file("package.json", APP)
+        .file(
+            "src/base.ets",
+            "export class Base { run(): number { return 1; } }\nexport function register(c: object): void {}\n",
+        )
+        .file(
+            "src/widgets.ets",
+            "import { Base, register } from './base';
+register(class Widget extends Base {
+  run(): number { return this.extra(); }
+  extra(): number { return 2; }
+});
+export const Panel = class PanelImpl extends Base {
+  build(): void { new PanelImpl(); }
+};
+export function outside(): void { new PanelImpl(); }
+",
+        )
+        .file(
+            "src/user.ets",
+            "import { Panel } from './widgets';
+export function use(): void {
+  const w = new Widget();
+  w.extra();
+  new Panel();
+}
+",
+        )
+        .index();
+    let graph = indexed.graph();
+    let outside: Vec<String> = {
+        let mut out: Vec<String> = graph
+            .unresolved
+            .iter()
+            .filter(|reference| {
+                ["Widget", "w.extra", "PanelImpl"].contains(&reference.reference_name.as_str())
+            })
+            .filter_map(|reference| {
+                let source = graph.node(&reference.from_node_id)?;
+                Some(format!(
+                    "{} {} {} -> ? {}",
+                    reference.file_path,
+                    reference.reference_kind,
+                    source.qualified_name,
+                    reference.reference_name
+                ))
+            })
+            .collect();
+        out.sort();
+        out
+    };
+    let got = vec![
+        ("widgets", edges_from(graph, "src/widgets.ets")),
+        ("user", edges_from(graph, "src/user.ets")),
+        ("unresolved", outside),
+    ];
+    let want: Vec<(&str, Vec<String>)> = vec![
+        (
+            "widgets",
+            vec![
+                "calls Widget::run -> Widget::extra [exact-match 0.9]",
+                "calls src/widgets.ets -> register [import 0.9]",
+                "extends Panel::PanelImpl -> Base [import 0.9]",
+                "extends Widget -> Base [import 0.9]",
+                "instantiates Panel::PanelImpl::build -> Panel::PanelImpl [exact-match 0.9]",
+            ],
+        ),
+        // `new Panel()` is the constant's.
+        ("user", vec!["instantiates use -> Panel [import 0.9]"]),
+        (
+            "unresolved",
+            vec![
+                "src/user.ets calls use -> ? w.extra",
+                "src/user.ets instantiates use -> ? Widget",
+                "src/widgets.ets instantiates outside -> ? PanelImpl",
+            ],
+        ),
+    ]
+    .into_iter()
+    .map(|(name, lines)| (name, lines.into_iter().map(str::to_string).collect()))
+    .collect();
+    assert_eq!(got, want, "{}", graph.report());
+}
+
 /// A guess by a receiver's name never reaches a class expression's member
 /// from code its value can't reach (#2499): lit's SSR DOM shim declares its
 /// document and elements as class expressions.
