@@ -378,6 +378,29 @@ below remain immutable historical evidence.
 
 ## Sync log
 
+### 2026-12-13 — `9bfdd092` (#3099) PORTED: `codegraph cycles` lists the files that import each other in a circle
+
+The v1.6.4 audit recorded `9bfdd092` (row 149) as `PARTIAL` in
+[`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md): Rust had
+`codegraph check` and `codegraph_check`, which walk every cross-file edge kind.
+This change ports the command and the viewer half, and keeps `check` as it was.
+The audit row stays as recorded. It is on the branch and unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `9bfdd092` circular imports | **PORT** | `findFileCycles` (`src/graph/file-cycles.ts` @ `461a5d87`), `getFileImportPairs` (`src/db/queries.ts`), `findCircularDependencies` (`src/graph/queries.ts`), the `cycles` action (`src/bin/codegraph.ts`) and `fileCycles` (`src/ui-server/api/map.ts`); `__tests__/cli-cycles.test.ts` and `__tests__/file-cycles.test.ts` | `find_file_cycles` and `circular_imports` (`crates/codegraph-graph/src/file_cycles.rs`) over `Store::file_import_pairs` (`crates/codegraph-store/src/queries.rs`), which `cmd_cycles` (`crates/codegraph-cli/src/main.rs`) prints and `file_cycles` (`crates/codegraph-ui/src/api/map.rs`) serves | new `codegraph cycles` with `-p/--path` and `-j/--json`: one group per strongly connected component of the cross-file `imports` graph, the synthesis stage's edges left out, files sorted in a group and groups by size, then first file; text one line per group with its first 12 files, where colby's prints a heading and a line per file in the same words; `--json` is `{count, cycles}`; exit 1 when there is a group; the project is given with `-p/--path`, as `check` takes it, not colby's positional `[path]` ([`cli.md`](../cli.md#codegraph-cycles--circular-imports-between-files)); `/api/map`'s `cycles` reads the same pairs, its shape and its dependent counts unchanged ([`ui.md`](../ui.md)); `check` and `codegraph_check` unchanged; no graph or schema change; MCP goldens unchanged | `cycles.rs` (`crates/codegraph-cli/tests/c_late_cli/`), `file_cycles::tests` (`crates/codegraph-graph`), `file_import_pairs_lists_each_cross_file_import_once_in_order` (`queries.rs`), `lists_only_circular_imports_and_counts_dependents_over_every_edge` (`crates/codegraph-ui/tests/map.rs`); colby also adds the command to `__tests__/read-commands-during-rebuild.test.ts`, and the port's `cycles` opens the index through the same read-only `open_store` as `callers` and `check` |
+
+`codegraph check` and the MCP tool `codegraph_check` are Rust additions with no
+counterpart in colby: they port the walk colby's `findCircularDependencies`
+used before this change, over every cross-file edge kind but `contains`, one
+list per loop the walk closes, exit 0. Making `check` an alias of `cycles` would
+change their output, so they stay.
+
+A difference remains for a loop through a barrel. The Rust index holds no edge
+from a file that re-exports (`export * from './a'`) to the module it
+re-exports, so colby's `[src/a.ts, src/helper.ts, src/index.ts]` for
+file-cycles' barrel fixture is `[src/a.ts, src/helper.ts]` here.
+
 ### 2026-12-13 — `08b187aa` (#2839) PORTED: `codegraph implementations` lists the types that implement or extend a type
 
 The v1.6.4 audit recorded `08b187aa` (row 151) as `PORT` in

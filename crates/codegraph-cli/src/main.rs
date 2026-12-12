@@ -545,6 +545,20 @@ enum Command {
         #[arg(short = 'j', long = "json")]
         json: bool,
     },
+    /// List circular imports between files (exits 1 when there are any)
+    ///
+    /// Each group is a set of files that all import each other, directly or
+    /// through others; only imports count. Exits 1 when there is a group, so
+    /// `codegraph cycles || exit 1` works as a pre-commit or CI check.
+    Cycles {
+        /// Project root. Query commands require `-p/--path`; do not append the
+        /// project as another positional argument.
+        #[arg(short, long)]
+        path: Option<PathBuf>,
+        /// Output as JSON: `{count, cycles}`, every file of every group.
+        #[arg(short = 'j', long = "json")]
+        json: bool,
+    },
     /// Read-only Godot resource audit: orphan resources, dangling references,
     /// and reverse-dependency impact. Computed from the existing graph + disk
     /// checks; adds no extraction and is separate from `check`.
@@ -955,6 +969,15 @@ fn run(cli: Cli) -> Result<()> {
             cross_tier,
         } => cmd_affected(files, path, depth, filter, cross_tier),
         Command::Check { path, json } => cmd_check(path, json),
+        Command::Cycles { path, json } => {
+            if cmd_cycles(path, json)? {
+                // Circular imports are the command's finding, not an error:
+                // exit 1 with the whole report on stdout and nothing on stderr.
+                std::io::stdout().flush()?;
+                std::process::exit(1);
+            }
+            Ok(())
+        }
         Command::Audit {
             path,
             orphans,
@@ -7658,6 +7681,48 @@ fn cmd_check(path: Option<PathBuf>, json_output: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Files `codegraph cycles` prints per group; `--json` lists them all.
+const CYCLE_FILES_SHOWN: usize = 12;
+
+/// `codegraph cycles` (upstream #3099): the groups of files that all reach
+/// each other through imports, one line per group in text. Returns whether
+/// there was a group, which the caller turns into exit status 1.
+fn cmd_cycles(path: Option<PathBuf>, json_output: bool) -> Result<bool> {
+    let project = resolve_required_project(path)?;
+    let cycles = {
+        let store = open_store(&project)?;
+        codegraph_graph::file_cycles::circular_imports(&store)?
+    };
+    if json_output {
+        print_json_pretty(&json!({ "count": cycles.len(), "cycles": cycles }))?;
+    } else if cycles.is_empty() {
+        println!("No circular imports found");
+    } else {
+        let files: usize = cycles.iter().map(Vec::len).sum();
+        let plural = if cycles.len() == 1 { "" } else { "s" };
+        println!(
+            "Circular imports: {} group{plural}, {files} files\n",
+            cycles.len()
+        );
+        for (at, group) in cycles.iter().enumerate() {
+            let mut shown = group
+                .iter()
+                .take(CYCLE_FILES_SHOWN)
+                .map(|file| escape_name(file))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if group.len() > CYCLE_FILES_SHOWN {
+                shown.push_str(&format!(
+                    ", ... and {} more (--json lists them all)",
+                    group.len() - CYCLE_FILES_SHOWN
+                ));
+            }
+            println!("  {}. {} files: {shown}", at + 1, group.len());
+        }
+    }
+    Ok(!cycles.is_empty())
 }
 
 fn audit_prefix_keep(path: &str, include: &[String], exclude: &[String]) -> bool {

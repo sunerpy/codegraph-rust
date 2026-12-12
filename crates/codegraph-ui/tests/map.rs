@@ -493,3 +493,61 @@ async fn opens_on_the_repository_when_the_source_folder_is_one_flat_folder() {
     // Naming the folder still draws it.
     assert_eq!(map(&viewer, "?root=lib").await["root"], "lib");
 }
+
+/// Upstream #3099: the map's circular imports are the files that import each
+/// other. Two pages linking to each other and an interface's call reaching a
+/// test's fake make loops of other edges, which are not circular imports; the
+/// dependent counts still read every edge.
+#[tokio::test]
+async fn lists_only_circular_imports_and_counts_dependents_over_every_edge() {
+    let project = Project::indexed(&[
+        (
+            "package.json",
+            "{\"name\":\"site\",\"dependencies\":{\"next\":\"15.0.0\",\"react\":\"19.0.0\"}}",
+        ),
+        (
+            "app/page.tsx",
+            "import Link from 'next/link';\nexport default function Home() { return <Link href=\"/about\">About</Link>; }\n",
+        ),
+        (
+            "app/about/page.tsx",
+            "import Link from 'next/link';\nexport default function About() { return <Link href=\"/\">Home</Link>; }\n",
+        ),
+        (
+            "lib/a.ts",
+            "import { b } from './b';\nexport function a() { return b(); }\n",
+        ),
+        (
+            "lib/b.ts",
+            "import { a } from './a';\nexport function b() { return a(); }\n",
+        ),
+        (
+            "src/pool.ts",
+            "export interface Worker { post(task: string): void }\nexport function run(worker: Worker) { worker.post(\"x\"); }\n",
+        ),
+        (
+            "src/pool.test.ts",
+            "import { run, Worker } from './pool';\nclass FakeWorker implements Worker { post(task: string): void { void task; } }\nexport function check() { run(new FakeWorker()); }\n",
+        ),
+    ]);
+    let payload = map(&project.viewer(), "").await;
+    let cycles: Vec<&Value> = payload["cycles"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| &item["files"])
+        .collect();
+    assert_eq!(
+        cycles,
+        [&serde_json::json!(["lib/a.ts", "lib/b.ts"])],
+        "{}",
+        payload["cycles"]
+    );
+    assert_eq!(payload["cycles"]["total"], 1, "{}", payload["cycles"]);
+    // The home page's link into the about page is a dependent all the same.
+    assert_eq!(
+        module(&payload, "app/about")["dependents"],
+        serde_json::json!({ "files": 1, "modules": 1 }),
+        "{payload:#}"
+    );
+}

@@ -7,9 +7,9 @@
 - **Positional path only:** `init`, `uninit`, `index`, `sync`, `status`,
   `unlock`.
 - **`-p/--path` only:** `search`, `files`, `serve`, `callers`, `callees`,
-  `impact`, `implementations`, `affected`, `check`, `audit`, `export`,
-  `explore`, `node`, `context`. The positional arguments of `affected` and
-  `context` are changed files and task words, not a project path.
+  `impact`, `implementations`, `affected`, `check`, `cycles`, `audit`,
+  `export`, `explore`, `node`, `context`. The positional arguments of
+  `affected` and `context` are changed files and task words, not a project path.
 - **No project path:** `install`, `uninstall`, `skill`, `version`, `self-update`,
   `completions`, `http`, `mcp`.
 
@@ -40,7 +40,8 @@
 | `impact`          | Blast radius of changing a symbol (incoming deps, transitive)                                                                 | `<symbol>`, `-p`, `-d/--depth`, `-j`, `--strict`, `--file <FILE>`                                                                          |
 | `implementations` | Types that implement or extend a trait, interface or class                                                                    | `<symbol>`, `-p`, `--file <FILE>`, `-d/--depth <1..6>`, `-j/--json`                                                                        |
 | `affected`        | Given changed files, the files and tests that depend on them, stopping at a process boundary                                  | `[files...]`, `-p`, `-d/--depth`, `--filter <GLOB>`, `--cross-tier`                                                                        |
-| `check`           | Detect circular dependencies (each cycle as `a.ts -> b.ts -> a.ts`)                                                           | `-p/--path`, `-j/--json`                                                                                                                   |
+| `check`           | Detect circular dependencies over every edge kind (each as `a.ts -> b.ts -> a.ts`); `cycles` reads imports only               | `-p/--path`, `-j/--json`                                                                                                                   |
+| `cycles`          | List the groups of files that import each other in a circle; exits 1 when there are any                                       | `-p/--path`, `-j/--json`                                                                                                                   |
 | `audit`           | Read-only Godot resource audit: orphan resources, dangling references, impact                                                 | `-p`, `--orphans`, `--dangling`, `--impact <path>` (≥1 required), `--verify-plan`, `--include <PREFIX>`, `--exclude <PREFIX>`, `-j/--json` |
 | `export`          | Export the whole code graph as NetworkX node-link JSON                                                                        | `-p/--path`, `-o/--out <file>`, `--no-centrality`                                                                                          |
 | `explore`         | Explore an area with the same deterministic engine/output as `codegraph_explore`                                              | `<query>`, `-p`, `--max-files <1..20>`, `-j/--json`                                                                                        |
@@ -1518,6 +1519,64 @@ matches.
 
 ---
 
+## `codegraph cycles` — circular imports between files
+
+`cycles` lists the groups of files that all import each other, directly or
+through other files. A group is a strongly connected component of the file
+import graph: two files that import each other are a group of two, and a knot
+that several loops run through is one group holding every file in it. Only
+`imports` edges count, the edges import resolution makes from an import
+statement. An interface call that reaches a test's fake, two pages that link
+to each other and the files of one Go package that call each other are not
+circular imports.
+
+```bash
+codegraph cycles -p .            # one line per group, its first 12 files
+codegraph cycles -p . --json     # {"count": N, "cycles": [[file, ...], ...]}, every file
+codegraph cycles -p . || exit 1  # a pre-commit or CI check
+```
+
+The command exits 1 when there is a group and 0 when there is none, with the
+whole report on stdout either way. An error, such as a project without an
+index, exits 1 too, with its message on stderr and nothing on stdout. It opens
+the index read-only and takes the project with `-p/--path`, the current
+directory by default. Files are sorted inside a group by UTF-16 code units, as
+upstream sorts them, and groups by size, then by first file under the port's
+locale order, so the report does not depend on the order the index stores its
+edges in. A group whose first file starts with a non-ASCII letter or mark can
+sit elsewhere in the list than upstream's ICU order puts it. The text of a project with
+two groups:
+
+```text
+Circular imports: 2 groups, 5 files
+
+  1. 2 files: src/x.ts, src/y.ts
+  2. 3 files: src/a.ts, src/b.ts, src/c.ts
+```
+
+A group of more than 12 files ends its line with
+`... and N more (--json lists them all)`. A project without circular imports
+prints `No circular imports found`.
+
+`check` answers a different question. It and the MCP tool `codegraph_check`
+walk every cross-file edge kind except `contains`, calls and references
+included, report one list per loop their walk closes, and exit 0. `cycles`
+reads imports only and reports one group per knot. The viewer's map lists the
+same groups as `cycles` when it shows the whole repository. Under a narrower
+root it finds the groups again among the imports whose two files are both under
+that root, so a group that runs through a file outside the root keeps only the
+files that still import each other in a circle inside it, and can shrink, split
+or drop out.
+
+A loop through a barrel file is reported without the barrel. The index holds
+no edge from a file that re-exports (`export * from './a'`) to the module it
+re-exports; an import from the barrel gets an edge to the barrel and one to the
+module that declares the name. When `src/index.ts` re-exports `./a`, `src/a.ts`
+imports `./helper` and `src/helper.ts` imports `a` from `./index`, the group is
+`src/a.ts` and `src/helper.ts`, without `src/index.ts`.
+
+---
+
 ## `codegraph export` — whole-graph export + centrality
 
 Exports the entire code graph as **NetworkX node-link JSON**
@@ -2599,13 +2658,13 @@ the answer lists both files, and `audit --impact` stops with an error that
 names both.
 
 JSON output keeps the stored name: the `--json` of `search`, `callers`,
-`callees`, `impact`, `files`, `status`, `check` and `audit`, and `affected`,
-`export` and `context --format json`. `node --json` and `explore --json` are
-the exception: they print `{command, query, output, isError}`, where `output`
-is the Markdown `codegraph_node` or `codegraph_explore` returns, escaped as
-text output is, and `query` echoes the argument as given. For a file's exact
-stored path, read `node.filePath` from `search --json` or `path` from
-`files --json`.
+`callees`, `impact`, `files`, `status`, `check`, `cycles` and `audit`, and
+`affected`, `export` and `context --format json`. `node --json` and
+`explore --json` are the exception: they print
+`{command, query, output, isError}`, where `output` is the Markdown
+`codegraph_node` or `codegraph_explore` returns, escaped as text output is,
+and `query` echoes the argument as given. For a file's exact stored path, read
+`node.filePath` from `search --json` or `path` from `files --json`.
 
 ### Output to a closed pipe
 

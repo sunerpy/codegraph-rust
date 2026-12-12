@@ -201,7 +201,7 @@ All answers are JSON; failures are `{error, code, hint?}` with `bad-request`
 | `GET /api/filecode/<path>`                                    | a file line by line: call sites per calling symbol, references that leave the index           |
 | `GET /api/routes?limit=`                                      | URL → handler map, when at least three production routes exist                                |
 | `GET /api/entrypoints?limit=&routes=`                         | routes, files that run something at their top level, the widest-reaching tests, hubs          |
-| `GET /api/map?root=&depth=`                                   | the repository by module: links with their declared subset, file-level cycles                 |
+| `GET /api/map?root=&depth=`                                   | the repository by module: links with their declared subset, circular imports between files    |
 | `GET /api/deadcode?limit=&kinds=&exported=&tests=&generated=` | what nothing reaches, grouped by file, with every exclusion counted                           |
 | `GET /api/flow?from=&to=` · `?symbols=` · `?hop=…`            | the call path as cards with each hop's condition, and where the static graph stops and why    |
 | `GET /api/screens`                                            | screens and the ways between them, each with the conditions it runs under                     |
@@ -314,6 +314,17 @@ Gradle project's `src/main/java/com/acme/app/` counts as one, so the map opens
 on the packages under it. A box's `label` writes such a chain of three or more
 folders `first/…/last` (`src/main/…/app/owner`); the `id`, the box's tooltip
 and the side panel keep the whole path, and every other label is the id.
+
+The Map's circular imports read `imports` edges alone, as
+[`codegraph cycles`](cli.md#codegraph-cycles--circular-imports-between-files)
+does. On the whole repository they are the groups `cycles` reports. Under a
+narrower root the Map finds the groups again among the imports whose two files
+are both under that root, so a group that runs through a file outside the root
+keeps only the files that still import each other in a circle inside it, and
+can shrink, split or drop out. Two pages that link to each other are not a
+circular import, nor is an interface call that reaches a test's fake. A box's
+dependent counts still read every cross-file edge kind at or above the
+confidence floor.
 
 The Dead code list leaves off a symbol carrying a decorator, including one
 imported from outside the index (`@HostListener`, `@Cron`), which leaves only

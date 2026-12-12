@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Instant;
 
 use codegraph_core::types::EdgeKind;
+use codegraph_graph::file_cycles::find_file_cycles;
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -626,8 +627,9 @@ pub fn build(ctx: &Ctx<'_>, query: &Query) -> ApiResult<Value> {
 
     let (links, uncertain_edges) = aggregate_links(ctx, &module_of_file)?;
 
-    // ONE fetch of the file edge list, read twice: the cycle finder and the
-    // dependent counts are both questions about it.
+    // The dependent counts read every cross-file edge at or above the
+    // confidence floor; the circular imports read imports alone (upstream
+    // #3099), as a loop of calls or links is not one.
     let file_pairs: Vec<(String, String)> = ctx
         .store
         .cross_file_dependency_pairs(UNCERTAIN_BELOW)?
@@ -635,6 +637,12 @@ pub fn build(ctx: &Ctx<'_>, query: &Query) -> ApiResult<Value> {
         .map(|(a, b)| (to_posix_path(&a), to_posix_path(&b)))
         .collect();
     let dependents = count_dependents(&file_pairs, &module_of_file);
+    let import_pairs: Vec<(String, String)> = ctx
+        .store
+        .file_import_pairs()?
+        .into_iter()
+        .map(|(a, b)| (to_posix_path(&a), to_posix_path(&b)))
+        .collect();
 
     let mut module_rows: Vec<WireMapModule> = modules
         .into_iter()
@@ -681,7 +689,7 @@ pub fn build(ctx: &Ctx<'_>, query: &Query) -> ApiResult<Value> {
         "roots": root_options(&files),
         "modules": module_rows,
         "links": links,
-        "cycles": file_cycles(&file_pairs, &module_of_file),
+        "cycles": file_cycles(&import_pairs, &module_of_file),
         "excluded": { "uncertainEdges": uncertain_edges, "confidenceBelow": UNCERTAIN_BELOW },
         "index": {
             "lastIndexedAt": last_indexed_at,
@@ -833,44 +841,19 @@ fn count_dependents(
         .collect()
 }
 
-/// File-level circular dependencies, as strongly connected components.
+/// The circular imports inside the chosen root
+/// ([`find_file_cycles`]). A group longer than [`MAX_CYCLE_LENGTH`] is
+/// reported truncated rather than printed: a 200-file knot is a fact about
+/// the repository, not a list anybody reads.
 fn file_cycles(pairs: &[(String, String)], module_of_file: &HashMap<String, String>) -> Value {
-    let mut adjacency: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    let mut all: BTreeSet<&str> = BTreeSet::new();
-    for (source, target) in pairs {
-        if !module_of_file.contains_key(source) || !module_of_file.contains_key(target) {
-            continue;
-        }
-        adjacency
-            .entry(source.as_str())
-            .or_default()
-            .push(target.as_str());
-        all.insert(source.as_str());
-        all.insert(target.as_str());
-    }
-    for list in adjacency.values_mut() {
-        list.sort_unstable();
-    }
-    let nodes: Vec<&str> = all.into_iter().collect();
-    let components = tarjan(&nodes, |id| {
-        adjacency.get(id).map(Vec::as_slice).unwrap_or(&[])
-    });
-    let mut cycles: Vec<Vec<&str>> = components
-        .into_iter()
-        .filter(|c| c.len() > 1)
-        .map(|mut c| {
-            c.sort_unstable();
-            c
-        })
-        .collect();
-    cycles.sort_by(|a, b| {
-        a.len().cmp(&b.len()).then_with(|| {
-            locale_compare(
-                a.first().copied().unwrap_or(""),
-                b.first().copied().unwrap_or(""),
-            )
-        })
-    });
+    let cycles = find_file_cycles(
+        pairs
+            .iter()
+            .filter(|(source, target)| {
+                module_of_file.contains_key(source) && module_of_file.contains_key(target)
+            })
+            .map(|(source, target)| (source.as_str(), target.as_str())),
+    );
     let items: Vec<Value> = cycles
         .iter()
         .take(MAX_FILE_CYCLES)
@@ -892,69 +875,6 @@ fn file_cycles(pairs: &[(String, String)], module_of_file: &HashMap<String, Stri
         "truncated": cycles.len() > items.len(),
         "items": items,
     })
-}
-
-/// Tarjan's strongly connected components, iterative so a deep graph cannot
-/// blow the stack.
-fn tarjan<'a, F>(nodes: &[&'a str], edges_of: F) -> Vec<Vec<&'a str>>
-where
-    F: Fn(&str) -> &'a [&'a str],
-{
-    let mut index: HashMap<&str, usize> = HashMap::new();
-    let mut low: HashMap<&str, usize> = HashMap::new();
-    let mut on_stack: HashSet<&str> = HashSet::new();
-    let mut stack: Vec<&str> = Vec::new();
-    let mut out: Vec<Vec<&str>> = Vec::new();
-    let mut counter = 0;
-
-    for &start in nodes {
-        if index.contains_key(start) {
-            continue;
-        }
-        let mut work: Vec<(&str, &[&str], usize)> = vec![(start, edges_of(start), 0)];
-        index.insert(start, counter);
-        low.insert(start, counter);
-        counter += 1;
-        stack.push(start);
-        on_stack.insert(start);
-
-        while let Some(frame) = work.last_mut() {
-            let (id, edges, at) = (frame.0, frame.1, frame.2);
-            if at < edges.len() {
-                let next = edges[at];
-                frame.2 += 1;
-                if !index.contains_key(next) {
-                    index.insert(next, counter);
-                    low.insert(next, counter);
-                    counter += 1;
-                    stack.push(next);
-                    on_stack.insert(next);
-                    work.push((next, edges_of(next), 0));
-                } else if on_stack.contains(next) {
-                    let value = low[id].min(index[next]);
-                    low.insert(id, value);
-                }
-                continue;
-            }
-            work.pop();
-            if low[id] == index[id] {
-                let mut component = Vec::new();
-                while let Some(popped) = stack.pop() {
-                    on_stack.remove(popped);
-                    component.push(popped);
-                    if popped == id {
-                        break;
-                    }
-                }
-                out.push(component);
-            }
-            if let Some(parent) = work.last() {
-                let value = low[parent.0].min(low[id]);
-                low.insert(parent.0, value);
-            }
-        }
-    }
-    out
 }
 
 /// The roots the selector offers: the repository root plus every top-level
@@ -1341,27 +1261,5 @@ mod tests {
         assert_eq!(parse_int_js("-1"), Some(-1));
         assert_eq!(parse_int_js("x"), None);
         assert_eq!(parse_int_js(""), None);
-    }
-
-    #[test]
-    fn tarjan_finds_cycles_iteratively() {
-        let adjacency: HashMap<&str, Vec<&str>> = [
-            ("a", vec!["b"]),
-            ("b", vec!["c"]),
-            ("c", vec!["a"]),
-            ("d", vec!["a"]),
-        ]
-        .into_iter()
-        .collect();
-        let nodes = vec!["a", "b", "c", "d"];
-        let empty: Vec<&str> = Vec::new();
-        let mut components = tarjan(&nodes, |id| {
-            adjacency.get(id).map(Vec::as_slice).unwrap_or(&empty)
-        });
-        for c in &mut components {
-            c.sort_unstable();
-        }
-        assert!(components.contains(&vec!["a", "b", "c"]));
-        assert!(components.contains(&vec!["d"]));
     }
 }
