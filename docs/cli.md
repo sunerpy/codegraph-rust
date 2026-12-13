@@ -674,9 +674,11 @@ moved, say) is not outside one, and the file is left; git 2.55 and earlier word
 that case `not a git repository: <path>`. A `.git` folder git may not read is
 the exception: git looks past it, reports no repository, and the file counts
 as untracked. The entry is read without following a link, and the new content
-is written to a fresh `.gitignore.local-only` in the index root and renamed
-over the old entry, so nothing a link names is ever written. Every case in the
-table exits 0; an error reading or writing the file fails the command.
+is written to a new file in the index root, named for this process
+(`.gitignore.<pid>.<random>.tmp`), and renamed over the old entry, so nothing
+a link names is ever written and two inits converting one folder at once
+never remove each other's file. Every case in the table exits 0; an error
+reading or writing the file fails the command.
 `sync`, `status`, `index` and a later `init` keep the file as it is.
 
 ```bash

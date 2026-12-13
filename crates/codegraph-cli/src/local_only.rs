@@ -13,6 +13,7 @@
 //! (a link above all, which is never written through) stay as they are.
 
 use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
 
 use codegraph_core::IndexPaths;
 use codegraph_watch::GitTracking;
@@ -35,10 +36,6 @@ const UPSTREAM_MARKER: &str = "# CodeGraph data files";
 /// A `.gitignore` larger than this is not one CodeGraph generated, and is
 /// left as it is without being read through.
 const READ_LIMIT: u64 = 64 * 1024;
-
-/// The file the new content is written to, in the index folder, before it
-/// takes the `.gitignore`'s place.
-const STAGING_NAME: &str = ".gitignore.local-only";
 
 /// What [`make_local_only`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,8 +68,8 @@ enum Content {
 /// Make the index folder's `.gitignore` local-only, unless it is the user's
 /// own, a link, or tracked by git (fail closed: a git that cannot say counts
 /// as tracking it). The entry is read without following a link, and the new
-/// file is created fresh in the index folder and renamed over the old one,
-/// so nothing a link names is ever written.
+/// file is created in the index folder under a name of its own and renamed
+/// over the old one, so nothing a link names is ever written.
 pub(crate) fn make_local_only(paths: &IndexPaths) -> io::Result<Outcome> {
     let path = paths.gitignore();
     match codegraph_core::source_file::read_regular_file_nofollow(&path, READ_LIMIT) {
@@ -128,22 +125,42 @@ fn is_stale_upstream_default(text: &str) -> bool {
         && !text.split('\n').any(|line| line.trim_matches(blank) == "*")
 }
 
-/// Write the lone `*` to a fresh file in the index folder, then rename it
-/// over the `.gitignore`: a rename replaces a link put there in between
-/// rather than writing through it.
+/// Write the lone `*` to a new file in the index folder, then rename it over
+/// the `.gitignore`: a rename replaces a link put there in between rather
+/// than writing through it. The new file has a name no other process uses
+/// ([`staging_path`]), so two inits converting one folder at once never
+/// remove each other's, and only the file this one created is removed when
+/// the write fails.
 fn write_local_only(paths: &IndexPaths) -> io::Result<()> {
-    let staging = paths.current_root().join(STAGING_NAME);
-    let written = (|| {
-        let mut file = codegraph_core::managed_file::create_fresh(&staging)?;
-        file.write_all(LOCAL_ONLY)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&staging, paths.gitignore())
-    })();
-    if written.is_err() {
+    let staging = staging_path(&paths.gitignore());
+    // Created exclusively: whatever already holds the name, a link included,
+    // is neither followed nor removed.
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staging)?;
+    let written = file.write_all(LOCAL_ONLY).and_then(|()| file.sync_all());
+    drop(file);
+    let renamed = written.and_then(|()| std::fs::rename(&staging, paths.gitignore()));
+    if renamed.is_err() {
         let _ = std::fs::remove_file(&staging);
     }
-    written
+    renamed
+}
+
+/// A sibling of `target` to stage its new content in:
+/// `<target>.<pid>.<random>.tmp`, unique to this process and hard to guess.
+/// The random part comes from std's `RandomState`, keyed from the operating
+/// system's random source, as the daemon's `writer.pid` staging name is.
+fn staging_path(target: &Path) -> PathBuf {
+    use std::hash::{BuildHasher as _, Hasher as _};
+
+    let random = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    let mut name = target.as_os_str().to_os_string();
+    name.push(format!(".{}.{random:016x}.tmp", std::process::id()));
+    PathBuf::from(name)
 }
 
 /// The `.gitignore` as init names it: `<index folder>/.gitignore`.
