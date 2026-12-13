@@ -7,6 +7,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -17,11 +18,16 @@ fn bin() -> PathBuf {
 
 struct Project(PathBuf);
 
+/// Tests in this binary run in parallel, and the clock can give two of them
+/// the same reading (Windows), so each project also takes the next number.
+static NEXT_PROJECT: AtomicUsize = AtomicUsize::new(0);
+
 impl Project {
     fn new() -> Self {
         let root = std::env::temp_dir().join(format!(
-            "codegraph-status-committed-{}-{}",
+            "codegraph-status-committed-{}-{}-{}",
             std::process::id(),
+            NEXT_PROJECT.fetch_add(1, Ordering::Relaxed),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
