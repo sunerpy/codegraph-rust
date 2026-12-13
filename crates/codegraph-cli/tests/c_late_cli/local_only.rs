@@ -11,6 +11,8 @@
 //! - a file with the user's own rules, a default the repository committed,
 //!   and a `.gitignore` that is a link are left as they are, and init says
 //!   why; a link's target outside the project is not touched;
+//! - neither `GIT_CEILING_DIRECTORIES` nor a mount point between the index
+//!   folder and the folders above it changes what git is found to say;
 //! - what opens the index afterwards keeps the file, and a default checked
 //!   out with Windows line endings is still recognized;
 //! - several conversions of one project at once all succeed;
@@ -83,7 +85,12 @@ impl Fixture {
     /// A project holding one source file, not indexed and not in a git
     /// repository.
     fn new() -> Self {
-        let base = std::env::temp_dir().join(format!(
+        Self::new_in(&std::env::temp_dir()).expect("create the fixture in the temp folder")
+    }
+
+    /// [`Fixture::new`] in the folder `parent`.
+    fn new_in(parent: &Path) -> std::io::Result<Self> {
+        let base = parent.join(format!(
             "cg-local-only-{}-{}-{}",
             std::process::id(),
             NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed),
@@ -93,14 +100,44 @@ impl Fixture {
                 .as_nanos()
         ));
         let project = base.join("project");
-        fs::create_dir_all(base.join("home")).unwrap();
-        fs::create_dir_all(project.join("src")).unwrap();
+        fs::create_dir_all(base.join("home"))?;
+        // From here the folder is the fixture's, which removes it on drop.
+        let fixture = Self { base, project };
+        fs::create_dir_all(fixture.project.join("src"))?;
         fs::write(
-            project.join("src").join("a.ts"),
+            fixture.project.join("src").join("a.ts"),
             "export function greet() { return 1; }\n",
-        )
-        .unwrap();
-        Self { base, project }
+        )?;
+        Ok(fixture)
+    }
+
+    /// [`Fixture::new`] in `/dev/shm`, a file system mounted on another one
+    /// (`/dev`'s); `None`, saying why, where there is no such folder, it is
+    /// not a mount of its own, or the test may not write in it.
+    #[cfg(unix)]
+    fn below_a_mount_point(test: &str) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt as _;
+        let mounted = Path::new("/dev/shm");
+        let devices =
+            fs::metadata(mounted).and_then(|own| Ok((own.dev(), fs::metadata("/dev")?.dev())));
+        match devices {
+            Ok((own, above)) if own != above => {}
+            Ok(_) => {
+                eprintln!("[{test}] skipped: /dev/shm is on the same file system as /dev");
+                return None;
+            }
+            Err(error) => {
+                eprintln!("[{test}] skipped: no /dev/shm here ({error})");
+                return None;
+            }
+        }
+        match Self::new_in(mounted) {
+            Ok(fixture) => Some(fixture),
+            Err(error) => {
+                eprintln!("[{test}] skipped: cannot write in /dev/shm ({error})");
+                None
+            }
+        }
     }
 
     /// [`Fixture::new`] in a git repository whose one commit holds the source
@@ -183,7 +220,11 @@ impl Fixture {
             .env_remove("RUST_LOG")
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("CODEX_HOME")
-            .env_remove("APPDATA");
+            .env_remove("APPDATA")
+            // How far git looks for a repository; a case that sets one sets
+            // it itself.
+            .env_remove("GIT_CEILING_DIRECTORIES")
+            .env_remove("GIT_DISCOVERY_ACROSS_FILESYSTEM");
         for name in GIT_LOCAL_ENV {
             command.env_remove(name);
         }
@@ -420,6 +461,36 @@ fn a_default_the_repository_committed_is_left_and_init_says_why() {
     assert_eq!(fixture.git_status(), "");
 }
 
+/// `GIT_CEILING_DIRECTORIES` naming the project keeps git, asked in the
+/// index folder, out of the project, where the repository is; init asks git
+/// without it, so the committed default is still found and left.
+#[test]
+fn a_committed_default_is_left_when_git_ceiling_directories_names_the_project() {
+    let Some(fixture) = Fixture::indexed_repository(
+        "a_committed_default_is_left_when_git_ceiling_directories_names_the_project",
+    ) else {
+        return;
+    };
+    fixture.seed_gitignore(UPSTREAM_DEFAULT);
+    fixture.git(&["add", ".codegraph/.gitignore"]);
+    fixture.git(&["commit", "-q", "-m", "share the rule"]);
+
+    let init = fixture
+        .command(&["init", "-y", fixture.project_arg(), "--local-only"])
+        .env("GIT_CEILING_DIRECTORIES", &fixture.project)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run the codegraph binary");
+
+    assert_exit(&init, 0);
+    assert_says(
+        &init,
+        "Left .codegraph/.gitignore as it is because it is committed",
+    );
+    assert_eq!(fixture.read_gitignore(), UPSTREAM_DEFAULT);
+    assert_eq!(fixture.git_status(), "");
+}
+
 /// Where init cannot ask git, a default is left as if git tracked it. Unix
 /// only: on Windows a program is also looked up beside the executable, in
 /// the system folders and on the parent's `PATH`, so an empty `PATH` does
@@ -641,6 +712,31 @@ fn outside_a_git_repository_upstreams_default_is_converted() {
         return;
     }
     let fixture = Fixture::new();
+    assert_exit(&fixture.init(&[]), 0);
+    fixture.seed_gitignore(UPSTREAM_DEFAULT);
+
+    let init = fixture.init(&["--local-only"]);
+
+    assert_exit(&init, 0);
+    assert_says(&init, ".codegraph/.gitignore now ignores itself");
+    assert_eq!(fixture.read_gitignore(), LOCAL_ONLY);
+}
+
+/// Outside a git repository on a file system mounted on another, git that
+/// stops looking at the mount point has not looked above it; init asks git
+/// to look across file systems, so the default is converted as it is
+/// anywhere else outside a repository. Unix only, and only where
+/// `/dev/shm` is a mount of its own.
+#[cfg(unix)]
+#[test]
+fn outside_a_git_repository_below_a_mount_point_upstreams_default_is_converted() {
+    let test = "outside_a_git_repository_below_a_mount_point_upstreams_default_is_converted";
+    if !git_runs(test) {
+        return;
+    }
+    let Some(fixture) = Fixture::below_a_mount_point(test) else {
+        return;
+    };
     assert_exit(&fixture.init(&[]), 0);
     fixture.seed_gitignore(UPSTREAM_DEFAULT);
 

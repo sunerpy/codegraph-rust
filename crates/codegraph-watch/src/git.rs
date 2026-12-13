@@ -644,8 +644,8 @@ mod tests {
     /// Up to git 2.55 a `.git` file naming a repository git cannot read (a
     /// linked worktree whose main checkout moved, a submodule copied out)
     /// says "not a git repository: <path>": a repository holds the folder,
-    /// and may track the file. Only git's words for finding no repository at
-    /// all, up to the root or to a mount point, are Untracked.
+    /// and may track the file. Only git's words for finding no repository in
+    /// the folder or any folder above it are Untracked.
     #[cfg(unix)]
     #[test]
     fn a_repository_git_cannot_read_is_unknown() {
@@ -666,14 +666,23 @@ mod tests {
             ),
             GitTracking::Untracked
         );
+    }
+
+    /// Git that stopped looking at a file system boundary has not looked in
+    /// the folders above it, where a repository may hold the folder: an
+    /// index folder mounted on its own (a container volume, a tmpfs) inside
+    /// a checkout.
+    #[cfg(unix)]
+    #[test]
+    fn a_search_stopped_at_a_file_system_boundary_is_unknown() {
         assert_eq!(
             tracking(
                 stand_in(
                     "printf 'fatal: not a git repository (or any parent up to mount point /x)\\nStopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).\\n' >&2; exit 128"
                 ),
-                timeout
+                Duration::from_secs(10)
             ),
-            GitTracking::Untracked
+            GitTracking::Unknown
         );
     }
 
