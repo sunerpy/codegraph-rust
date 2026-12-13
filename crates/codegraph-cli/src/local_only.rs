@@ -244,4 +244,17 @@ mod tests {
         }
         assert!(matches!(classify(b"*\n\xff"), Content::Custom));
     }
+
+    /// Upstream trims with JavaScript's `trim`, which drops U+3000 and the
+    /// byte order mark but keeps NEL (U+0085), unlike `char::is_whitespace`.
+    #[test]
+    fn blank_is_what_javascripts_trim_drops() {
+        let stale = "# CodeGraph data files\n*.db\n";
+        assert_eq!(kind(&format!("\u{3000}{stale}")), "generated");
+        assert_eq!(kind(&format!("\u{85}{stale}")), "custom");
+        // A `*` between two NELs is not a `*` line, so the header without
+        // one is a stale default.
+        assert_eq!(kind("# CodeGraph data files\n\u{85}*\u{85}\n"), "generated");
+        assert_eq!(kind("# CodeGraph data files\n\u{2028}*\u{a0}\n"), "custom");
+    }
 }
