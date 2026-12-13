@@ -29381,7 +29381,9 @@ mod explore_flow {
 /// upstream's `explore-synth-link-endpoints`, `explore-synth-constant-
 /// endpoints` and #687 tests (`e8ddc4e2`), through `codegraph explore`.
 mod explore_synth_links {
-    use super::support::{Indexed, Project, codegraph, synthesized_targets_in_row_order};
+    use super::support::{
+        Indexed, Project, codegraph, codegraph_env, synthesized_targets_in_row_order,
+    };
 
     const SECTION: &str = "**Dynamic-dispatch links among your symbols**";
 
@@ -29889,7 +29891,14 @@ mod explore_synth_links {
             .file("src/lexicon.ts", &body(";"))
             .file("specs/a.ts", &body("|"))
             .index();
-        let text = explore(project.root(), "tokenize");
+        // `tokenize` alone, with three definitions, gets its one-symbol
+        // answer (upstream #3407); the hard filter is the ranked answer's.
+        let output = codegraph_env(
+            project.root(),
+            ["explore", "tokenize", "-p", "."],
+            &[("CODEGRAPH_EXPLORE_ONE_SYMBOL", std::ffi::OsStr::new("0"))],
+        );
+        let text = String::from_utf8(output.stdout).expect("explore prints UTF-8");
         assert!(text.contains("#### src/a.ts "), "{text}");
         assert!(text.contains("#### src/b.ts "), "{text}");
         assert!(text.contains("#### src/lexicon.ts "), "{text}");
@@ -46175,11 +46184,23 @@ mod explore_ranking {
     //! b635dd46 4625-5134), ported from upstream's `__tests__` at `e8ddc4e2`:
     //! `explore-relevance-scoring`, `explore-corroboration-ranking`,
     //! `explore-result-count` and `explore-nl-stopword-collision`.
-    use super::support::{Project, bin, codegraph};
+    use super::support::{Project, bin, codegraph, codegraph_env};
 
     /// What `codegraph explore` prints for `query`.
     fn explore(root: &std::path::Path, query: &str) -> String {
         let output = codegraph(root, ["explore", query, "-p", "."]);
+        String::from_utf8(output.stdout).expect("explore prints UTF-8")
+    }
+
+    /// [`explore`] with the one-symbol answer off: a test of the ranked
+    /// answer's file order whose query names one symbol keeps that answer
+    /// with this (upstream #3407 turns it off the same way).
+    fn ranked(root: &std::path::Path, query: &str) -> String {
+        let output = codegraph_env(
+            root,
+            ["explore", query, "-p", "."],
+            &[("CODEGRAPH_EXPLORE_ONE_SYMBOL", std::ffi::OsStr::new("0"))],
+        );
         String::from_utf8(output.stdout).expect("explore prints UTF-8")
     }
 
@@ -46507,7 +46528,7 @@ mod explore_ranking {
             bag.first().is_some_and(|f| f.ends_with("valve.ts")),
             "{bag:?}"
         );
-        let precise = sourced(&explore(project.root(), "runUpgrade"));
+        let precise = sourced(&ranked(project.root(), "runUpgrade"));
         assert!(
             precise.first().is_some_and(|f| f.ends_with("updater.ts")),
             "{precise:?}"
@@ -47107,8 +47128,8 @@ mod explore_ranking {
             if found != expected {
                 wrong.push(format!("context {query:?}: {found:?}, not {expected:?}"));
             }
-            let files = sourced(&explore(project.root(), query));
-            let expected = sourced(&explore(project.root(), alone));
+            let files = sourced(&ranked(project.root(), query));
+            let expected = sourced(&ranked(project.root(), alone));
             if files != expected {
                 wrong.push(format!("explore {query:?}: {files:?}, not {expected:?}"));
             }
@@ -47136,7 +47157,7 @@ mod explore_ranking {
                 "package books\n\nfunc Tally() int {\n\treturn len(Draft{}.entries)\n}\n",
             )
             .index();
-        let text = explore(project.root(), "Draft");
+        let text = ranked(project.root(), "Draft");
         let files = sourced(&text);
         let at = |file: &str| {
             files
@@ -47520,7 +47541,17 @@ mod explore_spine {
     #[test]
     fn isolated_named_a_cluster_with_nothing_named_below_keeps_its_context() {
         let project = response_project(true);
-        let text = explore(project.root(), "renderView");
+        // `renderView` alone gets its one-symbol answer (upstream #3407);
+        // the cluster merge pinned here is the ranked answer's, which a
+        // one-name query still reaches when the name has several
+        // definitions, so this run turns the one-symbol answer off, as
+        // upstream's does.
+        let output = codegraph_env(
+            project.root(),
+            ["explore", "renderView", "-p", "."],
+            &[("CODEGRAPH_EXPLORE_ONE_SYMBOL", OsStr::new("0"))],
+        );
+        let text = String::from_utf8(output.stdout).expect("explore prints UTF-8");
         let (view_start, _) = span_of(&project, RESPONSE, "renderView");
         let above = project
             .graph()
@@ -49290,7 +49321,10 @@ mod explore_one_symbol {
         let project = typescript();
         let text = explore(project.root(), "toValidURL normalize");
         assert!(!text.contains("— defined at"), "{text}");
-        assert!(text.starts_with("## Exploration: toValidURL normalize\n"), "{text}");
+        assert!(
+            text.starts_with("## Exploration: toValidURL normalize\n"),
+            "{text}"
+        );
     }
 
     /// A file that changed on disk since it was indexed is listed by its
@@ -49312,29 +49346,41 @@ mod explore_one_symbol {
         );
         let text = explore(project.root(), "toValidURL");
         assert!(text.contains("— defined at `src/url.ts:3`"), "{text}");
-        assert!(text.contains("- `renderEmbed` — `src/render.ts:4`\n"), "{text}");
+        assert!(
+            text.contains("- `renderEmbed` — `src/render.ts:4`\n"),
+            "{text}"
+        );
         assert!(!text.contains("// edited"), "{text}");
         assert!(!text.contains("const src = toValidURL(link);"), "{text}");
         // The unchanged file still quotes its line.
         assert!(
-            text.contains("- `Library.load` — `src/library.ts:5`: `return fetch(toValidURL(url));`"),
+            text.contains(
+                "- `Library.load` — `src/library.ts:5`: `return fetch(toValidURL(url));`"
+            ),
             "{text}"
         );
     }
 
-    /// A symbol with more dependents than an answer can list still answers
-    /// within the project tier's ceiling, the rest counted by file.
+    /// A symbol whose first answer runs past the project tier's ceiling (a
+    /// body longer than its share and three hundred long caller lines)
+    /// still answers within it: the lists shrink and the rest is counted by
+    /// file.
     #[test]
     fn keeps_a_busy_symbol_within_the_tier_ceiling() {
-        let mut project = Project::named("one-symbol-busy").file(
-            "src/core.ts",
-            &lines(&["export function hubCall(n: number): number {", "  return n;", "}"]),
-        );
+        let mut core = vec!["export function hubCall(n: number): number {".to_string()];
+        for line in 0..300 {
+            core.push(format!("  const value{line} = n + {line}; // keeps the body long"));
+        }
+        core.push("  return n;".to_string());
+        core.push("}".to_string());
+        let core = core.iter().map(String::as_str).collect::<Vec<_>>();
+        let mut project = Project::named("one-symbol-busy").file("src/core.ts", &lines(&core));
+        let padding = " + 0".repeat(30);
         for file in 0..30 {
             let mut body = vec!["import { hubCall } from './core';".to_string(), String::new()];
             for caller in 0..10 {
                 body.push(format!(
-                    "export function caller{file}x{caller}(): number {{ return hubCall({caller}) + hubCall({file}); }}"
+                    "export function caller{file}x{caller}(): number {{ return hubCall({caller}) + hubCall({file}){padding}; }}"
                 ));
             }
             let refs = body.iter().map(String::as_str).collect::<Vec<_>>();
@@ -49342,7 +49388,10 @@ mod explore_one_symbol {
         }
         let project = project.index();
         let text = explore(project.root(), "hubCall");
-        assert!(text.contains("**`hubCall`** (function) — defined at `src/core.ts:1`"), "{text}");
+        assert!(
+            text.contains("**`hubCall`** (function) — defined at `src/core.ts:1`"),
+            "{text}"
+        );
         assert!(text.contains("more site"), "{text}");
         assert!(
             text.len() <= SMALL_TIER_MAX_CHARS,
@@ -49417,7 +49466,10 @@ mod explore_one_symbol {
             "{text}"
         );
         for prose in [6, 8, 10, 12] {
-            assert!(!text.contains(&format!("storage/api.py:{prose}`")), "line {prose}:\n{text}");
+            assert!(
+                !text.contains(&format!("storage/api.py:{prose}`")),
+                "line {prose}:\n{text}"
+            );
         }
     }
 
@@ -49476,7 +49528,10 @@ mod explore_one_symbol {
     fn follows_a_value_that_holds_the_type_to_the_code_that_uses_it() {
         let project = go();
         let text = explore(project.root(), "queryBinding");
-        assert!(text.contains("**Instantiated by** (2 sites, 2 files)"), "{text}");
+        assert!(
+            text.contains("**Instantiated by** (2 sites, 2 files)"),
+            "{text}"
+        );
         assert!(
             text.contains(
                 "- `Query` — `binding/binding.go:5`: `var Query = queryBinding{}`\n  - `Query` is used by `BindQuery` (`context.go:6`)"
@@ -49498,7 +49553,8 @@ mod explore_one_symbol {
         );
     }
 
-    const RUST_CARGO: &str = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    const RUST_CARGO: &str =
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
 
     #[test]
     fn counts_a_caller_in_a_cfg_test_module_as_a_test_and_production_callers_apart() {
@@ -49534,7 +49590,9 @@ mod explore_one_symbol {
         // Each test by name with its lines: "who calls it?" about tests is a
         // list of tests.
         assert!(
-            text.contains("**In tests** (1 site, 1 file)\n- `src/store.rs`: `checks_create_note` (7)"),
+            text.contains(
+                "**In tests** (1 site, 1 file)\n- `src/store.rs`: `checks_create_note` (7)"
+            ),
             "{text}"
         );
     }
@@ -49564,11 +49622,15 @@ mod explore_one_symbol {
             .index();
         let text = explore(project.root(), "create_note");
         assert!(
-            text.contains("**Called by** (1 site, 1 file)\n- `odd_caller` — `src/store/odd(name.rs:2`"),
+            text.contains(
+                "**Called by** (1 site, 1 file)\n- `odd_caller` — `src/store/odd(name.rs:2`"
+            ),
             "{text}"
         );
         assert!(
-            text.contains("**In tests** (1 site, 1 file)\n- `src/store/tests.rs`: `checks_create_note` (3)"),
+            text.contains(
+                "**In tests** (1 site, 1 file)\n- `src/store/tests.rs`: `checks_create_note` (3)"
+            ),
             "{text}"
         );
         let ranked = ranked(project.root(), "create_note");

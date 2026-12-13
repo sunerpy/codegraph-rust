@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-use codegraph_mcp::McpServer;
+use codegraph_mcp::{ExploreSettings, McpServer};
 use serde_json::{Value, json};
 
 #[path = "support/parity.rs"]
@@ -109,7 +109,23 @@ fn setup_mini_project() -> TestProject {
 
 /// Run a single JSON-RPC request frame through the server and return its
 /// response. The `projectPath` in the frame is rewritten to the temp project.
-fn roundtrip(project: &Path, mut request: Value) -> Value {
+fn roundtrip(project: &Path, request: Value) -> Value {
+    roundtrip_with(project, request, None)
+}
+
+/// [`roundtrip`] with the one-symbol explore answer off: a test that pins the
+/// ranked answer (its blast radius, boundaries, ranking or windows) with a
+/// query naming one symbol keeps it with this. A one-name query still reaches
+/// the ranked answer when the name has more than three definitions, or none.
+fn roundtrip_ranked(project: &Path, request: Value) -> Value {
+    roundtrip_with(
+        project,
+        request,
+        Some(ExploreSettings { one_symbol: false }),
+    )
+}
+
+fn roundtrip_with(project: &Path, mut request: Value, explore: Option<ExploreSettings>) -> Value {
     if let Some(args) = request
         .get_mut("params")
         .and_then(|p| p.get_mut("arguments"))
@@ -122,6 +138,9 @@ fn roundtrip(project: &Path, mut request: Value) -> Value {
     let input = format!("{frame}\n");
     let mut output = Vec::new();
     let mut server = McpServer::new(Some(project.to_path_buf()));
+    if let Some(settings) = explore {
+        server = server.with_explore_settings(settings);
+    }
     server
         .run_until_adoption(Cursor::new(input.into_bytes()), &mut output)
         .expect("server run");
@@ -1022,6 +1041,34 @@ fn explore_matches_golden_structural() {
     }
 }
 
+/// A query that names one symbol gets that symbol's own answer (upstream
+/// #3407): `add`'s definition, then every line that depends on it with the
+/// symbol it sits in and the line's text. Rust's own output, so the whole
+/// text is compared.
+#[test]
+fn explore_one_symbol_matches_golden() {
+    let project = setup_mini_project();
+    let (req, golden_resp) = load_golden("codegraph_explore_one_symbol");
+    let resp = roundtrip(project.path(), req);
+    assert_eq!(resp, golden_resp);
+}
+
+/// The same query with the one-symbol answer off is the ranked answer, by the
+/// settings the server was given, not the environment.
+#[test]
+fn explore_one_symbol_answer_follows_the_servers_settings() {
+    let project = setup_mini_project();
+    let (req, golden_resp) = load_golden("codegraph_explore_one_symbol");
+    let one_symbol = golden_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    let resp = roundtrip_ranked(project.path(), req);
+    let ranked = resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(ranked.starts_with("## Exploration: add\n"), "{ranked}");
+    assert!(!ranked.contains("— defined at"), "{ranked}");
+    assert_ne!(ranked, one_symbol);
+}
+
 fn run_tool_case(name: &str) {
     let project = setup_mini_project();
     let (req, golden_resp) = load_golden(name);
@@ -1170,7 +1217,7 @@ fn explore_surfaces_dynamic_boundary_section() {
         "src/dispatch.ts",
         "export function dispatch(action: { type: string }) {\n  return handlers['save'](action);\n}\n",
     )]);
-    let resp = roundtrip(
+    let resp = roundtrip_ranked(
         project.path(),
         json!({
             "jsonrpc": "2.0",
@@ -1391,7 +1438,7 @@ fn index_rust_unit_tests_fixture() -> TestProject {
 #[test]
 fn explore_blast_radius_counts_a_cfg_test_module_file_as_a_test() {
     let project = index_rust_unit_tests_fixture();
-    let text = explore_text(project.path(), "create_note");
+    let text = explore_text_ranked(project.path(), "create_note");
     let line = blast_radius_line(&text, "create_note");
     assert!(line.contains("in `src/api.rs`"), "{line}\n{text}");
     assert!(
@@ -1406,7 +1453,7 @@ fn explore_blast_radius_counts_a_cfg_test_module_file_as_a_test() {
 #[test]
 fn explore_blast_radius_counts_an_inline_cfg_test_caller_as_a_test() {
     let project = index_rust_unit_tests_fixture();
-    let text = explore_text(project.path(), "inline_target");
+    let text = explore_text_ranked(project.path(), "inline_target");
     let line = blast_radius_line(&text, "inline_target");
     assert!(
         line.contains("tests: `src/store.rs`"),
@@ -1421,13 +1468,13 @@ fn explore_blast_radius_counts_an_inline_cfg_test_caller_as_a_test() {
 fn explore_blast_radius_keeps_production_and_cfg_not_test_callers_out_of_the_tests() {
     let project = index_rust_unit_tests_fixture();
     let prod = blast_radius_line(
-        &explore_text(project.path(), "prod_only_target"),
+        &explore_text_ranked(project.path(), "prod_only_target"),
         "prod_only_target",
     );
     assert!(prod.contains("in `src/api.rs`"), "{prod}");
     assert!(!prod.contains("tests:"), "{prod}");
     let not_test = blast_radius_line(
-        &explore_text(project.path(), "not_test_target"),
+        &explore_text_ranked(project.path(), "not_test_target"),
         "not_test_target",
     );
     assert!(not_test.contains("in `src/store.rs`"), "{not_test}");
@@ -1436,6 +1483,10 @@ fn explore_blast_radius_keeps_production_and_cfg_not_test_callers_out_of_the_tes
 
 /// Upstream #3343: a Rust file named like no identifier is no module a parent
 /// declares. Explore still answers, and the `tests.rs` beside it is a test.
+/// A query naming one symbol gets its callers and its test sites apart
+/// (upstream #3407); the ranked answer's blast radius, which a one-name query
+/// still reaches when the name has several definitions, reads them the same
+/// way.
 #[test]
 fn explore_blast_radius_reads_past_a_rust_file_named_like_no_identifier() {
     let project = index_resolved_fixture(&[
@@ -1451,7 +1502,19 @@ fn explore_blast_radius_reads_past_a_rust_file_named_like_no_identifier() {
             "use crate::store::create_note;\npub fn odd_caller() -> u32 { create_note() }\n",
         ),
     ]);
-    let text = explore_text(project.path(), "create_note");
+    let answer = explore_text(project.path(), "create_note");
+    assert!(
+        answer
+            .contains("**Called by** (1 site, 1 file)\n- `odd_caller` — `src/store/odd(name.rs:2`"),
+        "{answer}"
+    );
+    assert!(
+        answer.contains(
+            "**In tests** (1 site, 1 file)\n- `src/store/tests.rs`: `checks_create_note` (3)"
+        ),
+        "{answer}"
+    );
+    let text = explore_text_ranked(project.path(), "create_note");
     let line = blast_radius_line(&text, "create_note");
     assert!(line.contains("`src/store/odd(name.rs`"), "{line}\n{text}");
     assert!(
@@ -1480,7 +1543,7 @@ fn explore_indirect_test_note_counts_a_cfg_test_caller_two_hops_up() {
             "use crate::api::wrapper;\n#[test]\nfn checks_wrapper() { assert_eq!(wrapper(), 5); }\n",
         ),
     ]);
-    let text = explore_text(project.path(), "deep_target");
+    let text = explore_text_ranked(project.path(), "deep_target");
     let line = blast_radius_line(&text, "deep_target");
     assert!(line.contains("in `src/api.rs`"), "{line}\n{text}");
     assert!(
@@ -1507,7 +1570,7 @@ fn explore_blast_radius_counts_an_example_caller_as_a_test() {
             "import { formatDate } from '../../src/util';\nexport function demo(): string { return formatDate(2); }\n",
         ),
     ]);
-    let text = explore_text(project.path(), "formatDate");
+    let text = explore_text_ranked(project.path(), "formatDate");
     let line = blast_radius_line(&text, "formatDate");
     assert!(line.contains("in `src/app.ts`"), "{line}\n{text}");
     assert!(
@@ -1544,7 +1607,7 @@ fn explore_blast_radius_reads_a_root_tests_folder_and_a_two_extension_test_name_
             "import { formatDate } from './util';\nexport function probe(): string { return formatDate(3); }\n",
         ),
     ]);
-    let text = explore_text(project.path(), "formatDate");
+    let text = explore_text_ranked(project.path(), "formatDate");
     let line = blast_radius_line(&text, "formatDate");
     let (callers, tests) = line.split_once("; tests: ").unwrap_or((&line, ""));
     for file in [
@@ -1878,6 +1941,15 @@ fn index_god_fixture(pad_count: usize, blank_count: usize) -> TestProject {
 }
 
 fn explore_text(project: &Path, query: &str) -> String {
+    explore_text_with(project, query, roundtrip)
+}
+
+/// [`explore_text`] with the one-symbol answer off ([`roundtrip_ranked`]).
+fn explore_text_ranked(project: &Path, query: &str) -> String {
+    explore_text_with(project, query, roundtrip_ranked)
+}
+
+fn explore_text_with(project: &Path, query: &str, roundtrip: fn(&Path, Value) -> Value) -> String {
     let resp = roundtrip(
         project,
         json!({
@@ -1912,7 +1984,7 @@ fn section_count(text: &str) -> usize {
 #[test]
 fn explore_single_oversize_match_still_returns_source() {
     let project = index_god_fixture(600, 8);
-    let text = explore_text(project.path(), "hugeHandler");
+    let text = explore_text_ranked(project.path(), "hugeHandler");
 
     assert!(
         text.contains("#### src/god.ts"),
@@ -2403,7 +2475,7 @@ fn explore_damps_ambient_shim_below_implementation() {
 #[test]
 fn explore_named_type_query_exempts_the_ambient_file() {
     let project = index_ambient_shim_fixture();
-    let text = explore_text(project.path(), "UploadOptions");
+    let text = explore_text_ranked(project.path(), "UploadOptions");
 
     let first = text
         .lines()

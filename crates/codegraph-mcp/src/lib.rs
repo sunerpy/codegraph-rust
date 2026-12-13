@@ -20,6 +20,7 @@ pub mod dynamic_boundaries;
 pub mod engine;
 pub mod explore_budget;
 pub(crate) mod explore_gather;
+pub(crate) mod explore_one_symbol;
 pub(crate) mod explore_rank;
 pub(crate) mod handover;
 pub(crate) mod host_output;
@@ -38,6 +39,9 @@ pub(crate) mod server_info;
 
 pub use auto_init::{AutoInit, AutoInitPolicy, AutoInitializer, BuildExit, BuildWaiter};
 pub use engine::CodeGraphEngine;
+pub use explore_one_symbol::{
+    EXPLORE_ONE_SYMBOL_ENV, ExploreSettings, set_process_explore_settings,
+};
 pub use handover::{AnsweredHandshake, WithoutReplyTo};
 pub use host_output::output_reader_gone;
 pub use project_services::{
