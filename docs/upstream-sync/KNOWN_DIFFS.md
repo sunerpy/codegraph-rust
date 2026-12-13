@@ -2288,26 +2288,30 @@ openers, closers and macro aliases take the first definition in path order
 `#if` branches the first in byte order of path (colby sorted with
 `localeCompare`; since `7ff2841e` it sorts by UTF-16 code unit, which agrees
 with byte order for paths in the Basic Multilingual Plane, v1.6.4 audit row
-65). Java's ancestor walk (#2236) reads each type once, at the nearest level,
-where colby memoised a type at the depth it was first asked for and so depended
-on resolution order; a Lua module member is memoised per lookup depth for the
-same reason (`lua_scope.rs`). Since `v1.6.4` colby walks Java and C# ancestors
-to the top and memoises only finished answers (`fab65e9d`, row 213), and
-follows a Lua re-export chain to its end (`329dd12f`, row 225), so neither
-depends on resolution order any more; the port's walks stop at four ancestor
-levels and three re-export hops.
+65). Java's and C#'s ancestor walks (#2236) go to the top, each type once, and
+keep only finished answers, as colby's do since `v1.6.4` (`fab65e9d`, row 213),
+so neither depends on resolution order (`java_scope.rs`, `csharp_types.rs`). A
+Lua module member is memoised per lookup depth (`lua_scope.rs`), where colby
+memoised it at the depth it was first asked for; since `v1.6.4` colby follows a
+Lua re-export chain to its end (`329dd12f`, row 225), so its answer no longer
+depends on resolution order, while the port's walk stops at three re-export
+hops.
 
 ### The source as written
 
 - **Java anonymous classes.** `new LinkedTreeMapIterator<…>() { … }` has the
   type it instantiates as its supertype, so its body's calls reach the base's
   methods; colby reads only the declaration's head (`java_scope.rs`). Since
-  `v1.6.4` colby keeps an anonymous class's written supertype path
-  (`25144678`) and walks an anonymous class's resolved supertypes from its body
+  `v1.6.4` colby walks an anonymous class's resolved supertypes from its body
   (`25776014`), so this description of colby is probably out of date; the
-  v1.6.4 audit (rows 112 and 81) did not confirm it on upstream. An anonymous
-  class a field initializer builds is the field's (`T::anonClass::<Runnable$anon@5>`),
-  as colby's has been since #1802 (`walker.rs`).
+  v1.6.4 audit (row 81) did not confirm it on upstream. An anonymous class
+  keeps its supertype's path as written (`new Api.Listener() { … }` extends
+  `Api.Listener`), as colby's has since `25144678` (row 112). An anonymous class
+  a field initializer builds is the field's (`T::anonClass::<Runnable$anon@5>`),
+  as colby's has been since #1802 (`walker.rs`). A Kotlin object expression
+  (`object : Listener { … }`) is an anonymous class too
+  (`Host::wire::<Listener$anon@12>`), and the members of either are named only
+  inside the declaration holding the class, as colby's are since `25144678`.
 - **Solidity `is` clauses.** A `//` comment drops only the rest of its line;
   colby joins the lines first, so a comment in a head drops the bases below it
   (`solidity_scope.rs`).
