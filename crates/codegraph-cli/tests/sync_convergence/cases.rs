@@ -1072,7 +1072,7 @@ pub fn kotlin_function_moves_into_a_property_s_object() -> Case {
         .no_edge_after(
             "function app::work",
             "calls",
-            "function app::Tasks::job::ping",
+            "method app::Tasks::job::<Runnable$anon@4>::ping",
         )
 }
 
@@ -1086,9 +1086,36 @@ pub fn kotlin_function_moves_out_of_a_property_s_object() -> Case {
         .no_edge_before(
             "function app::work",
             "calls",
-            "function app::Tasks::job::ping",
+            "method app::Tasks::job::<Runnable$anon@4>::ping",
         )
         .edge_after("function app::work", "calls", "function app::ping")
+}
+
+const KOTLIN_OBJECT_LISTENER_ON_EVENT: &str =
+    "package k\n\ninterface Listener {\n    fun onEvent()\n}\n";
+const KOTLIN_OBJECT_LISTENER_ON_FIRE: &str =
+    "package k\n\ninterface Listener {\n    fun onFire()\n}\n";
+const KOTLIN_OBJECT_HOST: &str = "package k\n\nclass Host {\n    fun wire(): Listener = object : Listener {\n        override fun onEvent() {\n        }\n\n        fun onFire() {\n        }\n    }\n}\n";
+
+/// Upstream #3051: a Kotlin object expression is an anonymous class, its
+/// override reached through the interface it implements; when another file
+/// renames the interface's method to the object's other member, the link
+/// moves to that member.
+pub fn kotlin_object_expression_override_follows_a_renamed_interface_method() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Kotlin])
+        .file("src/k/Listener.kt", KOTLIN_OBJECT_LISTENER_ON_EVENT)
+        .file("src/k/Host.kt", KOTLIN_OBJECT_HOST)
+        .write("src/k/Listener.kt", KOTLIN_OBJECT_LISTENER_ON_FIRE)
+        .edge_before(
+            "method k::Listener::onEvent",
+            "calls",
+            "method k::Host::wire::<Listener$anon@4>::onEvent",
+        )
+        .edge_after(
+            "method k::Listener::onFire",
+            "calls",
+            "method k::Host::wire::<Listener$anon@4>::onFire",
+        )
 }
 
 const JAVA_LOCAL_USE: &str = "package app;\n\npublic class Use {\n    Object make() {\n        return new Helper();\n    }\n}\n";

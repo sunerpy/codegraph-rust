@@ -1873,6 +1873,7 @@ matrix! {
     kotlin_lazy_delegate_call_moves,
     kotlin_function_moves_into_a_property_s_object,
     kotlin_function_moves_out_of_a_property_s_object,
+    kotlin_object_expression_override_follows_a_renamed_interface_method,
     java_class_moves_into_a_field_s_lambda,
     java_class_moves_out_of_a_field_s_lambda,
     scala_class_moves_into_a_val_s_block,

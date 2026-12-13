@@ -608,9 +608,9 @@ fn a_comment_after_a_kotlin_property_s_eq_is_no_initializer() {
 
 /// Upstream's torture fixture (`torture.kt`, `461a5d87`): a class property
 /// and a top-level property each hold an object expression, and the file's
-/// `run { helper() }` is the standard library's scope function. The graph
-/// files the object's members under the property (`held::run`), which
-/// builds no anonymous class for them.
+/// `run { helper() }` is the standard library's scope function. Each object
+/// is an anonymous class filed under its property
+/// (`held::<Runnable$anon@11>::run`, upstream #3051).
 const KOTLIN_HELD_OBJECTS: &str = "package torture
 
 fun helper() {
@@ -649,24 +649,24 @@ fn a_kotlin_property_s_object_member_is_no_bare_call_elsewhere_in_its_file() {
     let graph = project.graph();
     super::support::assert_no_edge!(
         graph,
-        "function torture::caller" => calls => "function torture::ObjectExpressions::held::run"
+        "function torture::caller" => calls => "method torture::ObjectExpressions::held::<Runnable$anon@11>::run"
     );
     super::support::assert_no_edge!(
         graph,
-        "function torture::caller" => calls => "function torture::initObject::run"
+        "function torture::caller" => calls => "method torture::initObject::<Runnable$anon@21>::run"
     );
     super::support::assert_unresolved!(graph, "function torture::caller" => calls => "run");
     super::support::assert_edge!(
         graph,
-        "function torture::ObjectExpressions::held::on" => calls => "function torture::ObjectExpressions::held::run"
+        "method torture::ObjectExpressions::held::<Runnable$anon@11>::on" => calls => "method torture::ObjectExpressions::held::<Runnable$anon@11>::run"
     );
     super::support::assert_edge!(
         graph,
-        "function torture::ObjectExpressions::held::run" => calls => "function torture::helper"
+        "method torture::ObjectExpressions::held::<Runnable$anon@11>::run" => calls => "function torture::helper"
     );
     super::support::assert_edge!(
         graph,
-        "function torture::initObject::run" => calls => "function torture::caller"
+        "method torture::initObject::<Runnable$anon@21>::run" => calls => "function torture::caller"
     );
 }
 
@@ -707,12 +707,12 @@ fn a_kotlin_property_s_object_member_is_no_bare_call_of_another_package() {
     let graph = project.graph();
     super::support::assert_no_edge!(
         graph,
-        "function b::work" => calls => "function a::Tasks::job::run"
+        "function b::work" => calls => "method a::Tasks::job::<Runnable$anon@4>::run"
     );
     super::support::assert_unresolved!(graph, "function b::work" => calls => "run");
     super::support::assert_no_edge!(
         graph,
-        "method b::Sorter::pick" => calls => "function a::Tasks::cmp::compare"
+        "method b::Sorter::pick" => calls => "method a::Tasks::cmp::<Comparator$anon@9>::compare"
     );
     super::support::assert_unresolved!(graph, "method b::Sorter::pick" => calls => "compare");
 }
@@ -759,7 +759,7 @@ fn a_kotlin_property_s_delegate_accessor_and_lambda_declarations_are_its_own() {
     let graph = project.graph();
     super::support::assert_no_edge!(
         graph,
-        "function b::work" => calls => "function a::Holders::lazyCmp::compare"
+        "function b::work" => calls => "method a::Holders::lazyCmp::<Comparator$anon@5>::compare"
     );
     super::support::assert_unresolved!(graph, "function b::work" => calls => "compare");
     super::support::assert_no_edge!(
@@ -810,12 +810,12 @@ fn a_kotlin_var_s_object_member_is_no_bare_call_elsewhere_in_its_file() {
     let graph = project.graph();
     super::support::assert_no_edge!(
         graph,
-        "function vars::caller" => calls => "function vars::current::run"
+        "function vars::caller" => calls => "method vars::current::<Runnable$anon@3>::run"
     );
     super::support::assert_unresolved!(graph, "function vars::caller" => calls => "run");
     super::support::assert_no_edge!(
         graph,
-        "function vars::caller" => calls => "function vars::Slots::next::compare"
+        "function vars::caller" => calls => "method vars::Slots::next::<Comparator$anon@9>::compare"
     );
     super::support::assert_unresolved!(graph, "function vars::caller" => calls => "compare");
 }
