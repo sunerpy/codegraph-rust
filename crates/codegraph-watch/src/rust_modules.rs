@@ -9,10 +9,13 @@
 //! changes. Every full index and migration writes a row per Rust file
 //! ([`ModuleRow`]: its module-level `use`s with their reach, the names its
 //! `use`s rename, its `mod` declarations and those that reach outside their
-//! module, its inline modules, its module-level items and those whose `pub`
-//! is restricted, whether its braces close and its `use`s read). A sync
-//! compares a changed file's row before and after the change and touches
-//! the names whose reach moved. It re-resolves whole the files below a
+//! module, with the block of each `mod` line of a name an inline module
+//! declares by one, its inline modules, its module-level items and those
+//! whose `pub` is restricted, whether its braces close and its `use`s
+//! read). A sync compares a changed file's row before and after the change
+//! and touches the names whose reach moved; a `mod` line that moved between
+//! the file's top level and an inline module, or between two, counts as one
+//! that came or went at either block in each rule below that reads one. It re-resolves whole the files below a
 //! module where a glob's modules can't be read and below a Rust file that
 //! came or went, and every Rust file for a `#[path]` set that moved (as for
 //! a manifest edit):
@@ -109,9 +112,9 @@
 //!   `mod` line, a Rust file) in a module whose `use` binds its name: a
 //!   path finds the declared module ahead of the import (`use
 //!   crate::a::x;` beside `mod x {}`), so what the `use` binds, as for a
-//!   `use` that came or went; for a `mod` line, which a row records by its
-//!   name alone, what each `use` of the name in its file binds, at the
-//!   top level or in an inline module, in a file with a glob or without;
+//!   `use` that came or went; for a `mod` line, what each `use` of the name
+//!   in its file binds, at the top level or in an inline module, in a file
+//!   with a glob or without;
 //! - a `mod` line that came or went in the root of a binary, a test, an
 //!   example, a bench or a build script (`src/main.rs` too, and one named
 //!   `lib.rs` or `mod.rs`: `tests/lib.rs`, `[[test]] path =

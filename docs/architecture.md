@@ -1315,7 +1315,7 @@ type of its name, and the `rust_receivers_version` marker is withdrawn and resto
 others; a bare Rust name's scope, and a Rust `use` or module path, read other files' module
 structure (upstream #3014): each Rust file's `rust_module:<path>` row records its module-level
 `use`s and how far each `pub` reaches, the names its `use`s rename, its `mod` declarations (and which reach outside
-their module) and `#[path]` attributes, its inline modules, its module-level items (and which have a restricted `pub`)
+their module, and the block of each `mod` line of a name an inline module declares by one) and `#[path]` attributes, its inline modules, its module-level items (and which have a restricted `pub`)
 and whether its braces close and its `use`s read, and a sync compares a changed
 file's row before and after the change and touches the names whose reach moved — the name
 and item of a module-level `use` that came or went, and what a path finds in the module of
@@ -1338,9 +1338,11 @@ file's own items and those of the file the module shadows, and for the braces or
 its `use`s bind, the items they rename and what its globs bring in, which a path through it, or through a module that
 globs it, reaches only while the walk follows it; for a module that came or went (an inline module, a `pub`
 declaration, a `mod` line or a Rust file) in a module whose `use` binds its name, which a path finds ahead of the import
-(`use crate::a::x;` beside `mod x {}`), what the `use` binds, as for a `use` that came or went (for a `mod` line, which
-the lane knows by its name alone, what each `use` of that name in the file binds, at the top level or in an inline
-module, whether the file has a glob or not); for a Rust file that
+(`use crate::a::x;` beside `mod x {}`), what the `use` binds, as for a `use` that came or went (for a `mod` line, what
+each `use` of that name in the file binds, at the top level or in an inline module, whether the file has a glob or not);
+a `mod` line that moved between a file's top level and an inline module, or between two, which a row records by its
+block for a name an inline module declares by a `mod` line, counts as one that came or went at either block; for a Rust
+file that
 came or went, which
 a module path walks through or no longer can whatever the file declares, what each Rust file below
 its module's directory passes on, and those files re-resolve whole, since a walk up out of them
