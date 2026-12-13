@@ -1631,6 +1631,11 @@ impl ReferenceResolver {
     /// runs in a smaller one. A caller that bounds the threads a rebuild uses
     /// hands its pool here. Without a pool each chunk resolves where it is
     /// called from, as before.
+    ///
+    /// The pool needs at least two threads when the caller itself runs in
+    /// it: the caller's worker waits for the resolution's thread, which
+    /// installs its chunk in the same pool, so a one-thread pool would wait
+    /// forever. `codegraph sync` never rebuilds in a single-thread process.
     #[must_use]
     pub fn with_resolution_pool(mut self, pool: Arc<rayon::ThreadPool>) -> Self {
         self.resolution_pool = Some(pool);
