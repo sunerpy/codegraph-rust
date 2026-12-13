@@ -629,6 +629,131 @@ fn current_read_is_read_only_retains_shared_lease_and_preserves_db_observation()
     assert_snapshot_unchanged(&before_tree, &snapshot_tree(project.path()));
 }
 
+/// A read open and a status open of a `Current` index, with the queries run
+/// through them, leave the database file as it was: the same bytes, the same
+/// modification time, and no sidecar beside it.
+#[test]
+fn reads_leave_the_database_bytes_and_modification_time_as_they_were() {
+    let project = TempProject::new("read-in-place");
+    let paths = stage_current(&project, Some(&CURRENT_EXTRACTION_VERSION.to_string()));
+    let db = paths.current_db();
+    let modified = || {
+        std::fs::metadata(&db)
+            .and_then(|metadata| metadata.modified())
+            .expect("the database's modification time")
+    };
+    let bytes = std::fs::read(&db).expect("read the database");
+    let mtime = modified();
+
+    let store = Store::open_for_read(&paths, deadline(), || false).expect("open Current read");
+    store.schema_version().expect("read the schema version");
+    store.all_files().expect("read the files");
+    store.nodes_by_name("anything").expect("read nodes by name");
+    store.all_node_names().expect("read every node name");
+    drop(store);
+    let opened = Store::open_for_status(&paths, deadline(), || false).expect("open status");
+    assert_eq!(opened.status, Some(ExtractionStatus::Current));
+    opened
+        .store()
+        .expect("a Current status open keeps its Store")
+        .all_files()
+        .expect("read the files");
+    drop(opened);
+
+    assert!(
+        std::fs::read(&db).expect("read the database") == bytes,
+        "the reads changed the database's bytes"
+    );
+    assert_eq!(modified(), mtime, "the database's modification time");
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar = sqlite_sidecar(&db, suffix);
+        assert!(
+            std::fs::symlink_metadata(&sidecar).is_err(),
+            "the reads left {}",
+            sidecar.display()
+        );
+    }
+}
+
+/// A database the process may not open (mode 000) fails a read and a status
+/// open with the error that names the database's path: SQLite's message
+/// names that path and nothing else, as it does when SQLite is handed the
+/// path itself.
+#[cfg(unix)]
+#[test]
+fn a_database_the_process_may_not_open_is_named_by_its_path() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let project = TempProject::new("db-mode-000");
+    let paths = stage_current(&project, Some(&CURRENT_EXTRACTION_VERSION.to_string()));
+    let db = paths.current_db();
+    std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o000))
+        .expect("make the database unreadable");
+    let restore = || {
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o600))
+            .expect("make the database readable again");
+    };
+    if std::fs::read(&db).is_ok() {
+        restore();
+        eprintln!(
+            "skipped: a mode 000 file can still be read (running as root), so the database \
+             cannot be made unreadable"
+        );
+        return;
+    }
+
+    let chain = |error: &StoreError| {
+        std::iter::successors(Some(error as &dyn std::error::Error), |error| {
+            error.source()
+        })
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+    };
+    let shown = db.display().to_string();
+    let errors = [
+        Store::open_for_read(&paths, deadline(), || false).expect_err("a mode 000 database"),
+        Store::open_for_status(&paths, deadline(), || false)
+            .map(drop)
+            .expect_err("a mode 000 database"),
+    ];
+    restore();
+    for error in errors {
+        let StoreError::Open {
+            path,
+            source: rusqlite::Error::SqliteFailure(failure, Some(message)),
+        } = &error
+        else {
+            panic!("not SQLite's open failure: {error:?}");
+        };
+        assert_eq!(path, &db);
+        let text = chain(&error);
+        assert!(
+            text.iter()
+                .all(|line| !line.contains("?mode=ro") && !line.contains("immutable")),
+            "{text:#?}"
+        );
+        if failure.code == rusqlite::ErrorCode::CannotOpen {
+            assert_eq!(message, &format!("unable to open database file: {shown}"));
+            assert_eq!(
+                text,
+                [
+                    format!(
+                        "failed to open SQLite database {shown}: unable to open database file: \
+                         {shown}"
+                    ),
+                    format!("unable to open database file: {shown}"),
+                    format!(
+                        "Error code {}: unable to open database file",
+                        failure.extended_code
+                    ),
+                ]
+            );
+        } else {
+            assert!(message.contains(&shown), "{text:#?}");
+        }
+    }
+}
+
 #[test]
 fn current_read_and_status_reject_tombstone_without_mutating_any_artifact() {
     let project = TempProject::new("current-tombstoned");

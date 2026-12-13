@@ -2254,6 +2254,290 @@ mod tests {
         assert!(error.contains("not a regular file"), "{error}");
     }
 
+    /// A new, empty directory for one test, canonicalized, removed on drop.
+    struct ScratchDir(PathBuf);
+
+    impl ScratchDir {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "codegraph-conn-{label}-{}-{}",
+                std::process::id(),
+                NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Self(path.canonicalize().unwrap())
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A WAL database at `db` whose table `t` holds 1 to 1,000, checkpointed
+    /// and closed, so no sidecar is left beside it.
+    fn checkpointed_database(db: &Path) -> rusqlite::Result<()> {
+        let conn = Connection::open(db)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.execute_batch(
+            "CREATE TABLE t(x INTEGER);
+             WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 1000)
+             INSERT INTO t SELECT i FROM c;",
+        )?;
+        conn.pragma_update(None, "wal_checkpoint", "TRUNCATE")?;
+        drop(conn);
+        Ok(())
+    }
+
+    /// The row count and sum of table `t`, read through the open a
+    /// `Current` namespace is read through.
+    fn rows_read_only(db: &Path) -> Result<(i64, i64)> {
+        let (conn, _source) = open_read_only_without_sidecars(db)?;
+        conn.query_row("SELECT count(*), sum(x) FROM t", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .map_err(|source| StoreError::Open {
+            path: db.to_path_buf(),
+            source,
+        })
+    }
+
+    /// The sidecars SQLite can leave beside `db` that are there.
+    fn sidecars_beside(db: &Path) -> Vec<PathBuf> {
+        ["-wal", "-shm", "-journal"]
+            .into_iter()
+            .map(|suffix| database_sidecar_path(db, suffix))
+            .filter(|path| std::fs::symlink_metadata(path).is_ok())
+            .collect()
+    }
+
+    /// Read the database at `db` (see [`checkpointed_database`]) and check
+    /// that the open read every row of the main file and left its bytes, its
+    /// modification time and its directory as they were.
+    fn read_in_place(db: &Path) -> std::result::Result<(), String> {
+        let modified = |path: &Path| {
+            std::fs::metadata(path)
+                .and_then(|metadata| metadata.modified())
+                .map_err(|error| format!("mtime: {error}"))
+        };
+        let bytes = std::fs::read(db).map_err(|error| format!("read: {error}"))?;
+        let mtime = modified(db)?;
+        let rows = rows_read_only(db).map_err(|error| format!("{error:#}"))?;
+        if rows != (1000, 500_500) {
+            return Err(format!("read {rows:?}, not the main file's (1000, 500500)"));
+        }
+        let left = sidecars_beside(db);
+        if !left.is_empty() {
+            return Err(format!("left {left:?}"));
+        }
+        if std::fs::read(db).map_err(|error| format!("read: {error}"))? != bytes {
+            return Err("changed the database's bytes".to_string());
+        }
+        if modified(db)? != mtime {
+            return Err("changed the database's modification time".to_string());
+        }
+        Ok(())
+    }
+
+    /// The directories a database is read from in
+    /// [`a_read_only_open_reads_the_database_whatever_its_path_spells`]: each
+    /// a name that a `file:` URI must escape, or that a platform spells its own
+    /// way, under `root`. Each `join` adds one component.
+    fn database_directories(root: &Path) -> Vec<(String, PathBuf)> {
+        let mut directories: Vec<(String, PathBuf)> = [
+            "plain",
+            "with space",
+            "pct%41done",
+            "pct%00x",
+            "trail%",
+            "hash#x",
+            "amp&eq=1",
+            "plus+semi;",
+            "t~[b]{c}",
+            "file%3Ax",
+            "unicode-\u{4e2d}\u{6587}-\u{fc}",
+        ]
+        .into_iter()
+        .map(|name| (name.to_string(), root.join(name)))
+        .collect();
+        let long = "l".repeat(60);
+        let mut deep = root.to_path_buf();
+        for _ in 0..5 {
+            deep = deep.join(&long);
+        }
+        directories.push(("over 260 characters".to_string(), deep));
+        #[cfg(unix)]
+        for name in ["q?mark", "colon:x", "back\\slash", "file:"] {
+            directories.push((name.to_string(), root.join(name)));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            directories.push((
+                "bad\\xff\\xfe".to_string(),
+                root.join(std::ffi::OsStr::from_bytes(b"bad\xff\xfe")),
+            ));
+        }
+        directories
+    }
+
+    /// A read-only open reads the database at every path spelling: each name
+    /// a `file:` URI has to escape (`%`, `#`, `?`, `&`, `=`, `+`, `;`, `:`,
+    /// `\`, a space, non-ASCII and, on Linux, bytes that are not UTF-8), a
+    /// directory named `file:`, and a path over 260 characters. Each is read
+    /// as built and canonicalized. Every read sees the main file's rows and
+    /// leaves the file and its directory as they were.
+    #[test]
+    fn a_read_only_open_reads_the_database_whatever_its_path_spells() {
+        let root = ScratchDir::new("path-spellings");
+        let mut failures = Vec::new();
+        for (label, directory) in database_directories(&root.0) {
+            std::fs::create_dir_all(&directory)
+                .unwrap_or_else(|error| panic!("create {label}: {error}"));
+            let db = directory.join("codegraph.db");
+            checkpointed_database(&db).unwrap_or_else(|error| panic!("build {label}: {error}"));
+            let canonical = db
+                .canonicalize()
+                .unwrap_or_else(|error| panic!("canonicalize {label}: {error}"));
+            for (spelling, path) in [("as built", &db), ("canonical", &canonical)] {
+                if let Err(why) = read_in_place(path) {
+                    failures.push(format!("{label} ({spelling}, {}): {why}", path.display()));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// The same on Windows for the spellings of one directory that only
+    /// Windows has: the plain drive-letter path, the drive's administrative
+    /// share through `\\localhost`, and that share's verbatim `\\?\UNC\`
+    /// form. A machine without the administrative share skips those two.
+    #[cfg(windows)]
+    #[test]
+    fn a_read_only_open_reads_the_database_at_each_windows_spelling() {
+        let root = ScratchDir::new("windows-spellings");
+        let text = root.0.display().to_string();
+        let plain = text
+            .strip_prefix(r"\\?\")
+            .expect("a canonical Windows path is verbatim");
+        let (drive, rest) = (&plain[..1], &plain[2..]);
+        let directories = [
+            (
+                "drive letter",
+                PathBuf::from(plain).join("drive plain"),
+                true,
+            ),
+            (
+                "administrative share",
+                PathBuf::from(format!(r"\\localhost\{drive}${rest}")).join("unc dir"),
+                false,
+            ),
+            (
+                "verbatim administrative share",
+                PathBuf::from(format!(r"\\?\UNC\localhost\{drive}${rest}")).join("vunc dir"),
+                false,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, directory, required) in directories {
+            if let Err(error) = std::fs::create_dir_all(&directory) {
+                assert!(!required, "create {label}: {error}");
+                eprintln!("skipped {label}: create {}: {error}", directory.display());
+                continue;
+            }
+            let db = directory.join("codegraph.db");
+            checkpointed_database(&db).unwrap_or_else(|error| panic!("build {label}: {error}"));
+            let canonical = db
+                .canonicalize()
+                .unwrap_or_else(|error| panic!("canonicalize {label}: {error}"));
+            for (spelling, path) in [("as built", &db), ("canonical", &canonical)] {
+                if let Err(why) = read_in_place(path) {
+                    failures.push(format!("{label} ({spelling}, {}): {why}", path.display()));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// Beside a writer whose committed rows are still in the write-ahead log
+    /// only, a read-only open reads the main file: the rows of the last
+    /// checkpoint. It leaves the log as long as it was and creates no shared
+    /// memory file: none beside a writer in SQLite's exclusive locking mode,
+    /// which keeps its log index in its own memory.
+    #[test]
+    fn a_read_only_open_beside_a_live_writer_reads_the_main_file_only() {
+        let root = ScratchDir::new("live-writer");
+        for exclusive in [false, true] {
+            let db = root.0.join(format!("exclusive-{exclusive}.db"));
+            checkpointed_database(&db).unwrap();
+            let writer = Connection::open(&db).unwrap();
+            if exclusive {
+                writer
+                    .pragma_update(None, "locking_mode", "EXCLUSIVE")
+                    .unwrap();
+            }
+            writer.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+            writer
+                .execute("INSERT INTO t SELECT x FROM t LIMIT 500", [])
+                .unwrap();
+            let written: i64 = writer
+                .query_row("SELECT count(*) FROM t", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(written, 1500, "the writer's own view");
+            let wal = database_sidecar_path(&db, "-wal");
+            let shm = database_sidecar_path(&db, "-shm");
+            let len = |path: &Path| std::fs::metadata(path).map(|metadata| metadata.len()).ok();
+            let (wal_before, shm_before) = (len(&wal), len(&shm));
+            assert!(
+                wal_before.is_some_and(|len| len > 0),
+                "the writer's rows are in the log"
+            );
+            assert_eq!(
+                shm_before.is_none(),
+                exclusive,
+                "a writer in the exclusive locking mode has no shared memory file"
+            );
+
+            assert_eq!(
+                rows_read_only(&db).unwrap(),
+                (1000, 500_500),
+                "exclusive {exclusive}: the main file's rows"
+            );
+            assert_eq!(len(&wal), wal_before, "exclusive {exclusive}: the log");
+            assert_eq!(
+                len(&shm),
+                shm_before,
+                "exclusive {exclusive}: shared memory"
+            );
+            drop(writer);
+        }
+    }
+
+    /// A database path holding a NUL byte is refused as SQLite's open of the
+    /// path refuses it: `rusqlite` cannot hand it to SQLite. It never opens
+    /// the file the path names before the NUL.
+    #[test]
+    fn a_database_path_with_a_nul_byte_is_refused() {
+        let root = ScratchDir::new("nul-path");
+        let db = root.0.join("a");
+        checkpointed_database(&db).unwrap();
+        let mut with_nul = db.as_os_str().to_os_string();
+        with_nul.push("\0b");
+        let error = rows_read_only(Path::new(&with_nul))
+            .expect_err("a path with a NUL byte names no file SQLite can open");
+        assert!(
+            matches!(
+                &error,
+                StoreError::Open {
+                    source: rusqlite::Error::NulError(_),
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+    }
+
     fn temp_db_path(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
             "codegraph-conn-{label}-{}-{}.db",
