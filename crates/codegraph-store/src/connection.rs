@@ -313,6 +313,12 @@ pub enum StoreError {
         #[source]
         source: std::io::Error,
     },
+    #[error("failed to read the journal mode of SQLite database {path}: {source}")]
+    ReadJournalMode {
+        path: PathBuf,
+        #[source]
+        source: rusqlite::Error,
+    },
     #[error("failed to read extraction stamp from SQLite database {path}: {source}")]
     ReadExtractionStamp {
         path: PathBuf,
@@ -1296,6 +1302,30 @@ impl Store {
         &self.path
     }
 
+    /// The database's journal mode, as `status` and the viewer report it.
+    ///
+    /// A read-only Store reads the published file in place through an
+    /// `immutable` connection, which never opens the log, so `PRAGMA
+    /// journal_mode` answers `delete` there whatever the file records. For
+    /// such a Store the main file's header answers instead: SQLite's two
+    /// format bytes (18 and 19) are both 2 in a write-ahead-log database,
+    /// reported as `wal`. Any other database, and any other Store, is
+    /// reported as the connection's PRAGMA answers. Only a read-only Store
+    /// reads the header: its connection holds no SQLite lock, while closing a
+    /// second handle on a file a writer's connection has locked would drop
+    /// that connection's POSIX locks.
+    pub fn journal_mode(&self) -> Result<String> {
+        if self.reads_a_snapshot() && database_header_marks_wal(&self.path)? {
+            return Ok("wal".to_string());
+        }
+        self.conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .map_err(|source| StoreError::ReadJournalMode {
+                path: self.path.clone(),
+                source,
+            })
+    }
+
     /// Return the native `-wal` sidecar size without opening SQLite. A missing
     /// sidecar is zero; every other filesystem inspection error remains typed.
     pub fn wal_size_bytes_for_path(db_path: &Path) -> Result<u64> {
@@ -1816,6 +1846,21 @@ fn refuse_non_regular_database(db_path: &Path) -> Result<()> {
         }
         _ => Ok(()),
     }
+}
+
+/// Whether the SQLite database at `db_path` is a write-ahead-log database by
+/// its header: the file format write and read versions, bytes 18 and 19, are
+/// both 2. The file is opened as a regular file, links followed.
+fn database_header_marks_wal(db_path: &Path) -> Result<bool> {
+    use std::io::Read as _;
+    let mut header = [0_u8; 20];
+    codegraph_core::source_file::open_regular_file(db_path)
+        .and_then(|(mut file, _)| file.read_exact(&mut header))
+        .map_err(|source| StoreError::InspectArtifact {
+            path: db_path.to_path_buf(),
+            source,
+        })?;
+    Ok(header.starts_with(b"SQLite format 3\0") && header[18] == 2 && header[19] == 2)
 }
 
 // Test builds only: the bytes of database images this thread has read into

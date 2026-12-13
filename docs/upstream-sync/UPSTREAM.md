@@ -398,14 +398,23 @@ file is now answered as replaced, as another tool's SQLite file is, where the
 open failed before. This takes the whole-file read (OD-B91) off the list left
 for the next round. It is on the branch and unreleased.
 
-The graph, the schema and every answer are unchanged, so there is no
-extraction-version bump, and the MCP structural goldens are unchanged. Store
-tests check that a read, a status open and a sync beside no log read no
-database image into memory (a counter in test builds only), that the open
-reads the database at paths a URI has to escape on each platform and beside a
-live writer, and that it leaves the database's bytes and modification time as
-they were; the CLI's read commands are checked the same way, and the error for
-a database the process may not open is the one the path itself gives.
+The graph and the schema are unchanged, so there is no extraction-version
+bump, and the MCP structural goldens are unchanged. Two answers change, both
+`journalMode`, which `status` and the viewer now read the same way
+([`cli.md`](../cli.md#codegraph-status--wal-diagnostics)): the viewer's
+`/api/stats` reports an index CodeGraph wrote as `wal`, as upstream's
+`getJournalMode()` does, where it reported `memory`, the mode of the
+in-memory copy, and `status` reports a current index switched to a rollback
+journal as `delete`, where it reported `memory` for the same reason. `status`
+still reports `wal` for every index CodeGraph writes, and every other answer
+is unchanged. Store tests check that a read, a status open and a sync beside
+no log read no database image into memory (a counter in test builds only),
+that the open reads the database at paths a URI has to escape on each
+platform and beside a live writer, and that it leaves the database's bytes
+and modification time as they were; the CLI's read commands are checked the
+same way, and the error for a database the process may not open is the one
+the path itself gives. CLI and viewer tests check the journal mode `status`
+and `/api/stats` report.
 
 ### 2026-12-13 — `337a41f5` (#3407) PORTED: explore answers a question about one symbol with its definition and every use
 
