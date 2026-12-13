@@ -165,18 +165,22 @@
 //! `src/sync/mod.rs`), a Cargo target's root's own directory whatever the
 //! file is named (`src/` for `src/lib.rs`, `lib/` for `[lib] path =
 //! "lib/root.rs"`, `tools/` for `[[bin]] path = "tools/x.rs"`). Such a
-//! root named neither `lib.rs`, `main.rs` nor `mod.rs` is also the module
-//! of its name that another root's `mod` line makes of it (`mod cli;` in
-//! `src/bin/tool.rs` for `src/bin/cli.rs`), whose modules live in the
-//! directory of its name (`src/bin/cli/`): its modules are read in both.
-//! A root named `lib.rs` or `main.rs` can be such a module too (`mod lib;`
-//! in `tests/it.rs` for `tests/lib.rs`, `mod main;` in `src/bin/tool.rs`
-//! for `src/bin/main.rs`, the library's `crate::main` for `src/main.rs`),
-//! whose modules the resolver places in the directory of its name
-//! (`tests/lib/`) too. That directory is below the root's own, all of which
-//! is inside it; the `mod` line rule looks for the file a `mod` line names
-//! there as well, and the other rules that place a root's modules
-//! ([`Roots::alt_dir`]) take its own directory alone.
+//! root not named `mod.rs` is also the module of its name that another
+//! file makes of it: another root's `mod` line (`mod cli;` in
+//! `src/bin/tool.rs` for `src/bin/cli.rs`, `mod lib;` in `tests/it.rs` for
+//! `tests/lib.rs`, `mod main;` in `src/bin/tool.rs` for `src/bin/main.rs`,
+//! `mod lib;` in `src/main.rs` for the library's `src/lib.rs`) or the
+//! library's file (`crate::main` for `src/main.rs`), whose modules live in
+//! the directory of its name (`src/bin/cli/`, `tests/lib/`, `src/lib/`):
+//! every rule that places a root's modules ([`Roots::alt_dir`]) reads both
+//! directories. For a root named `lib.rs` or `main.rs` the directory of
+//! its name is below its own, so a rule that reads the files below a
+//! directory finds the files there inside the root either way; a rule that
+//! looks for a module's file at its place (`tests/lib/x.rs` for a `pub mod
+//! x;` that came in `tests/lib.rs`, `src/lib/x.rs` for an inline module
+//! `x` that came over it) finds it only by looking in the directory of the
+//! name. A root named `mod.rs` has no second directory: its own is that of
+//! its name.
 //! A `lib.rs` or a `main.rs` that is no target's root is a module of that
 //! name. The
 //! root of a test, a bench, an example, a build script or a binary the

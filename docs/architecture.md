@@ -1351,13 +1351,16 @@ does not hold finds nothing, as through an empty one or one that can't be told; 
 inside it, the Rust files below the directory the resolver places its modules in, the directory of its
 name for a file's own module (`src/sync/` for `src/sync.rs` and `src/sync/mod.rs`) and a Cargo target's
 root's own directory whatever the file is named (`src/` for `src/lib.rs`, `lib/` for `[lib] path =
-"lib/root.rs"`, `tools/` for `[[bin]] path = "tools/x.rs"`), and for such a root named neither
-`lib.rs`, `main.rs` nor `mod.rs` the directory of its name as well, where the modules of the module another root's
-`mod` line makes of it live (`src/bin/cli/` for `src/bin/cli.rs` under `mod cli;` in `src/bin/tool.rs`;
-a root named `lib.rs` or `main.rs` can be such a module too, `tests/lib/` for `tests/lib.rs` under `mod
-lib;` in `tests/it.rs` and `src/main/` for `src/main.rs` that the library reads as `crate::main`, a
-directory below the root's own, so inside it, where of these rules only the `mod` line rule looks for
-such a root's modules),
+"lib/root.rs"`, `tools/` for `[[bin]] path = "tools/x.rs"`), and for such a root not named `mod.rs`
+the directory of its name as well, where the modules of the module another file makes of it live
+(`src/bin/cli/` for `src/bin/cli.rs` under `mod cli;` in `src/bin/tool.rs`, `tests/lib/` for
+`tests/lib.rs` under `mod lib;` in `tests/it.rs`, `src/lib/` for the library's `src/lib.rs` under `mod
+lib;` in `src/main.rs`, `src/main/` for `src/main.rs` that the library reads as `crate::main`), which
+every one of these rules reads beside the root's own (for a root named `lib.rs` or `main.rs` it is below
+the root's own directory, which a rule that reads the files below a directory covers either way, but a
+rule that looks for a module's file at its place, `tests/lib/x.rs` for a `pub mod x;` that came in
+`tests/lib.rs` or `src/lib/x.rs` for an inline module `x` that came over it, finds it only there; a root
+named `mod.rs` has no second directory, its own being that of its name),
 while a `lib.rs` or a `main.rs` that is no target's root is a module of that name, and the root of a
 test, a bench, an example, a build script
 or a binary the manifest doesn't place (`tests/it.rs`, `src/bin/tool.rs`, `build.rs`) has inside it
