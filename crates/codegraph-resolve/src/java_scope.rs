@@ -674,9 +674,10 @@ fn supertype_declarations(
 /// implement, all the way up (upstream #3188 `javaAncestorNames`), each
 /// supertype name through the types its declaring head's file has in reach
 /// ([`supertype_declarations`]). A type is walked once, a cycle stops, and
-/// only a finished answer is kept for the pass, so the answer is the
-/// index's alone: one filled along the way would hold what a type's
-/// ancestors were at the depth it was first reached.
+/// only a finished answer is kept for the pass (within the limits of
+/// [`crate::name_matcher::AncestorNames`]), so the answer is the index's
+/// alone: one filled along the way would hold what a type's ancestors were at
+/// the depth it was first reached.
 fn ancestor_names(qualified_name: &str, context: &dyn ResolutionContext) -> Arc<HashSet<String>> {
     let tables = context.name_matcher_tables();
     if let Some(finished) = tables.finished_java_ancestors(qualified_name) {

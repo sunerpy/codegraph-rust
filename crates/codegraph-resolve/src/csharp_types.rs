@@ -23,6 +23,7 @@ use codegraph_core::types::{EdgeKind, Language, Node, NodeKind};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use crate::name_matcher::AncestorNames;
 use crate::strip_comments::{CommentLang, strip_comments_for_regex};
 use crate::types::{RefView, ResolutionContext};
 
@@ -179,16 +180,14 @@ struct ProjectUsings {
     project: bool,
 }
 
-/// The ancestor names of a C# type, by its qualified name and the walk's
-/// depth.
-type AncestorMemo = HashMap<String, Arc<HashSet<String>>>;
-
 /// The project-wide C# facts a resolution pass reads.
 #[derive(Debug, Default)]
 pub struct CsharpTables {
     project_usings: Mutex<HashMap<String, Arc<ProjectUsings>>>,
     global_usings: Mutex<HashMap<String, Arc<HashSet<String>>>>,
-    ancestors: Mutex<AncestorMemo>,
+    /// The ancestor names of a C# type, by its qualified name
+    /// ([`csharp_ancestor_names`]).
+    ancestors: Mutex<AncestorNames>,
     /// The bases every declaration of a type name lists (#2151), by name.
     supertypes: Mutex<HashMap<String, Arc<Vec<String>>>>,
     /// The types a file's static usings bring in (#2151), by file.
@@ -668,8 +667,9 @@ pub fn csharp_declared_bases(facts: &crate::source_facts::SourceFacts, decl: &No
 /// The simple names of the C# types `qualified` derives from, through every
 /// partial part and base, all the way up (upstream #3188
 /// `csharpAncestorNames`): a walk of its own for every type, each type read
-/// once so a cycle stops, and only the finished answer kept for the pass, so
-/// a pass's order cannot change a result.
+/// once so a cycle stops, and only the finished answer kept for the pass
+/// (within [`AncestorNames`]'s limits), so a pass's order cannot change a
+/// result.
 fn csharp_ancestor_names(qualified: &str, context: &dyn ResolutionContext) -> Arc<HashSet<String>> {
     let tables = context.csharp_tables();
     if let Some(hit) = tables
@@ -716,7 +716,7 @@ fn csharp_ancestor_names(qualified: &str, context: &dyn ResolutionContext) -> Ar
     }
     let names = Arc::new(names);
     if let Ok(mut memo) = tables.ancestors.lock() {
-        memo.insert(qualified.to_string(), Arc::clone(&names));
+        memo.keep(qualified, Arc::clone(&names));
     }
     names
 }

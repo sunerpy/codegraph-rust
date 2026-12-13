@@ -833,7 +833,7 @@ pub struct NameMatcherTables {
     property_scopes: Memo<String, Option<(i64, i64)>>,
     /// The finished answers of the Java ancestor walk, by the walked type's
     /// qualified name (`java_scope::ancestor_names`).
-    java_ancestors: Memo<String, Arc<HashSet<String>>>,
+    java_ancestors: std::sync::RwLock<AncestorNames>,
 }
 
 /// Constants and variables by the path each is reached by, each path's in
@@ -842,6 +842,52 @@ pub(crate) type HoldersByPath = HashMap<String, Vec<Arc<Node>>>;
 
 /// The most answers a memo of the pass keeps before starting over.
 const INHERITED_MEMO_LIMIT: usize = 65_536;
+
+/// The most ancestor names an [`AncestorNames`] memo keeps in all: four per
+/// entry of [`INHERITED_MEMO_LIMIT`], what a walk that stopped four levels up
+/// kept along a chain of single supertypes. A walk to the top answers each
+/// type of a chain with every type above it, so a deep chain's answers would
+/// otherwise hold a number of names growing with the square of its depth.
+const ANCESTOR_NAME_BUDGET: usize = 4 * INHERITED_MEMO_LIMIT;
+
+/// The finished answers of an ancestor walk for one pass, by the walked
+/// type's qualified name: the Java walk's (`java_scope::ancestor_names`) and
+/// the C# walk's (`csharp_types::csharp_ancestor_names`). They are kept within
+/// [`INHERITED_MEMO_LIMIT`] answers and [`ANCESTOR_NAME_BUDGET`] names: an
+/// answer that would pass either limit starts the memo over, and one larger
+/// than the whole budget is not kept. Every answer is the index's alone, so
+/// starting over costs only the time to walk again.
+#[derive(Debug, Default)]
+pub(crate) struct AncestorNames {
+    answers: HashMap<String, Arc<HashSet<String>>>,
+    /// The names of all of `answers` together.
+    names: usize,
+}
+
+impl AncestorNames {
+    /// The kept answer for `qualified_name`.
+    pub(crate) fn get(&self, qualified_name: &str) -> Option<&Arc<HashSet<String>>> {
+        self.answers.get(qualified_name)
+    }
+
+    /// Keep `answer` for `qualified_name`, within the limits.
+    pub(crate) fn keep(&mut self, qualified_name: &str, answer: Arc<HashSet<String>>) {
+        if answer.len() > ANCESTOR_NAME_BUDGET {
+            return;
+        }
+        if let Some(earlier) = self.answers.remove(qualified_name) {
+            self.names -= earlier.len();
+        }
+        if self.answers.len() >= INHERITED_MEMO_LIMIT
+            || self.names + answer.len() > ANCESTOR_NAME_BUDGET
+        {
+            self.answers.clear();
+            self.names = 0;
+        }
+        self.names += answer.len();
+        self.answers.insert(qualified_name.to_string(), answer);
+    }
+}
 
 /// [`memo_or`] for a memo keyed by a string, read without allocating.
 fn memo_or_str<V: Clone>(memo: &Memo<String, V>, key: &str, compute: impl FnOnce() -> V) -> V {
@@ -899,14 +945,10 @@ impl NameMatcherTables {
 
     /// Keep the Java ancestor walk's finished answer for `qualified_name`.
     pub(crate) fn finish_java_ancestors(&self, qualified_name: &str, names: Arc<HashSet<String>>) {
-        let mut memo = self
-            .java_ancestors
+        self.java_ancestors
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if memo.len() >= INHERITED_MEMO_LIMIT {
-            memo.clear();
-        }
-        memo.insert(qualified_name.to_string(), names);
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .keep(qualified_name, names);
     }
 
     /// [`inherited_class_method`] of the classes named `class` in
