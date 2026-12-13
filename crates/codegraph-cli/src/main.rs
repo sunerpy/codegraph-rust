@@ -2632,12 +2632,29 @@ fn cmd_sync(path: Option<PathBuf>, quiet: bool, diagnostics: DiagnosticArgs) -> 
         quiet,
         "{spinner:.green} Syncing {pos}/{len} files ({elapsed})",
     );
-    let mut bar_len_set = false;
-    let (outcome, sync_timings) =
-        codegraph_watch::sync_project_once_with_progress_timed(&project, |done, total| {
-            if !bar_len_set {
+    // A sync that would extract most of the index again rebuilds it
+    // instead, and says so first.
+    let mut announce = |rebuild: &codegraph_watch::SyncRebuild| {
+        if !quiet {
+            bar.suspend(|| {
+                eprintln!(
+                    "Rebuilding the index: {} of {} indexed files need re-extracting (the \
+                     threshold is {})",
+                    rebuild.reextract, rebuild.indexed, rebuild.threshold
+                );
+            });
+        }
+    };
+    // The length the bar shows: a rebuild after the sync's path loop counts
+    // its own files.
+    let mut bar_len = None;
+    let (outcome, sync_timings) = codegraph_watch::sync_project_once_with_progress_timed(
+        &project,
+        codegraph_watch::SyncEscalation::Rebuild(&mut announce),
+        |done, total| {
+            if bar_len != Some(total) {
                 bar.set_length(total as u64);
-                bar_len_set = true;
+                bar_len = Some(total);
             }
             bar.set_position(done as u64);
             if let Some(sink) = &diagnostic_sink {
@@ -2653,7 +2670,8 @@ fn cmd_sync(path: Option<PathBuf>, quiet: bool, diagnostics: DiagnosticArgs) -> 
                     }),
                 );
             }
-        })?;
+        },
+    )?;
     finish_phase(&bar, "Synced files");
     diagnostic_run.relocate_to_index_root(paths.current_root());
     let emit_file_complete =
