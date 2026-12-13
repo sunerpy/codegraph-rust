@@ -293,11 +293,39 @@ impl HeadEntry {
 /// A Java file's head row: each type declaration whose head names
 /// anything, in the order of the declarations in the file (the order the
 /// scope walk of a bare call reads same-named declarations in, which its
-/// limit makes part of what it reaches). A declaration whose head names
-/// nothing contributes no name to any walk.
+/// limit makes part of what it reaches), and the file's package and imports.
+/// A declaration whose head names nothing contributes no name to any walk.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeadRow {
     pub entries: Vec<HeadEntry>,
+    /// What the ancestor walk reads of the file to tell which types a name
+    /// its heads write can mean (upstream #3188 `javaSupertypeDecls`).
+    #[serde(default)]
+    pub scope: HeadScope,
+}
+
+/// A Java file's package and imports, sorted, as [`JavaFileScope`] reads
+/// them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeadScope {
+    pub package: String,
+    pub single: Vec<String>,
+    pub demand: Vec<String>,
+}
+
+impl HeadScope {
+    fn of(scope: &JavaFileScope) -> Self {
+        let sorted = |set: &HashSet<String>| {
+            let mut names: Vec<String> = set.iter().cloned().collect();
+            names.sort();
+            names
+        };
+        Self {
+            package: scope.package.clone(),
+            single: sorted(&scope.single),
+            demand: sorted(&scope.demand),
+        }
+    }
 }
 
 impl HeadRow {
@@ -324,7 +352,13 @@ impl HeadRow {
                 })
             })
             .collect();
-        Self { entries }
+        // Only a file whose heads name something has its scope read.
+        let scope = if entries.is_empty() {
+            HeadScope::default()
+        } else {
+            HeadScope::of(&facts.java_file_scope())
+        };
+        Self { entries, scope }
     }
 
     /// No entry: no row records it.

@@ -33,7 +33,7 @@ use codegraph_store::Store;
 /// Metadata key present when no sync left a Java dependent unrefreshed.
 pub const VERSION_KEY: &str = "java_type_heads_version";
 /// Value of [`VERSION_KEY`].
-pub const VERSION: &str = "1";
+pub const VERSION: &str = "2";
 
 /// `source`'s head row, `None` when it records nothing: a file that is no
 /// Java file, holds no type whose head names anything, or is not text.
@@ -212,10 +212,22 @@ fn entries_by_name(row: Option<&HeadRow>) -> BTreeMap<&str, Vec<&HeadEntry>> {
 }
 
 /// The names whose entries a changed file's rows differ in: an entry came,
-/// went or reads other names, or same-named entries changed places.
+/// went or reads other names, or same-named entries changed places; and
+/// every entry's name when the file's package or imports changed, which
+/// decide the types each name its heads write can mean.
 fn seeds(changes: &JavaChanges) -> BTreeSet<String> {
     let mut seeds = BTreeSet::new();
     for change in changes.changes.values() {
+        if let (Some(old), Some(new)) = (&change.old_row, &change.new_row)
+            && old.scope != new.scope
+        {
+            seeds.extend(
+                old.entries
+                    .iter()
+                    .chain(&new.entries)
+                    .map(|entry| entry.name.clone()),
+            );
+        }
         let old = entries_by_name(change.old_row.as_ref());
         let new = entries_by_name(change.new_row.as_ref());
         for name in old.keys().chain(new.keys()) {
@@ -450,8 +462,14 @@ mod tests {
         changes.changes.insert(
             "src/A.java".to_string(),
             Change {
-                old_row: (!old.is_empty()).then_some(HeadRow { entries: old }),
-                new_row: (!new.is_empty()).then_some(HeadRow { entries: new }),
+                old_row: (!old.is_empty()).then_some(HeadRow {
+                    entries: old,
+                    ..HeadRow::default()
+                }),
+                new_row: (!new.is_empty()).then_some(HeadRow {
+                    entries: new,
+                    ..HeadRow::default()
+                }),
                 ..Change::default()
             },
         );
@@ -499,9 +517,45 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_import_seeds_every_name_of_the_file() {
+        let row = |imports: &[&str]| HeadRow {
+            entries: vec![entry("Mid", &["Base"]), entry("Other", &["Root"])],
+            scope: codegraph_resolve::java_scope::HeadScope {
+                package: "m".to_string(),
+                single: imports.iter().map(|s| s.to_string()).collect(),
+                demand: Vec::new(),
+            },
+        };
+        let mut changes = JavaChanges::default();
+        changes.changes.insert(
+            "src/m/Mid.java".to_string(),
+            Change {
+                old_row: Some(row(&["x.Base"])),
+                new_row: Some(row(&["y.Base"])),
+                ..Change::default()
+            },
+        );
+        assert_eq!(
+            seeds(&changes),
+            BTreeSet::from(["Mid".to_string(), "Other".to_string()])
+        );
+        let mut same = JavaChanges::default();
+        same.changes.insert(
+            "src/m/Mid.java".to_string(),
+            Change {
+                old_row: Some(row(&["x.Base"])),
+                new_row: Some(row(&["x.Base"])),
+                ..Change::default()
+            },
+        );
+        assert!(seeds(&same).is_empty());
+    }
+
+    #[test]
     fn rows_round_trip() {
         let row = HeadRow {
             entries: vec![entry("Base", &["Root"]), entry("Child", &["Base"])],
+            ..HeadRow::default()
         };
         assert_eq!(HeadRow::decode(&row.encode()), Some(row));
         assert_eq!(HeadRow::decode("not json"), None);
