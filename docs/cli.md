@@ -2961,6 +2961,11 @@ line:
 Rebuilding the index: 201 of 402 indexed files need re-extracting (the threshold is 201)
 ```
 
+After a rebuild the `Synced` line counts every file the rebuild indexed as
+reindexed and reports no skipped or removed files: a file that was deleted is
+simply not in the new index. The diagnostics log's `filesRemoved` is 0 for the same
+reason.
+
 `--quiet` prints neither. While the index is rebuilt its state is `building`,
 as during `index --force`
 ([Read commands and `status` while another process writes the index](#read-commands-and-status-while-another-process-writes-the-index)),
