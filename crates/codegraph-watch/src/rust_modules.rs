@@ -1897,6 +1897,53 @@ impl Rows {
         }
     }
 
+    /// What a module-level `use` of the module at `block` of the file `path`
+    /// that binds `name` gives a path, which a module of that name declared
+    /// there shadows, or no longer does, as a path finds a declared module
+    /// ahead of an import (`pub use crate::a::x;` beside an inline `mod x
+    /// {}` that came): as for a `use` that came or went, the name, the item
+    /// its path ends in and, for one that binds a module, what each module
+    /// it may name holds below it, for the paths that see the `use`.
+    fn bound_names(
+        &mut self,
+        path: &str,
+        block: &str,
+        name: &str,
+        project_root: &Path,
+        out: &mut BTreeSet<String>,
+    ) {
+        let mut bound = Vec::new();
+        for row in self.of(path) {
+            for (is_pub, at, segs, local) in row.use_entries() {
+                if at == block && local == Some(name) {
+                    let segs: Vec<String> = segs.iter().map(|seg| (*seg).to_string()).collect();
+                    if !bound.contains(&(is_pub, segs.clone())) {
+                        bound.push((is_pub, segs));
+                    }
+                }
+            }
+        }
+        let writer = Target {
+            file: path.to_string(),
+            block: block.to_string(),
+        };
+        for (is_pub, segs) in bound {
+            out.insert(name.to_string());
+            if let Some(last) = segs.last() {
+                out.insert(last.clone());
+            }
+            let readers =
+                if !is_pub && !self.exposed(&writer, name, project_root, 0, &mut BTreeSet::new()) {
+                    Readers::inside(&writer)
+                } else {
+                    Readers::ANYWHERE
+                };
+            for target in self.glob_targets(path, block, &segs, project_root) {
+                self.path_tree(&target, &readers, project_root, out);
+            }
+        }
+    }
+
     /// The names a path finds in the module `name` that a glob over `segs`
     /// written in `path` (at `block`) may bring in: in each module the glob
     /// may name, the module of that name it declares (inline or as a file)
@@ -2406,6 +2453,9 @@ fn seeds(
         )
         .collect();
     for (block, name) in &moved_here {
+        // It shadows, or no longer shadows, what this module's `use` of its
+        // name binds.
+        rows.bound_names(path, block, name, project_root, names);
         let target = Target {
             file: path.to_string(),
             block: block.clone(),
@@ -2737,6 +2787,8 @@ pub(crate) fn rust_module_refresh(
                         project_root,
                         &mut names,
                     );
+                    // And what the parent's `use` of its name binds.
+                    rows.bound_names(&parent.file, &parent.block, name, project_root, &mut names);
                     // And in a module that reaches it other than through
                     // the parent's globs.
                     for (reacher, known_as) in rows.reachers(&parent, name, project_root) {
