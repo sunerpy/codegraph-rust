@@ -59,7 +59,9 @@ rebuild. The check sees what the database's next
 opener would see, including a version that is only in an un-checkpointed
 write-ahead log: where a log may exist, the main file and the log's committed
 frames are read into memory and checked there, as SQLite's recovery would apply
-them, so no `-wal` or `-shm` is created or folded. A database whose version cannot
+them, so no `-wal` or `-shm` is created or folded. A sync beside no log, or an
+empty one, reads the version through its read-only open of the main file
+([Connection policy](#connection-policy)). A database whose version cannot
 be read is refused as well. A rebuild still replaces a file that is not a SQLite
 database at all. `uninit --force` skips the schema check and removes such an
 index from the states it accepts (current, replaced, building, outdated,
@@ -868,6 +870,36 @@ building namespace unreadable rather than publishing a partial database.
 Readers and writers are state-gated. The permanent lock file is a capability tied
 to the resolved database parent; a path string or stale PID alone is not write
 authority.
+
+A read-only open of a `current` index, as read commands, `status`, each MCP
+tool call, each viewer request and the watcher's drift check make, and a sync's
+corroboration of one open the main database file where it is: SQLite's
+read-only mode through an `immutable` `file:` URI, with no `mmap_size` set.
+Every byte of the path outside `A-Z a-z 0-9 - . _ ~` is percent-encoded in the
+URI, so SQLite opens the file the path names; a path holding a NUL byte is
+refused. SQLite reads the pages a query needs, takes no lock, does not look for
+changes another connection made, and never opens or creates `-wal` or `-shm`.
+Such an open reads what the last checkpoint left in the main file and writes
+nothing. A read refuses a database beside a sidecar, so for a read the main
+file is the whole database; a sync, which accepts a live reader's sidecars,
+reads the committed frames of a non-empty `-wal` separately for its schema
+check ([Initialization and migration](#initialization-and-migration)). An open
+that fails names the database by its path. An empty database file reads as a
+database with no tables, so a read finds it
+[replaced](#database-binding).
+
+A read stays consistent because of the shared lease it holds for its whole
+life: a writer that takes the exclusive lease waits for it, so no cooperating
+writer changes the file under it, and each read lasts one command, one tool
+call or one request. A rename that replaces the database leaves a running read
+on the file it opened. A process that ignores the lease and rewrites the main
+file in place while a read is open, such as `cp` over it, `rsync --inplace`, or
+a `sqlite3` shell that checkpoints into it, can make that read return rows of
+the new content without an error, or fail with `SQLITE_CORRUPT`. A
+`.codegraph` directory that Windows and WSL share is exposed the same way.
+Either way the next open checks the file it finds: it refuses one beside a
+sidecar, and answers one that is not the database the namespace published as
+replaced.
 
 ## Database binding
 

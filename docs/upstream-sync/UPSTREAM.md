@@ -133,8 +133,6 @@
   - value references in `.jsx` files (`has_value_refs` lacks JSX, OD-B68);
   - a shorter sync-convergence matrix on Windows CI, such as an in-process CLI
     driver (OD-B77);
-  - the read-only open's read of the whole main database into memory, untimed
-    in a single-file sync (OD-B91);
   - a rebuild in place of a sync that would re-extract too many files
     (OD-B92);
   - running the synthesis passes in parallel, W9-00's row 9, `DEFER` with its
@@ -377,6 +375,37 @@ below remain immutable historical evidence.
 > that records colby parity — do not infer it from `Cargo.toml`.
 
 ## Sync log
+
+### 2026-12-13 — A read-only open reads a published index in place
+
+Not an upstream port: a Rust-side performance change. Upstream has no
+matching commit. Its long-lived query workers keep SQLite's pages themselves,
+which the v1.6.4 audit records as `N/A` (row 169, `f92bdcae`), and its read
+commands and `status` open the index read-only without migrating or repairing
+it, which Rust already does (rows 67 and 75).
+
+A read-only open of a current index read the whole main database file into
+memory and queried a deserialized copy of it, and a sync's corroboration read
+the file twice. Read commands, `status`, each MCP tool call, each viewer
+request and the watcher's drift check now open the main file where it is,
+through a read-only, `immutable` `file:` URI: SQLite reads the pages a query
+needs, takes no lock, and never opens or creates `-wal` or `-shm`
+([`data-model.md`](../data-model.md#connection-policy)). A sync reads the
+database with its write-ahead log for the schema check only beside a
+non-empty log. A read makes the same checks in the same order as before, and
+an open that fails names the database's path as it did. An empty database
+file is now answered as replaced, as another tool's SQLite file is, where the
+open failed before. This takes the whole-file read (OD-B91) off the list left
+for the next round. It is on the branch and unreleased.
+
+The graph, the schema and every answer are unchanged, so there is no
+extraction-version bump, and the MCP structural goldens are unchanged. Store
+tests check that a read, a status open and a sync beside no log read no
+database image into memory (a counter in test builds only), that the open
+reads the database at paths a URI has to escape on each platform and beside a
+live writer, and that it leaves the database's bytes and modification time as
+they were; the CLI's read commands are checked the same way, and the error for
+a database the process may not open is the one the path itself gives.
 
 ### 2026-12-13 — `337a41f5` (#3407) PORTED: explore answers a question about one symbol with its definition and every use
 
