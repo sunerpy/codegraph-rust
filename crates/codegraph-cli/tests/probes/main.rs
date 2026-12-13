@@ -49369,7 +49369,9 @@ mod explore_one_symbol {
     fn keeps_a_busy_symbol_within_the_tier_ceiling() {
         let mut core = vec!["export function hubCall(n: number): number {".to_string()];
         for line in 0..300 {
-            core.push(format!("  const value{line} = n + {line}; // keeps the body long"));
+            core.push(format!(
+                "  const value{line} = n + {line}; // keeps the body long"
+            ));
         }
         core.push("  return n;".to_string());
         core.push("}".to_string());
@@ -49377,7 +49379,10 @@ mod explore_one_symbol {
         let mut project = Project::named("one-symbol-busy").file("src/core.ts", &lines(&core));
         let padding = " + 0".repeat(30);
         for file in 0..30 {
-            let mut body = vec!["import { hubCall } from './core';".to_string(), String::new()];
+            let mut body = vec![
+                "import { hubCall } from './core';".to_string(),
+                String::new(),
+            ];
             for caller in 0..10 {
                 body.push(format!(
                     "export function caller{file}x{caller}(): number {{ return hubCall({caller}) + hubCall({file}){padding}; }}"
