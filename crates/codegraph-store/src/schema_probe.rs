@@ -89,6 +89,12 @@ pub(crate) fn probe_schema_version(db_path: &Path) -> Result<ProbedSchema, Schem
         Ok(ProbedSchema::Version(version.unwrap_or(0)))
     };
     if readable_in_place(&image) {
+        // Test builds count this image as one read into memory, as
+        // `SqliteImage::copy_from` counts the copy it makes.
+        #[cfg(test)]
+        crate::connection::IMAGE_BYTES_READ.with(|read| {
+            read.set(read.get() + u64::try_from(image.len()).unwrap_or(u64::MAX));
+        });
         return Ok(read_image_in_place(&mut image, read_version)?);
     }
     let mut conn = Connection::open_in_memory()?;
