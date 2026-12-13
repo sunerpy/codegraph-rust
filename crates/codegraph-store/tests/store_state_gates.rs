@@ -675,6 +675,43 @@ fn reads_leave_the_database_bytes_and_modification_time_as_they_were() {
     }
 }
 
+/// A `Current` index whose database file is empty is not the database the
+/// namespace published: SQLite reads an empty file as a database holding no
+/// table, so it records no extraction stamp, and a read and a status open
+/// answer it as replaced, as they answer another tool's SQLite file. Nothing
+/// is changed.
+#[test]
+fn an_empty_database_file_is_answered_as_replaced() {
+    let project = TempProject::new("empty-database");
+    let paths = stage_current(&project, Some(&CURRENT_EXTRACTION_VERSION.to_string()));
+    std::fs::write(paths.current_db(), b"").expect("empty the database file");
+    let before = snapshot_tree(project.path());
+
+    let error = Store::open_for_read(&paths, deadline(), || false)
+        .expect_err("an empty database is not read");
+    assert!(
+        matches!(
+            error,
+            StoreError::StateRejected {
+                status: ExtractionStatus::Replaced {
+                    reason: ReplacedReason::StampMissing
+                }
+            }
+        ),
+        "{error:?}"
+    );
+    let opened = Store::open_for_status(&paths, deadline(), || false).expect("status open");
+    assert_eq!(
+        opened.status,
+        Some(ExtractionStatus::Replaced {
+            reason: ReplacedReason::StampMissing
+        })
+    );
+    assert!(opened.store().is_none());
+    drop(opened);
+    assert_snapshot_unchanged(&before, &snapshot_tree(project.path()));
+}
+
 /// A database the process may not open (mode 000) fails a read and a status
 /// open with the error that names the database's path: SQLite's message
 /// names that path and nothing else, as it does when SQLite is handed the

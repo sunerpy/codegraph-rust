@@ -11371,13 +11371,13 @@ fn latest_indexed_at(store: &Store) -> Result<Option<i64>> {
 }
 
 fn journal_mode(store: &Store) -> Result<String> {
-    // A state-gated reader executes queries against a private deserialized
-    // in-memory image so it cannot create `-wal`/`-shm` sidecars. Its PRAGMA
-    // therefore reports `memory`, not the authoritative main database's mode.
-    // While the Store retains its shared lease, inspect SQLite's two format
-    // bytes instead: 2/2 is the durable WAL marker. Fall back to PRAGMA for
-    // legacy/non-WAL stores where the header cannot distinguish every rollback
-    // journal variant.
+    // A state-gated reader opens the main database file immutable, so SQLite
+    // never opens its write-ahead log and cannot create `-wal`/`-shm`
+    // sidecars. Its PRAGMA therefore reports `delete`, not the authoritative
+    // main database's mode. While the Store retains its shared lease, inspect
+    // SQLite's two format bytes instead: 2/2 is the durable WAL marker. Fall
+    // back to PRAGMA for legacy/non-WAL stores where the header cannot
+    // distinguish every rollback journal variant.
     let mut header = [0_u8; 20];
     codegraph_core::source_file::open_regular_file(store.path())?
         .0
