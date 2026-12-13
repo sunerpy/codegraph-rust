@@ -2076,10 +2076,10 @@ to match.
   and its initializer is skipped, so the initializer is walked; colby takes
   the comment for the initializer and walks nothing (`walker.rs`). colby
   builds a class for a Kotlin object expression (`object_literal`), whose
-  members are its methods. The port builds none yet: the members of an object
-  expression a property holds, a function an accessor declares and a class a
-  lambda in the initializer declares are nodes under the property
-  (`Tasks::job::run`). What a Java field's or constant's initializer, a Kotlin
+  members are its methods, and so does the port
+  (`Tasks::job::<Runnable$anon@4>::run`); a function an accessor declares and
+  a class a lambda in the initializer declares are nodes under the property.
+  What a Java field's or constant's initializer, a Kotlin
   property's code or a Scala value's initializer declares, and what that
   nests (`F::r::Helper`, `Holders::built::Local::Deep`, `V::built::Loc`), is
   reached by name only from inside the declaration's own lines
