@@ -13013,3 +13013,118 @@ pub fn rust_path_beside_a_use_of_the_parents_module_converges_as_its_file_named_
         .no_edge_before("function go", "calls", "function x @src/e.rs")
         .edge_after("function go", "calls", "function x @src/e.rs")
 }
+
+/// `src/o.rs` binds the module `x` of `src/a.rs` by `pub use crate::a::x;`,
+/// and `src/p.rs` calls `crate::o::x::w()`, which `src/a/x.rs` holds; an
+/// inline module `x` comes in `src/o.rs` beside the `use`, which a path
+/// finds ahead of the import, so the call is left unresolved.
+pub fn rust_path_through_a_pub_use_of_a_module_converges_as_an_inline_module_of_its_name_comes_beside_it()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/a.rs", "pub mod x;\n")
+        .file("src/a/x.rs", "pub fn w() {}\n")
+        .file("src/lib.rs", "pub mod a;\npub mod o;\npub mod p;\n")
+        .file("src/o.rs", "pub use crate::a::x;\npub fn of() {}\n")
+        .file("src/p.rs", "pub fn go_p() {\n    crate::o::x::w();\n}\n")
+        .write(
+            "src/o.rs",
+            "pub use crate::a::x;\npub mod x {\n    pub fn u() {}\n}\npub fn of() {}\n",
+        )
+        .edge_before("function go_p", "calls", "function w @src/a/x.rs")
+        .no_edge_after("function go_p", "calls", "function w @src/a/x.rs")
+}
+
+/// And as it goes.
+pub fn rust_path_through_a_pub_use_of_a_module_converges_as_an_inline_module_of_its_name_goes_beside_it()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/a.rs", "pub mod x;\n")
+        .file("src/a/x.rs", "pub fn w() {}\n")
+        .file("src/lib.rs", "pub mod a;\npub mod o;\npub mod p;\n")
+        .file(
+            "src/o.rs",
+            "pub use crate::a::x;\npub mod x {\n    pub fn u() {}\n}\npub fn of() {}\n",
+        )
+        .file("src/p.rs", "pub fn go_p() {\n    crate::o::x::w();\n}\n")
+        .write("src/o.rs", "pub use crate::a::x;\npub fn of() {}\n")
+        .no_edge_before("function go_p", "calls", "function w @src/a/x.rs")
+        .edge_after("function go_p", "calls", "function w @src/a/x.rs")
+}
+
+/// `src/o.rs` binds the module `x` of `src/a.rs` by a private `use
+/// crate::a::x;`, and its child `src/o/c.rs` calls `super::x::w()`; an
+/// inline module `x` comes in `src/o.rs` beside the `use`, which a path
+/// finds ahead of the import.
+pub fn rust_path_through_a_private_use_of_a_module_converges_as_an_inline_module_of_its_name_comes_beside_it()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/a.rs", "pub mod x;\n")
+        .file("src/a/x.rs", "pub fn w() {}\n")
+        .file("src/lib.rs", "pub mod a;\npub mod o;\npub mod p;\n")
+        .file("src/o.rs", "pub mod c;\nuse crate::a::x;\npub fn of() {}\n")
+        .file("src/o/c.rs", "pub fn go_c() {\n    super::x::w();\n}\n")
+        .file("src/p.rs", "pub fn pf() {}\n")
+        .write(
+            "src/o.rs",
+            "pub mod c;\nuse crate::a::x;\npub mod x {\n    pub fn u() {}\n}\npub fn of() {}\n",
+        )
+        .edge_before("function go_c", "calls", "function w @src/a/x.rs")
+        .no_edge_after("function go_c", "calls", "function w @src/a/x.rs")
+}
+
+/// And as it goes.
+pub fn rust_path_through_a_private_use_of_a_module_converges_as_an_inline_module_of_its_name_goes_beside_it()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/a.rs", "pub mod x;\n")
+        .file("src/a/x.rs", "pub fn w() {}\n")
+        .file("src/lib.rs", "pub mod a;\npub mod o;\npub mod p;\n")
+        .file(
+            "src/o.rs",
+            "pub mod c;\nuse crate::a::x;\npub mod x {\n    pub fn u() {}\n}\npub fn of() {}\n",
+        )
+        .file("src/o/c.rs", "pub fn go_c() {\n    super::x::w();\n}\n")
+        .file("src/p.rs", "pub fn pf() {}\n")
+        .write("src/o.rs", "pub mod c;\nuse crate::a::x;\npub fn of() {}\n")
+        .no_edge_before("function go_c", "calls", "function w @src/a/x.rs")
+        .edge_after("function go_c", "calls", "function w @src/a/x.rs")
+}
+
+/// As the inline module case, with the file `src/o/x.rs` coming beside the
+/// private `use crate::a::x;` of `src/o.rs`: the library holds the module
+/// `x` by its file, which a path finds ahead of the import.
+pub fn rust_path_through_a_private_use_of_a_module_converges_as_a_file_of_its_name_comes_beside_it()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/a.rs", "pub mod x;\n")
+        .file("src/a/x.rs", "pub fn w() {}\n")
+        .file("src/lib.rs", "pub mod a;\npub mod o;\npub mod p;\n")
+        .file("src/o.rs", "pub mod c;\nuse crate::a::x;\npub fn of() {}\n")
+        .file("src/o/c.rs", "pub fn go_c() {\n    super::x::w();\n}\n")
+        .file("src/p.rs", "pub fn pf() {}\n")
+        .write("src/o/x.rs", "pub fn u() {}\n")
+        .edge_before("function go_c", "calls", "function w @src/a/x.rs")
+        .no_edge_after("function go_c", "calls", "function w @src/a/x.rs")
+}
+
+/// And as it goes.
+pub fn rust_path_through_a_private_use_of_a_module_converges_as_a_file_of_its_name_goes_beside_it()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/a.rs", "pub mod x;\n")
+        .file("src/a/x.rs", "pub fn w() {}\n")
+        .file("src/lib.rs", "pub mod a;\npub mod o;\npub mod p;\n")
+        .file("src/o.rs", "pub mod c;\nuse crate::a::x;\npub fn of() {}\n")
+        .file("src/o/c.rs", "pub fn go_c() {\n    super::x::w();\n}\n")
+        .file("src/o/x.rs", "pub fn u() {}\n")
+        .file("src/p.rs", "pub fn pf() {}\n")
+        .remove("src/o/x.rs")
+        .no_edge_before("function go_c", "calls", "function w @src/a/x.rs")
+        .edge_after("function go_c", "calls", "function w @src/a/x.rs")
+}
