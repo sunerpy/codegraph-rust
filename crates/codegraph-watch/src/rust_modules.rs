@@ -2423,7 +2423,7 @@ fn seeds(
                 .filter_map(|entry| pub_mod_entry(entry))
                 .map(|(block, name)| (block.to_string(), name.to_string())),
         )
-        .chain(old.mods.symmetric_difference(&new.mods).flat_map(|name| {
+        .chain(moved_mod_names(old, new).into_iter().flat_map(|name| {
             [old, new]
                 .into_iter()
                 .flat_map(|row| row.use_entries())
@@ -2453,11 +2453,13 @@ fn seeds(
                 .filter_map(|entry| pub_mod_entry(entry))
                 .map(|(block, name)| (block.to_string(), name.to_string())),
         )
-        // A `mod` line, which the row records by its name alone: at the
-        // file's top level, and in each module of the file whose `use` binds
-        // the name (an inline module's `pub use crate::a::x;` beside its
-        // `mod x;`).
-        .chain(old.mods.symmetric_difference(&new.mods).flat_map(|name| {
+        // A `mod` line that came, went or moved: at the file's top level,
+        // at its block where the row records one (a name an inline module
+        // declares by a `mod` line), and in each module of the file whose
+        // `use` binds the name (an inline module's `pub use crate::a::x;`
+        // beside its `mod x;`).
+        .chain(mod_line_moves(old, new))
+        .chain(moved_mod_names(old, new).into_iter().flat_map(|name| {
             std::iter::once((String::new(), name.clone()))
                 .chain(
                     [old, new]
@@ -2500,9 +2502,9 @@ fn seeds(
             }
         }
     }
-    // A `mod` line that came or went in a target's root other than the
-    // library's: the resolver reads such a root's modules by its `mod`
-    // lines alone, so the file it names becomes a module of it, or stops
+    // A `mod` line that came, went or moved between the root's top level
+    // and its inline modules in a target's root other than the library's:
+    // the resolver reads such a root's modules by its `mod` lines alone, so the file it names becomes a module of it, or stops
     // being one, as if that file came or went: what it and the files below
     // it pass on, and those files re-resolve whole. Such a root's modules
     // live in its own directory (`src/bin/helper.rs` for `mod helper;` in
@@ -2512,14 +2514,15 @@ fn seeds(
     // `tests/it.rs` declares as `mod lib;`, `src/main/` for `src/main.rs`
     // read by the library as its module `main`); a root named mod.rs has
     // none.
-    if old.mods != new.mods && rows.graph(project_root).is_other_root(path) {
+    let moved_mods = moved_mod_names(old, new);
+    if !moved_mods.is_empty() && rows.graph(project_root).is_other_root(path) {
         let root_dir = path.rsplit_once('/').map_or("", |(dir, _)| dir).to_string();
         let mut dirs: Vec<String> = Vec::new();
         for dir in std::iter::once(root_dir).chain(rows.roots.alt_dir(path)) {
             dirs.push(dir.clone());
             dirs.extend(old.blocks.union(&new.blocks).map(|block| join(&dir, block)));
         }
-        for name in old.mods.symmetric_difference(&new.mods) {
+        for name in &moved_mods {
             for at in &dirs {
                 let at = join(at, name);
                 let files = [format!("{at}.rs"), join(&at, "mod.rs")];
@@ -2597,20 +2600,45 @@ fn has_glob(row: &ModuleRow) -> bool {
     row.use_entries().any(|(_, _, _, local)| local.is_none())
 }
 
+/// The `mod` lines that came, went or moved between the file's top level and
+/// its inline modules, or between two of them, each by its block and its
+/// name: the row records a `mod` line by its name (at the top level here),
+/// and by its block for a name an inline module declares by one.
+fn mod_line_moves(old: &ModuleRow, new: &ModuleRow) -> BTreeSet<(String, String)> {
+    old.mods
+        .symmetric_difference(&new.mods)
+        .map(|name| (String::new(), name.clone()))
+        .chain(
+            old.nested_mods
+                .symmetric_difference(&new.nested_mods)
+                .filter_map(|entry| entry.split_once('|'))
+                .map(|(block, name)| (block.to_string(), name.to_string())),
+        )
+        .collect()
+}
+
+/// The names of [`mod_line_moves`].
+fn moved_mod_names(old: &ModuleRow, new: &ModuleRow) -> BTreeSet<String> {
+    mod_line_moves(old, new)
+        .into_iter()
+        .map(|(_, name)| name)
+        .collect()
+}
+
 /// Whether what one changed file's rows move takes the other rows to tell:
 /// a module-level `use`, a `#[path]`, an inline module or a module declared
 /// `pub` that came or went, in a file with a glob, braces that stopped or
-/// started closing or a `mod` line that came or went, and a `mod` line that
-/// came or went of a name a `use` of the file binds, which a path finds
-/// ahead of the import.
+/// started closing or a `mod` line that came, went or moved, and a `mod`
+/// line that came, went or moved of a name a `use` of the file binds, which
+/// a path finds ahead of the import.
 fn walks_other_rows(old: &ModuleRow, new: &ModuleRow) -> bool {
+    let moved = moved_mod_names(old, new);
     old.uses != new.uses
         || old.path_mods != new.path_mods
         || old.blocks != new.blocks
         || old.pub_mods != new.pub_mods
-        || ((old.balanced != new.balanced || old.mods != new.mods)
-            && (has_glob(old) || has_glob(new)))
-        || old.mods.symmetric_difference(&new.mods).any(|name| {
+        || ((old.balanced != new.balanced || !moved.is_empty()) && (has_glob(old) || has_glob(new)))
+        || moved.iter().any(|name| {
             [old, new].into_iter().any(|row| {
                 row.use_entries()
                     .any(|(_, _, _, local)| local == Some(name.as_str()))
@@ -2731,8 +2759,11 @@ pub(crate) fn rust_module_refresh(
             .changes
             .iter()
             .filter(|(_, change)| {
-                change.old_row.as_ref().unwrap_or(&empty).mods
-                    != change.new_row.as_ref().unwrap_or(&empty).mods
+                !moved_mod_names(
+                    change.old_row.as_ref().unwrap_or(&empty),
+                    change.new_row.as_ref().unwrap_or(&empty),
+                )
+                .is_empty()
             })
             .map(|(path, _)| path)
             .collect();

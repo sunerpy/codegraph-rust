@@ -257,6 +257,9 @@ pub(crate) struct RustLayout {
     pub(crate) uses_read: bool,
     /// `mod name;` with no `#[path]` of its own.
     pub(crate) mods: BTreeSet<String>,
+    /// Each of those by the open brace of the inline module it is declared
+    /// in (`None` for the top level) and its name, in source order.
+    pub(crate) mod_lines: Vec<(Option<usize>, String)>,
     /// Modules declared with a `#[path = "…"]` of their own, whose file
     /// cannot be told from their name.
     pub(crate) path_mods: BTreeSet<String>,
@@ -640,6 +643,10 @@ impl RustLayout {
             };
             if !path_mod_at.contains(&whole.start()) {
                 layout.mods.insert(name.as_str().to_string());
+                layout.mod_lines.push((
+                    block_at(&layout.blocks, whole.start()),
+                    name.as_str().to_string(),
+                ));
             }
         }
         // Every declaration, `mod name;` or `mod name {`, by the inline
@@ -3259,6 +3266,13 @@ pub struct ModuleRow {
     pub held: BTreeSet<(String, String)>,
     /// `mod name;` with no `#[path]` of its own.
     pub mods: BTreeSet<String>,
+    /// Each of those of a name an inline module declares by one, by the
+    /// path of names of the inline module it is declared in (empty for the
+    /// top level) and its name (`inner|x`, `|x`): a `mod` line that moves
+    /// between the top level and an inline module, or between two, moves
+    /// what a path through the name finds, though `mods` stays.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub nested_mods: BTreeSet<String>,
     /// Modules declared with a `#[path]` of their own.
     pub path_mods: BTreeSet<String>,
     /// Each module it declares `pub` (of any reach but `pub(self)`), inline
@@ -3328,6 +3342,18 @@ impl ModuleRow {
         }
         for block in &layout.blocks {
             row.blocks.insert(block_path(Some(block.open)));
+        }
+        let nested: BTreeSet<&str> = layout
+            .mod_lines
+            .iter()
+            .filter(|(open, _)| open.is_some())
+            .map(|(_, name)| name.as_str())
+            .collect();
+        for (open, name) in &layout.mod_lines {
+            if nested.contains(name.as_str()) {
+                row.nested_mods
+                    .insert(format!("{}|{name}", block_path(*open)));
+            }
         }
         for ((open, name), reach) in &layout.mod_decls {
             match reach {
@@ -3744,6 +3770,33 @@ fn reuse() {}
             .collect();
         assert_eq!(held, [("put", "b"), ("take", "a")]);
         assert!(ModuleRow::of("fn f() {}\n", &[]).held.is_empty());
+    }
+
+    /// A row records each `mod` line of a name an inline module declares by
+    /// one with its block, the top level's too, and none for a file whose
+    /// `mod` lines are all at its top level, whose row encodes as before.
+    #[test]
+    fn a_row_records_the_block_of_a_mod_line_of_a_name_an_inline_module_declares() {
+        let row = ModuleRow::of(
+            "mod x;\nmod z;\npub mod inner {\n    mod x;\n    mod y;\n    pub mod deep {\n        mod y;\n    }\n}\n",
+            &[],
+        );
+        assert_eq!(
+            row.mods,
+            BTreeSet::from(["x".to_string(), "y".to_string(), "z".to_string()])
+        );
+        assert_eq!(
+            row.nested_mods,
+            BTreeSet::from([
+                "|x".to_string(),
+                "inner/deep|y".to_string(),
+                "inner|x".to_string(),
+                "inner|y".to_string(),
+            ])
+        );
+        let top = ModuleRow::of("mod x;\npub mod inner {\n    pub fn f() {}\n}\n", &[]);
+        assert!(top.nested_mods.is_empty());
+        assert!(!top.encode().contains("nested_mods"));
     }
 
     #[test]
