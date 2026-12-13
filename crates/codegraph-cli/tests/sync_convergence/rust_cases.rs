@@ -12377,3 +12377,328 @@ pub fn rust_glob_of_the_library_root_a_binary_declares_converges_as_an_inline_mo
         .no_edge_before("function go_m", "calls", "function w @src/lib/inner/x.rs")
         .edge_after("function go_m", "calls", "function w @src/lib/inner/x.rs")
 }
+
+/// `src/util.rs` declares `pub mod lib;`, whose file `src/util/lib.rs` is no
+/// target's root and declares `pub mod x;` (`src/util/lib/x.rs`), and
+/// `src/p.rs` globs `src/o.rs` and calls `x::w()`; `src/o.rs` gains `pub use
+/// crate::util::lib::*;`, which brings `x` in.
+pub fn rust_glob_through_a_pub_glob_of_a_module_file_named_lib_rs_converges_as_the_glob_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod util;\npub mod o;\npub mod p;\n")
+        .file("src/o.rs", "pub fn of() {}\n")
+        .file(
+            "src/p.rs",
+            "use crate::o::*;\npub fn go_p() {\n    x::w();\n}\n",
+        )
+        .file("src/util.rs", "pub mod lib;\n")
+        .file("src/util/lib.rs", "pub mod x;\npub fn hf() {}\n")
+        .file("src/util/lib/x.rs", "pub fn w() {}\n")
+        .write("src/o.rs", "pub use crate::util::lib::*;\npub fn of() {}\n")
+        .no_edge_before("function go_p", "calls", "function w @src/util/lib/x.rs")
+        .edge_after("function go_p", "calls", "function w @src/util/lib/x.rs")
+}
+
+/// And as it goes.
+pub fn rust_glob_through_a_pub_glob_of_a_module_file_named_lib_rs_converges_as_the_glob_goes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod util;\npub mod o;\npub mod p;\n")
+        .file("src/o.rs", "pub use crate::util::lib::*;\npub fn of() {}\n")
+        .file(
+            "src/p.rs",
+            "use crate::o::*;\npub fn go_p() {\n    x::w();\n}\n",
+        )
+        .file("src/util.rs", "pub mod lib;\n")
+        .file("src/util/lib.rs", "pub mod x;\npub fn hf() {}\n")
+        .file("src/util/lib/x.rs", "pub fn w() {}\n")
+        .write("src/o.rs", "pub fn of() {}\n")
+        .edge_before("function go_p", "calls", "function w @src/util/lib/x.rs")
+        .no_edge_after("function go_p", "calls", "function w @src/util/lib/x.rs")
+}
+
+/// `src/util.rs` declares `pub mod main;`, whose file `src/util/main.rs` is
+/// no target's root and declares `pub mod x;` (`src/util/main/x.rs`), and
+/// `src/p.rs` calls `crate::o::main::x::w()`; `src/o.rs` gains `pub use
+/// crate::util::main;`, which binds `main` there.
+pub fn rust_path_through_a_pub_use_of_a_module_file_named_main_rs_converges_as_the_use_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod util;\npub mod o;\npub mod p;\n")
+        .file("src/o.rs", "pub fn of() {}\n")
+        .file(
+            "src/p.rs",
+            "pub fn go_p() {\n    crate::o::main::x::w();\n}\n",
+        )
+        .file("src/util.rs", "pub mod main;\n")
+        .file("src/util/main.rs", "pub mod x;\npub fn hf() {}\n")
+        .file("src/util/main/x.rs", "pub fn w() {}\n")
+        .write("src/o.rs", "pub use crate::util::main;\npub fn of() {}\n")
+        .no_edge_before("function go_p", "calls", "function w @src/util/main/x.rs")
+        .edge_after("function go_p", "calls", "function w @src/util/main/x.rs")
+}
+
+/// And as it goes.
+pub fn rust_path_through_a_pub_use_of_a_module_file_named_main_rs_converges_as_the_use_goes() -> Case
+{
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod util;\npub mod o;\npub mod p;\n")
+        .file("src/o.rs", "pub use crate::util::main;\npub fn of() {}\n")
+        .file(
+            "src/p.rs",
+            "pub fn go_p() {\n    crate::o::main::x::w();\n}\n",
+        )
+        .file("src/util.rs", "pub mod main;\n")
+        .file("src/util/main.rs", "pub mod x;\npub fn hf() {}\n")
+        .file("src/util/main/x.rs", "pub fn w() {}\n")
+        .write("src/o.rs", "pub fn of() {}\n")
+        .edge_before("function go_p", "calls", "function w @src/util/main/x.rs")
+        .no_edge_after("function go_p", "calls", "function w @src/util/main/x.rs")
+}
+
+/// The library declares `pub mod main;` for the binary root `src/main.rs`,
+/// which declares `pub mod x;` (`src/main/x.rs`, in the directory of its
+/// name), and `src/p.rs` globs `src/o.rs` and calls `x::w()`; `src/o.rs`
+/// gains `pub use crate::main::*;`, which brings `x` in.
+pub fn rust_glob_through_a_pub_glob_of_the_binary_root_the_library_reads_converges_as_the_glob_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod main;\npub mod o;\npub mod p;\n")
+        .file("src/main.rs", "pub mod x;\npub fn hf() {}\nfn main() {}\n")
+        .file("src/main/x.rs", "pub fn w() {}\n")
+        .file("src/o.rs", "pub fn of() {}\n")
+        .file(
+            "src/p.rs",
+            "use crate::o::*;\npub fn go_p() {\n    x::w();\n}\n",
+        )
+        .write("src/o.rs", "pub use crate::main::*;\npub fn of() {}\n")
+        .no_edge_before("function go_p", "calls", "function w @src/main/x.rs")
+        .edge_after("function go_p", "calls", "function w @src/main/x.rs")
+}
+
+/// And as it goes.
+pub fn rust_glob_through_a_pub_glob_of_the_binary_root_the_library_reads_converges_as_the_glob_goes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod main;\npub mod o;\npub mod p;\n")
+        .file("src/main.rs", "pub mod x;\npub fn hf() {}\nfn main() {}\n")
+        .file("src/main/x.rs", "pub fn w() {}\n")
+        .file("src/o.rs", "pub use crate::main::*;\npub fn of() {}\n")
+        .file(
+            "src/p.rs",
+            "use crate::o::*;\npub fn go_p() {\n    x::w();\n}\n",
+        )
+        .write("src/o.rs", "pub fn of() {}\n")
+        .edge_before("function go_p", "calls", "function w @src/main/x.rs")
+        .no_edge_after("function go_p", "calls", "function w @src/main/x.rs")
+}
+
+/// The library declares `pub mod main;` for the binary root `src/main.rs`,
+/// which declares `pub mod x;` (`src/main/x.rs`), and `src/p.rs` calls
+/// `crate::o::x::w()`; `src/o.rs` gains `pub use crate::main::*;`, which
+/// passes `x` on.
+pub fn rust_path_through_a_pub_glob_of_the_binary_root_the_library_reads_converges_as_the_glob_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod main;\npub mod o;\npub mod p;\n")
+        .file("src/main.rs", "pub mod x;\npub fn hf() {}\nfn main() {}\n")
+        .file("src/main/x.rs", "pub fn w() {}\n")
+        .file("src/o.rs", "pub fn of() {}\n")
+        .file("src/p.rs", "pub fn go_p() {\n    crate::o::x::w();\n}\n")
+        .write("src/o.rs", "pub use crate::main::*;\npub fn of() {}\n")
+        .no_edge_before("function go_p", "calls", "function w @src/main/x.rs")
+        .edge_after("function go_p", "calls", "function w @src/main/x.rs")
+}
+
+/// And as it goes.
+pub fn rust_path_through_a_pub_glob_of_the_binary_root_the_library_reads_converges_as_the_glob_goes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod main;\npub mod o;\npub mod p;\n")
+        .file("src/main.rs", "pub mod x;\npub fn hf() {}\nfn main() {}\n")
+        .file("src/main/x.rs", "pub fn w() {}\n")
+        .file("src/o.rs", "pub use crate::main::*;\npub fn of() {}\n")
+        .file("src/p.rs", "pub fn go_p() {\n    crate::o::x::w();\n}\n")
+        .write("src/o.rs", "pub fn of() {}\n")
+        .edge_before("function go_p", "calls", "function w @src/main/x.rs")
+        .no_edge_after("function go_p", "calls", "function w @src/main/x.rs")
+}
+
+/// The library declares `pub mod main;` for the binary root `src/main.rs`,
+/// which declares `pub mod x;` (`src/main/x.rs`), and `src/p.rs` calls
+/// `crate::o::m2::x::w()`; `src/o.rs` gains `pub use crate::main as m2;`.
+pub fn rust_path_through_a_pub_rename_of_the_binary_root_the_library_reads_converges_as_the_rename_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod main;\npub mod o;\npub mod p;\n")
+        .file("src/main.rs", "pub mod x;\npub fn hf() {}\nfn main() {}\n")
+        .file("src/main/x.rs", "pub fn w() {}\n")
+        .file("src/o.rs", "pub fn of() {}\n")
+        .file(
+            "src/p.rs",
+            "pub fn go_p() {\n    crate::o::m2::x::w();\n}\n",
+        )
+        .write("src/o.rs", "pub use crate::main as m2;\npub fn of() {}\n")
+        .no_edge_before("function go_p", "calls", "function w @src/main/x.rs")
+        .edge_after("function go_p", "calls", "function w @src/main/x.rs")
+}
+
+/// And as it goes.
+pub fn rust_path_through_a_pub_rename_of_the_binary_root_the_library_reads_converges_as_the_rename_goes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod main;\npub mod o;\npub mod p;\n")
+        .file("src/main.rs", "pub mod x;\npub fn hf() {}\nfn main() {}\n")
+        .file("src/main/x.rs", "pub fn w() {}\n")
+        .file("src/o.rs", "pub use crate::main as m2;\npub fn of() {}\n")
+        .file(
+            "src/p.rs",
+            "pub fn go_p() {\n    crate::o::m2::x::w();\n}\n",
+        )
+        .write("src/o.rs", "pub fn of() {}\n")
+        .edge_before("function go_p", "calls", "function w @src/main/x.rs")
+        .no_edge_after("function go_p", "calls", "function w @src/main/x.rs")
+}
+
+/// The library declares `pub mod main;` for the binary root `src/main.rs`,
+/// which declares `pub mod x;` (`src/main/x.rs`), and `src/p.rs` calls
+/// `crate::o::main::x::w()`; `src/o.rs` gains `pub use crate::main;`.
+pub fn rust_path_through_a_pub_use_of_the_binary_root_the_library_reads_converges_as_the_use_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod main;\npub mod o;\npub mod p;\n")
+        .file("src/main.rs", "pub mod x;\npub fn hf() {}\nfn main() {}\n")
+        .file("src/main/x.rs", "pub fn w() {}\n")
+        .file("src/o.rs", "pub fn of() {}\n")
+        .file(
+            "src/p.rs",
+            "pub fn go_p() {\n    crate::o::main::x::w();\n}\n",
+        )
+        .write("src/o.rs", "pub use crate::main;\npub fn of() {}\n")
+        .no_edge_before("function go_p", "calls", "function w @src/main/x.rs")
+        .edge_after("function go_p", "calls", "function w @src/main/x.rs")
+}
+
+/// And as it goes.
+pub fn rust_path_through_a_pub_use_of_the_binary_root_the_library_reads_converges_as_the_use_goes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod main;\npub mod o;\npub mod p;\n")
+        .file("src/main.rs", "pub mod x;\npub fn hf() {}\nfn main() {}\n")
+        .file("src/main/x.rs", "pub fn w() {}\n")
+        .file("src/o.rs", "pub use crate::main;\npub fn of() {}\n")
+        .file(
+            "src/p.rs",
+            "pub fn go_p() {\n    crate::o::main::x::w();\n}\n",
+        )
+        .write("src/o.rs", "pub fn of() {}\n")
+        .edge_before("function go_p", "calls", "function w @src/main/x.rs")
+        .no_edge_after("function go_p", "calls", "function w @src/main/x.rs")
+}
+
+/// The library declares `pub mod main;` for the binary root `src/main.rs`,
+/// which declares `pub mod x;` (`src/main/x.rs`), and `src/o/c.rs` calls
+/// `super::main::x::w()`; `src/o.rs` gains a private `use crate::main;`,
+/// which its child sees.
+pub fn rust_path_through_a_private_use_of_the_binary_root_the_library_reads_converges_as_the_use_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod main;\npub mod o;\npub mod p;\n")
+        .file("src/main.rs", "pub mod x;\npub fn hf() {}\nfn main() {}\n")
+        .file("src/main/x.rs", "pub fn w() {}\n")
+        .file("src/o.rs", "pub mod c;\n")
+        .file(
+            "src/o/c.rs",
+            "pub fn go_c() {\n    super::main::x::w();\n}\n",
+        )
+        .file("src/p.rs", "pub fn pf() {}\n")
+        .write("src/o.rs", "pub mod c;\nuse crate::main;\n")
+        .no_edge_before("function go_c", "calls", "function w @src/main/x.rs")
+        .edge_after("function go_c", "calls", "function w @src/main/x.rs")
+}
+
+/// And as it goes.
+pub fn rust_path_through_a_private_use_of_the_binary_root_the_library_reads_converges_as_the_use_goes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod main;\npub mod o;\npub mod p;\n")
+        .file("src/main.rs", "pub mod x;\npub fn hf() {}\nfn main() {}\n")
+        .file("src/main/x.rs", "pub fn w() {}\n")
+        .file("src/o.rs", "pub mod c;\nuse crate::main;\n")
+        .file(
+            "src/o/c.rs",
+            "pub fn go_c() {\n    super::main::x::w();\n}\n",
+        )
+        .file("src/p.rs", "pub fn pf() {}\n")
+        .write("src/o.rs", "pub mod c;\n")
+        .edge_before("function go_c", "calls", "function w @src/main/x.rs")
+        .no_edge_after("function go_c", "calls", "function w @src/main/x.rs")
+}
+
+/// `src/main.rs` declares `mod lib;` for the library root `src/lib.rs`, which
+/// declares `pub mod x;` (`src/lib/x.rs`, in the directory of its name),
+/// beside `mod common;` and `mod other;`, and `src/other/mod.rs` globs
+/// `common` and calls `x::w()`; `src/common/mod.rs` gains `pub use
+/// super::lib::*;`, which brings `x` in.
+pub fn rust_glob_through_a_pub_glob_of_the_library_root_a_binary_declares_converges_as_the_glob_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/common/mod.rs", "pub fn cf() {}\n")
+        .file("src/lib.rs", "pub mod x;\npub fn hf() {}\n")
+        .file("src/lib/x.rs", "pub fn w() {}\n")
+        .file(
+            "src/main.rs",
+            "mod lib;\nmod common;\nmod other;\nfn main() {}\n",
+        )
+        .file(
+            "src/other/mod.rs",
+            "use super::common::*;\npub fn go_other() {\n    x::w();\n}\n",
+        )
+        .file("src/x.rs", "pub fn v() {}\n")
+        .write(
+            "src/common/mod.rs",
+            "pub use super::lib::*;\npub fn cf() {}\n",
+        )
+        .no_edge_before("function go_other", "calls", "function w @src/lib/x.rs")
+        .edge_after("function go_other", "calls", "function w @src/lib/x.rs")
+}
+
+/// And as it goes.
+pub fn rust_glob_through_a_pub_glob_of_the_library_root_a_binary_declares_converges_as_the_glob_goes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file(
+            "src/common/mod.rs",
+            "pub use super::lib::*;\npub fn cf() {}\n",
+        )
+        .file("src/lib.rs", "pub mod x;\npub fn hf() {}\n")
+        .file("src/lib/x.rs", "pub fn w() {}\n")
+        .file(
+            "src/main.rs",
+            "mod lib;\nmod common;\nmod other;\nfn main() {}\n",
+        )
+        .file(
+            "src/other/mod.rs",
+            "use super::common::*;\npub fn go_other() {\n    x::w();\n}\n",
+        )
+        .file("src/x.rs", "pub fn v() {}\n")
+        .write("src/common/mod.rs", "pub fn cf() {}\n")
+        .edge_before("function go_other", "calls", "function w @src/lib/x.rs")
+        .no_edge_after("function go_other", "calls", "function w @src/lib/x.rs")
+}
