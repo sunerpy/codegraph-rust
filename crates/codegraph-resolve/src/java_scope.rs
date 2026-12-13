@@ -21,10 +21,6 @@ use crate::types::{RefView, ResolutionContext};
 /// How many type names a bare call's scope walk visits (upstream #2126).
 const SCOPE_TYPE_LIMIT: usize = 40;
 
-/// How many levels above a type its ancestors are read (upstream #2236
-/// `javaAncestorNames`, `depth < 4`).
-const ANCESTOR_DEPTH: usize = 4;
-
 /// The kinds a Java type declaration is indexed as. Upstream's
 /// `JAVA_TYPE_KINDS` and `JAVA_TYPE_KINDS_VISIBLE` also list `struct`,
 /// `trait`, `record` and `annotation`, which no Java node has.
@@ -586,50 +582,100 @@ fn anonymous_supertype<'n>(name: &'n str, qualified_name: &'n str) -> Option<&'n
         .map(|found| found.as_str())
 }
 
-/// The names the Java types of qualified name `qualified_name` extend or
-/// implement, and theirs up to [`ANCESTOR_DEPTH`] levels above, through
-/// every Java type of each name (upstream `javaAncestorNames`). Each type is
-/// read once, at the nearest level it is reached; upstream memoises each
-/// type at the depth it was first asked for, which makes a name's reach
-/// depend on resolution order (KEEP-RUST).
-fn ancestor_names(qualified_name: &str, context: &dyn ResolutionContext) -> HashSet<String> {
-    let mut names = HashSet::new();
-    let mut read = HashSet::new();
-    let mut level = vec![qualified_name.to_string()];
-    for depth in 0..=ANCESTOR_DEPTH {
-        let mut next = Vec::new();
-        for qualified in level {
-            if !read.insert(qualified.clone()) {
-                continue;
+/// The Java types a supertype `name` in `from`'s head can mean (upstream
+/// #3188 `javaSupertypeDecls`): those its file has in reach (its own, its
+/// package's, imported singly, on demand or through an imported owner) when
+/// it has any, else every type of the name. elasticsearch's
+/// `InternalGeoGrid implements GeoGrid` is its package's interface, and so
+/// inherits nothing from a record `GeoGrid` nested in another package.
+fn supertype_declarations(
+    name: &str,
+    from: &Node,
+    context: &dyn ResolutionContext,
+) -> Vec<Arc<Node>> {
+    let all: Vec<Arc<Node>> = context
+        .get_nodes_by_name_shared(name)
+        .into_iter()
+        .filter(|node| node.language == Language::Java && is_java_type_kind(node.kind))
+        .collect();
+    if all.len() < 2 {
+        return all;
+    }
+    let here = file_scope(&from.file_path, context);
+    let in_reach: Vec<Arc<Node>> = all
+        .iter()
+        .filter(|declaration| {
+            if declaration.file_path == from.file_path {
+                return true;
             }
-            let direct: Vec<String> = context
-                .get_nodes_by_qualified_name_shared(&qualified)
-                .iter()
-                .filter(|node| node.language == Language::Java && is_java_type_kind(node.kind))
-                .flat_map(|node| head_of(node, context).ancestors.clone())
-                .collect();
-            if depth < ANCESTOR_DEPTH {
-                for base in &direct {
-                    next.extend(
-                        context
-                            .get_nodes_by_name_shared(base)
-                            .into_iter()
-                            .filter(|node| {
-                                node.language == Language::Java
-                                    && is_java_type_kind(node.kind)
-                                    && node.qualified_name != qualified
-                            })
-                            .map(|node| node.qualified_name.clone()),
-                    );
+            let package = file_scope(&declaration.file_path, context).package.clone();
+            if package == here.package {
+                return true;
+            }
+            let segments: Vec<&str> = declaration.qualified_name.split("::").collect();
+            let path = if !package.is_empty() && segments.first() == Some(&package.as_str()) {
+                &segments[1..]
+            } else {
+                &segments[..]
+            };
+            let dotted = |parts: &[&str]| {
+                std::iter::once(package.as_str())
+                    .chain(parts.iter().copied())
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(".")
+            };
+            let fqn = dotted(path);
+            let owner = fqn.rsplit_once('.').map_or("", |(owner, _)| owner);
+            here.single.contains(&fqn)
+                || here.demand.contains(owner)
+                || (path.len() > 1 && here.single.contains(&dotted(&path[..1])))
+        })
+        .cloned()
+        .collect();
+    if in_reach.is_empty() { all } else { in_reach }
+}
+
+/// The names the Java types of qualified name `qualified_name` extend or
+/// implement, all the way up (upstream #3188 `javaAncestorNames`), each
+/// supertype name through the types its declaring head's file has in reach
+/// ([`supertype_declarations`]). A type is walked once, a cycle stops, and
+/// only a finished answer is kept for the pass, so the answer is the
+/// index's alone: one filled along the way would hold what a type's
+/// ancestors were at the depth it was first reached.
+fn ancestor_names(qualified_name: &str, context: &dyn ResolutionContext) -> Arc<HashSet<String>> {
+    let tables = context.name_matcher_tables();
+    if let Some(finished) = tables.finished_java_ancestors(qualified_name) {
+        return finished;
+    }
+    let mut names = HashSet::new();
+    let mut seen: HashSet<String> = HashSet::from([qualified_name.to_string()]);
+    let mut level = vec![qualified_name.to_string()];
+    while !level.is_empty() {
+        let mut next = Vec::new();
+        for qualified in &level {
+            for declaration in context.get_nodes_by_qualified_name_shared(qualified) {
+                if declaration.language != Language::Java || !is_java_type_kind(declaration.kind) {
+                    continue;
+                }
+                for base in head_of(&declaration, context).ancestors.iter() {
+                    names.insert(base.clone());
+                    for supertype in supertype_declarations(base, &declaration, context) {
+                        if !seen.insert(supertype.qualified_name.clone()) {
+                            continue;
+                        }
+                        match tables.finished_java_ancestors(&supertype.qualified_name) {
+                            Some(finished) => names.extend(finished.iter().cloned()),
+                            None => next.push(supertype.qualified_name.clone()),
+                        }
+                    }
                 }
             }
-            names.extend(direct);
-        }
-        if next.is_empty() {
-            break;
         }
         level = next;
     }
+    let names = Arc::new(names);
+    tables.finish_java_ancestors(qualified_name, Arc::clone(&names));
     names
 }
 
@@ -642,6 +688,9 @@ struct Written {
     /// `RequestFactory.Builder`, a type annotation allowed between them
     /// (jsoup's `Range.@Nullable Spans`).
     qualifiers: Vec<String>,
+    /// What is written right before this very reference, when its column
+    /// is on the name: `java.io` of `java.io.Reader` (upstream #3188).
+    before: Option<String>,
 }
 
 /// A bare Java name's reference site, read once for every candidate it is
@@ -803,6 +852,18 @@ impl<'r> JavaTypeSite<'r> {
         }) {
             return true;
         }
+        // Through a package it is that package's: `java.io.Reader` is no
+        // `Writeable.Reader` the class inherits. And through a type that
+        // declares one of the name it is that one: `Bucket.Reader`
+        // (upstream #3188).
+        if let Some(before) = written.before.as_deref() {
+            if before.starts_with(|c: char| c.is_ascii_lowercase() || c == '_' || c == '$') {
+                return false;
+            }
+            if nested && nested_in_qualifier(&self.reference.reference_name, before, context) {
+                return false;
+            }
+        }
         let here = self.here(context);
         if !nested {
             if candidate.file_path == self.reference.file_path || package == here.package {
@@ -872,9 +933,11 @@ impl<'r> JavaTypeSite<'r> {
                     .collect()
             })
             .unwrap_or_default();
+            let before = qualifier_before(line, &self.reference.reference_name, self.reference.column);
             Written {
                 through_new,
                 qualifiers,
+                before,
             }
         })
     }
@@ -901,14 +964,18 @@ impl<'r> JavaTypeSite<'r> {
             let mut names = HashSet::new();
             for (qualified, name) in self.enclosing(context) {
                 let Some(instantiated) = anonymous_supertype(name, qualified) else {
-                    names.extend(ancestor_names(qualified, context));
+                    names.extend(ancestor_names(qualified, context).iter().cloned());
                     continue;
                 };
                 names.insert(instantiated.to_string());
                 for declaration in context.get_nodes_by_name_shared(instantiated) {
                     if declaration.language == Language::Java && is_java_type_kind(declaration.kind)
                     {
-                        names.extend(ancestor_names(&declaration.qualified_name, context));
+                        names.extend(
+                            ancestor_names(&declaration.qualified_name, context)
+                                .iter()
+                                .cloned(),
+                        );
                     }
                 }
             }
@@ -925,6 +992,78 @@ pub(crate) fn is_java_type_visible(
     context: &dyn ResolutionContext,
 ) -> bool {
     JavaTypeSite::new(reference).visible(candidate, context)
+}
+
+/// What is written right before the reference at byte `column` of `line`,
+/// when the name starts there: the dotted qualifier ending in `.`, a type
+/// annotation allowed between (upstream #3188 `JAVA_QUALIFIER_BEFORE`),
+/// read from the 240 characters before it.
+fn qualifier_before(line: &str, name: &str, column: i64) -> Option<String> {
+    static BEFORE: OnceLock<Regex> = OnceLock::new();
+    let at = usize::try_from(column).ok()?;
+    if !line.is_char_boundary(at) || !line[at..].starts_with(name) {
+        return None;
+    }
+    let start = line[..at]
+        .char_indices()
+        .rev()
+        .nth(239)
+        .map_or(0, |(index, _)| index);
+    let before = BEFORE.get_or_init(|| {
+        Regex::new(r"([A-Za-z_$][A-Za-z0-9_$.]*)\s*\.\s*(?:@[A-Za-z0-9_.]+(?:\([^)]*\))?\s+)*$")
+            .expect("java qualifier before")
+    });
+    before
+        .captures(&line[start..at])
+        .map(|caps| caps[1].to_string())
+}
+
+/// Whether a Java type named `name` is nested in the type `qualifier` ends
+/// in (upstream #3188 `javaNestedInQualifier`).
+fn nested_in_qualifier(name: &str, qualifier: &str, context: &dyn ResolutionContext) -> bool {
+    let owner = qualifier.rsplit('.').next().unwrap_or(qualifier);
+    context.get_nodes_by_name_shared(name).iter().any(|node| {
+        if node.language != Language::Java || !is_java_type_kind(node.kind) {
+            return false;
+        }
+        let segments: Vec<&str> = node.qualified_name.split("::").collect();
+        segments.len() > 1 && segments[segments.len() - 2] == owner
+    })
+}
+
+/// Of the members a Java `Type::method` could name, those of a `Type` the
+/// file can see, as a bare type name is (upstream #3188
+/// `javaMembersOfVisibleType`): elasticsearch's `Template::lifecycle` under
+/// `import …metadata.Template` is that class's method, not the accessor of
+/// a record `Template` nested elsewhere.
+pub(crate) fn members_of_visible_type(
+    members: Vec<Arc<Node>>,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Vec<Arc<Node>> {
+    let Some((type_name, _)) = reference.reference_name.rsplit_once("::") else {
+        return members;
+    };
+    let type_reference = RefView {
+        reference_name: type_name.to_string(),
+        ..reference.clone()
+    };
+    let site = JavaTypeSite::new(&type_reference);
+    members
+        .into_iter()
+        .filter(|member| {
+            let Some((owner, _)) = member.qualified_name.rsplit_once("::") else {
+                return true;
+            };
+            first_in_file(
+                owner,
+                &member.file_path,
+                |node| is_java_type_kind(node.kind),
+                context,
+            )
+            .is_none_or(|owner| site.visible(&owner, context))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -988,6 +1127,27 @@ mod tests {
             Some("NodeFilter")
         );
         assert_eq!(anonymous_supertype("Plain", "a::Plain"), None);
+    }
+
+    #[test]
+    fn the_qualifier_right_before_a_reference_is_read_at_its_column() {
+        let line = "    java.io.Reader throughPackage() { return null; }";
+        assert_eq!(
+            qualifier_before(line, "Reader", 12).as_deref(),
+            Some("java.io")
+        );
+        assert_eq!(qualifier_before(line, "Reader", 11), None);
+        let line = "    Range.@Nullable Spans spans;";
+        assert_eq!(
+            qualifier_before(line, "Spans", 20).as_deref(),
+            Some("Range")
+        );
+        let line = "        return new Scanner() {";
+        assert_eq!(qualifier_before(line, "Scanner", 19), None);
+        // A byte column past a wide character.
+        let line = "    /* \u{1F600} */ a.B c;";
+        assert_eq!(qualifier_before(line, "B", 17).as_deref(), Some("a"));
+        assert_eq!(qualifier_before(line, "B", 8), None);
     }
 
     #[test]

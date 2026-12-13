@@ -181,7 +181,7 @@ struct ProjectUsings {
 
 /// The ancestor names of a C# type, by its qualified name and the walk's
 /// depth.
-type AncestorMemo = HashMap<(String, usize), Arc<HashSet<String>>>;
+type AncestorMemo = HashMap<String, Arc<HashSet<String>>>;
 
 /// The project-wide C# facts a resolution pass reads.
 #[derive(Debug, Default)]
@@ -666,53 +666,57 @@ pub fn csharp_declared_bases(facts: &crate::source_facts::SourceFacts, decl: &No
 }
 
 /// The simple names of the C# types `qualified` derives from, through every
-/// partial part and base, four levels up (upstream `csharpAncestorNames`;
-/// memoized by name and depth, so a pass's order cannot change a result).
-fn csharp_ancestor_names(
-    qualified: &str,
-    depth: usize,
-    context: &dyn ResolutionContext,
-) -> Arc<HashSet<String>> {
+/// partial part and base, all the way up (upstream #3188
+/// `csharpAncestorNames`): a walk of its own for every type, each type read
+/// once so a cycle stops, and only the finished answer kept for the pass, so
+/// a pass's order cannot change a result.
+fn csharp_ancestor_names(qualified: &str, context: &dyn ResolutionContext) -> Arc<HashSet<String>> {
     let tables = context.csharp_tables();
-    let key = (qualified.to_string(), depth);
     if let Some(hit) = tables
         .ancestors
         .lock()
         .ok()
-        .and_then(|memo| memo.get(&key).cloned())
+        .and_then(|memo| memo.get(qualified).cloned())
     {
         return hit;
     }
     let mut names: HashSet<String> = HashSet::new();
-    for decl in context.get_nodes_by_qualified_name_shared(qualified) {
-        if decl.language != Language::CSharp || !is_csharp_type_kind(decl.kind) {
-            continue;
+    let mut seen: HashSet<String> = HashSet::from([qualified.to_string()]);
+    let mut level = vec![qualified.to_string()];
+    while !level.is_empty() {
+        let mut bases: Vec<String> = Vec::new();
+        for type_name in &level {
+            for decl in context.get_nodes_by_qualified_name_shared(type_name) {
+                if decl.language != Language::CSharp || !is_csharp_type_kind(decl.kind) {
+                    continue;
+                }
+                if let Some(facts) = context.source_facts(&decl.file_path) {
+                    for base in csharp_declared_bases(&facts, &decl) {
+                        if !bases.contains(&base) {
+                            bases.push(base);
+                        }
+                    }
+                }
+            }
         }
-        if let Some(facts) = context.source_facts(&decl.file_path) {
-            names.extend(csharp_declared_bases(&facts, &decl));
-        }
-    }
-    if depth < 4 {
-        let bases: Vec<String> = names.iter().cloned().collect();
+        let mut next = Vec::new();
         for base in bases {
             for t in context.get_nodes_by_name_shared(&base) {
                 if t.language != Language::CSharp
                     || !is_csharp_type_kind(t.kind)
-                    || t.qualified_name == qualified
+                    || !seen.insert(t.qualified_name.clone())
                 {
                     continue;
                 }
-                names.extend(
-                    csharp_ancestor_names(&t.qualified_name, depth + 1, context)
-                        .iter()
-                        .cloned(),
-                );
+                next.push(t.qualified_name.clone());
             }
+            names.insert(base);
         }
+        level = next;
     }
     let names = Arc::new(names);
     if let Ok(mut memo) = tables.ancestors.lock() {
-        memo.insert(key, Arc::clone(&names));
+        memo.insert(qualified.to_string(), Arc::clone(&names));
     }
     names
 }
@@ -754,7 +758,7 @@ pub(crate) fn is_csharp_nested_type_in_scope(
     }
     enclosing
         .iter()
-        .any(|p| csharp_ancestor_names(&p.qualified_name, 0, context).contains(&owner_type.name))
+        .any(|p| csharp_ancestor_names(&p.qualified_name, context).contains(&owner_type.name))
 }
 
 /// The types a C# file sees through static usings (upstream #2151

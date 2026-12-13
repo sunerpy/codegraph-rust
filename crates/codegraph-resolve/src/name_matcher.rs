@@ -831,6 +831,9 @@ pub struct NameMatcherTables {
     /// The lines of the JVM property each candidate is filed under, by the
     /// candidate's id ([`property_scope_of`]).
     property_scopes: Memo<String, Option<(i64, i64)>>,
+    /// The finished answers of the Java ancestor walk, by the walked type's
+    /// qualified name (`java_scope::ancestor_names`).
+    java_ancestors: Memo<String, Arc<HashSet<String>>>,
 }
 
 /// Constants and variables by the path each is reached by, each path's in
@@ -879,6 +882,31 @@ where
 impl NameMatcherTables {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The Java ancestor walk's finished answer for `qualified_name`, if the
+    /// pass has one.
+    pub(crate) fn finished_java_ancestors(
+        &self,
+        qualified_name: &str,
+    ) -> Option<Arc<HashSet<String>>> {
+        self.java_ancestors
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(qualified_name)
+            .cloned()
+    }
+
+    /// Keep the Java ancestor walk's finished answer for `qualified_name`.
+    pub(crate) fn finish_java_ancestors(&self, qualified_name: &str, names: Arc<HashSet<String>>) {
+        let mut memo = self
+            .java_ancestors
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if memo.len() >= INHERITED_MEMO_LIMIT {
+            memo.clear();
+        }
+        memo.insert(qualified_name.to_string(), names);
     }
 
     /// [`inherited_class_method`] of the classes named `class` in
@@ -9839,6 +9867,13 @@ pub fn match_function_ref(
                             .ends_with(&format!("::{}", reference.reference_name)))
             })
             .collect();
+        // A Java `Type::method` names a member of a `Type` the file can see
+        // (upstream #3188).
+        let scoped = if reference.language == Language::Java && scoped.len() > 1 {
+            crate::java_scope::members_of_visible_type(scoped, reference, context)
+        } else {
+            scoped
+        };
         if scoped.is_empty() {
             return None;
         }
