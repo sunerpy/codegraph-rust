@@ -2311,15 +2311,18 @@ fn seeds(
         }
     }
     // An inline module that came or went shadows, or no longer shadows, the
-    // file of its name: the items of that file. (A `#[path]` that came or
-    // went re-resolves every Rust file before this runs; a plain `mod
-    // name;` moves no module of a library, which reads its modules by
-    // their files: the rules below read it in a module with a glob and in
-    // a root of another target.)
+    // file of its name at its place below the inline modules around it
+    // (`src/inner/x.rs` for `mod x {}` in the inline `inner` of
+    // `src/lib.rs`, as when it takes the place of `mod x;` there): the
+    // items of that file, and of the file of the outermost one's name.
+    // (A `#[path]` that came or went re-resolves every Rust file before
+    // this runs; a plain `mod name;` moves no module of a library, which
+    // reads its modules by their files: the rules below read it in a
+    // module with a glob and in a root of another target.)
     let blocks_moved: BTreeSet<&String> = old.blocks.symmetric_difference(&new.blocks).collect();
     let shadowed: BTreeSet<String> = blocks_moved
         .iter()
-        .filter_map(|block| block.split('/').next())
+        .flat_map(|block| [block.split('/').next().unwrap_or(block), block.as_str()])
         .map(str::to_string)
         .collect();
     // A module that came or went in a module with a glob shadows, or no
