@@ -419,6 +419,37 @@ fn a_default_the_repository_committed_is_left_and_init_says_why() {
     assert_eq!(fixture.git_status(), "");
 }
 
+/// Where init cannot ask git, a default is left as if git tracked it. Unix
+/// only: on Windows a program is also looked up beside the executable, in
+/// the system folders and on the parent's `PATH`, so an empty `PATH` does
+/// not hide git.
+#[cfg(unix)]
+#[test]
+fn a_default_init_cannot_ask_git_about_is_left_and_init_says_why() {
+    let Some(fixture) = Fixture::indexed_repository(
+        "a_default_init_cannot_ask_git_about_is_left_and_init_says_why",
+    ) else {
+        return;
+    };
+    fixture.seed_gitignore(UPSTREAM_DEFAULT);
+    let no_git = fixture.base.join("no-git");
+    fs::create_dir_all(&no_git).unwrap();
+
+    let init = fixture
+        .command(&["init", "-y", fixture.project_arg(), "--local-only"])
+        .env("PATH", &no_git)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run the codegraph binary");
+
+    assert_exit(&init, 0);
+    assert_says(
+        &init,
+        "Left .codegraph/.gitignore as it is because git could not say whether it is committed",
+    );
+    assert_eq!(fixture.read_gitignore(), UPSTREAM_DEFAULT);
+}
+
 #[test]
 fn a_file_with_the_users_own_rules_is_left_and_init_says_why() {
     let added_to = format!("{UPSTREAM_DEFAULT}!shared-notes.md\n");
