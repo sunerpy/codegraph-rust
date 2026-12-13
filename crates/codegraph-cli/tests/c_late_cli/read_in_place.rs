@@ -7,6 +7,7 @@
 //! log, and still reports the journal mode the database records, in
 //! `--json` and on the `Journal:` line: `wal` for an index CodeGraph wrote,
 //! and SQLite's own name, `delete`, for one switched to a rollback journal.
+//! A sync refuses a `-wal` that is not a regular file and leaves it there.
 //!
 //! Every `codegraph` here runs with a private `HOME`, registries of its own,
 //! no daemon and no watcher.
@@ -63,6 +64,37 @@ impl Fixture {
         self.command(args)
             .output()
             .expect("run the codegraph binary")
+    }
+
+    /// [`Self::run`], killed and failed once `limit` has passed: a command
+    /// that waited on a FIFO would never return.
+    #[cfg(unix)]
+    fn run_within(&self, args: &[&str], limit: std::time::Duration) -> Output {
+        let out = self.base.join("run.stdout");
+        let err = self.base.join("run.stderr");
+        let mut child = self
+            .command(args)
+            .stdout(fs::File::create(&out).unwrap())
+            .stderr(fs::File::create(&err).unwrap())
+            .spawn()
+            .expect("start the codegraph binary");
+        let deadline = std::time::Instant::now() + limit;
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("poll codegraph") {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("{args:?} did not finish within {limit:?}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        Output {
+            status,
+            stdout: fs::read(&out).unwrap(),
+            stderr: fs::read(&err).unwrap(),
+        }
     }
 
     /// The journal mode `status --json` reports and the one the human
@@ -254,5 +286,56 @@ fn status_reports_a_rollback_journal_index_as_delete() {
     assert_eq!(
         fixture.status_journal_modes(),
         ("delete".to_string(), "delete".to_string())
+    );
+}
+
+/// A sync refuses a `-wal` beside the database that is not a regular file, a
+/// FIFO here: its schema check reads a log with the frames it holds, and that
+/// read refuses anything but a regular file. The sync exits 1, says what it
+/// found, and leaves the FIFO and the database as they were.
+#[cfg(unix)]
+#[test]
+fn a_sync_beside_a_log_that_is_not_a_regular_file_refuses_it() {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::FileTypeExt as _;
+
+    let fixture = Fixture::indexed();
+    let db = fixture.db();
+    let wal = sidecar(&db, "-wal");
+    let name = std::ffi::CString::new(wal.as_os_str().as_bytes()).expect("a path with no NUL");
+    // SAFETY: mkfifo(3) with a NUL-terminated path that outlives the call.
+    let made = unsafe { libc::mkfifo(name.as_ptr(), 0o600) };
+    assert_eq!(
+        made,
+        0,
+        "mkfifo {}: {}",
+        wal.display(),
+        std::io::Error::last_os_error()
+    );
+    // A source change, so the sync has a file to write.
+    let source = fixture.project.join("src").join("math.ts");
+    let mut text = fs::read_to_string(&source).expect("read a source file");
+    text.push_str("\n// changed\n");
+    fs::write(&source, text).expect("change a source file");
+    let bytes = fs::read(&db).expect("read the database");
+
+    let sync = fixture.run_within(
+        &["sync", fixture.project_arg()],
+        std::time::Duration::from_secs(120),
+    );
+    let fifo_left = fs::symlink_metadata(&wal).is_ok_and(|metadata| metadata.file_type().is_fifo());
+    let database_kept = fs::read(&db).expect("read the database") == bytes;
+
+    // (exit code, names what it found, FIFO left, database unchanged)
+    assert_eq!(
+        (
+            sync.status.code(),
+            String::from_utf8_lossy(&sync.stderr).contains("not a regular file"),
+            fifo_left,
+            database_kept,
+        ),
+        (Some(1), true, true, true),
+        "{}",
+        describe(&sync)
     );
 }
