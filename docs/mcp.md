@@ -476,10 +476,12 @@ project that matches what the index holds: a file changed since it was indexed
 is listed by its locations alone, and when the definition's own file changed,
 the ranked answer answers. While auto-sync is recovering or disabled
 ([auto-sync health](#auto-sync-health)), the answer is refused whole, as the
-graph answers are: when a file it names changed or disappeared since its last
-sync (a definition's file, the file of a site it lists, of a use it lists for a
-value that holds the definition, or of an unresolved reference it lists), it
-names those files instead. The lists are halved until the answer fits the size
+graph answers are: when a file it checks changed or disappeared since its last
+sync, it names those files instead. It checks a definition's file, the file of
+each use it lists by relation, of each production use it lists for a value that
+holds the definition, and of each unresolved reference it lists; the test
+sites, imports and re-exports, callees, and the files a `+N more` line counts
+are named but not checked, as in upstream's answer. The lists are halved until the answer fits the size
 cap above. `CODEGRAPH_EXPLORE_ONE_SYMBOL=0` turns this answer off. The process
 that answers reads it once when it starts (`codegraph explore`, `codegraph
 serve`, the daemon), so a session the daemon answers follows the environment
@@ -1883,12 +1885,13 @@ per-file banner above:
   persistently). Responses start with `⚠️ CodeGraph auto-sync is DISABLED …` and
   the reason; run `codegraph sync` and restart the server.
 
-In either state `codegraph_search`, `codegraph_callers`, `codegraph_callees`,
-`codegraph_impact` and the
-[one-symbol answer](#tool-usage-notes) of `codegraph_explore` check every
-indexed file they would name against disk, and when one changed or disappeared
-since its last sync they name those files instead of answering from the frozen
-graph. `codegraph_status` reports the
+In either state `codegraph_search`, `codegraph_callers`, `codegraph_callees`
+and `codegraph_impact` check every indexed file they would name against disk,
+and the [one-symbol answer](#tool-usage-notes) of `codegraph_explore` checks the
+files that section lists; when one changed or disappeared since its last sync
+they name those files instead of answering from the frozen graph. Explore's
+ranked answer is not refused: it keeps its per-file drift gate, which serves or
+omits current bytes. `codegraph_status` reports the
 state as `Auto-sync:`.
 
 ### Source outside the project root

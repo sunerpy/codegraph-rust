@@ -413,15 +413,26 @@ CLI `files --json`) in cases the mini golden does not hold.
     `referenceNameTail` gives them `price.liquid`, `module:Team` and the whole
     `lib/helper`. So for those names the port's answer lists such references
     among the ones it could not tie to a definition, and colby's does not.
-    The difference is the tail function's and predates the answer: the
-    port's sync lets these references wait under the stem in its ports of
-    #2403 and #2422.
+    colby also parks a reference made through a project module's import
+    binding under that module (`importBindingTail`): after
+    `import * as NS from './ns'`, `NS.make` waits under `module:ns`, so
+    colby's answer for `make` leaves it out, where the port's tail is `make`
+    and its answer lists it. The difference is the tail function's and
+    predates the answer: the port's sync lets these references wait under
+    the stem in its ports of #2403 and #2422.
   - Comments and strings are read with colby's table of languages; CFML,
     which colby reads as `cfscript`, is scanned as written in the port, since
     its tag files are no script, so a comment naming the symbol there counts.
   - The answer has no explore-diagnostics record (colby's `finishDirect`):
     the port has no diagnostics sidecar. With `CODEGRAPH_DEBUG=1` the name
     lookup's time goes to the debug log.
+  - While auto-sync is recovering or disabled, colby refuses explore's ranked
+    answer too when a file it names changed (#1959: the ranked answer's
+    paths go through the same check). The port's ranked answer keeps its
+    per-file drift gate instead, serving or omitting current bytes under the
+    staleness banner. So a one-symbol query whose definition's file changed,
+    which both hand to the ranked answer, is refused by colby and answered by
+    the port.
 - **The test-file marks of `files` and of the file view, and the default test
   reading of `affected`, read no unit-test folder as tests (`b6ea6179`,
   `532a3657`).** The `isTest` of CLI `files --json`, its `--tests` and
