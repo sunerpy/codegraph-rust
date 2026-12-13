@@ -93,17 +93,28 @@ pub enum GitTracking {
 /// dropped, so git never waits on a full pipe.
 const TRACKING_STDERR_KEPT: u64 = 4 * 1024;
 
+/// How git starts the line saying it found no repository in a folder or
+/// any folder above it: "(or any of the parent directories)", or "(or any
+/// parent up to mount point …)" where the search stopped at a file system
+/// boundary. A `.git` file naming a repository git cannot read is "not a
+/// git repository: <path>" up to git 2.55 (`READ_GITFILE_ERR_NOT_A_REPO`
+/// in `setup.c`): a repository holds the folder then, so those words do
+/// not count.
+const NO_REPOSITORY: &str = "fatal: not a git repository (or any";
+
 /// Whether git tracks the entry `name` of the folder `dir`: `git
 /// --no-optional-locks ls-files --error-unmatch -- <name>` run in `dir` as
 /// [`git_command`] runs git, under the deadline of the other git calls
 /// (`git_pending`), and killed at it. Exit 0 is [`GitTracking::Tracked`];
 /// exit 1, the name matching nothing git knows, is
-/// [`GitTracking::Untracked`], and so is git saying no repository holds
-/// `dir`. Anything else is [`GitTracking::Unknown`]: a repository git
-/// refuses to read (another user's, say) may still track the file.
+/// [`GitTracking::Untracked`], and so is git finding no repository in `dir`
+/// or above it (`NO_REPOSITORY`). Anything else is
+/// [`GitTracking::Unknown`]: a repository git refuses to read (another
+/// user's, say) or one a `.git` file names that git cannot open may still
+/// track the file.
 pub fn git_tracks(dir: &Path, name: &str) -> GitTracking {
     let mut command = git_command(dir);
-    // Untranslated messages, so "not a git repository" is told apart from
+    // Untranslated messages, so finding no repository is told apart from
     // the other fatal errors, which exit with the same 128. Should a later
     // git word it differently, the answer is Unknown, never Untracked.
     command.env("LC_ALL", "C").env_remove("LANGUAGE");
@@ -155,7 +166,11 @@ fn tracking(mut command: Command, timeout: Duration) -> GitTracking {
             // shares git's deadline.
             let left = deadline.saturating_duration_since(Instant::now());
             match said.recv_timeout(left) {
-                Ok(Ok(text)) if String::from_utf8_lossy(&text).contains("not a git repository") => {
+                Ok(Ok(text))
+                    if String::from_utf8_lossy(&text)
+                        .lines()
+                        .any(|line| line.starts_with(NO_REPOSITORY)) =>
+                {
                     GitTracking::Untracked
                 }
                 _ => GitTracking::Unknown,
