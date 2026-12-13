@@ -2451,11 +2451,22 @@ fn seeds(
                 .filter_map(|entry| pub_mod_entry(entry))
                 .map(|(block, name)| (block.to_string(), name.to_string())),
         )
-        .chain(
-            old.mods
-                .symmetric_difference(&new.mods)
-                .map(|name| (String::new(), name.clone())),
-        )
+        // A `mod` line, which the row records by its name alone: at the
+        // file's top level, and in each module of the file whose `use` binds
+        // the name (an inline module's `pub use crate::a::x;` beside its
+        // `mod x;`).
+        .chain(old.mods.symmetric_difference(&new.mods).flat_map(|name| {
+            std::iter::once((String::new(), name.clone()))
+                .chain(
+                    [old, new]
+                        .into_iter()
+                        .flat_map(|row| row.use_entries())
+                        .filter(|(_, _, _, local)| *local == Some(name.as_str()))
+                        .map(|(_, block, _, _)| (block.to_string(), name.clone()))
+                        .collect::<Vec<_>>(),
+                )
+                .collect::<Vec<_>>()
+        }))
         .collect();
     for (block, name) in &moved_here {
         // It shadows, or no longer shadows, what this module's `use` of its
@@ -2586,8 +2597,10 @@ fn has_glob(row: &ModuleRow) -> bool {
 
 /// Whether what one changed file's rows move takes the other rows to tell:
 /// a module-level `use`, a `#[path]`, an inline module or a module declared
-/// `pub` that came or went, or, in a file with a glob, braces that stopped
-/// or started closing or a `mod` line that came or went.
+/// `pub` that came or went, in a file with a glob, braces that stopped or
+/// started closing or a `mod` line that came or went, and a `mod` line that
+/// came or went of a name a `use` of the file binds, which a path finds
+/// ahead of the import.
 fn walks_other_rows(old: &ModuleRow, new: &ModuleRow) -> bool {
     old.uses != new.uses
         || old.path_mods != new.path_mods
@@ -2595,6 +2608,12 @@ fn walks_other_rows(old: &ModuleRow, new: &ModuleRow) -> bool {
         || old.pub_mods != new.pub_mods
         || ((old.balanced != new.balanced || old.mods != new.mods)
             && (has_glob(old) || has_glob(new)))
+        || old.mods.symmetric_difference(&new.mods).any(|name| {
+            [old, new].into_iter().any(|row| {
+                row.use_entries()
+                    .any(|(_, _, _, local)| local == Some(name.as_str()))
+            })
+        })
 }
 
 /// The names one changed file's rows move by themselves: for an inline
@@ -3065,9 +3084,9 @@ mod tests {
         assert_eq!(roots.module_dirs("tests/it.rs"), ["tests", "tests/it"]);
     }
 
-    /// A change of `mod` lines or of the braces alone takes no other row to
-    /// tell what it moves; a `use`, a `#[path]` or an inline module that
-    /// came or went does. The braces move the file's items, the names its
+    /// A change of `mod` lines of names no `use` of the file binds, or of the
+    /// braces alone, takes no other row to tell what it moves; a `use`, a
+    /// `#[path]` or an inline module that came or went does. The braces move the file's items, the names its
     /// `use`s bind and the items they rename.
     #[test]
     fn only_a_use_a_path_or_an_inline_module_takes_the_other_rows() {
