@@ -109,7 +109,9 @@
 //!   `mod` line, a Rust file) in a module whose `use` binds its name: a
 //!   path finds the declared module ahead of the import (`use
 //!   crate::a::x;` beside `mod x {}`), so what the `use` binds, as for a
-//!   `use` that came or went;
+//!   `use` that came or went; for a `mod` line, which a row records by its
+//!   name alone, what each `use` of the name in its file binds, at the
+//!   top level or in an inline module, in a file with a glob or without;
 //! - a `mod` line that came or went in the root of a binary, a test, an
 //!   example, a bench or a build script (`src/main.rs` too, and one named
 //!   `lib.rs` or `mod.rs`: `tests/lib.rs`, `[[test]] path =

@@ -1338,7 +1338,9 @@ file's own items and those of the file the module shadows, and for the braces or
 its `use`s bind, the items they rename and what its globs bring in, which a path through it, or through a module that
 globs it, reaches only while the walk follows it; for a module that came or went (an inline module, a `pub`
 declaration, a `mod` line or a Rust file) in a module whose `use` binds its name, which a path finds ahead of the import
-(`use crate::a::x;` beside `mod x {}`), what the `use` binds, as for a `use` that came or went; for a Rust file that
+(`use crate::a::x;` beside `mod x {}`), what the `use` binds, as for a `use` that came or went (for a `mod` line, which
+the lane knows by its name alone, what each `use` of that name in the file binds, at the top level or in an inline
+module, whether the file has a glob or not); for a Rust file that
 came or went, which
 a module path walks through or no longer can whatever the file declares, what each Rust file below
 its module's directory passes on, and those files re-resolve whole, since a walk up out of them
