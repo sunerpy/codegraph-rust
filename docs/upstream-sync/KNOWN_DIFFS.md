@@ -2199,12 +2199,13 @@ how a path is compared are in [`mcp.md`](../mcp.md#sensitive-folders).
     (another user's, say) lets it rewrite a committed default; the port
     counts as untracked only the exit for an unmatched name and git's words
     for finding no repository in the folder or above it
-    (`not a git repository (or any …)`), and leaves the file in every other
-    case (`git_tracks`, `codegraph-watch`), a `.git` file naming a
-    repository git cannot read included: git 2.55 and earlier word that
-    `not a git repository: <path>`. The port cannot tell one case from no
-    repository: git looks past a `.git` folder it may not read (mode `000`)
-    and then reports no repository, so the port too counts the file as
-    untracked;
+    (`not a git repository (or any of the parent directories)`, git asked to
+    look across file systems and past `GIT_CEILING_DIRECTORIES`), and leaves
+    the file in every other case (`git_tracks`, `codegraph-watch`), a `.git`
+    file naming a repository git cannot read included: git 2.55 and earlier
+    word that `not a git repository: <path>`. The port cannot tell one case
+    from no repository: git looks past a `.git` folder it may not read (mode
+    `000`) and then reports no repository, so the port too counts the file
+    as untracked;
   - colby calls a lone `*` without a final newline your own rules; the port
     says it already ignores itself.

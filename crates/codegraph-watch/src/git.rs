@@ -93,27 +93,34 @@ pub enum GitTracking {
 /// dropped, so git never waits on a full pipe.
 const TRACKING_STDERR_KEPT: u64 = 4 * 1024;
 
-/// How git starts the line saying it found no repository in a folder or
-/// any folder above it: "(or any of the parent directories)", or "(or any
-/// parent up to mount point …)" where the search stopped at a file system
-/// boundary. A `.git` file naming a repository git cannot read is "not a
-/// git repository: <path>" up to git 2.55 (`READ_GITFILE_ERR_NOT_A_REPO`
-/// in `setup.c`): a repository holds the folder then, so those words do
-/// not count.
-const NO_REPOSITORY: &str = "fatal: not a git repository (or any";
+/// The line git starts with when it found no repository in a folder or any
+/// folder above it, up to the root. Git that stopped earlier words it
+/// otherwise, and those words do not count: "(or any parent up to mount
+/// point …)" at a file system boundary, which [`git_tracks`] asks git to
+/// cross, and, up to git 2.55, "not a git repository: <path>" for a `.git`
+/// file naming a repository git cannot read (`READ_GITFILE_ERR_NOT_A_REPO`
+/// in `setup.c`). A repository may hold the folder in both cases.
+const NO_REPOSITORY: &str = "fatal: not a git repository (or any of the parent directories)";
 
 /// Whether git tracks the entry `name` of the folder `dir`: `git
 /// --no-optional-locks ls-files --error-unmatch -- <name>` run in `dir` as
 /// [`git_command`] runs git, under the deadline of the other git calls
-/// (`git_pending`), and killed at it. Exit 0 is [`GitTracking::Tracked`];
-/// exit 1, the name matching nothing git knows, is
-/// [`GitTracking::Untracked`], and so is git finding no repository in `dir`
-/// or above it (`NO_REPOSITORY`). Anything else is
+/// (`git_pending`), and killed at it. Git looks for the repository in every
+/// folder above `dir`: across file systems (`GIT_DISCOVERY_ACROSS_FILESYSTEM`
+/// set), so an index folder mounted on its own inside a checkout is still
+/// in it, and past any `GIT_CEILING_DIRECTORIES` (removed), which could
+/// otherwise stop it between `dir` and the repository. Exit 0 is
+/// [`GitTracking::Tracked`]; exit 1, the name matching nothing git knows,
+/// is [`GitTracking::Untracked`], and so is git finding no repository in
+/// `dir` or above it (`NO_REPOSITORY`). Anything else is
 /// [`GitTracking::Unknown`]: a repository git refuses to read (another
 /// user's, say) or one a `.git` file names that git cannot open may still
 /// track the file.
 pub fn git_tracks(dir: &Path, name: &str) -> GitTracking {
     let mut command = git_command(dir);
+    command
+        .env("GIT_DISCOVERY_ACROSS_FILESYSTEM", "1")
+        .env_remove("GIT_CEILING_DIRECTORIES");
     // Untranslated messages, so finding no repository is told apart from
     // the other fatal errors, which exit with the same 128. Should a later
     // git word it differently, the answer is Unknown, never Untracked.

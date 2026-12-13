@@ -655,23 +655,27 @@ index root that existed before:
 What it does with the entry it finds, and the line it prints (`<root>` is the
 index root's folder name):
 
-| `.gitignore` before                                                                                                                                                                 | Result    | Printed                                                                                                            |
-| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------- | ------------------------------------------------------------------------------------------------------------------ |
-| missing                                                                                                                                                                             | written   | `<root>/.gitignore now ignores itself, so nothing of CodeGraph's shows in git.`                                    |
-| a lone `*`, with or without a final LF or CRLF                                                                                                                                      | unchanged | `<root>/.gitignore already ignores itself.`                                                                        |
-| the shareable default upstream CodeGraph generates, or one of its older defaults (its `# CodeGraph data files` header and no `*` line), with LF or CRLF endings                     | written   | `<root>/.gitignore now ignores itself, …`                                                                          |
-| such a default that git tracks                                                                                                                                                      | left      | `Left <root>/.gitignore as it is because it is committed to this repository, so changing it would show up in git.` |
-| such a default, when git does not run, does not answer within 10 s, or fails for a reason other than finding no repository above the index root (`not a git repository (or any …)`) | left      | `Left <root>/.gitignore as it is because git could not say whether it is committed, …`                             |
-| any other content, a file that is not UTF-8, or one over 64 KiB                                                                                                                     | left      | `Left <root>/.gitignore as it is because it has your own rules. …`                                                 |
-| a link (dangling or not), a junction, a folder or another entry that is not a regular file                                                                                          | left      | `Left <root>/.gitignore as it is because it is a link or not a regular file, …`                                    |
+| `.gitignore` before                                                                                                                                                               | Result    | Printed                                                                                                            |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------- | ------------------------------------------------------------------------------------------------------------------ |
+| missing                                                                                                                                                                           | written   | `<root>/.gitignore now ignores itself, so nothing of CodeGraph's shows in git.`                                    |
+| a lone `*`, with or without a final LF or CRLF                                                                                                                                    | unchanged | `<root>/.gitignore already ignores itself.`                                                                        |
+| the shareable default upstream CodeGraph generates, or one of its older defaults (its `# CodeGraph data files` header and no `*` line), with LF or CRLF endings                   | written   | `<root>/.gitignore now ignores itself, …`                                                                          |
+| such a default that git tracks                                                                                                                                                    | left      | `Left <root>/.gitignore as it is because it is committed to this repository, so changing it would show up in git.` |
+| such a default, when git does not run, does not answer within 10 s, or fails for any reason but finding no repository (`not a git repository (or any of the parent directories)`) | left      | `Left <root>/.gitignore as it is because git could not say whether it is committed, …`                             |
+| any other content, a file that is not UTF-8, or one over 64 KiB                                                                                                                   | left      | `Left <root>/.gitignore as it is because it has your own rules. …`                                                 |
+| a link (dangling or not), a junction, a folder or another entry that is not a regular file                                                                                        | left      | `Left <root>/.gitignore as it is because it is a link or not a regular file, …`                                    |
 
 To tell whether git tracks the file, init runs
 `git ls-files --error-unmatch -- .gitignore` in the index root, with git's
-repository-selection variables (`GIT_DIR`, `GIT_WORK_TREE` and the like)
-removed. Outside a git repository the file counts as untracked. A `.git` file
-naming a repository git cannot read (a linked worktree whose main checkout
-moved, say) is not outside one, and the file is left; git 2.55 and earlier word
-that case `not a git repository: <path>`. A `.git` folder git may not read is
+repository-selection variables (`GIT_DIR`, `GIT_WORK_TREE` and the like) and
+`GIT_CEILING_DIRECTORIES` removed and `GIT_DISCOVERY_ACROSS_FILESYSTEM=1`, so
+git looks for the repository in every folder above the index root, across file
+systems: an index root mounted on its own inside a checkout (a container
+volume, a tmpfs) is still in that checkout. Outside a git repository the file
+counts as untracked. A `.git` file naming a repository git cannot read (a
+linked worktree whose main checkout moved, say) is not outside one, and the
+file is left; git 2.55 and earlier word that case
+`not a git repository: <path>`. A `.git` folder git may not read is
 the exception: git looks past it, reports no repository, and the file counts
 as untracked. The entry is read without following a link, and the new content
 is written to a new file in the index root, named for this process
