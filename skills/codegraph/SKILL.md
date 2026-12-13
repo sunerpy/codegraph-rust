@@ -217,6 +217,12 @@ Explore also supplements FTS with camelCase/snake-case identifier segments, so
 prose such as "feed bottom" can seed callable, Variable, and Constant names such
 as `feedAtBottom` without slowing the ordinary `codegraph_search` path.
 
+For "what is X?", "who calls X?" or "what breaks if X changes?", query the name
+alone (`toValidURL`, `toValidURL callers`). Explore then answers with X's
+definition and every line that uses it, each with the function it sits in and
+the line's text, test sites apart. That answer is the grep for the name and a
+Read of every site; don't repeat them.
+
 Trust the results — they come from a full AST parse, not text matching. Don't
 re-verify with grep.
 

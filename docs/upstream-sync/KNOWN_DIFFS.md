@@ -379,6 +379,37 @@ CLI `files --json`) in cases the mini golden does not hold.
     members. The port prices members on their rendered windows (#2062) and has
     no window after the shrink, so porting the rule needs that mechanism too,
     and the fragment rule above with it.
+- **The one-symbol answer of `codegraph_explore` (`337a41f5`, #3407) is
+  colby's, with these differences.**
+  - KEEP-RUST: a line's text is quoted, and a file read for uses no edge
+    records, only when the port proves the file inside the project and the
+    same as the index holds (`project_source`: the indexed size and mtime, or
+    else the content hash), within the project's file-size limit. colby reads
+    the current disk and quotes a file unless it finds it changed, so a file
+    the index has no record of, or one it cannot compare, is quoted by colby
+    and listed by its locations alone by the port. Either way a file changed
+    since the last sync is listed by its locations alone, and a definition
+    whose file changed hands the query to the ranked answer.
+  - KEEP-RUST: `CODEGRAPH_EXPLORE_ONE_SYMBOL` is read once when the process
+    starts (`codegraph explore`, `serve`, the daemon), where colby reads it on
+    every call; a daemon's sessions follow the environment the daemon was
+    started with.
+  - A cut body's note names its follow-up only where it reads back, as the
+    ranked answer's windows do (above); elsewhere the body ends with the bare
+    `... (gap) ...` marker and the answer points to `codegraph_node`. Rust's
+    default tool surface lists `codegraph_node`, so the note's `(or
+    `codegraph_node`)` is always written, where colby writes it only when the
+    tool is served.
+  - The parked references by name come from one scan of the name index
+    (`idx_unresolved_name`, schema 10), where colby probes its `name_tail`
+    column; the rows are the same, the references the resolver could not
+    tie to any definition (`unresolved_refs_by_name_tail`).
+  - Comments and strings are read with colby's table of languages; CFML,
+    which colby reads as `cfscript`, is scanned as written in the port, since
+    its tag files are no script, so a comment naming the symbol there counts.
+  - The answer has no explore-diagnostics record (colby's `finishDirect`):
+    the port has no diagnostics sidecar. With `CODEGRAPH_DEBUG=1` the name
+    lookup's time goes to the debug log.
 - **The test-file marks of `files` and of the file view, and the default test
   reading of `affected`, read no unit-test folder as tests (`b6ea6179`,
   `532a3657`).** The `isTest` of CLI `files --json`, its `--tests` and
