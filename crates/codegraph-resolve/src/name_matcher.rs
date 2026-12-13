@@ -19936,3 +19936,161 @@ mod ancestor_walk_tests {
         assert_eq!(graph.memo.entries().1, decided);
     }
 }
+
+#[cfg(test)]
+mod ancestor_room_tests {
+    use std::sync::Arc;
+
+    use codegraph_core::types::{EdgeKind, Language, Node};
+
+    use super::{AncestorMemo, NameMatcherTables};
+    use crate::types::{RefView, ResolutionContext};
+
+    /// Index `text` as the one Java file `src/o/All.java` of a fresh project.
+    fn indexed_java(tag: &str, text: &str) -> (std::path::PathBuf, codegraph_store::Store) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "cg-ancestor-room-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let path = "src/o/All.java";
+        let file = root.join(path);
+        std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&file, text).expect("write");
+        let mut store = codegraph_store::Store::open(&root.join("index.db")).expect("open store");
+        let result = codegraph_extract::extract_file(&root, path).expect("extract");
+        store
+            .upsert_file(&codegraph_core::types::FileRecord {
+                path: path.to_string(),
+                content_hash: "fixture".to_string(),
+                language: Language::Java,
+                size: 0,
+                modified_at: 0,
+                indexed_at: 0,
+                node_count: result.nodes.len() as i64,
+                errors: result.errors,
+                generated: false,
+            })
+            .expect("upsert file");
+        store.upsert_nodes(&result.nodes).expect("upsert nodes");
+        (root, store)
+    }
+
+    /// The `Reader` reference on the line of `L{level}`.
+    fn reader_in(level: usize, text: &str) -> RefView {
+        let line = text.lines().nth(level + 2).expect("the class's line");
+        RefView {
+            row_id: None,
+            from_node_id: String::new(),
+            reference_name: "Reader".to_string(),
+            reference_kind: EdgeKind::References,
+            line: i64::try_from(level + 3).expect("line"),
+            column: i64::try_from(line.find("Reader").expect("the reference")).expect("column"),
+            file_path: "src/o/All.java".to_string(),
+            language: Language::Java,
+            is_function_ref: false,
+            reference_subkind: None,
+        }
+    }
+
+    /// A pass whose Java ancestor memo has room for a few names only: every
+    /// class of a deep chain asks for the `Reader` of its top ancestor and
+    /// for the `Reader` of each of 40 inherited decoys. Once full, the memo
+    /// keeps the names it holds and stores no new one, and a name it cannot
+    /// hold is answered without walking up from each class again, so the
+    /// work still grows with the types and the questions, not with their
+    /// product.
+    #[test]
+    fn a_full_ancestor_memo_keeps_its_names_and_answers_the_rest_without_walking_up() {
+        const DEPTH: usize = 3000;
+        const DECOYS: usize = 40;
+        const ROOM: usize = 1024;
+        const READS_PER_STEP: usize = 16;
+        let mut text = String::from("package o;\n\n");
+        for level in 0..DEPTH {
+            text.push_str(&format!(
+                "class L{level} extends L{} {{ Reader r() {{ return null; }} }}\n",
+                level + 1
+            ));
+        }
+        text.push_str(&format!(
+            "class L{DEPTH} {{ public interface Reader {{}} }}\n"
+        ));
+        for decoy in 0..DECOYS {
+            text.push_str(&format!(
+                "class Z{decoy} {{ public interface Reader {{}} }}\nclass Y{decoy} extends Z{decoy} {{}}\n"
+            ));
+        }
+        let (root, store) = indexed_java("full-memo", &text);
+        let store_context =
+            crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+        let reader = store_context
+            .get_nodes_by_qualified_name(&format!("o::L{DEPTH}::Reader"))
+            .pop()
+            .expect("the top class's Reader");
+        let decoys: Vec<Node> = (0..DECOYS)
+            .map(|decoy| {
+                store_context
+                    .get_nodes_by_qualified_name(&format!("o::Z{decoy}::Reader"))
+                    .pop()
+                    .expect("the decoy's Reader")
+            })
+            .collect();
+        let tables = Arc::new(NameMatcherTables {
+            java_ancestors: AncestorMemo::with_limit(ROOM),
+            ..NameMatcherTables::default()
+        });
+        let context = crate::counted_context::CountedContext::with_name_matcher_tables(
+            &store_context,
+            Arc::clone(&tables),
+        );
+        let types = DEPTH + 1 + 3 * DECOYS + 1;
+        let questions = DEPTH * (DECOYS + 1);
+        let bound = READS_PER_STEP * (types + questions);
+        let mut held = None;
+        let mut stopped = None;
+        'levels: for level in 0..DEPTH {
+            let site = reader_in(level, &text);
+            if !crate::java_scope::is_java_type_visible(&reader, &site, &context) {
+                stopped = Some(format!("L{level} does not see its top ancestor's Reader"));
+                break;
+            }
+            for (decoy, decoy_reader) in decoys.iter().enumerate() {
+                if crate::java_scope::is_java_type_visible(decoy_reader, &site, &context) {
+                    stopped = Some(format!("L{level} sees the unrelated Z{decoy}'s Reader"));
+                    break 'levels;
+                }
+            }
+            let now = tables.java_ancestors().entries();
+            match held {
+                None => held = Some(now),
+                Some(before) if before != now => {
+                    stopped = Some(format!(
+                        "after L{level} asked, the full memo went from {before:?} to {now:?}"
+                    ));
+                    break;
+                }
+                Some(_) => {}
+            }
+            if context.reads() > bound {
+                stopped = Some(format!(
+                    "asking L0 up to L{level} read the context {} times, over {bound} for {types} types and {questions} questions",
+                    context.reads()
+                ));
+                break;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        if let Some(why) = stopped {
+            panic!("{why}");
+        }
+        let (_, names) = held.expect("a class asked");
+        assert!(
+            names < DECOYS + 1,
+            "the room held all {names} names asked, so no question met a full memo"
+        );
+    }
+}

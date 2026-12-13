@@ -17,6 +17,9 @@ pub(crate) struct CountedContext<'c> {
     inner: &'c dyn ResolutionContext,
     lookups: Cell<usize>,
     tables: Cell<usize>,
+    /// The name matcher tables to answer with instead of the wrapped
+    /// context's, when a test builds its own.
+    name_matcher_tables: Option<Arc<crate::name_matcher::NameMatcherTables>>,
 }
 
 impl<'c> CountedContext<'c> {
@@ -25,7 +28,24 @@ impl<'c> CountedContext<'c> {
             inner,
             lookups: Cell::new(0),
             tables: Cell::new(0),
+            name_matcher_tables: None,
         }
+    }
+
+    /// [`Self::new`], answering with `tables` for the name matcher's.
+    pub(crate) fn with_name_matcher_tables(
+        inner: &'c dyn ResolutionContext,
+        tables: Arc<crate::name_matcher::NameMatcherTables>,
+    ) -> Self {
+        Self {
+            name_matcher_tables: Some(tables),
+            ..Self::new(inner)
+        }
+    }
+
+    /// The reads of the pass's tables so far.
+    pub(crate) fn table_reads(&self) -> usize {
+        self.tables.get()
     }
 
     /// The lookups so far.
@@ -130,6 +150,9 @@ impl ResolutionContext for CountedContext<'_> {
     }
     fn name_matcher_tables(&self) -> Arc<crate::name_matcher::NameMatcherTables> {
         self.read_tables();
-        self.inner.name_matcher_tables()
+        match &self.name_matcher_tables {
+            Some(tables) => Arc::clone(tables),
+            None => self.inner.name_matcher_tables(),
+        }
     }
 }

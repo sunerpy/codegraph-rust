@@ -1482,4 +1482,111 @@ mod tests {
             );
         }
     }
+    /// The `Reader` each decoy `Z{decoy}` of [`deep_chain`] nests.
+    fn decoy_readers(decoys: usize, context: &dyn ResolutionContext) -> Vec<Node> {
+        (0..decoys)
+            .map(|decoy| {
+                context
+                    .get_nodes_by_qualified_name(&format!("Z{decoy}::Reader"))
+                    .pop()
+                    .expect("the decoy's Reader")
+            })
+            .collect()
+    }
+
+    /// Ask every class of `text`'s chain of `depth` for the `Reader` of its
+    /// top ancestor and of each of `decoys`, panicking when an answer is
+    /// wrong, when the reads pass 16 per type and question, or, with
+    /// `decoys_kept_out`, when asking the decoys changed the ancestor memo.
+    fn ask_up_the_chain(
+        tag: &str,
+        text: &str,
+        (depth, decoys, types): (usize, usize, usize),
+        decoys_kept_out: bool,
+    ) {
+        const READS_PER_STEP: usize = 16;
+        let (root, store) = indexed_csharp(tag, text);
+        let store_context =
+            crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+        let reader = store_context
+            .get_nodes_by_qualified_name(&format!("L{depth}::Reader"))
+            .pop()
+            .expect("the top class's Reader");
+        let decoy_readers = decoy_readers(decoys, &store_context);
+        let context = crate::counted_context::CountedContext::new(&store_context);
+        let questions = depth * (decoys + 1);
+        let bound = READS_PER_STEP * (types + questions);
+        let mut stopped = None;
+        'levels: for level in 0..depth {
+            let site = reader_in(level, text);
+            if !is_csharp_nested_type_in_scope(&reader, &site, &context) {
+                stopped = Some(format!("L{level} does not reach its top ancestor's Reader"));
+                break;
+            }
+            let kept = context.csharp_tables().ancestors.entries();
+            for (decoy, decoy_reader) in decoy_readers.iter().enumerate() {
+                if is_csharp_nested_type_in_scope(decoy_reader, &site, &context) {
+                    stopped = Some(format!("L{level} reaches the unrelated Z{decoy}'s Reader"));
+                    break 'levels;
+                }
+            }
+            let after = context.csharp_tables().ancestors.entries();
+            if decoys_kept_out && after != kept {
+                stopped = Some(format!(
+                    "asking L{level} about {decoys} names no base list names changed the ancestor memo from {kept:?} to {after:?}"
+                ));
+                break;
+            }
+            if context.reads() > bound {
+                stopped = Some(format!(
+                    "asking L0 up to L{level} read the context {} times, over {bound} for {types} types and {questions} questions",
+                    context.reads()
+                ));
+                break;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        if let Some(why) = stopped {
+            panic!("{why}");
+        }
+    }
+
+    /// Every class of a deep chain asks for the `Reader` of its top ancestor
+    /// and for the `Reader` of each of 40 decoys that no base list names. No
+    /// type's ancestors include a name no base list names, so asking one
+    /// keeps nothing in the pass's ancestor memo, and the work grows with the
+    /// types and the questions, not with their product.
+    #[test]
+    fn names_no_base_list_names_are_kept_out_of_the_ancestor_memo() {
+        const DEPTH: usize = 3000;
+        const DECOYS: usize = 40;
+        let text = deep_chain(DEPTH, DECOYS);
+        ask_up_the_chain(
+            "unwritten-decoys",
+            &text,
+            (DEPTH, DECOYS, DEPTH + 1 + 2 * DECOYS + 1),
+            true,
+        );
+    }
+
+    /// Every class of a deep chain asks for the `Reader` of its top ancestor
+    /// and for the `Reader` of each of 40 inherited decoys (`Y{decoy} :
+    /// Z{decoy}`), so each decoy's name is a question every class must
+    /// answer. Each name's answers are kept for the pass, so the work grows
+    /// with the types and the questions, not with their product.
+    #[test]
+    fn inherited_names_asked_up_a_deep_chain_are_decided_once() {
+        const DEPTH: usize = 3000;
+        const DECOYS: usize = 40;
+        let mut text = deep_chain(DEPTH, DECOYS);
+        for decoy in 0..DECOYS {
+            text.push_str(&format!("class Y{decoy} : Z{decoy} {{}}\n"));
+        }
+        ask_up_the_chain(
+            "inherited-decoys",
+            &text,
+            (DEPTH, DECOYS, DEPTH + 1 + 3 * DECOYS + 1),
+            false,
+        );
+    }
 }

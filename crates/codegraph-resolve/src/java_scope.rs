@@ -1370,6 +1370,287 @@ mod tests {
         }
     }
 
+    /// [`deep_chain`] with every decoy inherited: `class Y{decoy} extends
+    /// Z{decoy} {}` after the decoys, so each decoy's name is written as a
+    /// supertype.
+    fn deep_chain_with_inherited_decoys(depth: usize, decoys: usize) -> String {
+        let mut text = deep_chain(depth, decoys);
+        for decoy in 0..decoys {
+            text.push_str(&format!("class Y{decoy} extends Z{decoy} {{}}\n"));
+        }
+        text
+    }
+
+    /// The `Reader` each decoy `Z{decoy}` of [`deep_chain`] nests.
+    fn decoy_readers(decoys: usize, context: &dyn ResolutionContext) -> Vec<Node> {
+        (0..decoys)
+            .map(|decoy| {
+                context
+                    .get_nodes_by_qualified_name(&format!("o::Z{decoy}::Reader"))
+                    .pop()
+                    .expect("the decoy's Reader")
+            })
+            .collect()
+    }
+
+    /// Every class of a deep chain asks for the `Reader` of its top ancestor
+    /// and for the `Reader` of each of 40 decoys that no type head writes as
+    /// a supertype. No type's ancestors include a name no head writes, so
+    /// asking one keeps nothing in the pass's ancestor memo, and the work
+    /// grows with the types and the questions, not with their product.
+    #[test]
+    fn names_no_type_head_writes_are_kept_out_of_the_ancestor_memo() {
+        const DEPTH: usize = 3000;
+        const DECOYS: usize = 40;
+        const READS_PER_STEP: usize = 16;
+        let text = deep_chain(DEPTH, DECOYS);
+        let (root, store) = indexed_java("unwritten-decoys", "src/o/All.java", &text);
+        let store_context =
+            crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+        let reader = store_context
+            .get_nodes_by_qualified_name(&format!("o::L{DEPTH}::Reader"))
+            .pop()
+            .expect("the top class's Reader");
+        let decoys = decoy_readers(DECOYS, &store_context);
+        let context = crate::counted_context::CountedContext::new(&store_context);
+        let types = DEPTH + 1 + 2 * DECOYS + 1;
+        let questions = DEPTH * (DECOYS + 1);
+        let bound = READS_PER_STEP * (types + questions);
+        let mut stopped = None;
+        'levels: for level in 0..DEPTH {
+            let site = reader_in(level, &text);
+            if !is_java_type_visible(&reader, &site, &context) {
+                stopped = Some(format!("L{level} does not see its top ancestor's Reader"));
+                break;
+            }
+            let kept = context.name_matcher_tables().java_ancestors().entries();
+            for (decoy, decoy_reader) in decoys.iter().enumerate() {
+                if is_java_type_visible(decoy_reader, &site, &context) {
+                    stopped = Some(format!("L{level} sees the unrelated Z{decoy}'s Reader"));
+                    break 'levels;
+                }
+            }
+            let after = context.name_matcher_tables().java_ancestors().entries();
+            if after != kept {
+                stopped = Some(format!(
+                    "asking L{level} about {DECOYS} names no type head writes changed the ancestor memo from {kept:?} to {after:?}"
+                ));
+                break;
+            }
+            if context.reads() > bound {
+                stopped = Some(format!(
+                    "asking L0 up to L{level} read the context {} times, over {bound} for {types} types and {questions} questions",
+                    context.reads()
+                ));
+                break;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        if let Some(why) = stopped {
+            panic!("{why}");
+        }
+    }
+
+    /// Every class of a deep chain asks for the `Reader` of its top ancestor
+    /// and for the `Reader` of each of 40 inherited decoys, so each decoy's
+    /// name is a question every class must answer. Each name's answers are
+    /// kept for the pass, so the work grows with the types and the
+    /// questions, not with their product.
+    #[test]
+    fn inherited_names_asked_up_a_deep_chain_are_decided_once() {
+        const DEPTH: usize = 3000;
+        const DECOYS: usize = 40;
+        const READS_PER_STEP: usize = 16;
+        let text = deep_chain_with_inherited_decoys(DEPTH, DECOYS);
+        let (root, store) = indexed_java("inherited-decoys", "src/o/All.java", &text);
+        let store_context =
+            crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+        let reader = store_context
+            .get_nodes_by_qualified_name(&format!("o::L{DEPTH}::Reader"))
+            .pop()
+            .expect("the top class's Reader");
+        let decoys = decoy_readers(DECOYS, &store_context);
+        let context = crate::counted_context::CountedContext::new(&store_context);
+        let types = DEPTH + 1 + 3 * DECOYS + 1;
+        let questions = DEPTH * (DECOYS + 1);
+        let bound = READS_PER_STEP * (types + questions);
+        let mut stopped = None;
+        'levels: for level in 0..DEPTH {
+            let site = reader_in(level, &text);
+            if !is_java_type_visible(&reader, &site, &context) {
+                stopped = Some(format!("L{level} does not see its top ancestor's Reader"));
+                break;
+            }
+            for (decoy, decoy_reader) in decoys.iter().enumerate() {
+                if is_java_type_visible(decoy_reader, &site, &context) {
+                    stopped = Some(format!("L{level} sees the unrelated Z{decoy}'s Reader"));
+                    break 'levels;
+                }
+            }
+            if context.reads() > bound {
+                stopped = Some(format!(
+                    "asking L0 up to L{level} read the context {} times, over {bound} for {types} types and {questions} questions",
+                    context.reads()
+                ));
+                break;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        if let Some(why) = stopped {
+            panic!("{why}");
+        }
+    }
+
+    /// Inside an anonymous class, whether the class derives from an owner
+    /// looks up the type it instantiates. One site judged against the
+    /// `Reader`s of 40 namesake owners (`A{j}.Outer`, `Outer` inherited by
+    /// `Holder`) asks about `Outer` once; one judged against the `Reader`s
+    /// of 40 differently named inherited owners asks once per name, so it
+    /// looks up at least 39 more times.
+    #[test]
+    fn a_site_asks_about_each_owner_name_once() {
+        const OWNERS: usize = 40;
+        let mut text = String::from("package o;\n\nclass Base {}\n");
+        text.push_str("class Use { Object x = new Base() { Reader r() { return null; } }; }\n");
+        text.push_str("class Holder extends Outer {}\n");
+        for owner in 0..OWNERS {
+            text.push_str(&format!(
+                "class A{owner} {{ class Outer {{ interface Reader {{}} }} }}\n"
+            ));
+            text.push_str(&format!(
+                "class B{owner} {{ class Outer{owner} {{ interface Reader {{}} }} }}\n"
+            ));
+            text.push_str(&format!("class Holder{owner} extends Outer{owner} {{}}\n"));
+        }
+        let (root, store) = indexed_java("one-ask-per-owner", "src/o/All.java", &text);
+        let store_context =
+            crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+        let readers = |owner: &dyn Fn(usize) -> String| -> Vec<Node> {
+            (0..OWNERS)
+                .map(|j| {
+                    store_context
+                        .get_nodes_by_qualified_name(&format!("{}::Reader", owner(j)))
+                        .pop()
+                        .expect("a nested Reader")
+                })
+                .collect()
+        };
+        let namesakes = readers(&|j| format!("o::A{j}::Outer"));
+        let distinct = readers(&|j| format!("o::B{j}::Outer{j}"));
+        let line = text.lines().nth(3).expect("the anonymous class's line");
+        let site = RefView {
+            row_id: None,
+            from_node_id: String::new(),
+            reference_name: "Reader".to_string(),
+            reference_kind: EdgeKind::References,
+            line: 4,
+            column: i64::try_from(line.find("Reader").expect("the reference")).expect("column"),
+            file_path: "src/o/All.java".to_string(),
+            language: Language::Java,
+            is_function_ref: false,
+            reference_subkind: None,
+        };
+        let context = crate::counted_context::CountedContext::new(&store_context);
+        // Whatever a pass reads once, read before either count.
+        for reader in namesakes.iter().chain(&distinct) {
+            assert!(!is_java_type_visible(reader, &site, &context));
+        }
+        let lookups_judging = |readers: &[Node]| {
+            let judged = JavaTypeSite::new(&site);
+            let before = context.lookups();
+            for reader in readers {
+                assert!(
+                    !judged.visible(reader, &context),
+                    "the anonymous class sees {}",
+                    reader.qualified_name
+                );
+            }
+            context.lookups() - before
+        };
+        let namesake_lookups = lookups_judging(&namesakes);
+        let distinct_lookups = lookups_judging(&distinct);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            namesake_lookups + (OWNERS - 1) <= distinct_lookups,
+            "judging {OWNERS} namesake owners' Readers looked the context up {namesake_lookups} times, {OWNERS} differently named owners' {distinct_lookups}"
+        );
+    }
+
+    /// The protobuf shape: messages `F{i} extends Msg implements
+    /// F{i}OrBuilder`, each nesting `Builder extends Msg.Builder implements
+    /// F{i}OrBuilder`, and a `Builder` reference inside each nested builder
+    /// judged against every `Builder`. The owners are the messages, whose
+    /// names no head writes, and `Msg`, so the work grows with the types and
+    /// the questions, not with their product.
+    #[test]
+    fn protobuf_builders_are_judged_in_work_linear_in_the_questions() {
+        const MESSAGES: usize = 500;
+        const READS_PER_STEP: usize = 16;
+        let mut text = String::from(
+            "package p;\n\nabstract class Msg {\n    abstract static class Builder {}\n}\n",
+        );
+        for message in 0..MESSAGES {
+            text.push_str(&format!(
+                "final class F{message} extends Msg implements F{message}OrBuilder {{\n    static final class Builder extends Msg.Builder implements F{message}OrBuilder {{\n        Builder clear() {{ return this; }}\n    }}\n}}\ninterface F{message}OrBuilder {{}}\n"
+            ));
+        }
+        let (root, store) = indexed_java("protobuf-builders", "src/p/All.java", &text);
+        let store_context =
+            crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+        let builders: Vec<Node> = store_context
+            .get_nodes_by_name("Builder")
+            .into_iter()
+            .filter(|node| is_java_type_kind(node.kind))
+            .collect();
+        assert_eq!(builders.len(), MESSAGES + 1);
+        let context = crate::counted_context::CountedContext::new(&store_context);
+        let types = 3 * MESSAGES + 2;
+        let questions = MESSAGES * builders.len();
+        let bound = READS_PER_STEP * (types + questions);
+        let mut stopped = None;
+        for message in 0..MESSAGES {
+            // `Builder clear()` is the third line of the message's six,
+            // after the five of `Msg`.
+            let line = 5 + 6 * message + 3;
+            let site = RefView {
+                row_id: None,
+                from_node_id: String::new(),
+                reference_name: "Builder".to_string(),
+                reference_kind: EdgeKind::References,
+                line: i64::try_from(line).expect("line"),
+                column: 8,
+                file_path: "src/p/All.java".to_string(),
+                language: Language::Java,
+                is_function_ref: false,
+                reference_subkind: None,
+            };
+            let seen: Vec<&str> = builders
+                .iter()
+                .filter(|builder| is_java_type_visible(builder, &site, &context))
+                .map(|builder| builder.qualified_name.as_str())
+                .collect();
+            let own = format!("p::F{message}::Builder");
+            if seen.len() != 2
+                || !seen.contains(&own.as_str())
+                || !seen.contains(&"p::Msg::Builder")
+            {
+                stopped = Some(format!("F{message}'s builder sees {seen:?}"));
+                break;
+            }
+            if context.reads() > bound {
+                stopped = Some(format!(
+                    "judging the builders of F0 up to F{message} read the context {} times, over {bound} for {types} types and {questions} questions",
+                    context.reads()
+                ));
+                break;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        if let Some(why) = stopped {
+            panic!("{why}");
+        }
+    }
+
     #[test]
     fn identifiers_are_ascii_with_dollar() {
         assert!(is_java_identifier("$x_1"));
