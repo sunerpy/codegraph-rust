@@ -378,6 +378,26 @@ below remain immutable historical evidence.
 
 ## Sync log
 
+### 2026-12-13 — `337a41f5` (#3407) PORTED: explore answers a question about one symbol with its definition and every use
+
+The v1.6.4 audit recorded `337a41f5` (row 320) as `PORT`, and its two
+documentation commits `20d6e938` (row 322) and `b4392571` (row 323) as `N/A`
+for the port to carry in its own pages, in
+[`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md). This change ports
+the commit; `docs/mcp.md` and the agent skill say what the README and the site
+pages of the two documentation commits say. The audit rows stay as recorded.
+It is on the branch and unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `337a41f5` one-symbol answer | **PORT** | `oneSymbolQueryName`, `oneSymbolDefinitions` and `renderOneSymbolAnswer` (`src/mcp/explore-one-symbol.ts` @ `461a5d87`), `collectReferenceSites` (`src/graph/symbol-references.ts`), `getFailedReferencesByTail` and `getFailedReferencesByNames` (`src/db/queries.ts`), `exploreOneSymbol` (`src/mcp/tools.ts`); `__tests__/explore-one-symbol.test.ts` and the one-symbol halves of `explore-blast-radius`, `explore-displacement-guard`, `explore-isolated-named-cluster`, `explore-reservation-invariant` and `rust-test-file-names` | `one_symbol_query_name`, `one_symbol_definitions`, `collect_reference_sites` and `render_one_symbol_answer` (`crates/codegraph-mcp/src/explore_one_symbol.rs`), read through the engine's `OneSymbolReading` and called from `handle_explore` (`crates/codegraph-mcp/src/engine.rs`); `Store::unresolved_refs_by_name_tail` (`crates/codegraph-store/src/queries.rs`) for the parked references by name, `unresolved_refs_by_names` for the ones written as the definition's; the test reading is the engine's `is_test_code`, the qualified lookup the shared matcher, the cut note the ranked answer's | a query naming one symbol with one to three definitions gets that symbol's answer ([`mcp.md`](../mcp.md#tool-usage-notes)); `CODEGRAPH_EXPLORE_ONE_SYMBOL=0` turns it off, read once at process start (`ExploreSettings`, set by `cli_main`) and handed to each engine; `CodeGraphEngine::with_explore_settings` and `McpServer::with_explore_settings` added; the name lookup scans the existing `idx_unresolved_name` (schema 10, no new index), so no graph, schema or extraction-version change; `codegraph_explore_one_symbol.json` added ([`equivalence.md`](../equivalence.md)), every other MCP golden unchanged | upstream's fifteen cases (the seven names and five non-names as `a_query_naming_one_symbol_gives_that_name` and `a_query_naming_none_or_several_gives_none` in `explore_one_symbol.rs`, the rest in `crates/codegraph-cli/tests/probes/main.rs` `explore_one_symbol`), with `reads_past_a_rust_file_named_like_no_identifier`, `lists_a_site_in_a_file_changed_since_indexing_by_its_location_only` and `keeps_a_busy_symbol_within_the_tier_ceiling`; `the_tail_lookup_reads_every_reference_ending_in_a_name` and `the_tail_lookup_scans_the_covering_name_index` (store); `explore_one_symbol_matches_golden` and `explore_one_symbol_answer_follows_the_servers_settings` (`golden_mcp.rs`) |
+
+The tests upstream turned the answer off for pin the ranked answer, and so do
+their Rust counterparts, through the engine's or the server's settings or the
+variable on the child process. KEEP-RUST: a line is quoted only from a file
+the port proves fresh, and the variable is read once per process
+([`KNOWN_DIFFS.md`](KNOWN_DIFFS.md)).
+
 ### 2026-12-13 — `fb71a9f4` (#3104) PORTED, its default KEEP-RUST, and `47526d20` accepted as a no-op: `init --local-only` keeps an existing index folder out of git, and `serve` accepts `--no-telemetry`
 
 The v1.6.4 audit recorded `fb71a9f4` (row 153) as `PARTIAL` and `47526d20`

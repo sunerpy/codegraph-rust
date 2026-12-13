@@ -2617,6 +2617,70 @@ impl Store {
             .collect()
     }
 
+    /// The parked references whose [`reference_name_tail`] is `name`, or
+    /// that are written as `name` whole, leaving out the kinds in
+    /// `exclude_kinds`: at most `limit` of them in file, line, column and id
+    /// order, and how many there are in all (upstream
+    /// `getFailedReferencesByTail`, #3407: a reference the resolver gave up
+    /// on, `h.ServeHTTP()` through an interface, `x.update()` on a receiver
+    /// it could not type). These are the rows of
+    /// [`Self::unresolved_refs_by_names`] for `name` and of
+    /// [`Self::unresolved_refs_by_name_tails`] for `name` with no ceiling,
+    /// and the references written as a path with neither `.` nor `:`
+    /// (`lib/helper`), which that lookup does not read. A `references`
+    /// reference written as a path ends in its file's stem here
+    /// (`snippets/price.liquid` -> `price`), where upstream's stored tail is
+    /// the file's name (`price.liquid`), a route's `module:<stem>`, or the
+    /// whole path when it has no extension, so upstream's lookup does not
+    /// return those rows for the stem.
+    ///
+    /// There is no tail column to look up, so one scan of the covering
+    /// `idx_unresolved_name` reads every name that holds `name` (a tail is
+    /// part of its name), and a row is read whole only for a name that can
+    /// end in it: `name` itself, one written as a path, or one whose part
+    /// after its last `.` or `:`, an Erlang arity dropped, is `name`.
+    pub fn unresolved_refs_by_name_tail(
+        &self,
+        name: &str,
+        exclude_kinds: &[EdgeKind],
+        limit: usize,
+    ) -> rusqlite::Result<(Vec<UnresolvedRef>, usize)> {
+        if name.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        let mut stmt = self.conn.prepare_cached(UNRESOLVED_NAMES_HOLDING)?;
+        let candidates = stmt
+            .query_map([name], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut by_id = self
+            .conn
+            .prepare_cached("SELECT * FROM unresolved_refs WHERE id = ?1")?;
+        let mut found = Vec::new();
+        for (id, reference_name) in candidates {
+            if !may_end_in(&reference_name, name) {
+                continue;
+            }
+            let reference = by_id.query_row([id], row_to_unresolved_ref)?;
+            if exclude_kinds.contains(&reference.reference_kind) {
+                continue;
+            }
+            if reference.reference_name == name
+                || reference_name_tail_of(&reference.reference_name, reference.reference_kind)
+                    == name
+            {
+                found.push(reference);
+            }
+        }
+        found.sort_by(|a, b| {
+            (&a.file_path, a.line, a.col, a.id).cmp(&(&b.file_path, b.line, b.col, b.id))
+        });
+        let total = found.len();
+        found.truncate(limit);
+        Ok((found, total))
+    }
+
     /// The parked references a sync retries by the names its changed files
     /// touched that the whole-name lookup ([`Self::unresolved_refs_by_names`])
     /// never matches, found in one pass over the table (W5-08), each row once
@@ -4489,6 +4553,25 @@ fn reference_name_tail_of(reference_name: &str, reference_kind: EdgeKind) -> &st
         Some(idx) => &base[idx + 1..],
         None => base,
     }
+}
+
+/// The scan [`Store::unresolved_refs_by_name_tail`] starts from: the id and
+/// name of every parked reference whose name holds `?1`, read from the
+/// covering `idx_unresolved_name` alone.
+pub(crate) const UNRESOLVED_NAMES_HOLDING: &str =
+    "SELECT id, reference_name FROM unresolved_refs WHERE instr(reference_name, ?1) > 0";
+
+/// Whether `reference_name` can have `name` as its [`reference_name_tail`]
+/// or be `name` itself, judged from the name alone: it is `name`, it is
+/// written as a path (whose tail is a file stem, read with its kind), or
+/// its part after the last `.` or `:`, an Erlang arity dropped, is `name`.
+fn may_end_in(reference_name: &str, name: &str) -> bool {
+    if reference_name == name || reference_name.contains('/') {
+        return true;
+    }
+    let base = strip_erlang_arity(reference_name);
+    base.rfind(['.', ':'])
+        .is_some_and(|at| &base[at + 1..] == name)
 }
 
 /// `name` without a trailing `/<1-3 digits>` arity (`f/1` -> `f`).
@@ -8556,6 +8639,154 @@ mod tests {
             ]
         );
         assert_eq!(one(&names(&["FirstName"]), 500), ["F\\FirstName.make"]);
+    }
+
+    /// The one-symbol answer's tail lookup reads the rows the two retry
+    /// lookups read for one name, `unresolved_refs_by_names` and
+    /// `unresolved_refs_by_name_tails` with no ceiling, plus a reference
+    /// written as a path with neither `.` nor `:`, which the tails scan
+    /// skips and whose tail (a file stem) is the name too: every row whose
+    /// `reference_name_tail`, or whole name, is the name. It leaves out the
+    /// excluded kinds, orders by file, line, column and id, and counts what
+    /// its limit cuts.
+    #[test]
+    fn the_tail_lookup_reads_every_reference_ending_in_a_name() {
+        let mut store = store("tail-lookup");
+        store
+            .upsert_nodes(&[
+                node("function:a", "a", "a.ts"),
+                node("function:b", "b", "b.erl"),
+            ])
+            .unwrap();
+        let mk = |from: &str, file: &str, name: &str, kind: EdgeKind, line: i64, col: i64| {
+            UnresolvedRef {
+                id: None,
+                from_node_id: from.to_string(),
+                reference_name: name.to_string(),
+                reference_kind: kind,
+                line,
+                col,
+                candidates: None,
+                file_path: file.to_string(),
+                language: Language::TypeScript,
+                is_function_ref: false,
+                reference_subkind: None,
+            }
+        };
+        let a = |name: &str, kind, line, col| mk("function:a", "a.ts", name, kind, line, col);
+        let b = |name: &str, kind, line, col| mk("function:b", "b.erl", name, kind, line, col);
+        store
+            .insert_unresolved_refs(&[
+                b("mod:helper/2", EdgeKind::Calls, 3, 0),
+                a("util.helper", EdgeKind::Calls, 9, 4),
+                a("helper", EdgeKind::Calls, 2, 0),
+                a("x.helpers", EdgeKind::Calls, 1, 0),
+                a("helper.other", EdgeKind::Calls, 1, 0),
+                a("./lib/helper.js", EdgeKind::Imports, 1, 0),
+                a("lib/helper", EdgeKind::References, 4, 0),
+                a("a::b::helper", EdgeKind::Calls, 9, 1),
+                a("y.helper", EdgeKind::References, 9, 1),
+                a("Helper", EdgeKind::Calls, 5, 0),
+                a("unrelated", EdgeKind::Calls, 6, 0),
+            ])
+            .unwrap();
+        let names = |refs: &[UnresolvedRef]| -> Vec<String> {
+            refs.iter().map(|r| r.reference_name.clone()).collect()
+        };
+        let (all, total) = store
+            .unresolved_refs_by_name_tail("helper", &[], usize::MAX)
+            .unwrap();
+        assert_eq!(total, all.len());
+        assert_eq!(
+            names(&all),
+            [
+                "./lib/helper.js",
+                "helper",
+                "lib/helper",
+                "a::b::helper",
+                "y.helper",
+                "util.helper",
+                "mod:helper/2",
+            ]
+        );
+        // The two retry lookups' rows, and the path-only name besides.
+        let wanted = ["helper".to_string()];
+        let mut union: BTreeSet<i64> = store
+            .unresolved_refs_by_names(&wanted)
+            .unwrap()
+            .iter()
+            .chain(
+                &store
+                    .unresolved_refs_by_name_tails(&wanted, usize::MAX)
+                    .unwrap(),
+            )
+            .map(|r| r.id.unwrap())
+            .collect();
+        let path_only: Vec<UnresolvedRef> = all
+            .iter()
+            .filter(|r| r.reference_name.contains('/') && !r.reference_name.contains(['.', ':']))
+            .cloned()
+            .collect();
+        assert_eq!(names(&path_only), ["lib/helper"]);
+        union.extend(path_only.iter().map(|r| r.id.unwrap()));
+        assert_eq!(
+            all.iter().map(|r| r.id.unwrap()).collect::<BTreeSet<_>>(),
+            union
+        );
+        // Every row read whole matches what the table holds.
+        for reference in &all {
+            let id = reference.id.unwrap();
+            let stored: UnresolvedRef = store
+                .conn
+                .query_row(
+                    "SELECT * FROM unresolved_refs WHERE id = ?1",
+                    [id],
+                    row_to_unresolved_ref,
+                )
+                .unwrap();
+            assert_eq!(&stored, reference);
+        }
+
+        let (cut, total) = store
+            .unresolved_refs_by_name_tail("helper", &[EdgeKind::Imports], 3)
+            .unwrap();
+        assert_eq!(total, 6, "the import is left out of the count too");
+        assert_eq!(names(&cut), ["helper", "lib/helper", "a::b::helper"]);
+        let (none, zero) = store
+            .unresolved_refs_by_name_tail("helper", &[], 0)
+            .unwrap();
+        assert!(none.is_empty());
+        assert_eq!(zero, 7);
+        assert_eq!(
+            store.unresolved_refs_by_name_tail("", &[], 10).unwrap(),
+            (Vec::new(), 0)
+        );
+        assert_eq!(
+            store
+                .unresolved_refs_by_name_tail("missing", &[], 10)
+                .unwrap(),
+            (Vec::new(), 0)
+        );
+    }
+
+    /// The tail lookup's scan reads the covering name index alone: SQLite
+    /// never visits the table for a name that does not hold the one asked
+    /// for.
+    #[test]
+    fn the_tail_lookup_scans_the_covering_name_index() {
+        let store = store("tail-lookup-plan");
+        let plan: Vec<String> = store
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {UNRESOLVED_NAMES_HOLDING}"))
+            .unwrap()
+            .query_map(["helper"], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            plan,
+            ["SCAN unresolved_refs USING COVERING INDEX idx_unresolved_name"]
+        );
     }
 
     #[test]

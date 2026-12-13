@@ -152,8 +152,10 @@ fn prompt_hook_high_tier_on_call_form() {
         out.contains("Counter"),
         "expected explore output referencing Counter, got:\n{out}"
     );
+    // `Counter()` names one symbol, so explore answers with its definition
+    // and every line that uses it (upstream #3407).
     assert!(
-        out.contains("Exploration:") || out.contains("Source Code"),
+        out.contains("**`Counter`** (class) — defined at `src/math.ts:5`"),
         "expected codegraph_explore-style content, got:\n{out}"
     );
     assert!(
@@ -575,9 +577,11 @@ fn medium_tier_emits_pointer_not_explore() {
         out.contains("codegraph_explore ONCE"),
         "MEDIUM must carry the pointer guidance, got:\n{out}"
     );
-    // NOT a full explore render.
+    // NOT a full explore render, ranked or for one symbol.
     assert!(
-        !out.contains("Exploration:") && !out.contains("Source Code"),
+        !out.contains("Exploration:")
+            && !out.contains("Source Code")
+            && !out.contains("— defined at"),
         "MEDIUM must NOT run full explore, got:\n{out}"
     );
 }

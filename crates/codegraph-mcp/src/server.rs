@@ -232,6 +232,9 @@ pub struct McpServer {
     /// The `clientInfo.name` of the `initialize` this loop answered: it picks
     /// the text the session's `tools/list` answers describe the tools with.
     client_name: Option<String>,
+    /// How the engines this loop opens explore, when not the process's
+    /// ([`Self::with_explore_settings`]).
+    explore_settings: Option<crate::ExploreSettings>,
 }
 
 impl McpServer {
@@ -309,6 +312,7 @@ impl McpServer {
             saw_initialize: false,
             handshake: AnsweredHandshake::default(),
             client_name: None,
+            explore_settings: None,
         }
     }
 
@@ -748,6 +752,18 @@ impl McpServer {
         )
     }
 
+    /// This server with every engine its own loop opens exploring by
+    /// `settings` rather than by the process's: how a test turns the
+    /// one-symbol answer off without the environment, which the tests of one
+    /// process share. A session this loop hands to the rmcp handler
+    /// ([`Self::serve_inline`]) or to an adopted project's server explores by
+    /// the process's settings.
+    #[must_use]
+    pub fn with_explore_settings(mut self, settings: crate::ExploreSettings) -> Self {
+        self.explore_settings = Some(settings);
+        self
+    }
+
     /// Open one request-scoped engine and update the #925 identity-change
     /// observation. No SQLite handle or lease is cached.
     fn engine_for(&mut self, project_path: &PathBuf) -> anyhow::Result<CodeGraphEngine> {
@@ -767,7 +783,10 @@ impl McpServer {
             .observed_identities
             .get(project_path)
             .map(|observed| observed.0);
-        let engine = CodeGraphEngine::open(project_path)?;
+        let mut engine = CodeGraphEngine::open(project_path)?;
+        if let Some(settings) = self.explore_settings {
+            engine = engine.with_explore_settings(settings);
+        }
         let identity = DbIdentity::read(&db_path).ok_or_else(|| {
             anyhow::anyhow!("database vanished after open at {}", db_path.display())
         })?;

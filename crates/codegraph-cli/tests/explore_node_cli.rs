@@ -187,9 +187,17 @@ fn explore_returns_nonempty_structured_output() {
 
     let run = run_in(dir.path(), &["explore", "Counter", "-p", p]);
     assert!(run.ok, "explore must succeed: {}", run.stderr);
+    // A query naming one symbol gets that symbol's own answer (upstream
+    // #3407): its definition, then what depends on it.
     assert!(
-        run.stdout.contains("## Exploration: Counter"),
-        "explore output must carry the exploration header: {}",
+        run.stdout
+            .starts_with("**`Counter`** (class) — defined at `src/math.ts:5`"),
+        "explore output must open with the definition: {}",
+        run.stdout
+    );
+    assert!(
+        run.stdout.contains("**Instantiated by**"),
+        "explore output must list what depends on it: {}",
         run.stdout
     );
     assert!(
@@ -211,7 +219,7 @@ fn explore_json_envelope_is_valid() {
     assert_eq!(v["command"], serde_json::json!("explore"));
     assert_eq!(v["isError"], serde_json::json!(false));
     assert!(
-        v["output"].as_str().unwrap().contains("Exploration"),
+        v["output"].as_str().unwrap().contains("— defined at"),
         "explore JSON output must carry the rendered text: {}",
         run.stdout
     );

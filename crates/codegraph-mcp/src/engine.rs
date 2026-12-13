@@ -48,6 +48,11 @@ use crate::context::{self, CodeBlock, ContextFormat, ContextOptions, TaskContext
 use crate::dynamic_boundaries::scan_dynamic_dispatch;
 use crate::explore_budget::{ExploreOutputBudget, get_explore_output_budget};
 use crate::explore_gather::{self, HIGH_VALUE_KINDS};
+use crate::explore_one_symbol::{
+    AnswerSize, ExploreSettings, MAX_UNLINKED_READ, OneSymbolHost, UnlinkedRefs,
+    one_symbol_definitions, one_symbol_query_name, process_explore_settings,
+    render_one_symbol_answer,
+};
 use crate::explore_rank;
 use crate::outside_root::{
     CONTEXT_NOTICE_PREFIX, Containment, OutsideReason, OutsideReasonText, containment,
@@ -227,6 +232,9 @@ pub struct CodeGraphEngine {
     /// read against, or else the store's, read when the first note is about
     /// to be written. `handle_explore` clears it before it starts.
     note_paths: RefCell<Option<PathTable>>,
+    /// How explore answers: the process's settings, which its entry read
+    /// once, unless [`Self::with_explore_settings`] gave this engine its own.
+    explore_settings: ExploreSettings,
 }
 
 /// `refusal`, the read gate's answer for the index at `paths`, with the
@@ -290,7 +298,17 @@ impl CodeGraphEngine {
             answer_files: RefCell::new(BTreeSet::new()),
             symbol_memo: RefCell::new(HashMap::new()),
             note_paths: RefCell::new(None),
+            explore_settings: process_explore_settings(),
         })
+    }
+
+    /// This engine with `settings` in place of the process's
+    /// [`ExploreSettings`]: how a test turns the one-symbol answer off
+    /// without the environment, which the tests of one process share.
+    #[must_use]
+    pub fn with_explore_settings(mut self, settings: ExploreSettings) -> Self {
+        self.explore_settings = settings;
+        self
     }
 
     /// This project's own immutable configuration for the current request.
@@ -580,8 +598,10 @@ impl CodeGraphEngine {
     /// While auto-sync is paused or stopped the graph is frozen: a graph answer
     /// that names a file changed (or gone) since its last sync would present
     /// stale edges as current, so the drifted files are named instead of the
-    /// answer (upstream #1959). `codegraph_node` and explore keep their own
-    /// per-file drift gates, which serve or omit current bytes. A file outside
+    /// answer (upstream #1959). `codegraph_node` and explore's ranked answer
+    /// keep their own per-file drift gates, which serve or omit current
+    /// bytes; explore's one-symbol answer names its files as a graph answer
+    /// does ([`Self::explore_one_symbol`]). A file outside
     /// the project root is never read, so it is not counted: its stored rows
     /// are listed as they are.
     fn refuse_drifted_answer(&self, result: ToolResult) -> ToolResult {
@@ -1678,6 +1698,19 @@ impl CodeGraphEngine {
             )
         };
         let match_query = path_extraction.stripped_query.trim().to_string();
+        // A query that names ONE symbol (what is X, who calls X, what breaks
+        // if X changes) gets its definition and every line that depends on
+        // it, sized to the symbol rather than to the budget (upstream #3407).
+        // A query that pins a file or a line keeps the ranked answer, which
+        // owns those.
+        if self.explore_settings.one_symbol
+            && path_extraction.pinned_files.is_empty()
+            && path_extraction.unresolved_path_spans.is_empty()
+            && path_extraction.line_anchors.is_empty()
+            && let Some(answer) = self.explore_one_symbol(&match_query, &budget)
+        {
+            return Ok(ToolResult::text(answer));
+        }
         let exact = self.exact_targets(&match_query, &path_extraction.line_anchors);
         let subgraph = self.find_relevant_context_with_pins(
             &match_query,
@@ -2102,6 +2135,41 @@ impl CodeGraphEngine {
             output
         };
         Ok(ToolResult::text(output))
+    }
+
+    /// `codegraph_explore` for a query that names one symbol
+    /// ([`crate::explore_one_symbol`]). `None` hands the query to the ranked
+    /// answer: no single name, a name with no definition or more than three,
+    /// a definition whose file changed since it was indexed (the ranked
+    /// answer owns drifted files), or a lookup that failed, which must never
+    /// fail an explore call.
+    fn explore_one_symbol(
+        &self,
+        match_query: &str,
+        budget: &ExploreOutputBudget,
+    ) -> Option<String> {
+        let name = one_symbol_query_name(match_query)?;
+        let host = OneSymbolReading {
+            engine: self,
+            budget: *budget,
+            tests: RefCell::new(self.test_code_reading()),
+            lines: RefCell::new(HashMap::new()),
+            go_packages: self.go_packages(),
+            unlinked: RefCell::new(HashMap::new()),
+        };
+        let defs = one_symbol_definitions(&host, name).ok()??;
+        let size = AnswerSize {
+            max_chars: budget.max_output_chars,
+            // A definition is the answer, so it may take half the tier's
+            // ceiling, never less than the per-file cap the ranked answer
+            // gives a file.
+            body_chars: budget.max_chars_per_file.max(budget.max_output_chars / 2),
+        };
+        let answer = render_one_symbol_answer(&host, size, name, &defs).ok()??;
+        // While auto-sync is off, a listed file that changed since its last
+        // sync refuses the answer ([`Self::refuse_drifted_answer`]).
+        self.answer_files.borrow_mut().extend(answer.files);
+        Some(answer.text)
     }
 
     /// The Flow section (upstream `buildFlowFromNamedSymbols`, `e8ddc4e2`):
@@ -5539,6 +5607,106 @@ fn canonical_root(root: &Path) -> PathBuf {
     fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
 }
 
+/// What a one-symbol answer reads through the engine
+/// ([`OneSymbolHost`]), for one explore call: each file's lines and each
+/// name's parked references read once, and the test reading kept, so a
+/// file is parsed at most once.
+struct OneSymbolReading<'e, R> {
+    engine: &'e CodeGraphEngine,
+    /// The call's budget, which decides what a cut note's follow-up pins.
+    budget: ExploreOutputBudget,
+    tests: RefCell<TestCode<R, Arc<str>>>,
+    lines: RefCell<HashMap<String, Option<std::rc::Rc<Vec<String>>>>>,
+    go_packages: GoPackages<'e>,
+    unlinked: RefCell<HashMap<String, UnlinkedRefs>>,
+}
+
+impl<R: FnMut(&str) -> Option<Arc<str>>> OneSymbolHost for OneSymbolReading<'_, R> {
+    fn store(&self) -> &Store {
+        &self.engine.store
+    }
+
+    fn qualified_symbols(&self, name: &str) -> anyhow::Result<Vec<Node>> {
+        Ok(self.engine.find_all_symbols(name)?.nodes)
+    }
+
+    fn generated_paths(&self, paths: &[String]) -> anyhow::Result<HashSet<String>> {
+        let mut generated = self.engine.store.generated_paths_among(paths)?;
+        generated.extend(paths.iter().filter(|path| is_generated_file(path)).cloned());
+        Ok(generated)
+    }
+
+    /// Only a source inside the project and proven the same as the index
+    /// holds ([`CodeGraphEngine::fresh_source`]): a drifted file's indexed
+    /// lines may point at other code now.
+    fn lines(&self, file_path: &str) -> Option<std::rc::Rc<Vec<String>>> {
+        if let Some(held) = self.lines.borrow().get(file_path) {
+            return held.clone();
+        }
+        let lines = self.engine.fresh_source(file_path).map(|source| {
+            std::rc::Rc::new(
+                source
+                    .split('\n')
+                    .map(|line| line.strip_suffix('\r').unwrap_or(line).to_string())
+                    .collect(),
+            )
+        });
+        self.lines
+            .borrow_mut()
+            .insert(file_path.to_string(), lines.clone());
+        lines
+    }
+
+    fn go_package(&self, file_path: &str) -> Option<String> {
+        self.go_packages.declared(file_path)
+    }
+
+    fn is_test(&self, node: &Node) -> bool {
+        self.tests.borrow_mut().is_test_code(node)
+    }
+
+    fn tests_through_callers(&self, dependents: &[Node]) -> String {
+        let dependents: Vec<&Node> = dependents.iter().collect();
+        let note = self
+            .engine
+            .indirect_test_note(&dependents, &mut self.tests.borrow_mut());
+        note.strip_prefix("; ").unwrap_or(&note).to_string()
+    }
+
+    fn unlinked_named(&self, name: &str) -> anyhow::Result<UnlinkedRefs> {
+        if let Some(held) = self.unlinked.borrow().get(name) {
+            return Ok(std::rc::Rc::clone(held));
+        }
+        let started = Instant::now();
+        let found = std::rc::Rc::new(self.engine.store.unresolved_refs_by_name_tail(
+            name,
+            &[EdgeKind::Imports],
+            MAX_UNLINKED_READ,
+        )?);
+        tracing::debug!(
+            name,
+            rows = found.0.len(),
+            total = found.1,
+            elapsed_us = started.elapsed().as_micros(),
+            "explore one-symbol answer: parked references by name tail"
+        );
+        self.unlinked
+            .borrow_mut()
+            .insert(name.to_string(), std::rc::Rc::clone(&found));
+        Ok(found)
+    }
+
+    fn synth_note(&self, edge: &Edge) -> Option<String> {
+        synth_edge_note(edge)
+    }
+
+    fn elided_note(&self, file_path: &str, name: &str, from: usize, to: usize) -> Option<String> {
+        self.engine
+            .cut_note_reads_back(file_path, from, to, &self.budget)
+            .then(|| elided_body_note(file_path, name, from, to))
+    }
+}
+
 #[derive(Clone, Copy)]
 enum CallDir {
     Callers,
@@ -8616,6 +8784,13 @@ mod tests {
         }
     }
 
+    /// Explore with the one-symbol answer off. A test that pins the ranked
+    /// answer (its ranking, blast radius, boundaries, notes or file caps)
+    /// with a query naming one symbol keeps it with this: a one-name query
+    /// still reaches the ranked answer when the name has more than three
+    /// definitions, or none.
+    const RANKED_EXPLORE: ExploreSettings = ExploreSettings { one_symbol: false };
+
     fn test_engine() -> TestEngine {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         test_engine_at(
@@ -8650,6 +8825,7 @@ mod tests {
                 answer_files: RefCell::new(BTreeSet::new()),
                 symbol_memo: RefCell::new(HashMap::new()),
                 note_paths: RefCell::new(None),
+                explore_settings: process_explore_settings(),
             }),
             root: base,
         }
@@ -11499,6 +11675,210 @@ mod tests {
         assert!(disabled.contains("- src/a.rs"), "{disabled}");
     }
 
+    /// A one-symbol project: `target` in `src/a.ts`; `caller` in `src/b.ts`
+    /// calls it on line 3; the constant `handle` in `src/c.ts` holds it on
+    /// line 2 and `useHandle` in `src/d.ts` calls `handle` on line 2; `other`
+    /// in `src/e.ts` makes a `target` call on line 2 the resolver parked.
+    fn one_symbol_drift_project(engine: &mut CodeGraphEngine) {
+        let ts = Language::TypeScript;
+        put_indexed_source(
+            engine,
+            "src/a.ts",
+            "export function target() {\n  return 1;\n}\n",
+            ts,
+            1,
+        );
+        put_indexed_source(
+            engine,
+            "src/b.ts",
+            "import { target } from './a';\n\nexport function caller() { return target(); }\n",
+            ts,
+            1,
+        );
+        put_indexed_source(
+            engine,
+            "src/c.ts",
+            "import { target } from './a';\nexport const handle = target;\n",
+            ts,
+            1,
+        );
+        put_indexed_source(
+            engine,
+            "src/d.ts",
+            "import { handle } from './c';\nexport function useHandle() { return handle(); }\n",
+            ts,
+            1,
+        );
+        put_indexed_source(
+            engine,
+            "src/e.ts",
+            "export function other(x: any) {\n  return x.target();\n}\n",
+            ts,
+            1,
+        );
+        let target = node_lang("target", "target", "src/a.ts", 1, 3, NodeKind::Function, ts);
+        let caller = node_lang("caller", "caller", "src/b.ts", 3, 3, NodeKind::Function, ts);
+        let handle = node_lang("handle", "handle", "src/c.ts", 2, 2, NodeKind::Constant, ts);
+        let use_handle = node_lang(
+            "useHandle",
+            "useHandle",
+            "src/d.ts",
+            2,
+            2,
+            NodeKind::Function,
+            ts,
+        );
+        let other = node_lang("other", "other", "src/e.ts", 1, 3, NodeKind::Function, ts);
+        let at = |mut edge: codegraph_core::types::Edge, line: i64| {
+            edge.line = Some(line);
+            edge
+        };
+        let edges = [
+            at(mk_edge(&caller.id, &target.id, EdgeKind::Calls), 3),
+            at(mk_edge(&handle.id, &target.id, EdgeKind::References), 2),
+            at(mk_edge(&use_handle.id, &handle.id, EdgeKind::Calls), 2),
+        ];
+        let parked = codegraph_core::types::UnresolvedRef {
+            id: None,
+            from_node_id: other.id.clone(),
+            reference_name: "target".to_string(),
+            reference_kind: EdgeKind::Calls,
+            line: 2,
+            col: 11,
+            candidates: None,
+            file_path: "src/e.ts".to_string(),
+            language: ts,
+            is_function_ref: false,
+            reference_subkind: None,
+        };
+        put_nodes(engine, &[target, caller, handle, use_handle, other]);
+        put_edges(engine, &edges);
+        engine.store.insert_unresolved_refs(&[parked]).unwrap();
+    }
+
+    fn explore_text(engine: &CodeGraphEngine, query: &str) -> String {
+        text_of(&engine.execute("codegraph_explore", &serde_json::json!({ "query": query })))
+    }
+
+    fn callers_text(engine: &CodeGraphEngine, symbol: &str) -> String {
+        text_of(&engine.execute(
+            "codegraph_callers",
+            &serde_json::json!({ "symbol": symbol }),
+        ))
+    }
+
+    /// While auto-sync is paused or stopped, a one-symbol explore answer
+    /// that lists a site in a file changed since its last sync is refused
+    /// and names the file, as `codegraph_callers` does for the same caller
+    /// (upstream `exploreOneSymbol` hands its files to the #1959 check).
+    #[test]
+    fn a_one_symbol_answer_naming_a_drifted_caller_file_is_refused_while_auto_sync_is_off() {
+        let mut engine = test_engine();
+        one_symbol_drift_project(&mut engine);
+        write_src(
+            &engine,
+            "src/b.ts",
+            "// rewritten\nexport function caller() {\n  return 2;\n}\n",
+        );
+
+        // No watcher in this process: the drifted caller is listed by its
+        // location only.
+        let healthy = explore_text(&engine, "target");
+        assert!(
+            healthy.contains("**`target`** (function) — defined at `src/a.ts:1`"),
+            "{healthy}"
+        );
+        assert!(healthy.contains("- `caller` — `src/b.ts:3`\n"), "{healthy}");
+
+        for (health, banner) in [
+            (
+                codegraph_watch::WatchHealth::Recovering {
+                    reason: "lock held".to_string(),
+                },
+                "⚠️ CodeGraph auto-sync is RECOVERING",
+            ),
+            (
+                codegraph_watch::WatchHealth::Disabled {
+                    reason: "inotify exhausted".to_string(),
+                },
+                "⚠️ CodeGraph auto-sync is DISABLED",
+            ),
+        ] {
+            let _guard =
+                codegraph_watch::register_watch_health_for_tests(&engine.project_root, health);
+            for refused in [
+                callers_text(&engine, "target"),
+                explore_text(&engine, "target"),
+            ] {
+                assert!(refused.starts_with(banner), "{refused}");
+                assert!(
+                    refused.contains("cannot answer from this index"),
+                    "{refused}"
+                );
+                assert!(refused.contains("\n- src/b.ts\n"), "{refused}");
+                assert!(!refused.contains("- src/a.ts"), "{refused}");
+                assert!(!refused.contains("defined at"), "{refused}");
+            }
+        }
+    }
+
+    /// The files a one-symbol answer reads from include the ones a callers
+    /// answer never names: the users of a value holding the definition and
+    /// the parked same-named references. Either drifted while auto-sync is
+    /// off refuses the answer; nothing drifted keeps it.
+    #[test]
+    fn a_one_symbol_answer_naming_a_drifted_holder_use_or_parked_reference_file_is_refused() {
+        let mut engine = test_engine();
+        one_symbol_drift_project(&mut engine);
+        let healthy = explore_text(&engine, "target");
+        assert!(
+            healthy.contains("  - `handle` is used by `useHandle` (`src/d.ts:2`)"),
+            "{healthy}"
+        );
+        assert!(
+            healthy.contains("- `other` — `src/e.ts:2`: `return x.target();`"),
+            "{healthy}"
+        );
+
+        let _guard = codegraph_watch::register_watch_health_for_tests(
+            &engine.project_root,
+            codegraph_watch::WatchHealth::Disabled {
+                reason: "inotify exhausted".to_string(),
+            },
+        );
+        let answered = explore_text(&engine, "target");
+        assert!(
+            answered.starts_with("⚠️ CodeGraph auto-sync is DISABLED"),
+            "{answered}"
+        );
+        assert!(!answered.contains("cannot answer"), "{answered}");
+        assert!(
+            answered.contains("**`target`** (function) — defined at `src/a.ts:1`"),
+            "{answered}"
+        );
+
+        write_src(
+            &engine,
+            "src/d.ts",
+            "export function useHandle() {\n  return 0;\n}\n",
+        );
+        write_src(&engine, "src/e.ts", "export const other = 1;\n");
+        let refused = explore_text(&engine, "target");
+        assert!(
+            refused.contains("cannot answer from this index"),
+            "{refused}"
+        );
+        assert!(refused.contains("\n- src/d.ts\n"), "{refused}");
+        assert!(refused.contains("\n- src/e.ts\n"), "{refused}");
+        for unchanged in ["- src/a.ts", "- src/b.ts", "- src/c.ts"] {
+            assert!(!refused.contains(unchanged), "{refused}");
+        }
+        // The callers answer names neither file, so it still answers.
+        let callers = callers_text(&engine, "target");
+        assert!(!callers.contains("cannot answer"), "{callers}");
+        assert!(callers.contains("caller"), "{callers}");
+    }
+
     /// Indexing records a file over the limit by its size stamp, so the probe
     /// compares it by that stamp, unread: a same-size rewrite is no drift
     /// (upstream #1910), as it is no change to sync.
@@ -12505,6 +12885,7 @@ mod tests {
     #[test]
     fn ext_explore_full_render_with_blast_relationships_and_source() {
         let mut engine = test_engine();
+        engine.explore_settings = RANKED_EXPLORE;
         put_indexed_source(
             &engine,
             "svc.rs",
@@ -12578,6 +12959,7 @@ mod tests {
     #[test]
     fn ext_explore_note_promises_no_unenforced_call_budget() {
         let mut engine = test_engine();
+        engine.explore_settings = RANKED_EXPLORE;
         put_indexed_source(
             &engine,
             "svc.rs",
@@ -12628,6 +13010,7 @@ mod tests {
     #[test]
     fn ext_explore_max_files_clamped() {
         let mut engine = test_engine();
+        engine.explore_settings = RANKED_EXPLORE;
         put_indexed_source(&engine, "a.rs", "fn foo() {}\n", Language::Rust, 1);
         put_nodes(
             &mut engine,
@@ -13146,6 +13529,7 @@ mod tests {
     #[test]
     fn ext_blast_radius_lists_an_e2e_caller_as_a_test() {
         let mut engine = test_engine();
+        engine.explore_settings = RANKED_EXPLORE;
         let target = node_lang(
             "checkout",
             "checkout",
@@ -13333,6 +13717,7 @@ mod tests {
     #[test]
     fn ext_explore_ranks_a_real_implementation_above_a_generated_stub() {
         let mut engine = test_engine();
+        engine.explore_settings = RANKED_EXPLORE;
         let generated = node_lang(
             "ComputePay",
             "ComputePay",
@@ -13394,6 +13779,7 @@ mod tests {
     #[test]
     fn explore_ranks_a_real_impl_above_a_banner_marked_generated_file() {
         let mut engine = test_engine();
+        engine.explore_settings = RANKED_EXPLORE;
         // Both names are ordinary: `a_banner.go` sorts FIRST alphabetically and
         // would win on the tie-break, so a pass cannot come from name ordering.
         let generated = node_lang(
@@ -13514,6 +13900,7 @@ mod tests {
     #[test]
     fn a_pre_change_index_keeps_the_path_demotion_when_generated_is_zero() {
         let mut engine = test_engine();
+        engine.explore_settings = RANKED_EXPLORE;
         let generated = node_lang(
             "Marshal",
             "Marshal",
@@ -14209,6 +14596,7 @@ mod tests {
     #[test]
     fn ext_explore_dynamic_boundaries_and_candidates() {
         let mut engine = test_engine();
+        engine.explore_settings = RANKED_EXPLORE;
         put_indexed_source(
             &engine,
             "bus.ts",
@@ -14444,6 +14832,7 @@ mod tests {
     #[test]
     fn ext_boundary_candidates_shortlist_rendered() {
         let mut engine = test_engine();
+        engine.explore_settings = RANKED_EXPLORE;
         put_indexed_source(
             &engine,
             "bus.ts",
@@ -14717,6 +15106,7 @@ mod tests {
     #[test]
     fn ext_boundary_candidates_typed_bus_handler_class() {
         let mut engine = test_engine();
+        engine.explore_settings = RANKED_EXPLORE;
         put_indexed_source(
             &engine,
             "bus.ts",
@@ -14855,6 +15245,7 @@ mod tests {
     #[test]
     fn ext_explore_low_value_files_excluded() {
         let mut engine = test_engine();
+        engine.explore_settings = RANKED_EXPLORE;
         put_indexed_source(
             &engine,
             "src/core.rs",
@@ -14904,6 +15295,7 @@ mod tests {
     #[test]
     fn ext_blast_radius_test_and_nontest_callers() {
         let mut engine = test_engine();
+        engine.explore_settings = RANKED_EXPLORE;
         put_indexed_source(
             &engine,
             "svc.rs",
@@ -15155,6 +15547,7 @@ mod tests {
     #[test]
     fn ext_boundary_candidates_generic_key_too_common() {
         let mut engine = test_engine();
+        engine.explore_settings = RANKED_EXPLORE;
         put_indexed_source(
             &engine,
             "bus.ts",
