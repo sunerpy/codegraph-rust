@@ -11822,3 +11822,338 @@ pub fn rust_path_into_a_main_rs_binary_root_the_library_reads_as_a_module_conver
         .edge_before("function go_o", "calls", "function w @src/main/x.rs")
         .no_edge_after("function go_o", "calls", "function w @src/main/x.rs")
 }
+
+/// `tests/it.rs` declares `mod lib;` for the test root Cargo finds at
+/// `tests/lib.rs` and globs it, `use lib::*;`; the root's `mod x;` turns
+/// `pub`, so the glob brings in `x`, whose file is `tests/lib/x.rs` in the
+/// directory of the module's name, and `it.rs` calls `x::w()`.
+pub fn rust_glob_of_a_lib_rs_test_root_a_sibling_test_declares_converges_as_its_mod_line_turns_pub()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub fn w() {}\n")
+        .file(
+            "tests/it.rs",
+            "mod lib;\nuse lib::*;\n\npub fn go_it() {\n    x::w();\n}\n",
+        )
+        .file("tests/lib.rs", "mod x;\npub fn hf() {}\n")
+        .file("tests/lib/x.rs", "pub fn w() {}\n")
+        .write("tests/lib.rs", "pub mod x;\npub fn hf() {}\n")
+        .no_edge_before("function go_it", "calls", "function w @tests/lib/x.rs")
+        .edge_after("function go_it", "calls", "function w @tests/lib/x.rs")
+}
+
+/// And as it turns back.
+pub fn rust_glob_of_a_lib_rs_test_root_a_sibling_test_declares_converges_as_its_mod_line_turns_private()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub fn w() {}\n")
+        .file(
+            "tests/it.rs",
+            "mod lib;\nuse lib::*;\n\npub fn go_it() {\n    x::w();\n}\n",
+        )
+        .file("tests/lib.rs", "pub mod x;\npub fn hf() {}\n")
+        .file("tests/lib/x.rs", "pub fn w() {}\n")
+        .write("tests/lib.rs", "mod x;\npub fn hf() {}\n")
+        .edge_before("function go_it", "calls", "function w @tests/lib/x.rs")
+        .no_edge_after("function go_it", "calls", "function w @tests/lib/x.rs")
+}
+
+/// `tests/it.rs` declares `mod main;` for the test root Cargo finds at
+/// `tests/main.rs` and globs it, `use main::*;`; the root's `mod x;` turns
+/// `pub`, so the glob brings in `x` from `tests/main/x.rs`, and `it.rs`
+/// calls `x::w()`.
+pub fn rust_glob_of_a_main_rs_test_root_a_sibling_test_declares_converges_as_its_mod_line_turns_pub()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub fn w() {}\n")
+        .file(
+            "tests/it.rs",
+            "mod main;\nuse main::*;\n\npub fn go_it() {\n    x::w();\n}\n",
+        )
+        .file("tests/main.rs", "mod x;\npub fn hf() {}\n")
+        .file("tests/main/x.rs", "pub fn w() {}\n")
+        .write("tests/main.rs", "pub mod x;\npub fn hf() {}\n")
+        .no_edge_before("function go_it", "calls", "function w @tests/main/x.rs")
+        .edge_after("function go_it", "calls", "function w @tests/main/x.rs")
+}
+
+/// And as it turns back.
+pub fn rust_glob_of_a_main_rs_test_root_a_sibling_test_declares_converges_as_its_mod_line_turns_private()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub fn w() {}\n")
+        .file(
+            "tests/it.rs",
+            "mod main;\nuse main::*;\n\npub fn go_it() {\n    x::w();\n}\n",
+        )
+        .file("tests/main.rs", "pub mod x;\npub fn hf() {}\n")
+        .file("tests/main/x.rs", "pub fn w() {}\n")
+        .write("tests/main.rs", "mod x;\npub fn hf() {}\n")
+        .edge_before("function go_it", "calls", "function w @tests/main/x.rs")
+        .no_edge_after("function go_it", "calls", "function w @tests/main/x.rs")
+}
+
+/// `src/bin/tool.rs` declares `mod main;` for the binary root Cargo finds
+/// at `src/bin/main.rs` and globs it, `use main::*;`; the root's `mod x;`
+/// turns `pub`, so the glob brings in `x` from `src/bin/main/x.rs`, and
+/// `tool.rs` calls `x::w()`.
+pub fn rust_glob_of_a_main_rs_binary_root_a_sibling_binary_declares_converges_as_its_mod_line_turns_pub()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/bin/main.rs", "mod x;\n\nfn main() {}\n")
+        .file("src/bin/main/x.rs", "pub fn w() {}\n")
+        .file(
+            "src/bin/tool.rs",
+            "mod main;\nuse main::*;\n\nfn main() {}\n\npub fn go_tool() {\n    x::w();\n}\n",
+        )
+        .file("src/lib.rs", "pub fn w() {}\n")
+        .write("src/bin/main.rs", "pub mod x;\n\nfn main() {}\n")
+        .no_edge_before("function go_tool", "calls", "function w @src/bin/main/x.rs")
+        .edge_after("function go_tool", "calls", "function w @src/bin/main/x.rs")
+}
+
+/// And as it turns back.
+pub fn rust_glob_of_a_main_rs_binary_root_a_sibling_binary_declares_converges_as_its_mod_line_turns_private()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/bin/main.rs", "pub mod x;\n\nfn main() {}\n")
+        .file("src/bin/main/x.rs", "pub fn w() {}\n")
+        .file(
+            "src/bin/tool.rs",
+            "mod main;\nuse main::*;\n\nfn main() {}\n\npub fn go_tool() {\n    x::w();\n}\n",
+        )
+        .file("src/lib.rs", "pub fn w() {}\n")
+        .write("src/bin/main.rs", "mod x;\n\nfn main() {}\n")
+        .edge_before("function go_tool", "calls", "function w @src/bin/main/x.rs")
+        .no_edge_after("function go_tool", "calls", "function w @src/bin/main/x.rs")
+}
+
+/// The library reads the binary root `src/main.rs` by its file as its
+/// module `main`, and `src/o.rs` globs it, `use crate::main::*;`; the root's
+/// `mod x;` turns `pub`, so the glob brings in `x` from `src/main/x.rs`, and
+/// `o.rs` calls `x::w()`.
+pub fn rust_glob_of_a_main_rs_binary_root_the_library_reads_as_a_module_converges_as_its_mod_line_turns_pub()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod o;\npub fn w() {}\n")
+        .file("src/main.rs", "mod x;\n\nfn main() {}\n")
+        .file("src/main/x.rs", "pub fn w() {}\n")
+        .file(
+            "src/o.rs",
+            "use crate::main::*;\n\npub fn go_o() {\n    x::w();\n}\n",
+        )
+        .write("src/main.rs", "pub mod x;\n\nfn main() {}\n")
+        .no_edge_before("function go_o", "calls", "function w @src/main/x.rs")
+        .edge_after("function go_o", "calls", "function w @src/main/x.rs")
+}
+
+/// And as it turns back.
+pub fn rust_glob_of_a_main_rs_binary_root_the_library_reads_as_a_module_converges_as_its_mod_line_turns_private()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod o;\npub fn w() {}\n")
+        .file("src/main.rs", "pub mod x;\n\nfn main() {}\n")
+        .file("src/main/x.rs", "pub fn w() {}\n")
+        .file(
+            "src/o.rs",
+            "use crate::main::*;\n\npub fn go_o() {\n    x::w();\n}\n",
+        )
+        .write("src/main.rs", "mod x;\n\nfn main() {}\n")
+        .edge_before("function go_o", "calls", "function w @src/main/x.rs")
+        .no_edge_after("function go_o", "calls", "function w @src/main/x.rs")
+}
+
+/// The example the manifest places at `examples/x/alt.rs` declares `mod
+/// main;` for the example root Cargo finds at `examples/x/main.rs` and globs
+/// it, `use main::*;`; the root's `mod x;` turns `pub`, so the glob brings
+/// in `x` from `examples/x/main/x.rs`, and `alt.rs` calls `x::w()`.
+pub fn rust_glob_of_a_main_rs_example_root_a_sibling_example_declares_converges_as_its_mod_line_turns_pub()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[[example]]\nname = \"alt\"\npath = \"examples/x/alt.rs\"\n")
+        .file("examples/x/alt.rs", "mod main;\nuse main::*;\n\nfn main() {}\n\npub fn go_alt() {\n    x::w();\n}\n")
+        .file("examples/x/main.rs", "mod x;\n\nfn main() {}\n")
+        .file("examples/x/main/x.rs", "pub fn w() {}\n")
+        .file("src/lib.rs", "pub fn w() {}\n")
+        .write("examples/x/main.rs", "pub mod x;\n\nfn main() {}\n")
+        .no_edge_before("function go_alt", "calls", "function w @examples/x/main/x.rs")
+        .edge_after("function go_alt", "calls", "function w @examples/x/main/x.rs")
+}
+
+/// And as it turns back.
+pub fn rust_glob_of_a_main_rs_example_root_a_sibling_example_declares_converges_as_its_mod_line_turns_private()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[[example]]\nname = \"alt\"\npath = \"examples/x/alt.rs\"\n")
+        .file("examples/x/alt.rs", "mod main;\nuse main::*;\n\nfn main() {}\n\npub fn go_alt() {\n    x::w();\n}\n")
+        .file("examples/x/main.rs", "pub mod x;\n\nfn main() {}\n")
+        .file("examples/x/main/x.rs", "pub fn w() {}\n")
+        .file("src/lib.rs", "pub fn w() {}\n")
+        .write("examples/x/main.rs", "mod x;\n\nfn main() {}\n")
+        .edge_before("function go_alt", "calls", "function w @examples/x/main/x.rs")
+        .no_edge_after("function go_alt", "calls", "function w @examples/x/main/x.rs")
+}
+
+/// The library reads the binary root `src/main.rs` by its file as its
+/// module `main`, and `src/o.rs` globs its inline module, `use
+/// crate::main::inner::*;`; the `mod x;` inside `inner` turns `pub`, so the
+/// glob brings in `x` from `src/main/inner/x.rs`, and `o.rs` calls
+/// `x::w()`.
+pub fn rust_glob_of_an_inline_module_of_a_main_rs_binary_root_the_library_reads_converges_as_its_mod_line_turns_pub()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod o;\npub fn w() {}\n")
+        .file(
+            "src/main.rs",
+            "pub mod inner {\n    mod x;\n}\n\nfn main() {}\n",
+        )
+        .file("src/main/inner/x.rs", "pub fn w() {}\n")
+        .file(
+            "src/o.rs",
+            "use crate::main::inner::*;\n\npub fn go_o() {\n    x::w();\n}\n",
+        )
+        .write(
+            "src/main.rs",
+            "pub mod inner {\n    pub mod x;\n}\n\nfn main() {}\n",
+        )
+        .no_edge_before("function go_o", "calls", "function w @src/main/inner/x.rs")
+        .edge_after("function go_o", "calls", "function w @src/main/inner/x.rs")
+}
+
+/// And as it turns back.
+pub fn rust_glob_of_an_inline_module_of_a_main_rs_binary_root_the_library_reads_converges_as_its_mod_line_turns_private()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod o;\npub fn w() {}\n")
+        .file(
+            "src/main.rs",
+            "pub mod inner {\n    pub mod x;\n}\n\nfn main() {}\n",
+        )
+        .file("src/main/inner/x.rs", "pub fn w() {}\n")
+        .file(
+            "src/o.rs",
+            "use crate::main::inner::*;\n\npub fn go_o() {\n    x::w();\n}\n",
+        )
+        .write(
+            "src/main.rs",
+            "pub mod inner {\n    mod x;\n}\n\nfn main() {}\n",
+        )
+        .edge_before("function go_o", "calls", "function w @src/main/inner/x.rs")
+        .no_edge_after("function go_o", "calls", "function w @src/main/inner/x.rs")
+}
+
+/// `src/bin/tool.rs` declares `mod main;` for the binary root Cargo finds
+/// at `src/bin/main.rs` and globs it, `use main::*;`; the root's inline
+/// module `inner`, which declares `pub mod x;`, turns `pub`, so the glob
+/// brings it in, and `tool.rs` calls `inner::x::w()` in
+/// `src/bin/main/inner/x.rs`.
+pub fn rust_glob_of_a_main_rs_binary_root_a_sibling_binary_declares_converges_as_its_inline_module_turns_pub()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/bin/main.rs", "mod inner {\n    pub mod x;\n}\n\nfn main() {}\n")
+        .file("src/bin/main/inner/x.rs", "pub fn w() {}\n")
+        .file("src/bin/tool.rs", "mod main;\nuse main::*;\n\nfn main() {}\n\npub fn go_tool() {\n    inner::x::w();\n}\n")
+        .file("src/lib.rs", "pub fn w() {}\n")
+        .write("src/bin/main.rs", "pub mod inner {\n    pub mod x;\n}\n\nfn main() {}\n")
+        .no_edge_before("function go_tool", "calls", "function w @src/bin/main/inner/x.rs")
+        .edge_after("function go_tool", "calls", "function w @src/bin/main/inner/x.rs")
+}
+
+/// And as it turns back.
+pub fn rust_glob_of_a_main_rs_binary_root_a_sibling_binary_declares_converges_as_its_inline_module_turns_private()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/bin/main.rs", "pub mod inner {\n    pub mod x;\n}\n\nfn main() {}\n")
+        .file("src/bin/main/inner/x.rs", "pub fn w() {}\n")
+        .file("src/bin/tool.rs", "mod main;\nuse main::*;\n\nfn main() {}\n\npub fn go_tool() {\n    inner::x::w();\n}\n")
+        .file("src/lib.rs", "pub fn w() {}\n")
+        .write("src/bin/main.rs", "mod inner {\n    pub mod x;\n}\n\nfn main() {}\n")
+        .edge_before("function go_tool", "calls", "function w @src/bin/main/inner/x.rs")
+        .no_edge_after("function go_tool", "calls", "function w @src/bin/main/inner/x.rs")
+}
+
+/// `src/main.rs` declares `mod lib;` for the library root `src/lib.rs` and
+/// globs it, `use lib::*;`; the library gains `pub mod x;`, so the glob
+/// brings in `x`, whose file is `src/lib/x.rs` in the directory of the
+/// module's name, and `main.rs` calls `x::w()`.
+pub fn rust_glob_of_the_library_root_a_binary_declares_converges_as_its_mod_line_comes() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub fn hf() {}\n")
+        .file("src/lib/x.rs", "pub fn w() {}\n")
+        .file(
+            "src/main.rs",
+            "mod lib;\nuse lib::*;\n\nfn main() {}\n\npub fn go_m() {\n    x::w();\n}\n",
+        )
+        .write("src/lib.rs", "pub mod x;\npub fn hf() {}\n")
+        .no_edge_before("function go_m", "calls", "function w @src/lib/x.rs")
+        .edge_after("function go_m", "calls", "function w @src/lib/x.rs")
+}
+
+/// And as it goes.
+pub fn rust_glob_of_the_library_root_a_binary_declares_converges_as_its_mod_line_goes() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod x;\npub fn hf() {}\n")
+        .file("src/lib/x.rs", "pub fn w() {}\n")
+        .file(
+            "src/main.rs",
+            "mod lib;\nuse lib::*;\n\nfn main() {}\n\npub fn go_m() {\n    x::w();\n}\n",
+        )
+        .write("src/lib.rs", "pub fn hf() {}\n")
+        .edge_before("function go_m", "calls", "function w @src/lib/x.rs")
+        .no_edge_after("function go_m", "calls", "function w @src/lib/x.rs")
+}
+
+/// `src/main.rs` declares `mod lib;` for the library root `src/lib.rs` and
+/// calls `lib::x::w()`, which the file `src/lib/x.rs` in the directory of
+/// the module's name holds; the library gains an inline module `x`, which
+/// the walk finds ahead of that file and which holds no `w`.
+pub fn rust_path_into_the_library_root_a_binary_declares_converges_as_an_inline_module_comes_to_shadow_its_file()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub fn hf() {}\n")
+        .file("src/lib/x.rs", "pub fn w() {}\n")
+        .file(
+            "src/main.rs",
+            "mod lib;\n\nfn main() {}\n\npub fn go_m() {\n    lib::x::w();\n}\n",
+        )
+        .write(
+            "src/lib.rs",
+            "pub mod x {\n    pub fn u() {}\n}\npub fn hf() {}\n",
+        )
+        .edge_before("function go_m", "calls", "function w @src/lib/x.rs")
+        .no_edge_after("function go_m", "calls", "function w @src/lib/x.rs")
+}
+
+/// And as it goes.
+pub fn rust_path_into_the_library_root_a_binary_declares_converges_as_a_shadowing_inline_module_goes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file(
+            "src/lib.rs",
+            "pub mod x {\n    pub fn u() {}\n}\npub fn hf() {}\n",
+        )
+        .file("src/lib/x.rs", "pub fn w() {}\n")
+        .file(
+            "src/main.rs",
+            "mod lib;\n\nfn main() {}\n\npub fn go_m() {\n    lib::x::w();\n}\n",
+        )
+        .write("src/lib.rs", "pub fn hf() {}\n")
+        .no_edge_before("function go_m", "calls", "function w @src/lib/x.rs")
+        .edge_after("function go_m", "calls", "function w @src/lib/x.rs")
+}
