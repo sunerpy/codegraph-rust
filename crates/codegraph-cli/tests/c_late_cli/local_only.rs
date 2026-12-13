@@ -620,6 +620,39 @@ fn outside_a_git_repository_upstreams_default_is_converted() {
 }
 
 #[test]
+fn the_index_folder_codegraph_dir_names_is_the_one_converted() {
+    let Some(fixture) =
+        Fixture::repository("the_index_folder_codegraph_dir_names_is_the_one_converted")
+    else {
+        return;
+    };
+    let custom = fixture.project.join(".cg-custom");
+    let init = |extra: &[&str]| {
+        let mut args = vec!["init", "-y", fixture.project_arg()];
+        args.extend_from_slice(extra);
+        fixture
+            .command(&args)
+            .env("CODEGRAPH_DIR", ".cg-custom")
+            .stdin(Stdio::null())
+            .output()
+            .expect("run the codegraph binary")
+    };
+    assert_exit(&init(&[]), 0);
+    fs::remove_file(custom.join(".gitignore")).unwrap();
+
+    let converted = init(&["--local-only"]);
+
+    assert_exit(&converted, 0);
+    assert_says(&converted, ".cg-custom/.gitignore now ignores itself");
+    assert_eq!(
+        fs::read_to_string(custom.join(".gitignore")).unwrap(),
+        LOCAL_ONLY
+    );
+    assert!(!fixture.index_root().exists(), "{}", describe(&converted));
+    assert_eq!(fixture.git_status(), "");
+}
+
+#[test]
 fn init_help_offers_local_only() {
     let fixture = Fixture::new();
     let help = fixture.run(&["init", "--help"]);

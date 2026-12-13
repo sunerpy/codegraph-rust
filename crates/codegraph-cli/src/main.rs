@@ -56,6 +56,7 @@ mod diagnostics;
 mod implementations;
 mod installer;
 mod line_drift;
+mod local_only;
 #[cfg(unix)]
 mod sigpipe;
 mod structural_gate;
@@ -302,6 +303,13 @@ enum Command {
         /// confirmation prompt today, so this is intentionally behavior-neutral.
         #[arg(short = 'y', long)]
         yes: bool,
+        /// Keep the index folder out of git entirely: its .gitignore holds a
+        /// lone `*`, which ignores the file itself too. Also converts a project
+        /// that is already initialized, without indexing it again. A .gitignore
+        /// with your own rules, one the repository has committed, or one that
+        /// is a link is left as it is, and init says why.
+        #[arg(long)]
+        local_only: bool,
         #[command(flatten)]
         diagnostics: DiagnosticArgs,
     },
@@ -868,8 +876,9 @@ fn run(cli: Cli) -> Result<()> {
             path,
             target,
             yes,
+            local_only,
             diagnostics,
-        } => cmd_init(path, &target, yes, diagnostics),
+        } => cmd_init(path, &target, yes, local_only, diagnostics),
         Command::Uninit { path, force } => cmd_uninit(path, force),
         Command::Index {
             path,
@@ -1044,7 +1053,7 @@ fn run(cli: Cli) -> Result<()> {
                 print_config,
             })?;
             if init && !print_only {
-                cmd_init(None, "none", yes, DiagnosticArgs::default())?;
+                cmd_init(None, "none", yes, false, DiagnosticArgs::default())?;
             }
             Ok(())
         }
@@ -1849,6 +1858,7 @@ fn cmd_init(
     path: Option<PathBuf>,
     target: &str,
     _yes: bool,
+    local_only: bool,
     diagnostics: DiagnosticArgs,
 ) -> Result<()> {
     let project = given_path(path.unwrap_or_else(|| PathBuf::from(".")))?;
@@ -1874,6 +1884,9 @@ fn cmd_init(
     if init_observes_readable_current(&project, REBUILD_LEASE_TIMEOUT)? {
         println!("Already initialized in {}", project.display());
         println!("Use \"codegraph index\" to re-index or \"codegraph sync\" to update");
+        if local_only {
+            make_gitignore_local_only(&project)?;
+        }
         return installer::run_install_local_targets(project, target);
     }
     if unfinished {
@@ -1904,7 +1917,23 @@ fn cmd_init(
         );
     }
     print_index_result(&result);
+    // A new index folder already holds the lone `*`; one that existed before
+    // the build (holding only its config, say) does not.
+    if local_only {
+        make_gitignore_local_only(&project)?;
+    }
     installer::run_install_local_targets(project, target)
+}
+
+/// `init --local-only`: make the project's index-folder `.gitignore` a lone
+/// `*`, or say why it was left as it is.
+fn make_gitignore_local_only(project: &Path) -> Result<()> {
+    let paths = index_paths(project)?;
+    let file = local_only::shown(&paths);
+    let outcome = local_only::make_local_only(&paths)
+        .with_context(|| format!("could not make {file} ignore itself"))?;
+    println!("{}", local_only::message(&file, outcome));
+    Ok(())
 }
 
 /// `codegraph init` as the automatic initialization of an MCP session runs
