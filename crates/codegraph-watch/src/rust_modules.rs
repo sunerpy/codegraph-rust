@@ -468,7 +468,9 @@ fn join(dir: &str, name: &str) -> String {
 }
 
 /// The module name a Rust file is known by in a path: `glob` for
-/// `src/glob.rs`, `walk` for `src/walk/mod.rs`; none for a crate root.
+/// `src/glob.rs`, `walk` for `src/walk/mod.rs`; none for a file named
+/// `lib.rs` or `main.rs`, which a lookup by name reads by
+/// [`named_module`].
 fn module_name(path: &str) -> Option<&str> {
     let (dir, base) = path.rsplit_once('/').unwrap_or(("", path));
     match base {
@@ -476,6 +478,22 @@ fn module_name(path: &str) -> Option<&str> {
         "mod.rs" => Some(dir.rsplit('/').next().unwrap_or(dir)).filter(|name| !name.is_empty()),
         _ => base.strip_suffix(".rs"),
     }
+}
+
+/// The name a lookup of a module by its name knows a Rust file's module
+/// by: [`module_name`], and `lib` or `main` for a file named `lib.rs` or
+/// `main.rs`, which is the module of that name to the file that declares
+/// it (`pub mod lib;` in `src/util.rs` for `src/util/lib.rs`) or reads a
+/// target root so (`mod lib;` in `src/main.rs` for the library's
+/// `src/lib.rs`, the library's `crate::main` for `src/main.rs`). Every
+/// file so named counts, a target root or not, as a module the lookup may
+/// name.
+fn named_module(path: &str) -> Option<&str> {
+    module_name(path).or_else(|| match path.rsplit('/').next().unwrap_or(path) {
+        "lib.rs" => Some("lib"),
+        "main.rs" => Some("main"),
+        _ => None,
+    })
 }
 
 /// Whether the file `inner` is the module of the file `outer` or one inside
@@ -801,15 +819,16 @@ impl Rows {
             .all(|seg| self.names_a_module(seg, project_root))
     }
 
-    /// Whether a module of the project is known by `name`: a file's own, an
-    /// inline module of any file, a crate's library, or one a `use` renames
-    /// to it.
+    /// Whether a module of the project is known by `name`: a file's own
+    /// (`lib` and `main` for a file named `lib.rs` or `main.rs`,
+    /// [`named_module`]), an inline module of any file, a crate's library,
+    /// or one a `use` renames to it.
     fn names_a_module(&mut self, name: &str, project_root: &Path) -> bool {
         self.module_names(name).len() > 1
             || self
                 .files
                 .iter()
-                .any(|file| module_name(file) == Some(name))
+                .any(|file| named_module(file) == Some(name))
             || !self.inline_named(name).is_empty()
             || !self.graph(project_root).lib_roots_named(name).is_empty()
     }
@@ -959,7 +978,8 @@ impl Rows {
     /// or whose glob may name one, which passes it on. A module of that name that comes or goes in
     /// `target` shadows, or no longer shadows, there the module of the
     /// name that their other globs bring in. With no other module of the
-    /// name in the project (a file named so elsewhere, an inline module
+    /// name in the project (a file named so elsewhere, `lib.rs` or
+    /// `main.rs` for `lib` or `main` ([`named_module`]), an inline module
     /// named so, or one a `use` renames to it), no glob brings in a
     /// namesake: none.
     fn reachers(
@@ -979,7 +999,7 @@ impl Rows {
             format!("{}/{name}", target.block)
         };
         let namesake = self.files.iter().any(|file| {
-            module_name(file) == Some(name)
+            named_module(file) == Some(name)
                 && own_dirs
                     .iter()
                     .any(|own| self.roots.module_dir(file) != *own)
@@ -1055,8 +1075,9 @@ impl Rows {
     /// Whether the path `segs` written in `module` may name the module
     /// `target` ([`Self::glob_targets`]). Only a path that may end at it is
     /// walked: one of `self`s and `super`s alone, one whose last segment is
-    /// the module's name or a name a `use` renames to it, and for a crate's
-    /// root any path.
+    /// the module's name or a name a `use` renames to it, and for a file
+    /// named `lib.rs` or `main.rs`, a crate's root or not, any path, which
+    /// [`Self::glob_targets`] then tells.
     fn may_name(
         &mut self,
         module: &Target,
@@ -1961,9 +1982,10 @@ impl Rows {
     /// module that many levels up from the one it is written in; else the
     /// modules named like its last segment, or like a name a `use` renames
     /// to that one (`a` for `m` under `pub use crate::a as m;`, in turn),
-    /// wherever they are, a file's own or an inline module of a file, and
-    /// the library of a crate of that name. None for a path from the
-    /// standard library, which walks no module of the project.
+    /// wherever they are, a file's own (every file named `lib.rs` or
+    /// `main.rs` for `lib` or `main`, [`named_module`]) or an inline module
+    /// of a file, and the library of a crate of that name. None for a path
+    /// from the standard library, which walks no module of the project.
     fn glob_targets(
         &mut self,
         path: &str,
@@ -2004,7 +2026,7 @@ impl Rows {
         for name in self.module_names(last) {
             for file in &self.files {
                 let target = Target::file(file.clone());
-                if module_name(file) == Some(name.as_str()) && !targets.contains(&target) {
+                if named_module(file) == Some(name.as_str()) && !targets.contains(&target) {
                     targets.push(target);
                 }
             }
@@ -2700,8 +2722,8 @@ pub(crate) fn rust_module_refresh(
     if let Some(rows) = rows.as_mut() {
         for file in came_or_went {
             // It shadows, or no longer shadows, the module of its name that
-            // its parent module's globs bring in.
-            if let Some(name) = module_name(file) {
+            // its parent module's globs bring in (`lib` for a `lib.rs`).
+            if let Some(name) = named_module(file) {
                 for parent in rows.parent(&Target::file(file.clone())) {
                     rows.shadowed_names(
                         &parent.file,
@@ -2918,6 +2940,17 @@ mod tests {
         assert!(!is_within("src/sync/mod.rs", "src/sync/mutex.rs", &roots));
         assert!(!is_within("src/run.rs", "src/sync/mod.rs", &roots));
         assert!(is_within("src/a.rs", "lib.rs", &roots));
+    }
+
+    #[test]
+    fn a_lookup_by_name_knows_a_lib_rs_or_main_rs_file_by_that_name() {
+        assert_eq!(named_module("src/glob.rs"), Some("glob"));
+        assert_eq!(named_module("src/walk/mod.rs"), Some("walk"));
+        assert_eq!(named_module("src/util/lib.rs"), Some("lib"));
+        assert_eq!(named_module("src/util/main.rs"), Some("main"));
+        assert_eq!(named_module("src/lib.rs"), Some("lib"));
+        assert_eq!(named_module("main.rs"), Some("main"));
+        assert_eq!(named_module("mod.rs"), None);
     }
 
     /// A target root holds the modules of its own directory whatever the
