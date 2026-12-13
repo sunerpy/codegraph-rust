@@ -12,8 +12,11 @@ that go online are the install scripts and `codegraph self-update`, which downlo
 
 No. It is a local cache that can be rebuilt from the source at any time, and its contents depend on the machine. A
 new index directory contains a nested `.gitignore`, so it stays out of `git status` without changing the project's
-root `.gitignore`. CodeGraph leaves an index directory that already existed untouched; add that directory to the
-project's `.gitignore` yourself if it is still visible.
+root `.gitignore`. CodeGraph does not change the `.gitignore` of an index directory that already existed unless you
+run `codegraph init . -y --local-only`, which gives it the same `.gitignore` and leaves a file with your own rules, or
+one committed to the repository, as it is
+([details](../../../cli.md#codegraph-init---local-only--keep-the-index-folder-out-of-git)). You can also add that
+directory to the project's `.gitignore` yourself if it is still visible.
 
 ## A call I can see in the code is missing. Why?
 
