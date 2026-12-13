@@ -402,8 +402,20 @@ CLI `files --json`) in cases the mini golden does not hold.
     tool is served.
   - The parked references by name come from one scan of the name index
     (`idx_unresolved_name`, schema 10), where colby probes its `name_tail`
-    column; the rows are the same, the references the resolver could not
-    tie to any definition (`unresolved_refs_by_name_tail`).
+    column (`unresolved_refs_by_name_tail`). Both read the references the
+    resolver could not tie to any definition by their tails, and the tails
+    differ for a `references` reference written as a path. The port's shared
+    tail function (`reference_name_tail`, the one its sync retries key on)
+    takes the stem of the path's last segment, so a Liquid
+    `{% render 'price' %}` (`snippets/price.liquid`), a route's module
+    reference (`lazy-import:./pages/Team`) and a path with no extension
+    (`lib/helper`) end in `price`, `Team` and `helper`. colby's
+    `referenceNameTail` gives them `price.liquid`, `module:Team` and the whole
+    `lib/helper`. So for those names the port's answer lists such references
+    among the ones it could not tie to a definition, and colby's does not.
+    The difference is the tail function's and predates the answer: the
+    port's sync lets these references wait under the stem in its ports of
+    #2403 and #2422.
   - Comments and strings are read with colby's table of languages; CFML,
     which colby reads as `cfscript`, is scanned as written in the port, since
     its tag files are no script, so a comment naming the symbol there counts.

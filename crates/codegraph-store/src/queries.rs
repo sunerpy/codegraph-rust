@@ -2623,9 +2623,16 @@ impl Store {
     /// order, and how many there are in all (upstream
     /// `getFailedReferencesByTail`, #3407: a reference the resolver gave up
     /// on, `h.ServeHTTP()` through an interface, `x.update()` on a receiver
-    /// it could not type). These are exactly the rows of
+    /// it could not type). These are the rows of
     /// [`Self::unresolved_refs_by_names`] for `name` and of
-    /// [`Self::unresolved_refs_by_name_tails`] for `name` with no ceiling.
+    /// [`Self::unresolved_refs_by_name_tails`] for `name` with no ceiling,
+    /// and the references written as a path with neither `.` nor `:`
+    /// (`lib/helper`), which that lookup does not read. A `references`
+    /// reference written as a path ends in its file's stem here
+    /// (`snippets/price.liquid` -> `price`), where upstream's stored tail is
+    /// the file's name (`price.liquid`), a route's `module:<stem>`, or the
+    /// whole path when it has no extension, so upstream's lookup does not
+    /// return those rows for the stem.
     ///
     /// There is no tail column to look up, so one scan of the covering
     /// `idx_unresolved_name` reads every name that holds `name` (a tail is
