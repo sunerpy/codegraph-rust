@@ -66,7 +66,9 @@ where
     codegraph_env(cwd, args, &[])
 }
 
-/// [`codegraph`] with `env` set on top of the inherited environment.
+/// [`codegraph`] with `env` set on top of the inherited environment, less
+/// the switch that turns explore's one-symbol answer off: a probe that wants
+/// it off says so in `env`.
 #[track_caller]
 pub fn codegraph_env<I, S>(cwd: &Path, args: I, env: &[(&str, &OsStr)]) -> Output
 where
@@ -82,6 +84,7 @@ where
         .current_dir(cwd)
         .env("CODEGRAPH_NO_DAEMON", "1")
         .env("CODEGRAPH_NO_WATCH", "1")
+        .env_remove("CODEGRAPH_EXPLORE_ONE_SYMBOL")
         .envs(env.iter().copied())
         .output()
         .unwrap_or_else(|err| panic!("spawn {}: {err}", bin().display()));

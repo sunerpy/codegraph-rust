@@ -158,7 +158,15 @@ impl Fixture {
     /// `codegraph <args>` with the private home, registries of its own, no
     /// daemon and no watcher.
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_codegraph"))
+        self.command(args)
+            .output()
+            .expect("run the codegraph binary")
+    }
+
+    /// The [`Self::run`] command, to run as it is or with more set.
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_codegraph"));
+        command
             .args(args)
             .current_dir(&self.base)
             .env("HOME", self.base.join("home"))
@@ -178,9 +186,8 @@ impl Fixture {
             .env_remove("CODEGRAPH_MCP_TOOLS")
             .env_remove("APP_CONFIG")
             .env_remove("RUST_LOG")
-            .stdin(Stdio::null())
-            .output()
-            .expect("run the codegraph binary")
+            .stdin(Stdio::null());
+        command
     }
 
     /// `codegraph implementations -p <project> <extra> -- <symbol>`.
@@ -236,10 +243,16 @@ impl Fixture {
     }
 
     /// Whether explore's blast radius for `helper`, whose one caller is in
-    /// `src/unit.rs`, counts that file as a test.
+    /// `src/unit.rs`, counts that file as a test. The blast radius is the
+    /// ranked answer's, so the one-symbol answer `helper` alone would get
+    /// (upstream #3407) is turned off.
     #[track_caller]
     fn explore_counts_the_unit_module_as_a_test(&self) -> bool {
-        let output = self.run(&["explore", "helper", "-p", self.path()]);
+        let output = self
+            .command(&["explore", "helper", "-p", self.path()])
+            .env("CODEGRAPH_EXPLORE_ONE_SYMBOL", "0")
+            .output()
+            .expect("run the codegraph binary");
         assert!(output.status.success(), "explore: {}", describe(&output));
         let text = String::from_utf8(output.stdout).expect("UTF-8 output");
         let line = text

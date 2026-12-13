@@ -1,0 +1,26 @@
+{
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 17,
+    "method": "tools/call",
+    "params": {
+      "name": "codegraph_explore",
+      "arguments": {
+        "query": "add",
+        "projectPath": "/tmp/cg-mcp-golden"
+      }
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 17,
+    "result": {
+      "content": [
+        {
+          "type": "text",
+          "text": "**`add`** (function) — defined at `src/math.ts:1`; 2 sites in 2 files depend on it.\n\n**`src/math.ts`** — `add`, lines 1-3\n\n```typescript\n1\texport function add(left: number, right: number): number {\n2\t  return left + right;\n3\t}\n4\t\n5\texport class Counter {\n```\n\n**Called by** (2 sites, 2 files)\n- `runDemo` — `src/app.ts:5`: `counter.increment(add(1, 2));`\n- `Counter.increment` — `src/math.ts:9`: `this.value = add(this.value, step);`\n\n**Imported or re-exported in** `src/app.ts:1`\n\n**Tests** — none refer to it directly; no tests found within 3 caller hops.\n\n> These are all 2 places the index holds that refer to `add`, each with its line. Treat this as the grep for the name and a Read of every site."
+        }
+      ]
+    }
+  }
+}

@@ -469,7 +469,7 @@ pub fn load_golden(name: &str) -> (Value, Value) {
 
 /// The golden MCP fixtures every serve path must reach parity with (L2
 /// invariant set).
-pub const GOLDEN_FIXTURES: [&str; 16] = [
+pub const GOLDEN_FIXTURES: [&str; 17] = [
     "initialize",
     "initialize_opencode",
     "tools_list",
@@ -484,6 +484,7 @@ pub const GOLDEN_FIXTURES: [&str; 16] = [
     "codegraph_files_1",
     "codegraph_files_2",
     "codegraph_explore",
+    "codegraph_explore_one_symbol",
     "error_unknown_tool",
     "error_missing_arg",
 ];

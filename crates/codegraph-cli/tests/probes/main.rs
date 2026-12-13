@@ -29463,7 +29463,9 @@ mod explore_flow {
 /// upstream's `explore-synth-link-endpoints`, `explore-synth-constant-
 /// endpoints` and #687 tests (`e8ddc4e2`), through `codegraph explore`.
 mod explore_synth_links {
-    use super::support::{Indexed, Project, codegraph, synthesized_targets_in_row_order};
+    use super::support::{
+        Indexed, Project, codegraph, codegraph_env, synthesized_targets_in_row_order,
+    };
 
     const SECTION: &str = "**Dynamic-dispatch links among your symbols**";
 
@@ -29971,7 +29973,14 @@ mod explore_synth_links {
             .file("src/lexicon.ts", &body(";"))
             .file("specs/a.ts", &body("|"))
             .index();
-        let text = explore(project.root(), "tokenize");
+        // `tokenize` alone, with three definitions, gets its one-symbol
+        // answer (upstream #3407); the hard filter is the ranked answer's.
+        let output = codegraph_env(
+            project.root(),
+            ["explore", "tokenize", "-p", "."],
+            &[("CODEGRAPH_EXPLORE_ONE_SYMBOL", std::ffi::OsStr::new("0"))],
+        );
+        let text = String::from_utf8(output.stdout).expect("explore prints UTF-8");
         assert!(text.contains("#### src/a.ts "), "{text}");
         assert!(text.contains("#### src/b.ts "), "{text}");
         assert!(text.contains("#### src/lexicon.ts "), "{text}");
@@ -46359,11 +46368,23 @@ mod explore_ranking {
     //! b635dd46 4625-5134), ported from upstream's `__tests__` at `e8ddc4e2`:
     //! `explore-relevance-scoring`, `explore-corroboration-ranking`,
     //! `explore-result-count` and `explore-nl-stopword-collision`.
-    use super::support::{Project, bin, codegraph};
+    use super::support::{Project, bin, codegraph, codegraph_env};
 
     /// What `codegraph explore` prints for `query`.
     fn explore(root: &std::path::Path, query: &str) -> String {
         let output = codegraph(root, ["explore", query, "-p", "."]);
+        String::from_utf8(output.stdout).expect("explore prints UTF-8")
+    }
+
+    /// [`explore`] with the one-symbol answer off: a test of the ranked
+    /// answer's file order whose query names one symbol keeps that answer
+    /// with this (upstream #3407 turns it off the same way).
+    fn ranked(root: &std::path::Path, query: &str) -> String {
+        let output = codegraph_env(
+            root,
+            ["explore", query, "-p", "."],
+            &[("CODEGRAPH_EXPLORE_ONE_SYMBOL", std::ffi::OsStr::new("0"))],
+        );
         String::from_utf8(output.stdout).expect("explore prints UTF-8")
     }
 
@@ -46691,7 +46712,7 @@ mod explore_ranking {
             bag.first().is_some_and(|f| f.ends_with("valve.ts")),
             "{bag:?}"
         );
-        let precise = sourced(&explore(project.root(), "runUpgrade"));
+        let precise = sourced(&ranked(project.root(), "runUpgrade"));
         assert!(
             precise.first().is_some_and(|f| f.ends_with("updater.ts")),
             "{precise:?}"
@@ -47291,8 +47312,8 @@ mod explore_ranking {
             if found != expected {
                 wrong.push(format!("context {query:?}: {found:?}, not {expected:?}"));
             }
-            let files = sourced(&explore(project.root(), query));
-            let expected = sourced(&explore(project.root(), alone));
+            let files = sourced(&ranked(project.root(), query));
+            let expected = sourced(&ranked(project.root(), alone));
             if files != expected {
                 wrong.push(format!("explore {query:?}: {files:?}, not {expected:?}"));
             }
@@ -47320,7 +47341,7 @@ mod explore_ranking {
                 "package books\n\nfunc Tally() int {\n\treturn len(Draft{}.entries)\n}\n",
             )
             .index();
-        let text = explore(project.root(), "Draft");
+        let text = ranked(project.root(), "Draft");
         let files = sourced(&text);
         let at = |file: &str| {
             files
@@ -47704,7 +47725,17 @@ mod explore_spine {
     #[test]
     fn isolated_named_a_cluster_with_nothing_named_below_keeps_its_context() {
         let project = response_project(true);
-        let text = explore(project.root(), "renderView");
+        // `renderView` alone gets its one-symbol answer (upstream #3407);
+        // the cluster merge pinned here is the ranked answer's, which a
+        // one-name query still reaches when the name has several
+        // definitions, so this run turns the one-symbol answer off, as
+        // upstream's does.
+        let output = codegraph_env(
+            project.root(),
+            ["explore", "renderView", "-p", "."],
+            &[("CODEGRAPH_EXPLORE_ONE_SYMBOL", OsStr::new("0"))],
+        );
+        let text = String::from_utf8(output.stdout).expect("explore prints UTF-8");
         let (view_start, _) = span_of(&project, RESPONSE, "renderView");
         let above = project
             .graph()
@@ -49208,5 +49239,595 @@ mod w724_b73_terraform_wiring_rows {
                 ("terraform_wiring_version".to_string(), "1".to_string()),
             ]
         );
+    }
+}
+
+mod explore_one_symbol {
+    //! An explore query that names one symbol (upstream `337a41f5`, #3407):
+    //! "what is X?", "who calls X?" and "what breaks if X changes?" get the
+    //! definition's source and every line that depends on it, each with the
+    //! symbol it sits in and the line's text, instead of the ranked answer
+    //! that fills its budget with files sharing a word with the name. Ported
+    //! from upstream's `__tests__/explore-one-symbol.test.ts` and the
+    //! one-symbol half of `rust-test-file-names.test.ts`; the fixtures are
+    //! upstream's, byte for byte. Upstream's
+    //! `CODEGRAPH_EXPLORE_ONE_SYMBOL=0` is set on the child process only.
+    use std::ffi::OsStr;
+    use std::path::Path;
+
+    use super::support::{Indexed, Project, codegraph, codegraph_env};
+
+    /// The answer ceiling of a project below 150 indexed files (upstream
+    /// `getExploreOutputBudget`).
+    const SMALL_TIER_MAX_CHARS: usize = 13_000;
+
+    fn explore(root: &Path, query: &str) -> String {
+        let output = codegraph(root, ["explore", query, "-p", "."]);
+        String::from_utf8(output.stdout).expect("explore prints UTF-8")
+    }
+
+    /// [`explore`] with the one-symbol answer turned off.
+    fn ranked(root: &Path, query: &str) -> String {
+        let output = codegraph_env(
+            root,
+            ["explore", query, "-p", "."],
+            &[("CODEGRAPH_EXPLORE_ONE_SYMBOL", OsStr::new("0"))],
+        );
+        String::from_utf8(output.stdout).expect("explore prints UTF-8")
+    }
+
+    fn lines(text: &[&str]) -> String {
+        let mut out = text.join("\n");
+        out.push('\n');
+        out
+    }
+
+    fn widgets() -> String {
+        ["Alpha", "Beta", "Gamma", "Delta"]
+            .iter()
+            .map(|name| {
+                lines(&[
+                    &format!("export class {name}Widget {{"),
+                    "  render(): string {",
+                    &format!("    return '{name}';"),
+                    "  }",
+                    "}",
+                ])
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn typescript() -> Indexed {
+        Project::named("one-symbol-ts")
+            .file(
+                "src/normalize.ts",
+                &lines(&[
+                    "export function normalize(value: string): string {",
+                    "  return value.trim();",
+                    "}",
+                ]),
+            )
+            .file(
+                "src/url.ts",
+                &lines(&[
+                    "import { normalize } from './normalize';",
+                    "",
+                    "export const toValidURL = (link: string): string => {",
+                    "  const cleaned = normalize(link);",
+                    "  return cleaned.startsWith('/') ? `https://example.test${cleaned}` : cleaned;",
+                    "};",
+                ]),
+            )
+            .file(
+                "src/render.ts",
+                &lines(&[
+                    "import { toValidURL } from './url';",
+                    "",
+                    "export function renderEmbed(link: string): string {",
+                    "  const src = toValidURL(link);",
+                    "  return `<iframe src=\"${src}\"></iframe>`;",
+                    "}",
+                ]),
+            )
+            .file(
+                "src/library.ts",
+                &lines(&[
+                    "import { toValidURL } from './url';",
+                    "",
+                    "export class Library {",
+                    "  load(url: string): Promise<Response> {",
+                    "    return fetch(toValidURL(url));",
+                    "  }",
+                    "}",
+                ]),
+            )
+            .file(
+                "src/url.test.ts",
+                &lines(&[
+                    "import { toValidURL } from './url';",
+                    "",
+                    "describe('toValidURL', () => {",
+                    "  it('keeps absolute links', () => {",
+                    "    expect(toValidURL('https://a.test')).toBe('https://a.test');",
+                    "  });",
+                    "});",
+                ]),
+            )
+            .file(
+                "src/constants.ts",
+                &lines(&[
+                    "export const SNAP_THRESHOLD = 30;",
+                    "export const OTHER_LIMIT = 5;",
+                ]),
+            )
+            .file(
+                "src/snap.ts",
+                &lines(&[
+                    "import { SNAP_THRESHOLD } from './constants';",
+                    "",
+                    "export function snapToCenter(distance: number): boolean {",
+                    "  // Within SNAP_THRESHOLD pixels the text snaps to the center.",
+                    "  return distance < SNAP_THRESHOLD;",
+                    "}",
+                ]),
+            )
+            .file(
+                "src/deep.ts",
+                &lines(&[
+                    "export function deepHelper(n: number): number {",
+                    "  return n * 2;",
+                    "}",
+                ]),
+            )
+            .file(
+                "src/mid.ts",
+                &lines(&[
+                    "import { deepHelper } from './deep';",
+                    "",
+                    "export function mid(n: number): number {",
+                    "  return deepHelper(n) + 1;",
+                    "}",
+                ]),
+            )
+            .file(
+                "src/mid.test.ts",
+                &lines(&[
+                    "import { mid } from './mid';",
+                    "",
+                    "it('adds one', () => {",
+                    "  expect(mid(1)).toBe(3);",
+                    "});",
+                ]),
+            )
+            .file("src/widgets.ts", &widgets())
+            .index()
+    }
+
+    #[test]
+    fn shows_the_definition_then_every_caller_with_its_function_line_and_text() {
+        let project = typescript();
+        let text = explore(project.root(), "toValidURL callers");
+        for expected in [
+            "**`toValidURL`** (function) — defined at `src/url.ts:3`",
+            "3\texport const toValidURL = (link: string): string => {",
+            "**Called by**",
+            "- `renderEmbed` — `src/render.ts:4`: `const src = toValidURL(link);`",
+            "- `Library.load` — `src/library.ts:5`: `return fetch(toValidURL(url));`",
+            "**Calls** `normalize` (`src/normalize.ts:1`)",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?}:\n{text}");
+        }
+    }
+
+    #[test]
+    fn is_sized_to_the_symbol_not_to_the_budget() {
+        let project = typescript();
+        let text = explore(project.root(), "toValidURL");
+        assert!(text.contains("— defined at"), "{text}");
+        assert!(
+            text.len() < SMALL_TIER_MAX_CHARS / 4,
+            "{} chars:\n{text}",
+            text.len()
+        );
+        // Nothing from files that only share a word with the name.
+        assert!(!text.contains("src/widgets.ts"), "{text}");
+    }
+
+    #[test]
+    fn lists_the_sites_in_tests_apart_by_file_and_line_without_their_imports() {
+        let project = typescript();
+        let text = explore(project.root(), "toValidURL");
+        // Line 5 calls it; line 1 imports it and line 3 names it in a
+        // `describe` title.
+        assert!(text.contains("plus 1 site in tests"), "{text}");
+        assert!(
+            text.contains("**In tests** (1 site, 1 file)\n- `src/url.test.ts`: 5\n"),
+            "{text}"
+        );
+        let called_by = text
+            .split("**Called by**")
+            .nth(1)
+            .and_then(|rest| rest.split("\n\n").next())
+            .unwrap_or_else(|| panic!("no Called by group:\n{text}"));
+        assert!(!called_by.contains("url.test.ts"), "{called_by}");
+    }
+
+    #[test]
+    fn finds_a_constants_use_inside_a_function_the_import_alone_links_to_the_file() {
+        let project = typescript();
+        let text = explore(project.root(), "SNAP_THRESHOLD");
+        for expected in [
+            "**`SNAP_THRESHOLD`** (constant) — defined at `src/constants.ts:1`",
+            "- `snapToCenter` — `src/snap.ts:5`: `return distance < SNAP_THRESHOLD;`",
+            "**Imported or re-exported in** `src/snap.ts:1`",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?}:\n{text}");
+        }
+        // The comment that names it is prose about it, not a use.
+        assert!(!text.contains("src/snap.ts:4"), "{text}");
+    }
+
+    #[test]
+    fn says_when_tests_reach_a_symbol_only_through_its_callers() {
+        let project = typescript();
+        let text = explore(project.root(), "deepHelper");
+        assert!(
+            text.contains("- `mid` — `src/mid.ts:4`: `return deepHelper(n) + 1;`"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "**Tests** — none refer to it directly; tested via callers: `src/mid.test.ts`"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn leaves_a_name_with_more_definitions_than_it_can_show_to_the_ranked_answer() {
+        let project = typescript();
+        let text = explore(project.root(), "render");
+        assert!(!text.contains("— defined at"), "{text}");
+        assert!(text.starts_with("## Exploration: render\n"), "{text}");
+    }
+
+    #[test]
+    fn turns_off_with_codegraph_explore_one_symbol_0() {
+        let project = typescript();
+        let text = ranked(project.root(), "toValidURL");
+        assert!(!text.contains("— defined at"), "{text}");
+        assert!(text.starts_with("## Exploration: toValidURL\n"), "{text}");
+    }
+
+    #[test]
+    fn keeps_a_query_that_names_two_symbols_on_the_ranked_answer() {
+        let project = typescript();
+        let text = explore(project.root(), "toValidURL normalize");
+        assert!(!text.contains("— defined at"), "{text}");
+        assert!(
+            text.starts_with("## Exploration: toValidURL normalize\n"),
+            "{text}"
+        );
+    }
+
+    /// A file that changed on disk since it was indexed is listed by its
+    /// location only: its indexed line numbers may point at other code now,
+    /// so no line of it is quoted (hard invariant 6).
+    #[test]
+    fn lists_a_site_in_a_file_changed_since_indexing_by_its_location_only() {
+        let mut project = typescript();
+        project.write(
+            "src/render.ts",
+            &lines(&[
+                "import { toValidURL } from './url';",
+                "",
+                "export function renderEmbed(link: string): string {",
+                "  const src = toValidURL(link); // edited",
+                "  return `<iframe src=\"${src}\"></iframe>`;",
+                "}",
+            ]),
+        );
+        let text = explore(project.root(), "toValidURL");
+        assert!(text.contains("— defined at `src/url.ts:3`"), "{text}");
+        assert!(
+            text.contains("- `renderEmbed` — `src/render.ts:4`\n"),
+            "{text}"
+        );
+        assert!(!text.contains("// edited"), "{text}");
+        assert!(!text.contains("const src = toValidURL(link);"), "{text}");
+        // The unchanged file still quotes its line.
+        assert!(
+            text.contains(
+                "- `Library.load` — `src/library.ts:5`: `return fetch(toValidURL(url));`"
+            ),
+            "{text}"
+        );
+    }
+
+    /// A symbol whose first answer runs past the project tier's ceiling (a
+    /// body longer than its share and three hundred long caller lines)
+    /// still answers within it: the lists shrink and the rest is counted by
+    /// file.
+    #[test]
+    fn keeps_a_busy_symbol_within_the_tier_ceiling() {
+        let mut core = vec!["export function hubCall(n: number): number {".to_string()];
+        for line in 0..300 {
+            core.push(format!(
+                "  const value{line} = n + {line}; // keeps the body long"
+            ));
+        }
+        core.push("  return n;".to_string());
+        core.push("}".to_string());
+        let core = core.iter().map(String::as_str).collect::<Vec<_>>();
+        let mut project = Project::named("one-symbol-busy").file("src/core.ts", &lines(&core));
+        let padding = " + 0".repeat(30);
+        for file in 0..30 {
+            let mut body = vec![
+                "import { hubCall } from './core';".to_string(),
+                String::new(),
+            ];
+            for caller in 0..10 {
+                body.push(format!(
+                    "export function caller{file}x{caller}(): number {{ return hubCall({caller}) + hubCall({file}){padding}; }}"
+                ));
+            }
+            let refs = body.iter().map(String::as_str).collect::<Vec<_>>();
+            project = project.file(&format!("src/use{file:02}.ts"), &lines(&refs));
+        }
+        let project = project.index();
+        let text = explore(project.root(), "hubCall");
+        assert!(
+            text.contains("**`hubCall`** (function) — defined at `src/core.ts:1`"),
+            "{text}"
+        );
+        assert!(text.contains("more site"), "{text}");
+        assert!(
+            text.len() <= SMALL_TIER_MAX_CHARS,
+            "{} chars:\n{text}",
+            text.len()
+        );
+    }
+
+    fn python() -> Indexed {
+        Project::named("one-symbol-py")
+            .file("storage/__init__.py", "")
+            .file(
+                "storage/base.py",
+                &lines(&[
+                    "class BaseStorage:",
+                    "    def __init__(self, request):",
+                    "        self.request = request",
+                    "",
+                    "    def _get(self):",
+                    "        raise NotImplementedError",
+                    "",
+                    "    def _store(self, messages):",
+                    "        raise NotImplementedError",
+                    "",
+                    "    def add(self, message):",
+                    "        self._store([message])",
+                ]),
+            )
+            .file(
+                "storage/cookie.py",
+                &lines(&[
+                    "from storage.base import BaseStorage",
+                    "",
+                    "",
+                    "class CookieStorage(BaseStorage):",
+                    "    def _get(self):",
+                    "        return []",
+                    "",
+                    "    def _store(self, messages):",
+                    "        return messages",
+                ]),
+            )
+            .file(
+                "storage/api.py",
+                &lines(&[
+                    "from storage.base import BaseStorage",
+                    "",
+                    "CHOSEN = None",
+                    "",
+                    "def make_storage(request):",
+                    "    \"\"\"Build a BaseStorage for the request.",
+                    "",
+                    "    Any BaseStorage subclass works here.",
+                    "    \"\"\"",
+                    "    # BaseStorage is abstract, so a subclass is picked.",
+                    "    if not issubclass(CHOSEN, BaseStorage):",
+                    "        raise TypeError(\"CHOSEN must be a BaseStorage\")",
+                    "    return CHOSEN(request)",
+                ]),
+            )
+            .index()
+    }
+
+    #[test]
+    fn counts_a_line_that_names_it_in_code_not_in_a_docstring_comment_or_string() {
+        let project = python();
+        let text = explore(project.root(), "BaseStorage");
+        assert!(
+            text.contains(
+                "- `make_storage` — `storage/api.py:11`: `if not issubclass(CHOSEN, BaseStorage):`"
+            ),
+            "{text}"
+        );
+        for prose in [6, 8, 10, 12] {
+            assert!(
+                !text.contains(&format!("storage/api.py:{prose}`")),
+                "line {prose}:\n{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn lists_each_subclass_with_the_members_it_redefines() {
+        let project = python();
+        let text = explore(project.root(), "BaseStorage");
+        for expected in [
+            "**`BaseStorage`** (class) — defined at `storage/base.py:1`",
+            "**Extended by** (1 site, 1 file)",
+            "- `CookieStorage` — `storage/cookie.py:4`: `class CookieStorage(BaseStorage):` — also defines `_get`, `_store`",
+            // The class's own body is the definition, not something that
+            // depends on it.
+            "12\t        self._store([message])",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?}:\n{text}");
+        }
+    }
+
+    fn go() -> Indexed {
+        Project::named("one-symbol-go")
+            .file("go.mod", "module example.test/app\n\ngo 1.21\n")
+            .file(
+                "binding/query.go",
+                "package binding\n\ntype queryBinding struct{}\n\nfunc (queryBinding) Name() string { return \"query\" }\n",
+            )
+            // Two build-tag variants of one variable, as gin has: the
+            // resolver can't pick between them, so `binding.Query` stays
+            // unresolved.
+            .file(
+                "binding/binding.go",
+                "//go:build !nomsgpack\n\npackage binding\n\nvar Query = queryBinding{}\n",
+            )
+            .file(
+                "binding/binding_nomsgpack.go",
+                "//go:build nomsgpack\n\npackage binding\n\nvar Query = queryBinding{}\n",
+            )
+            .file(
+                "context.go",
+                &lines(&[
+                    "package app",
+                    "",
+                    "import \"example.test/app/binding\"",
+                    "",
+                    "func BindQuery(obj any) any {",
+                    "\treturn use(obj, binding.Query)",
+                    "}",
+                    "",
+                    "func use(obj any, b any) any { return b }",
+                ]),
+            )
+            .index()
+    }
+
+    #[test]
+    fn follows_a_value_that_holds_the_type_to_the_code_that_uses_it() {
+        let project = go();
+        let text = explore(project.root(), "queryBinding");
+        assert!(
+            text.contains("**Instantiated by** (2 sites, 2 files)"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "- `Query` — `binding/binding.go:5`: `var Query = queryBinding{}`\n  - `Query` is used by `BindQuery` (`context.go:6`)"
+            ),
+            "{text}"
+        );
+        // A method's receiver names the type it belongs to; that's not a use.
+        assert!(!text.contains("`queryBinding.Name` —"), "{text}");
+    }
+
+    #[test]
+    fn counts_a_package_qualified_use_the_resolver_left_unlinked() {
+        let project = go();
+        let text = explore(project.root(), "Query");
+        assert!(text.contains("2 definitions named `Query`"), "{text}");
+        assert!(
+            text.contains("- `BindQuery` — `context.go:6`: `return use(obj, binding.Query)`"),
+            "{text}"
+        );
+    }
+
+    const RUST_CARGO: &str =
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+
+    #[test]
+    fn counts_a_caller_in_a_cfg_test_module_as_a_test_and_production_callers_apart() {
+        let project = Project::named("one-symbol-rs")
+            .file("Cargo.toml", RUST_CARGO)
+            .file("src/lib.rs", "pub mod store;\npub mod api;\n")
+            .file(
+                "src/store.rs",
+                &lines(&[
+                    "pub fn create_note() -> u32 { 1 }",
+                    "",
+                    "#[cfg(test)]",
+                    "mod tests {",
+                    "    use super::*;",
+                    "    #[test]",
+                    "    fn checks_create_note() { let n = create_note(); assert_eq!(n, 1); }",
+                    "}",
+                ]),
+            )
+            .file(
+                "src/api.rs",
+                &lines(&[
+                    "use crate::store::create_note;",
+                    "pub fn handler() -> u32 { create_note() }",
+                ]),
+            )
+            .index();
+        let text = explore(project.root(), "create_note");
+        assert!(
+            text.contains("**Called by** (1 site, 1 file)\n- `handler` — `src/api.rs:2`"),
+            "{text}"
+        );
+        // Each test by name with its lines: "who calls it?" about tests is a
+        // list of tests.
+        assert!(
+            text.contains(
+                "**In tests** (1 site, 1 file)\n- `src/store.rs`: `checks_create_note` (7)"
+            ),
+            "{text}"
+        );
+    }
+
+    /// Upstream `rust-test-file-names.test.ts` (#3343, one-symbol half of
+    /// `337a41f5`): a Rust file named like no identifier is no module a
+    /// parent declares; the `tests.rs` beside it is a test file. The ranked
+    /// answer, which a one-name query still reaches with the one-symbol
+    /// answer off, reads them the same way.
+    #[test]
+    fn reads_past_a_rust_file_named_like_no_identifier() {
+        let project = Project::named("one-symbol-rs-odd")
+            .file("Cargo.toml", RUST_CARGO)
+            .file("src/lib.rs", "pub mod store;\n")
+            .file(
+                "src/store.rs",
+                "pub fn create_note() -> u32 { 1 }\n\n#[cfg(test)]\nmod tests;\n",
+            )
+            .file(
+                "src/store/tests.rs",
+                "use super::*;\n#[test]\nfn checks_create_note() { let n = create_note(); assert_eq!(n, 1); }\n",
+            )
+            .file(
+                "src/store/odd(name.rs",
+                "use crate::store::create_note;\npub fn odd_caller() -> u32 { create_note() }\n",
+            )
+            .index();
+        let text = explore(project.root(), "create_note");
+        assert!(
+            text.contains(
+                "**Called by** (1 site, 1 file)\n- `odd_caller` — `src/store/odd(name.rs:2`"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "**In tests** (1 site, 1 file)\n- `src/store/tests.rs`: `checks_create_note` (3)"
+            ),
+            "{text}"
+        );
+        let ranked = ranked(project.root(), "create_note");
+        let line = ranked
+            .lines()
+            .find(|line| line.starts_with("- `create_note`"))
+            .unwrap_or_else(|| panic!("no blast-radius line:\n{ranked}"));
+        assert!(line.contains("tests: `src/store/tests.rs`"), "{line}");
+        assert!(line.contains("`src/store/odd(name.rs`"), "{line}");
     }
 }

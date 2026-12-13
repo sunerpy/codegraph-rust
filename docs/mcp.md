@@ -437,6 +437,57 @@ below 150 indexed files, 5 below 500 and 8 otherwise. The answer is also capped
 in characters by project size, from 13,000 to 24,000, so a higher `maxFiles`
 spreads that budget over more files rather than returning more text.
 
+**A query that names one symbol.** A query that names one symbol and nothing
+else but question words, such as `toValidURL`, `` `Engine.ServeHTTP` callers ``,
+`who calls toValidURL()` or `what would break if BaseStorage changed`, gets that
+symbol's own answer instead of the ranked one. The name needs one to three
+definitions among the functions, methods, classes and other types, variables,
+constants, fields and enum members, counting only hand-written definitions when
+it has any and only non-test ones when it has any. A query that also names a
+file or a line, names two symbols or carries other words keeps the ranked
+answer, and so does a name with no definition or more than three. The answer
+holds, for each definition:
+
+- a line with its name, kind and location, and how many sites depend on it;
+- its numbered source: all of it when it fits half of the answer's size cap, a
+  definition of up to three lines with two lines either side, a long body cut
+  with the `codegraph_explore` query that returns the rest, a class too long for
+  it with its head and a list of its members;
+- each line that depends on it, grouped as **Extended by**, **Implemented by**,
+  **Overridden by**, **Instantiated by**, **Called by** and **Used by**, each as
+  `` `symbol` — `file:line`: `the line` ``, the ones past the list's cap counted
+  by file; a value that holds the definition (`var Query = queryBinding{}`)
+  adds a line naming who uses that value, and a subclass or implementer names
+  the members it also defines;
+- where it is imported or re-exported;
+- **In tests**: the sites in test code apart, each test by name with its lines,
+  or, when no test names it, whether tests reach it through its callers;
+- the references with its name that the resolver could not tie to any
+  definition, found by the last part of the name they are written with;
+- for a function or method, what it calls.
+
+The lines come from the graph's edges. An edge without a line is placed by
+finding the name in the code of the symbol it comes from, a file whose only edge
+to the definition is an import is read for its uses, and a reference the
+resolver left unresolved that is written with the definition's class or Go
+package in front (`binding.Query`) is a use. A comment, docstring or string that
+names the symbol is not. A line's text is quoted only from a file inside the
+project that matches what the index holds: a file changed since it was indexed
+is listed by its locations alone, and when the definition's own file changed,
+the ranked answer answers. While auto-sync is recovering or disabled
+([auto-sync health](#auto-sync-health)), the answer is refused whole, as the
+graph answers are: when a file it checks changed or disappeared since its last
+sync, it names those files instead. It checks a definition's file, the file of
+each use it lists by relation, of each production use it lists for a value that
+holds the definition, and of each unresolved reference it lists; the test
+sites, imports and re-exports, callees, and the files a `+N more` line counts
+are named but not checked, as in upstream's answer. The lists are halved until the answer fits the size
+cap above. `CODEGRAPH_EXPLORE_ONE_SYMBOL=0` turns this answer off. The process
+that answers reads it once when it starts (`codegraph explore`, `codegraph
+serve`, the daemon), so a session the daemon answers follows the environment
+the daemon was started with, which is the environment of the session that
+started it.
+
 When the query names two or more callables that a call chain of three or more
 connects, the response opens with a **Flow** section: the longest chain among
 them, one numbered line per symbol (`2. run (src/app.ts:3)`) and one `↓` line
@@ -1836,8 +1887,11 @@ per-file banner above:
 
 In either state `codegraph_search`, `codegraph_callers`, `codegraph_callees`
 and `codegraph_impact` check every indexed file they would name against disk,
-and when one changed or disappeared since its last sync they name those files
-instead of answering from the frozen graph. `codegraph_status` reports the
+and the [one-symbol answer](#tool-usage-notes) of `codegraph_explore` checks the
+files that section lists; when one changed or disappeared since its last sync
+they name those files instead of answering from the frozen graph. Explore's
+ranked answer is not refused: it keeps its per-file drift gate, which serves or
+omits current bytes. `codegraph_status` reports the
 state as `Auto-sync:`.
 
 ### Source outside the project root
@@ -1870,7 +1924,8 @@ result (`isError: false`) and gives no source, outline, signature, docstring or
 
 A refused file is not drift: it adds no staleness banner, and while auto-sync is
 recovering or disabled it does not make `codegraph_search`, `codegraph_callers`,
-`codegraph_callees` or `codegraph_impact` refuse to answer. The check changes
+`codegraph_callees`, `codegraph_impact` or the one-symbol `codegraph_explore`
+answer refuse to answer. The check changes
 what a view serves, not the index. Its rows stay in the index and in list
 results until a rebuild drops them. Indexing never stores a path outside the
 root, and an index from an older extraction version is rebuilt by `sync`

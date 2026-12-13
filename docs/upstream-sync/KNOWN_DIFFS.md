@@ -376,6 +376,60 @@ mini golden does not hold.
     members. The port prices members on their rendered windows (#2062) and has
     no window after the shrink, so porting the rule needs that mechanism too,
     and the fragment rule above with it.
+- **The one-symbol answer of `codegraph_explore` (`337a41f5`, #3407) is
+  colby's, with these differences.**
+  - KEEP-RUST: a line's text is quoted, and a file read for uses no edge
+    records, only when the port proves the file inside the project and the
+    same as the index holds (`project_source`: the indexed size and mtime, or
+    else the content hash), within the project's file-size limit. colby reads
+    the current disk and quotes a file unless it finds it changed, so a file
+    the index has no record of, or one it cannot compare, is quoted by colby
+    and listed by its locations alone by the port. Either way a file changed
+    since the last sync is listed by its locations alone, and a definition
+    whose file changed hands the query to the ranked answer.
+  - KEEP-RUST: `CODEGRAPH_EXPLORE_ONE_SYMBOL` is read once when the process
+    starts (`codegraph explore`, `serve`, the daemon), where colby reads it on
+    every call; a daemon's sessions follow the environment the daemon was
+    started with.
+  - A cut body's note names its follow-up only where it reads back, as the
+    ranked answer's windows do (above); elsewhere the body ends with the bare
+    `... (gap) ...` marker and the answer points to `codegraph_node`. Rust's
+    default tool surface lists `codegraph_node`, so the note's `(or
+    `codegraph_node`)` is always written, where colby writes it only when the
+    tool is served.
+  - The parked references by name come from one scan of the name index
+    (`idx_unresolved_name`, schema 10), where colby probes its `name_tail`
+    column (`unresolved_refs_by_name_tail`). Both read the references the
+    resolver could not tie to any definition by their tails, and the tails
+    differ for a `references` reference written as a path. The port's shared
+    tail function (`reference_name_tail`, the one its sync retries key on)
+    takes the stem of the path's last segment, so a Liquid
+    `{% render 'price' %}` (`snippets/price.liquid`), a route's module
+    reference (`lazy-import:./pages/Team`) and a path with no extension
+    (`lib/helper`) end in `price`, `Team` and `helper`. colby's
+    `referenceNameTail` gives them `price.liquid`, `module:Team` and the whole
+    `lib/helper`. So for those names the port's answer lists such references
+    among the ones it could not tie to a definition, and colby's does not.
+    colby also parks a reference made through a project module's import
+    binding under that module (`importBindingTail`): after
+    `import * as NS from './ns'`, `NS.make` waits under `module:ns`, so
+    colby's answer for `make` leaves it out, where the port's tail is `make`
+    and its answer lists it. The difference is the tail function's and
+    predates the answer: the port's sync lets these references wait under
+    the stem in its ports of #2403 and #2422.
+  - Comments and strings are read with colby's table of languages; CFML,
+    which colby reads as `cfscript`, is scanned as written in the port, since
+    its tag files are no script, so a comment naming the symbol there counts.
+  - The answer has no explore-diagnostics record (colby's `finishDirect`):
+    the port has no diagnostics sidecar. With `CODEGRAPH_DEBUG=1` the name
+    lookup's time goes to the debug log.
+  - While auto-sync is recovering or disabled, colby refuses explore's ranked
+    answer too when a file it names changed (#1959: the ranked answer's
+    paths go through the same check). The port's ranked answer keeps its
+    per-file drift gate instead, serving or omitting current bytes under the
+    staleness banner. So a one-symbol query whose definition's file changed,
+    which both hand to the ranked answer, is refused by colby and answered by
+    the port.
 - **`codegraph_files` refuses a format it does not know (`17d5426d`).** An
   absent, `null` or empty `format` is the tree to both. Any other value that is
   not one of the four format names, a number or a boolean included, is an

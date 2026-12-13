@@ -1399,8 +1399,10 @@ fn prompt_hook_text_escapes_control_characters_in_stored_names() {
     let golf = &NAMES[3];
     let call = ["prompt-hook", "--path", root, "--query", HOOK_CALL_PROMPT];
     let exploration = project.text(&mut report, &call, &[golf, caller(3)]);
+    // The prompt names one symbol, so explore answers with that symbol's
+    // definition and every line that uses it (upstream #3407).
     assert!(
-        exploration.contains("## Exploration"),
+        exploration.contains("— defined at"),
         "the hook answers {HOOK_CALL_PROMPT:?} with an exploration: {}",
         excerpt(&exploration)
     );

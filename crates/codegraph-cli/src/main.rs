@@ -254,6 +254,12 @@ fn cli_main() {
         }
     };
 
+    // How explore answers is read once, here, for every command this process
+    // runs: `explore`, `serve` and the daemon (and the prompt hook) hand it to
+    // each engine they open, so a daemon's sessions explore as the
+    // environment that started the daemon says.
+    codegraph_mcp::set_process_explore_settings(codegraph_mcp::ExploreSettings::from_env());
+
     if let Err(err) = run(cli) {
         eprintln!("Error: {err:#}");
         if let Some(guidance) = index_removal_holder_guidance(&err) {
