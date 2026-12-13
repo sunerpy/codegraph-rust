@@ -1013,3 +1013,61 @@ fn an_inherited_method_is_the_nearest_ancestor_s() {
     );
     checks.finish();
 }
+
+/// A Java anonymous class's supertype keeps the path it is written with:
+/// `new Theirs.Scanner() { … }` in a class declaring its own `Scanner`
+/// implements Theirs's, not the one around it (upstream #3051).
+#[test]
+fn a_java_anonymous_class_keeps_its_supertype_path() {
+    let indexed = Project::named("java-anonymous-path")
+        .file(
+            "src/o/Own.java",
+            "package o;\n\npublic class Own {\n    public interface Scanner {\n    }\n    Object make() {\n        return new Theirs.Scanner() {\n        };\n    }\n}\n",
+        )
+        .file(
+            "src/o/Theirs.java",
+            "package o;\n\npublic class Theirs {\n    public interface Scanner {\n    }\n}\n",
+        )
+        .index();
+    let graph = indexed.graph();
+    let mut checks = Checks::new(graph);
+    checks.eq(
+        "the written path, not the namesake around it",
+        supertypes(graph, "src/o/Own.java", "<Scanner$anon@"),
+        &["implements o::Theirs::Scanner"],
+    );
+    checks.finish();
+}
+
+/// An object expression the declaration walk meets, an argument of a call
+/// in an `init` block, is an anonymous class too, its override its own
+/// member (upstream #3051).
+#[test]
+fn a_kotlin_object_expression_in_an_init_block_call_is_an_anonymous_class() {
+    let indexed = Project::named("kotlin-init-object")
+        .file(
+            "k/Main.kt",
+            "package k\n\nfun helper() {}\n\nfun register(r: Runnable) {}\n\nclass Holder {\n    init {\n        register(object : Runnable {\n            override fun run() {\n                helper()\n            }\n        })\n    }\n}\n",
+        )
+        .index();
+    let graph = indexed.graph();
+    let mut checks = Checks::new(graph);
+    let mut anonymous: Vec<String> = graph
+        .nodes
+        .iter()
+        .filter(|node| node.kind == "class" && node.name.contains("$anon@"))
+        .map(|node| node.qualified_name.clone())
+        .collect();
+    anonymous.sort();
+    checks.eq(
+        "the object is an anonymous class",
+        anonymous,
+        &["k::Holder::<Runnable$anon@9>"],
+    );
+    checks.eq(
+        "its override is its member",
+        callees(graph, "k::Holder::<Runnable$anon@9>::run", "calls"),
+        &["k::helper"],
+    );
+    checks.finish();
+}
