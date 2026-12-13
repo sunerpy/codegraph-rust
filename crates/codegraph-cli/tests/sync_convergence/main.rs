@@ -3322,6 +3322,16 @@ matrix! {
     rust_glob_of_an_inline_module_through_its_pub_use_of_a_module_converges_as_a_private_mod_line_of_its_name_with_no_file_goes_from_it,
     rust_glob_chain_of_an_inline_module_through_its_pub_use_of_a_module_converges_as_a_private_mod_line_of_its_name_comes_in_it,
     rust_glob_chain_of_an_inline_module_through_its_pub_use_of_a_module_converges_as_a_private_mod_line_of_its_name_goes_from_it,
+    rust_glob_of_an_inline_module_through_its_pub_use_of_a_module_converges_as_a_private_mod_line_of_its_name_moves_into_it,
+    rust_glob_of_an_inline_module_through_its_pub_use_of_a_module_converges_as_a_private_mod_line_of_its_name_moves_out_of_it,
+    rust_glob_of_an_inline_module_through_its_pub_use_of_a_module_converges_as_a_private_mod_line_of_its_name_moves_in_from_another_inline_module,
+    rust_glob_of_an_inline_module_through_its_pub_use_of_a_module_converges_as_a_private_mod_line_of_its_name_moves_out_to_another_inline_module,
+    rust_glob_through_a_pub_glob_of_a_namesake_converges_as_a_private_mod_line_of_its_name_moves_into_an_inline_module,
+    rust_glob_through_a_pub_glob_of_a_namesake_converges_as_a_private_mod_line_of_its_name_moves_out_of_an_inline_module,
+    rust_path_through_a_module_of_a_binary_root_converges_as_its_mod_line_moves_into_an_inline_module,
+    rust_path_through_a_module_of_a_binary_root_converges_as_its_mod_line_moves_out_of_an_inline_module,
+    rust_path_through_an_inline_module_of_a_binary_root_converges_as_a_mod_line_moves_into_it,
+    rust_path_through_an_inline_module_of_a_binary_root_converges_as_a_mod_line_moves_out_of_it,
     #[ignore = "B-RS2: a walk through a #[path] or cfg_attr-path module that a use, a glob or a cut use elsewhere reaches; closed by porting upstream #3064 and #3184"]
     rust_block_use_converges_as_a_glob_through_a_path_module_goes,
     #[ignore = "B-RS2: a walk through a #[path] or cfg_attr-path module that a use, a glob or a cut use elsewhere reaches; closed by porting upstream #3064 and #3184"]
