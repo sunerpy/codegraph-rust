@@ -2483,21 +2483,39 @@ mod tests {
     /// a `file:` URI has to escape (`%`, `#`, `?`, `&`, `=`, `+`, `;`, `:`,
     /// `\`, a space, non-ASCII and, on Linux, bytes that are not UTF-8), a
     /// directory named `file:`, and a path over 260 characters. Each is read
-    /// as built and canonicalized. Every read sees the main file's rows and
+    /// canonicalized and as given: under the temporary directory as
+    /// `std::env::temp_dir()` spells it, not canonicalized. On macOS that
+    /// spelling goes through `/var`, a link to `/private/var`; on Windows it
+    /// starts with a drive letter where the canonical one is verbatim
+    /// (`\\?\`), and it can hold 8.3 short names. On Linux the temporary
+    /// directory is usually no link, so the two spellings are one path there
+    /// unless `TMPDIR` names a link. Every read sees the main file's rows and
     /// leaves the file and its directory as they were.
     #[test]
     fn a_read_only_open_reads_the_database_whatever_its_path_spells() {
         let root = ScratchDir::new("path-spellings");
+        let given_root =
+            std::env::temp_dir().join(root.0.file_name().expect("a named scratch directory"));
         let mut failures = Vec::new();
         for (label, directory) in database_directories(&root.0) {
             std::fs::create_dir_all(&directory)
                 .unwrap_or_else(|error| panic!("create {label}: {error}"));
+            // Built through the canonical root: on Windows that is verbatim,
+            // where SQLite can create a database over 260 characters.
             let db = directory.join("codegraph.db");
             checkpointed_database(&db).unwrap_or_else(|error| panic!("build {label}: {error}"));
             let canonical = db
                 .canonicalize()
                 .unwrap_or_else(|error| panic!("canonicalize {label}: {error}"));
-            for (spelling, path) in [("as built", &db), ("canonical", &canonical)] {
+            let given = given_root.join(db.strip_prefix(&root.0).expect("under the scratch root"));
+            let mut spellings = vec![("canonical", canonical)];
+            // On Windows SQLite could not create a database at a drive-letter
+            // path over 260 characters (run 47500809159), so that database is
+            // read through its verbatim spelling only.
+            if !(cfg!(windows) && label == "over 260 characters") {
+                spellings.push(("as given", given));
+            }
+            for (spelling, path) in &spellings {
                 if let Err(why) = read_in_place(path) {
                     failures.push(format!("{label} ({spelling}, {}): {why}", path.display()));
                 }
