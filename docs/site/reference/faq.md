@@ -8,7 +8,7 @@
 
 ## 要把 `.codegraph/` 提交到仓库吗？
 
-不需要。它是本地缓存，随时可以从源码重建，内容也与所在机器有关。新建的索引目录包含嵌套的 `.gitignore`，无需修改项目根目录的 `.gitignore`，也不会出现在 `git status` 中。如果索引目录原本已经存在，CodeGraph 会保持原样；该目录仍可见时，请自行把它加入项目的 `.gitignore`。
+不需要。它是本地缓存，随时可以从源码重建，内容也与所在机器有关。新建的索引目录包含嵌套的 `.gitignore`，无需修改项目根目录的 `.gitignore`，也不会出现在 `git status` 中。如果索引目录原本已经存在，CodeGraph 默认不会修改其中的 `.gitignore`。该目录仍可见时，可以运行 `codegraph init . -y --local-only` 为它写入同样的 `.gitignore`，含有你自己的规则或已提交到仓库的文件会保持原样（[详细说明](../../cli.md#codegraph-init---local-only--keep-the-index-folder-out-of-git)）；也可以自行把它加入项目的 `.gitignore`。
 
 ## 代码里明明有的调用，为什么查不到？
 
