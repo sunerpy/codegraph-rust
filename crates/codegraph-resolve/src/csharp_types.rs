@@ -1839,4 +1839,77 @@ mod tests {
             "a base named Base means all three: {compared:?}"
         );
     }
+
+    /// The namesake family in C# walked to its end: `M` classes `F{i} :
+    /// Base`, each nesting `Builder : Base.Builder`, and a `Reader` reference
+    /// in `F0`'s builder judged against the `Reader` of `Other`, which only
+    /// `Elsewhere` names as a base. The site's walk goes over the whole family
+    /// before it knows `Other` is not above it, yet the family is read once:
+    /// the pass reads and holds a few type references for each type and
+    /// written name, and the walk steps a few times for each type it walks
+    /// over.
+    #[test]
+    fn a_namesake_family_walked_to_its_end_is_read_once() {
+        const MESSAGES: usize = 600;
+        const HELD_PER_ITEM: usize = 6;
+        const READS_PER_ITEM: usize = 16;
+        let mut text = String::from(
+            "interface Other { interface Reader {} }\nclass Elsewhere : Other {}\nabstract class Base\n{\n    public abstract class Builder {}\n}\n",
+        );
+        for message in 0..MESSAGES {
+            let body = if message == 0 {
+                "        Reader r() { return null; }\n"
+            } else {
+                ""
+            };
+            text.push_str(&format!(
+                "class F{message} : Base\n{{\n    public class Builder : Base.Builder\n    {{\n{body}    }}\n}}\n"
+            ));
+        }
+        let (root, store) = indexed_csharp("family-to-its-end", &text);
+        let store_context =
+            crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+        let reader = store_context
+            .get_nodes_by_qualified_name("Other::Reader")
+            .pop()
+            .expect("Other's Reader");
+        let line = 11;
+        let written = text.lines().nth(line - 1).expect("the line");
+        let site = RefView {
+            row_id: None,
+            from_node_id: String::new(),
+            reference_name: "Reader".to_string(),
+            reference_kind: EdgeKind::References,
+            line: i64::try_from(line).expect("line"),
+            column: i64::try_from(written.find("Reader").expect("the reference")).expect("column"),
+            file_path: "All.cs".to_string(),
+            language: Language::CSharp,
+            is_function_ref: false,
+            reference_subkind: None,
+        };
+        let context = crate::counted_context::CountedContext::new(&store_context);
+        let reached = is_csharp_nested_type_in_scope(&reader, &site, &context);
+        let (held, what) = context.csharp_tables().ancestors.held();
+        let (reads, steps) = (context.reads(), context.csharp_tables().ancestors.steps());
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(!reached, "F0's builder reaches Other's Reader");
+        let types = 2 * MESSAGES + 5;
+        let written_names = 2 * MESSAGES + 1;
+        let held_bound = HELD_PER_ITEM * (types + written_names);
+        assert!(
+            held <= held_bound,
+            "the pass holds {held} type references, over {held_bound} for {types} types and {written_names} written names: {what}"
+        );
+        let read_bound = READS_PER_ITEM * (types + written_names + 1);
+        assert!(
+            reads <= read_bound,
+            "the pass read the context {reads} times, over {read_bound} for {types} types, {written_names} written names and 1 question"
+        );
+        let walked = MESSAGES + 3;
+        assert!(
+            steps <= 4 * walked,
+            "the walk took {steps} steps, over {} for the {walked} types it walks over",
+            4 * walked
+        );
+    }
 }

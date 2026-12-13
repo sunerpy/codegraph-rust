@@ -20802,4 +20802,84 @@ mod ancestor_bound_tests {
             "{SITES} sites took {steps} steps for {OWNERS} names one type up"
         );
     }
+
+    /// The namesake family walked to its end: `M` builders of one package,
+    /// each in its own file and extending the base's, and a `Reader`
+    /// reference in `F0`'s builder judged against the `Reader` of `Other`,
+    /// which only `Elsewhere` implements. The site's walk goes over the whole
+    /// family before it knows `Other` is not above it, yet the family is
+    /// read once for the pass and once for the walk: the pass reads and holds
+    /// a few type references for each type and written name, and the walk
+    /// steps a few times for each type it walks over.
+    #[test]
+    fn a_namesake_family_walked_to_its_end_is_read_once() {
+        const MESSAGES: usize = 600;
+        const HELD_PER_ITEM: usize = 6;
+        const READS_PER_ITEM: usize = 16;
+        let mut files = vec![
+            (
+                "src/p/Base.java".to_string(),
+                "package p;\n\npublic abstract class Base {\n    public abstract static class Builder {}\n}\n".to_string(),
+            ),
+            (
+                "src/p/Other.java".to_string(),
+                "package p;\n\npublic interface Other {\n    interface Reader {}\n}\n".to_string(),
+            ),
+            (
+                "src/p/Elsewhere.java".to_string(),
+                "package p;\n\npublic class Elsewhere implements Other {\n}\n".to_string(),
+            ),
+        ];
+        for message in 0..MESSAGES {
+            let body = if message == 0 {
+                "        Reader r() { return null; }\n"
+            } else {
+                ""
+            };
+            files.push((
+                format!("src/p/F{message}.java"),
+                format!(
+                    "package p;\n\npublic final class F{message} extends Base {{\n    public static final class Builder extends Base.Builder {{\n{body}    }}\n}}\n"
+                ),
+            ));
+        }
+        let (root, store) = indexed_java_files("family-to-its-end", &files);
+        let store_context =
+            crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+        let reader = store_context
+            .get_nodes_by_qualified_name("p::Other::Reader")
+            .pop()
+            .expect("Other's Reader");
+        let tables = std::sync::Arc::new(super::NameMatcherTables::default());
+        let context = crate::counted_context::CountedContext::with_name_matcher_tables(
+            &store_context,
+            std::sync::Arc::clone(&tables),
+        );
+        let in_builder = reader_on("src/p/F0.java", &files[3].1, 5);
+        let seen = crate::java_scope::is_java_type_visible(&reader, &in_builder, &context);
+        let (held, what) = tables.java_ancestors().held();
+        let (reads, steps) = (context.reads(), tables.java_ancestors().steps());
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(!seen, "F0's builder sees Other's Reader");
+        let types = 2 * MESSAGES + 5;
+        let written = 2 * MESSAGES + 1;
+        let held_bound = HELD_PER_ITEM * (types + written);
+        assert!(
+            held <= held_bound,
+            "the pass holds {held} type references, over {held_bound} for {types} types and {written} written names: {what}"
+        );
+        let read_bound = READS_PER_ITEM * (types + written + 1);
+        assert!(
+            reads <= read_bound,
+            "the pass read the context {reads} times, over {read_bound} for {types} types, {written} written names and 1 question"
+        );
+        // F0, its builder, Base and the family's builders, each and the
+        // types it reads.
+        let walked = MESSAGES + 3;
+        assert!(
+            steps <= 4 * walked,
+            "the walk took {steps} steps, over {} for the {walked} types it walks over",
+            4 * walked
+        );
+    }
 }
