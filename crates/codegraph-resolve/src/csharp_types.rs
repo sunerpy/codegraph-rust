@@ -1368,4 +1368,152 @@ mod tests {
             "the ancestor memo keeps {kept} names, over its budget of {BUDGET}"
         );
     }
+
+    /// Index `text` as the one C# file `All.cs` of a fresh project.
+    fn indexed_csharp(tag: &str, text: &str) -> (std::path::PathBuf, codegraph_store::Store) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("cg-csharp-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("mkdir");
+        std::fs::write(root.join("All.cs"), text).expect("write");
+        let mut store = codegraph_store::Store::open(&root.join("index.db")).expect("open store");
+        let result = codegraph_extract::extract_file(&root, "All.cs").expect("extract");
+        store
+            .upsert_file(&codegraph_core::types::FileRecord {
+                path: "All.cs".to_string(),
+                content_hash: "fixture".to_string(),
+                language: Language::CSharp,
+                size: 0,
+                modified_at: 0,
+                indexed_at: 0,
+                node_count: result.nodes.len() as i64,
+                errors: result.errors,
+                generated: false,
+            })
+            .expect("upsert file");
+        store.upsert_nodes(&result.nodes).expect("upsert nodes");
+        (root, store)
+    }
+
+    /// A chain of `depth` classes in one file, `L{level} : L{level + 1}`
+    /// each with a `Reader` reference on its line, the top class nesting
+    /// `interface Reader`, then `decoys` unrelated classes `Z{decoy}`, each
+    /// nesting a `Reader` of its own.
+    fn deep_chain(depth: usize, decoys: usize) -> String {
+        let mut text = String::new();
+        for level in 0..depth {
+            text.push_str(&format!(
+                "class L{level} : L{} {{ Reader r() {{ return null; }} }}\n",
+                level + 1
+            ));
+        }
+        text.push_str(&format!(
+            "class L{depth} {{ public interface Reader {{}} }}\n"
+        ));
+        for decoy in 0..decoys {
+            text.push_str(&format!(
+                "class Z{decoy} {{ public interface Reader {{}} }}\n"
+            ));
+        }
+        text
+    }
+
+    /// The `Reader` reference on the line of `L{level}` in [`deep_chain`].
+    fn reader_in(level: usize, text: &str) -> RefView {
+        let line = text.lines().nth(level).expect("the class's line");
+        RefView {
+            row_id: None,
+            from_node_id: String::new(),
+            reference_name: "Reader".to_string(),
+            reference_kind: EdgeKind::References,
+            line: i64::try_from(level + 1).expect("line"),
+            column: i64::try_from(line.find("Reader").expect("the reference")).expect("column"),
+            file_path: "All.cs".to_string(),
+            language: Language::CSharp,
+            is_function_ref: false,
+            reference_subkind: None,
+        }
+    }
+
+    /// Asked from the bottom of a deep chain up, whether each class can
+    /// reach the `Reader` its top ancestor nests takes work that grows with
+    /// the chain's depth, not with its square: the first class's walk to the
+    /// top settles every class above it. Each type a walk visits reads the
+    /// context (its declarations, or the pass's memo of them), so the reads
+    /// count the walk's steps.
+    #[test]
+    fn a_name_asked_up_a_deep_chain_walks_each_type_once() {
+        const DEPTH: usize = 2000;
+        const READS_PER_TYPE: usize = 32;
+        let text = deep_chain(DEPTH, 0);
+        let (root, store) = indexed_csharp("deep-chain-up", &text);
+        let store_context =
+            crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+        let reader = store_context
+            .get_nodes_by_qualified_name(&format!("L{DEPTH}::Reader"))
+            .pop()
+            .expect("the top class's Reader");
+        let context = crate::counted_context::CountedContext::new(&store_context);
+        let bound = READS_PER_TYPE * (DEPTH + 1);
+        let mut stopped = None;
+        for level in 0..DEPTH {
+            let reached =
+                is_csharp_nested_type_in_scope(&reader, &reader_in(level, &text), &context);
+            if !reached || context.reads() > bound {
+                stopped = Some((level, reached, context.reads()));
+                break;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        if let Some((level, reached, reads)) = stopped {
+            assert!(reached, "L{level} does not reach its top ancestor's Reader");
+            panic!(
+                "asking L0 up to L{level} read the context {reads} times, over {bound} for a chain of {} types",
+                DEPTH + 1
+            );
+        }
+    }
+
+    /// Asked from the bottom of a deep chain up whether each class can
+    /// reach the `Reader` of an unrelated class (a different one for each,
+    /// so no answer settles another), every walk goes to the top, yet each
+    /// type's declarations and base list are looked up once for the pass.
+    #[test]
+    fn names_asked_up_a_deep_chain_look_each_type_up_once() {
+        const DEPTH: usize = 2000;
+        const LOOKUPS_PER_TYPE: usize = 32;
+        let text = deep_chain(DEPTH, DEPTH);
+        let (root, store) = indexed_csharp("deep-chain-decoys", &text);
+        let store_context =
+            crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+        let decoys: Vec<Node> = (0..DEPTH)
+            .map(|decoy| {
+                store_context
+                    .get_nodes_by_qualified_name(&format!("Z{decoy}::Reader"))
+                    .pop()
+                    .expect("the decoy's Reader")
+            })
+            .collect();
+        let context = crate::counted_context::CountedContext::new(&store_context);
+        let bound = LOOKUPS_PER_TYPE * (DEPTH + 1);
+        let mut stopped = None;
+        for (level, decoy) in decoys.iter().enumerate() {
+            let reached = is_csharp_nested_type_in_scope(decoy, &reader_in(level, &text), &context);
+            if reached || context.lookups() > bound {
+                stopped = Some((level, reached, context.lookups()));
+                break;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        if let Some((level, reached, lookups)) = stopped {
+            assert!(!reached, "L{level} reaches the unrelated Z{level}'s Reader");
+            panic!(
+                "asking L0 up to L{level} looked the context up {lookups} times, over {bound} for a chain of {} types",
+                DEPTH + 1
+            );
+        }
+    }
 }

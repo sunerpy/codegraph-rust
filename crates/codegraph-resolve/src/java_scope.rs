@@ -1254,6 +1254,124 @@ mod tests {
         );
     }
 
+    /// A chain of `depth` classes in one file, `L{level} extends
+    /// L{level + 1}` each with a `Reader` reference on its line, the top
+    /// class nesting `interface Reader`, then `decoys` unrelated classes
+    /// `Z{decoy}`, each nesting a `Reader` of its own.
+    fn deep_chain(depth: usize, decoys: usize) -> String {
+        let mut text = String::from("package o;\n\n");
+        for level in 0..depth {
+            text.push_str(&format!(
+                "class L{level} extends L{} {{ Reader r() {{ return null; }} }}\n",
+                level + 1
+            ));
+        }
+        text.push_str(&format!(
+            "class L{depth} {{ public interface Reader {{}} }}\n"
+        ));
+        for decoy in 0..decoys {
+            text.push_str(&format!(
+                "class Z{decoy} {{ public interface Reader {{}} }}\n"
+            ));
+        }
+        text
+    }
+
+    /// The `Reader` reference on the line of `L{level}` in [`deep_chain`].
+    fn reader_in(level: usize, text: &str) -> RefView {
+        let line = text.lines().nth(level + 2).expect("the class's line");
+        RefView {
+            row_id: None,
+            from_node_id: String::new(),
+            reference_name: "Reader".to_string(),
+            reference_kind: EdgeKind::References,
+            line: i64::try_from(level + 3).expect("line"),
+            column: i64::try_from(line.find("Reader").expect("the reference")).expect("column"),
+            file_path: "src/o/All.java".to_string(),
+            language: Language::Java,
+            is_function_ref: false,
+            reference_subkind: None,
+        }
+    }
+
+    /// Asked from the bottom of a deep chain up, whether each class sees
+    /// the `Reader` its top ancestor nests takes work that grows with the
+    /// chain's depth, not with its square: the first class's walk to the top
+    /// settles every class above it. Each type a walk visits reads the
+    /// context (its declarations, or the pass's memo of them), so the reads
+    /// count the walk's steps.
+    #[test]
+    fn a_name_asked_up_a_deep_chain_walks_each_type_once() {
+        const DEPTH: usize = 2000;
+        const READS_PER_TYPE: usize = 32;
+        let text = deep_chain(DEPTH, 0);
+        let (root, store) = indexed_java("deep-chain-up", "src/o/All.java", &text);
+        let store_context =
+            crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+        let reader = store_context
+            .get_nodes_by_qualified_name(&format!("o::L{DEPTH}::Reader"))
+            .pop()
+            .expect("the top class's Reader");
+        let context = crate::counted_context::CountedContext::new(&store_context);
+        let bound = READS_PER_TYPE * (DEPTH + 1);
+        let mut stopped = None;
+        for level in 0..DEPTH {
+            let visible = is_java_type_visible(&reader, &reader_in(level, &text), &context);
+            if !visible || context.reads() > bound {
+                stopped = Some((level, visible, context.reads()));
+                break;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        if let Some((level, visible, reads)) = stopped {
+            assert!(visible, "L{level} does not see its top ancestor's Reader");
+            panic!(
+                "asking L0 up to L{level} read the context {reads} times, over {bound} for a chain of {} types",
+                DEPTH + 1
+            );
+        }
+    }
+
+    /// Asked from the bottom of a deep chain up whether each class sees the
+    /// `Reader` of an unrelated class (a different one for each, so no
+    /// answer settles another), every walk goes to the top, yet each type's
+    /// declarations and head are looked up once for the pass.
+    #[test]
+    fn names_asked_up_a_deep_chain_look_each_type_up_once() {
+        const DEPTH: usize = 2000;
+        const LOOKUPS_PER_TYPE: usize = 32;
+        let text = deep_chain(DEPTH, DEPTH);
+        let (root, store) = indexed_java("deep-chain-decoys", "src/o/All.java", &text);
+        let store_context =
+            crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+        let decoys: Vec<Node> = (0..DEPTH)
+            .map(|decoy| {
+                store_context
+                    .get_nodes_by_qualified_name(&format!("o::Z{decoy}::Reader"))
+                    .pop()
+                    .expect("the decoy's Reader")
+            })
+            .collect();
+        let context = crate::counted_context::CountedContext::new(&store_context);
+        let bound = LOOKUPS_PER_TYPE * (DEPTH + 1);
+        let mut stopped = None;
+        for (level, decoy) in decoys.iter().enumerate() {
+            let visible = is_java_type_visible(decoy, &reader_in(level, &text), &context);
+            if visible || context.lookups() > bound {
+                stopped = Some((level, visible, context.lookups()));
+                break;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        if let Some((level, visible, lookups)) = stopped {
+            assert!(!visible, "L{level} sees the unrelated Z{level}'s Reader");
+            panic!(
+                "asking L0 up to L{level} looked the context up {lookups} times, over {bound} for a chain of {} types",
+                DEPTH + 1
+            );
+        }
+    }
+
     #[test]
     fn identifiers_are_ascii_with_dollar() {
         assert!(is_java_identifier("$x_1"));

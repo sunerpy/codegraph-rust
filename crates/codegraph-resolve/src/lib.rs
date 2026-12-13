@@ -23,6 +23,8 @@ mod c_macro_visibility;
 pub mod cfml_scope;
 pub mod class_heads;
 pub mod context;
+#[cfg(test)]
+mod counted_context;
 mod cpp_includers;
 pub mod cpp_namespaces;
 mod cpp_supertypes;
