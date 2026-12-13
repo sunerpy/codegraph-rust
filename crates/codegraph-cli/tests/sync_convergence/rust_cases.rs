@@ -12899,3 +12899,117 @@ pub fn rust_glob_through_the_binary_root_the_library_reads_beside_a_namesake_glo
         .no_edge_before("function go", "calls", "function v @src/k.rs")
         .edge_after("function go", "calls", "function v @src/k.rs")
 }
+
+/// `src/c/sub.rs` globs `crate::e`, whose inline `lib` holds `x`, beside
+/// `use super::*;`, and `src/c/sub/w.rs` calls `lib::x()` under its own
+/// `use super::*;`; the file `src/c/lib.rs` comes, which `src/c.rs` declares
+/// no `mod` line for: the glob of `c` brings it in beside `e`'s `lib`.
+pub fn rust_path_below_a_glob_of_the_parent_converges_as_an_undeclared_file_named_lib_rs_comes_beside_a_namesake()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/c.rs", "pub mod sub;\n")
+        .file(
+            "src/c/sub.rs",
+            "pub mod w;\nuse crate::e::*;\nuse super::*;\n",
+        )
+        .file(
+            "src/c/sub/w.rs",
+            "use super::*;\n\npub fn go() {\n    lib::x();\n}\n",
+        )
+        .file("src/e.rs", "pub mod lib {\n    pub fn x() {}\n}\n")
+        .file("src/lib.rs", "pub mod c;\npub mod e;\n")
+        .write("src/c/lib.rs", "pub fn y() {}\n")
+        .edge_before("function go", "calls", "function x @src/e.rs")
+        .no_edge_after("function go", "calls", "function x @src/e.rs")
+}
+
+/// And as it goes.
+pub fn rust_path_below_a_glob_of_the_parent_converges_as_an_undeclared_file_named_lib_rs_goes_beside_a_namesake()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/c.rs", "pub mod sub;\n")
+        .file("src/c/lib.rs", "pub fn y() {}\n")
+        .file(
+            "src/c/sub.rs",
+            "pub mod w;\nuse crate::e::*;\nuse super::*;\n",
+        )
+        .file(
+            "src/c/sub/w.rs",
+            "use super::*;\n\npub fn go() {\n    lib::x();\n}\n",
+        )
+        .file("src/e.rs", "pub mod lib {\n    pub fn x() {}\n}\n")
+        .file("src/lib.rs", "pub mod c;\npub mod e;\n")
+        .remove("src/c/lib.rs")
+        .no_edge_before("function go", "calls", "function x @src/e.rs")
+        .edge_after("function go", "calls", "function x @src/e.rs")
+}
+
+/// As the `lib.rs` case, two levels below: `src/c/sub/w.rs` globs
+/// `crate::e`, whose inline `main` holds `x`, beside `use super::super::*;`,
+/// and `src/c/sub/w/v.rs` calls `main::x()` under its `use super::*;`; the
+/// file `src/c/main.rs` comes, which `src/c.rs` declares no `mod` line for.
+pub fn rust_path_two_below_a_glob_of_the_parent_converges_as_an_undeclared_file_named_main_rs_comes_beside_a_namesake()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/c.rs", "pub mod sub;\n")
+        .file("src/c/sub.rs", "pub mod w;\n")
+        .file(
+            "src/c/sub/w.rs",
+            "pub mod v;\nuse crate::e::*;\nuse super::super::*;\n",
+        )
+        .file(
+            "src/c/sub/w/v.rs",
+            "use super::*;\n\npub fn go() {\n    main::x();\n}\n",
+        )
+        .file("src/e.rs", "pub mod main {\n    pub fn x() {}\n}\n")
+        .file("src/lib.rs", "pub mod c;\npub mod e;\n")
+        .write("src/c/main.rs", "pub fn y() {}\n")
+        .edge_before("function go", "calls", "function x @src/e.rs")
+        .no_edge_after("function go", "calls", "function x @src/e.rs")
+}
+
+/// And as it goes.
+pub fn rust_path_two_below_a_glob_of_the_parent_converges_as_an_undeclared_file_named_main_rs_goes_beside_a_namesake()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/c.rs", "pub mod sub;\n")
+        .file("src/c/main.rs", "pub fn y() {}\n")
+        .file("src/c/sub.rs", "pub mod w;\n")
+        .file(
+            "src/c/sub/w.rs",
+            "pub mod v;\nuse crate::e::*;\nuse super::super::*;\n",
+        )
+        .file(
+            "src/c/sub/w/v.rs",
+            "use super::*;\n\npub fn go() {\n    main::x();\n}\n",
+        )
+        .file("src/e.rs", "pub mod main {\n    pub fn x() {}\n}\n")
+        .file("src/lib.rs", "pub mod c;\npub mod e;\n")
+        .remove("src/c/main.rs")
+        .no_edge_before("function go", "calls", "function x @src/e.rs")
+        .edge_after("function go", "calls", "function x @src/e.rs")
+}
+
+/// `src/c/sub.rs` binds `main` by `use super::main;` beside its glob of
+/// `crate::e`, whose inline `main` holds `x`; the file `src/c/main.rs` goes,
+/// so the `use` binds nothing and the glob's `main` counts.
+pub fn rust_path_beside_a_use_of_the_parents_module_converges_as_its_file_named_main_rs_goes_beside_a_globbed_namesake()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/c.rs", "pub mod sub;\n")
+        .file("src/c/main.rs", "pub fn y() {}\n")
+        .file(
+            "src/c/sub.rs",
+            "use super::main;\nuse crate::e::*;\n\npub fn go() {\n    main::x();\n}\n",
+        )
+        .file("src/e.rs", "pub mod main {\n    pub fn x() {}\n}\n")
+        .file("src/lib.rs", "pub mod c;\npub mod e;\n")
+        .remove("src/c/main.rs")
+        .no_edge_before("function go", "calls", "function x @src/e.rs")
+        .edge_after("function go", "calls", "function x @src/e.rs")
+}

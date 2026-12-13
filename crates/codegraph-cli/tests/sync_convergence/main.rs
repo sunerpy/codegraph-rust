@@ -3293,6 +3293,11 @@ matrix! {
     rust_glob_through_a_module_file_named_lib_rs_beside_a_namesake_glob_converges_as_the_glob_goes,
     rust_glob_through_the_binary_root_the_library_reads_beside_a_namesake_glob_converges_as_the_glob_comes,
     rust_glob_through_the_binary_root_the_library_reads_beside_a_namesake_glob_converges_as_the_glob_goes,
+    rust_path_below_a_glob_of_the_parent_converges_as_an_undeclared_file_named_lib_rs_comes_beside_a_namesake,
+    rust_path_below_a_glob_of_the_parent_converges_as_an_undeclared_file_named_lib_rs_goes_beside_a_namesake,
+    rust_path_two_below_a_glob_of_the_parent_converges_as_an_undeclared_file_named_main_rs_comes_beside_a_namesake,
+    rust_path_two_below_a_glob_of_the_parent_converges_as_an_undeclared_file_named_main_rs_goes_beside_a_namesake,
+    rust_path_beside_a_use_of_the_parents_module_converges_as_its_file_named_main_rs_goes_beside_a_globbed_namesake,
     #[ignore = "B-RS2: a walk through a #[path] or cfg_attr-path module that a use, a glob or a cut use elsewhere reaches; closed by porting upstream #3064 and #3184"]
     rust_block_use_converges_as_a_glob_through_a_path_module_goes,
     #[ignore = "B-RS2: a walk through a #[path] or cfg_attr-path module that a use, a glob or a cut use elsewhere reaches; closed by porting upstream #3064 and #3184"]
