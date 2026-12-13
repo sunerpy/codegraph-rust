@@ -43,11 +43,6 @@ impl<'c> CountedContext<'c> {
         }
     }
 
-    /// The reads of the pass's tables so far.
-    pub(crate) fn table_reads(&self) -> usize {
-        self.tables.get()
-    }
-
     /// The lookups so far.
     pub(crate) fn lookups(&self) -> usize {
         self.lookups.get()

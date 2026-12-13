@@ -15,6 +15,7 @@
 //! type is reached by bare name only from inside its owner, or from a type
 //! deriving from it through any partial part.
 
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -23,7 +24,7 @@ use codegraph_core::types::{EdgeKind, Language, Node, NodeKind};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::name_matcher::{AncestorMemo, AncestorSource, DirectSupertypes, ancestors_include};
+use crate::name_matcher::{AncestorMemo, AncestorSource, TypeHead};
 use crate::strip_comments::{CommentLang, strip_comments_for_regex};
 use crate::types::{RefView, ResolutionContext};
 
@@ -663,11 +664,10 @@ pub fn csharp_declared_bases(facts: &crate::source_facts::SourceFacts, decl: &No
         .collect()
 }
 
-/// The direct supertypes of the C# types of qualified name `qualified`:
-/// the simple names every partial part's base list names
-/// ([`csharp_declared_bases`]) and, for each, every C# type of the name.
-fn csharp_direct_supertypes(qualified: &str, context: &dyn ResolutionContext) -> DirectSupertypes {
-    let mut direct = DirectSupertypes::default();
+/// The types the bases of the C# types of qualified name `qualified` mean:
+/// for each simple name every partial part's base list names
+/// ([`csharp_declared_bases`]), every C# type of the name.
+fn csharp_supertypes(qualified: &str, context: &dyn ResolutionContext) -> Vec<String> {
     let mut bases: Vec<String> = Vec::new();
     for decl in context.get_nodes_by_qualified_name_shared(qualified) {
         if decl.language != Language::CSharp || !is_csharp_type_kind(decl.kind) {
@@ -681,80 +681,160 @@ fn csharp_direct_supertypes(qualified: &str, context: &dyn ResolutionContext) ->
             }
         }
     }
+    let mut types = Vec::new();
     for base in bases {
         for t in context.get_nodes_by_name_shared(&base) {
             if t.language == Language::CSharp && is_csharp_type_kind(t.kind) {
-                direct.add_type(&t.qualified_name);
+                types.push(t.qualified_name.clone());
             }
         }
-        direct.add_name(&base);
     }
-    direct
+    types
 }
 
-/// What the C# ancestor walk reads: the C# tables' memo for the pass and
-/// [`csharp_direct_supertypes`].
+/// What the C# ancestor memo reads: every C# type declaration's base list
+/// ([`csharp_declared_bases`]) and [`csharp_supertypes`].
 struct CsharpAncestors<'c>(&'c dyn ResolutionContext);
 
 impl AncestorSource for CsharpAncestors<'_> {
-    fn with_memo<R>(&self, f: impl FnOnce(&AncestorMemo) -> R) -> R {
-        let tables = self.0.csharp_tables();
-        f(&tables.ancestors)
+    fn read_heads(&self) -> Vec<TypeHead> {
+        let mut heads = Vec::new();
+        for kind in NodeKind::ALL
+            .iter()
+            .copied()
+            .filter(|kind| is_csharp_type_kind(*kind))
+        {
+            for decl in self
+                .0
+                .get_nodes_by_kind_in_languages_shared(kind, &[Language::CSharp])
+            {
+                let writes = self
+                    .0
+                    .source_facts(&decl.file_path)
+                    .map(|facts| csharp_declared_bases(&facts, &decl))
+                    .unwrap_or_default();
+                heads.push(TypeHead {
+                    qualified_name: decl.qualified_name.clone(),
+                    name: decl.name.clone(),
+                    writes,
+                });
+            }
+        }
+        heads
     }
 
-    fn read_direct(&self, qualified_name: &str) -> DirectSupertypes {
-        csharp_direct_supertypes(qualified_name, self.0)
+    fn read_supertypes(&self, qualified_name: &str) -> Vec<String> {
+        csharp_supertypes(qualified_name, self.0)
     }
 }
 
 /// Whether the C# types `qualified` derives from, through every partial
 /// part and base, all the way up, include one named `name` (upstream #3188
-/// `csharpAncestorNames`). The walk and its memos are
-/// [`ancestors_include`]'s: each type's bases are read once a pass and each
-/// type's answer for a name decided once, so a pass's order cannot change a
-/// result.
+/// `csharpAncestorNames`). The answer and its memo are
+/// [`crate::name_matcher::ancestors_include`]'s, in the C# tables.
+#[cfg(test)]
 fn csharp_ancestors_include(qualified: &str, name: &str, context: &dyn ResolutionContext) -> bool {
-    ancestors_include(&CsharpAncestors(context), qualified, name)
+    crate::name_matcher::ancestors_include(
+        &context.csharp_tables().ancestors,
+        &CsharpAncestors(context),
+        qualified,
+        name,
+    )
+}
+
+/// A bare C# name's reference site, read once for every candidate it is
+/// judged against as a nested type (upstream #2220
+/// `isCsharpNestedTypeInScope`).
+pub(crate) struct CsharpNestedSite<'r> {
+    reference: &'r RefView,
+    /// The C# types around the reference.
+    enclosing: OnceCell<Vec<Arc<Node>>>,
+    /// The pass's C# tables, read once for the site.
+    tables: OnceCell<Arc<CsharpTables>>,
+    /// Whether a type around the reference derives from a name, by each
+    /// name asked so far.
+    derives: RefCell<HashMap<String, bool>>,
+}
+
+impl<'r> CsharpNestedSite<'r> {
+    pub(crate) fn new(reference: &'r RefView) -> Self {
+        Self {
+            reference,
+            enclosing: OnceCell::new(),
+            tables: OnceCell::new(),
+            derives: RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// Whether the bare name can reach `n` as a nested type: only from
+    /// inside the type declaring it (any partial part, any depth) or a class
+    /// deriving from it.
+    pub(crate) fn reaches(&self, n: &Node, context: &dyn ResolutionContext) -> bool {
+        let Some(owner) = csharp_owner_name(&n.qualified_name) else {
+            return true;
+        };
+        let Some(owner_type) = context
+            .get_nodes_in_file_shared(&n.file_path)
+            .into_iter()
+            .find(|p| is_csharp_owner_type(p, owner))
+        else {
+            // Declared in a namespace, not a type.
+            return true;
+        };
+        let nested = format!("{owner}::");
+        if self
+            .enclosing(context)
+            .iter()
+            .any(|p| p.qualified_name == owner || p.qualified_name.starts_with(&nested))
+        {
+            return true;
+        }
+        self.derives_from(&owner_type.name, context)
+    }
+
+    fn enclosing(&self, context: &dyn ResolutionContext) -> &[Arc<Node>] {
+        self.enclosing.get_or_init(|| {
+            context
+                .get_nodes_in_file_shared(&self.reference.file_path)
+                .into_iter()
+                .filter(|p| {
+                    is_csharp_type_kind(p.kind)
+                        && p.start_line <= self.reference.line
+                        && p.end_line >= self.reference.line
+                })
+                .collect()
+        })
+    }
+
+    /// Whether a type around the reference derives from one named `name`,
+    /// all the way up, asked once a site for each name.
+    fn derives_from(&self, name: &str, context: &dyn ResolutionContext) -> bool {
+        if let Some(&known) = self.derives.borrow().get(name) {
+            return known;
+        }
+        let tables = self.tables.get_or_init(|| context.csharp_tables());
+        let derives = tables
+            .ancestors
+            .including(&CsharpAncestors(context), name)
+            .is_some_and(|ancestry| {
+                self.enclosing(context)
+                    .iter()
+                    .any(|p| ancestry.of(&p.qualified_name))
+            });
+        self.derives.borrow_mut().insert(name.to_string(), derives);
+        derives
+    }
 }
 
 /// Whether a bare C# name can reach `n` as a nested type (upstream #2220
-/// `isCsharpNestedTypeInScope`): only from inside the type declaring it (any
-/// partial part, any depth) or a class deriving from it.
+/// `isCsharpNestedTypeInScope`); [`CsharpNestedSite::reaches`] for one
+/// candidate.
 pub(crate) fn is_csharp_nested_type_in_scope(
     n: &Node,
     reference: &RefView,
     context: &dyn ResolutionContext,
 ) -> bool {
-    let Some(owner) = csharp_owner_name(&n.qualified_name) else {
-        return true;
-    };
-    let Some(owner_type) = context
-        .get_nodes_in_file_shared(&n.file_path)
-        .into_iter()
-        .find(|p| is_csharp_owner_type(p, owner))
-    else {
-        // Declared in a namespace, not a type.
-        return true;
-    };
-    let enclosing: Vec<Arc<Node>> = context
-        .get_nodes_in_file_shared(&reference.file_path)
-        .into_iter()
-        .filter(|p| {
-            is_csharp_type_kind(p.kind)
-                && p.start_line <= reference.line
-                && p.end_line >= reference.line
-        })
-        .collect();
-    let nested = format!("{owner}::");
-    if enclosing
-        .iter()
-        .any(|p| p.qualified_name == owner || p.qualified_name.starts_with(&nested))
-    {
-        return true;
-    }
-    enclosing
-        .iter()
-        .any(|p| csharp_ancestors_include(&p.qualified_name, &owner_type.name, context))
+    CsharpNestedSite::new(reference).reaches(n, context)
 }
 
 /// The types a C# file sees through static usings (upstream #2151

@@ -842,227 +842,330 @@ pub(crate) type HoldersByPath = HashMap<String, Vec<Arc<Node>>>;
 /// The most answers a memo of the pass keeps before starting over.
 const INHERITED_MEMO_LIMIT: usize = 65_536;
 
-/// A type's direct supertypes as an ancestor walk reads them: the names its
-/// declarations' heads write, and the qualified names of the types those
-/// names mean, each once, in the order first read.
-#[derive(Debug, Default)]
-pub(crate) struct DirectSupertypes {
-    names: Vec<String>,
-    types: Vec<String>,
-}
+/// The most bytes one language's [`AncestorMemo`] spends on the answers it
+/// keeps for a pass: room for 268 million types' answers as bits.
+const ANCESTOR_ANSWER_ROOM: usize = 64 << 20;
 
-impl DirectSupertypes {
-    /// A name a declaration's head writes.
-    pub(crate) fn add_name(&mut self, name: &str) {
-        if !self.names.iter().any(|known| known == name) {
-            self.names.push(name.to_string());
-        }
-    }
+/// What one name's kept answers cost beyond their types: the map entry, the
+/// shared handle and the name's own bytes are added to it.
+const ANSWER_OVERHEAD: usize = 64;
 
-    /// A type, by qualified name, that a written name means.
-    pub(crate) fn add_type(&mut self, qualified_name: &str) {
-        if !self.types.iter().any(|known| known == qualified_name) {
-            self.types.push(qualified_name.to_string());
-        }
-    }
-}
+/// How many locks the kept answers are spread over, by name.
+const ANSWER_SHARDS: usize = 16;
 
-/// One language's ancestor-walk memos for a pass ([`ancestors_include`]):
-/// each type's [`DirectSupertypes`], read once, and whether a type's
-/// ancestors include a name, decided once. Each holds at most
-/// [`INHERITED_MEMO_LIMIT`] entries; a full memo keeps what it holds and
-/// stores nothing new, and is never emptied. Every entry is what the index
-/// says, so a full memo costs only the time to read or walk again.
+/// A type declaration's head as the ancestor walks read it: the type's
+/// qualified and simple names and the supertype names the head writes.
 #[derive(Debug)]
-pub(crate) struct AncestorMemo {
-    limit: usize,
-    /// Each type's direct supertypes, by its qualified name.
-    direct: std::sync::RwLock<HashMap<String, Arc<DirectSupertypes>>>,
-    /// Whether a type's ancestors include a name, by the name, then by the
-    /// type's qualified name.
-    decided: std::sync::RwLock<Decided>,
+pub(crate) struct TypeHead {
+    pub(crate) qualified_name: String,
+    pub(crate) name: String,
+    pub(crate) writes: Vec<String>,
 }
 
-/// [`AncestorMemo`]'s decided answers.
+/// One language's type heads for a pass, read once
+/// ([`AncestorSource::read_heads`]): each type, by qualified name, with an
+/// index; the simple names its declarations have; for each name a head
+/// writes as a supertype, the types whose heads write it; and, read when
+/// first needed, the types each type's written names mean.
 #[derive(Debug, Default)]
-struct Decided {
-    by_name: HashMap<String, HashMap<String, bool>>,
-    /// The answers of all names together.
-    entries: usize,
+pub(crate) struct AncestorIndex {
+    ids: HashMap<String, u32>,
+    qualified: Vec<String>,
+    names: Vec<Vec<String>>,
+    /// Each name a head writes, with the types (by index, in order, each
+    /// once) whose heads write it.
+    writers: HashMap<String, Vec<u32>>,
+    supertypes: Vec<OnceLock<Box<[u32]>>>,
 }
 
-impl Default for AncestorMemo {
-    fn default() -> Self {
-        Self::with_limit(INHERITED_MEMO_LIMIT)
-    }
-}
-
-impl AncestorMemo {
-    fn with_limit(limit: usize) -> Self {
-        Self {
-            limit,
-            direct: std::sync::RwLock::default(),
-            decided: std::sync::RwLock::default(),
-        }
-    }
-
-    /// Whether the ancestors of the type `qualified_name` include `name`,
-    /// when the pass has decided it.
-    fn decided(&self, qualified_name: &str, name: &str) -> Option<bool> {
-        self.decided
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .by_name
-            .get(name)
-            .and_then(|types| types.get(qualified_name))
-            .copied()
-    }
-
-    /// Keep for each of `types` whether its ancestors include `name`, while
-    /// there is room.
-    fn decide<'t>(&self, types: impl IntoIterator<Item = &'t str>, name: &str, includes: bool) {
-        let mut decided = self
-            .decided
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Decided { by_name, entries } = &mut *decided;
-        for qualified_name in types {
-            if *entries >= self.limit {
-                return;
-            }
-            let answers = match by_name.get_mut(name) {
-                Some(answers) => answers,
-                None => by_name.entry(name.to_string()).or_default(),
-            };
-            if !answers.contains_key(qualified_name) {
-                answers.insert(qualified_name.to_string(), includes);
-                *entries += 1;
-            }
-        }
-    }
-
-    /// The type `qualified_name`'s direct supertypes: the kept ones, or
-    /// `read`'s, kept while there is room.
-    fn direct(
-        &self,
-        qualified_name: &str,
-        read: impl FnOnce() -> DirectSupertypes,
-    ) -> Arc<DirectSupertypes> {
-        if let Some(kept) = self
-            .direct
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(qualified_name)
-        {
-            return Arc::clone(kept);
-        }
-        let read = Arc::new(read());
-        let mut direct = self
-            .direct
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(kept) = direct.get(qualified_name) {
-            return Arc::clone(kept);
-        }
-        if direct.len() < self.limit {
-            direct.insert(qualified_name.to_string(), Arc::clone(&read));
-        }
-        read
-    }
-
-    /// How many direct supertypes and decided answers the memo keeps.
-    #[cfg(test)]
-    pub(crate) fn entries(&self) -> (usize, usize) {
-        (
-            self.direct
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .len(),
-            self.decided
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .entries,
-        )
-    }
-}
-
-/// What an ancestor walk reads for one language: the pass's
-/// [`AncestorMemo`], through the context at each type it visits, and a
-/// type's direct supertypes, from the index.
-pub(crate) trait AncestorSource {
-    /// `f` of the pass's memo.
-    fn with_memo<R>(&self, f: impl FnOnce(&AncestorMemo) -> R) -> R;
-    /// The direct supertypes of the type `qualified_name`, read from the
-    /// index.
-    fn read_direct(&self, qualified_name: &str) -> DirectSupertypes;
-}
-
-/// Whether the ancestors of the type `start`, all the way up, include one
-/// written `name` (upstream #3188 `javaAncestorNames` and
-/// `csharpAncestorNames`, asked of one name): an iterative breadth-first walk
-/// that visits each type once, so a cycle stops it. A type the pass has
-/// decided for `name` ends the walk there when its ancestors include it and
-/// is not walked past when they do not. A walk reads only decided answers,
-/// never another walk's partial one, so what it finds is the index's alone:
-/// when it finds the name, every type on the path from `start` to where it
-/// did includes it; when it does not, no type it reached does.
-pub(crate) fn ancestors_include(source: &impl AncestorSource, start: &str, name: &str) -> bool {
-    if let Some(decided) = source.with_memo(|memo| memo.decided(start, name)) {
-        return decided;
-    }
-    // Each type reached, with the index of the type it was reached from.
-    let mut reached: Vec<(String, usize)> = vec![(start.to_string(), 0)];
-    let mut seen: HashSet<String> = HashSet::from([start.to_string()]);
-    let mut found = None;
-    let mut at = 0;
-    while at < reached.len() {
-        let walked = reached[at].0.clone();
-        let decided = if at == 0 {
-            None
-        } else {
-            source.with_memo(|memo| memo.decided(&walked, name))
-        };
-        match decided {
-            Some(true) => {
-                found = Some(at);
-                break;
-            }
-            Some(false) => {}
-            None => {
-                let direct =
-                    source.with_memo(|memo| memo.direct(&walked, || source.read_direct(&walked)));
-                if direct.names.iter().any(|written| written == name) {
-                    found = Some(at);
-                    break;
+impl AncestorIndex {
+    fn new(heads: Vec<TypeHead>) -> Self {
+        let mut index = Self::default();
+        for head in heads {
+            let at = match index.ids.get(&head.qualified_name) {
+                Some(&at) => at,
+                None => {
+                    let at = u32::try_from(index.qualified.len()).expect("under 2^32 types");
+                    index.ids.insert(head.qualified_name.clone(), at);
+                    index.qualified.push(head.qualified_name);
+                    index.names.push(Vec::new());
+                    at
                 }
-                for next in &direct.types {
-                    if seen.insert(next.clone()) {
-                        reached.push((next.clone(), at));
+            };
+            let names = &mut index.names[at as usize];
+            if !names.contains(&head.name) {
+                names.push(head.name);
+            }
+            for written in head.writes {
+                index.writers.entry(written).or_default().push(at);
+            }
+        }
+        for writers in index.writers.values_mut() {
+            writers.sort_unstable();
+            writers.dedup();
+        }
+        index.supertypes = (0..index.qualified.len())
+            .map(|_| OnceLock::new())
+            .collect();
+        index
+    }
+
+    /// The types the type `at`'s written names mean, by index, in order.
+    fn supertypes(&self, at: u32, source: &impl AncestorSource) -> &[u32] {
+        self.supertypes[at as usize].get_or_init(|| {
+            let mut types: Vec<u32> = source
+                .read_supertypes(&self.qualified[at as usize])
+                .iter()
+                .filter_map(|qualified| self.ids.get(qualified).copied())
+                .collect();
+            types.sort_unstable();
+            types.dedup();
+            types.into_boxed_slice()
+        })
+    }
+
+    /// The types whose ancestors include a name its `writers` write: those
+    /// writers, then breadth first each type one of whose written names
+    /// means a type already found. A subtype can only be a type whose head
+    /// writes a name the found type has, so only those are read.
+    fn including(&self, writers: &[u32], source: &impl AncestorSource) -> Includes {
+        let mut found = vec![0u64; self.qualified.len().div_ceil(64)];
+        let mark = |found: &mut [u64], at: u32| {
+            let (word, bit) = (at as usize / 64, at % 64);
+            let fresh = found[word] & (1 << bit) == 0;
+            found[word] |= 1 << bit;
+            fresh
+        };
+        let mut types: Vec<u32> = Vec::with_capacity(writers.len());
+        for &writer in writers {
+            if mark(&mut found, writer) {
+                types.push(writer);
+            }
+        }
+        let mut at = 0;
+        while at < types.len() {
+            let below = types[at];
+            at += 1;
+            for name in &self.names[below as usize] {
+                let Some(candidates) = self.writers.get(name) else {
+                    continue;
+                };
+                for &candidate in candidates {
+                    let word = found[candidate as usize / 64];
+                    if word & (1 << (candidate % 64)) == 0
+                        && self
+                            .supertypes(candidate, source)
+                            .binary_search(&below)
+                            .is_ok()
+                    {
+                        mark(&mut found, candidate);
+                        types.push(candidate);
                     }
                 }
             }
         }
-        at += 1;
+        Includes::new(types, self.qualified.len())
     }
-    source.with_memo(|memo| match found {
-        Some(mut index) => {
-            let mut path = Vec::new();
-            loop {
-                path.push(reached[index].0.as_str());
-                if index == 0 {
-                    break;
-                }
-                index = reached[index].1;
-            }
-            memo.decide(path, name, true);
+}
+
+/// The types whose ancestors include one name, by index: listed while that
+/// is smaller, else one bit per type.
+#[derive(Debug)]
+enum Includes {
+    Few(Box<[u32]>),
+    Many(Box<[u64]>),
+}
+
+impl Includes {
+    fn new(mut types: Vec<u32>, count: usize) -> Self {
+        let words = count.div_ceil(64);
+        if types.len() * 4 <= words * 8 {
+            types.sort_unstable();
+            return Self::Few(types.into_boxed_slice());
         }
-        None => memo.decide(
-            reached.iter().map(|(walked, _)| walked.as_str()),
-            name,
-            false,
-        ),
-    });
-    found.is_some()
+        let mut bits = vec![0u64; words];
+        for at in types {
+            bits[at as usize / 64] |= 1 << (at % 64);
+        }
+        Self::Many(bits.into_boxed_slice())
+    }
+
+    fn contains(&self, at: u32) -> bool {
+        match self {
+            Self::Few(types) => types.binary_search(&at).is_ok(),
+            Self::Many(bits) => bits
+                .get(at as usize / 64)
+                .is_some_and(|word| word & (1 << (at % 64)) != 0),
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Few(types) => types.len() * 4,
+            Self::Many(bits) => bits.len() * 8,
+        }
+    }
+}
+
+/// One language's ancestor memo for a pass ([`ancestors_include`]): the
+/// type heads, read once ([`AncestorIndex`]), and for each name asked, the
+/// types whose ancestors include it, found once. The answers kept take at
+/// most the memo's room in bytes; a name whose answers do not fit is not
+/// kept, and nothing kept is ever dropped. Every answer is what the index
+/// says, so a name not kept costs only finding its types again, from the
+/// types whose heads write it down, never a walk up from the asking type.
+#[derive(Debug)]
+pub(crate) struct AncestorMemo {
+    room: usize,
+    index: OnceLock<AncestorIndex>,
+    answers: [std::sync::RwLock<HashMap<String, Arc<Includes>>>; ANSWER_SHARDS],
+    used: std::sync::atomic::AtomicUsize,
+}
+
+impl Default for AncestorMemo {
+    fn default() -> Self {
+        Self::with_limit(ANCESTOR_ANSWER_ROOM)
+    }
+}
+
+/// Which types' ancestors include one name ([`AncestorMemo::including`]).
+pub(crate) struct Ancestry<'m> {
+    index: &'m AncestorIndex,
+    includes: Arc<Includes>,
+}
+
+impl Ancestry<'_> {
+    /// Whether the ancestors of the type `qualified_name` include the name.
+    pub(crate) fn of(&self, qualified_name: &str) -> bool {
+        self.index
+            .ids
+            .get(qualified_name)
+            .is_some_and(|&at| self.includes.contains(at))
+    }
+}
+
+impl AncestorMemo {
+    /// A memo whose kept answers take at most `room` bytes.
+    fn with_limit(room: usize) -> Self {
+        Self {
+            room,
+            index: OnceLock::new(),
+            answers: std::array::from_fn(|_| std::sync::RwLock::default()),
+            used: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn shard(&self, name: &str) -> &std::sync::RwLock<HashMap<String, Arc<Includes>>> {
+        let hash = name.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+        &self.answers[usize::try_from(hash % ANSWER_SHARDS as u64).unwrap_or(0)]
+    }
+
+    /// Which types' ancestors include the written `name`, all the way up;
+    /// `None` when no type head of the pass writes it, so that no type's do.
+    pub(crate) fn including(
+        &self,
+        source: &impl AncestorSource,
+        name: &str,
+    ) -> Option<Ancestry<'_>> {
+        let index = self
+            .index
+            .get_or_init(|| AncestorIndex::new(source.read_heads()));
+        let writers = index.writers.get(name)?;
+        let kept = self
+            .shard(name)
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(name)
+            .cloned();
+        let includes = match kept {
+            Some(kept) => kept,
+            None => self.keep(name, index.including(writers, source)),
+        };
+        Some(Ancestry { index, includes })
+    }
+
+    /// Keep `name`'s answers while they fit in the room left.
+    fn keep(&self, name: &str, includes: Includes) -> Arc<Includes> {
+        use std::sync::atomic::Ordering;
+        let mut kept = self
+            .shard(name)
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(known) = kept.get(name) {
+            return Arc::clone(known);
+        }
+        let includes = Arc::new(includes);
+        let cost = includes.bytes() + name.len() + ANSWER_OVERHEAD;
+        let fits = self
+            .used
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(cost).filter(|total| *total <= self.room)
+            })
+            .is_ok();
+        if fits {
+            kept.insert(name.to_string(), Arc::clone(&includes));
+        }
+        includes
+    }
+
+    /// How many types' supertypes and how many names' answers the memo
+    /// keeps.
+    #[cfg(test)]
+    pub(crate) fn entries(&self) -> (usize, usize) {
+        let read = self.index.get().map_or(0, |index| {
+            index
+                .supertypes
+                .iter()
+                .filter(|types| types.get().is_some())
+                .count()
+        });
+        let names = self
+            .answers
+            .iter()
+            .map(|shard| {
+                shard
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .len()
+            })
+            .sum();
+        (read, names)
+    }
+
+    /// The bytes the kept answers take.
+    #[cfg(test)]
+    fn used(&self) -> usize {
+        self.used.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// What the ancestor memo reads for one language.
+pub(crate) trait AncestorSource {
+    /// Every type declaration of the language, with what its head writes.
+    fn read_heads(&self) -> Vec<TypeHead>;
+    /// The qualified names of the types the names written in the heads of
+    /// the types of qualified name `qualified_name` mean.
+    fn read_supertypes(&self, qualified_name: &str) -> Vec<String>;
+}
+
+/// Whether the ancestors of the type `start`, all the way up, include one
+/// written `name` (upstream #3188 `javaAncestorNames` and
+/// `csharpAncestorNames`, asked of one name): whether `start`'s own head
+/// writes it, or a head of a type a written name of one of its ancestors
+/// means. The answer is [`AncestorMemo::including`]'s: found from the types
+/// whose heads write the name, down through their subtypes, once for every
+/// type, so a cycle stops it and the asking type's depth does not enter.
+#[cfg(test)]
+pub(crate) fn ancestors_include(
+    memo: &AncestorMemo,
+    source: &impl AncestorSource,
+    start: &str,
+    name: &str,
+) -> bool {
+    memo.including(source, name)
+        .is_some_and(|ancestry| ancestry.of(start))
 }
 
 /// [`memo_or`] for a memo keyed by a string, read without allocating.
@@ -3325,6 +3428,9 @@ pub fn match_by_exact_name(
     let java_bare = crate::java_scope::is_java_bare_call(reference);
     let java_call_scope = OnceCell::new();
     let java_type_site = crate::java_scope::JavaTypeSite::new(reference);
+    // A bare C# type name's nested candidates, judged from one site
+    // (upstream #2220).
+    let csharp_nested_site = crate::csharp_types::CsharpNestedSite::new(reference);
     // A bare Ruby call inside a class reaches its ancestry (upstream #2147),
     // a bare CFML call in a component its `extends` chain (#2148).
     let ruby_bare = crate::ruby_scope::is_ruby_bare_call(reference);
@@ -3568,7 +3674,7 @@ pub fn match_by_exact_name(
         // namesake wins (upstream #2216, #2220).
         .filter(|n| {
             !crate::csharp_types::is_csharp_bare_type_candidate(n, reference)
-                || (crate::csharp_types::is_csharp_nested_type_in_scope(n, reference, context)
+                || (csharp_nested_site.reaches(n, context)
                     && (n.file_path == reference.file_path
                         || crate::csharp_types::is_csharp_type_visible(n, reference, context)))
         })
@@ -19744,46 +19850,50 @@ mod tests {
 
 #[cfg(test)]
 mod ancestor_walk_tests {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::collections::{HashMap, HashSet};
 
-    use super::{AncestorMemo, AncestorSource, DirectSupertypes, ancestors_include};
+    use super::{ANSWER_OVERHEAD, AncestorMemo, AncestorSource, TypeHead, ancestors_include};
 
-    /// Types by name, each with the names its head writes and the types
-    /// those names mean; it counts the reads of direct supertypes.
+    /// Types by qualified name, each with its simple name, the names its
+    /// head writes and the types (by qualified name) those names mean; it
+    /// counts the reads of the heads and of each type's supertypes.
     struct Graph {
-        memo: AncestorMemo,
-        types: HashMap<String, (Vec<String>, Vec<String>)>,
-        reads: Cell<usize>,
+        types: Vec<(String, String, Vec<String>, Vec<String>)>,
+        heads: Cell<usize>,
+        reads: RefCell<HashMap<String, usize>>,
     }
 
     impl Graph {
-        fn new(limit: usize, types: &[(&str, &[&str], &[&str])]) -> Self {
+        fn new(types: &[(&str, &str, &[&str], &[&str])]) -> Self {
             Self {
-                memo: AncestorMemo::with_limit(limit),
                 types: types
                     .iter()
-                    .map(|(name, names, means)| {
+                    .map(|(qualified, name, written, means)| {
                         (
+                            (*qualified).to_string(),
                             (*name).to_string(),
-                            (
-                                names.iter().map(|n| (*n).to_string()).collect(),
-                                means.iter().map(|t| (*t).to_string()).collect(),
-                            ),
+                            written.iter().map(|n| (*n).to_string()).collect(),
+                            means.iter().map(|t| (*t).to_string()).collect(),
                         )
                     })
                     .collect(),
-                reads: Cell::new(0),
+                heads: Cell::new(0),
+                reads: RefCell::new(HashMap::new()),
             }
         }
 
-        /// The names written above `start`, by a walk with no memo.
+        fn type_of(&self, qualified: &str) -> Option<&(String, String, Vec<String>, Vec<String>)> {
+            self.types.iter().find(|(known, ..)| known == qualified)
+        }
+
+        /// The names written above `start`, by a walk up with no memo.
         fn closure(&self, start: &str) -> HashSet<String> {
             let mut names = HashSet::new();
             let mut seen = HashSet::from([start.to_string()]);
             let mut queue = vec![start.to_string()];
             while let Some(walked) = queue.pop() {
-                if let Some((written, means)) = self.types.get(&walked) {
+                if let Some((_, _, written, means)) = self.type_of(&walked) {
                     names.extend(written.iter().cloned());
                     for next in means {
                         if seen.insert(next.clone()) {
@@ -19794,53 +19904,66 @@ mod ancestor_walk_tests {
             }
             names
         }
+
+        fn reads(&self) -> usize {
+            self.reads.borrow().values().sum()
+        }
     }
 
     impl AncestorSource for Graph {
-        fn with_memo<R>(&self, f: impl FnOnce(&AncestorMemo) -> R) -> R {
-            f(&self.memo)
+        fn read_heads(&self) -> Vec<TypeHead> {
+            self.heads.set(self.heads.get() + 1);
+            self.types
+                .iter()
+                .map(|(qualified, name, written, _)| TypeHead {
+                    qualified_name: qualified.clone(),
+                    name: name.clone(),
+                    writes: written.clone(),
+                })
+                .collect()
         }
 
-        fn read_direct(&self, qualified_name: &str) -> DirectSupertypes {
-            self.reads.set(self.reads.get() + 1);
-            let mut direct = DirectSupertypes::default();
-            if let Some((written, means)) = self.types.get(qualified_name) {
-                for name in written {
-                    direct.add_name(name);
-                }
-                for means in means {
-                    direct.add_type(means);
-                }
-            }
-            direct
+        fn read_supertypes(&self, qualified_name: &str) -> Vec<String> {
+            *self
+                .reads
+                .borrow_mut()
+                .entry(qualified_name.to_string())
+                .or_default() += 1;
+            self.type_of(qualified_name)
+                .map(|(_, _, _, means)| means.clone())
+                .unwrap_or_default()
         }
     }
 
     /// A cycle, a type deriving from itself, a diamond, a written name no
-    /// type has, one name meaning two types.
-    const SHAPES: &[(&str, &[&str], &[&str])] = &[
-        ("A", &["B"], &["B"]),
-        ("B", &["A", "X"], &["A"]),
-        ("S", &["S"], &["S"]),
-        ("D", &["E", "F"], &["E", "F"]),
-        ("E", &["G"], &["G"]),
-        ("F", &["G"], &["G"]),
-        ("G", &[], &[]),
-        ("H", &["Missing"], &[]),
-        ("C", &["N"], &["N1", "N2"]),
-        ("N1", &["P"], &["P"]),
-        ("N2", &["Q"], &[]),
-        ("P", &[], &[]),
+    /// type has, one name meaning two types (`a.N`, `b.N`), and the same name
+    /// meaning only one of them from another head (`W`).
+    const SHAPES: &[(&str, &str, &[&str], &[&str])] = &[
+        ("A", "A", &["B"], &["B"]),
+        ("B", "B", &["A", "X"], &["A"]),
+        ("S", "S", &["S"], &["S"]),
+        ("D", "D", &["E", "F"], &["E", "F"]),
+        ("E", "E", &["G"], &["G"]),
+        ("F", "F", &["G"], &["G"]),
+        ("G", "G", &[], &[]),
+        ("H", "H", &["Missing"], &[]),
+        ("C", "C", &["N"], &["a.N", "b.N"]),
+        ("a.N", "N", &["P"], &["P"]),
+        ("b.N", "N", &["Q"], &[]),
+        ("W", "W", &["N"], &["a.N"]),
+        ("P", "P", &[], &[]),
     ];
 
     /// Whatever the memo's room and whichever order the questions come in,
-    /// each answer is the one a walk with no memo gives.
+    /// each answer is the one a walk up with no memo gives, and the answers
+    /// kept stay within the room.
     #[test]
     fn every_answer_is_the_index_s_in_any_order_and_any_room() {
-        let starts: Vec<&str> = SHAPES.iter().map(|(name, _, _)| *name).collect();
+        let mut starts: Vec<&str> = SHAPES.iter().map(|(qualified, ..)| *qualified).collect();
+        starts.push("Unknown");
         let mut names: Vec<&str> = SHAPES
             .iter()
-            .flat_map(|(name, written, _)| std::iter::once(*name).chain(written.iter().copied()))
+            .flat_map(|(_, name, written, _)| std::iter::once(*name).chain(written.iter().copied()))
             .collect();
         names.push("Nowhere");
         names.sort_unstable();
@@ -19849,91 +19972,114 @@ mod ancestor_walk_tests {
             .iter()
             .flat_map(|start| names.iter().map(move |name| (*start, *name)))
             .collect();
-        for limit in [0, 1, 3, 1000] {
+        for room in [0, 1, 100, 1 << 20] {
             for reversed in [false, true] {
-                let graph = Graph::new(limit, SHAPES);
+                let graph = Graph::new(SHAPES);
+                let memo = AncestorMemo::with_limit(room);
                 if reversed {
                     questions.reverse();
                 }
                 for (start, name) in &questions {
                     assert_eq!(
-                        ancestors_include(&graph, start, name),
+                        ancestors_include(&memo, &graph, start, name),
                         graph.closure(start).contains(*name),
-                        "{start} / {name}, room {limit}"
+                        "{start} / {name}, room {room}"
                     );
                 }
-                let (direct, decided) = graph.memo.entries();
-                assert!(direct <= limit && decided <= limit, "room {limit}");
+                assert!(
+                    memo.used() <= room,
+                    "room {room}: {} bytes kept",
+                    memo.used()
+                );
+                assert_eq!(graph.heads.get(), 1, "room {room}: the heads read once");
             }
         }
     }
 
-    /// A full memo keeps what it holds and stores nothing new; it is never
-    /// emptied.
+    /// A full memo keeps what it holds and stores no new name; it is never
+    /// emptied, and a name it does not keep is still answered right.
     #[test]
     fn a_full_memo_keeps_what_it_holds() {
-        let memo = AncestorMemo::with_limit(2);
-        memo.decide(["A", "B", "C"], "X", true);
-        assert_eq!(memo.decided("A", "X"), Some(true));
-        assert_eq!(memo.decided("B", "X"), Some(true));
-        assert_eq!(memo.decided("C", "X"), None);
-        memo.decide(["A"], "Y", false);
-        assert_eq!(memo.decided("A", "Y"), None);
-        for name in ["A", "B", "C"] {
-            memo.direct(name, || {
-                let mut direct = DirectSupertypes::default();
-                direct.add_name(name);
-                direct
-            });
-        }
-        assert_eq!(memo.entries(), (2, 2));
-        let kept = memo.direct("A", DirectSupertypes::default);
-        assert_eq!(kept.names, ["A"]);
-        let unkept = memo.direct("C", DirectSupertypes::default);
-        assert!(unkept.names.is_empty());
+        let graph = Graph::new(SHAPES);
+        // `G`'s answers, `D`, `E` and `F` of the 13 types, take one 64-bit
+        // word; the memo has room for them alone.
+        let room = 8 + "G".len() + ANSWER_OVERHEAD;
+        let memo = AncestorMemo::with_limit(room);
+        assert!(ancestors_include(&memo, &graph, "D", "G"));
+        assert_eq!(memo.entries().1, 1);
+        assert!(ancestors_include(&memo, &graph, "C", "N"));
+        assert!(ancestors_include(&memo, &graph, "W", "N"));
+        assert!(!ancestors_include(&memo, &graph, "P", "N"));
+        assert_eq!(memo.entries().1, 1, "N's answers do not fit");
+        let reads = graph.reads();
+        assert!(ancestors_include(&memo, &graph, "E", "G"));
+        assert!(!ancestors_include(&memo, &graph, "G", "G"));
+        assert_eq!(graph.reads(), reads, "no type's supertypes read again");
+        assert_eq!(memo.entries().1, 1);
+        assert_eq!(memo.used(), room);
     }
 
-    /// A chain asked from the bottom about many names reads each type once,
-    /// and a name asked again of any type on it is not walked again.
+    /// A chain asked from the bottom about many names reads the heads once
+    /// and each type's supertypes at most once, and a name asked again of
+    /// any type on it is not found again.
     #[test]
     fn each_type_is_read_once_for_every_name() {
         const DEPTH: usize = 50;
-        let names: Vec<(String, Vec<String>)> = (0..DEPTH)
+        let levels: Vec<(String, Vec<String>)> = (0..DEPTH)
             .map(|level| (format!("L{level}"), vec![format!("L{}", level + 1)]))
             .collect();
-        let shapes: Vec<(&str, &[String], &[String])> = names
+        let shapes: Vec<(&str, &str, &[String], &[String])> = levels
             .iter()
-            .map(|(name, above)| (name.as_str(), above.as_slice(), above.as_slice()))
+            .map(|(name, above)| {
+                (
+                    name.as_str(),
+                    name.as_str(),
+                    above.as_slice(),
+                    above.as_slice(),
+                )
+            })
             .collect();
+        let top = format!("L{DEPTH}");
+        let mut types: Vec<(String, String, Vec<String>, Vec<String>)> = shapes
+            .iter()
+            .map(|(qualified, name, written, means)| {
+                (
+                    (*qualified).to_string(),
+                    (*name).to_string(),
+                    written.to_vec(),
+                    means.to_vec(),
+                )
+            })
+            .collect();
+        types.push((top.clone(), top.clone(), Vec::new(), Vec::new()));
         let graph = Graph {
-            memo: AncestorMemo::default(),
-            types: shapes
-                .iter()
-                .map(|(name, written, means)| {
-                    ((*name).to_string(), (written.to_vec(), means.to_vec()))
-                })
-                .collect(),
-            reads: Cell::new(0),
+            types,
+            heads: Cell::new(0),
+            reads: RefCell::new(HashMap::new()),
         };
+        let memo = AncestorMemo::default();
         for level in 0..DEPTH {
-            assert!(ancestors_include(
-                &graph,
-                &format!("L{level}"),
-                &format!("L{DEPTH}")
-            ));
+            assert!(ancestors_include(&memo, &graph, &format!("L{level}"), &top));
             assert!(!ancestors_include(
+                &memo,
                 &graph,
                 &format!("L{level}"),
                 &format!("Z{level}")
             ));
         }
-        assert_eq!(graph.reads.get(), DEPTH + 1, "each type read once");
-        let (_, decided) = graph.memo.entries();
-        let reads = graph.reads.get();
-        assert!(ancestors_include(&graph, "L7", &format!("L{DEPTH}")));
-        assert!(!ancestors_include(&graph, "L7", "Z0"));
-        assert_eq!(graph.reads.get(), reads);
-        assert_eq!(graph.memo.entries().1, decided);
+        assert_eq!(graph.heads.get(), 1, "the heads read once");
+        assert!(
+            graph.reads.borrow().values().all(|reads| *reads == 1),
+            "each type read once: {:?}",
+            graph.reads.borrow()
+        );
+        assert!(graph.reads() <= DEPTH + 1);
+        let (_, kept) = memo.entries();
+        let reads = graph.reads();
+        assert!(ancestors_include(&memo, &graph, "L7", &top));
+        assert!(!ancestors_include(&memo, &graph, "L7", "Z0"));
+        assert_eq!(graph.reads(), reads);
+        assert_eq!(memo.entries().1, kept);
     }
 }
 

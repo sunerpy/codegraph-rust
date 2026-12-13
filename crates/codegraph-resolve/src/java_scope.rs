@@ -6,15 +6,15 @@
 //! Supertypes are read from the declarations' heads, as upstream reads them:
 //! a first resolution pass has no `extends` edges yet.
 
-use std::cell::OnceCell;
-use std::collections::{HashSet, VecDeque};
+use std::cell::{OnceCell, RefCell};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, OnceLock};
 
 use codegraph_core::types::{EdgeKind, Language, Node, NodeKind};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::name_matcher::{AncestorMemo, AncestorSource, DirectSupertypes, ancestors_include};
+use crate::name_matcher::{AncestorSource, NameMatcherTables, TypeHead};
 use crate::source_facts::SourceFacts;
 use crate::strip_comments::{CommentLang, strip_comments_for_regex};
 use crate::types::{RefView, ResolutionContext};
@@ -671,56 +671,74 @@ fn supertype_declarations(
     if in_reach.is_empty() { all } else { in_reach }
 }
 
-/// The direct supertypes of the Java types of qualified name
-/// `qualified_name`: the names each declaration's head writes (upstream
-/// #2236 `javaAncestorNames`' reader) and, for each, the types its declaring
+/// The types the names written in the heads of the Java types of qualified
+/// name `qualified_name` mean: for each name each declaration's head writes
+/// (upstream #2236 `javaAncestorNames`' reader), the types its declaring
 /// head's file has in reach ([`supertype_declarations`]).
-fn java_direct_supertypes(
-    qualified_name: &str,
-    context: &dyn ResolutionContext,
-) -> DirectSupertypes {
-    let mut direct = DirectSupertypes::default();
+fn java_supertypes(qualified_name: &str, context: &dyn ResolutionContext) -> Vec<String> {
+    let mut types = Vec::new();
     for declaration in context.get_nodes_by_qualified_name_shared(qualified_name) {
         if declaration.language != Language::Java || !is_java_type_kind(declaration.kind) {
             continue;
         }
         for base in head_of(&declaration, context).ancestors.iter() {
-            direct.add_name(base);
             for supertype in supertype_declarations(base, &declaration, context) {
-                direct.add_type(&supertype.qualified_name);
+                types.push(supertype.qualified_name.clone());
             }
         }
     }
-    direct
+    types
 }
 
-/// What the Java ancestor walk reads: the name matcher's memo for the pass
-/// and [`java_direct_supertypes`].
+/// What the Java ancestor memo reads: every Java type declaration's head
+/// ([`head_of`]) and [`java_supertypes`].
 struct JavaAncestors<'c>(&'c dyn ResolutionContext);
 
 impl AncestorSource for JavaAncestors<'_> {
-    fn with_memo<R>(&self, f: impl FnOnce(&AncestorMemo) -> R) -> R {
-        let tables = self.0.name_matcher_tables();
-        f(tables.java_ancestors())
+    fn read_heads(&self) -> Vec<TypeHead> {
+        let mut heads = Vec::new();
+        for kind in NodeKind::ALL
+            .iter()
+            .copied()
+            .filter(|kind| is_java_type_kind(*kind))
+        {
+            for declaration in self
+                .0
+                .get_nodes_by_kind_in_languages_shared(kind, &[Language::Java])
+            {
+                heads.push(TypeHead {
+                    qualified_name: declaration.qualified_name.clone(),
+                    name: declaration.name.clone(),
+                    writes: head_of(&declaration, self.0).ancestors.clone(),
+                });
+            }
+        }
+        heads
     }
 
-    fn read_direct(&self, qualified_name: &str) -> DirectSupertypes {
-        java_direct_supertypes(qualified_name, self.0)
+    fn read_supertypes(&self, qualified_name: &str) -> Vec<String> {
+        java_supertypes(qualified_name, self.0)
     }
 }
 
 /// Whether the Java types of qualified name `qualified_name` extend or
 /// implement one written `name`, all the way up (upstream #3188
 /// `javaAncestorNames`), each supertype name meaning the types its declaring
-/// head's file has in reach ([`supertype_declarations`]). The walk and its
-/// memos are [`ancestors_include`]'s: each type's supertypes are read once a
-/// pass and each type's answer for a name decided once.
+/// head's file has in reach ([`supertype_declarations`]). The answer and its
+/// memo are [`ancestors_include`]'s, in the name matcher's tables.
+#[cfg(test)]
 fn java_ancestors_include(
     qualified_name: &str,
     name: &str,
     context: &dyn ResolutionContext,
 ) -> bool {
-    ancestors_include(&JavaAncestors(context), qualified_name, name)
+    let tables = context.name_matcher_tables();
+    crate::name_matcher::ancestors_include(
+        tables.java_ancestors(),
+        &JavaAncestors(context),
+        qualified_name,
+        name,
+    )
 }
 
 /// How the reference's own line writes its name.
@@ -747,6 +765,11 @@ pub(crate) struct JavaTypeSite<'r> {
     written: OnceCell<Written>,
     /// `(qualified name, name)` of each Java type around the reference.
     enclosing: OnceCell<Vec<(String, String)>>,
+    /// The pass's name matcher tables, read once for the site.
+    tables: OnceCell<Arc<NameMatcherTables>>,
+    /// Whether a type around the reference derives from a name, by each
+    /// name asked so far ([`Self::derives_from`]).
+    derives: RefCell<HashMap<String, bool>>,
 }
 
 impl<'r> JavaTypeSite<'r> {
@@ -759,6 +782,8 @@ impl<'r> JavaTypeSite<'r> {
             line: OnceCell::new(),
             written: OnceCell::new(),
             enclosing: OnceCell::new(),
+            tables: OnceCell::new(),
+            derives: RefCell::new(HashMap::new()),
         }
     }
 
@@ -998,24 +1023,37 @@ impl<'r> JavaTypeSite<'r> {
     }
 
     /// Whether a type around the reference extends or implements one
-    /// written `name`, all the way up ([`java_ancestors_include`]). An
-    /// anonymous class (`new NodeFilter() { … }`, named
-    /// `<NodeFilter$anon@N>`) derives from what it instantiates.
+    /// written `name`, all the way up ([`ancestors_include`]), asked once a
+    /// site for each name. An anonymous class (`new NodeFilter() { … }`,
+    /// named `<NodeFilter$anon@N>`) derives from what it instantiates.
     fn derives_from(&self, name: &str, context: &dyn ResolutionContext) -> bool {
-        self.enclosing(context).iter().any(|(qualified, simple)| {
+        if let Some(&known) = self.derives.borrow().get(name) {
+            return known;
+        }
+        let tables = self.tables.get_or_init(|| context.name_matcher_tables());
+        let ancestry = tables
+            .java_ancestors()
+            .including(&JavaAncestors(context), name);
+        let derives = self.enclosing(context).iter().any(|(qualified, simple)| {
             let Some(instantiated) = anonymous_supertype(simple, qualified) else {
-                return java_ancestors_include(qualified, name, context);
+                return ancestry
+                    .as_ref()
+                    .is_some_and(|ancestry| ancestry.of(qualified));
             };
             instantiated == name
-                || context
-                    .get_nodes_by_name_shared(instantiated)
-                    .iter()
-                    .any(|declaration| {
-                        declaration.language == Language::Java
-                            && is_java_type_kind(declaration.kind)
-                            && java_ancestors_include(&declaration.qualified_name, name, context)
-                    })
-        })
+                || ancestry.as_ref().is_some_and(|ancestry| {
+                    context
+                        .get_nodes_by_name_shared(instantiated)
+                        .iter()
+                        .any(|declaration| {
+                            declaration.language == Language::Java
+                                && is_java_type_kind(declaration.kind)
+                                && ancestry.of(&declaration.qualified_name)
+                        })
+                })
+        });
+        self.derives.borrow_mut().insert(name.to_string(), derives);
+        derives
     }
 }
 
