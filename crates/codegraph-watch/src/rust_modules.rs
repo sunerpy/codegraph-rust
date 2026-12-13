@@ -422,14 +422,16 @@ impl Roots {
         }
     }
 
-    /// The other directory a target root named neither `lib.rs` nor
-    /// `main.rs` places its modules in: that of its name (`src/bin/cli` for
-    /// `src/bin/cli.rs`), as the module another root's `mod cli;` (or a
-    /// library's file) makes of it, which the resolver reads apart from the
-    /// root; none for any other file.
+    /// The other directory a target root not named `mod.rs` places its
+    /// modules in: that of its name (`src/bin/cli` for `src/bin/cli.rs`,
+    /// `tests/lib` for `tests/lib.rs`, `src/main` for `src/main.rs`), as the
+    /// module another root's `mod cli;` (`mod lib;` in `tests/it.rs`) or a
+    /// library's file (`crate::main`) makes of it, which the resolver reads
+    /// apart from the root; none for a root named `mod.rs`, whose directory
+    /// is that of its name, nor for any other file.
     fn alt_dir(&self, path: &str) -> Option<String> {
         let base = path.rsplit('/').next().unwrap_or(path);
-        (self.all.contains(path) && !matches!(base, "lib.rs" | "main.rs" | "mod.rs"))
+        (self.all.contains(path) && base != "mod.rs")
             .then(|| path.strip_suffix(".rs").unwrap_or(path).to_string())
     }
 
@@ -2403,17 +2405,15 @@ fn seeds(
     // it pass on, and those files re-resolve whole. Such a root's modules
     // live in its own directory (`src/bin/helper.rs` for `mod helper;` in
     // `src/bin/other.rs`), and in that of its name as the module another
-    // root's `mod other;` makes of it. That holds for a root named lib.rs
-    // or main.rs too (`tests/lib/` for the test root `tests/lib.rs` that
+    // root's `mod other;` makes of it (`alt_dir`), a root named lib.rs or
+    // main.rs too (`tests/lib/` for the test root `tests/lib.rs` that
     // `tests/it.rs` declares as `mod lib;`, `src/main/` for `src/main.rs`
-    // read by the library as its module `main`), though `alt_dir` gives
-    // such a root no second directory; a root named mod.rs has none.
+    // read by the library as its module `main`); a root named mod.rs has
+    // none.
     if old.mods != new.mods && rows.graph(project_root).is_other_root(path) {
         let root_dir = path.rsplit_once('/').map_or("", |(dir, _)| dir).to_string();
-        let name_dir = (!path.ends_with("/mod.rs") && path != "mod.rs")
-            .then(|| path.strip_suffix(".rs").unwrap_or(path).to_string());
         let mut dirs: Vec<String> = Vec::new();
-        for dir in std::iter::once(root_dir).chain(name_dir) {
+        for dir in std::iter::once(root_dir).chain(rows.roots.alt_dir(path)) {
             dirs.push(dir.clone());
             dirs.extend(old.blocks.union(&new.blocks).map(|block| join(&dir, block)));
         }
@@ -3058,11 +3058,11 @@ mod tests {
         let roots = roots_of(&["src/lib.rs"]);
         assert_eq!(
             Target::file("src/lib.rs".to_string()).tree_dirs(&roots),
-            ["src"]
+            ["src", "src/lib"]
         );
         assert_eq!(
             module_block_dirs("src/lib.rs", "tests", &roots),
-            ["src/tests"]
+            ["src/tests", "src/lib/tests"]
         );
         assert_eq!(
             Target::file("src/util/mod.rs".to_string()).tree_dirs(&roots),
