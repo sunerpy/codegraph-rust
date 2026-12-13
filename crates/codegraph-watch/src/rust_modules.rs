@@ -105,6 +105,11 @@
 //!   module of its name in the project (a file, `lib.rs` or `main.rs` for
 //!   `lib` or `main`, an inline module, a module a `use` renames to the
 //!   name), no glob brings in a namesake, and none of these is read;
+//! - a module that came or went (an inline module, a `pub` declaration, a
+//!   `mod` line, a Rust file) in a module whose `use` binds its name: a
+//!   path finds the declared module ahead of the import (`use
+//!   crate::a::x;` beside `mod x {}`), so what the `use` binds, as for a
+//!   `use` that came or went;
 //! - a `mod` line that came or went in the root of a binary, a test, an
 //!   example, a bench or a build script (`src/main.rs` too, and one named
 //!   `lib.rs` or `mod.rs`: `tests/lib.rs`, `[[test]] path =
