@@ -12791,3 +12791,111 @@ pub fn rust_glob_of_a_module_file_named_main_rs_beside_another_glob_converges_as
         .no_edge_before("function go_c", "calls", "function v @src/d/main.rs")
         .edge_after("function go_c", "calls", "function v @src/d/main.rs")
 }
+
+/// `src/o.rs` gains `pub use crate::util::lib::x::*;`, through the module
+/// file `src/util/lib.rs` (no target's root), which brings in x's `pub mod
+/// y;`; `src/p.rs` globs `src/o.rs` and `src/k.rs`, whose inline `y` holds
+/// the `v` it calls by `y::v()`, so the two globs bring in two modules `y`
+/// and the path is left unresolved.
+pub fn rust_glob_through_a_module_file_named_lib_rs_beside_a_namesake_glob_converges_as_the_glob_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/k.rs", "pub mod y {\n    pub fn v() {}\n}\n")
+        .file(
+            "src/lib.rs",
+            "pub mod util;\npub mod k;\npub mod o;\npub mod p;\n",
+        )
+        .file("src/o.rs", "pub fn of() {}\n")
+        .file(
+            "src/p.rs",
+            "use crate::o::*;\nuse crate::k::*;\n\npub fn go() {\n    y::v();\n}\n",
+        )
+        .file("src/util.rs", "pub mod lib;\n")
+        .file("src/util/lib.rs", "pub mod x;\n")
+        .file("src/util/lib/x.rs", "pub mod y;\n")
+        .file("src/util/lib/x/y.rs", "pub fn w() {}\n")
+        .write(
+            "src/o.rs",
+            "pub use crate::util::lib::x::*;\npub fn of() {}\n",
+        )
+        .edge_before("function go", "calls", "function v @src/k.rs")
+        .no_edge_after("function go", "calls", "function v @src/k.rs")
+}
+
+/// And as it goes.
+pub fn rust_glob_through_a_module_file_named_lib_rs_beside_a_namesake_glob_converges_as_the_glob_goes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/k.rs", "pub mod y {\n    pub fn v() {}\n}\n")
+        .file(
+            "src/lib.rs",
+            "pub mod util;\npub mod k;\npub mod o;\npub mod p;\n",
+        )
+        .file(
+            "src/o.rs",
+            "pub use crate::util::lib::x::*;\npub fn of() {}\n",
+        )
+        .file(
+            "src/p.rs",
+            "use crate::o::*;\nuse crate::k::*;\n\npub fn go() {\n    y::v();\n}\n",
+        )
+        .file("src/util.rs", "pub mod lib;\n")
+        .file("src/util/lib.rs", "pub mod x;\n")
+        .file("src/util/lib/x.rs", "pub mod y;\n")
+        .file("src/util/lib/x/y.rs", "pub fn w() {}\n")
+        .write("src/o.rs", "pub fn of() {}\n")
+        .no_edge_before("function go", "calls", "function v @src/k.rs")
+        .edge_after("function go", "calls", "function v @src/k.rs")
+}
+
+/// `src/o.rs` gains `pub use crate::main::x::*;`, through the binary root
+/// `src/main.rs` that the library declares as `pub mod main;`, which brings
+/// in x's `pub mod y;` (`src/main/x/y.rs`); `src/p.rs` globs `src/o.rs` and
+/// `src/k.rs`, whose inline `y` holds the `v` it calls by `y::v()`, so the
+/// two globs bring in two modules `y` and the path is left unresolved.
+pub fn rust_glob_through_the_binary_root_the_library_reads_beside_a_namesake_glob_converges_as_the_glob_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/k.rs", "pub mod y {\n    pub fn v() {}\n}\n")
+        .file(
+            "src/lib.rs",
+            "pub mod main;\npub mod k;\npub mod o;\npub mod p;\n",
+        )
+        .file("src/main.rs", "pub mod x;\nfn main() {}\n")
+        .file("src/main/x.rs", "pub mod y;\n")
+        .file("src/main/x/y.rs", "pub fn w() {}\n")
+        .file("src/o.rs", "pub fn of() {}\n")
+        .file(
+            "src/p.rs",
+            "use crate::o::*;\nuse crate::k::*;\n\npub fn go() {\n    y::v();\n}\n",
+        )
+        .write("src/o.rs", "pub use crate::main::x::*;\npub fn of() {}\n")
+        .edge_before("function go", "calls", "function v @src/k.rs")
+        .no_edge_after("function go", "calls", "function v @src/k.rs")
+}
+
+/// And as it goes.
+pub fn rust_glob_through_the_binary_root_the_library_reads_beside_a_namesake_glob_converges_as_the_glob_goes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/k.rs", "pub mod y {\n    pub fn v() {}\n}\n")
+        .file(
+            "src/lib.rs",
+            "pub mod main;\npub mod k;\npub mod o;\npub mod p;\n",
+        )
+        .file("src/main.rs", "pub mod x;\nfn main() {}\n")
+        .file("src/main/x.rs", "pub mod y;\n")
+        .file("src/main/x/y.rs", "pub fn w() {}\n")
+        .file("src/o.rs", "pub use crate::main::x::*;\npub fn of() {}\n")
+        .file(
+            "src/p.rs",
+            "use crate::o::*;\nuse crate::k::*;\n\npub fn go() {\n    y::v();\n}\n",
+        )
+        .write("src/o.rs", "pub fn of() {}\n")
+        .no_edge_before("function go", "calls", "function v @src/k.rs")
+        .edge_after("function go", "calls", "function v @src/k.rs")
+}
