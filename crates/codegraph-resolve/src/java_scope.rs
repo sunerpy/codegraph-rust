@@ -1184,6 +1184,75 @@ mod tests {
         assert_eq!(qualifier_before(line, "B", 8), None);
     }
 
+    /// Index `text` as the one Java file `path` of a fresh project.
+    fn indexed_java(
+        tag: &str,
+        path: &str,
+        text: &str,
+    ) -> (std::path::PathBuf, codegraph_store::Store) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "cg-java-scope-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let file = root.join(path);
+        std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&file, text).expect("write");
+        let mut store = codegraph_store::Store::open(&root.join("index.db")).expect("open store");
+        let result = codegraph_extract::extract_file(&root, path).expect("extract");
+        store
+            .upsert_file(&codegraph_core::types::FileRecord {
+                path: path.to_string(),
+                content_hash: "fixture".to_string(),
+                language: Language::Java,
+                size: 0,
+                modified_at: 0,
+                indexed_at: 0,
+                node_count: result.nodes.len() as i64,
+                errors: result.errors,
+                generated: false,
+            })
+            .expect("upsert file");
+        store.upsert_nodes(&result.nodes).expect("upsert nodes");
+        (root, store)
+    }
+
+    /// The ancestor walk goes to the top, so each type of a deep chain has
+    /// every type above it as an ancestor; the finished answers the pass
+    /// keeps still hold no more than the memo's name budget (four names per
+    /// entry of the pass memos' entry limit), so the memory they take does
+    /// not grow with the square of the chain's depth.
+    #[test]
+    fn a_deep_chain_keeps_the_ancestor_memo_within_its_name_budget() {
+        const DEPTH: usize = 1000;
+        const BUDGET: usize = 4 * 65_536;
+        let mut text = String::from("package o;\n\n");
+        for level in 0..DEPTH {
+            text.push_str(&format!("class L{level} extends L{} {{}}\n", level + 1));
+        }
+        text.push_str(&format!("class L{DEPTH} {{}}\n"));
+        let (root, store) = indexed_java("deep-chain", "src/o/All.java", &text);
+        let context = crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+        for level in (0..=DEPTH).rev() {
+            let names = ancestor_names(&format!("o::L{level}"), &context);
+            assert_eq!(names.len(), DEPTH - level, "ancestors of L{level}");
+            assert!(level == DEPTH || names.contains(&format!("L{DEPTH}")));
+        }
+        let tables = context.name_matcher_tables();
+        let kept: usize = (0..=DEPTH)
+            .filter_map(|level| tables.finished_java_ancestors(&format!("o::L{level}")))
+            .map(|names| names.len())
+            .sum();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            kept <= BUDGET,
+            "the ancestor memo keeps {kept} names, over its budget of {BUDGET}"
+        );
+    }
+
     #[test]
     fn identifiers_are_ascii_with_dollar() {
         assert!(is_java_identifier("$x_1"));
