@@ -204,7 +204,8 @@ pub(crate) fn infer_member_receiver_type(
     }
     let mut class: Option<Arc<Node>> = None;
     let mut function: Option<Arc<Node>> = None;
-    for node in context.get_nodes_in_file_shared(&reference.file_path) {
+    let in_file = context.get_nodes_in_file_shared(&reference.file_path);
+    for node in in_file.iter().cloned() {
         if node.language != reference.language
             || node.start_line > reference.line
             || node.end_line < reference.line
@@ -227,7 +228,33 @@ pub(crate) fn infer_member_receiver_type(
         }
     }
     let class = class?;
-    let found = member_type_through_hierarchy(&class, name, context)?;
+    let mut found = member_type_through_hierarchy(&class, name, context);
+    // A Kotlin object expression's code sees the class it is written in
+    // (upstream #3051): okhttp's `server.url(…)` in an `object : Callback`'s
+    // `onResponse` is the test class's `MockWebServer`. Its `this` is the
+    // object.
+    let mut inner = class;
+    while found.is_none()
+        && reference.language == Language::Kotlin
+        && receiver == name
+        && crate::jvm_supertypes::is_anonymous_class(&inner)
+    {
+        let Some(outer) = in_file
+            .iter()
+            .filter(|node| {
+                is_member_class_kind(node.kind)
+                    && node.start_line < inner.start_line
+                    && node.end_line >= reference.line
+            })
+            .max_by(|a, b| (a.start_line, &b.id).cmp(&(b.start_line, &a.id)))
+            .cloned()
+        else {
+            break;
+        };
+        found = member_type_through_hierarchy(&outer, name, context);
+        inner = outer;
+    }
+    let found = found?;
     // A lambda parameter, `var` local, `out` variable or `foreach` binding in
     // the calling function shadows the member.
     if function

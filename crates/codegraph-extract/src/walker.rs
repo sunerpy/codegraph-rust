@@ -5753,6 +5753,11 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
     /// an `init` block) and a destructuring declaration mint no node, but
     /// their initializers are still code: the enclosing scope's.
     fn visit_kotlin_node(&mut self, node: SyntaxNode<'tree>) -> bool {
+        // `object : Api.Listener { … }`: an anonymous class, as Java's `new
+        // Api.Listener() { … }` is (upstream #3051).
+        if node.kind() == "object_literal" {
+            return self.extract_kotlin_object_literal(node, false);
+        }
         if node.kind() != "property_declaration" {
             return false;
         }
@@ -7857,6 +7862,16 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
     fn visit_body_node_inner(&mut self, node: SyntaxNode<'tree>) {
         let node_type = node.kind();
         self.maybe_capture_fn_refs(node, node_type);
+        // A Kotlin object expression in a body or an initializer, `object :
+        // Listener { … }`: an anonymous class with its own members, as
+        // Java's `new Listener() { … }` (upstream #3051). Its header
+        // (constructor arguments, a delegate) is still this body's code.
+        if node_type == "object_literal"
+            && self.spec.language() == Language::Kotlin
+            && self.extract_kotlin_object_literal(node, true)
+        {
+            return;
+        }
         // A named object literal in a body, an IIFE's `const App = {…}` or a
         // handler map in a function, owns its function members as one at
         // module scope does, and so does `window.App = {…}` written in here
@@ -8199,20 +8214,115 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
     /// its first segment is written at; the type's own text when it has no
     /// segment.
     fn kotlin_user_type_path(&self, user_type: SyntaxNode<'tree>) -> (String, SyntaxNode<'tree>) {
+        self.kotlin_user_type_segments(user_type)
+            .unwrap_or_else(|| (node_text(user_type, self.source), user_type))
+    }
+
+    /// [`Self::kotlin_user_type_path`], `None` for a type with no segment.
+    fn kotlin_user_type_segments(
+        &self,
+        user_type: SyntaxNode<'tree>,
+    ) -> Option<(String, SyntaxNode<'tree>)> {
         let segments: Vec<SyntaxNode<'tree>> = user_type
             .named_children(&mut user_type.walk())
             .filter(|c| matches!(c.kind(), "type_identifier" | "identifier"))
             .collect();
-        match segments.first() {
-            Some(first) => (
-                segments
-                    .iter()
-                    .map(|segment| node_text(*segment, self.source))
-                    .collect::<Vec<_>>()
-                    .join("."),
-                *first,
-            ),
-            None => (node_text(user_type, self.source), user_type),
+        let first = *segments.first()?;
+        let path = segments
+            .iter()
+            .map(|segment| node_text(*segment, self.source))
+            .collect::<Vec<_>>()
+            .join(".");
+        Some((path, first))
+    }
+
+    /// A Kotlin object expression, `object : Api.Listener { … }` or `object :
+    /// Base(x), Runnable { … }` (upstream #3051
+    /// `extractKotlinObjectLiteral`): an anonymous class, as Java's `new T()
+    /// { … }` is. The class, `<Listener$anon@line>`, extends each supertype
+    /// as written (the dotted path, type arguments left out), the code
+    /// around it instantiates the class it builds, else its first supertype,
+    /// also as written, and its body's declarations are its members. The
+    /// header (a constructor's arguments, a `by` delegate) runs in the
+    /// enclosing scope: walked as a body when `in_body`, else by the
+    /// declaration walk. False, with nothing done, for one without a body.
+    fn extract_kotlin_object_literal(&mut self, node: SyntaxNode<'tree>, in_body: bool) -> bool {
+        let Some(body) = node
+            .named_children(&mut node.walk())
+            .find(|child| child.kind() == "class_body")
+        else {
+            return false;
+        };
+        // kotlin-ng groups the specifiers under `delegation_specifiers`.
+        let mut specs: Vec<SyntaxNode<'tree>> = Vec::new();
+        for child in node.named_children(&mut node.walk()) {
+            match child.kind() {
+                "delegation_specifier" => specs.push(child),
+                "delegation_specifiers" => specs.extend(
+                    child
+                        .named_children(&mut child.walk())
+                        .filter(|spec| spec.kind() == "delegation_specifier"),
+                ),
+                _ => {}
+            }
+        }
+        // (path as written, where its first segment is, whether built)
+        let mut supertypes: Vec<(String, SyntaxNode<'tree>, bool)> = Vec::new();
+        for spec in &specs {
+            let holder = spec.named_children(&mut spec.walk()).find(|child| {
+                matches!(
+                    child.kind(),
+                    "constructor_invocation" | "explicit_delegation"
+                )
+            });
+            let owner = holder.unwrap_or(*spec);
+            let user_type = owner
+                .named_children(&mut owner.walk())
+                .find(|child| child.kind() == "user_type");
+            if let Some((path, at)) = user_type.and_then(|ut| self.kotlin_user_type_segments(ut)) {
+                let built = holder.is_some_and(|h| h.kind() == "constructor_invocation");
+                supertypes.push((path, at, built));
+            }
+        }
+        for spec in &specs {
+            self.walk_kotlin_object_header(*spec, in_body);
+        }
+        let primary = supertypes
+            .iter()
+            .find(|(_, _, built)| *built)
+            .or_else(|| supertypes.first());
+        let short_name = primary.map_or("Object", |(path, _, _)| {
+            path.rsplit('.').next().unwrap_or(path)
+        });
+        let name = format!("<{short_name}$anon@{}>", node.start_position().row + 1);
+        if let (Some((path, at, _)), Some(owner_id)) = (primary, self.node_stack.last().cloned()) {
+            self.push_ref(&owner_id, path, EdgeKind::Instantiates, *at);
+        }
+        let Some(class_node) = self.create_node(NodeKind::Class, &name, node, NodeExtra::default())
+        else {
+            for child in body.named_children(&mut body.walk()) {
+                self.walk_kotlin_object_header(child, in_body);
+            }
+            return true;
+        };
+        for (path, at, _) in &supertypes {
+            self.push_ref(&class_node.id, path, EdgeKind::Extends, *at);
+        }
+        self.node_stack.push(class_node.id.clone());
+        for child in body.named_children(&mut body.walk()) {
+            self.visit_node(child);
+        }
+        self.node_stack.pop();
+        true
+    }
+
+    /// Part of a Kotlin object expression the enclosing scope runs, walked
+    /// as a body when `in_body`, else by the declaration walk.
+    fn walk_kotlin_object_header(&mut self, header: SyntaxNode<'tree>, in_body: bool) {
+        if in_body {
+            self.visit_body_node(header);
+        } else {
+            self.visit_node(header);
         }
     }
 

@@ -1210,7 +1210,13 @@ impl<'r> KotlinSite<'r> {
         let lexical: Vec<Arc<Node>> = candidates
             .iter()
             .filter(|node| {
+                // An object expression's override is not what a call of its
+                // own name in it means (`original!!.measure()` in `override
+                // fun measure()`, `this@Outer.onScroll(…)`): the scopes
+                // around it decide (upstream #3051).
                 node.kind == NodeKind::Method
+                    && !(node.id == self.reference.from_node_id
+                        && crate::jvm_supertypes::is_anonymous_member(node))
                     && member_owner(&node.qualified_name)
                         .is_some_and(|(owner, _)| hierarchy.contains(&owner))
             })

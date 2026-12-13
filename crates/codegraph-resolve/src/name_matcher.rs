@@ -459,6 +459,13 @@ fn is_reachable_within(
 /// reaching it by name depends on that no reference changes (W5-08), which
 /// a name's candidates keep for the pass ([`NameMatcherTables`]).
 fn candidate_scope(candidate: &Node, context: &dyn ResolutionContext) -> Option<(i64, i64)> {
+    // An anonymous class's member, Java's `new Listener() { … }` or
+    // Kotlin's `object : Listener { … }`, is named only inside the
+    // declaration holding the class; its overrides are reached through the
+    // type it implements (upstream #3051).
+    if let Some(scope) = crate::jvm_supertypes::anonymous_member_scope(candidate, context) {
+        return Some(scope);
+    }
     // A `val` / `const` declared in a function body is that body's alone, and
     // a Scala `val` filed under its class but written in a block of the
     // class body that block's (upstream #2193).
@@ -3135,7 +3142,19 @@ pub fn match_by_exact_name(
                 )
             })
         })
-        .filter(|n| node_is_eligible_target(reference.reference_kind, n))
+        // A Kotlin object expression's `instantiates` names a supertype too:
+        // okhttp's `object : CookieJar { … }` is no `OverrideParam.CookieJar`
+        // entry (upstream #3051).
+        .filter(|n| {
+            let kind = if reference.language == Language::Kotlin
+                && reference.reference_kind == EdgeKind::Instantiates
+            {
+                EdgeKind::Extends
+            } else {
+                reference.reference_kind
+            };
+            node_is_eligible_target(kind, n)
+        })
         // A Scala type position (`Arbitrary[B]`) never names a method: an
         // `implicit def A: Order[A]` shares its name with half of cats' type
         // parameters (upstream #2123). Nor does a kind-projector placeholder

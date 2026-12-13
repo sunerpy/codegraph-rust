@@ -247,9 +247,110 @@ pub(crate) fn jvm_supertype_chains(
     out
 }
 
+/// The declaration holding the first anonymous class `qualified_name` passes
+/// through, and that class's line: `(k::Host::wire, 12)` of
+/// `k::Host::wire::<Listener$anon@12>::onEvent` (upstream #3051
+/// `ANON_MEMBER_QN`, `^(.+?)::<[^<>:]*\$anon@(\d+)>(?:::|$)`).
+pub(crate) fn anonymous_holder(qualified_name: &str) -> Option<(&str, i64)> {
+    static ANON: OnceLock<Regex> = OnceLock::new();
+    if !qualified_name.contains("$anon@") {
+        return None;
+    }
+    let anon = ANON.get_or_init(|| {
+        Regex::new(r"^(.+?)::<[^<>:]*\$anon@([0-9]+)>(?:::|$)").expect("anonymous member")
+    });
+    let caps = anon.captures(qualified_name)?;
+    let line = caps.get(2)?.as_str().parse().ok()?;
+    Some((caps.get(1)?.as_str(), line))
+}
+
+/// A member of an anonymous class, Java's `new T() { … }` or Kotlin's
+/// `object : T { … }`: its qualified name passes through `<T$anon@line>`.
+pub(crate) fn is_anonymous_member(node: &Node) -> bool {
+    anonymous_holder(&node.qualified_name).is_some()
+}
+
+/// An anonymous class itself, named `<T$anon@line>`.
+pub(crate) fn is_anonymous_class(node: &Node) -> bool {
+    node.name.starts_with('<') && node.name.contains("$anon@")
+}
+
+/// The lines a member of an anonymous class is named in (upstream #3051
+/// `isLexicallyReachable`): those of the declaration holding the class,
+/// in its own file only, so a bare `block()` elsewhere is never an object's
+/// `override val block`. The holder is the declaration of that name around
+/// the class's own line (overloads share the name); a Kotlin extension
+/// function is named by its receiver instead (`String::produce`), so with
+/// none of that name the innermost function, method or property around the
+/// line holds it; with none at all, any line of the file. `None` for a node
+/// no anonymous class holds.
+pub(crate) fn anonymous_member_scope(
+    candidate: &Node,
+    context: &dyn ResolutionContext,
+) -> Option<(i64, i64)> {
+    let (holder, at) = anonymous_holder(&candidate.qualified_name)?;
+    let end_of = |node: &Node| {
+        if node.end_line != 0 {
+            node.end_line
+        } else {
+            node.start_line
+        }
+    };
+    let holds = |node: &Node| node.start_line <= at && end_of(node) >= at;
+    let named: Vec<Arc<Node>> = context
+        .get_nodes_by_qualified_name_shared(holder)
+        .into_iter()
+        .filter(|node| node.file_path == candidate.file_path && holds(node))
+        .collect();
+    if !named.is_empty() {
+        let start = named.iter().map(|node| node.start_line).min()?;
+        let end = named.iter().map(|node| end_of(node)).max()?;
+        return Some((start, end));
+    }
+    let innermost = context
+        .get_nodes_in_file_shared(&candidate.file_path)
+        .into_iter()
+        .filter(|node| {
+            matches!(
+                node.kind,
+                NodeKind::Function
+                    | NodeKind::Method
+                    | NodeKind::Constant
+                    | NodeKind::Field
+                    | NodeKind::Variable
+                    | NodeKind::Property
+            ) && holds(node)
+                && !node.qualified_name.contains("$anon@")
+        })
+        .max_by(|a, b| {
+            (a.start_line, a.start_column, &b.id).cmp(&(b.start_line, b.start_column, &a.id))
+        });
+    Some(innermost.map_or((i64::MIN, i64::MAX), |node| {
+        (node.start_line, end_of(&node))
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_anonymous_member_names_the_declaration_holding_its_class() {
+        assert_eq!(
+            anonymous_holder("k::Host::wire::<Listener$anon@12>::onEvent"),
+            Some(("k::Host::wire", 12))
+        );
+        assert_eq!(
+            anonymous_holder("k::Host::wire::<Listener$anon@12>"),
+            Some(("k::Host::wire", 12))
+        );
+        assert_eq!(
+            anonymous_holder("v::W::V::<Visitor$anon@4>::a::<Runnable$anon@5>::run"),
+            Some(("v::W::V", 4))
+        );
+        assert_eq!(anonymous_holder("<Listener$anon@12>::onEvent"), None);
+        assert_eq!(anonymous_holder("k::Host::wire"), None);
+    }
 
     #[test]
     fn a_dotted_path_has_two_identifier_segments() {
