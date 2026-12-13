@@ -23,7 +23,7 @@ use codegraph_core::types::{EdgeKind, Language, Node, NodeKind};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::name_matcher::AncestorNames;
+use crate::name_matcher::{AncestorMemo, AncestorSource, DirectSupertypes, ancestors_include};
 use crate::strip_comments::{CommentLang, strip_comments_for_regex};
 use crate::types::{RefView, ResolutionContext};
 
@@ -185,9 +185,8 @@ struct ProjectUsings {
 pub struct CsharpTables {
     project_usings: Mutex<HashMap<String, Arc<ProjectUsings>>>,
     global_usings: Mutex<HashMap<String, Arc<HashSet<String>>>>,
-    /// The ancestor names of a C# type, by its qualified name
-    /// ([`csharp_ancestor_names`]).
-    ancestors: Mutex<AncestorNames>,
+    /// The C# ancestor walk's memos ([`csharp_ancestors_include`]).
+    ancestors: AncestorMemo,
     /// The bases every declaration of a type name lists (#2151), by name.
     supertypes: Mutex<HashMap<String, Arc<Vec<String>>>>,
     /// The types a file's static usings bring in (#2151), by file.
@@ -664,61 +663,58 @@ pub fn csharp_declared_bases(facts: &crate::source_facts::SourceFacts, decl: &No
         .collect()
 }
 
-/// The simple names of the C# types `qualified` derives from, through every
-/// partial part and base, all the way up (upstream #3188
-/// `csharpAncestorNames`): a walk of its own for every type, each type read
-/// once so a cycle stops, and only the finished answer kept for the pass
-/// (within [`AncestorNames`]'s limits), so a pass's order cannot change a
+/// The direct supertypes of the C# types of qualified name `qualified`:
+/// the simple names every partial part's base list names
+/// ([`csharp_declared_bases`]) and, for each, every C# type of the name.
+fn csharp_direct_supertypes(qualified: &str, context: &dyn ResolutionContext) -> DirectSupertypes {
+    let mut direct = DirectSupertypes::default();
+    let mut bases: Vec<String> = Vec::new();
+    for decl in context.get_nodes_by_qualified_name_shared(qualified) {
+        if decl.language != Language::CSharp || !is_csharp_type_kind(decl.kind) {
+            continue;
+        }
+        if let Some(facts) = context.source_facts(&decl.file_path) {
+            for base in csharp_declared_bases(&facts, &decl) {
+                if !bases.contains(&base) {
+                    bases.push(base);
+                }
+            }
+        }
+    }
+    for base in bases {
+        for t in context.get_nodes_by_name_shared(&base) {
+            if t.language == Language::CSharp && is_csharp_type_kind(t.kind) {
+                direct.add_type(&t.qualified_name);
+            }
+        }
+        direct.add_name(&base);
+    }
+    direct
+}
+
+/// What the C# ancestor walk reads: the C# tables' memo for the pass and
+/// [`csharp_direct_supertypes`].
+struct CsharpAncestors<'c>(&'c dyn ResolutionContext);
+
+impl AncestorSource for CsharpAncestors<'_> {
+    fn with_memo<R>(&self, f: impl FnOnce(&AncestorMemo) -> R) -> R {
+        let tables = self.0.csharp_tables();
+        f(&tables.ancestors)
+    }
+
+    fn read_direct(&self, qualified_name: &str) -> DirectSupertypes {
+        csharp_direct_supertypes(qualified_name, self.0)
+    }
+}
+
+/// Whether the C# types `qualified` derives from, through every partial
+/// part and base, all the way up, include one named `name` (upstream #3188
+/// `csharpAncestorNames`). The walk and its memos are
+/// [`ancestors_include`]'s: each type's bases are read once a pass and each
+/// type's answer for a name decided once, so a pass's order cannot change a
 /// result.
-fn csharp_ancestor_names(qualified: &str, context: &dyn ResolutionContext) -> Arc<HashSet<String>> {
-    let tables = context.csharp_tables();
-    if let Some(hit) = tables
-        .ancestors
-        .lock()
-        .ok()
-        .and_then(|memo| memo.get(qualified).cloned())
-    {
-        return hit;
-    }
-    let mut names: HashSet<String> = HashSet::new();
-    let mut seen: HashSet<String> = HashSet::from([qualified.to_string()]);
-    let mut level = vec![qualified.to_string()];
-    while !level.is_empty() {
-        let mut bases: Vec<String> = Vec::new();
-        for type_name in &level {
-            for decl in context.get_nodes_by_qualified_name_shared(type_name) {
-                if decl.language != Language::CSharp || !is_csharp_type_kind(decl.kind) {
-                    continue;
-                }
-                if let Some(facts) = context.source_facts(&decl.file_path) {
-                    for base in csharp_declared_bases(&facts, &decl) {
-                        if !bases.contains(&base) {
-                            bases.push(base);
-                        }
-                    }
-                }
-            }
-        }
-        let mut next = Vec::new();
-        for base in bases {
-            for t in context.get_nodes_by_name_shared(&base) {
-                if t.language != Language::CSharp
-                    || !is_csharp_type_kind(t.kind)
-                    || !seen.insert(t.qualified_name.clone())
-                {
-                    continue;
-                }
-                next.push(t.qualified_name.clone());
-            }
-            names.insert(base);
-        }
-        level = next;
-    }
-    let names = Arc::new(names);
-    if let Ok(mut memo) = tables.ancestors.lock() {
-        memo.keep(qualified, Arc::clone(&names));
-    }
-    names
+fn csharp_ancestors_include(qualified: &str, name: &str, context: &dyn ResolutionContext) -> bool {
+    ancestors_include(&CsharpAncestors(context), qualified, name)
 }
 
 /// Whether a bare C# name can reach `n` as a nested type (upstream #2220
@@ -758,7 +754,7 @@ pub(crate) fn is_csharp_nested_type_in_scope(
     }
     enclosing
         .iter()
-        .any(|p| csharp_ancestor_names(&p.qualified_name, context).contains(&owner_type.name))
+        .any(|p| csharp_ancestors_include(&p.qualified_name, &owner_type.name, context))
 }
 
 /// The types a C# file sees through static usings (upstream #2151
@@ -1020,7 +1016,7 @@ pub fn surface_row_key(file_path: &str) -> String {
 }
 
 /// A C# type declaration's head as the two hierarchy walks read it: the
-/// declaration's name and qualified name, the bases [`csharp_ancestor_names`]
+/// declaration's name and qualified name, the bases [`csharp_ancestors_include`]
 /// reads (#2220) and those [`csharp_supertypes_of`] reads (#2151).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct CsharpHead {
@@ -1309,64 +1305,34 @@ mod tests {
     }
 
     /// The ancestor walk goes to the top, so each type of a deep chain has
-    /// every type above it as an ancestor; the finished answers the pass
-    /// keeps still hold no more than the memo's name budget (four names per
-    /// entry of the pass memos' entry limit), so the memory they take does
-    /// not grow with the square of the chain's depth.
+    /// every type above it as an ancestor, and none has a name nothing
+    /// declares. Asked from the top down, the pass keeps one
+    /// direct-supertypes entry per type and one answer per type and name
+    /// asked, so its memo grows with the chain's depth, not with its square.
     #[test]
-    fn a_deep_chain_keeps_the_ancestor_memo_within_its_name_budget() {
+    fn a_deep_chain_keeps_one_memo_entry_per_type_and_name() {
         const DEPTH: usize = 1000;
-        const BUDGET: usize = 4 * 65_536;
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock after epoch")
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "cg-csharp-deep-chain-{}-{nanos}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&root).expect("mkdir");
         let mut text = String::new();
         for level in 0..DEPTH {
             text.push_str(&format!("class L{level} : L{} {{}}\n", level + 1));
         }
         text.push_str(&format!("class L{DEPTH} {{}}\n"));
-        std::fs::write(root.join("All.cs"), &text).expect("write");
-        let mut store = codegraph_store::Store::open(&root.join("index.db")).expect("open store");
-        let result = codegraph_extract::extract_file(&root, "All.cs").expect("extract");
-        store
-            .upsert_file(&codegraph_core::types::FileRecord {
-                path: "All.cs".to_string(),
-                content_hash: "fixture".to_string(),
-                language: Language::CSharp,
-                size: 0,
-                modified_at: 0,
-                indexed_at: 0,
-                node_count: result.nodes.len() as i64,
-                errors: result.errors,
-                generated: false,
-            })
-            .expect("upsert file");
-        store.upsert_nodes(&result.nodes).expect("upsert nodes");
+        let (root, store) = indexed_csharp("deep-chain", &text);
         let context = crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+        let top = format!("L{DEPTH}");
         for level in (0..=DEPTH).rev() {
-            let names = csharp_ancestor_names(&format!("L{level}"), &context);
-            assert_eq!(names.len(), DEPTH - level, "ancestors of L{level}");
-            assert!(level == DEPTH || names.contains(&format!("L{DEPTH}")));
+            let qualified = format!("L{level}");
+            assert_eq!(
+                csharp_ancestors_include(&qualified, &top, &context),
+                level < DEPTH,
+                "L{level} derives from the top"
+            );
+            assert!(!csharp_ancestors_include(&qualified, "Nowhere", &context));
         }
-        let tables = context.csharp_tables();
-        let kept: usize = (0..=DEPTH)
-            .filter_map(|level| {
-                let memo = tables.ancestors.lock().expect("memo");
-                memo.get(format!("L{level}").as_str()).cloned()
-            })
-            .map(|names| names.len())
-            .sum();
+        let (direct, decided) = context.csharp_tables().ancestors.entries();
         let _ = std::fs::remove_dir_all(&root);
-        assert!(
-            kept <= BUDGET,
-            "the ancestor memo keeps {kept} names, over its budget of {BUDGET}"
-        );
+        assert!(direct <= DEPTH + 1, "{direct} direct-supertypes entries");
+        assert!(decided <= 2 * (DEPTH + 1), "{decided} decided answers");
     }
 
     /// Index `text` as the one C# file `All.cs` of a fresh project.

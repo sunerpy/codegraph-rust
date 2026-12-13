@@ -14,6 +14,7 @@ use codegraph_core::types::{EdgeKind, Language, Node, NodeKind};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use crate::name_matcher::{AncestorMemo, AncestorSource, DirectSupertypes, ancestors_include};
 use crate::source_facts::SourceFacts;
 use crate::strip_comments::{CommentLang, strip_comments_for_regex};
 use crate::types::{RefView, ResolutionContext};
@@ -670,48 +671,56 @@ fn supertype_declarations(
     if in_reach.is_empty() { all } else { in_reach }
 }
 
-/// The names the Java types of qualified name `qualified_name` extend or
-/// implement, all the way up (upstream #3188 `javaAncestorNames`), each
-/// supertype name through the types its declaring head's file has in reach
-/// ([`supertype_declarations`]). A type is walked once, a cycle stops, and
-/// only a finished answer is kept for the pass (within the limits of
-/// [`crate::name_matcher::AncestorNames`]), so the answer is the index's
-/// alone: one filled along the way would hold what a type's ancestors were at
-/// the depth it was first reached.
-fn ancestor_names(qualified_name: &str, context: &dyn ResolutionContext) -> Arc<HashSet<String>> {
-    let tables = context.name_matcher_tables();
-    if let Some(finished) = tables.finished_java_ancestors(qualified_name) {
-        return finished;
-    }
-    let mut names = HashSet::new();
-    let mut seen: HashSet<String> = HashSet::from([qualified_name.to_string()]);
-    let mut level = vec![qualified_name.to_string()];
-    while !level.is_empty() {
-        let mut next = Vec::new();
-        for qualified in &level {
-            for declaration in context.get_nodes_by_qualified_name_shared(qualified) {
-                if declaration.language != Language::Java || !is_java_type_kind(declaration.kind) {
-                    continue;
-                }
-                for base in head_of(&declaration, context).ancestors.iter() {
-                    names.insert(base.clone());
-                    for supertype in supertype_declarations(base, &declaration, context) {
-                        if !seen.insert(supertype.qualified_name.clone()) {
-                            continue;
-                        }
-                        match tables.finished_java_ancestors(&supertype.qualified_name) {
-                            Some(finished) => names.extend(finished.iter().cloned()),
-                            None => next.push(supertype.qualified_name.clone()),
-                        }
-                    }
-                }
+/// The direct supertypes of the Java types of qualified name
+/// `qualified_name`: the names each declaration's head writes (upstream
+/// #2236 `javaAncestorNames`' reader) and, for each, the types its declaring
+/// head's file has in reach ([`supertype_declarations`]).
+fn java_direct_supertypes(
+    qualified_name: &str,
+    context: &dyn ResolutionContext,
+) -> DirectSupertypes {
+    let mut direct = DirectSupertypes::default();
+    for declaration in context.get_nodes_by_qualified_name_shared(qualified_name) {
+        if declaration.language != Language::Java || !is_java_type_kind(declaration.kind) {
+            continue;
+        }
+        for base in head_of(&declaration, context).ancestors.iter() {
+            direct.add_name(base);
+            for supertype in supertype_declarations(base, &declaration, context) {
+                direct.add_type(&supertype.qualified_name);
             }
         }
-        level = next;
     }
-    let names = Arc::new(names);
-    tables.finish_java_ancestors(qualified_name, Arc::clone(&names));
-    names
+    direct
+}
+
+/// What the Java ancestor walk reads: the name matcher's memo for the pass
+/// and [`java_direct_supertypes`].
+struct JavaAncestors<'c>(&'c dyn ResolutionContext);
+
+impl AncestorSource for JavaAncestors<'_> {
+    fn with_memo<R>(&self, f: impl FnOnce(&AncestorMemo) -> R) -> R {
+        let tables = self.0.name_matcher_tables();
+        f(tables.java_ancestors())
+    }
+
+    fn read_direct(&self, qualified_name: &str) -> DirectSupertypes {
+        java_direct_supertypes(qualified_name, self.0)
+    }
+}
+
+/// Whether the Java types of qualified name `qualified_name` extend or
+/// implement one written `name`, all the way up (upstream #3188
+/// `javaAncestorNames`), each supertype name meaning the types its declaring
+/// head's file has in reach ([`supertype_declarations`]). The walk and its
+/// memos are [`ancestors_include`]'s: each type's supertypes are read once a
+/// pass and each type's answer for a name decided once.
+fn java_ancestors_include(
+    qualified_name: &str,
+    name: &str,
+    context: &dyn ResolutionContext,
+) -> bool {
+    ancestors_include(&JavaAncestors(context), qualified_name, name)
 }
 
 /// How the reference's own line writes its name.
@@ -738,9 +747,6 @@ pub(crate) struct JavaTypeSite<'r> {
     written: OnceCell<Written>,
     /// `(qualified name, name)` of each Java type around the reference.
     enclosing: OnceCell<Vec<(String, String)>>,
-    /// What the types around the reference extend or implement, and what
-    /// an anonymous class among them instantiates.
-    around: OnceCell<HashSet<String>>,
 }
 
 impl<'r> JavaTypeSite<'r> {
@@ -753,7 +759,6 @@ impl<'r> JavaTypeSite<'r> {
             line: OnceCell::new(),
             written: OnceCell::new(),
             enclosing: OnceCell::new(),
-            around: OnceCell::new(),
         }
     }
 
@@ -913,7 +918,7 @@ impl<'r> JavaTypeSite<'r> {
         }) {
             return true;
         }
-        if self.around(context).contains(owner_name) {
+        if self.derives_from(owner_name, context) {
             return true;
         }
         let owner_path = path.rsplit_once('.').map_or("", |(owner, _)| owner);
@@ -992,29 +997,24 @@ impl<'r> JavaTypeSite<'r> {
         })
     }
 
-    /// An anonymous class (`new NodeFilter() { … }`, named
+    /// Whether a type around the reference extends or implements one
+    /// written `name`, all the way up ([`java_ancestors_include`]). An
+    /// anonymous class (`new NodeFilter() { … }`, named
     /// `<NodeFilter$anon@N>`) derives from what it instantiates.
-    fn around(&self, context: &dyn ResolutionContext) -> &HashSet<String> {
-        self.around.get_or_init(|| {
-            let mut names = HashSet::new();
-            for (qualified, name) in self.enclosing(context) {
-                let Some(instantiated) = anonymous_supertype(name, qualified) else {
-                    names.extend(ancestor_names(qualified, context).iter().cloned());
-                    continue;
-                };
-                names.insert(instantiated.to_string());
-                for declaration in context.get_nodes_by_name_shared(instantiated) {
-                    if declaration.language == Language::Java && is_java_type_kind(declaration.kind)
-                    {
-                        names.extend(
-                            ancestor_names(&declaration.qualified_name, context)
-                                .iter()
-                                .cloned(),
-                        );
-                    }
-                }
-            }
-            names
+    fn derives_from(&self, name: &str, context: &dyn ResolutionContext) -> bool {
+        self.enclosing(context).iter().any(|(qualified, simple)| {
+            let Some(instantiated) = anonymous_supertype(simple, qualified) else {
+                return java_ancestors_include(qualified, name, context);
+            };
+            instantiated == name
+                || context
+                    .get_nodes_by_name_shared(instantiated)
+                    .iter()
+                    .any(|declaration| {
+                        declaration.language == Language::Java
+                            && is_java_type_kind(declaration.kind)
+                            && java_ancestors_include(&declaration.qualified_name, name, context)
+                    })
         })
     }
 }
@@ -1222,14 +1222,13 @@ mod tests {
     }
 
     /// The ancestor walk goes to the top, so each type of a deep chain has
-    /// every type above it as an ancestor; the finished answers the pass
-    /// keeps still hold no more than the memo's name budget (four names per
-    /// entry of the pass memos' entry limit), so the memory they take does
-    /// not grow with the square of the chain's depth.
+    /// every type above it as an ancestor, and none has a name nothing
+    /// writes. Asked from the top down, the pass keeps one direct-supertypes
+    /// entry per type and one answer per type and name asked, so its memo
+    /// grows with the chain's depth, not with its square.
     #[test]
-    fn a_deep_chain_keeps_the_ancestor_memo_within_its_name_budget() {
+    fn a_deep_chain_keeps_one_memo_entry_per_type_and_name() {
         const DEPTH: usize = 1000;
-        const BUDGET: usize = 4 * 65_536;
         let mut text = String::from("package o;\n\n");
         for level in 0..DEPTH {
             text.push_str(&format!("class L{level} extends L{} {{}}\n", level + 1));
@@ -1237,21 +1236,20 @@ mod tests {
         text.push_str(&format!("class L{DEPTH} {{}}\n"));
         let (root, store) = indexed_java("deep-chain", "src/o/All.java", &text);
         let context = crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+        let top = format!("L{DEPTH}");
         for level in (0..=DEPTH).rev() {
-            let names = ancestor_names(&format!("o::L{level}"), &context);
-            assert_eq!(names.len(), DEPTH - level, "ancestors of L{level}");
-            assert!(level == DEPTH || names.contains(&format!("L{DEPTH}")));
+            let qualified = format!("o::L{level}");
+            assert_eq!(
+                java_ancestors_include(&qualified, &top, &context),
+                level < DEPTH,
+                "L{level} derives from the top"
+            );
+            assert!(!java_ancestors_include(&qualified, "Nowhere", &context));
         }
-        let tables = context.name_matcher_tables();
-        let kept: usize = (0..=DEPTH)
-            .filter_map(|level| tables.finished_java_ancestors(&format!("o::L{level}")))
-            .map(|names| names.len())
-            .sum();
+        let (direct, decided) = context.name_matcher_tables().java_ancestors().entries();
         let _ = std::fs::remove_dir_all(&root);
-        assert!(
-            kept <= BUDGET,
-            "the ancestor memo keeps {kept} names, over its budget of {BUDGET}"
-        );
+        assert!(direct <= DEPTH + 1, "{direct} direct-supertypes entries");
+        assert!(decided <= 2 * (DEPTH + 1), "{decided} decided answers");
     }
 
     /// A chain of `depth` classes in one file, `L{level} extends
