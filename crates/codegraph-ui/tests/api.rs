@@ -278,6 +278,16 @@ async fn reports_the_project_the_index_state_and_the_graph_counts() {
     );
 }
 
+/// The journal mode is the one the database records: `wal` for an index
+/// CodeGraph wrote, as upstream's `getJournalMode()` reports it, though the
+/// viewer reads the database through a connection that never opens its log.
+#[tokio::test]
+async fn reports_a_write_ahead_log_index_as_journal_mode_wal() {
+    let project = Project::indexed(&[("src/app.ts", "export function app() { return 1; }\n")]);
+    let body = project.viewer().json("/api/stats").await;
+    assert_eq!(body["index"]["journalMode"], "wal", "{}", body["index"]);
+}
+
 /// The frameworks list reads the project's manifests under the project's own
 /// read limit (`indexing.max_file_size`), the one the index was built under:
 /// with the limit raised to 4 MiB, a 2 MiB `package.json` naming React is

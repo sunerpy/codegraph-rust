@@ -3,6 +3,11 @@
 //! and afterwards `codegraph.db` holds the same bytes with the same
 //! modification time, with no `-wal`, `-shm` or `-journal` beside it.
 //!
+//! `status` reads the database through a connection that never opens its
+//! log, and still reports the journal mode the database records, in
+//! `--json` and on the `Journal:` line: `wal` for an index CodeGraph wrote,
+//! and SQLite's own name, `delete`, for one switched to a rollback journal.
+//!
 //! Every `codegraph` here runs with a private `HOME`, registries of its own,
 //! no daemon and no watcher.
 
@@ -55,7 +60,38 @@ impl Fixture {
     /// `codegraph <args>` with the private home, registries of its own, no
     /// daemon and no watcher.
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_codegraph"))
+        self.command(args)
+            .output()
+            .expect("run the codegraph binary")
+    }
+
+    /// The journal mode `status --json` reports and the one the human
+    /// output's `Journal:` line names, for a current index.
+    fn status_journal_modes(&self) -> (String, String) {
+        let json = self.run(&["status", self.project_arg(), "--json"]);
+        assert!(json.status.success(), "status --json: {}", describe(&json));
+        let status: serde_json::Value =
+            serde_json::from_slice(&json.stdout).expect("status --json prints JSON");
+        assert_eq!(status["extractionStatus"], "current", "{}", describe(&json));
+        let reported = status["journalMode"]
+            .as_str()
+            .unwrap_or_else(|| panic!("status --json reports no journalMode: {}", describe(&json)))
+            .to_string();
+        let text = self.run(&["status", self.project_arg()]);
+        assert!(text.status.success(), "status: {}", describe(&text));
+        let stdout = String::from_utf8_lossy(&text.stdout);
+        let shown = stdout
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("Journal:"))
+            .unwrap_or_else(|| panic!("status shows no Journal line: {}", describe(&text)))
+            .trim()
+            .to_string();
+        (reported, shown)
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_codegraph"));
+        command
             .args(args)
             .current_dir(&self.base)
             .env("HOME", self.base.join("home"))
@@ -77,9 +113,8 @@ impl Fixture {
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("CODEX_HOME")
             .env_remove("APPDATA")
-            .stdin(Stdio::null())
-            .output()
-            .expect("run the codegraph binary")
+            .stdin(Stdio::null());
+        command
     }
 }
 
@@ -175,4 +210,49 @@ fn read_commands_leave_the_database_bytes_and_modification_time_as_they_were() {
             );
         }
     }
+}
+
+/// An index CodeGraph wrote is a write-ahead-log database, and `status` says
+/// so in both outputs.
+#[test]
+fn status_reports_a_write_ahead_log_index_as_wal() {
+    let fixture = Fixture::indexed();
+    assert_eq!(
+        fixture.status_journal_modes(),
+        ("wal".to_string(), "wal".to_string())
+    );
+}
+
+/// A current index whose database was switched to a rollback journal, which
+/// leaves its rows, binding and stamp as they were, is reported with the mode
+/// SQLite reports for such a database, `delete`.
+#[test]
+fn status_reports_a_rollback_journal_index_as_delete() {
+    let fixture = Fixture::indexed();
+    let db = fixture.db();
+    let conn = rusqlite::Connection::open(&db).expect("open the database");
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
+        .expect("switch the database to a rollback journal");
+    assert_eq!(mode, "delete");
+    drop(conn);
+    let header = fs::read(&db).expect("read the database");
+    assert_eq!(
+        (header[18], header[19]),
+        (1, 1),
+        "a rollback-journal database's format bytes"
+    );
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let left = sidecar(&db, suffix);
+        assert!(
+            fs::symlink_metadata(&left).is_err(),
+            "the switch left {}",
+            left.display()
+        );
+    }
+
+    assert_eq!(
+        fixture.status_journal_modes(),
+        ("delete".to_string(), "delete".to_string())
+    );
 }
