@@ -3799,6 +3799,55 @@ fn reuse() {}
         assert!(!top.encode().contains("nested_mods"));
     }
 
+    /// Inline modules of one name in one module (cfg alternatives) are
+    /// keyed apart, the second and later as `name#n`: a path from another
+    /// file reads the first, so an entry the first gains while the second
+    /// holds it, or one that moves between them, changes the row. A module
+    /// of another parent keeps its name.
+    #[test]
+    fn a_row_keys_apart_inline_modules_of_one_name() {
+        let text = |first: &str, second: &str| {
+            format!(
+                "#[cfg(unix)]\npub mod inner {{\n{first}    pub fn f() {{}}\n}}\n\
+                 #[cfg(not(unix))]\npub mod inner {{\n{second}    pub fn f() {{}}\n}}\n"
+            )
+        };
+        let set = |entries: &[&str]| {
+            entries
+                .iter()
+                .map(|entry| (*entry).to_string())
+                .collect::<BTreeSet<_>>()
+        };
+        let row = ModuleRow::of(
+            &text(
+                "    pub use crate::a::x;\n",
+                "    pub mod deep {\n        mod y;\n    }\n    mod y;\n    pub use crate::a::*;\n",
+            ),
+            &[],
+        );
+        assert_eq!(row.blocks, set(&["inner", "inner#2", "inner#2/deep"]));
+        assert_eq!(
+            row.uses,
+            set(&["1|inner#2|crate::a|*", "1|inner|crate::a::x|x"])
+        );
+        assert_eq!(row.nested_mods, set(&["inner#2/deep|y", "inner#2|y"]));
+        assert_eq!(row.pub_mods, set(&["inner#2|deep", "|inner"]));
+        let used = "    pub use crate::a::x;\n";
+        assert_ne!(
+            ModuleRow::of(&text(used, used), &[]),
+            ModuleRow::of(&text("", used), &[])
+        );
+        assert_ne!(
+            ModuleRow::of(&text(used, ""), &[]),
+            ModuleRow::of(&text("", used), &[])
+        );
+        let three = ModuleRow::of(
+            "mod imp {}\nmod imp {}\nmod imp {\n    pub mod imp {}\n}\n",
+            &[],
+        );
+        assert_eq!(three.blocks, set(&["imp", "imp#2", "imp#3", "imp#3/imp"]));
+    }
+
     #[test]
     fn a_held_turbofish_is_no_part_of_the_path() {
         assert_eq!(strip_held_turbofish("take::<u8>"), "take");
