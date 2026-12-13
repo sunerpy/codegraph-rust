@@ -117,12 +117,39 @@ fn classify(bytes: &[u8]) -> Content {
 }
 
 /// Upstream's `isStaleDefaultGitignore`: its header first, and no `*` line,
-/// as each explicit list it generated before the wildcard. JavaScript's
-/// `trim` also drops a byte order mark.
+/// as each explicit list it generated before the wildcard, both judged after
+/// JavaScript's `trim` ([`js_blank`]).
 fn is_stale_upstream_default(text: &str) -> bool {
-    let blank = |c: char| c.is_whitespace() || c == '\u{feff}';
-    text.trim_start_matches(blank).starts_with(UPSTREAM_MARKER)
-        && !text.split('\n').any(|line| line.trim_matches(blank) == "*")
+    text.trim_start_matches(js_blank)
+        .starts_with(UPSTREAM_MARKER)
+        && !text
+            .split('\n')
+            .any(|line| line.trim_matches(js_blank) == "*")
+}
+
+/// What JavaScript's `trim` drops: its WhiteSpace (tab, vertical tab, form
+/// feed, the byte order mark and the space separators) and LineTerminator
+/// (LF, CR, U+2028, U+2029). Unlike `char::is_whitespace` it holds the byte
+/// order mark and not NEL (U+0085).
+fn js_blank(c: char) -> bool {
+    // The space separators U+2000 to U+200A.
+    ('\u{2000}'..='\u{200a}').contains(&c)
+        || matches!(
+            c,
+            '\t' | '\n'
+                | '\u{b}'
+                | '\u{c}'
+                | '\r'
+                | ' '
+                | '\u{a0}'
+                | '\u{1680}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202f}'
+                | '\u{205f}'
+                | '\u{3000}'
+                | '\u{feff}'
+        )
 }
 
 /// Write the lone `*` to a new file in the index folder, then rename it over
