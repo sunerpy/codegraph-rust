@@ -3133,6 +3133,32 @@ mod tests {
         assert!(!has_glob(&in_block));
     }
 
+    /// A `mod` line that comes or goes of a name a `use` of the file binds,
+    /// at its top level or in an inline module, in a file with no glob,
+    /// takes the other rows to tell what the `use` binds, which a path finds
+    /// behind the declared module; one of another name doesn't.
+    #[test]
+    fn a_mod_line_of_a_name_a_use_binds_takes_the_other_rows() {
+        let row = |text: &str| ModuleRow::of(text, &[]);
+        let bound = row("pub use crate::a::x;\npub fn of() {}\n");
+        let declared = row("pub use crate::a::x;\nmod x;\npub fn of() {}\n");
+        assert!(!has_glob(&bound) && !has_glob(&declared));
+        assert!(walks_other_rows(&bound, &declared));
+        assert!(walks_other_rows(&declared, &bound));
+        assert!(walks_other_rows(
+            &row("use crate::a::y as x;\n"),
+            &row("use crate::a::y as x;\nmod x;\n")
+        ));
+        assert!(walks_other_rows(
+            &row("pub mod inner {\n    pub use crate::a::x;\n}\n"),
+            &row("pub mod inner {\n    pub use crate::a::x;\n    mod x;\n}\n")
+        ));
+        assert!(!walks_other_rows(
+            &row("pub use crate::a::y;\n"),
+            &row("pub use crate::a::y;\nmod x;\n")
+        ));
+    }
+
     /// A glob sees all of an inline module from its own file and from a
     /// file of a module declared inside it, the `pub` part from anywhere
     /// else.
