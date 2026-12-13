@@ -2288,9 +2288,13 @@ openers, closers and macro aliases take the first definition in path order
 `#if` branches the first in byte order of path (colby sorted with
 `localeCompare`; since `7ff2841e` it sorts by UTF-16 code unit, which agrees
 with byte order for paths in the Basic Multilingual Plane, v1.6.4 audit row
-65). Java's and C#'s ancestor walks (#2236) go to the top, each type once, and
-keep only finished answers, as colby's do since `v1.6.4` (`fab65e9d`, row 213),
-so neither depends on resolution order (`java_scope.rs`, `csharp_types.rs`). A
+65). Java's and C#'s ancestor questions (#2236) reach the top, as colby's walks
+do since `v1.6.4` (`fab65e9d`, row 213), and neither depends on resolution
+order: for each name asked, the port finds once, from the type heads that write
+it down through their subtypes, every type whose ancestors include it, reads
+each type's supertypes once, and keeps only such complete answers; a name no
+head writes is no type's ancestor (`name_matcher.rs`, `java_scope.rs`,
+`csharp_types.rs`). A
 Lua module member is memoised per lookup depth (`lua_scope.rs`), where colby
 memoised it at the depth it was first asked for; since `v1.6.4` colby follows a
 Lua re-export chain to its end (`329dd12f`, row 225), so its answer no longer
