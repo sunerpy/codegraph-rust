@@ -1047,9 +1047,12 @@ fn a_kotlin_object_expression_in_an_init_block_call_is_an_anonymous_class() {
     let indexed = Project::named("kotlin-init-object")
         .file(
             "k/Main.kt",
-            "package k\n\nfun helper() {}\n\nfun register(r: Runnable) {}\n\nclass Holder {\n    init {\n        register(object : Runnable {\n            override fun run() {\n                helper()\n            }\n\n            fun warmUp() {\n            }\n        })\n    }\n}\n",
+            "package k\n\nfun helper() {}\n\nfun register(r: Runnable) {}\n\nclass Holder {\n    init {\n        register(object : Runnable {\n            override fun run() {\n                helper()\n            }\n\n            fun warmUp() {\n            }\n\n            inner class Step\n        })\n    }\n}\n",
         )
-        .file("k/Other.kt", "package k\n\nfun other() {\n    warmUp()\n}\n")
+        .file(
+            "k/Other.kt",
+            "package k\n\nfun other() {\n    warmUp()\n}\n\nfun step() = Step()\n",
+        )
         .index();
     let graph = indexed.graph();
     let mut checks = Checks::new(graph);
@@ -1077,40 +1080,44 @@ fn a_kotlin_object_expression_in_an_init_block_call_is_an_anonymous_class() {
         callees(graph, "k::other", "calls"),
         &[],
     );
+    let step: Vec<String> = ["calls", "instantiates"]
+        .into_iter()
+        .flat_map(|kind| callees(graph, "k::step", kind))
+        .collect();
+    checks.eq(
+        "its nested class is no bare name of another file",
+        step,
+        &[],
+    );
     checks.finish();
 }
 
 /// A name written through a type is the one nested in that type
-/// (upstream #3188): `new Bucket.Impl()` in a class inheriting
-/// `Writer.Impl` builds `Bucket`'s, while a bare `new Impl()` there builds
+/// (upstream #3188): `Bucket.Impl` in a class inheriting `Writer.Impl`,
+/// declared in the same file, is `Bucket`'s, while a bare `Impl` there is
 /// the inherited one.
 #[test]
 fn a_name_written_through_a_type_is_the_one_nested_in_it() {
     let indexed = Project::named("java-through-type")
-        .file("src/o/L6.java", "package o;\n\npublic class L6 implements Writer {\n}\n")
-        .file(
-            "src/o/Writer.java",
-            "package o;\n\npublic interface Writer {\n    class Impl {\n    }\n}\n",
-        )
         .file(
             "src/o/Holder.java",
             "package o;\n\npublic class Holder {\n    public interface Bucket {\n        class Impl {\n        }\n    }\n}\n",
         )
         .file(
             "src/o/Written.java",
-            "package o;\n\nimport o.Holder.Bucket;\n\npublic class Written extends L6 {\n    Object make() {\n        return new Bucket.Impl();\n    }\n    Object own() {\n        return new Impl();\n    }\n}\n",
+            "package o;\n\nimport o.Holder.Bucket;\n\ninterface Writer {\n    class Impl {\n    }\n}\n\npublic class Written implements Writer {\n    Bucket.Impl through() {\n        return null;\n    }\n    Impl bare() {\n        return null;\n    }\n}\n",
         )
         .index();
     let graph = indexed.graph();
     let mut checks = Checks::new(graph);
     checks.eq(
         "through the type, its own",
-        callees(graph, "o::Written::make", "instantiates"),
+        referenced(graph, "through"),
         &["o::Holder::Bucket::Impl"],
     );
     checks.eq(
         "bare, the inherited one",
-        callees(graph, "o::Written::own", "instantiates"),
+        referenced(graph, "bare"),
         &["o::Writer::Impl"],
     );
     checks.finish();
