@@ -12157,3 +12157,84 @@ pub fn rust_path_into_the_library_root_a_binary_declares_converges_as_a_shadowin
         .no_edge_before("function go_m", "calls", "function w @src/lib/x.rs")
         .edge_after("function go_m", "calls", "function w @src/lib/x.rs")
 }
+
+/// `src/main.rs` declares `mod lib;` for the library root `src/lib.rs` and
+/// calls `lib::x::w()`, which the file `src/lib/x.rs` in the directory of
+/// the module's name holds; the library gains a private inline module `x`,
+/// which the walk finds ahead of that file and which holds no `w`. No `pub`
+/// module comes, so only the rule for an inline module over a file of its
+/// name reads `src/lib/x.rs`.
+pub fn rust_path_into_the_library_root_a_binary_declares_converges_as_a_private_inline_module_comes_to_shadow_its_file()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub fn hf() {}\n")
+        .file("src/lib/x.rs", "pub fn w() {}\n")
+        .file(
+            "src/main.rs",
+            "mod lib;\n\nfn main() {}\n\npub fn go_m() {\n    lib::x::w();\n}\n",
+        )
+        .write(
+            "src/lib.rs",
+            "mod x {\n    pub fn u() {}\n}\npub fn hf() {}\n",
+        )
+        .edge_before("function go_m", "calls", "function w @src/lib/x.rs")
+        .no_edge_after("function go_m", "calls", "function w @src/lib/x.rs")
+}
+
+/// And as it goes.
+pub fn rust_path_into_the_library_root_a_binary_declares_converges_as_a_private_shadowing_inline_module_goes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file(
+            "src/lib.rs",
+            "mod x {\n    pub fn u() {}\n}\npub fn hf() {}\n",
+        )
+        .file("src/lib/x.rs", "pub fn w() {}\n")
+        .file(
+            "src/main.rs",
+            "mod lib;\n\nfn main() {}\n\npub fn go_m() {\n    lib::x::w();\n}\n",
+        )
+        .write("src/lib.rs", "pub fn hf() {}\n")
+        .no_edge_before("function go_m", "calls", "function w @src/lib/x.rs")
+        .edge_after("function go_m", "calls", "function w @src/lib/x.rs")
+}
+
+/// `tests/it.rs` declares `mod lib;` for the test root Cargo finds at
+/// `tests/lib.rs` and calls `lib::x::w()`; the root gains a private `mod
+/// x;`, whose file is `tests/lib/x.rs` in the directory of the module's
+/// name. A path walks through a `mod` line whatever its visibility, and no
+/// `pub` module comes, so only the `mod` line rule reads there.
+pub fn rust_path_into_a_lib_rs_test_root_a_sibling_test_declares_converges_as_its_private_mod_line_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub fn w() {}\n")
+        .file(
+            "tests/it.rs",
+            "mod lib;\n\npub fn go_it() {\n    lib::x::w();\n}\n",
+        )
+        .file("tests/lib.rs", "pub fn hf() {}\n")
+        .file("tests/lib/x.rs", "pub fn w() {}\n")
+        .write("tests/lib.rs", "mod x;\npub fn hf() {}\n")
+        .no_edge_before("function go_it", "calls", "function w @tests/lib/x.rs")
+        .edge_after("function go_it", "calls", "function w @tests/lib/x.rs")
+}
+
+/// And as it goes.
+pub fn rust_path_into_a_lib_rs_test_root_a_sibling_test_declares_converges_as_its_private_mod_line_goes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub fn w() {}\n")
+        .file(
+            "tests/it.rs",
+            "mod lib;\n\npub fn go_it() {\n    lib::x::w();\n}\n",
+        )
+        .file("tests/lib.rs", "mod x;\npub fn hf() {}\n")
+        .file("tests/lib/x.rs", "pub fn w() {}\n")
+        .write("tests/lib.rs", "pub fn hf() {}\n")
+        .edge_before("function go_it", "calls", "function w @tests/lib/x.rs")
+        .no_edge_after("function go_it", "calls", "function w @tests/lib/x.rs")
+}

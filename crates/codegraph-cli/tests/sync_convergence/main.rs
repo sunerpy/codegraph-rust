@@ -3259,6 +3259,10 @@ matrix! {
     rust_glob_of_the_library_root_a_binary_declares_converges_as_its_mod_line_goes,
     rust_path_into_the_library_root_a_binary_declares_converges_as_an_inline_module_comes_to_shadow_its_file,
     rust_path_into_the_library_root_a_binary_declares_converges_as_a_shadowing_inline_module_goes,
+    rust_path_into_the_library_root_a_binary_declares_converges_as_a_private_inline_module_comes_to_shadow_its_file,
+    rust_path_into_the_library_root_a_binary_declares_converges_as_a_private_shadowing_inline_module_goes,
+    rust_path_into_a_lib_rs_test_root_a_sibling_test_declares_converges_as_its_private_mod_line_comes,
+    rust_path_into_a_lib_rs_test_root_a_sibling_test_declares_converges_as_its_private_mod_line_goes,
     #[ignore = "B-RS2: a walk through a #[path] or cfg_attr-path module that a use, a glob or a cut use elsewhere reaches; closed by porting upstream #3064 and #3184"]
     rust_block_use_converges_as_a_glob_through_a_path_module_goes,
     #[ignore = "B-RS2: a walk through a #[path] or cfg_attr-path module that a use, a glob or a cut use elsewhere reaches; closed by porting upstream #3064 and #3184"]
