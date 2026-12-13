@@ -1326,7 +1326,8 @@ files that reach it so need no touch); for a glob, and for a `use` that binds a
 module (`pub use crate::a as m;`, whose paths end in the module's items or walk on into the
 modules it holds, `m::r::take` for `src/a/r.rs`), the items (and what they pass on, through
 their own globs, and for the `use` what each holds below it) of the modules named like the path's last segment,
-or like a name a `use` renames to it, a file's own or one declared inline in any file (all of
+or like a name a `use` renames to it, a file's own (a file named `lib.rs` or `main.rs` for `lib` or `main`, a
+target root or not) or one declared inline in any file (all of
 that file's items count), and of a crate of that name (none for a path from `std`,
 `core`, `alloc` or `proc_macro`), a glob's read as the resolver's lookup reads them: at each
 module's own level, all of a module the glob's file is inside (`use super::*;` sees its parent's
@@ -1361,7 +1362,11 @@ the root's own directory, which a rule that reads the files below a directory co
 rule that looks for a module's file at its place, `tests/lib/x.rs` for a `pub mod x;` that came in
 `tests/lib.rs` or `src/lib/x.rs` for an inline module `x` that came over it, finds it only there; a root
 named `mod.rs` has no second directory, its own being that of its name),
-while a `lib.rs` or a `main.rs` that is no target's root is a module of that name, and the root of a
+while a `lib.rs` or a `main.rs` that is no target's root is a module of that name (`src/util/lib.rs` under
+`pub mod lib;` in `src/util.rs`), which every rule that looks a module up by its name knows by `lib` or `main`
+(the modules a path may name, whether a step of a glob's path names a module of the project, the namesakes of a
+module that comes or goes, the module a Rust file that comes or goes shadows), as it knows a target root so named,
+and the root of a
 test, a bench, an example, a build script
 or a binary the manifest doesn't place (`tests/it.rs`, `src/bin/tool.rs`, `build.rs`) has inside it
 only the files below the directory of its name, whose paths alone reach it (by `super`; no other file's

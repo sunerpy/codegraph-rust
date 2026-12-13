@@ -30,8 +30,8 @@
 //!   `src/a/r.rs`), what the modules it may name pass on and what each
 //!   holds below it: the modules named like
 //!   the path's last segment or like a name a `use` renames to it, a
-//!   file's own or an inline module of any file (whose file's items all
-//!   count);
+//!   file's own (a file named `lib.rs` or `main.rs` for `lib` or `main`)
+//!   or an inline module of any file (whose file's items all count);
 //! - a glob that came or went, `pub` or not, at any level: what it brings in
 //!   (the items and the names the `use`s and globs of the modules it may
 //!   name give it, all of a module it is written inside, the part that
@@ -102,9 +102,9 @@
 //!   whose `use` path ends in the name past a path that may name that module
 //!   (`use crate::c::q;`, `use super::q;`, by the `use`'s name), in turn
 //!   through those that pass it on. With no other
-//!   module of its name in the project (a file, an inline module, a module a
-//!   `use` renames to the name), no glob brings in a namesake, and none of
-//!   these is read;
+//!   module of its name in the project (a file, `lib.rs` or `main.rs` for
+//!   `lib` or `main`, an inline module, a module a `use` renames to the
+//!   name), no glob brings in a namesake, and none of these is read;
 //! - a `mod` line that came or went in the root of a binary, a test, an
 //!   example, a bench or a build script (`src/main.rs` too, and one named
 //!   `lib.rs` or `mod.rs`: `tests/lib.rs`, `[[test]] path =
@@ -182,7 +182,12 @@
 //! name. A root named `mod.rs` has no second directory: its own is that of
 //! its name.
 //! A `lib.rs` or a `main.rs` that is no target's root is a module of that
-//! name. The
+//! name (`src/util/lib.rs` under `pub mod lib;` in `src/util.rs`). Every
+//! rule that looks a module up by its name (the modules a path may name,
+//! whether a step of a glob's path names a module of the project, the
+//! namesakes of a module that comes or goes, the module a Rust file that
+//! comes or goes shadows) knows a file so named by `lib` or `main`, a
+//! target root or not ([`named_module`]). The
 //! root of a test, a bench, an example, a build script or a binary the
 //! manifest doesn't place (`tests/it.rs`, `src/bin/tool.rs`, `build.rs`)
 //! has inside it only the files below the directory of its name
