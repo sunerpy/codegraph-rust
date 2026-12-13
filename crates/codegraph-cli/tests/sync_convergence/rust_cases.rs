@@ -12702,3 +12702,92 @@ pub fn rust_glob_through_a_pub_glob_of_the_library_root_a_binary_declares_conver
         .edge_before("function go_other", "calls", "function w @src/lib/x.rs")
         .no_edge_after("function go_other", "calls", "function w @src/lib/x.rs")
 }
+
+/// `src/c.rs` globs `src/a.rs` and `src/d.rs` and calls `lib::v()`;
+/// `src/d.rs` declares `pub mod lib;`, whose file `src/d/lib.rs` is no
+/// target's root and holds `v`. An inline module `lib` comes in `src/a.rs`,
+/// so the two globs bring in two modules of the name and the path is left
+/// unresolved.
+pub fn rust_glob_of_a_module_file_named_lib_rs_beside_another_glob_converges_as_an_inline_module_of_its_name_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/a.rs", "pub fn af() {}\n")
+        .file(
+            "src/c.rs",
+            "use crate::a::*;\nuse crate::d::*;\npub fn go_c() {\n    lib::v();\n}\n",
+        )
+        .file("src/d.rs", "pub mod lib;\n")
+        .file("src/d/lib.rs", "pub fn v() {}\n")
+        .file("src/lib.rs", "pub mod a;\npub mod c;\npub mod d;\n")
+        .write(
+            "src/a.rs",
+            "pub mod lib {\n    pub fn u() {}\n}\npub fn af() {}\n",
+        )
+        .edge_before("function go_c", "calls", "function v @src/d/lib.rs")
+        .no_edge_after("function go_c", "calls", "function v @src/d/lib.rs")
+}
+
+/// And as it goes.
+pub fn rust_glob_of_a_module_file_named_lib_rs_beside_another_glob_converges_as_an_inline_module_of_its_name_goes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file(
+            "src/a.rs",
+            "pub mod lib {\n    pub fn u() {}\n}\npub fn af() {}\n",
+        )
+        .file(
+            "src/c.rs",
+            "use crate::a::*;\nuse crate::d::*;\npub fn go_c() {\n    lib::v();\n}\n",
+        )
+        .file("src/d.rs", "pub mod lib;\n")
+        .file("src/d/lib.rs", "pub fn v() {}\n")
+        .file("src/lib.rs", "pub mod a;\npub mod c;\npub mod d;\n")
+        .write("src/a.rs", "pub fn af() {}\n")
+        .no_edge_before("function go_c", "calls", "function v @src/d/lib.rs")
+        .edge_after("function go_c", "calls", "function v @src/d/lib.rs")
+}
+
+/// `src/c.rs` globs `src/a.rs` and `src/d.rs` and calls `main::v()`;
+/// `src/d.rs` declares `pub mod main;`, whose file `src/d/main.rs` is no
+/// target's root and holds `v`. `src/a.rs`, which holds the file
+/// `src/a/main.rs` but declares no module, gains `pub mod main;`, so the two
+/// globs bring in two modules of the name and the path is left
+/// unresolved.
+pub fn rust_glob_of_a_module_file_named_main_rs_beside_another_glob_converges_as_a_pub_mod_line_of_its_name_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/a.rs", "pub fn af() {}\n")
+        .file("src/a/main.rs", "pub fn u() {}\n")
+        .file(
+            "src/c.rs",
+            "use crate::a::*;\nuse crate::d::*;\npub fn go_c() {\n    main::v();\n}\n",
+        )
+        .file("src/d.rs", "pub mod main;\n")
+        .file("src/d/main.rs", "pub fn v() {}\n")
+        .file("src/lib.rs", "pub mod a;\npub mod c;\npub mod d;\n")
+        .write("src/a.rs", "pub mod main;\npub fn af() {}\n")
+        .edge_before("function go_c", "calls", "function v @src/d/main.rs")
+        .no_edge_after("function go_c", "calls", "function v @src/d/main.rs")
+}
+
+/// And as it goes.
+pub fn rust_glob_of_a_module_file_named_main_rs_beside_another_glob_converges_as_a_pub_mod_line_of_its_name_goes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/a.rs", "pub mod main;\npub fn af() {}\n")
+        .file("src/a/main.rs", "pub fn u() {}\n")
+        .file(
+            "src/c.rs",
+            "use crate::a::*;\nuse crate::d::*;\npub fn go_c() {\n    main::v();\n}\n",
+        )
+        .file("src/d.rs", "pub mod main;\n")
+        .file("src/d/main.rs", "pub fn v() {}\n")
+        .file("src/lib.rs", "pub mod a;\npub mod c;\npub mod d;\n")
+        .write("src/a.rs", "pub fn af() {}\n")
+        .no_edge_before("function go_c", "calls", "function v @src/d/main.rs")
+        .edge_after("function go_c", "calls", "function v @src/d/main.rs")
+}
