@@ -437,6 +437,10 @@ enum Command {
         /// flag is a hard error.
         #[arg(long)]
         detach: bool,
+        /// Accepted so an MCP config written for upstream CodeGraph starts this
+        /// server. CodeGraph sends no telemetry, so this flag does nothing.
+        #[arg(long = "no-telemetry")]
+        no_telemetry: bool,
     },
     // Upstream flags/output: upstream bin/codegraph.ts:1167-1169, 1173-1186.
     Unlock {
@@ -937,6 +941,8 @@ fn run(cli: Cli) -> Result<()> {
             http,
             http_addr,
             detach,
+            // Nothing to turn off: CodeGraph sends no telemetry.
+            no_telemetry: _,
         } => cmd_serve(path, mcp, no_watch, http, http_addr, detach),
         Command::Unlock { path } => cmd_unlock(path),
         Command::Callers {
