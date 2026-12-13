@@ -11669,6 +11669,210 @@ mod tests {
         assert!(disabled.contains("- src/a.rs"), "{disabled}");
     }
 
+    /// A one-symbol project: `target` in `src/a.ts`; `caller` in `src/b.ts`
+    /// calls it on line 3; the constant `handle` in `src/c.ts` holds it on
+    /// line 2 and `useHandle` in `src/d.ts` calls `handle` on line 2; `other`
+    /// in `src/e.ts` makes a `target` call on line 2 the resolver parked.
+    fn one_symbol_drift_project(engine: &mut CodeGraphEngine) {
+        let ts = Language::TypeScript;
+        put_indexed_source(
+            engine,
+            "src/a.ts",
+            "export function target() {\n  return 1;\n}\n",
+            ts,
+            1,
+        );
+        put_indexed_source(
+            engine,
+            "src/b.ts",
+            "import { target } from './a';\n\nexport function caller() { return target(); }\n",
+            ts,
+            1,
+        );
+        put_indexed_source(
+            engine,
+            "src/c.ts",
+            "import { target } from './a';\nexport const handle = target;\n",
+            ts,
+            1,
+        );
+        put_indexed_source(
+            engine,
+            "src/d.ts",
+            "import { handle } from './c';\nexport function useHandle() { return handle(); }\n",
+            ts,
+            1,
+        );
+        put_indexed_source(
+            engine,
+            "src/e.ts",
+            "export function other(x: any) {\n  return x.target();\n}\n",
+            ts,
+            1,
+        );
+        let target = node_lang("target", "target", "src/a.ts", 1, 3, NodeKind::Function, ts);
+        let caller = node_lang("caller", "caller", "src/b.ts", 3, 3, NodeKind::Function, ts);
+        let handle = node_lang("handle", "handle", "src/c.ts", 2, 2, NodeKind::Constant, ts);
+        let use_handle = node_lang(
+            "useHandle",
+            "useHandle",
+            "src/d.ts",
+            2,
+            2,
+            NodeKind::Function,
+            ts,
+        );
+        let other = node_lang("other", "other", "src/e.ts", 1, 3, NodeKind::Function, ts);
+        let at = |mut edge: codegraph_core::types::Edge, line: i64| {
+            edge.line = Some(line);
+            edge
+        };
+        let edges = [
+            at(mk_edge(&caller.id, &target.id, EdgeKind::Calls), 3),
+            at(mk_edge(&handle.id, &target.id, EdgeKind::References), 2),
+            at(mk_edge(&use_handle.id, &handle.id, EdgeKind::Calls), 2),
+        ];
+        let parked = codegraph_core::types::UnresolvedRef {
+            id: None,
+            from_node_id: other.id.clone(),
+            reference_name: "target".to_string(),
+            reference_kind: EdgeKind::Calls,
+            line: 2,
+            col: 11,
+            candidates: None,
+            file_path: "src/e.ts".to_string(),
+            language: ts,
+            is_function_ref: false,
+            reference_subkind: None,
+        };
+        put_nodes(engine, &[target, caller, handle, use_handle, other]);
+        put_edges(engine, &edges);
+        engine.store.insert_unresolved_refs(&[parked]).unwrap();
+    }
+
+    fn explore_text(engine: &CodeGraphEngine, query: &str) -> String {
+        text_of(&engine.execute("codegraph_explore", &serde_json::json!({ "query": query })))
+    }
+
+    fn callers_text(engine: &CodeGraphEngine, symbol: &str) -> String {
+        text_of(&engine.execute(
+            "codegraph_callers",
+            &serde_json::json!({ "symbol": symbol }),
+        ))
+    }
+
+    /// While auto-sync is paused or stopped, a one-symbol explore answer
+    /// that lists a site in a file changed since its last sync is refused
+    /// and names the file, as `codegraph_callers` does for the same caller
+    /// (upstream `exploreOneSymbol` hands its files to the #1959 check).
+    #[test]
+    fn a_one_symbol_answer_naming_a_drifted_caller_file_is_refused_while_auto_sync_is_off() {
+        let mut engine = test_engine();
+        one_symbol_drift_project(&mut engine);
+        write_src(
+            &engine,
+            "src/b.ts",
+            "// rewritten\nexport function caller() {\n  return 2;\n}\n",
+        );
+
+        // No watcher in this process: the drifted caller is listed by its
+        // location only.
+        let healthy = explore_text(&engine, "target");
+        assert!(
+            healthy.contains("**`target`** (function) — defined at `src/a.ts:1`"),
+            "{healthy}"
+        );
+        assert!(healthy.contains("- `caller` — `src/b.ts:3`\n"), "{healthy}");
+
+        for (health, banner) in [
+            (
+                codegraph_watch::WatchHealth::Recovering {
+                    reason: "lock held".to_string(),
+                },
+                "⚠️ CodeGraph auto-sync is RECOVERING",
+            ),
+            (
+                codegraph_watch::WatchHealth::Disabled {
+                    reason: "inotify exhausted".to_string(),
+                },
+                "⚠️ CodeGraph auto-sync is DISABLED",
+            ),
+        ] {
+            let _guard =
+                codegraph_watch::register_watch_health_for_tests(&engine.project_root, health);
+            for refused in [
+                callers_text(&engine, "target"),
+                explore_text(&engine, "target"),
+            ] {
+                assert!(refused.starts_with(banner), "{refused}");
+                assert!(
+                    refused.contains("cannot answer from this index"),
+                    "{refused}"
+                );
+                assert!(refused.contains("\n- src/b.ts\n"), "{refused}");
+                assert!(!refused.contains("- src/a.ts"), "{refused}");
+                assert!(!refused.contains("defined at"), "{refused}");
+            }
+        }
+    }
+
+    /// The files a one-symbol answer reads from include the ones a callers
+    /// answer never names: the users of a value holding the definition and
+    /// the parked same-named references. Either drifted while auto-sync is
+    /// off refuses the answer; nothing drifted keeps it.
+    #[test]
+    fn a_one_symbol_answer_naming_a_drifted_holder_use_or_parked_reference_file_is_refused() {
+        let mut engine = test_engine();
+        one_symbol_drift_project(&mut engine);
+        let healthy = explore_text(&engine, "target");
+        assert!(
+            healthy.contains("  - `handle` is used by `useHandle` (`src/d.ts:2`)"),
+            "{healthy}"
+        );
+        assert!(
+            healthy.contains("- `other` — `src/e.ts:2`: `return x.target();`"),
+            "{healthy}"
+        );
+
+        let _guard = codegraph_watch::register_watch_health_for_tests(
+            &engine.project_root,
+            codegraph_watch::WatchHealth::Disabled {
+                reason: "inotify exhausted".to_string(),
+            },
+        );
+        let answered = explore_text(&engine, "target");
+        assert!(
+            answered.starts_with("⚠️ CodeGraph auto-sync is DISABLED"),
+            "{answered}"
+        );
+        assert!(!answered.contains("cannot answer"), "{answered}");
+        assert!(
+            answered.contains("**`target`** (function) — defined at `src/a.ts:1`"),
+            "{answered}"
+        );
+
+        write_src(
+            &engine,
+            "src/d.ts",
+            "export function useHandle() {\n  return 0;\n}\n",
+        );
+        write_src(&engine, "src/e.ts", "export const other = 1;\n");
+        let refused = explore_text(&engine, "target");
+        assert!(
+            refused.contains("cannot answer from this index"),
+            "{refused}"
+        );
+        assert!(refused.contains("\n- src/d.ts\n"), "{refused}");
+        assert!(refused.contains("\n- src/e.ts\n"), "{refused}");
+        for unchanged in ["- src/a.ts", "- src/b.ts", "- src/c.ts"] {
+            assert!(!refused.contains(unchanged), "{refused}");
+        }
+        // The callers answer names neither file, so it still answers.
+        let callers = callers_text(&engine, "target");
+        assert!(!callers.contains("cannot answer"), "{callers}");
+        assert!(callers.contains("caller"), "{callers}");
+    }
+
     /// Indexing records a file over the limit by its size stamp, so the probe
     /// compares it by that stamp, unread: a same-size rewrite is no drift
     /// (upstream #1910), as it is no change to sync.
