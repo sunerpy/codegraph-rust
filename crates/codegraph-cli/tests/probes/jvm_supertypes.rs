@@ -533,10 +533,15 @@ fn a_dotted_supertype_names_its_nested_type() {
         ),
         &[],
     );
+    // Upstream links `it.ready()` to the interface's `ready`, its one method
+    // of the name once the object's override is out of reach; here a
+    // receiver nothing types binds a single candidate only when it shares a
+    // word with the owner, and `it` shares none with `Task` (KNOWN_DIFFS
+    // "Receiver words"). Neither guesses the override.
     checks.eq(
-        "an override out of the object's reach leaves the interface's method",
+        "an override out of the object's reach is no guess for the call",
         callees(graph, "k::Tasks::next", "calls"),
-        &["k::Tasks::Task::ready"],
+        &[],
     );
     // An anonymous class's members.
     let anonymous_callees = |qualified_name: &str| -> Vec<String> {
