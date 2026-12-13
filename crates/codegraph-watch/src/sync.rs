@@ -7634,6 +7634,62 @@ pub(crate) mod tests {
         assert_eq!(edge_projection(&db), expected);
     }
 
+    /// A sync of an index whose Java marker is current re-resolves only
+    /// what its lanes call for: the marker is read before the sync's first
+    /// change withdraws it, so an unrelated edit re-resolves no other Java
+    /// file, and an edge a test removed by hand from one stays removed.
+    #[test]
+    fn a_java_sync_with_the_marker_current_re_resolves_no_unrelated_file() {
+        let version = Some(crate::java_heads::VERSION.to_string());
+        let dir = TestDir::new("java-heads-current");
+        let db = default_db_path(dir.path()).unwrap();
+        let initial = [
+            JAVA_ROOT,
+            JAVA_OTHER,
+            JAVA_BASE_ROOT,
+            JAVA_CHILD,
+            JAVA_SPARE,
+        ];
+        write_files(dir.path(), &initial);
+        sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+        assert_eq!(java_marker(&db), version);
+        let rows = head_rows(&db);
+        {
+            let store = Store::open(&db).unwrap();
+            let dropped = store
+                .connection()
+                .execute(
+                    "DELETE FROM edges WHERE kind = 'calls' AND target = (SELECT id FROM nodes \
+                     WHERE name = 'assist' AND qualified_name = 'app::Root::assist')",
+                    [],
+                )
+                .unwrap();
+            assert_eq!(dropped, 1, "the call edge removed by hand");
+        }
+        let without = edge_projection(&db);
+        write_files(dir.path(), &[JAVA_SPARE_EDITED]);
+        sync_changed_paths(dir.path(), &db, ["src/app/Spare.java"]).unwrap();
+        assert_eq!(java_marker(&db), version);
+        assert_eq!(head_rows(&db), rows);
+        assert!(
+            !edge_projection(&db)
+                .iter()
+                .any(|edge| edge.contains("Child::go -[calls]-> src/app/Root.java")),
+            "an unrelated edit re-resolved Child.java: {:#?}",
+            edge_projection(&db)
+        );
+        assert_eq!(
+            edge_projection(&db)
+                .into_iter()
+                .filter(|edge| !edge.contains("Spare"))
+                .collect::<Vec<_>>(),
+            without
+                .into_iter()
+                .filter(|edge| !edge.contains("Spare"))
+                .collect::<Vec<_>>()
+        );
+    }
+
     fn kotlin_marker(db: &Path) -> Option<String> {
         Store::open(db)
             .unwrap()
