@@ -37,6 +37,8 @@
 | 建立索引、同步、所有查询和所有 MCP 工具 | 不联网                   |
 | `codegraph self-update`、安装脚本       | GitHub，用于下载发布版本 |
 
+CodeGraph 不发送遥测数据。`codegraph serve` 接受 `--no-telemetry`，因此为原版 TypeScript CodeGraph 编写的 MCP 配置也能启动它，但这个参数不起任何作用。
+
 ## 监听连接
 
 | 服务                     | 监听位置                                                            | 说明                                                                                                                                                                                                                       |

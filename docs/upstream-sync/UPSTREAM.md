@@ -378,6 +378,28 @@ below remain immutable historical evidence.
 
 ## Sync log
 
+### 2026-12-13 — `fb71a9f4` (#3104) PORTED, its default KEEP-RUST, and `47526d20` accepted as a no-op: `init --local-only` keeps an existing index folder out of git, and `serve` accepts `--no-telemetry`
+
+The v1.6.4 audit recorded `fb71a9f4` (row 153) as `PARTIAL` and `47526d20`
+(row 148) as `N/A` in
+[`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md). This change ports
+the first, keeps the port's default, and accepts the second's flag as a
+documented no-op. The audit rows stay as recorded. It is on the branch and
+unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `fb71a9f4` init --local-only | **PORT** (default **KEEP-RUST**) | `makeGitignoreLocalOnly`, `isStaleDefaultGitignore` and `GITIGNORE_CONTENT` (`src/directory.ts` @ `461a5d87`), `applyLocalOnlyGitignore` and the `init` action's two calls (`src/bin/codegraph.ts`); `__tests__/local-only-gitignore.test.ts` | `make_local_only` (`crates/codegraph-cli/src/local_only.rs`), which `cmd_init` (`crates/codegraph-cli/src/main.rs`) runs after `Already initialized` and after a full build, over `read_regular_file_nofollow` and `managed_file::create_fresh` (`codegraph-core`) and `git_tracks` (`crates/codegraph-watch/src/git.rs`) | new `init --local-only`: a missing `.gitignore`, colby's default or one of its older defaults (LF or CRLF) becomes a lone `*`; a lone `*` is kept; a file with the user's own rules, a link or other entry that is not a regular file, and a default git tracks or cannot say it does not track are left, with a line saying why; the initialized project is not indexed again ([`cli.md`](../cli.md#codegraph-init---local-only--keep-the-index-folder-out-of-git)); a new index folder already gets the lone `*`, where colby's gets its shareable default ([`KNOWN_DIFFS.md`](KNOWN_DIFFS.md#the-index-folders-gitignore)); no graph or schema change; MCP goldens unchanged | `crates/codegraph-cli/tests/c_late_cli/local_only.rs` (colby's CLI cases and its library cases through the CLI, with a link, a CODEGRAPH_DIR folder, a folder holding only its config and, on Unix, an init that cannot run git; on Windows a junction); `local_only::tests` (`main.rs`'s module); `git_tracks` and `tracking` cases in `git::tests` (`codegraph-watch`) |
+| `47526d20` serve --no-telemetry | **N/A** (flag accepted, does nothing) | the `serve` action's `--no-telemetry` option (`src/bin/codegraph.ts` @ `461a5d87`), which sets `CODEGRAPH_TELEMETRY=0`; `__tests__/serve-no-telemetry.test.ts` | the `Serve` arguments (`crates/codegraph-cli/src/main.rs`) | `serve` accepts `--no-telemetry` and ignores it, so an MCP entry copied from colby's documentation starts the server; CodeGraph sends no telemetry, the value is not passed to the daemon and `CODEGRAPH_TELEMETRY` is not read ([`cli.md`](../cli.md#full-subcommand-table), the privacy pages of the site); no graph or schema change; MCP goldens unchanged | `serve_accepts_no_telemetry_and_answers_as_it_does_without` (`initialize` and `tools/list` byte for byte with and without the flag) and `serve_help_offers_no_telemetry` (`local_only.rs`); colby's test reads a telemetry queue the port never writes |
+
+colby's "keeps its default without the flag" case expects its shareable
+default from a plain `init` and fails on the port's default by design; the
+port's new index folder already ignores itself, so on a new project
+`init --local-only` says `already ignores itself` where colby's says
+`now ignores itself`. colby's "refuses an unsafe root before touching
+anything" case is the refusal of `init` the port already has: the guard runs
+before the index folder is looked at.
+
 ### 2026-12-13 — `9bfdd092` (#3099) PORTED: `codegraph cycles` lists the files that import each other in a circle
 
 The v1.6.4 audit recorded `9bfdd092` (row 149) as `PARTIAL` in

@@ -2176,3 +2176,29 @@ how a path is compared are in [`mcp.md`](../mcp.md#sensitive-folders).
   file keeps them; a file it makes for the first time gets the default
   permissions, as colby's does (`keep_permissions`, `shared.rs`; the
   [CLI reference](../cli.md#codegraph-install--uninstall--wire-up-ai-agents)).
+
+### The index folder's `.gitignore`
+
+- **A new index folder is local-only by default (v1.6.4 audit row 153).**
+  colby's `init` writes a shareable default into `.codegraph/.gitignore`
+  (`GITIGNORE_CONTENT`, `src/directory.ts`: its `# CodeGraph data files`
+  header, `*` and `!.gitignore`), meant to be committed, and only
+  `init --local-only` makes it the lone `*` that ignores itself too. The port
+  writes the lone `*` into every index folder it creates, so `--local-only`
+  matters only for a folder that existed before: one built before the port
+  wrote the file, one colby set up, or one holding only its config. On such a
+  folder the port's `--local-only` follows colby's
+  `makeGitignoreLocalOnly` (`local_only.rs`; the
+  [CLI reference](../cli.md#codegraph-init---local-only--keep-the-index-folder-out-of-git)),
+  with three differences:
+  - colby reads the entry through a link, and writes through it; the port
+    leaves a link, a junction or any entry that is not a regular file as it
+    is and says why;
+  - colby counts a file as untracked whenever `git ls-files --error-unmatch`
+    fails, so a git that is missing, times out or refuses the repository
+    (another user's, say) lets it rewrite a committed default; the port
+    counts only git's "not a git repository" and the exit for an unmatched
+    name as untracked, and leaves the file in every other case
+    (`git_tracks`, `codegraph-watch`);
+  - colby calls a lone `*` without a final newline your own rules; the port
+    says it already ignores itself.
