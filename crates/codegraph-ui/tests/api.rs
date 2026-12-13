@@ -288,6 +288,22 @@ async fn reports_a_write_ahead_log_index_as_journal_mode_wal() {
     assert_eq!(body["index"]["journalMode"], "wal", "{}", body["index"]);
 }
 
+/// An index whose database was switched to a rollback journal reports
+/// SQLite's own name for it, as `status` does.
+#[tokio::test]
+async fn reports_a_rollback_journal_index_as_journal_mode_delete() {
+    let project = Project::indexed(&[("src/app.ts", "export function app() { return 1; }\n")]);
+    let db = project.root().join(".codegraph").join("codegraph.db");
+    let conn = rusqlite::Connection::open(&db).expect("open the database");
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
+        .expect("switch the database to a rollback journal");
+    assert_eq!(mode, "delete");
+    drop(conn);
+    let body = project.viewer().json("/api/stats").await;
+    assert_eq!(body["index"]["journalMode"], "delete", "{}", body["index"]);
+}
+
 /// The frameworks list reads the project's manifests under the project's own
 /// read limit (`indexing.max_file_size`), the one the index was built under:
 /// with the limit raised to 4 MiB, a 2 MiB `package.json` naming React is
