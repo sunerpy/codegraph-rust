@@ -1047,8 +1047,9 @@ fn a_kotlin_object_expression_in_an_init_block_call_is_an_anonymous_class() {
     let indexed = Project::named("kotlin-init-object")
         .file(
             "k/Main.kt",
-            "package k\n\nfun helper() {}\n\nfun register(r: Runnable) {}\n\nclass Holder {\n    init {\n        register(object : Runnable {\n            override fun run() {\n                helper()\n            }\n        })\n    }\n}\n",
+            "package k\n\nfun helper() {}\n\nfun register(r: Runnable) {}\n\nclass Holder {\n    init {\n        register(object : Runnable {\n            override fun run() {\n                helper()\n            }\n\n            fun warmUp() {\n            }\n        })\n    }\n}\n",
         )
+        .file("k/Other.kt", "package k\n\nfun other() {\n    warmUp()\n}\n")
         .index();
     let graph = indexed.graph();
     let mut checks = Checks::new(graph);
@@ -1068,6 +1069,49 @@ fn a_kotlin_object_expression_in_an_init_block_call_is_an_anonymous_class() {
         "its override is its member",
         callees(graph, "k::Holder::<Runnable$anon@9>::run", "calls"),
         &["k::helper"],
+    );
+    // Its member is named only inside the declaration holding it, the
+    // class here: another file's bare `warmUp()` is not it.
+    checks.eq(
+        "its member is no bare call of another file",
+        callees(graph, "k::other", "calls"),
+        &[],
+    );
+    checks.finish();
+}
+
+/// A name written through a type is the one nested in that type
+/// (upstream #3188): `new Bucket.Impl()` in a class inheriting
+/// `Writer.Impl` builds `Bucket`'s, while a bare `new Impl()` there builds
+/// the inherited one.
+#[test]
+fn a_name_written_through_a_type_is_the_one_nested_in_it() {
+    let indexed = Project::named("java-through-type")
+        .file("src/o/L6.java", "package o;\n\npublic class L6 implements Writer {\n}\n")
+        .file(
+            "src/o/Writer.java",
+            "package o;\n\npublic interface Writer {\n    class Impl {\n    }\n}\n",
+        )
+        .file(
+            "src/o/Holder.java",
+            "package o;\n\npublic class Holder {\n    public interface Bucket {\n        class Impl {\n        }\n    }\n}\n",
+        )
+        .file(
+            "src/o/Written.java",
+            "package o;\n\nimport o.Holder.Bucket;\n\npublic class Written extends L6 {\n    Object make() {\n        return new Bucket.Impl();\n    }\n    Object own() {\n        return new Impl();\n    }\n}\n",
+        )
+        .index();
+    let graph = indexed.graph();
+    let mut checks = Checks::new(graph);
+    checks.eq(
+        "through the type, its own",
+        callees(graph, "o::Written::make", "instantiates"),
+        &["o::Holder::Bucket::Impl"],
+    );
+    checks.eq(
+        "bare, the inherited one",
+        callees(graph, "o::Written::own", "instantiates"),
+        &["o::Writer::Impl"],
     );
     checks.finish();
 }
