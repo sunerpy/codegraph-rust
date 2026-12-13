@@ -13,6 +13,7 @@
 //!   why; a link's target outside the project is not touched;
 //! - what opens the index afterwards keeps the file, and a default checked
 //!   out with Windows line endings is still recognized;
+//! - several conversions of one project at once all succeed;
 //! - `serve --mcp --no-telemetry` answers the session as `serve --mcp` does,
 //!   `initialize` byte for byte.
 //!
@@ -648,6 +649,83 @@ fn outside_a_git_repository_upstreams_default_is_converted() {
     assert_exit(&init, 0);
     assert_says(&init, ".codegraph/.gitignore now ignores itself");
     assert_eq!(fixture.read_gitignore(), LOCAL_ONLY);
+}
+
+/// Several `init --local-only` runs on one project at once each convert the
+/// default or find it converted, and none fails: each stages the new file
+/// under a name of its own, so none removes the file another is about to
+/// rename. Unix only: the test pins the staging names, and how Windows
+/// replaces a file other processes are reading at the same moment is not
+/// what it measures.
+#[cfg(unix)]
+#[test]
+fn concurrent_conversions_of_one_project_all_succeed() {
+    const RUNS: usize = 4;
+    const ROUNDS: usize = 12;
+    const ROUND_WITHIN: Duration = Duration::from_secs(120);
+    let Some(fixture) =
+        Fixture::indexed_repository("concurrent_conversions_of_one_project_all_succeed")
+    else {
+        return;
+    };
+    let logs = fixture.base.join("concurrent");
+    fs::create_dir_all(&logs).unwrap();
+
+    for round in 0..ROUNDS {
+        fixture.seed_gitignore(UPSTREAM_DEFAULT);
+        let mut runs: Vec<(PathBuf, Child)> = (0..RUNS)
+            .map(|run| {
+                let log = logs.join(format!("{round}-{run}.log"));
+                let out = fs::File::create(&log).unwrap();
+                let err = out.try_clone().unwrap();
+                let child = fixture
+                    .command(&["init", "-y", fixture.project_arg(), "--local-only"])
+                    .stdin(Stdio::null())
+                    .stdout(out)
+                    .stderr(err)
+                    .spawn()
+                    .expect("start the codegraph binary");
+                (log, child)
+            })
+            .collect();
+        let deadline = Instant::now() + ROUND_WITHIN;
+        let mut ended = vec![None; RUNS];
+        while ended.iter().any(Option::is_none) {
+            for ((_, child), status) in runs.iter_mut().zip(ended.iter_mut()) {
+                if status.is_none() {
+                    *status = child.try_wait().expect("poll an init");
+                }
+            }
+            if ended.iter().all(Option::is_some) {
+                break;
+            }
+            if Instant::now() >= deadline {
+                for (_, child) in &mut runs {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                panic!("round {round}: an init did not finish within {ROUND_WITHIN:?}");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        for ((log, _), status) in runs.iter().zip(&ended) {
+            let status = status.expect("every init ended");
+            assert!(
+                status.success(),
+                "round {round}: {status}: {}",
+                fs::read_to_string(log).unwrap_or_default()
+            );
+        }
+        assert_eq!(fixture.read_gitignore(), LOCAL_ONLY, "round {round}");
+    }
+
+    let staged: Vec<_> = fs::read_dir(fixture.index_root())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".gitignore") && name != ".gitignore")
+        .collect();
+    assert!(staged.is_empty(), "staging files left: {staged:?}");
+    assert_eq!(fixture.git_status(), "");
 }
 
 #[test]
