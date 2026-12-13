@@ -626,6 +626,42 @@ mod tests {
         assert_eq!(tracking(stand_in("exit 2"), timeout), GitTracking::Unknown);
     }
 
+    /// Up to git 2.55 a `.git` file naming a repository git cannot read (a
+    /// linked worktree whose main checkout moved, a submodule copied out)
+    /// says "not a git repository: <path>": a repository holds the folder,
+    /// and may track the file. Only git's words for finding no repository at
+    /// all, up to the root or to a mount point, are Untracked.
+    #[cfg(unix)]
+    #[test]
+    fn a_repository_git_cannot_read_is_unknown() {
+        let timeout = Duration::from_secs(10);
+        assert_eq!(
+            tracking(
+                stand_in("echo 'fatal: not a git repository: /x/.git/worktrees/y' >&2; exit 128"),
+                timeout
+            ),
+            GitTracking::Unknown
+        );
+        assert_eq!(
+            tracking(
+                stand_in(
+                    "echo 'fatal: not a git repository (or any of the parent directories): .git' >&2; exit 128"
+                ),
+                timeout
+            ),
+            GitTracking::Untracked
+        );
+        assert_eq!(
+            tracking(
+                stand_in(
+                    "printf 'fatal: not a git repository (or any parent up to mount point /x)\\nStopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).\\n' >&2; exit 128"
+                ),
+                timeout
+            ),
+            GitTracking::Untracked
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_git_that_does_not_finish_in_time_is_killed_and_unknown() {
