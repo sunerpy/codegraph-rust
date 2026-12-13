@@ -20250,3 +20250,273 @@ mod ancestor_room_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod ancestor_bound_tests {
+    use codegraph_core::types::{EdgeKind, Language, Node};
+
+    use super::{AncestorMemo, Includes};
+    use crate::types::{RefView, ResolutionContext};
+
+    impl AncestorMemo {
+        /// How many type references the pass's ancestor structure holds,
+        /// with what they are: each type's supertypes read, each written
+        /// name's writers and the answers kept.
+        pub(crate) fn held(&self) -> (usize, String) {
+            let (supertypes, writers) = self.index.get().map_or((0, 0), |index| {
+                (
+                    index
+                        .supertypes
+                        .iter()
+                        .filter_map(std::sync::OnceLock::get)
+                        .map(|types| types.len())
+                        .sum(),
+                    index.writers.values().map(Vec::len).sum(),
+                )
+            });
+            let (mut answers, mut names) = (0, 0);
+            for shard in &self.answers {
+                for includes in shard
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .values()
+                {
+                    names += 1;
+                    answers += match &**includes {
+                        Includes::Few(types) => types.len(),
+                        Includes::Many(bits) => 2 * bits.len(),
+                    };
+                }
+            }
+            (
+                supertypes + writers + answers,
+                format!(
+                    "{supertypes} supertypes read, {writers} writers, {answers} in the answers kept for {names} names ({} of {} bytes)",
+                    self.used(),
+                    self.room
+                ),
+            )
+        }
+    }
+
+    /// Index `files` (path, text) as the Java files of a fresh project.
+    fn indexed_java_files(
+        tag: &str,
+        files: &[(String, String)],
+    ) -> (std::path::PathBuf, codegraph_store::Store) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "cg-ancestor-bound-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let mut store = {
+            std::fs::create_dir_all(&root).expect("mkdir");
+            codegraph_store::Store::open(&root.join("index.db")).expect("open store")
+        };
+        for (path, text) in files {
+            let file = root.join(path);
+            std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+            std::fs::write(&file, text).expect("write");
+            let result = codegraph_extract::extract_file(&root, path).expect("extract");
+            store
+                .upsert_file(&codegraph_core::types::FileRecord {
+                    path: path.clone(),
+                    content_hash: "fixture".to_string(),
+                    language: Language::Java,
+                    size: 0,
+                    modified_at: 0,
+                    indexed_at: 0,
+                    node_count: result.nodes.len() as i64,
+                    errors: result.errors,
+                    generated: false,
+                })
+                .expect("upsert file");
+            store.upsert_nodes(&result.nodes).expect("upsert nodes");
+        }
+        (root, store)
+    }
+
+    /// The Java `Reader` reference on line `line` (1-based) of `text`.
+    fn reader_on(path: &str, text: &str, line: usize) -> RefView {
+        let written = text.lines().nth(line - 1).expect("the line");
+        RefView {
+            row_id: None,
+            from_node_id: String::new(),
+            reference_name: "Reader".to_string(),
+            reference_kind: EdgeKind::References,
+            line: i64::try_from(line).expect("line"),
+            column: i64::try_from(written.find("Reader").expect("the reference")).expect("column"),
+            file_path: path.to_string(),
+            language: Language::Java,
+            is_function_ref: false,
+            reference_subkind: None,
+        }
+    }
+
+    /// The wide layer: `interface Root extends A0, …, A{K-1}`, each `A{k}`
+    /// nesting a `Reader`, `N` classes implementing `Root` and a few sites
+    /// implementing it too, each with a `Reader` reference judged against
+    /// all `K` of them. Every site derives from every owner through `Root`,
+    /// two types up, and the pass holds no more type references than a few
+    /// for each type and each name a head writes, and reads the context no
+    /// more than a few times for each type, written name and question:
+    /// nothing kept by owner name and type grows with their product, so no
+    /// room for such answers fills (this many answers took more than 64 MiB
+    /// as bits).
+    #[test]
+    fn a_wide_layer_of_owner_names_is_judged_within_bounds() {
+        const OWNERS: usize = 18_000;
+        const IMPLEMENTERS: usize = 2_000;
+        const SITES: usize = 3;
+        const HELD_PER_ITEM: usize = 6;
+        const READS_PER_ITEM: usize = 16;
+        let path = "src/o/All.java";
+        let mut text = String::from("package o;\n\ninterface Root extends ");
+        text.push_str(
+            &(0..OWNERS)
+                .map(|owner| format!("A{owner}"))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        text.push_str(" {}\n");
+        for owner in 0..OWNERS {
+            text.push_str(&format!("interface A{owner} {{ interface Reader {{}} }}\n"));
+        }
+        for implementer in 0..IMPLEMENTERS {
+            text.push_str(&format!("class M{implementer} implements Root {{}}\n"));
+        }
+        let first_site = 4 + OWNERS + IMPLEMENTERS;
+        for site in 0..SITES {
+            text.push_str(&format!(
+                "class S{site} implements Root {{ Reader r() {{ return null; }} }}\n"
+            ));
+        }
+        let (root, store) = indexed_java_files("wide-layer", &[(path.to_string(), text.clone())]);
+        let store_context =
+            crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+        let readers: Vec<Node> = (0..OWNERS)
+            .map(|owner| {
+                store_context
+                    .get_nodes_by_qualified_name(&format!("o::A{owner}::Reader"))
+                    .pop()
+                    .expect("an owner's Reader")
+            })
+            .collect();
+        let context = crate::counted_context::CountedContext::new(&store_context);
+        let types = 1 + 2 * OWNERS + IMPLEMENTERS + SITES;
+        let written = OWNERS + IMPLEMENTERS + SITES;
+        let questions = SITES * OWNERS;
+        let mut wrong = None;
+        for site in 0..SITES {
+            let reference = reader_on(path, &text, first_site + site);
+            let judged = crate::java_scope::JavaTypeSite::new(&reference);
+            if let Some(unseen) = readers
+                .iter()
+                .find(|reader| !judged.visible(reader, &context))
+            {
+                wrong = Some(format!("S{site} does not see {}", unseen.qualified_name));
+                break;
+            }
+        }
+        let (held, what) = context.name_matcher_tables().java_ancestors().held();
+        let reads = context.reads();
+        let _ = std::fs::remove_dir_all(&root);
+        if let Some(why) = wrong {
+            panic!("{why}");
+        }
+        let held_bound = HELD_PER_ITEM * (types + written);
+        assert!(
+            held <= held_bound,
+            "the pass holds {held} type references, over {held_bound} for {types} types and {written} written names: {what}"
+        );
+        let read_bound = READS_PER_ITEM * (types + written + questions);
+        assert!(
+            reads <= read_bound,
+            "the pass read the context {reads} times, over {read_bound} for {types} types, {written} written names and {questions} questions"
+        );
+    }
+
+    /// The namesake family: `M` messages of one package, each `F{i} extends
+    /// Base` in its own file nesting `Builder extends Base.Builder`, so each
+    /// builder's written `Builder` means every builder of the package;
+    /// `Base.Builder implements Root`, `Root extends A0`, and `A0` nests a
+    /// `Reader`. A `Reader` reference in `F0`'s builder sees it (up through
+    /// the family), one in `Site0 extends Base` does not. The family's
+    /// builders are read once, not once for every builder, so the pass holds
+    /// and reads no more than a few type references for each type and each
+    /// name a head writes.
+    #[test]
+    fn a_namesake_family_is_read_and_held_once() {
+        const MESSAGES: usize = 600;
+        const HELD_PER_ITEM: usize = 6;
+        const READS_PER_ITEM: usize = 16;
+        let mut files = vec![
+            (
+                "src/p/Base.java".to_string(),
+                "package p;\n\npublic abstract class Base {\n    public abstract static class Builder implements Root {}\n}\n".to_string(),
+            ),
+            (
+                "src/p/Root.java".to_string(),
+                "package p;\n\npublic interface Root extends A0 {}\n".to_string(),
+            ),
+            (
+                "src/p/A0.java".to_string(),
+                "package p;\n\npublic interface A0 {\n    interface Reader {}\n}\n".to_string(),
+            ),
+            (
+                "src/p/Site0.java".to_string(),
+                "package p;\n\npublic class Site0 extends Base {\n    Reader r() { return null; }\n}\n".to_string(),
+            ),
+        ];
+        for message in 0..MESSAGES {
+            let body = if message == 0 {
+                "        Reader r() { return null; }\n"
+            } else {
+                ""
+            };
+            files.push((
+                format!("src/p/F{message}.java"),
+                format!(
+                    "package p;\n\npublic final class F{message} extends Base {{\n    public static final class Builder extends Base.Builder {{\n{body}    }}\n}}\n"
+                ),
+            ));
+        }
+        let (root, store) = indexed_java_files("namesake-family", &files);
+        let store_context =
+            crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+        let reader = store_context
+            .get_nodes_by_qualified_name("p::A0::Reader")
+            .pop()
+            .expect("A0's Reader");
+        let context = crate::counted_context::CountedContext::new(&store_context);
+        let in_builder = reader_on("src/p/F0.java", &files[4].1, 5);
+        let in_site = reader_on("src/p/Site0.java", &files[3].1, 4);
+        let seen = (
+            crate::java_scope::is_java_type_visible(&reader, &in_builder, &context),
+            crate::java_scope::is_java_type_visible(&reader, &in_site, &context),
+        );
+        let (held, what) = context.name_matcher_tables().java_ancestors().held();
+        let reads = context.reads();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(
+            seen,
+            (true, false),
+            "F0's builder and Site0 seeing A0's Reader"
+        );
+        let types = 2 * MESSAGES + 6;
+        let written = 2 * MESSAGES + 3;
+        let held_bound = HELD_PER_ITEM * (types + written);
+        assert!(
+            held <= held_bound,
+            "the pass holds {held} type references, over {held_bound} for {types} types and {written} written names: {what}"
+        );
+        let read_bound = READS_PER_ITEM * (types + written + 2);
+        assert!(
+            reads <= read_bound,
+            "the pass read the context {reads} times, over {read_bound} for {types} types, {written} written names and 2 questions"
+        );
+    }
+}
