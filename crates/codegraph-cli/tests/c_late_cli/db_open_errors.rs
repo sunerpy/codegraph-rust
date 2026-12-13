@@ -526,6 +526,51 @@ fn a_database_this_process_may_not_open_says_what_to_check() {
     fixture.assert_search_answers("restoring the database's mode");
 }
 
+/// The error line names the database by its path wherever SQLite's message
+/// names the file it could not open, as SQLite names a path it is handed:
+/// `codegraph` prints no URI of its own making.
+#[test]
+fn a_database_this_process_may_not_open_is_named_by_its_path() {
+    let fixture = Fixture::indexed("cantopen-path");
+    let db = fixture.db();
+    let mode = fs::metadata(&db).unwrap().permissions().mode() & 0o7777;
+    set_mode(&db, 0o000);
+    if fs::read(&db).is_ok() {
+        set_mode(&db, mode);
+        eprintln!(
+            "skipped: a mode 000 file can still be read (running as root), so the database \
+             cannot be made unreadable"
+        );
+        return;
+    }
+    let search = fixture.search();
+    set_mode(&db, mode);
+
+    assert_eq!(search.status.code(), Some(1), "{}", describe(&search));
+    let stderr = stderr(&search);
+    assert!(
+        !stderr.contains("?mode=ro") && !stderr.contains("immutable"),
+        "{}",
+        describe(&search)
+    );
+    if stderr.contains(CANTOPEN_HINT) {
+        let shown = db.display();
+        let message = format!("unable to open database file: {shown}");
+        assert_eq!(
+            stderr.lines().next(),
+            Some(
+                format!(
+                    "Error: failed to open SQLite database {shown}: {message}: {message}: Error \
+                     code 14: unable to open database file"
+                )
+                .as_str()
+            ),
+            "{}",
+            describe(&search)
+        );
+    }
+}
+
 #[test]
 fn a_text_file_in_place_of_the_database_names_the_recovery_that_works() {
     let fixture = Fixture::indexed("notadb");

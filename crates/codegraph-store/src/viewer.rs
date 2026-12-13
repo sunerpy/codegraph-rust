@@ -143,12 +143,6 @@ impl Store {
         )
     }
 
-    /// `PRAGMA journal_mode`.
-    pub fn journal_mode(&self) -> rusqlite::Result<String> {
-        self.connection()
-            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
-    }
-
     fn batched_edges(
         &self,
         column: &str,

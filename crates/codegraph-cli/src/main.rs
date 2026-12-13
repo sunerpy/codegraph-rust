@@ -3282,7 +3282,7 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<Vec<String>> {
             "edgeCount": counts.edge_count,
             "dbSizeBytes": db_size,
             "backend": "rusqlite",
-            "journalMode": journal_mode(&store)?,
+            "journalMode": store.journal_mode()?,
             "nodesByKind": map_counts(nodes_by_kind.clone()),
             "languages": files_by_language.iter().filter(|(_, c)| *c > 0).map(|(l, _)| l).collect::<Vec<_>>(),
             "filesByLanguage": map_counts(files_by_language.iter().filter(|(_, c)| *c > 0).cloned().collect()),
@@ -3335,7 +3335,7 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<Vec<String>> {
     println!("  DB Size:   {:.2} MB", db_size as f64 / 1024.0 / 1024.0);
     print_wal_status(wal_size, db_size);
     println!("  Backend:   rusqlite - bundled SQLite");
-    println!("  Journal:   {}\n", journal_mode(&store)?);
+    println!("  Journal:   {}\n", store.journal_mode()?);
     println!("  DB Path:   {}", db.display());
     println!(
         "  Daemon:    {}\n",
@@ -11368,27 +11368,6 @@ fn project_name_tokens(project: &Path) -> HashSet<String> {
 
 fn latest_indexed_at(store: &Store) -> Result<Option<i64>> {
     Ok(store.all_files()?.iter().map(|f| f.indexed_at).max())
-}
-
-fn journal_mode(store: &Store) -> Result<String> {
-    // A state-gated reader executes queries against a private deserialized
-    // in-memory image so it cannot create `-wal`/`-shm` sidecars. Its PRAGMA
-    // therefore reports `memory`, not the authoritative main database's mode.
-    // While the Store retains its shared lease, inspect SQLite's two format
-    // bytes instead: 2/2 is the durable WAL marker. Fall back to PRAGMA for
-    // legacy/non-WAL stores where the header cannot distinguish every rollback
-    // journal variant.
-    let mut header = [0_u8; 20];
-    codegraph_core::source_file::open_regular_file(store.path())?
-        .0
-        .read_exact(&mut header)?;
-    if header.starts_with(b"SQLite format 3\0") && header[18] == 2 && header[19] == 2 {
-        return Ok("wal".to_string());
-    }
-    store
-        .connection()
-        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
-        .map_err(Into::into)
 }
 
 fn map_counts(entries: Vec<(String, i64)>) -> serde_json::Value {

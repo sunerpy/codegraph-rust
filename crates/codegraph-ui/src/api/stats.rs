@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use super::Ctx;
 use super::source::max_file_size;
 use super::wire::{BLAST_DEPTH, HUB_THRESHOLD, UNCERTAIN_BELOW};
-use crate::respond::ApiResult;
+use crate::respond::{ApiError, ApiResult};
 
 /// Symbols measured for the depth-3 radius denominator.
 const BLAST_SCALE_SAMPLE: i64 = 24;
@@ -114,7 +114,11 @@ pub fn build(ctx: &Ctx<'_>) -> ApiResult<Value> {
             "version": built_with_version,
             "extractionVersion": extraction_version,
             "backend": "rusqlite",
-            "journalMode": store.journal_mode()?,
+            // As `status` reports it: `wal` for a write-ahead-log database,
+            // which upstream's `getJournalMode()` reports too.
+            "journalMode": store
+                .journal_mode()
+                .map_err(|error| ApiError::internal(error.to_string()))?,
             "pendingReferences": store.unresolved_refs_count()?,
             "generatedFiles": store.generated_file_count()?,
             // The viewer never runs a syncing watcher of its own.

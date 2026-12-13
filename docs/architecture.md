@@ -216,7 +216,9 @@ The index-state slots keep their own link check and are read through
 `open_regular_file` within `STATE_READ_LIMIT`; a slot that is present but is
 not a regular file, is larger than that, or cannot be read makes the index
 `corrupt`. A database path that is a FIFO, device or socket is refused before
-SQLite opens it.
+SQLite opens it. A read opens the index database itself through SQLite, where
+it is: SQLite reads the pages each query needs, and nothing copies the file
+into memory first ([`data-model.md`](data-model.md#connection-policy)).
 
 An indexing pass sorts a failed source read with `SourceText::of_failed_read`.
 A path that names no regular file any more (`NotFound`, `NotADirectory`, a
