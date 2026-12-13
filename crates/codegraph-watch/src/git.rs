@@ -1,6 +1,9 @@
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
@@ -71,6 +74,117 @@ pub fn hide_console_window(command: &mut Command) -> &mut Command {
         command.creation_flags(CREATE_NO_WINDOW);
     }
     command
+}
+
+/// What git says about one file, as [`git_tracks`] asks it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitTracking {
+    /// The repository holding the file tracks it.
+    Tracked,
+    /// The repository holding the file does not track it, or no repository
+    /// holds it.
+    Untracked,
+    /// Git gave no answer: it did not start, did not finish in time, or
+    /// failed for another reason. A caller treats the file as tracked.
+    Unknown,
+}
+
+/// How much of git's stderr [`git_tracks`] keeps; the rest is read and
+/// dropped, so git never waits on a full pipe.
+const TRACKING_STDERR_KEPT: u64 = 4 * 1024;
+
+/// The line git starts with when it found no repository in a folder or any
+/// folder above it, up to the root. Git that stopped earlier words it
+/// otherwise, and those words do not count: "(or any parent up to mount
+/// point …)" at a file system boundary, which [`git_tracks`] asks git to
+/// cross, and, up to git 2.55, "not a git repository: <path>" for a `.git`
+/// file naming a repository git cannot read (`READ_GITFILE_ERR_NOT_A_REPO`
+/// in `setup.c`). A repository may hold the folder in both cases.
+const NO_REPOSITORY: &str = "fatal: not a git repository (or any of the parent directories)";
+
+/// Whether git tracks the entry `name` of the folder `dir`: `git
+/// --no-optional-locks ls-files --error-unmatch -- <name>` run in `dir` as
+/// [`git_command`] runs git, under the deadline of the other git calls
+/// (`git_pending`), and killed at it. Git looks for the repository in every
+/// folder above `dir`: across file systems (`GIT_DISCOVERY_ACROSS_FILESYSTEM`
+/// set), so an index folder mounted on its own inside a checkout is still
+/// in it, and past any `GIT_CEILING_DIRECTORIES` (removed), which could
+/// otherwise stop it between `dir` and the repository. Exit 0 is
+/// [`GitTracking::Tracked`]; exit 1, the name matching nothing git knows,
+/// is [`GitTracking::Untracked`], and so is git finding no repository in
+/// `dir` or above it (`NO_REPOSITORY`). Anything else is
+/// [`GitTracking::Unknown`]: a repository git refuses to read (another
+/// user's, say) or one a `.git` file names that git cannot open may still
+/// track the file.
+pub fn git_tracks(dir: &Path, name: &str) -> GitTracking {
+    let mut command = git_command(dir);
+    command
+        .env("GIT_DISCOVERY_ACROSS_FILESYSTEM", "1")
+        .env_remove("GIT_CEILING_DIRECTORIES");
+    // Untranslated messages, so finding no repository is told apart from
+    // the other fatal errors, which exit with the same 128. Should a later
+    // git word it differently, the answer is Unknown, never Untracked.
+    command.env("LC_ALL", "C").env_remove("LANGUAGE");
+    command
+        .args(["--no-optional-locks", "ls-files", "--error-unmatch", "--"])
+        .arg(name);
+    tracking(command, crate::git_pending::GIT_TIMEOUT)
+}
+
+/// [`git_tracks`] for a prepared `command` and `timeout`.
+fn tracking(mut command: Command, timeout: Duration) -> GitTracking {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let Ok(mut child) = command.spawn() else {
+        return GitTracking::Unknown;
+    };
+    let deadline = Instant::now() + timeout;
+    let (sender, said) = mpsc::channel();
+    if let Some(mut stderr) = child.stderr.take() {
+        std::thread::spawn(move || {
+            let mut kept = Vec::new();
+            let read = (&mut stderr)
+                .take(TRACKING_STDERR_KEPT)
+                .read_to_end(&mut kept)
+                .and_then(|_| std::io::copy(&mut stderr, &mut std::io::sink()));
+            let _ = sender.send(read.map(|_| kept));
+        });
+    }
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return GitTracking::Unknown;
+            }
+        }
+    };
+    match status.code() {
+        Some(0) => GitTracking::Tracked,
+        Some(1) => GitTracking::Untracked,
+        Some(128) => {
+            // A process git left behind may hold the pipe open: the wait
+            // shares git's deadline.
+            let left = deadline.saturating_duration_since(Instant::now());
+            match said.recv_timeout(left) {
+                Ok(Ok(text))
+                    if String::from_utf8_lossy(&text)
+                        .lines()
+                        .any(|line| line.starts_with(NO_REPOSITORY)) =>
+                {
+                    GitTracking::Untracked
+                }
+                _ => GitTracking::Unknown,
+            }
+        }
+        _ => GitTracking::Unknown,
+    }
 }
 
 pub fn install_git_sync_hooks(project_root: impl AsRef<Path>) -> Result<GitHookResult> {
@@ -447,5 +561,147 @@ mod tests {
             !hooks_dir.join("post-merge").exists(),
             "a shebang+marker-only hook is deleted on remove"
         );
+    }
+
+    #[test]
+    fn git_tracks_a_file_in_the_index_and_not_one_outside_it() {
+        let repo = TestDir::new("git-tracks");
+        if !git_init(repo.path()) {
+            eprintln!("skipping: git init unavailable");
+            return;
+        }
+        let dir = repo.path().join("sub");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("kept"), "kept\n").unwrap();
+        fs::write(dir.join("new"), "new\n").unwrap();
+        let added = git_command(repo.path())
+            .args(["add", "--", "sub/kept"])
+            .output()
+            .unwrap();
+        assert!(added.status.success(), "git add: {added:?}");
+
+        assert_eq!(git_tracks(&dir, "kept"), GitTracking::Tracked);
+        assert_eq!(git_tracks(&dir, "new"), GitTracking::Untracked);
+        assert_eq!(git_tracks(&dir, "missing"), GitTracking::Untracked);
+    }
+
+    #[test]
+    fn git_tracks_nothing_outside_a_repository() {
+        let plain = TestDir::new("git-tracks-plain");
+        let runs = git_command(plain.path())
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success());
+        if !runs {
+            eprintln!("skipping: git unavailable");
+            return;
+        }
+        fs::write(plain.path().join("file"), "file\n").unwrap();
+        assert_eq!(git_tracks(plain.path(), "file"), GitTracking::Untracked);
+    }
+
+    #[test]
+    fn a_git_that_does_not_start_is_unknown() {
+        let dir = TestDir::new("git-tracks-no-git");
+        let mut command = Command::new(dir.path().join("no-such-git"));
+        command.current_dir(dir.path());
+        assert_eq!(
+            tracking(command, Duration::from_secs(10)),
+            GitTracking::Unknown
+        );
+    }
+
+    /// `sh -c <script>` in place of git.
+    #[cfg(unix)]
+    fn stand_in(script: &str) -> Command {
+        let mut command = Command::new("sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_no_repository_among_the_fatal_errors_is_untracked() {
+        let timeout = Duration::from_secs(10);
+        assert_eq!(
+            tracking(
+                stand_in(
+                    "echo 'fatal: not a git repository (or any of the parent directories): .git' >&2; exit 128"
+                ),
+                timeout
+            ),
+            GitTracking::Untracked
+        );
+        assert_eq!(
+            tracking(
+                stand_in(
+                    "echo 'fatal: detected dubious ownership in repository at /x' >&2; exit 128"
+                ),
+                timeout
+            ),
+            GitTracking::Unknown
+        );
+        assert_eq!(
+            tracking(stand_in("exit 128"), timeout),
+            GitTracking::Unknown
+        );
+        assert_eq!(tracking(stand_in("exit 2"), timeout), GitTracking::Unknown);
+    }
+
+    /// Up to git 2.55 a `.git` file naming a repository git cannot read (a
+    /// linked worktree whose main checkout moved, a submodule copied out)
+    /// says "not a git repository: <path>": a repository holds the folder,
+    /// and may track the file. Only git's words for finding no repository in
+    /// the folder or any folder above it are Untracked.
+    #[cfg(unix)]
+    #[test]
+    fn a_repository_git_cannot_read_is_unknown() {
+        let timeout = Duration::from_secs(10);
+        assert_eq!(
+            tracking(
+                stand_in("echo 'fatal: not a git repository: /x/.git/worktrees/y' >&2; exit 128"),
+                timeout
+            ),
+            GitTracking::Unknown
+        );
+        assert_eq!(
+            tracking(
+                stand_in(
+                    "echo 'fatal: not a git repository (or any of the parent directories): .git' >&2; exit 128"
+                ),
+                timeout
+            ),
+            GitTracking::Untracked
+        );
+    }
+
+    /// Git that stopped looking at a file system boundary has not looked in
+    /// the folders above it, where a repository may hold the folder: an
+    /// index folder mounted on its own (a container volume, a tmpfs) inside
+    /// a checkout.
+    #[cfg(unix)]
+    #[test]
+    fn a_search_stopped_at_a_file_system_boundary_is_unknown() {
+        assert_eq!(
+            tracking(
+                stand_in(
+                    "printf 'fatal: not a git repository (or any parent up to mount point /x)\\nStopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).\\n' >&2; exit 128"
+                ),
+                Duration::from_secs(10)
+            ),
+            GitTracking::Unknown
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_git_that_does_not_finish_in_time_is_killed_and_unknown() {
+        let started = Instant::now();
+        // `exec`, so the process killed at the deadline is the one sleeping.
+        assert_eq!(
+            tracking(stand_in("exec sleep 30"), Duration::from_millis(200)),
+            GitTracking::Unknown
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 }

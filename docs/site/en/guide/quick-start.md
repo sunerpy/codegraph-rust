@@ -96,7 +96,10 @@ Indexed 4 files
 `init` creates `.codegraph/` in the project and indexes every file it recognises. Files ignored by `.gitignore`, and
 dependency and build directories such as `node_modules` and `target`, are left out. A newly created index directory
 contains its own `.gitignore`, so the local cache stays out of `git status`. CodeGraph does not add that file to an
-index directory that already existed; add the directory to the project's `.gitignore` yourself in that case.
+index directory that already existed unless you ask: `codegraph init . -y --local-only` gives it the same `.gitignore`
+and leaves a file with your own rules, or one committed to the repository, as it is
+([details](../../../cli.md#codegraph-init---local-only--keep-the-index-folder-out-of-git)). You can also add the
+directory to the project's `.gitignore` yourself.
 
 ## 2. Check it
 

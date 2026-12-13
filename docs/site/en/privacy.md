@@ -41,6 +41,9 @@ the git repository root it starts in, when that root has no index yet
 | Indexing, sync, every query and every MCP tool | nothing                       |
 | `codegraph self-update`, the install scripts   | GitHub, to download a release |
 
+CodeGraph sends no telemetry. `codegraph serve` accepts `--no-telemetry`, so MCP configurations written for the
+original TypeScript CodeGraph still start it, but the flag does nothing.
+
 ## What listens for connections
 
 | Server                   | Listens on                                                                                          | Notes                                                                                                                                                                                                                                                                                       |

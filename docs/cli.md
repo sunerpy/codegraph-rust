@@ -26,14 +26,14 @@
 | `skill update`    | Refresh the installed skill and marker-managed agent instructions                                                             | `-t/--target`, `--global`, `--local`, `--force`, `--diff`, `--dry-run`                                                                     |
 | `skill uninstall` | Remove the skill from agent skill directories                                                                                 | `-t/--target`, `--global`, `--local`, `-y/--yes`                                                                                           |
 | `skill status`    | Report install state per agent (up to date / locally modified / outdated / not installed)                                     | `-t/--target`, `--global`, `--local`                                                                                                       |
-| `init`            | Initialize `.codegraph/` and run the first full index                                                                         | `[path]`, `-t/--target` (also write project-level MCP config; default `none`), `-y/--yes`                                                  |
+| `init`            | Initialize `.codegraph/` and run the first full index                                                                         | `[path]`, `-t/--target` (also write project-level MCP config; default `none`), `-y/--yes`, `--local-only`                                  |
 | `uninit`          | Delete the project's `.codegraph/` index                                                                                      | `[path]`, `-f/--force`                                                                                                                     |
 | `index`           | (Re-)index in full                                                                                                            | `[path]`, `-f/--force`, `-q/--quiet`, `-v/--verbose`                                                                                       |
 | `sync`            | Incremental sync: re-index only changed files, drop deleted ones, re-resolve                                                  | `[path]`, `-q/--quiet`                                                                                                                     |
 | `status`          | Print index stats (files/nodes/edges/DB size/journal, files with symbols per language)                                        | `[path]`, `-j/--json`, `--strict`                                                                                                          |
 | `search`          | FTS5 + multi-signal scored symbol search                                                                                      | `<search>`, `-p`, `-l/--limit`, `-k/--kind`, `-j/--json`, `--strict`                                                                       |
 | `files`           | List indexed files (tree/flat/grouped/package)                                                                                | `-p`, `--filter <DIR>`, `--language <LANG>`, `--pattern`, `--tests`, `--no-tests`, `--format`, `--max-depth`, `-j`                         |
-| `serve`           | Start the server; `--mcp` enters MCP stdio mode                                                                               | `-p`, `--mcp`, `--no-watch`                                                                                                                |
+| `serve`           | Start the server; `--mcp` enters MCP stdio mode                                                                               | `-p`, `--mcp`, `--no-watch`, `--no-telemetry` (accepted, does nothing)                                                                     |
 | `unlock`          | Clear a daemon record no daemon owns (keeps one a daemon may own)                                                             | `[path]`                                                                                                                                   |
 | `callers`         | Who calls a symbol (along calls/references/imports)                                                                           | `<symbol>`, `-p`, `-l`, `-j`, `--strict`, `--file <FILE>`                                                                                  |
 | `callees`         | What a symbol calls                                                                                                           | `<symbol>`, `-p`, `-l`, `-j`, `--strict`, `--file <FILE>`                                                                                  |
@@ -233,6 +233,11 @@ the query, and absolute, `..`, or symlink-escaping paths are never followed.
 > both disable the live file watcher. See
 > [Daemon, watch & environment variables](#daemon-watch--environment-variables)
 > for the full env-var reference.
+
+> **Note:** `serve` accepts `--no-telemetry` so that an MCP configuration written
+> for upstream CodeGraph, which passes it, starts this server. CodeGraph sends no
+> telemetry, so the flag does nothing: it is not passed to the daemon, and
+> `CODEGRAPH_TELEMETRY` is not read.
 
 > **`init`, `index` and `sync` refuse a folder no index may be built in**, such
 > as exactly `$HOME`, the filesystem root or a sensitive folder; see
@@ -624,7 +629,7 @@ the same target values as `install` (csv ids such as `kiro,cursor`, plus `auto`,
 config and its `--path` are written under the project being initialized, even when
 the `[path]` argument differs from the current directory. It is idempotent.
 
-When CodeGraph creates a previously absent index root, it first checks by file identity that the project folder it opened is the one the command resolved; when that folder, or a folder above it, was replaced in between, the command fails and creates nothing. Before it adds the lock to an index root that already exists with no lock and no index state, such as one holding only `config.toml`, it makes the same identity check; when the check fails, the command fails and adds nothing. When it creates a new index root, it also creates a nested `.gitignore` containing only `*` (`<project>/.codegraph/.gitignore` by default, or under the `CODEGRAPH_DIR` override). The file is created relative to a no-follow directory capability, without following or replacing an existing entry, and only after the new root's exclusive lease is held. An index root that already existed never gets a `.gitignore` backfilled, so unrelated files in a pre-existing custom root do not become hidden. The project's own root `.gitignore` is never created or changed. Failure to create this convenience file logs a warning but does not abort indexing.
+When CodeGraph creates a previously absent index root, it first checks by file identity that the project folder it opened is the one the command resolved; when that folder, or a folder above it, was replaced in between, the command fails and creates nothing. Before it adds the lock to an index root that already exists with no lock and no index state, such as one holding only `config.toml`, it makes the same identity check; when the check fails, the command fails and adds nothing. When it creates a new index root, it also creates a nested `.gitignore` containing only `*` (`<project>/.codegraph/.gitignore` by default, or under the `CODEGRAPH_DIR` override). The file is created relative to a no-follow directory capability, without following or replacing an existing entry, and only after the new root's exclusive lease is held. `init`, `index` and `sync` never backfill a `.gitignore` into an index root that already existed, so unrelated files in a pre-existing custom root do not become hidden; [`init --local-only`](#codegraph-init---local-only--keep-the-index-folder-out-of-git) converts one when you ask for it. The project's own root `.gitignore` is never created or changed. Failure to create this convenience file logs a warning but does not abort indexing.
 
 ```bash
 codegraph init                       # index only — no MCP config written (default none)
@@ -632,6 +637,59 @@ codegraph init --yes                 # same init flow, explicit non-interactive 
 codegraph init --target=kiro         # index, then write this project's .kiro/settings/mcp.json with --path
 codegraph init . --target=kiro,cursor  # index + wire both editors project-level
 codegraph init /path/to/proj -t auto  # index that project + wire detected editors there
+```
+
+### `codegraph init --local-only` — keep the index folder out of git
+
+`init --local-only` makes the index root's `.gitignore` (`.codegraph/.gitignore`,
+or the one in the `CODEGRAPH_DIR` folder) a lone `*`, which ignores the file
+itself too, so `git status` shows nothing of CodeGraph's and nothing asks to be
+committed. A new index root gets that file anyway. The flag also converts an
+index root that existed before:
+
+- in a project that is already initialized, right after the `Already initialized`
+  lines, without indexing again;
+- after the first build of an index root that held only its config, such as
+  `config.toml`.
+
+What it does with the entry it finds, and the line it prints (`<root>` is the
+index root's folder name):
+
+| `.gitignore` before                                                                                                                                                               | Result    | Printed                                                                                                            |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------- | ------------------------------------------------------------------------------------------------------------------ |
+| missing                                                                                                                                                                           | written   | `<root>/.gitignore now ignores itself, so nothing of CodeGraph's shows in git.`                                    |
+| a lone `*`, with or without a final LF or CRLF                                                                                                                                    | unchanged | `<root>/.gitignore already ignores itself.`                                                                        |
+| the shareable default upstream CodeGraph generates, or one of its older defaults (its `# CodeGraph data files` header and no `*` line), with LF or CRLF endings                   | written   | `<root>/.gitignore now ignores itself, …`                                                                          |
+| such a default that git tracks                                                                                                                                                    | left      | `Left <root>/.gitignore as it is because it is committed to this repository, so changing it would show up in git.` |
+| such a default, when git does not run, does not answer within 10 s, or fails for any reason but finding no repository (`not a git repository (or any of the parent directories)`) | left      | `Left <root>/.gitignore as it is because git could not say whether it is committed, …`                             |
+| any other content, a file that is not UTF-8, or one over 64 KiB                                                                                                                   | left      | `Left <root>/.gitignore as it is because it has your own rules. …`                                                 |
+| a link (dangling or not), a junction, a folder or another entry that is not a regular file                                                                                        | left      | `Left <root>/.gitignore as it is because it is a link or not a regular file, …`                                    |
+
+To tell whether git tracks the file, init runs
+`git ls-files --error-unmatch -- .gitignore` in the index root, with git's
+repository-selection variables (`GIT_DIR`, `GIT_WORK_TREE` and the like) and
+`GIT_CEILING_DIRECTORIES` removed and `GIT_DISCOVERY_ACROSS_FILESYSTEM=1`, so
+git looks for the repository in every folder above the index root, across file
+systems: an index root mounted on its own inside a checkout (a container
+volume, a tmpfs) is still in that checkout. Outside a git repository the file
+counts as untracked. A `.git` file naming a repository git cannot read (a
+linked worktree whose main checkout moved, say) is not outside one, and the
+file is left; git 2.55 and earlier word that case
+`not a git repository: <path>`. Git looks past a `.git` it does not
+recognize, whether a folder it may not read (mode `000`), a link to a
+repository that is not there (on a disk that is not mounted, say) or a folder
+without `HEAD`, and reports no repository in the same words as when there is
+none, so the file counts as untracked there too. The entry is read without
+following a link, and the new content is written to a new file in the index
+root, named for this process (`.gitignore.<pid>.<random>.tmp`), and renamed
+over the old entry, so nothing a link names is ever written and two inits
+converting one folder at once never remove each other's file. Every case in
+the table exits 0; an error reading or writing the file fails the command.
+`sync`, `status`, `index` and a later `init` keep the file as it is.
+
+```bash
+codegraph init --local-only            # new project: index, .gitignore of a lone *
+codegraph init . -y --local-only       # initialized project: convert, no reindex
 ```
 
 ---

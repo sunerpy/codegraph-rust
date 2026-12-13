@@ -84,7 +84,7 @@ pub const GIT_PENDING_KEY: &str = "git_pending_state";
 /// recorded commit does not hold to `dirty`; a record of another version, or
 /// one missing a field, proves nothing.
 const RECORD_VERSION: u32 = 3;
-const GIT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 const GIT_MAX_STDOUT: u64 = 64 * 1024 * 1024;
 /// How much of git's stderr is kept for the log; the rest is read and dropped,
 /// so git never waits on a full pipe.
