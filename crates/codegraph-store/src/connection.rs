@@ -313,17 +313,17 @@ pub enum StoreError {
         #[source]
         source: std::io::Error,
     },
+    #[error("failed to read the journal mode of SQLite database {path}: {source}")]
+    ReadJournalMode {
+        path: PathBuf,
+        #[source]
+        source: rusqlite::Error,
+    },
     #[error("failed to read extraction stamp from SQLite database {path}: {source}")]
     ReadExtractionStamp {
         path: PathBuf,
         #[source]
         source: rusqlite::Error,
-    },
-    #[error("failed to read SQLite database bytes from {path}: {source}")]
-    ReadDatabase {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
     },
     #[error("SQLite database {path} has an invalid extraction stamp: {issue}")]
     InvalidExtractionStamp {
@@ -433,10 +433,9 @@ pub fn refusal_beside_the_uninit_tombstone(
 #[derive(Debug)]
 pub struct Store {
     // Field order is protocol behavior: Rust drops fields in declaration order,
-    // so both SQLite connections close before the final retained lease owner
+    // so the SQLite connection closes before the final retained lease owner
     // can unlock.
     pub(crate) conn: Connection,
-    _source_conn: Option<Connection>,
     path: PathBuf,
     access: StoreAccess,
     guarded_paths: Option<IndexPaths>,
@@ -485,7 +484,6 @@ impl Store {
 
         Ok(Self {
             conn,
-            _source_conn: None,
             path: db_path.to_path_buf(),
             access: StoreAccess::Legacy,
             guarded_paths: None,
@@ -811,7 +809,6 @@ impl Store {
                     .map_err(|error| migration_error(&db_path, error, true))?;
                 let store = Self {
                     conn,
-                    _source_conn: None,
                     path: db_path,
                     access: StoreAccess::StateWrite,
                     guarded_paths: Some(paths.clone()),
@@ -949,7 +946,6 @@ impl Store {
             .map_err(|error| migration_error(&db_path, error, false))?;
         Ok(Self {
             conn,
-            _source_conn: None,
             path: db_path,
             access: StoreAccess::StateWrite,
             guarded_paths: Some(paths.clone()),
@@ -1139,7 +1135,7 @@ impl Store {
 
     /// Fold the write-ahead log back into the main database file and truncate the
     /// `-wal` sidecar. Used by the rebuild finalizer to make the extraction stamp
-    /// durable in the main file that `Current` corroboration deserializes.
+    /// durable in the main file that `Current` corroboration reads in place.
     pub(crate) fn checkpoint_wal_truncate(&self) -> Result<()> {
         self.validate_state_write_authority()?;
         self.conn
@@ -1168,14 +1164,12 @@ impl Store {
         self.validate_state_write_authority()?;
         let Self {
             conn,
-            _source_conn,
             path,
             access: _,
             guarded_paths: _,
             lease,
             node_scans: _,
         } = self;
-        drop(_source_conn);
         conn.close().map_err(|(_conn, source)| StoreError::Close {
             path: path.clone(),
             source,
@@ -1297,15 +1291,39 @@ impl Store {
     }
 
     /// Whether nothing can change what this Store reads while it is open: a
-    /// read-only open queries the read-only image it deserialized and holds,
-    /// until it drops, the shared lease a writer's exclusive lease waits for.
-    /// A writer's or a legacy open's database changes under it.
+    /// read-only open reads the published database file in place, immutable,
+    /// and holds, until it drops, the shared lease a writer's exclusive lease
+    /// waits for. A writer's or a legacy open's database changes under it.
     pub(crate) fn reads_a_snapshot(&self) -> bool {
         self.access == StoreAccess::StateRead
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The database's journal mode, as `status` and the viewer report it.
+    ///
+    /// A read-only Store reads the published file in place through an
+    /// `immutable` connection, which never opens the log, so `PRAGMA
+    /// journal_mode` answers `delete` there whatever the file records. For
+    /// such a Store the main file's header answers instead: SQLite's two
+    /// format bytes (18 and 19) are both 2 in a write-ahead-log database,
+    /// reported as `wal`. Any other database, and any other Store, is
+    /// reported as the connection's PRAGMA answers. Only a read-only Store
+    /// reads the header: its connection holds no SQLite lock, while closing a
+    /// second handle on a file a writer's connection has locked would drop
+    /// that connection's POSIX locks.
+    pub fn journal_mode(&self) -> Result<String> {
+        if self.reads_a_snapshot() && database_header_marks_wal(&self.path)? {
+            return Ok("wal".to_string());
+        }
+        self.conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .map_err(|source| StoreError::ReadJournalMode {
+                path: self.path.clone(),
+                source,
+            })
     }
 
     /// Return the native `-wal` sidecar size without opening SQLite. A missing
@@ -1327,13 +1345,12 @@ fn open_current_read_only(
     lease: IndexLease,
     published: Option<&str>,
 ) -> Result<std::result::Result<Store, ReplacedReason>> {
-    let (conn, source_conn) = match corroborate_current_database(paths, published)? {
-        CurrentDatabase::Corroborated(handles) => *handles,
+    let conn = match corroborate_current_database(paths, published)? {
+        CurrentDatabase::Corroborated(conn) => conn,
         CurrentDatabase::Replaced(reason) => return Ok(Err(reason)),
     };
     Ok(Ok(Store {
         conn,
-        _source_conn: Some(source_conn),
         path: paths.current_db(),
         access: StoreAccess::StateRead,
         guarded_paths: Some(paths.clone()),
@@ -1351,10 +1368,9 @@ fn published_binding(classification: &IndexStateClassification) -> Option<&str> 
 
 /// What corroborating a `Current` namespace found its database to be.
 enum CurrentDatabase {
-    /// The database the namespace published: the deserialized read-only query
-    /// handle and the retained source connection, boxed because the other
-    /// variant is one byte.
-    Corroborated(Box<(Connection, Connection)>),
+    /// The database the namespace published, and the read-only connection
+    /// that corroborated it, which a read goes on querying.
+    Corroborated(Connection),
     /// Not the database the namespace published.
     Replaced(ReplacedReason),
 }
@@ -1443,10 +1459,10 @@ fn corroborate_current_database_options(
     } else {
         first_existing_database_sidecar(paths)?
     };
-    // The image is the main file's bytes; reading it opens no sidecar.
-    let image = open_read_only_without_sidecars(&db_path).and_then(|(conn, source_conn)| {
+    // The connection reads the main file only; it opens no sidecar.
+    let opened = open_read_only_without_sidecars(&db_path).and_then(|conn| {
         let mismatch = binding_mismatch(&conn, &db_path, published)?;
-        Ok((mismatch, conn, source_conn))
+        Ok((mismatch, conn))
     });
     if let Some(path) = sidecar {
         // Beside a sidecar only a database that records another binding than
@@ -1457,14 +1473,14 @@ fn corroborate_current_database_options(
         // binding or stamp proves nothing here: a checkpoint another
         // connection held back can leave the published database's last rows
         // in the log. Every other answer stays the sidecar refusal.
-        return match image {
+        return match opened {
             Ok((Some(ReplacedReason::BindingMismatch), ..)) => {
                 replaced(&db_path, check_schema, ReplacedReason::BindingMismatch)
             }
             _ => Err(StoreError::CurrentWithDatabaseSidecar { path }),
         };
     }
-    let (mismatch, conn, source_conn) = image?;
+    let (mismatch, conn) = opened?;
     if let Some(reason) = mismatch {
         return replaced(&db_path, check_schema, reason);
     }
@@ -1481,18 +1497,19 @@ fn corroborate_current_database_options(
     }
     validate_extraction_stamp(&db_path, stamp)?;
     if check_schema {
-        if allow_live_sidecar {
-            // A writer's log may hold a newer schema the main image lacks. Read
+        if allow_live_sidecar && !log_is_absent_or_empty(&db_path)? {
+            // A writer's log may hold a newer schema the main file lacks. Read
             // it as its next opener would, before any writable open touches
-            // the database (OD-19).
+            // the database (OD-19). That read refuses a log that is not a
+            // regular file.
             check_schema_version_with_log(&db_path)?;
         } else {
-            // Sidecar-freedom was proved above, so the main image is the
-            // whole database.
+            // No log, or an empty regular file, so the main file is the whole
+            // database.
             check_schema_version(&db_path, &conn)?;
         }
     }
-    Ok(CurrentDatabase::Corroborated(Box::new((conn, source_conn))))
+    Ok(CurrentDatabase::Corroborated(conn))
 }
 
 /// Why the database does not record `published`, the binding its `Current`
@@ -1694,41 +1711,96 @@ fn migration_error(
     }
 }
 
-fn open_read_only_without_sidecars(db_path: &Path) -> Result<(Connection, Connection)> {
-    // Opening an existing WAL-mode DB read-only is not enough to prevent SQLite
-    // from creating `-wal`/`-shm` on the first query. Open the real path with
-    // exactly READ_ONLY/no-create flags, then deserialize the already-checkpointed
-    // main-DB bytes into a separate in-memory SQLite handle before executing SQL.
-    // SQLite therefore performs the stamp query over a READONLY deserialized
-    // image and never enters the file pager path that authors sidecars. The outer
-    // shared IndexLease keeps the authoritative DB stable for the Store's whole
-    // life, and the READ_ONLY source connection remains retained beside it.
-    // Open the existing path with the required READ_ONLY/no-create flags before
-    // constructing the sidecar-free query handle. This validates SQLite's own
-    // file-open contract without executing a pager query that could create WAL
-    // sidecars; that source connection is retained unchanged for the Store's
-    // lifetime.
+/// Open the database at `db_path` to read it where it is, in SQLite's
+/// read-only mode through an `immutable` `file:` URI ([`immutable_read_uri`]).
+///
+/// SQLite then reads the main file's pages as queries need them. It takes no
+/// lock, looks for no change another connection made, and never opens or
+/// creates `-wal` or `-shm`, so a read sees what the last checkpoint left in
+/// the main file and leaves every file as it was. The callers make that the
+/// whole database: the read gate refuses a database beside a sidecar, and a
+/// sync's corroboration reads a non-empty log separately. Nothing changes the
+/// file while a read-only Store reads it: the Store holds the namespace's
+/// shared lease, which a cooperating writer's exclusive lease waits for. The
+/// connection keeps the file open for the Store's whole life, so on Unix a
+/// rename that replaces the database leaves this read on the file it opened.
+/// On Windows replacing or deleting the database while the Store is open
+/// fails instead: SQLite opens the file without `FILE_SHARE_DELETE`, as it
+/// did for the connection that held the file open while the read copied it
+/// into memory.
+///
+/// An open that fails names `db_path` where SQLite's message names the URI,
+/// so its error reads as SQLite's open of the path itself reads.
+fn open_read_only_without_sidecars(db_path: &Path) -> Result<Connection> {
     refuse_non_regular_database(db_path)?;
-    let source_conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|source| StoreError::Open {
-            path: db_path.to_path_buf(),
-            source,
-        })?;
-    // The main file is read once, straight into the buffer SQLite takes over
-    // (W5-09f): a copy through a `Vec` doubled the cost of every open.
-    let image = read_database_image(db_path).map_err(|source| StoreError::ReadDatabase {
+    let open_error = |source| StoreError::Open {
         path: db_path.to_path_buf(),
         source,
-    })?;
-    let mut conn = Connection::open_in_memory().map_err(|source| StoreError::Open {
-        path: db_path.to_path_buf(),
-        source,
-    })?;
-    deserialize_read_only(&mut conn, image).map_err(|source| StoreError::Open {
-        path: db_path.to_path_buf(),
-        source,
-    })?;
-    Ok((conn, source_conn))
+    };
+    let uri = immutable_read_uri(db_path).map_err(open_error)?;
+    Connection::open_with_flags(
+        &uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|source| open_error(naming_the_path(source, &uri, db_path)))
+}
+
+/// The query of every URI [`immutable_read_uri`] builds.
+const IMMUTABLE_READ: &str = "?mode=ro&immutable=1";
+
+/// `db_path` as a read-only, `immutable` `file:` URI that SQLite decodes back
+/// to the same bytes. Every byte outside `A-Z a-z 0-9 - . _ ~` is written as
+/// `%HH`: `/`, `\`, `:`, `%`, `?`, `#`, `&`, `=`, `+`, `;`, a space, non-ASCII
+/// and bytes that are not UTF-8 alike. So nothing in the path starts an
+/// authority, a query or a fragment, and `file:` is never followed by `//`.
+///
+/// The bytes are a Unix path's own and a Windows path's UTF-8. A Windows path
+/// that is not Unicode is refused (`InvalidPath`), and so is a path holding a
+/// NUL byte (`NulError`), as `rusqlite` refuses both when it is handed the
+/// path itself; SQLite would read `%00` as the end of the path.
+fn immutable_read_uri(db_path: &Path) -> rusqlite::Result<String> {
+    #[cfg(unix)]
+    let bytes = {
+        use std::os::unix::ffi::OsStrExt as _;
+        db_path.as_os_str().as_bytes()
+    };
+    #[cfg(not(unix))]
+    let bytes = db_path
+        .to_str()
+        .ok_or_else(|| rusqlite::Error::InvalidPath(db_path.to_path_buf()))?
+        .as_bytes();
+    if let Err(nul) = std::ffi::CString::new(bytes) {
+        return Err(rusqlite::Error::NulError(nul));
+    }
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut uri = String::with_capacity("file:".len() + bytes.len() * 3 + IMMUTABLE_READ.len());
+    uri.push_str("file:");
+    for &byte in bytes {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            uri.push(char::from(byte));
+        } else {
+            uri.push('%');
+            uri.push(char::from(HEX[usize::from(byte >> 4)]));
+            uri.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+    }
+    uri.push_str(IMMUTABLE_READ);
+    Ok(uri)
+}
+
+/// `source`, SQLite's failure to open `uri`, with `db_path` where its message
+/// names `uri`: `rusqlite` appends the name it opened to the message of a
+/// failed open, and the error names the database by its path.
+fn naming_the_path(source: rusqlite::Error, uri: &str, db_path: &Path) -> rusqlite::Error {
+    match source {
+        rusqlite::Error::SqliteFailure(failure, Some(message)) if message.contains(uri) => {
+            let message = message.replace(uri, &db_path.display().to_string());
+            rusqlite::Error::SqliteFailure(failure, Some(message))
+        }
+        other => other,
+    }
 }
 
 /// A `sqlite3_malloc64` buffer holding a database image, freed on drop until
@@ -1781,18 +1853,35 @@ fn refuse_non_regular_database(db_path: &Path) -> Result<()> {
     }
 }
 
-/// Read the main database file into a SQLite-owned buffer of its length, in
-/// one copy. A file that grows or shrinks while it is read fails the read, so
-/// no torn image reaches SQLite.
-fn read_database_image(db_path: &Path) -> std::io::Result<SqliteImage> {
-    let (mut file, metadata) = codegraph_core::source_file::open_regular_file(db_path)?;
-    let len = usize::try_from(metadata.len())
-        .map_err(|_| std::io::Error::other("database larger than memory"))?;
-    read_image_of_len(&mut file, len)
+/// Whether the SQLite database at `db_path` is a write-ahead-log database by
+/// its header: the file format write and read versions, bytes 18 and 19, are
+/// both 2. The file is opened as a regular file, links followed.
+fn database_header_marks_wal(db_path: &Path) -> Result<bool> {
+    use std::io::Read as _;
+    let mut header = [0_u8; 20];
+    codegraph_core::source_file::open_regular_file(db_path)
+        .and_then(|(mut file, _)| file.read_exact(&mut header))
+        .map_err(|source| StoreError::InspectArtifact {
+            path: db_path.to_path_buf(),
+            source,
+        })?;
+    Ok(header.starts_with(b"SQLite format 3\0") && header[18] == 2 && header[19] == 2)
 }
 
-/// [`read_database_image`] for a file whose length was read as `len`.
+// Test builds only: the bytes of database images this thread has read into
+// memory through `read_image_of_len`, so a test can tell an open that read a
+// whole database from one that read none of it.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static IMAGE_BYTES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Read `len` bytes from `file` into a SQLite-owned buffer of that length, in
+/// one copy. A source that holds more or fewer bytes fails the read, so no
+/// torn image reaches SQLite.
 fn read_image_of_len(file: &mut impl std::io::Read, len: usize) -> std::io::Result<SqliteImage> {
+    #[cfg(test)]
+    IMAGE_BYTES_READ.with(|read| read.set(read.get() + u64::try_from(len).unwrap_or(u64::MAX)));
     let size = u64::try_from(len.max(1)).map_err(|_| std::io::Error::other("database size"))?;
     // SAFETY: a plain allocation of `size` bytes, owned by the returned image
     // (or freed by its drop on every early return below).
@@ -1977,6 +2066,18 @@ fn artifact_len(path: &Path) -> Result<Option<u64>> {
             path: path.to_path_buf(),
             source,
         }),
+    }
+}
+
+/// Whether the database at `db_path` has no `-wal`, or one that is an empty
+/// regular file, so the main file is the whole database. A log of any other
+/// kind, a FIFO or a link among them, is not looked into here.
+fn log_is_absent_or_empty(db_path: &Path) -> Result<bool> {
+    let wal = database_sidecar_path(db_path, "-wal");
+    match std::fs::symlink_metadata(&wal) {
+        Ok(metadata) => Ok(metadata.file_type().is_file() && metadata.len() == 0),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(source) => Err(StoreError::InspectArtifact { path: wal, source }),
     }
 }
 
@@ -2254,6 +2355,395 @@ mod tests {
         assert!(error.contains("not a regular file"), "{error}");
     }
 
+    /// A new, empty directory for one test, canonicalized, removed on drop.
+    struct ScratchDir(PathBuf);
+
+    impl ScratchDir {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "codegraph-conn-{label}-{}-{}",
+                std::process::id(),
+                NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Self(path.canonicalize().unwrap())
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A WAL database at `db` whose table `t` holds 1 to 1,000, checkpointed
+    /// and closed, so no sidecar is left beside it.
+    fn checkpointed_database(db: &Path) -> rusqlite::Result<()> {
+        let conn = Connection::open(db)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.execute_batch(
+            "CREATE TABLE t(x INTEGER);
+             WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 1000)
+             INSERT INTO t SELECT i FROM c;",
+        )?;
+        conn.pragma_update(None, "wal_checkpoint", "TRUNCATE")?;
+        drop(conn);
+        Ok(())
+    }
+
+    /// The row count and sum of table `t`, read through the open a
+    /// `Current` namespace is read through.
+    fn rows_read_only(db: &Path) -> Result<(i64, i64)> {
+        let conn = open_read_only_without_sidecars(db)?;
+        conn.query_row("SELECT count(*), sum(x) FROM t", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .map_err(|source| StoreError::Open {
+            path: db.to_path_buf(),
+            source,
+        })
+    }
+
+    /// The sidecars SQLite can leave beside `db` that are there.
+    fn sidecars_beside(db: &Path) -> Vec<PathBuf> {
+        ["-wal", "-shm", "-journal"]
+            .into_iter()
+            .map(|suffix| database_sidecar_path(db, suffix))
+            .filter(|path| std::fs::symlink_metadata(path).is_ok())
+            .collect()
+    }
+
+    /// Read the database at `db` (see [`checkpointed_database`]) and check
+    /// that the open read every row of the main file and left its bytes, its
+    /// modification time and its directory as they were.
+    fn read_in_place(db: &Path) -> std::result::Result<(), String> {
+        let modified = |path: &Path| {
+            std::fs::metadata(path)
+                .and_then(|metadata| metadata.modified())
+                .map_err(|error| format!("mtime: {error}"))
+        };
+        let bytes = std::fs::read(db).map_err(|error| format!("read: {error}"))?;
+        let mtime = modified(db)?;
+        let rows = rows_read_only(db).map_err(|error| format!("{error:#}"))?;
+        if rows != (1000, 500_500) {
+            return Err(format!("read {rows:?}, not the main file's (1000, 500500)"));
+        }
+        let left = sidecars_beside(db);
+        if !left.is_empty() {
+            return Err(format!("left {left:?}"));
+        }
+        if std::fs::read(db).map_err(|error| format!("read: {error}"))? != bytes {
+            return Err("changed the database's bytes".to_string());
+        }
+        if modified(db)? != mtime {
+            return Err("changed the database's modification time".to_string());
+        }
+        Ok(())
+    }
+
+    /// The directories a database is read from in
+    /// [`a_read_only_open_reads_the_database_whatever_its_path_spells`]: each
+    /// a name that a `file:` URI must escape, or that a platform spells its own
+    /// way, under `root`. Each `join` adds one component.
+    fn database_directories(root: &Path) -> Vec<(String, PathBuf)> {
+        let mut directories: Vec<(String, PathBuf)> = [
+            "plain",
+            "with space",
+            "pct%41done",
+            "pct%00x",
+            "trail%",
+            "hash#x",
+            "amp&eq=1",
+            "plus+semi;",
+            "t~[b]{c}",
+            "file%3Ax",
+            "unicode-\u{4e2d}\u{6587}-\u{fc}",
+        ]
+        .into_iter()
+        .map(|name| (name.to_string(), root.join(name)))
+        .collect();
+        let long = "l".repeat(60);
+        let mut deep = root.to_path_buf();
+        for _ in 0..5 {
+            deep = deep.join(&long);
+        }
+        directories.push(("over 260 characters".to_string(), deep));
+        #[cfg(unix)]
+        for name in ["q?mark", "colon:x", "back\\slash", "file:"] {
+            directories.push((name.to_string(), root.join(name)));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            directories.push((
+                "bad\\xff\\xfe".to_string(),
+                root.join(std::ffi::OsStr::from_bytes(b"bad\xff\xfe")),
+            ));
+        }
+        directories
+    }
+
+    /// A read-only open reads the database at every path spelling: each name
+    /// a `file:` URI has to escape (`%`, `#`, `?`, `&`, `=`, `+`, `;`, `:`,
+    /// `\`, a space, non-ASCII and, on Linux, bytes that are not UTF-8), a
+    /// directory named `file:`, and a path over 260 characters. Each is read
+    /// canonicalized and as given: under the temporary directory as
+    /// `std::env::temp_dir()` spells it, not canonicalized. On macOS that
+    /// spelling goes through `/var`, a link to `/private/var`; on Windows it
+    /// starts with a drive letter where the canonical one is verbatim
+    /// (`\\?\`), and it can hold 8.3 short names. On Linux the temporary
+    /// directory is usually no link, so the two spellings are one path there
+    /// unless `TMPDIR` names a link. Every read sees the main file's rows and
+    /// leaves the file and its directory as they were.
+    #[test]
+    fn a_read_only_open_reads_the_database_whatever_its_path_spells() {
+        let root = ScratchDir::new("path-spellings");
+        let given_root =
+            std::env::temp_dir().join(root.0.file_name().expect("a named scratch directory"));
+        let mut failures = Vec::new();
+        for (label, directory) in database_directories(&root.0) {
+            std::fs::create_dir_all(&directory)
+                .unwrap_or_else(|error| panic!("create {label}: {error}"));
+            // Built through the canonical root: on Windows that is verbatim,
+            // where SQLite can create a database over 260 characters.
+            let db = directory.join("codegraph.db");
+            checkpointed_database(&db).unwrap_or_else(|error| panic!("build {label}: {error}"));
+            let canonical = db
+                .canonicalize()
+                .unwrap_or_else(|error| panic!("canonicalize {label}: {error}"));
+            let given = given_root.join(db.strip_prefix(&root.0).expect("under the scratch root"));
+            let mut spellings = vec![("canonical", canonical)];
+            // On Windows SQLite could not create a database at a drive-letter
+            // path over 260 characters (run 47500809159), so that database is
+            // read through its verbatim spelling only.
+            if !(cfg!(windows) && label == "over 260 characters") {
+                spellings.push(("as given", given));
+            }
+            for (spelling, path) in &spellings {
+                if let Err(why) = read_in_place(path) {
+                    failures.push(format!("{label} ({spelling}, {}): {why}", path.display()));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// The same on Windows for the spellings of one directory that only
+    /// Windows has: the plain drive-letter path, the drive's administrative
+    /// share through `\\localhost`, and that share's verbatim `\\?\UNC\`
+    /// form. A machine without the administrative share skips those two.
+    #[cfg(windows)]
+    #[test]
+    fn a_read_only_open_reads_the_database_at_each_windows_spelling() {
+        let root = ScratchDir::new("windows-spellings");
+        let text = root.0.display().to_string();
+        let plain = text
+            .strip_prefix(r"\\?\")
+            .expect("a canonical Windows path is verbatim");
+        let (drive, rest) = (&plain[..1], &plain[2..]);
+        let directories = [
+            (
+                "drive letter",
+                PathBuf::from(plain).join("drive plain"),
+                true,
+            ),
+            (
+                "administrative share",
+                PathBuf::from(format!(r"\\localhost\{drive}${rest}")).join("unc dir"),
+                false,
+            ),
+            (
+                "verbatim administrative share",
+                PathBuf::from(format!(r"\\?\UNC\localhost\{drive}${rest}")).join("vunc dir"),
+                false,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, directory, required) in directories {
+            if let Err(error) = std::fs::create_dir_all(&directory) {
+                assert!(!required, "create {label}: {error}");
+                eprintln!("skipped {label}: create {}: {error}", directory.display());
+                continue;
+            }
+            let db = directory.join("codegraph.db");
+            checkpointed_database(&db).unwrap_or_else(|error| panic!("build {label}: {error}"));
+            let canonical = db
+                .canonicalize()
+                .unwrap_or_else(|error| panic!("canonicalize {label}: {error}"));
+            for (spelling, path) in [("as built", &db), ("canonical", &canonical)] {
+                if let Err(why) = read_in_place(path) {
+                    failures.push(format!("{label} ({spelling}, {}): {why}", path.display()));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// Beside a writer whose committed rows are still in the write-ahead log
+    /// only, a read-only open reads the main file: the rows of the last
+    /// checkpoint. It leaves the log as long as it was and creates no shared
+    /// memory file: none beside a writer in SQLite's exclusive locking mode,
+    /// which keeps its log index in its own memory.
+    #[test]
+    fn a_read_only_open_beside_a_live_writer_reads_the_main_file_only() {
+        let root = ScratchDir::new("live-writer");
+        for exclusive in [false, true] {
+            let db = root.0.join(format!("exclusive-{exclusive}.db"));
+            checkpointed_database(&db).unwrap();
+            let writer = Connection::open(&db).unwrap();
+            if exclusive {
+                writer
+                    .pragma_update(None, "locking_mode", "EXCLUSIVE")
+                    .unwrap();
+            }
+            writer.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+            writer
+                .execute("INSERT INTO t SELECT x FROM t LIMIT 500", [])
+                .unwrap();
+            let written: i64 = writer
+                .query_row("SELECT count(*) FROM t", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(written, 1500, "the writer's own view");
+            let wal = database_sidecar_path(&db, "-wal");
+            let shm = database_sidecar_path(&db, "-shm");
+            let len = |path: &Path| std::fs::metadata(path).map(|metadata| metadata.len()).ok();
+            let (wal_before, shm_before) = (len(&wal), len(&shm));
+            assert!(
+                wal_before.is_some_and(|len| len > 0),
+                "the writer's rows are in the log"
+            );
+            assert_eq!(
+                shm_before.is_none(),
+                exclusive,
+                "a writer in the exclusive locking mode has no shared memory file"
+            );
+
+            assert_eq!(
+                rows_read_only(&db).unwrap(),
+                (1000, 500_500),
+                "exclusive {exclusive}: the main file's rows"
+            );
+            assert_eq!(len(&wal), wal_before, "exclusive {exclusive}: the log");
+            assert_eq!(
+                len(&shm),
+                shm_before,
+                "exclusive {exclusive}: shared memory"
+            );
+            drop(writer);
+        }
+    }
+
+    /// A database path holding a NUL byte is refused as SQLite's open of the
+    /// path refuses it: `rusqlite` cannot hand it to SQLite. It never opens
+    /// the file the path names before the NUL.
+    #[test]
+    fn a_database_path_with_a_nul_byte_is_refused() {
+        let root = ScratchDir::new("nul-path");
+        let db = root.0.join("a");
+        checkpointed_database(&db).unwrap();
+        let mut with_nul = db.as_os_str().to_os_string();
+        with_nul.push("\0b");
+        let error = rows_read_only(Path::new(&with_nul))
+            .expect_err("a path with a NUL byte names no file SQLite can open");
+        assert!(
+            matches!(
+                &error,
+                StoreError::Open {
+                    source: rusqlite::Error::NulError(_),
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+    }
+
+    /// What `run` returned, and the bytes of database images this thread read
+    /// into memory while it ran.
+    fn image_bytes_read_by<T>(run: impl FnOnce() -> T) -> (T, u64) {
+        let before = IMAGE_BYTES_READ.with(std::cell::Cell::get);
+        let value = run();
+        (value, IMAGE_BYTES_READ.with(std::cell::Cell::get) - before)
+    }
+
+    fn lease_deadline() -> Instant {
+        Instant::now() + std::time::Duration::from_secs(5)
+    }
+
+    /// A read open and a status open of a `Current` index read no image of
+    /// its database into memory, and neither do the queries run through them.
+    #[test]
+    fn a_read_or_status_open_reads_no_database_image() {
+        let project = CurrentProject::new("image-free-read");
+        let len = std::fs::metadata(project.paths.current_db()).unwrap().len();
+        assert!(len > 0, "the database has pages");
+
+        let (files, read) = image_bytes_read_by(|| {
+            let store = Store::open_for_read(&project.paths, lease_deadline(), || false).unwrap();
+            store.all_files().unwrap().len()
+        });
+        assert_eq!(files, 0);
+        assert_eq!(read, 0, "a read open of a {len}-byte database");
+        let (status, read) = image_bytes_read_by(|| {
+            let opened =
+                Store::open_for_status(&project.paths, lease_deadline(), || false).unwrap();
+            opened.store().unwrap().all_files().unwrap();
+            opened.status
+        });
+        assert_eq!(status, Some(ExtractionStatus::Current));
+        assert_eq!(read, 0, "a status open of a {len}-byte database");
+    }
+
+    /// A sync's write open of a `Current` index reads no image of its
+    /// database where no write-ahead log sits beside it, or an empty one.
+    /// Beside a log holding committed frames it reads the database with them,
+    /// for the schema they may record (OD-19).
+    #[test]
+    fn a_sync_reads_a_database_image_only_beside_a_log_with_frames() {
+        let project = CurrentProject::new("image-free-sync");
+        let db = project.paths.current_db();
+        let sync = || {
+            let lease =
+                IndexLease::acquire_exclusive_existing(&project.paths, lease_deadline(), || false)
+                    .unwrap();
+            match Store::open_for_write(&project.paths, lease, StoreWritePurpose::IncrementalSync)
+                .unwrap()
+            {
+                StoreWriteOpen::Current(store) => drop(store),
+                other => panic!("not a Current writer: {other:?}"),
+            }
+        };
+
+        let ((), read) = image_bytes_read_by(sync);
+        assert_eq!(read, 0, "without a log");
+        let wal = database_sidecar_path(&db, "-wal");
+        assert!(
+            !wal.exists(),
+            "the sync's writer folded its log as it closed"
+        );
+        std::fs::write(&wal, b"").unwrap();
+        let ((), read) = image_bytes_read_by(sync);
+        assert_eq!(read, 0, "beside an empty log");
+
+        let writer = Connection::open(&db).unwrap();
+        writer.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        writer
+            .execute(
+                "INSERT INTO project_metadata (key, value, updated_at) VALUES ('x', 'y', 0)",
+                [],
+            )
+            .unwrap();
+        assert!(
+            std::fs::metadata(&wal).unwrap().len() > 0,
+            "a log with frames"
+        );
+        let ((), read) = image_bytes_read_by(sync);
+        assert!(
+            read > 0,
+            "beside a log with frames the schema is read with them"
+        );
+        drop(writer);
+    }
+
     fn temp_db_path(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
             "codegraph-conn-{label}-{}-{}.db",
@@ -2355,22 +2845,6 @@ mod tests {
             .err()
             .expect("a shorter file fails");
         assert_eq!(shrank.kind(), std::io::ErrorKind::UnexpectedEof);
-        let dir = std::env::temp_dir().join(format!(
-            "codegraph-image-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("codegraph.db");
-        std::fs::write(&file, &bytes).unwrap();
-        assert_eq!(
-            read_database_image(&file).unwrap().bytes(),
-            std::fs::read(&file).unwrap().as_slice()
-        );
-        std::fs::remove_dir_all(&dir).ok();
         let empty = read_image_of_len(&mut [].as_slice(), 0).unwrap();
         let mut conn = Connection::open_in_memory().unwrap();
         assert!(matches!(

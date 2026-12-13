@@ -11,6 +11,7 @@ mod implementations;
 mod live_sync_stream;
 mod local_only;
 mod qualified_lookup;
+mod read_in_place;
 mod reads_during_writes;
 mod status_coverage;
 #[cfg(windows)]

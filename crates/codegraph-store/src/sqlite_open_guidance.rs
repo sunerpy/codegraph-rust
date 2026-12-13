@@ -342,7 +342,7 @@ mod tests {
             source: rusqlite::Error::QueryReturnedNoRows,
         };
         assert_eq!(off_wsl(&no_rows), None);
-        let io = StoreError::ReadDatabase {
+        let io = StoreError::InspectArtifact {
             path: PathBuf::from(DB),
             source: std::io::Error::other("short read"),
         };

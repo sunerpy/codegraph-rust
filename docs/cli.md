@@ -2056,6 +2056,14 @@ Without `--strict`, `status` exits 0 in each of these cases.
 
 ## `codegraph status` — WAL diagnostics
 
+`journalMode` in `status --json`, and the `Journal:` line of the human output,
+is `wal` for a database whose header marks it a write-ahead-log database, as
+every index CodeGraph builds is. `status` reads the database through a
+read-only connection that never opens the log, so for any other database it
+reports the mode that connection reports: `delete` for a rollback-journal
+database. The viewer's `GET /api/stats` reports `index.journalMode` the same
+way.
+
 `status` reports the SQLite write-ahead log only when a non-empty `-wal` sidecar
 exists. Human output adds `WAL Size` immediately after `DB Size`; JSON adds the
 top-level integer `walSizeBytes` in raw bytes. A healthy sidecar-free index omits
