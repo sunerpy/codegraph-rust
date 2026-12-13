@@ -14,7 +14,7 @@ use codegraph_core::types::{EdgeKind, Language, Node, NodeKind};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::name_matcher::{AncestorSource, NameMatcherTables, TypeHead};
+use crate::name_matcher::{AncestorSource, AncestorWalk, NameMatcherTables, Namesakes, TypeHead};
 use crate::source_facts::SourceFacts;
 use crate::strip_comments::{CommentLang, strip_comments_for_regex};
 use crate::types::{RefView, ResolutionContext};
@@ -622,7 +622,10 @@ fn anonymous_supertype<'n>(name: &'n str, qualified_name: &'n str) -> Option<&'n
 /// package's, imported singly, on demand or through an imported owner) when
 /// it has any, else every type of the name. elasticsearch's
 /// `InternalGeoGrid implements GeoGrid` is its package's interface, and so
-/// inherits nothing from a record `GeoGrid` nested in another package.
+/// inherits nothing from a record `GeoGrid` nested in another package. The
+/// walks read the same answer from [`JavaAncestors`]' parts; this is the
+/// reading they are checked against.
+#[cfg(test)]
 fn supertype_declarations(
     name: &str,
     from: &Node,
@@ -671,10 +674,38 @@ fn supertype_declarations(
     if in_reach.is_empty() { all } else { in_reach }
 }
 
+/// The names a file reaches the Java type `declaration`, of package
+/// `package`, through: its dotted name (a single-type import of it), its
+/// owner's (an on-demand import of the owner) and, nested, its top-level
+/// type's (a single-type import of that).
+fn reach_names(declaration: &Node, package: &str) -> (String, String, Option<String>) {
+    let segments: Vec<&str> = declaration.qualified_name.split("::").collect();
+    let path = if !package.is_empty() && segments.first() == Some(&package) {
+        &segments[1..]
+    } else {
+        &segments[..]
+    };
+    let dotted = |parts: &[&str]| {
+        std::iter::once(package)
+            .chain(parts.iter().copied())
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(".")
+    };
+    let fqn = dotted(path);
+    let owner = fqn
+        .rsplit_once('.')
+        .map_or("", |(owner, _)| owner)
+        .to_string();
+    let top = (path.len() > 1).then(|| dotted(&path[..1]));
+    (fqn, owner, top)
+}
+
 /// The types the names written in the heads of the Java types of qualified
 /// name `qualified_name` mean: for each name each declaration's head writes
 /// (upstream #2236 `javaAncestorNames`' reader), the types its declaring
 /// head's file has in reach ([`supertype_declarations`]).
+#[cfg(test)]
 fn java_supertypes(qualified_name: &str, context: &dyn ResolutionContext) -> Vec<String> {
     let mut types = Vec::new();
     for declaration in context.get_nodes_by_qualified_name_shared(qualified_name) {
@@ -690,8 +721,14 @@ fn java_supertypes(qualified_name: &str, context: &dyn ResolutionContext) -> Vec
     types
 }
 
-/// What the Java ancestor memo reads: every Java type declaration's head
-/// ([`head_of`]) and [`java_supertypes`].
+/// What the Java ancestor walks read: every Java type declaration's head
+/// ([`head_of`]), read in its file; and for a written name its types as a
+/// file sees them (upstream #3188 `javaSupertypeDecls`): with fewer than
+/// two, all of them; else those of its own package (its own file's are of
+/// it), those a single-type import names (the type or its top-level owner)
+/// and those an on-demand import reaches (their owner), each a part a file's
+/// keys ([`AncestorSource::read_scope`]) pick, or all of them when it picks
+/// none.
 struct JavaAncestors<'c>(&'c dyn ResolutionContext);
 
 impl AncestorSource for JavaAncestors<'_> {
@@ -708,7 +745,7 @@ impl AncestorSource for JavaAncestors<'_> {
             {
                 heads.push(TypeHead {
                     qualified_name: declaration.qualified_name.clone(),
-                    name: declaration.name.clone(),
+                    scope: declaration.file_path.clone(),
                     writes: head_of(&declaration, self.0).ancestors.clone(),
                 });
             }
@@ -716,17 +753,57 @@ impl AncestorSource for JavaAncestors<'_> {
         heads
     }
 
-    fn read_supertypes(&self, qualified_name: &str) -> Vec<String> {
-        java_supertypes(qualified_name, self.0)
+    fn read_namesakes(&self, name: &str) -> Namesakes {
+        let declarations: Vec<Arc<Node>> = self
+            .0
+            .get_nodes_by_name_shared(name)
+            .into_iter()
+            .filter(|node| node.language == Language::Java && is_java_type_kind(node.kind))
+            .collect();
+        let mut namesakes = Namesakes {
+            all: declarations
+                .iter()
+                .map(|declaration| declaration.qualified_name.clone())
+                .collect(),
+            parts: HashMap::new(),
+        };
+        if declarations.len() < 2 {
+            return namesakes;
+        }
+        for declaration in &declarations {
+            let package = file_scope(&declaration.file_path, self.0).package.clone();
+            let (fqn, owner, top) = reach_names(declaration, &package);
+            let mut part = |key: String| {
+                namesakes
+                    .parts
+                    .entry(key)
+                    .or_default()
+                    .push(declaration.qualified_name.clone());
+            };
+            part(format!("p:{package}"));
+            part(format!("s:{fqn}"));
+            if let Some(top) = top {
+                part(format!("s:{top}"));
+            }
+            part(format!("d:{owner}"));
+        }
+        namesakes
+    }
+
+    fn read_scope(&self, scope: &str) -> Vec<String> {
+        let here = file_scope(scope, self.0);
+        std::iter::once(format!("p:{}", here.package))
+            .chain(here.single.iter().map(|single| format!("s:{single}")))
+            .chain(here.demand.iter().map(|owner| format!("d:{owner}")))
+            .collect()
     }
 }
 
 /// Whether the Java types of qualified name `qualified_name` extend or
 /// implement one written `name`, all the way up (upstream #3188
 /// `javaAncestorNames`), each supertype name meaning the types its declaring
-/// head's file has in reach ([`supertype_declarations`]). The answer and its
-/// memo are [`crate::name_matcher::ancestors_include`]'s, in the name
-/// matcher's tables.
+/// head's file has in reach ([`supertype_declarations`]): one walk up
+/// ([`crate::name_matcher::ancestors_include`]) on the name matcher's tables.
 #[cfg(test)]
 fn java_ancestors_include(
     qualified_name: &str,
@@ -771,9 +848,9 @@ pub(crate) struct JavaTypeSite<'r> {
     around: OnceCell<Vec<(String, Option<String>)>>,
     /// The pass's name matcher tables, read once for the site.
     tables: OnceCell<Arc<NameMatcherTables>>,
-    /// Whether a type around the reference derives from a name, by each
-    /// name asked so far ([`Self::derives_from`]).
-    derives: RefCell<HashMap<String, bool>>,
+    /// The walk up from the types around the reference, begun on the first
+    /// written name asked ([`Self::derives_from`]).
+    walk: RefCell<Option<AncestorWalk>>,
 }
 
 impl<'r> JavaTypeSite<'r> {
@@ -788,7 +865,7 @@ impl<'r> JavaTypeSite<'r> {
             enclosing: OnceCell::new(),
             around: OnceCell::new(),
             tables: OnceCell::new(),
-            derives: RefCell::new(HashMap::new()),
+            walk: RefCell::new(None),
         }
     }
 
@@ -1042,12 +1119,13 @@ impl<'r> JavaTypeSite<'r> {
     }
 
     /// Whether a type around the reference extends or implements one
-    /// written `name`, all the way up
-    /// ([`crate::name_matcher::AncestorMemo::including`]). An anonymous
-    /// class (`new NodeFilter() { … }`, named `<NodeFilter$anon@N>`) derives
-    /// from what it instantiates. A name no type head writes is no type's
-    /// ancestor, so only an anonymous class instantiating it derives from
-    /// it; any other name is asked once a site.
+    /// written `name`, all the way up (upstream #3188 `javaAncestorNames`).
+    /// An anonymous class (`new NodeFilter() { … }`, named
+    /// `<NodeFilter$anon@N>`) derives from what it instantiates and its
+    /// ancestors. A name no type head writes is no type's ancestor, so only
+    /// an anonymous class instantiating it derives from it; for any other the
+    /// site walks up from the types around it, only as far as the name, and
+    /// goes on from there for the next ([`AncestorWalk::reaches`]).
     fn derives_from(&self, name: &str, context: &dyn ResolutionContext) -> bool {
         let tables = self.tables.get_or_init(|| context.name_matcher_tables());
         let memo = tables.java_ancestors();
@@ -1058,30 +1136,34 @@ impl<'r> JavaTypeSite<'r> {
                 .iter()
                 .any(|(_, instantiated)| instantiated.as_deref() == Some(name));
         }
-        if let Some(&known) = self.derives.borrow().get(name) {
-            return known;
-        }
-        let ancestry = memo.including(&source, name);
-        let derives = around.iter().any(|(qualified, instantiated)| {
-            let Some(instantiated) = instantiated else {
-                return ancestry
-                    .as_ref()
-                    .is_some_and(|ancestry| ancestry.of(qualified));
-            };
-            instantiated == name
-                || ancestry.as_ref().is_some_and(|ancestry| {
+        let mut walk = self.walk.borrow_mut();
+        let walk = walk.get_or_insert_with(|| {
+            let mut starts: Vec<String> = Vec::new();
+            for (qualified, instantiated) in around {
+                let Some(instantiated) = instantiated else {
+                    starts.push(qualified.clone());
+                    continue;
+                };
+                starts.extend(
                     context
                         .get_nodes_by_name_shared(instantiated)
                         .iter()
-                        .any(|declaration| {
+                        .filter(|declaration| {
                             declaration.language == Language::Java
                                 && is_java_type_kind(declaration.kind)
-                                && ancestry.of(&declaration.qualified_name)
                         })
-                })
+                        .map(|declaration| declaration.qualified_name.clone()),
+                );
+            }
+            memo.walk(
+                &source,
+                starts.iter().map(String::as_str),
+                around
+                    .iter()
+                    .filter_map(|(_, instantiated)| instantiated.as_deref()),
+            )
         });
-        self.derives.borrow_mut().insert(name.to_string(), derives);
-        derives
+        walk.reaches(memo, &source, name)
     }
 }
 
@@ -1289,9 +1371,10 @@ mod tests {
 
     /// The ancestor walk goes to the top, so each type of a deep chain has
     /// every type above it as an ancestor, and none has a name nothing
-    /// writes. Asked from the top down, the pass keeps one direct-supertypes
-    /// entry per type and one answer per type and name asked, so its memo
-    /// grows with the chain's depth, not with its square.
+    /// writes. Asked from the top down, the pass reads each written name's
+    /// types once and each (file, written name) meaning once, so what it
+    /// holds grows with the chain's depth, not with its square; each walk
+    /// steps over the types from its start to the top once each.
     #[test]
     fn a_deep_chain_keeps_one_memo_entry_per_type_and_name() {
         const DEPTH: usize = 1000;
@@ -1312,10 +1395,17 @@ mod tests {
             );
             assert!(!java_ancestors_include(&qualified, "Nowhere", &context));
         }
-        let (direct, decided) = context.name_matcher_tables().java_ancestors().entries();
+        let memo = context.name_matcher_tables();
+        let (names, meanings) = memo.java_ancestors().entries();
+        let steps = memo.java_ancestors().steps();
         let _ = std::fs::remove_dir_all(&root);
-        assert!(direct <= DEPTH + 1, "{direct} direct-supertypes entries");
-        assert!(decided <= 2 * (DEPTH + 1), "{decided} decided answers");
+        assert!(names <= DEPTH + 1, "{names} written names' types read");
+        assert!(meanings <= DEPTH + 1, "{meanings} meanings read");
+        let walked: usize = (0..=DEPTH).map(|level| DEPTH + 1 - level).sum();
+        assert!(
+            steps <= 2 * walked,
+            "{steps} steps for the {walked} types the walks start from and go up to"
+        );
     }
 
     /// A chain of `depth` classes in one file, `L{level} extends
@@ -1359,13 +1449,13 @@ mod tests {
     }
 
     /// Asked from the bottom of a deep chain up, whether each class sees
-    /// the `Reader` its top ancestor nests takes work that grows with the
-    /// chain's depth, not with its square: the first class's walk to the top
-    /// settles every class above it. Each type a walk visits reads the
-    /// context (its declarations, or the pass's memo of them), so the reads
-    /// count the walk's steps.
+    /// the `Reader` its top ancestor nests reads the context a few times for
+    /// each type of the chain, not for each step of every walk: each type's
+    /// head and written name are read once for the pass. Each class's walk
+    /// steps over the types from it to the top once each, two steps a type
+    /// (the type and its supertype).
     #[test]
-    fn a_name_asked_up_a_deep_chain_walks_each_type_once() {
+    fn a_name_asked_up_a_deep_chain_reads_each_type_once() {
         const DEPTH: usize = 2000;
         const READS_PER_TYPE: usize = 32;
         let text = deep_chain(DEPTH, 0);
@@ -1386,6 +1476,7 @@ mod tests {
                 break;
             }
         }
+        let steps = context.name_matcher_tables().java_ancestors().steps();
         let _ = std::fs::remove_dir_all(&root);
         if let Some((level, visible, reads)) = stopped {
             assert!(visible, "L{level} does not see its top ancestor's Reader");
@@ -1394,12 +1485,19 @@ mod tests {
                 DEPTH + 1
             );
         }
+        let walked: usize = (0..DEPTH).map(|level| DEPTH + 1 - level).sum();
+        assert!(
+            steps <= 2 * walked,
+            "the walks took {steps} steps, over {} for the {walked} types they go up to",
+            2 * walked
+        );
     }
 
     /// Asked from the bottom of a deep chain up whether each class sees the
     /// `Reader` of an unrelated class (a different one for each, so no
-    /// answer settles another), every walk goes to the top, yet each type's
-    /// declarations and head are looked up once for the pass.
+    /// answer settles another), each type's declarations and head are looked
+    /// up once for the pass, and since no head writes an unrelated class's
+    /// name, no class walks up at all.
     #[test]
     fn names_asked_up_a_deep_chain_look_each_type_up_once() {
         const DEPTH: usize = 2000;
@@ -1426,6 +1524,7 @@ mod tests {
                 break;
             }
         }
+        let steps = context.name_matcher_tables().java_ancestors().steps();
         let _ = std::fs::remove_dir_all(&root);
         if let Some((level, visible, lookups)) = stopped {
             assert!(!visible, "L{level} sees the unrelated Z{level}'s Reader");
@@ -1434,6 +1533,7 @@ mod tests {
                 DEPTH + 1
             );
         }
+        assert_eq!(steps, 0, "names no head writes walked up");
     }
 
     /// [`deep_chain`] with every decoy inherited: `class Y{decoy} extends
@@ -1462,8 +1562,9 @@ mod tests {
     /// Every class of a deep chain asks for the `Reader` of its top ancestor
     /// and for the `Reader` of each of 40 decoys that no type head writes as
     /// a supertype. No type's ancestors include a name no head writes, so
-    /// asking one keeps nothing in the pass's ancestor memo, and the work
-    /// grows with the types and the questions, not with their product.
+    /// asking one reads nothing more into the pass's ancestor memo and walks
+    /// no further; the reads grow with the types and the questions, and the
+    /// walks' steps with the types each class goes up to.
     #[test]
     fn names_no_type_head_writes_are_kept_out_of_the_ancestor_memo() {
         const DEPTH: usize = 3000;
@@ -1511,19 +1612,27 @@ mod tests {
                 break;
             }
         }
+        let steps = context.name_matcher_tables().java_ancestors().steps();
         let _ = std::fs::remove_dir_all(&root);
         if let Some(why) = stopped {
             panic!("{why}");
         }
+        let walked: usize = (0..DEPTH).map(|level| DEPTH + 1 - level).sum();
+        assert!(
+            steps <= 2 * walked,
+            "the walks took {steps} steps, over {} for the {walked} types they go up to",
+            2 * walked
+        );
     }
 
-    /// Every class of a deep chain asks for the `Reader` of its top ancestor
-    /// and for the `Reader` of each of 40 inherited decoys, so each decoy's
-    /// name is a question every class must answer. Each name's answers are
-    /// kept for the pass, so the work grows with the types and the
-    /// questions, not with their product.
+    /// Every class of a deep chain, as one site, asks for the `Reader` of its
+    /// top ancestor and for the `Reader` of each of 40 inherited decoys, so
+    /// each decoy's name is a question every class must answer. The reads
+    /// grow with the types and the questions, not with their product; each
+    /// class walks up to the top once, whichever names it asks, so the
+    /// walks' steps grow with the types each class goes up to.
     #[test]
-    fn inherited_names_asked_up_a_deep_chain_are_decided_once() {
+    fn inherited_names_asked_up_a_deep_chain_walk_each_site_up_once() {
         const DEPTH: usize = 3000;
         const DECOYS: usize = 40;
         const READS_PER_STEP: usize = 16;
@@ -1542,13 +1651,14 @@ mod tests {
         let bound = READS_PER_STEP * (types + questions);
         let mut stopped = None;
         'levels: for level in 0..DEPTH {
-            let site = reader_in(level, &text);
-            if !is_java_type_visible(&reader, &site, &context) {
+            let reference = reader_in(level, &text);
+            let site = JavaTypeSite::new(&reference);
+            if !site.visible(&reader, &context) {
                 stopped = Some(format!("L{level} does not see its top ancestor's Reader"));
                 break;
             }
             for (decoy, decoy_reader) in decoys.iter().enumerate() {
-                if is_java_type_visible(decoy_reader, &site, &context) {
+                if site.visible(decoy_reader, &context) {
                     stopped = Some(format!("L{level} sees the unrelated Z{decoy}'s Reader"));
                     break 'levels;
                 }
@@ -1561,18 +1671,27 @@ mod tests {
                 break;
             }
         }
+        let steps = context.name_matcher_tables().java_ancestors().steps();
         let _ = std::fs::remove_dir_all(&root);
         if let Some(why) = stopped {
             panic!("{why}");
         }
+        let walked: usize = (0..DEPTH).map(|level| DEPTH + 1 - level).sum();
+        assert!(
+            steps <= 2 * walked,
+            "the walks took {steps} steps, over {} for the {walked} types they go up to",
+            2 * walked
+        );
     }
 
     /// Inside an anonymous class, whether the class derives from an owner
-    /// looks up the type it instantiates. One site judged against the
-    /// `Reader`s of 40 namesake owners (`A{j}.Outer`, `Outer` inherited by
-    /// `Holder`) asks about `Outer` once; one judged against the `Reader`s
-    /// of 40 differently named inherited owners asks once per name, so it
-    /// looks up at least 39 more times.
+    /// looks up the type it instantiates, once for the site's walk. One site
+    /// judged against the `Reader`s of 40 namesake owners (`A{j}.Outer`,
+    /// `Outer` inherited by `Holder`) and one judged against the `Reader`s
+    /// of 40 differently named inherited owners look the context up as many
+    /// times, and each walks over the two types it starts from (the class
+    /// around the anonymous one and what that instantiates) once, whichever
+    /// names it is asked.
     #[test]
     fn a_site_asks_about_each_owner_name_once() {
         const OWNERS: usize = 40;
@@ -1621,9 +1740,10 @@ mod tests {
         for reader in namesakes.iter().chain(&distinct) {
             assert!(!is_java_type_visible(reader, &site, &context));
         }
+        let memo = context.name_matcher_tables();
         let lookups_judging = |readers: &[Node]| {
             let judged = JavaTypeSite::new(&site);
-            let before = context.lookups();
+            let (before, steps) = (context.lookups(), memo.java_ancestors().steps());
             for reader in readers {
                 assert!(
                     !judged.visible(reader, &context),
@@ -1631,14 +1751,21 @@ mod tests {
                     reader.qualified_name
                 );
             }
-            context.lookups() - before
+            (
+                context.lookups() - before,
+                memo.java_ancestors().steps() - steps,
+            )
         };
-        let namesake_lookups = lookups_judging(&namesakes);
-        let distinct_lookups = lookups_judging(&distinct);
+        let (namesake_lookups, namesake_steps) = lookups_judging(&namesakes);
+        let (distinct_lookups, distinct_steps) = lookups_judging(&distinct);
         let _ = std::fs::remove_dir_all(&root);
-        assert!(
-            namesake_lookups + (OWNERS - 1) <= distinct_lookups,
+        assert_eq!(
+            namesake_lookups, distinct_lookups,
             "judging {OWNERS} namesake owners' Readers looked the context up {namesake_lookups} times, {OWNERS} differently named owners' {distinct_lookups}"
+        );
+        assert!(
+            namesake_steps <= 2 && distinct_steps <= 2,
+            "the site's walk over its two types took {namesake_steps} and {distinct_steps} steps"
         );
     }
 
@@ -1711,10 +1838,163 @@ mod tests {
                 break;
             }
         }
+        let steps = context.name_matcher_tables().java_ancestors().steps();
         let _ = std::fs::remove_dir_all(&root);
         if let Some(why) = stopped {
             panic!("{why}");
         }
+        assert_eq!(
+            steps, 0,
+            "each builder's message writes Msg, and no head writes a message's name"
+        );
+    }
+
+    /// Index `files` (path, text) as the Java files of a fresh project.
+    fn indexed_java_files(
+        tag: &str,
+        files: &[(&str, &str)],
+    ) -> (std::path::PathBuf, codegraph_store::Store) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "cg-java-scope-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let mut store = codegraph_store::Store::open(&root.join("index.db")).expect("open store");
+        for (path, text) in files {
+            let file = root.join(path);
+            std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+            std::fs::write(&file, text).expect("write");
+            let result = codegraph_extract::extract_file(&root, path).expect("extract");
+            store
+                .upsert_file(&codegraph_core::types::FileRecord {
+                    path: (*path).to_string(),
+                    content_hash: "fixture".to_string(),
+                    language: Language::Java,
+                    size: 0,
+                    modified_at: 0,
+                    indexed_at: 0,
+                    node_count: result.nodes.len() as i64,
+                    errors: result.errors,
+                    generated: false,
+                })
+                .expect("upsert file");
+            store.upsert_nodes(&result.nodes).expect("upsert nodes");
+        }
+        (root, store)
+    }
+
+    /// The parts a head's file sees mean, for every Java type, what
+    /// [`supertype_declarations`] reads from that file: namesakes in two
+    /// packages, a two-segment package, a single-type import of the type and
+    /// of its top-level owner, on-demand imports of a package and of an
+    /// owner, the same package and the same file, nothing in reach (all of
+    /// them), a name with one type, and no package.
+    #[test]
+    fn the_parts_a_head_sees_mean_the_types_in_reach_of_its_file() {
+        let files: &[(&str, &str)] = &[
+            (
+                "src/a/Top.java",
+                "package a;\n\npublic class Top {\n    public static class Inner {}\n}\n",
+            ),
+            (
+                "src/b/Top.java",
+                "package b;\n\npublic class Top {\n    public static class Inner {}\n}\n",
+            ),
+            (
+                "src/q/r/Top.java",
+                "package q.r;\n\npublic class Top {\n}\n",
+            ),
+            (
+                "src/c/F.java",
+                "package c;\n\nimport b.Top;\n\npublic class F extends Top {\n}\n",
+            ),
+            (
+                "src/c/G.java",
+                "package c;\n\nimport b.Top;\n\npublic class G extends Inner {\n}\n",
+            ),
+            (
+                "src/d/H.java",
+                "package d;\n\nimport a.*;\n\npublic class H extends Top {\n}\n",
+            ),
+            (
+                "src/d/H2.java",
+                "package d;\n\nimport a.Top.*;\n\npublic class H2 extends Inner {\n}\n",
+            ),
+            (
+                "src/a/E.java",
+                "package a;\n\npublic class E extends Top implements Missing {\n}\n",
+            ),
+            (
+                "src/e/K.java",
+                "package e;\n\npublic class K extends Top {\n}\n",
+            ),
+            (
+                "src/e/One.java",
+                "package e;\n\nclass One extends Solo {\n}\n",
+            ),
+            ("src/f/Solo.java", "package f;\n\npublic class Solo {\n}\n"),
+            (
+                "src/m/N.java",
+                "package m;\n\nimport q.r.Top;\n\nclass N extends Top {\n}\n",
+            ),
+            (
+                "src/h/Two.java",
+                "package h;\n\nclass Top {\n}\n\nclass U extends Top {\n}\n",
+            ),
+            ("src/NoPackage.java", "class NoPackage extends Top {\n}\n"),
+            (
+                "src/g/M.java",
+                "package g;\n\nimport a.*;\nimport b.Top;\n\nclass M extends Top implements Inner {\n}\n",
+            ),
+        ];
+        let (root, store) = indexed_java_files("parts", files);
+        let context = crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+        let memo = crate::name_matcher::AncestorMemo::default();
+        let source = JavaAncestors(&context);
+        let mut compared = Vec::new();
+        for kind in NodeKind::ALL
+            .iter()
+            .copied()
+            .filter(|kind| is_java_type_kind(*kind))
+        {
+            for declaration in
+                context.get_nodes_by_kind_in_languages_shared(kind, &[Language::Java])
+            {
+                let mut read = java_supertypes(&declaration.qualified_name, &context);
+                read.sort_unstable();
+                read.dedup();
+                let meant = memo.direct(&source, &declaration.qualified_name);
+                compared.push((
+                    declaration.qualified_name.clone(),
+                    meant.clone(),
+                    read.clone(),
+                ));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        for (qualified, meant, read) in &compared {
+            assert_eq!(meant, read, "{qualified}");
+        }
+        let meant = |qualified: &str| {
+            compared
+                .iter()
+                .find(|(known, ..)| known == qualified)
+                .map(|(_, meant, _)| meant.clone())
+                .unwrap_or_else(|| panic!("no type {qualified}"))
+        };
+        assert_eq!(meant("c::F"), ["b::Top"]);
+        assert_eq!(meant("c::G"), ["b::Top::Inner"]);
+        assert_eq!(meant("d::H"), ["a::Top"]);
+        assert_eq!(meant("d::H2"), ["a::Top::Inner"]);
+        assert_eq!(meant("a::E"), ["a::Top"]);
+        assert_eq!(meant("e::One"), ["f::Solo"]);
+        assert_eq!(meant("h::U"), ["h::Top"]);
+        assert_eq!(meant("e::K").len(), 4, "every Top: {:?}", meant("e::K"));
+        assert_eq!(meant("g::M"), ["a::Top", "b::Top", "b::Top::Inner"]);
     }
 
     #[test]

@@ -24,7 +24,7 @@ use codegraph_core::types::{EdgeKind, Language, Node, NodeKind};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::name_matcher::{AncestorMemo, AncestorSource, TypeHead};
+use crate::name_matcher::{AncestorMemo, AncestorSource, AncestorWalk, Namesakes, TypeHead};
 use crate::strip_comments::{CommentLang, strip_comments_for_regex};
 use crate::types::{RefView, ResolutionContext};
 
@@ -666,7 +666,10 @@ pub fn csharp_declared_bases(facts: &crate::source_facts::SourceFacts, decl: &No
 
 /// The types the bases of the C# types of qualified name `qualified` mean:
 /// for each simple name every partial part's base list names
-/// ([`csharp_declared_bases`]), every C# type of the name.
+/// ([`csharp_declared_bases`]), every C# type of the name. The walks read
+/// the same answer from [`CsharpAncestors`]; this is the reading they are
+/// checked against.
+#[cfg(test)]
 fn csharp_supertypes(qualified: &str, context: &dyn ResolutionContext) -> Vec<String> {
     let mut bases: Vec<String> = Vec::new();
     for decl in context.get_nodes_by_qualified_name_shared(qualified) {
@@ -692,8 +695,9 @@ fn csharp_supertypes(qualified: &str, context: &dyn ResolutionContext) -> Vec<St
     types
 }
 
-/// What the C# ancestor memo reads: every C# type declaration's base list
-/// ([`csharp_declared_bases`]) and [`csharp_supertypes`].
+/// What the C# ancestor walks read: every C# type declaration's base list
+/// ([`csharp_declared_bases`]), all in one scope, and for a base name every
+/// C# type of the name.
 struct CsharpAncestors<'c>(&'c dyn ResolutionContext);
 
 impl AncestorSource for CsharpAncestors<'_> {
@@ -715,7 +719,7 @@ impl AncestorSource for CsharpAncestors<'_> {
                     .unwrap_or_default();
                 heads.push(TypeHead {
                     qualified_name: decl.qualified_name.clone(),
-                    name: decl.name.clone(),
+                    scope: String::new(),
                     writes,
                 });
             }
@@ -723,15 +727,28 @@ impl AncestorSource for CsharpAncestors<'_> {
         heads
     }
 
-    fn read_supertypes(&self, qualified_name: &str) -> Vec<String> {
-        csharp_supertypes(qualified_name, self.0)
+    fn read_namesakes(&self, name: &str) -> Namesakes {
+        Namesakes {
+            all: self
+                .0
+                .get_nodes_by_name_shared(name)
+                .iter()
+                .filter(|t| t.language == Language::CSharp && is_csharp_type_kind(t.kind))
+                .map(|t| t.qualified_name.clone())
+                .collect(),
+            parts: HashMap::new(),
+        }
+    }
+
+    fn read_scope(&self, _scope: &str) -> Vec<String> {
+        Vec::new()
     }
 }
 
 /// Whether the C# types `qualified` derives from, through every partial
 /// part and base, all the way up, include one named `name` (upstream #3188
-/// `csharpAncestorNames`). The answer and its memo are
-/// [`crate::name_matcher::ancestors_include`]'s, in the C# tables.
+/// `csharpAncestorNames`): one walk up
+/// ([`crate::name_matcher::ancestors_include`]) on the C# tables.
 #[cfg(test)]
 fn csharp_ancestors_include(qualified: &str, name: &str, context: &dyn ResolutionContext) -> bool {
     crate::name_matcher::ancestors_include(
@@ -751,9 +768,9 @@ pub(crate) struct CsharpNestedSite<'r> {
     enclosing: OnceCell<Vec<Arc<Node>>>,
     /// The pass's C# tables, read once for the site.
     tables: OnceCell<Arc<CsharpTables>>,
-    /// Whether a type around the reference derives from a name, by each
-    /// name asked so far.
-    derives: RefCell<HashMap<String, bool>>,
+    /// The walk up from the types around the reference, begun on the first
+    /// written name asked ([`Self::derives_from`]).
+    walk: RefCell<Option<AncestorWalk>>,
 }
 
 impl<'r> CsharpNestedSite<'r> {
@@ -762,7 +779,7 @@ impl<'r> CsharpNestedSite<'r> {
             reference,
             enclosing: OnceCell::new(),
             tables: OnceCell::new(),
-            derives: RefCell::new(HashMap::new()),
+            walk: RefCell::new(None),
         }
     }
 
@@ -807,27 +824,26 @@ impl<'r> CsharpNestedSite<'r> {
     }
 
     /// Whether a type around the reference derives from one named `name`,
-    /// all the way up: never when no base list names it, else asked once a
-    /// site.
+    /// all the way up: never when no base list names it; else the site walks
+    /// up from the types around it, only as far as the name, and goes on
+    /// from there for the next ([`AncestorWalk::reaches`]).
     fn derives_from(&self, name: &str, context: &dyn ResolutionContext) -> bool {
         let tables = self.tables.get_or_init(|| context.csharp_tables());
         let source = CsharpAncestors(context);
         if !tables.ancestors.is_written(&source, name) {
             return false;
         }
-        if let Some(&known) = self.derives.borrow().get(name) {
-            return known;
-        }
-        let derives = tables
-            .ancestors
-            .including(&source, name)
-            .is_some_and(|ancestry| {
+        let mut walk = self.walk.borrow_mut();
+        let walk = walk.get_or_insert_with(|| {
+            tables.ancestors.walk(
+                &source,
                 self.enclosing(context)
                     .iter()
-                    .any(|p| ancestry.of(&p.qualified_name))
-            });
-        self.derives.borrow_mut().insert(name.to_string(), derives);
-        derives
+                    .map(|p| p.qualified_name.as_str()),
+                std::iter::empty(),
+            )
+        });
+        walk.reaches(&tables.ancestors, &source, name)
     }
 }
 
@@ -1392,9 +1408,10 @@ mod tests {
 
     /// The ancestor walk goes to the top, so each type of a deep chain has
     /// every type above it as an ancestor, and none has a name nothing
-    /// declares. Asked from the top down, the pass keeps one
-    /// direct-supertypes entry per type and one answer per type and name
-    /// asked, so its memo grows with the chain's depth, not with its square.
+    /// declares. Asked from the top down, the pass reads each written name's
+    /// types once and each written name's meaning once, so what it holds
+    /// grows with the chain's depth, not with its square; each walk steps
+    /// over the types from its start to the top once each.
     #[test]
     fn a_deep_chain_keeps_one_memo_entry_per_type_and_name() {
         const DEPTH: usize = 1000;
@@ -1415,10 +1432,16 @@ mod tests {
             );
             assert!(!csharp_ancestors_include(&qualified, "Nowhere", &context));
         }
-        let (direct, decided) = context.csharp_tables().ancestors.entries();
+        let (names, meanings) = context.csharp_tables().ancestors.entries();
+        let steps = context.csharp_tables().ancestors.steps();
         let _ = std::fs::remove_dir_all(&root);
-        assert!(direct <= DEPTH + 1, "{direct} direct-supertypes entries");
-        assert!(decided <= 2 * (DEPTH + 1), "{decided} decided answers");
+        assert!(names <= DEPTH + 1, "{names} written names' types read");
+        assert!(meanings <= DEPTH + 1, "{meanings} meanings read");
+        let walked: usize = (0..=DEPTH).map(|level| DEPTH + 1 - level).sum();
+        assert!(
+            steps <= 2 * walked,
+            "{steps} steps for the {walked} types the walks start from and go up to"
+        );
     }
 
     /// Index `text` as the one C# file `All.cs` of a fresh project.
@@ -1497,7 +1520,7 @@ mod tests {
     /// context (its declarations, or the pass's memo of them), so the reads
     /// count the walk's steps.
     #[test]
-    fn a_name_asked_up_a_deep_chain_walks_each_type_once() {
+    fn a_name_asked_up_a_deep_chain_reads_each_type_once() {
         const DEPTH: usize = 2000;
         const READS_PER_TYPE: usize = 32;
         let text = deep_chain(DEPTH, 0);
@@ -1519,6 +1542,7 @@ mod tests {
                 break;
             }
         }
+        let steps = context.csharp_tables().ancestors.steps();
         let _ = std::fs::remove_dir_all(&root);
         if let Some((level, reached, reads)) = stopped {
             assert!(reached, "L{level} does not reach its top ancestor's Reader");
@@ -1527,12 +1551,19 @@ mod tests {
                 DEPTH + 1
             );
         }
+        let walked: usize = (0..DEPTH).map(|level| DEPTH + 1 - level).sum();
+        assert!(
+            steps <= 2 * walked,
+            "the walks took {steps} steps, over {} for the {walked} types they go up to",
+            2 * walked
+        );
     }
 
     /// Asked from the bottom of a deep chain up whether each class can
     /// reach the `Reader` of an unrelated class (a different one for each,
-    /// so no answer settles another), every walk goes to the top, yet each
-    /// type's declarations and base list are looked up once for the pass.
+    /// so no answer settles another), each type's declarations and base list
+    /// are looked up once for the pass, and since no base list names an
+    /// unrelated class, no class walks up at all.
     #[test]
     fn names_asked_up_a_deep_chain_look_each_type_up_once() {
         const DEPTH: usize = 2000;
@@ -1559,6 +1590,7 @@ mod tests {
                 break;
             }
         }
+        let steps = context.csharp_tables().ancestors.steps();
         let _ = std::fs::remove_dir_all(&root);
         if let Some((level, reached, lookups)) = stopped {
             assert!(!reached, "L{level} reaches the unrelated Z{level}'s Reader");
@@ -1567,6 +1599,7 @@ mod tests {
                 DEPTH + 1
             );
         }
+        assert_eq!(steps, 0, "names no base list names walked up");
     }
     /// The `Reader` each decoy `Z{decoy}` of [`deep_chain`] nests.
     fn decoy_readers(decoys: usize, context: &dyn ResolutionContext) -> Vec<Node> {
@@ -1580,10 +1613,12 @@ mod tests {
             .collect()
     }
 
-    /// Ask every class of `text`'s chain of `depth` for the `Reader` of its
-    /// top ancestor and of each of `decoys`, panicking when an answer is
-    /// wrong, when the reads pass 16 per type and question, or, with
-    /// `decoys_kept_out`, when asking the decoys changed the ancestor memo.
+    /// Ask every class of `text`'s chain of `depth`, as one site, for the
+    /// `Reader` of its top ancestor and of each of `decoys`, panicking when an
+    /// answer is wrong, when the reads pass 16 per type and question, with
+    /// `decoys_kept_out` when asking the decoys read anything more into the
+    /// ancestor memo, or when the walks took more than two steps for each
+    /// type a class goes up to (the type and its supertype).
     fn ask_up_the_chain(
         tag: &str,
         text: &str,
@@ -1604,14 +1639,15 @@ mod tests {
         let bound = READS_PER_STEP * (types + questions);
         let mut stopped = None;
         'levels: for level in 0..depth {
-            let site = reader_in(level, text);
-            if !is_csharp_nested_type_in_scope(&reader, &site, &context) {
+            let reference = reader_in(level, text);
+            let site = CsharpNestedSite::new(&reference);
+            if !site.reaches(&reader, &context) {
                 stopped = Some(format!("L{level} does not reach its top ancestor's Reader"));
                 break;
             }
             let kept = context.csharp_tables().ancestors.entries();
             for (decoy, decoy_reader) in decoy_readers.iter().enumerate() {
-                if is_csharp_nested_type_in_scope(decoy_reader, &site, &context) {
+                if site.reaches(decoy_reader, &context) {
                     stopped = Some(format!("L{level} reaches the unrelated Z{decoy}'s Reader"));
                     break 'levels;
                 }
@@ -1631,17 +1667,25 @@ mod tests {
                 break;
             }
         }
+        let steps = context.csharp_tables().ancestors.steps();
         let _ = std::fs::remove_dir_all(&root);
         if let Some(why) = stopped {
             panic!("{why}");
         }
+        let walked: usize = (0..depth).map(|level| depth + 1 - level).sum();
+        assert!(
+            steps <= 2 * walked,
+            "the walks took {steps} steps, over {} for the {walked} types they go up to",
+            2 * walked
+        );
     }
 
     /// Every class of a deep chain asks for the `Reader` of its top ancestor
     /// and for the `Reader` of each of 40 decoys that no base list names. No
     /// type's ancestors include a name no base list names, so asking one
-    /// keeps nothing in the pass's ancestor memo, and the work grows with the
-    /// types and the questions, not with their product.
+    /// reads nothing more into the pass's ancestor memo and walks no
+    /// further, and the work grows with the types and the questions, not
+    /// with their product.
     #[test]
     fn names_no_base_list_names_are_kept_out_of_the_ancestor_memo() {
         const DEPTH: usize = 3000;
@@ -1658,10 +1702,11 @@ mod tests {
     /// Every class of a deep chain asks for the `Reader` of its top ancestor
     /// and for the `Reader` of each of 40 inherited decoys (`Y{decoy} :
     /// Z{decoy}`), so each decoy's name is a question every class must
-    /// answer. Each name's answers are kept for the pass, so the work grows
-    /// with the types and the questions, not with their product.
+    /// answer. Each class walks up to the top once, whichever names it asks,
+    /// so the reads grow with the types and the questions, and the walks'
+    /// steps with the types each class goes up to.
     #[test]
-    fn inherited_names_asked_up_a_deep_chain_are_decided_once() {
+    fn inherited_names_asked_up_a_deep_chain_walk_each_site_up_once() {
         const DEPTH: usize = 3000;
         const DECOYS: usize = 40;
         let mut text = deep_chain(DEPTH, DECOYS);
@@ -1749,6 +1794,49 @@ mod tests {
         assert!(
             reads <= read_bound,
             "the pass read the context {reads} times, over {read_bound} for {types} types, {written} written names and 2 questions"
+        );
+    }
+
+    /// The base names a head writes mean, for every C# type, what
+    /// [`csharp_supertypes`] reads: every C# type of the name, whatever
+    /// namespace the head is in, through every partial part.
+    #[test]
+    fn the_bases_a_head_names_mean_every_type_of_the_name() {
+        let text = "namespace N1\n{\n    class Base {}\n    partial class P : Base {}\n    interface I {}\n}\nnamespace N2\n{\n    class Base {}\n    partial class P : I {}\n    class Q : Base, I, Missing {}\n}\nclass G : Q\n{\n    class Base : G {}\n}\n";
+        let (root, store) = indexed_csharp("bases", text);
+        let context = crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+        let memo = AncestorMemo::default();
+        let source = CsharpAncestors(&context);
+        let mut compared = Vec::new();
+        for kind in NodeKind::ALL
+            .iter()
+            .copied()
+            .filter(|kind| is_csharp_type_kind(*kind))
+        {
+            for decl in context.get_nodes_by_kind_in_languages_shared(kind, &[Language::CSharp]) {
+                let mut read = csharp_supertypes(&decl.qualified_name, &context);
+                read.sort_unstable();
+                read.dedup();
+                compared.push((
+                    decl.qualified_name.clone(),
+                    memo.direct(&source, &decl.qualified_name),
+                    read,
+                ));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        for (qualified, meant, read) in &compared {
+            assert_eq!(meant, read, "{qualified}");
+        }
+        assert!(
+            compared
+                .iter()
+                .any(|(qualified, meant, _)| qualified == "G" && meant.len() == 1),
+            "{compared:?}"
+        );
+        assert!(
+            compared.iter().any(|(_, meant, _)| meant.len() == 3),
+            "a base named Base means all three: {compared:?}"
         );
     }
 }

@@ -4,6 +4,30 @@
 //! `lower(name)` case handling, candidate ranking, ambiguity behavior, and the
 //! cross-language family gate — mirror the upstream exactly. Every strategy cites its
 //! upstream source range.
+//!
+//! Java and C# ask whether a type around a reference derives from an owner's
+//! name, all the way up (upstream #3188). A pass reads every type head of the
+//! language once ([`AncestorIndex`]), and a name no head writes is answered
+//! from it with one lookup. For any other name the reference site walks up
+//! from the types around it, breadth first and each type once, only until a
+//! type writing the name is found, and goes on from there for the site's next
+//! name ([`AncestorWalk`]); the walk goes with the site, and nothing is kept
+//! for a name or for a (name, type) pair. A written name's types are read once
+//! a pass, split into the parts a file can see them through, each part listed
+//! once and shared by every head whose file sees it. So, for one pass and one
+//! language, with no depth limit:
+//!
+//! - time: at most the sum, over the sites, of the ancestors each site's walk
+//!   reaches times the direct supertypes of each, plus reading each written
+//!   name's types, each file's imports and each (file, written name) meaning
+//!   once;
+//! - memory: the types and their heads' (file, written name) meanings, the
+//!   types listed in the parts read (each type is in at most five parts of its
+//!   own name: all of them, its package's, its own and its top-level owner's
+//!   single-type import, its owner's on-demand import), the parts each meaning
+//!   chose, the keys of each file read, and the walk of each site in progress
+//!   (the types it reached, the names they write, the parts it read), dropped
+//!   with the site.
 
 use crate::frameworks::fabric::is_view_manager_node;
 use crate::member_types::TYPE_ARGS;
@@ -842,226 +866,326 @@ pub(crate) type HoldersByPath = HashMap<String, Vec<Arc<Node>>>;
 /// The most answers a memo of the pass keeps before starting over.
 const INHERITED_MEMO_LIMIT: usize = 65_536;
 
-/// The most bytes one language's [`AncestorMemo`] spends on the answers it
-/// keeps for a pass: room for 268 million types' answers as bits.
-const ANCESTOR_ANSWER_ROOM: usize = 64 << 20;
-
-/// What one name's kept answers cost beyond their types: the map entry, the
-/// shared handle and the name's own bytes are added to it.
-const ANSWER_OVERHEAD: usize = 64;
-
-/// How many locks the kept answers are spread over, by name.
-const ANSWER_SHARDS: usize = 16;
-
 /// A type declaration's head as the ancestor walks read it: the type's
-/// qualified and simple names and the supertype names the head writes.
+/// qualified name, the scope its written names are read in (a Java head's
+/// file; the same one for every C# head) and the supertype names the head
+/// writes.
 #[derive(Debug)]
 pub(crate) struct TypeHead {
     pub(crate) qualified_name: String,
-    pub(crate) name: String,
+    pub(crate) scope: String,
     pub(crate) writes: Vec<String>,
+}
+
+/// The types of one simple name, as a head's scope narrows them
+/// ([`AncestorSource::read_namesakes`]): every one, by qualified name, and
+/// the parts a scope can see them through, by key. A name written in a head
+/// means the types of the parts its scope sees ([`AncestorSource::read_scope`]),
+/// or all of them when it sees none, as when the name has no parts.
+#[derive(Debug, Default)]
+pub(crate) struct Namesakes {
+    pub(crate) all: Vec<String>,
+    pub(crate) parts: HashMap<String, Vec<String>>,
+}
+
+/// What the ancestor walks read for one language.
+pub(crate) trait AncestorSource {
+    /// Every type declaration of the language, with what its head writes.
+    fn read_heads(&self) -> Vec<TypeHead>;
+    /// The types of the simple name `name` ([`Namesakes`]).
+    fn read_namesakes(&self, name: &str) -> Namesakes;
+    /// The keys of the parts a head of scope `scope` sees types through.
+    fn read_scope(&self, scope: &str) -> Vec<String>;
+}
+
+/// One name's types by index: `parts[0]` all of them, then each part a
+/// scope can see, with its key.
+#[derive(Debug)]
+struct NameParts {
+    parts: Vec<Box<[u32]>>,
+    keys: HashMap<String, u32>,
+}
+
+/// A name written in heads of one scope: what it is, and, read when first
+/// needed, which of the name's parts ([`NameParts`]) it means.
+#[derive(Debug)]
+struct Meaning {
+    scope: u32,
+    name: u32,
+    parts: OnceLock<Box<[u32]>>,
 }
 
 /// One language's type heads for a pass, read once
 /// ([`AncestorSource::read_heads`]): each type, by qualified name, with an
-/// index; the simple names its declarations have; for each name a head
-/// writes as a supertype, the types whose heads write it; and, read when
-/// first needed, the types each type's written names mean.
+/// index, and the (scope, written name) meanings of its heads. Each written
+/// name's types ([`NameParts`]), each scope's keys and each meaning's parts
+/// are read when a walk first needs them and are shared by every type that
+/// writes the name in that scope, so a family of namesakes is listed once
+/// per part, not once per type that names it.
 #[derive(Debug, Default)]
 pub(crate) struct AncestorIndex {
     ids: HashMap<String, u32>,
-    qualified: Vec<String>,
-    names: Vec<Vec<String>>,
-    /// Each name a head writes, with the types (by index, in order, each
-    /// once) whose heads write it.
-    writers: HashMap<String, Vec<u32>>,
-    supertypes: Vec<OnceLock<Box<[u32]>>>,
+    /// The names some head writes, each with an index.
+    names: HashMap<String, u32>,
+    name_text: Vec<String>,
+    scope_text: Vec<String>,
+    /// Each type's meanings, by index into `meanings`, each once.
+    heads: Vec<Box<[u32]>>,
+    meanings: Vec<Meaning>,
+    scopes: Vec<OnceLock<Box<[String]>>>,
+    namesakes: Vec<OnceLock<NameParts>>,
 }
 
 impl AncestorIndex {
-    fn new(heads: Vec<TypeHead>) -> Self {
+    fn new(type_heads: Vec<TypeHead>) -> Self {
         let mut index = Self::default();
-        for head in heads {
+        let mut scope_ids: HashMap<String, u32> = HashMap::new();
+        let mut meaning_ids: HashMap<(u32, u32), u32> = HashMap::new();
+        let mut heads: Vec<Vec<u32>> = Vec::new();
+        for head in type_heads {
             let at = match index.ids.get(&head.qualified_name) {
                 Some(&at) => at,
                 None => {
-                    let at = u32::try_from(index.qualified.len()).expect("under 2^32 types");
-                    index.ids.insert(head.qualified_name.clone(), at);
-                    index.qualified.push(head.qualified_name);
-                    index.names.push(Vec::new());
+                    let at = u32::try_from(heads.len()).expect("under 2^32 types");
+                    index.ids.insert(head.qualified_name, at);
+                    heads.push(Vec::new());
                     at
                 }
             };
-            let names = &mut index.names[at as usize];
-            if !names.contains(&head.name) {
-                names.push(head.name);
+            if head.writes.is_empty() {
+                continue;
             }
+            let scope = *scope_ids.entry(head.scope).or_insert_with_key(|scope| {
+                index.scope_text.push(scope.clone());
+                u32::try_from(index.scope_text.len() - 1).expect("under 2^32 scopes")
+            });
             for written in head.writes {
-                index.writers.entry(written).or_default().push(at);
+                let name = *index.names.entry(written).or_insert_with_key(|name| {
+                    index.name_text.push(name.clone());
+                    u32::try_from(index.name_text.len() - 1).expect("under 2^32 names")
+                });
+                let meaning = *meaning_ids.entry((scope, name)).or_insert_with(|| {
+                    index.meanings.push(Meaning {
+                        scope,
+                        name,
+                        parts: OnceLock::new(),
+                    });
+                    u32::try_from(index.meanings.len() - 1).expect("under 2^32 meanings")
+                });
+                let meanings = &mut heads[at as usize];
+                if !meanings.contains(&meaning) {
+                    meanings.push(meaning);
+                }
             }
         }
-        for writers in index.writers.values_mut() {
-            writers.sort_unstable();
-            writers.dedup();
-        }
-        index.supertypes = (0..index.qualified.len())
+        index.heads = heads.into_iter().map(Vec::into_boxed_slice).collect();
+        index.scopes = (0..index.scope_text.len())
+            .map(|_| OnceLock::new())
+            .collect();
+        index.namesakes = (0..index.name_text.len())
             .map(|_| OnceLock::new())
             .collect();
         index
     }
 
-    /// The types the type `at`'s written names mean, by index, in order.
-    fn supertypes(&self, at: u32, source: &impl AncestorSource) -> &[u32] {
-        self.supertypes[at as usize].get_or_init(|| {
-            let mut types: Vec<u32> = source
-                .read_supertypes(&self.qualified[at as usize])
-                .iter()
-                .filter_map(|qualified| self.ids.get(qualified).copied())
-                .collect();
-            types.sort_unstable();
-            types.dedup();
-            types.into_boxed_slice()
+    fn type_count(&self) -> usize {
+        self.heads.len()
+    }
+
+    /// The written name `name`'s types, read once a pass.
+    fn namesakes(&self, name: u32, source: &impl AncestorSource) -> &NameParts {
+        self.namesakes[name as usize].get_or_init(|| {
+            let read = source.read_namesakes(&self.name_text[name as usize]);
+            let by_index = |qualified: &[String]| -> Box<[u32]> {
+                let mut types: Vec<u32> = qualified
+                    .iter()
+                    .filter_map(|qualified| self.ids.get(qualified).copied())
+                    .collect();
+                types.sort_unstable();
+                types.dedup();
+                types.into_boxed_slice()
+            };
+            let mut parts = vec![by_index(&read.all)];
+            let mut keys = HashMap::with_capacity(read.parts.len());
+            for (key, qualified) in read.parts {
+                let types = by_index(&qualified);
+                if types.is_empty() {
+                    continue;
+                }
+                keys.insert(key, u32::try_from(parts.len()).expect("under 2^32 parts"));
+                parts.push(types);
+            }
+            NameParts { parts, keys }
         })
     }
 
-    /// The types whose ancestors include a name its `writers` write: those
-    /// writers, then breadth first each type one of whose written names
-    /// means a type already found. A subtype can only be a type whose head
-    /// writes a name the found type has, so only those are read.
-    fn including(&self, writers: &[u32], source: &impl AncestorSource) -> Includes {
-        let mut found = vec![0u64; self.qualified.len().div_ceil(64)];
-        let mark = |found: &mut [u64], at: u32| {
-            let (word, bit) = (at as usize / 64, at % 64);
-            let fresh = found[word] & (1 << bit) == 0;
-            found[word] |= 1 << bit;
-            fresh
-        };
-        let mut types: Vec<u32> = Vec::with_capacity(writers.len());
-        for &writer in writers {
-            if mark(&mut found, writer) {
-                types.push(writer);
+    /// The parts of its name the meaning `at` means: those its scope sees,
+    /// or all its name's types.
+    fn meaning_parts(&self, at: u32, source: &impl AncestorSource) -> (&NameParts, &[u32]) {
+        let meaning = &self.meanings[at as usize];
+        let namesakes = self.namesakes(meaning.name, source);
+        let parts = meaning.parts.get_or_init(|| {
+            if namesakes.keys.is_empty() {
+                return Box::new([0]);
             }
-        }
-        let mut at = 0;
-        while at < types.len() {
-            let below = types[at];
-            at += 1;
-            for name in &self.names[below as usize] {
-                let Some(candidates) = self.writers.get(name) else {
-                    continue;
-                };
-                for &candidate in candidates {
-                    let word = found[candidate as usize / 64];
-                    if word & (1 << (candidate % 64)) == 0
-                        && self
-                            .supertypes(candidate, source)
-                            .binary_search(&below)
-                            .is_ok()
-                    {
-                        mark(&mut found, candidate);
-                        types.push(candidate);
-                    }
-                }
+            let seen = self.scopes[meaning.scope as usize].get_or_init(|| {
+                source
+                    .read_scope(&self.scope_text[meaning.scope as usize])
+                    .into_boxed_slice()
+            });
+            let mut parts: Vec<u32> = seen
+                .iter()
+                .filter_map(|key| namesakes.keys.get(key).copied())
+                .collect();
+            if parts.is_empty() {
+                parts.push(0);
             }
-        }
-        Includes::new(types, self.qualified.len())
+            parts.sort_unstable();
+            parts.dedup();
+            parts.into_boxed_slice()
+        });
+        (namesakes, parts)
     }
 }
 
-/// The types whose ancestors include one name, by index: listed while that
-/// is smaller, else one bit per type.
+/// A set of indexes below a known count: listed while small, then one bit
+/// each.
 #[derive(Debug)]
-enum Includes {
-    Few(Box<[u32]>),
+enum Marks {
+    Few(Vec<u32>),
     Many(Box<[u64]>),
 }
 
-impl Includes {
-    fn new(mut types: Vec<u32>, count: usize) -> Self {
-        let words = count.div_ceil(64);
-        if types.len() * 4 <= words * 8 {
-            types.sort_unstable();
-            return Self::Few(types.into_boxed_slice());
-        }
-        let mut bits = vec![0u64; words];
-        for at in types {
-            bits[at as usize / 64] |= 1 << (at % 64);
-        }
-        Self::Many(bits.into_boxed_slice())
+/// How many indexes [`Marks`] lists before it takes a bit for each.
+const FEW_MARKS: usize = 32;
+
+impl Marks {
+    fn new() -> Self {
+        Self::Few(Vec::new())
     }
 
     fn contains(&self, at: u32) -> bool {
         match self {
-            Self::Few(types) => types.binary_search(&at).is_ok(),
-            Self::Many(bits) => bits
-                .get(at as usize / 64)
-                .is_some_and(|word| word & (1 << (at % 64)) != 0),
+            Self::Few(marked) => marked.contains(&at),
+            Self::Many(bits) => bits[at as usize / 64] & (1 << (at % 64)) != 0,
         }
     }
 
-    fn bytes(&self) -> usize {
+    /// Mark `at`, below `count`; whether it was new.
+    fn insert(&mut self, at: u32, count: usize) -> bool {
         match self {
-            Self::Few(types) => types.len() * 4,
-            Self::Many(bits) => bits.len() * 8,
+            Self::Few(marked) => {
+                if marked.contains(&at) {
+                    return false;
+                }
+                if marked.len() < FEW_MARKS {
+                    marked.push(at);
+                    return true;
+                }
+                let mut bits = vec![0u64; count.div_ceil(64)].into_boxed_slice();
+                for &old in marked.iter() {
+                    bits[old as usize / 64] |= 1 << (old % 64);
+                }
+                *self = Self::Many(bits);
+                self.insert(at, count)
+            }
+            Self::Many(bits) => {
+                let (word, bit) = (at as usize / 64, 1 << (at % 64));
+                let fresh = bits[word] & bit == 0;
+                bits[word] |= bit;
+                fresh
+            }
         }
     }
 }
 
-/// One language's ancestor memo for a pass ([`AncestorMemo::including`]): the
-/// type heads, read once ([`AncestorIndex`]), and for each name asked, the
-/// types whose ancestors include it, found once. The answers kept take at
-/// most the memo's room in bytes; a name whose answers do not fit is not
-/// kept, and nothing kept is ever dropped. Every answer is what the index
-/// says, so a name not kept costs only finding its types again, from the
-/// types whose heads write it down, never a walk up from the asking type.
+/// One reference site's walk up from the types around it
+/// ([`AncestorMemo::walk`]): breadth first, each type once, the names each
+/// type walked to writes kept as found. A question about a name walks on
+/// only until a type writing it is found; the next question goes on from
+/// there, and once nothing is left above, every answer is a lookup. The
+/// walk is the site's own and goes when the site does.
 #[derive(Debug)]
+pub(crate) struct AncestorWalk {
+    seen: Marks,
+    found: Marks,
+    /// The parts of more than one type read so far, by name and part.
+    read: HashSet<u64>,
+    /// The types walked to, in order; those from `next` on have not had
+    /// their supertypes read.
+    queue: Vec<u32>,
+    next: usize,
+}
+
+impl AncestorWalk {
+    fn visit(&mut self, index: &AncestorIndex, at: u32) {
+        if !self.seen.insert(at, index.type_count()) {
+            return;
+        }
+        self.queue.push(at);
+        for &meaning in &index.heads[at as usize] {
+            self.found
+                .insert(index.meanings[meaning as usize].name, index.name_text.len());
+        }
+    }
+
+    /// Whether a type walked to, the types the walk started from included,
+    /// writes the name `name` as a supertype: whether their ancestors, all
+    /// the way up, include it.
+    pub(crate) fn reaches(
+        &mut self,
+        memo: &AncestorMemo,
+        source: &impl AncestorSource,
+        name: &str,
+    ) -> bool {
+        let index = memo.index(source);
+        let Some(&target) = index.names.get(name) else {
+            return false;
+        };
+        let mut steps = 0usize;
+        let found = loop {
+            if self.found.contains(target) {
+                break true;
+            }
+            let Some(&below) = self.queue.get(self.next) else {
+                break false;
+            };
+            self.next += 1;
+            steps += 1;
+            for &meaning in &index.heads[below as usize] {
+                let (namesakes, parts) = index.meaning_parts(meaning, source);
+                for &part in parts {
+                    let types = &namesakes.parts[part as usize];
+                    let key =
+                        u64::from(index.meanings[meaning as usize].name) << 32 | u64::from(part);
+                    if types.len() > 1 && !self.read.insert(key) {
+                        continue;
+                    }
+                    steps += types.len();
+                    for &above in types.iter() {
+                        self.visit(index, above);
+                    }
+                }
+            }
+        };
+        memo.count_steps(steps);
+        found
+    }
+}
+
+/// One language's ancestor memo for a pass: the type heads, read once
+/// ([`AncestorIndex`]) and read without a lock after that. It keeps no
+/// answers: each reference site walks up from the types around it
+/// ([`AncestorMemo::walk`]) and drops its walk when it is done.
+#[derive(Debug, Default)]
 pub(crate) struct AncestorMemo {
-    room: usize,
     index: OnceLock<AncestorIndex>,
-    answers: [std::sync::RwLock<HashMap<String, Arc<Includes>>>; ANSWER_SHARDS],
-    used: std::sync::atomic::AtomicUsize,
-}
-
-impl Default for AncestorMemo {
-    fn default() -> Self {
-        Self::with_limit(ANCESTOR_ANSWER_ROOM)
-    }
-}
-
-/// Which types' ancestors include one name ([`AncestorMemo::including`]).
-pub(crate) struct Ancestry<'m> {
-    index: &'m AncestorIndex,
-    includes: Arc<Includes>,
-}
-
-impl Ancestry<'_> {
-    /// Whether the ancestors of the type `qualified_name` include the name.
-    pub(crate) fn of(&self, qualified_name: &str) -> bool {
-        self.index
-            .ids
-            .get(qualified_name)
-            .is_some_and(|&at| self.includes.contains(at))
-    }
+    /// The steps every walk of the pass took ([`AncestorWalk::reaches`]).
+    #[cfg(test)]
+    steps: std::sync::atomic::AtomicUsize,
 }
 
 impl AncestorMemo {
-    /// A memo whose kept answers take at most `room` bytes.
-    fn with_limit(room: usize) -> Self {
-        Self {
-            room,
-            index: OnceLock::new(),
-            answers: std::array::from_fn(|_| std::sync::RwLock::default()),
-            used: std::sync::atomic::AtomicUsize::new(0),
-        }
-    }
-
-    fn shard(&self, name: &str) -> &std::sync::RwLock<HashMap<String, Arc<Includes>>> {
-        let hash = name.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-        });
-        &self.answers[usize::try_from(hash % ANSWER_SHARDS as u64).unwrap_or(0)]
-    }
-
     /// The pass's type heads, read on the first question.
     fn index(&self, source: &impl AncestorSource) -> &AncestorIndex {
         self.index
@@ -1071,102 +1195,81 @@ impl AncestorMemo {
     /// Whether some type head of the pass writes `name` as a supertype; when
     /// none does, no type's ancestors include it.
     pub(crate) fn is_written(&self, source: &impl AncestorSource, name: &str) -> bool {
-        self.index(source).writers.contains_key(name)
+        self.index(source).names.contains_key(name)
     }
 
-    /// Which types' ancestors include the written `name`, all the way up;
-    /// `None` when no type head of the pass writes it, so that no type's do.
-    pub(crate) fn including(
+    /// A walk up from the types of qualified names `starts`, with the names
+    /// `instantiated` (what an anonymous class around a site instantiates)
+    /// found from the start.
+    pub(crate) fn walk<'q>(
         &self,
         source: &impl AncestorSource,
-        name: &str,
-    ) -> Option<Ancestry<'_>> {
+        starts: impl IntoIterator<Item = &'q str>,
+        instantiated: impl IntoIterator<Item = &'q str>,
+    ) -> AncestorWalk {
         let index = self.index(source);
-        let writers = index.writers.get(name)?;
-        let kept = self
-            .shard(name)
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(name)
-            .cloned();
-        let includes = match kept {
-            Some(kept) => kept,
-            None => self.keep(name, index.including(writers, source)),
+        let mut walk = AncestorWalk {
+            seen: Marks::new(),
+            found: Marks::new(),
+            read: HashSet::new(),
+            queue: Vec::new(),
+            next: 0,
         };
-        Some(Ancestry { index, includes })
+        for name in instantiated {
+            if let Some(&name) = index.names.get(name) {
+                walk.found.insert(name, index.name_text.len());
+            }
+        }
+        for start in starts {
+            if let Some(&at) = index.ids.get(start) {
+                walk.visit(index, at);
+            }
+        }
+        walk
     }
 
-    /// Keep `name`'s answers while they fit in the room left.
-    fn keep(&self, name: &str, includes: Includes) -> Arc<Includes> {
-        use std::sync::atomic::Ordering;
-        let mut kept = self
-            .shard(name)
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(known) = kept.get(name) {
-            return Arc::clone(known);
-        }
-        let includes = Arc::new(includes);
-        let cost = includes.bytes() + name.len() + ANSWER_OVERHEAD;
-        let fits = self
-            .used
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                used.checked_add(cost).filter(|total| *total <= self.room)
-            })
-            .is_ok();
-        if fits {
-            kept.insert(name.to_string(), Arc::clone(&includes));
-        }
-        includes
+    #[cfg(test)]
+    fn count_steps(&self, steps: usize) {
+        self.steps
+            .fetch_add(steps, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// How many types' supertypes and how many names' answers the memo
-    /// keeps.
+    #[cfg(not(test))]
+    fn count_steps(&self, _steps: usize) {}
+
+    /// The steps every walk of the pass took: a type whose supertypes were
+    /// read, and each type a part it read listed.
+    #[cfg(test)]
+    pub(crate) fn steps(&self) -> usize {
+        self.steps.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How many written names' types and how many meanings the pass has
+    /// read.
     #[cfg(test)]
     pub(crate) fn entries(&self) -> (usize, usize) {
-        let read = self.index.get().map_or(0, |index| {
-            index
-                .supertypes
-                .iter()
-                .filter(|types| types.get().is_some())
-                .count()
-        });
-        let names = self
-            .answers
-            .iter()
-            .map(|shard| {
-                shard
-                    .read()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .len()
-            })
-            .sum();
-        (read, names)
+        self.index.get().map_or((0, 0), |index| {
+            (
+                index
+                    .namesakes
+                    .iter()
+                    .filter(|namesakes| namesakes.get().is_some())
+                    .count(),
+                index
+                    .meanings
+                    .iter()
+                    .filter(|meaning| meaning.parts.get().is_some())
+                    .count(),
+            )
+        })
     }
-
-    /// The bytes the kept answers take.
-    #[cfg(test)]
-    fn used(&self) -> usize {
-        self.used.load(std::sync::atomic::Ordering::Relaxed)
-    }
-}
-
-/// What the ancestor memo reads for one language.
-pub(crate) trait AncestorSource {
-    /// Every type declaration of the language, with what its head writes.
-    fn read_heads(&self) -> Vec<TypeHead>;
-    /// The qualified names of the types the names written in the heads of
-    /// the types of qualified name `qualified_name` mean.
-    fn read_supertypes(&self, qualified_name: &str) -> Vec<String>;
 }
 
 /// Whether the ancestors of the type `start`, all the way up, include one
 /// written `name` (upstream #3188 `javaAncestorNames` and
 /// `csharpAncestorNames`, asked of one name): whether `start`'s own head
-/// writes it, or a head of a type a written name of one of its ancestors
-/// means. The answer is [`AncestorMemo::including`]'s: found from the types
-/// whose heads write the name, down through their subtypes, once for every
-/// type, so a cycle stops it and the asking type's depth does not enter.
+/// writes it, or the head of a type one of its ancestors' written names
+/// means. One walk up from `start` ([`AncestorMemo::walk`]).
 #[cfg(test)]
 pub(crate) fn ancestors_include(
     memo: &AncestorMemo,
@@ -1174,8 +1277,7 @@ pub(crate) fn ancestors_include(
     start: &str,
     name: &str,
 ) -> bool {
-    memo.including(source, name)
-        .is_some_and(|ancestry| ancestry.of(start))
+    memo.walk(source, [start], []).reaches(memo, source, name)
 }
 
 /// [`memo_or`] for a memo keyed by a string, read without allocating.
@@ -19863,60 +19965,96 @@ mod ancestor_walk_tests {
     use std::cell::{Cell, RefCell};
     use std::collections::{HashMap, HashSet};
 
-    use super::{ANSWER_OVERHEAD, AncestorMemo, AncestorSource, TypeHead, ancestors_include};
+    use super::{AncestorMemo, AncestorSource, Namesakes, TypeHead, ancestors_include};
 
-    /// Types by qualified name, each with its simple name, the names its
-    /// head writes and the types (by qualified name) those names mean; it
-    /// counts the reads of the heads and of each type's supertypes.
+    /// Types by qualified name, each with its simple name, the part of its
+    /// name a scope can see it through (its home), the scope its head is read
+    /// in and the names the head writes; each scope sees some homes. A name
+    /// of two or more types has a part for each home; a written name means
+    /// the types of the homes its scope sees, or all of its types. It counts
+    /// the reads of the heads, of each name's types and of each scope.
     struct Graph {
-        types: Vec<(String, String, Vec<String>, Vec<String>)>,
+        types: Vec<(String, String, String, String, Vec<String>)>,
+        scopes: HashMap<String, Vec<String>>,
         heads: Cell<usize>,
-        reads: RefCell<HashMap<String, usize>>,
+        namesakes: RefCell<HashMap<String, usize>>,
+        scope_reads: RefCell<HashMap<String, usize>>,
     }
 
+    type Shape<'s> = (&'s str, &'s str, &'s str, &'s str, &'s [&'s str]);
+
     impl Graph {
-        fn new(types: &[(&str, &str, &[&str], &[&str])]) -> Self {
+        fn new(types: &[Shape<'_>], scopes: &[(&str, &[&str])]) -> Self {
             Self {
                 types: types
                     .iter()
-                    .map(|(qualified, name, written, means)| {
+                    .map(|(qualified, name, home, scope, written)| {
                         (
                             (*qualified).to_string(),
                             (*name).to_string(),
+                            (*home).to_string(),
+                            (*scope).to_string(),
                             written.iter().map(|n| (*n).to_string()).collect(),
-                            means.iter().map(|t| (*t).to_string()).collect(),
+                        )
+                    })
+                    .collect(),
+                scopes: scopes
+                    .iter()
+                    .map(|(scope, homes)| {
+                        (
+                            (*scope).to_string(),
+                            homes.iter().map(|home| format!("k:{home}")).collect(),
                         )
                     })
                     .collect(),
                 heads: Cell::new(0),
-                reads: RefCell::new(HashMap::new()),
+                namesakes: RefCell::new(HashMap::new()),
+                scope_reads: RefCell::new(HashMap::new()),
             }
         }
 
-        fn type_of(&self, qualified: &str) -> Option<&(String, String, Vec<String>, Vec<String>)> {
-            self.types.iter().find(|(known, ..)| known == qualified)
+        /// The types the name `written` in a head of scope `scope` means,
+        /// read straight from the types.
+        fn means(&self, scope: &str, written: &str) -> Vec<String> {
+            let named: Vec<&(String, String, String, String, Vec<String>)> = self
+                .types
+                .iter()
+                .filter(|(_, name, ..)| name == written)
+                .collect();
+            let seen = self.scopes.get(scope).cloned().unwrap_or_default();
+            let in_reach: Vec<String> = named
+                .iter()
+                .filter(|(_, _, home, ..)| named.len() >= 2 && seen.contains(&format!("k:{home}")))
+                .map(|(qualified, ..)| qualified.clone())
+                .collect();
+            if in_reach.is_empty() {
+                named
+                    .iter()
+                    .map(|(qualified, ..)| qualified.clone())
+                    .collect()
+            } else {
+                in_reach
+            }
         }
 
-        /// The names written above `start`, by a walk up with no memo.
+        /// The names written above `start`, by a walk up with no index.
         fn closure(&self, start: &str) -> HashSet<String> {
             let mut names = HashSet::new();
             let mut seen = HashSet::from([start.to_string()]);
             let mut queue = vec![start.to_string()];
             while let Some(walked) = queue.pop() {
-                if let Some((_, _, written, means)) = self.type_of(&walked) {
-                    names.extend(written.iter().cloned());
-                    for next in means {
-                        if seen.insert(next.clone()) {
-                            queue.push(next.clone());
+                for (_, _, _, scope, written) in self.types.iter().filter(|(q, ..)| *q == walked) {
+                    for name in written {
+                        names.insert(name.clone());
+                        for next in self.means(scope, name) {
+                            if seen.insert(next.clone()) {
+                                queue.push(next);
+                            }
                         }
                     }
                 }
             }
             names
-        }
-
-        fn reads(&self) -> usize {
-            self.reads.borrow().values().sum()
         }
     }
 
@@ -19925,171 +20063,220 @@ mod ancestor_walk_tests {
             self.heads.set(self.heads.get() + 1);
             self.types
                 .iter()
-                .map(|(qualified, name, written, _)| TypeHead {
+                .map(|(qualified, _, _, scope, written)| TypeHead {
                     qualified_name: qualified.clone(),
-                    name: name.clone(),
+                    scope: scope.clone(),
                     writes: written.clone(),
                 })
                 .collect()
         }
 
-        fn read_supertypes(&self, qualified_name: &str) -> Vec<String> {
+        fn read_namesakes(&self, name: &str) -> Namesakes {
             *self
-                .reads
+                .namesakes
                 .borrow_mut()
-                .entry(qualified_name.to_string())
+                .entry(name.to_string())
                 .or_default() += 1;
-            self.type_of(qualified_name)
-                .map(|(_, _, _, means)| means.clone())
-                .unwrap_or_default()
+            let named: Vec<_> = self.types.iter().filter(|(_, n, ..)| n == name).collect();
+            let mut namesakes = Namesakes {
+                all: named
+                    .iter()
+                    .map(|(qualified, ..)| qualified.clone())
+                    .collect(),
+                parts: HashMap::new(),
+            };
+            if named.len() >= 2 {
+                for (qualified, _, home, ..) in named {
+                    namesakes
+                        .parts
+                        .entry(format!("k:{home}"))
+                        .or_default()
+                        .push(qualified.clone());
+                }
+            }
+            namesakes
+        }
+
+        fn read_scope(&self, scope: &str) -> Vec<String> {
+            *self
+                .scope_reads
+                .borrow_mut()
+                .entry(scope.to_string())
+                .or_default() += 1;
+            self.scopes.get(scope).cloned().unwrap_or_default()
         }
     }
 
     /// A cycle, a type deriving from itself, a diamond, a written name no
-    /// type has, one name meaning two types (`a.N`, `b.N`), and the same name
-    /// meaning only one of them from another head (`W`).
-    const SHAPES: &[(&str, &str, &[&str], &[&str])] = &[
-        ("A", "A", &["B"], &["B"]),
-        ("B", "B", &["A", "X"], &["A"]),
-        ("S", "S", &["S"], &["S"]),
-        ("D", "D", &["E", "F"], &["E", "F"]),
-        ("E", "E", &["G"], &["G"]),
-        ("F", "F", &["G"], &["G"]),
-        ("G", "G", &[], &[]),
-        ("H", "H", &["Missing"], &[]),
-        ("C", "C", &["N"], &["a.N", "b.N"]),
-        ("a.N", "N", &["P"], &["P"]),
-        ("b.N", "N", &["Q"], &[]),
-        ("W", "W", &["N"], &["a.N"]),
-        ("P", "P", &[], &[]),
+    /// type has, one name meaning two types (`a.N`, `b.N`) from a head whose
+    /// scope sees both, only one of them (`W`) and neither (`V`, so both).
+    const SHAPES: &[Shape<'static>] = &[
+        ("A", "A", "h", "s", &["B"]),
+        ("B", "B", "h", "s", &["A", "X"]),
+        ("S", "S", "h", "s", &["S"]),
+        ("D", "D", "h", "s", &["E", "F"]),
+        ("E", "E", "h", "s", &["G"]),
+        ("F", "F", "h", "s", &["G"]),
+        ("G", "G", "h", "s", &[]),
+        ("H", "H", "h", "s", &["Missing"]),
+        ("C", "C", "h", "both", &["N"]),
+        ("a.N", "N", "a", "s", &["P"]),
+        ("b.N", "N", "b", "s", &["Q"]),
+        ("W", "W", "h", "only-a", &["N"]),
+        ("V", "V", "h", "elsewhere", &["N"]),
+        ("P", "P", "h", "s", &[]),
     ];
 
-    /// Whatever the memo's room and whichever order the questions come in,
-    /// each answer is the one a walk up with no memo gives, and the answers
-    /// kept stay within the room.
-    #[test]
-    fn every_answer_is_the_index_s_in_any_order_and_any_room() {
+    const SCOPES: &[(&str, &[&str])] = &[
+        ("s", &["h"]),
+        ("both", &["a", "b", "h"]),
+        ("only-a", &["a"]),
+        ("elsewhere", &["z"]),
+    ];
+
+    fn starts_and_names() -> (Vec<&'static str>, Vec<&'static str>) {
         let mut starts: Vec<&str> = SHAPES.iter().map(|(qualified, ..)| *qualified).collect();
         starts.push("Unknown");
         let mut names: Vec<&str> = SHAPES
             .iter()
-            .flat_map(|(_, name, written, _)| std::iter::once(*name).chain(written.iter().copied()))
+            .flat_map(|(_, name, _, _, written)| {
+                std::iter::once(*name).chain(written.iter().copied())
+            })
             .collect();
         names.push("Nowhere");
         names.sort_unstable();
         names.dedup();
+        (starts, names)
+    }
+
+    /// Whichever order the questions come in, asked one walk each or many of
+    /// one walk, each answer is the one a walk up with no index gives, and
+    /// the heads are read once.
+    #[test]
+    fn every_answer_is_the_plain_walk_s_in_any_order() {
+        let (starts, names) = starts_and_names();
+        for reversed in [false, true] {
+            let graph = Graph::new(SHAPES, SCOPES);
+            let memo = AncestorMemo::default();
+            let mut questions: Vec<(&str, &str)> = starts
+                .iter()
+                .flat_map(|start| names.iter().map(move |name| (*start, *name)))
+                .collect();
+            if reversed {
+                questions.reverse();
+            }
+            for (start, name) in &questions {
+                assert_eq!(
+                    ancestors_include(&memo, &graph, start, name),
+                    graph.closure(start).contains(*name),
+                    "{start} / {name}, reversed {reversed}"
+                );
+            }
+            for start in &starts {
+                let mut walk = memo.walk(&graph, [*start], []);
+                let mut asked = names.clone();
+                if reversed {
+                    asked.reverse();
+                }
+                for name in asked {
+                    assert_eq!(
+                        walk.reaches(&memo, &graph, name),
+                        graph.closure(start).contains(name),
+                        "{start} / {name} on one walk, reversed {reversed}"
+                    );
+                }
+            }
+            assert_eq!(graph.heads.get(), 1, "the heads read once");
+        }
+    }
+
+    /// The pass keeps nothing for a name asked: asking every question again,
+    /// in the other order, reads no name's types or scope again and holds no
+    /// more than the first round did.
+    #[test]
+    fn nothing_is_kept_for_a_question() {
+        let (starts, names) = starts_and_names();
+        let graph = Graph::new(SHAPES, SCOPES);
+        let memo = AncestorMemo::default();
         let mut questions: Vec<(&str, &str)> = starts
             .iter()
             .flat_map(|start| names.iter().map(move |name| (*start, *name)))
             .collect();
-        for room in [0, 1, 100, 1 << 20] {
-            for reversed in [false, true] {
-                let graph = Graph::new(SHAPES);
-                let memo = AncestorMemo::with_limit(room);
-                if reversed {
-                    questions.reverse();
-                }
-                for (start, name) in &questions {
-                    assert_eq!(
-                        ancestors_include(&memo, &graph, start, name),
-                        graph.closure(start).contains(*name),
-                        "{start} / {name}, room {room}"
-                    );
-                }
-                assert!(
-                    memo.used() <= room,
-                    "room {room}: {} bytes kept",
-                    memo.used()
-                );
-                assert_eq!(graph.heads.get(), 1, "room {room}: the heads read once");
-            }
+        for (start, name) in &questions {
+            ancestors_include(&memo, &graph, start, name);
         }
+        let held = memo.held();
+        let read = (
+            graph.namesakes.borrow().clone(),
+            graph.scope_reads.borrow().clone(),
+        );
+        questions.reverse();
+        for (start, name) in &questions {
+            ancestors_include(&memo, &graph, start, name);
+        }
+        assert_eq!(memo.held(), held);
+        assert_eq!(
+            (
+                graph.namesakes.borrow().clone(),
+                graph.scope_reads.borrow().clone()
+            ),
+            read
+        );
+        assert!(read.0.values().all(|reads| *reads == 1), "{:?}", read.0);
+        assert!(read.1.values().all(|reads| *reads == 1), "{:?}", read.1);
     }
 
-    /// A full memo keeps what it holds and stores no new name; it is never
-    /// emptied, and a name it does not keep is still answered right.
+    /// A chain asked from the bottom about its top: each name's types and
+    /// the scope are read once for the pass, and each walk steps over the
+    /// types above its start once each, so the steps are the sum of the
+    /// starts' ancestors, two for each (the type and its one supertype).
+    /// A name no head writes takes no step.
     #[test]
-    fn a_full_memo_keeps_what_it_holds() {
-        let graph = Graph::new(SHAPES);
-        // `G`'s answers, `D`, `E` and `F` of the 13 types, take one 64-bit
-        // word; the memo has room for them alone.
-        let room = 8 + "G".len() + ANSWER_OVERHEAD;
-        let memo = AncestorMemo::with_limit(room);
-        assert!(ancestors_include(&memo, &graph, "D", "G"));
-        assert_eq!(memo.entries().1, 1);
-        assert!(ancestors_include(&memo, &graph, "C", "N"));
-        assert!(ancestors_include(&memo, &graph, "W", "N"));
-        assert!(!ancestors_include(&memo, &graph, "P", "N"));
-        assert_eq!(memo.entries().1, 1, "N's answers do not fit");
-        let reads = graph.reads();
-        assert!(ancestors_include(&memo, &graph, "E", "G"));
-        assert!(!ancestors_include(&memo, &graph, "G", "G"));
-        assert_eq!(graph.reads(), reads, "no type's supertypes read again");
-        assert_eq!(memo.entries().1, 1);
-        assert_eq!(memo.used(), room);
-    }
-
-    /// A chain asked from the bottom about many names reads the heads once
-    /// and each type's supertypes at most once, and a name asked again of
-    /// any type on it is not found again.
-    #[test]
-    fn each_type_is_read_once_for_every_name() {
+    fn each_walk_steps_over_its_ancestors_once() {
         const DEPTH: usize = 50;
-        let levels: Vec<(String, Vec<String>)> = (0..DEPTH)
-            .map(|level| (format!("L{level}"), vec![format!("L{}", level + 1)]))
+        let names: Vec<String> = (0..=DEPTH).map(|level| format!("L{level}")).collect();
+        let above: Vec<Vec<&str>> = (0..=DEPTH)
+            .map(|level| {
+                names
+                    .get(level + 1)
+                    .map(|name| vec![name.as_str()])
+                    .unwrap_or_default()
+            })
             .collect();
-        let shapes: Vec<(&str, &str, &[String], &[String])> = levels
-            .iter()
-            .map(|(name, above)| {
+        let shapes: Vec<Shape<'_>> = (0..=DEPTH)
+            .map(|level| {
                 (
-                    name.as_str(),
-                    name.as_str(),
-                    above.as_slice(),
-                    above.as_slice(),
+                    names[level].as_str(),
+                    names[level].as_str(),
+                    "h",
+                    "s",
+                    above[level].as_slice(),
                 )
             })
             .collect();
-        let top = format!("L{DEPTH}");
-        let mut types: Vec<(String, String, Vec<String>, Vec<String>)> = shapes
-            .iter()
-            .map(|(qualified, name, written, means)| {
-                (
-                    (*qualified).to_string(),
-                    (*name).to_string(),
-                    written.to_vec(),
-                    means.to_vec(),
-                )
-            })
-            .collect();
-        types.push((top.clone(), top.clone(), Vec::new(), Vec::new()));
-        let graph = Graph {
-            types,
-            heads: Cell::new(0),
-            reads: RefCell::new(HashMap::new()),
-        };
+        let graph = Graph::new(&shapes, SCOPES);
         let memo = AncestorMemo::default();
-        for level in 0..DEPTH {
-            assert!(ancestors_include(&memo, &graph, &format!("L{level}"), &top));
+        let top = &names[DEPTH];
+        for (level, name) in names.iter().take(DEPTH).enumerate() {
+            assert!(ancestors_include(&memo, &graph, name, top));
             assert!(!ancestors_include(
                 &memo,
                 &graph,
-                &format!("L{level}"),
+                name,
                 &format!("Z{level}")
             ));
         }
         assert_eq!(graph.heads.get(), 1, "the heads read once");
         assert!(
-            graph.reads.borrow().values().all(|reads| *reads == 1),
-            "each type read once: {:?}",
-            graph.reads.borrow()
+            graph.namesakes.borrow().values().all(|reads| *reads == 1),
+            "each name's types read once: {:?}",
+            graph.namesakes.borrow()
         );
-        assert!(graph.reads() <= DEPTH + 1);
-        let (_, kept) = memo.entries();
-        let reads = graph.reads();
-        assert!(ancestors_include(&memo, &graph, "L7", &top));
-        assert!(!ancestors_include(&memo, &graph, "L7", "Z0"));
-        assert_eq!(graph.reads(), reads);
-        assert_eq!(memo.entries().1, kept);
+        assert_eq!(graph.scope_reads.borrow().len(), 0, "no name has parts");
+        // L{level} steps over L{level} .. L{DEPTH - 2} (L{DEPTH - 1} writes
+        // the top) and reads each one's supertype.
+        let ancestors: usize = (0..DEPTH).map(|level| DEPTH - 1 - level).sum();
+        assert_eq!(memo.steps(), 2 * ancestors);
     }
 }
 
@@ -20099,7 +20286,7 @@ mod ancestor_room_tests {
 
     use codegraph_core::types::{EdgeKind, Language, Node};
 
-    use super::{AncestorMemo, NameMatcherTables};
+    use super::NameMatcherTables;
     use crate::types::{RefView, ResolutionContext};
 
     /// Index `text` as the one Java file `src/o/All.java` of a fresh project.
@@ -20152,18 +20339,17 @@ mod ancestor_room_tests {
         }
     }
 
-    /// A pass whose Java ancestor memo has room for a few names only: every
-    /// class of a deep chain asks for the `Reader` of its top ancestor and
-    /// for the `Reader` of each of 40 inherited decoys. Once full, the memo
-    /// keeps the names it holds and stores no new one, and a name it cannot
-    /// hold is answered without walking up from each class again, so the
-    /// work still grows with the types and the questions, not with their
-    /// product.
+    /// Every class of a deep chain, as one site, asks for the `Reader` of its
+    /// top ancestor and for the `Reader` of each of 40 inherited decoys. The
+    /// pass keeps nothing for a name asked, so after the first class's walk
+    /// to the top it holds nothing more; it reads the context a few times
+    /// for each type and question; and each class's walk steps over the
+    /// types from it to the top once each, two steps a type (the type and
+    /// its supertype).
     #[test]
-    fn a_full_ancestor_memo_keeps_its_names_and_answers_the_rest_without_walking_up() {
+    fn ancestor_questions_up_a_deep_chain_hold_nothing_for_a_name() {
         const DEPTH: usize = 3000;
         const DECOYS: usize = 40;
-        const ROOM: usize = 1024;
         const READS_PER_STEP: usize = 16;
         let mut text = String::from("package o;\n\n");
         for level in 0..DEPTH {
@@ -20180,7 +20366,7 @@ mod ancestor_room_tests {
                 "class Z{decoy} {{ public interface Reader {{}} }}\nclass Y{decoy} extends Z{decoy} {{}}\n"
             ));
         }
-        let (root, store) = indexed_java("full-memo", &text);
+        let (root, store) = indexed_java("hold-nothing", &text);
         let store_context =
             crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
         let reader = store_context
@@ -20195,10 +20381,7 @@ mod ancestor_room_tests {
                     .expect("the decoy's Reader")
             })
             .collect();
-        let tables = Arc::new(NameMatcherTables {
-            java_ancestors: AncestorMemo::with_limit(ROOM),
-            ..NameMatcherTables::default()
-        });
+        let tables = Arc::new(NameMatcherTables::default());
         let context = crate::counted_context::CountedContext::with_name_matcher_tables(
             &store_context,
             Arc::clone(&tables),
@@ -20209,23 +20392,24 @@ mod ancestor_room_tests {
         let mut held = None;
         let mut stopped = None;
         'levels: for level in 0..DEPTH {
-            let site = reader_in(level, &text);
-            if !crate::java_scope::is_java_type_visible(&reader, &site, &context) {
+            let reference = reader_in(level, &text);
+            let site = crate::java_scope::JavaTypeSite::new(&reference);
+            if !site.visible(&reader, &context) {
                 stopped = Some(format!("L{level} does not see its top ancestor's Reader"));
                 break;
             }
             for (decoy, decoy_reader) in decoys.iter().enumerate() {
-                if crate::java_scope::is_java_type_visible(decoy_reader, &site, &context) {
+                if site.visible(decoy_reader, &context) {
                     stopped = Some(format!("L{level} sees the unrelated Z{decoy}'s Reader"));
                     break 'levels;
                 }
             }
-            let now = tables.java_ancestors().entries();
-            match held {
+            let now = tables.java_ancestors().held();
+            match &held {
                 None => held = Some(now),
-                Some(before) if before != now => {
+                Some(before) if *before != now => {
                     stopped = Some(format!(
-                        "after L{level} asked, the full memo went from {before:?} to {now:?}"
+                        "after L{level} asked, the pass went from holding {before:?} to {now:?}"
                     ));
                     break;
                 }
@@ -20239,14 +20423,18 @@ mod ancestor_room_tests {
                 break;
             }
         }
+        let steps = tables.java_ancestors().steps();
         let _ = std::fs::remove_dir_all(&root);
         if let Some(why) = stopped {
             panic!("{why}");
         }
-        let (_, names) = held.expect("a class asked");
+        // L{level} walks over L{level} .. L{DEPTH}: each type and its one
+        // supertype read.
+        let walked: usize = (0..DEPTH).map(|level| DEPTH + 1 - level).sum();
         assert!(
-            names < DECOYS + 1,
-            "the room held all {names} names asked, so no question met a full memo"
+            steps <= 2 * walked,
+            "the walks took {steps} steps, over {} for the {walked} types the classes walk over",
+            2 * walked
         );
     }
 }
@@ -20255,47 +20443,79 @@ mod ancestor_room_tests {
 mod ancestor_bound_tests {
     use codegraph_core::types::{EdgeKind, Language, Node};
 
-    use super::{AncestorMemo, Includes};
+    use std::sync::OnceLock;
+
+    use super::{AncestorMemo, AncestorSource};
     use crate::types::{RefView, ResolutionContext};
 
     impl AncestorMemo {
         /// How many type references the pass's ancestor structure holds,
-        /// with what they are: each type's supertypes read, each written
-        /// name's writers and the answers kept.
+        /// with what they are: each type's meanings, the types of each
+        /// written name read and the parts each meaning read chose. Nothing
+        /// is kept for a name asked, and a site's walk goes with the site.
         pub(crate) fn held(&self) -> (usize, String) {
-            let (supertypes, writers) = self.index.get().map_or((0, 0), |index| {
-                (
-                    index
-                        .supertypes
-                        .iter()
-                        .filter_map(std::sync::OnceLock::get)
-                        .map(|types| types.len())
-                        .sum(),
-                    index.writers.values().map(Vec::len).sum(),
-                )
-            });
-            let (mut answers, mut names) = (0, 0);
-            for shard in &self.answers {
-                for includes in shard
-                    .read()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .values()
-                {
-                    names += 1;
-                    answers += match &**includes {
-                        Includes::Few(types) => types.len(),
-                        Includes::Many(bits) => 2 * bits.len(),
-                    };
+            let Some(index) = self.index.get() else {
+                return (0, "nothing read".to_string());
+            };
+            let meanings: usize = index.heads.iter().map(|meanings| meanings.len()).sum();
+            let (mut names, mut listed) = (0, 0);
+            for namesakes in index.namesakes.iter().filter_map(OnceLock::get) {
+                names += 1;
+                listed += namesakes
+                    .parts
+                    .iter()
+                    .map(|types| types.len())
+                    .sum::<usize>();
+            }
+            let (mut read, mut chosen) = (0, 0);
+            for meaning in &index.meanings {
+                if let Some(parts) = meaning.parts.get() {
+                    read += 1;
+                    chosen += parts.len();
                 }
             }
+            let keys: usize = index
+                .scopes
+                .iter()
+                .filter_map(OnceLock::get)
+                .map(|keys| keys.len())
+                .sum();
             (
-                supertypes + writers + answers,
+                meanings + listed + chosen + keys,
                 format!(
-                    "{supertypes} supertypes read, {writers} writers, {answers} in the answers kept for {names} names ({} of {} bytes)",
-                    self.used(),
-                    self.room
+                    "{meanings} head meanings, {listed} types listed in the parts of {names} names read, {chosen} parts chosen by {read} meanings, {keys} scope keys"
                 ),
             )
+        }
+    }
+
+    impl AncestorMemo {
+        /// The types the written names of the type `qualified`'s heads mean,
+        /// by qualified name, each once, in order.
+        pub(crate) fn direct(&self, source: &impl AncestorSource, qualified: &str) -> Vec<String> {
+            let index = self.index(source);
+            let Some(&at) = index.ids.get(qualified) else {
+                return Vec::new();
+            };
+            let by_index: std::collections::HashMap<u32, &str> = index
+                .ids
+                .iter()
+                .map(|(qualified, &at)| (at, qualified.as_str()))
+                .collect();
+            let mut types: Vec<String> = Vec::new();
+            for &meaning in &index.heads[at as usize] {
+                let (namesakes, parts) = index.meaning_parts(meaning, source);
+                for &part in parts {
+                    types.extend(
+                        namesakes.parts[part as usize]
+                            .iter()
+                            .map(|at| by_index[at].to_string()),
+                    );
+                }
+            }
+            types.sort_unstable();
+            types.dedup();
+            types
         }
     }
 
@@ -20517,6 +20737,69 @@ mod ancestor_bound_tests {
         assert!(
             reads <= read_bound,
             "the pass read the context {reads} times, over {read_bound} for {types} types, {written} written names and 2 questions"
+        );
+    }
+
+    /// The wide layer, smaller: each site asks about all `K` owner names,
+    /// which `Root`, one type up, writes. A site's walk stops once the names
+    /// it asks are found: it reads its own supertype (`Root`) and no more,
+    /// two steps a site, never the `K` types above `Root`.
+    #[test]
+    fn a_site_walks_up_only_as_far_as_the_names_it_asks() {
+        const OWNERS: usize = 500;
+        const SITES: usize = 3;
+        let path = "src/o/All.java";
+        let mut text = String::from("package o;\n\ninterface Root extends ");
+        text.push_str(
+            &(0..OWNERS)
+                .map(|owner| format!("A{owner}"))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        text.push_str(" {}\n");
+        for owner in 0..OWNERS {
+            text.push_str(&format!("interface A{owner} {{ interface Reader {{}} }}\n"));
+        }
+        for site in 0..SITES {
+            text.push_str(&format!(
+                "class S{site} implements Root {{ Reader r() {{ return null; }} }}\n"
+            ));
+        }
+        let (root, store) = indexed_java_files("walk-as-far", &[(path.to_string(), text.clone())]);
+        let store_context =
+            crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+        let readers: Vec<Node> = (0..OWNERS)
+            .map(|owner| {
+                store_context
+                    .get_nodes_by_qualified_name(&format!("o::A{owner}::Reader"))
+                    .pop()
+                    .expect("an owner's Reader")
+            })
+            .collect();
+        let tables = std::sync::Arc::new(super::NameMatcherTables::default());
+        let context = crate::counted_context::CountedContext::with_name_matcher_tables(
+            &store_context,
+            std::sync::Arc::clone(&tables),
+        );
+        let mut unseen = None;
+        for site in 0..SITES {
+            let reference = reader_on(path, &text, 4 + OWNERS + site);
+            let judged = crate::java_scope::JavaTypeSite::new(&reference);
+            unseen = unseen.or_else(|| {
+                readers
+                    .iter()
+                    .find(|reader| !judged.visible(reader, &context))
+                    .map(|reader| format!("S{site} does not see {}", reader.qualified_name))
+            });
+        }
+        let steps = tables.java_ancestors().steps();
+        let _ = std::fs::remove_dir_all(&root);
+        if let Some(why) = unseen {
+            panic!("{why}");
+        }
+        assert!(
+            steps <= 2 * SITES,
+            "{SITES} sites took {steps} steps for {OWNERS} names one type up"
         );
     }
 }
