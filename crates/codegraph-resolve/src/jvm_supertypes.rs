@@ -124,7 +124,7 @@ pub(crate) fn match_dotted_supertype(
                 .iter()
                 .map(|node| (closeness(node), *node))
                 .collect();
-            ranked.sort_by(|a, b| b.0.cmp(&a.0));
+            ranked.sort_by_key(|entry| std::cmp::Reverse(entry.0));
             if ranked[0].0 == ranked[1].0 {
                 return Some(None);
             }
