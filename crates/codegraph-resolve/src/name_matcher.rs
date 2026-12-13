@@ -3913,6 +3913,45 @@ fn method_on_type(
                     },
                 );
             }
+            // A Java or Kotlin supertype is asked by the chain of types that
+            // names it first (`AssistantMessage::Builder`, not every
+            // `Builder`), then by its name, for an edge that reached a
+            // namesake (upstream #3051 `jvmSupertypeChains`).
+            if !es
+                && matches!(reference.language, Language::Java | Language::Kotlin)
+                && context.reads_supertype_nodes()
+            {
+                let mut tried = HashSet::new();
+                for (chain, name) in crate::jvm_supertypes::jvm_supertype_chains(
+                    type_name,
+                    reference.language,
+                    context,
+                ) {
+                    let asked = if chain == name {
+                        vec![chain]
+                    } else {
+                        vec![chain, name]
+                    };
+                    for supertype in asked {
+                        if !tried.insert(supertype.clone()) {
+                            continue;
+                        }
+                        if let Some(via) = resolve_method_on_type(
+                            &supertype,
+                            method_name,
+                            reference,
+                            context,
+                            confidence,
+                            resolved_by,
+                            preferred_fqn,
+                            depth + 1,
+                        ) {
+                            return Some(via);
+                        }
+                    }
+                }
+                return None;
+            }
             let supertypes = if es {
                 es_class_supertypes(type_name, reference.language, context)
             } else {
@@ -9532,7 +9571,12 @@ pub fn match_reference(
         return Some(result);
     }
 
-    // 1. Qualified name match.
+    // 1. Qualified name match. A dotted Java, Kotlin or C# supertype
+    // (`extends Outer.Inner`) is a nested type's path: the type it names in
+    // the file's reach, or nothing (upstream #3051).
+    if let Some(dotted) = crate::jvm_supertypes::match_dotted_supertype(reference, context) {
+        return dotted;
+    }
     if let Some(result) = match_by_qualified_name(reference, context) {
         return Some(result);
     }

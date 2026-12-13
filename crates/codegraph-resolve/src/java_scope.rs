@@ -113,6 +113,20 @@ impl JavaFileScope {
     }
 }
 
+/// Whether the Java file `file` can name the type a dotted supertype's path
+/// starts at (upstream #3051 `matchDottedSupertype`): one of its own
+/// package, `package`, or one it imports, `root` (its dotted fully
+/// qualified name), singly or on demand.
+pub(crate) fn file_names_type_root(
+    file: &str,
+    package: &str,
+    root: &str,
+    context: &dyn ResolutionContext,
+) -> bool {
+    let scope = file_scope(file, context);
+    scope.package == package || scope.single.contains(root) || scope.demand.contains(package)
+}
+
 /// `file`'s [`JavaFileScope`], read once per resolution pass; empty when the
 /// file is unreadable.
 fn file_scope(file: &str, context: &dyn ResolutionContext) -> Arc<JavaFileScope> {

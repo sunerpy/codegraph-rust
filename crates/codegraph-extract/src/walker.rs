@@ -7664,7 +7664,9 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
     /// A Java anonymous class (upstream `34240eb2`) is a class named for its
     /// type and line, `<T$anon@12>`, that extends T, so the interface-impl
     /// pass can bridge T's methods to the overrides it declares, and that owns
-    /// the members of its body.
+    /// the members of its body. Its supertype keeps the path it is written
+    /// with, `Api.Listener` of `new Api.Listener() { … }` (upstream #3051):
+    /// the last segment alone is a nested type nothing finds.
     fn extract_anonymous_class(&mut self, node: SyntaxNode<'tree>, body: SyntaxNode<'tree>) {
         let type_name = self
             .constructed_type_name(node)
@@ -7675,7 +7677,18 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             return;
         };
         let type_node = Self::constructed_type(node).unwrap_or(node);
-        self.push_ref(&class_node.id, &type_name, EdgeKind::Extends, type_node);
+        let written = Self::constructed_type(node)
+            .map(|ctor| {
+                let text = node_text(ctor, self.source);
+                text.split('<')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string()
+            })
+            .filter(|written| !written.is_empty())
+            .unwrap_or_else(|| "Object".to_string());
+        self.push_ref(&class_node.id, &written, EdgeKind::Extends, type_node);
         self.node_stack.push(class_node.id.clone());
         for child in body.named_children(&mut body.walk()) {
             self.visit_node(child);
@@ -8181,6 +8194,28 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
         node_text(target, self.source)
     }
 
+    /// A Kotlin `user_type`'s path, every segment joined by `.` and its type
+    /// arguments left out (`Outer.Inner` of `Outer.Inner<T>`), with the node
+    /// its first segment is written at; the type's own text when it has no
+    /// segment.
+    fn kotlin_user_type_path(&self, user_type: SyntaxNode<'tree>) -> (String, SyntaxNode<'tree>) {
+        let segments: Vec<SyntaxNode<'tree>> = user_type
+            .named_children(&mut user_type.walk())
+            .filter(|c| matches!(c.kind(), "type_identifier" | "identifier"))
+            .collect();
+        match segments.first() {
+            Some(first) => (
+                segments
+                    .iter()
+                    .map(|segment| node_text(*segment, self.source))
+                    .collect::<Vec<_>>()
+                    .join("."),
+                *first,
+            ),
+            None => (node_text(user_type, self.source), user_type),
+        }
+    }
+
     fn extract_inheritance(&mut self, node: SyntaxNode<'tree>, class_id: &str) {
         // G5 (upstream `61153f96`) — Objective-C `@interface Sub : Base <P, Q>`
         // extends its superclass and implements each adopted protocol.
@@ -8269,8 +8304,10 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             // tree-sitter.ts:3445-3465 — Kotlin `class Foo : Bar(), Baz`:
             // each delegation_specifier wraps a user_type (interface) or
             // constructor_invocation > user_type (superclass call); the upstream
-            // emits `extends` named by the inner type identifier for both.
-            // kotlin-ng groups them under a delegation_specifiers container.
+            // emits `extends` for both, named by every segment of the type
+            // (`Outer.Inner` of `: Outer.Inner()`, upstream #3051), its type
+            // arguments left out. kotlin-ng groups them under a
+            // delegation_specifiers container.
             if child.kind() == "delegation_specifiers" {
                 self.extract_inheritance(child, class_id);
             }
@@ -8288,16 +8325,8 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                             })
                     });
                 if let Some(user_type) = user_type {
-                    let type_id = user_type
-                        .named_children(&mut user_type.walk())
-                        .find(|c| matches!(c.kind(), "type_identifier" | "identifier"))
-                        .unwrap_or(user_type);
-                    self.push_ref(
-                        class_id,
-                        &node_text(type_id, self.source),
-                        EdgeKind::Extends,
-                        type_id,
-                    );
+                    let (name, at) = self.kotlin_user_type_path(user_type);
+                    self.push_ref(class_id, &name, EdgeKind::Extends, at);
                 }
             }
             // tree-sitter.ts:3467-3483 — Swift `class Sub: Base, Proto`:

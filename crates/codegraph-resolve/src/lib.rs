@@ -52,6 +52,7 @@ pub mod js_class_expressions;
 mod js_store;
 mod js_super_calls;
 mod jsx_tags;
+mod jvm_supertypes;
 pub mod kotlin_scope;
 pub mod lru_cache;
 pub mod lua_scope;

@@ -266,6 +266,14 @@ pub(crate) struct KotlinFileScope {
 }
 
 impl KotlinFileScope {
+    /// Whether the file can name the type a dotted supertype's path starts
+    /// at (upstream #3051 `matchDottedSupertype`): one of its own package,
+    /// `package`, or one it imports, `root` (its dotted fully qualified
+    /// name), by name or with its package's `*`.
+    pub(crate) fn names_type_root(&self, package: &str, root: &str) -> bool {
+        self.package == package || self.imports.contains(root) || self.stars.contains(package)
+    }
+
     pub(crate) fn read(source: &str) -> Self {
         static BLOCK: OnceLock<Regex> = OnceLock::new();
         static PACKAGE: OnceLock<Regex> = OnceLock::new();
