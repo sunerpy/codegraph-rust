@@ -2203,9 +2203,11 @@ how a path is compared are in [`mcp.md`](../mcp.md#sensitive-folders).
     look across file systems and past `GIT_CEILING_DIRECTORIES`), and leaves
     the file in every other case (`git_tracks`, `codegraph-watch`), a `.git`
     file naming a repository git cannot read included: git 2.55 and earlier
-    word that `not a git repository: <path>`. The port cannot tell one case
-    from no repository: git looks past a `.git` folder it may not read (mode
-    `000`) and then reports no repository, so the port too counts the file
-    as untracked;
+    word that `not a git repository: <path>`. Git's words do not tell three
+    cases from no repository: git looks past a `.git` it does not recognize
+    (a folder it may not read, mode `000`; a link to a repository that is
+    not there, on a disk that is not mounted, say; a folder without `HEAD`)
+    and then reports no repository, so the port too counts the file as
+    untracked;
   - colby calls a lone `*` without a final newline your own rules; the port
     says it already ignores itself.

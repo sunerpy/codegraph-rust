@@ -675,14 +675,16 @@ volume, a tmpfs) is still in that checkout. Outside a git repository the file
 counts as untracked. A `.git` file naming a repository git cannot read (a
 linked worktree whose main checkout moved, say) is not outside one, and the
 file is left; git 2.55 and earlier word that case
-`not a git repository: <path>`. A `.git` folder git may not read is
-the exception: git looks past it, reports no repository, and the file counts
-as untracked. The entry is read without following a link, and the new content
-is written to a new file in the index root, named for this process
-(`.gitignore.<pid>.<random>.tmp`), and renamed over the old entry, so nothing
-a link names is ever written and two inits converting one folder at once
-never remove each other's file. Every case in the table exits 0; an error
-reading or writing the file fails the command.
+`not a git repository: <path>`. Git looks past a `.git` it does not
+recognize, whether a folder it may not read (mode `000`), a link to a
+repository that is not there (on a disk that is not mounted, say) or a folder
+without `HEAD`, and reports no repository in the same words as when there is
+none, so the file counts as untracked there too. The entry is read without
+following a link, and the new content is written to a new file in the index
+root, named for this process (`.gitignore.<pid>.<random>.tmp`), and renamed
+over the old entry, so nothing a link names is ever written and two inits
+converting one folder at once never remove each other's file. Every case in
+the table exits 0; an error reading or writing the file fails the command.
 `sync`, `status`, `index` and a later `init` keep the file as it is.
 
 ```bash
