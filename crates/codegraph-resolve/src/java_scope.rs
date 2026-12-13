@@ -725,7 +725,8 @@ impl AncestorSource for JavaAncestors<'_> {
 /// implement one written `name`, all the way up (upstream #3188
 /// `javaAncestorNames`), each supertype name meaning the types its declaring
 /// head's file has in reach ([`supertype_declarations`]). The answer and its
-/// memo are [`ancestors_include`]'s, in the name matcher's tables.
+/// memo are [`crate::name_matcher::ancestors_include`]'s, in the name
+/// matcher's tables.
 #[cfg(test)]
 fn java_ancestors_include(
     qualified_name: &str,
@@ -765,6 +766,9 @@ pub(crate) struct JavaTypeSite<'r> {
     written: OnceCell<Written>,
     /// `(qualified name, name)` of each Java type around the reference.
     enclosing: OnceCell<Vec<(String, String)>>,
+    /// The qualified name of each Java type around the reference, with
+    /// what it instantiates when it is an anonymous class.
+    around: OnceCell<Vec<(String, Option<String>)>>,
     /// The pass's name matcher tables, read once for the site.
     tables: OnceCell<Arc<NameMatcherTables>>,
     /// Whether a type around the reference derives from a name, by each
@@ -782,6 +786,7 @@ impl<'r> JavaTypeSite<'r> {
             line: OnceCell::new(),
             written: OnceCell::new(),
             enclosing: OnceCell::new(),
+            around: OnceCell::new(),
             tables: OnceCell::new(),
             derives: RefCell::new(HashMap::new()),
         }
@@ -1022,20 +1027,43 @@ impl<'r> JavaTypeSite<'r> {
         })
     }
 
+    fn around(&self, context: &dyn ResolutionContext) -> &[(String, Option<String>)] {
+        self.around.get_or_init(|| {
+            self.enclosing(context)
+                .iter()
+                .map(|(qualified, simple)| {
+                    (
+                        qualified.clone(),
+                        anonymous_supertype(simple, qualified).map(str::to_string),
+                    )
+                })
+                .collect()
+        })
+    }
+
     /// Whether a type around the reference extends or implements one
-    /// written `name`, all the way up ([`ancestors_include`]), asked once a
-    /// site for each name. An anonymous class (`new NodeFilter() { … }`,
-    /// named `<NodeFilter$anon@N>`) derives from what it instantiates.
+    /// written `name`, all the way up
+    /// ([`crate::name_matcher::AncestorMemo::including`]). An anonymous
+    /// class (`new NodeFilter() { … }`, named `<NodeFilter$anon@N>`) derives
+    /// from what it instantiates. A name no type head writes is no type's
+    /// ancestor, so only an anonymous class instantiating it derives from
+    /// it; any other name is asked once a site.
     fn derives_from(&self, name: &str, context: &dyn ResolutionContext) -> bool {
+        let tables = self.tables.get_or_init(|| context.name_matcher_tables());
+        let memo = tables.java_ancestors();
+        let source = JavaAncestors(context);
+        let around = self.around(context);
+        if !memo.is_written(&source, name) {
+            return around
+                .iter()
+                .any(|(_, instantiated)| instantiated.as_deref() == Some(name));
+        }
         if let Some(&known) = self.derives.borrow().get(name) {
             return known;
         }
-        let tables = self.tables.get_or_init(|| context.name_matcher_tables());
-        let ancestry = tables
-            .java_ancestors()
-            .including(&JavaAncestors(context), name);
-        let derives = self.enclosing(context).iter().any(|(qualified, simple)| {
-            let Some(instantiated) = anonymous_supertype(simple, qualified) else {
+        let ancestry = memo.including(&source, name);
+        let derives = around.iter().any(|(qualified, instantiated)| {
+            let Some(instantiated) = instantiated else {
                 return ancestry
                     .as_ref()
                     .is_some_and(|ancestry| ancestry.of(qualified));

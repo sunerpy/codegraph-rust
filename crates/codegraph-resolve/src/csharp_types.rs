@@ -186,7 +186,7 @@ struct ProjectUsings {
 pub struct CsharpTables {
     project_usings: Mutex<HashMap<String, Arc<ProjectUsings>>>,
     global_usings: Mutex<HashMap<String, Arc<HashSet<String>>>>,
-    /// The C# ancestor walk's memos ([`csharp_ancestors_include`]).
+    /// The C# ancestor memo ([`AncestorMemo`]).
     ancestors: AncestorMemo,
     /// The bases every declaration of a type name lists (#2151), by name.
     supertypes: Mutex<HashMap<String, Arc<Vec<String>>>>,
@@ -807,15 +807,20 @@ impl<'r> CsharpNestedSite<'r> {
     }
 
     /// Whether a type around the reference derives from one named `name`,
-    /// all the way up, asked once a site for each name.
+    /// all the way up: never when no base list names it, else asked once a
+    /// site.
     fn derives_from(&self, name: &str, context: &dyn ResolutionContext) -> bool {
+        let tables = self.tables.get_or_init(|| context.csharp_tables());
+        let source = CsharpAncestors(context);
+        if !tables.ancestors.is_written(&source, name) {
+            return false;
+        }
         if let Some(&known) = self.derives.borrow().get(name) {
             return known;
         }
-        let tables = self.tables.get_or_init(|| context.csharp_tables());
         let derives = tables
             .ancestors
-            .including(&CsharpAncestors(context), name)
+            .including(&source, name)
             .is_some_and(|ancestry| {
                 self.enclosing(context)
                     .iter()
@@ -1096,8 +1101,9 @@ pub fn surface_row_key(file_path: &str) -> String {
 }
 
 /// A C# type declaration's head as the two hierarchy walks read it: the
-/// declaration's name and qualified name, the bases [`csharp_ancestors_include`]
-/// reads (#2220) and those [`csharp_supertypes_of`] reads (#2151).
+/// declaration's name and qualified name, the bases the ancestor memo reads
+/// ([`csharp_declared_bases`], #2220) and those [`csharp_supertypes_of`] reads
+/// (#2151).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct CsharpHead {
     pub name: String,

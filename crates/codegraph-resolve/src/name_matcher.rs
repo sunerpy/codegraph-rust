@@ -831,7 +831,7 @@ pub struct NameMatcherTables {
     /// The lines of the JVM property each candidate is filed under, by the
     /// candidate's id ([`property_scope_of`]).
     property_scopes: Memo<String, Option<(i64, i64)>>,
-    /// The Java ancestor walk's memos (`java_scope::java_ancestors_include`).
+    /// The Java ancestor memo ([`AncestorMemo`]).
     java_ancestors: AncestorMemo,
 }
 
@@ -1007,7 +1007,7 @@ impl Includes {
     }
 }
 
-/// One language's ancestor memo for a pass ([`ancestors_include`]): the
+/// One language's ancestor memo for a pass ([`AncestorMemo::including`]): the
 /// type heads, read once ([`AncestorIndex`]), and for each name asked, the
 /// types whose ancestors include it, found once. The answers kept take at
 /// most the memo's room in bytes; a name whose answers do not fit is not
@@ -1062,6 +1062,18 @@ impl AncestorMemo {
         &self.answers[usize::try_from(hash % ANSWER_SHARDS as u64).unwrap_or(0)]
     }
 
+    /// The pass's type heads, read on the first question.
+    fn index(&self, source: &impl AncestorSource) -> &AncestorIndex {
+        self.index
+            .get_or_init(|| AncestorIndex::new(source.read_heads()))
+    }
+
+    /// Whether some type head of the pass writes `name` as a supertype; when
+    /// none does, no type's ancestors include it.
+    pub(crate) fn is_written(&self, source: &impl AncestorSource, name: &str) -> bool {
+        self.index(source).writers.contains_key(name)
+    }
+
     /// Which types' ancestors include the written `name`, all the way up;
     /// `None` when no type head of the pass writes it, so that no type's do.
     pub(crate) fn including(
@@ -1069,9 +1081,7 @@ impl AncestorMemo {
         source: &impl AncestorSource,
         name: &str,
     ) -> Option<Ancestry<'_>> {
-        let index = self
-            .index
-            .get_or_init(|| AncestorIndex::new(source.read_heads()));
+        let index = self.index(source);
         let writers = index.writers.get(name)?;
         let kept = self
             .shard(name)
