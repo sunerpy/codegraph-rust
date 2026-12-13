@@ -2265,6 +2265,66 @@ pub fn java_supertype_import_changes_which_namesake_is_in_reach() -> Case {
         )
 }
 
+/// The same namesake six declarations below the subclass that reads the
+/// nested type: what the subclass inherits goes, however far down the
+/// supertype's name is written.
+pub fn java_supertype_namesake_appears_in_reach_six_levels_down() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Java])
+        .file("src/x/Base.java", JAVA_REACH_X_BASE)
+        .file("src/x/Writer.java", JAVA_REACH_X_WRITER)
+        .file("src/m/M1.java", "package m;\n\npublic class M1 extends M2 {\n}\n")
+        .file("src/m/M2.java", "package m;\n\npublic class M2 extends M3 {\n}\n")
+        .file("src/m/M3.java", "package m;\n\npublic class M3 extends M4 {\n}\n")
+        .file("src/m/M4.java", "package m;\n\npublic class M4 extends M5 {\n}\n")
+        .file("src/m/M5.java", "package m;\n\npublic class M5 extends Base {\n}\n")
+        .file(
+            "src/r/Use.java",
+            "package r;\n\nimport m.M1;\n\npublic class Use extends M1 {\n    Reader read() { return null; }\n}\n",
+        )
+        .write("src/m/Base.java", "package m;\n\npublic class Base {\n}\n")
+        .edge_before("method r::Use::read", "references", "interface x::Writer::Reader")
+        .no_edge_after("method r::Use::read", "references", "interface x::Writer::Reader")
+}
+
+/// 501 methods returning the nested `Reader`, in a subclass of `Mid`.
+static JAVA_REACH_MANY_READERS: LazyLock<String> = LazyLock::new(|| {
+    let mut text = String::from("package r;\n\nimport m.Mid;\n\npublic class Use extends Mid {\n");
+    for index in 0..501 {
+        text.push_str(&format!("    Reader read{index}() {{ return null; }}\n"));
+    }
+    text.push_str("}\n");
+    text
+});
+
+/// The import change with more than 500 references to the nested type in
+/// the subclass's file: every one goes with it, however many share the
+/// name.
+pub fn java_supertype_import_change_reaches_many_references_of_a_name() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Java])
+        .file("src/x/Base.java", JAVA_REACH_X_BASE)
+        .file("src/x/Writer.java", JAVA_REACH_X_WRITER)
+        .file("src/y/Base.java", "package y;\n\npublic class Base {\n}\n")
+        .file(
+            "src/m/Mid.java",
+            "package m;\n\nimport x.Base;\n\npublic class Mid extends Base {\n}\n",
+        )
+        .file("src/r/Use.java", JAVA_REACH_MANY_READERS.as_str())
+        .write(
+            "src/m/Mid.java",
+            "package m;\n\nimport y.Base;\n\npublic class Mid extends Base {\n}\n",
+        )
+        .edge_before(
+            "method r::Use::read500",
+            "references",
+            "interface x::Writer::Reader",
+        )
+        .no_edge_after(
+            "method r::Use::read500",
+            "references",
+            "interface x::Writer::Reader",
+        )
+}
+
 /// Upstream #3188: a namesake that appears in the supertype's own package
 /// takes the name, without a head of its own: what the subclass in a third
 /// file inherits through the other one goes.
