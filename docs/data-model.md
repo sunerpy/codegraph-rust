@@ -59,13 +59,14 @@ rebuild. The check sees what the database's next
 opener would see, including a version that is only in an un-checkpointed
 write-ahead log: where a log may exist, the main file and the log's committed
 frames are read into memory and checked there, as SQLite's recovery would apply
-them, so no `-wal` or `-shm` is created or folded. A sync beside no log, or an
-empty one, reads the version through its read-only open of the main file
-([Connection policy](#connection-policy)). A database whose version cannot
-be read is refused as well. A rebuild still replaces a file that is not a SQLite
-database at all. `uninit --force` skips the schema check and removes such an
-index from the states it accepts (current, replaced, building, outdated,
-uninitialized).
+them, so no `-wal` or `-shm` is created or folded. A sync whose `-wal` is
+missing or is an empty regular file reads the version through its read-only
+open of the main file ([Connection policy](#connection-policy)). A `-wal` that
+is not a regular file, such as a FIFO, is not read, so the version cannot be
+read either. A database whose version cannot be read is refused as well. A
+rebuild still replaces a file that is not a SQLite database at all.
+`uninit --force` skips the schema check and removes such an index from the
+states it accepts (current, replaced, building, outdated, uninitialized).
 
 ## Application tables
 
@@ -882,8 +883,9 @@ changes another connection made, and never opens or creates `-wal` or `-shm`.
 Such an open reads what the last checkpoint left in the main file and writes
 nothing. A read refuses a database beside a sidecar, so for a read the main
 file is the whole database; a sync, which accepts a live reader's sidecars,
-reads the committed frames of a non-empty `-wal` separately for its schema
-check ([Initialization and migration](#initialization-and-migration)). An open
+reads the committed frames of every `-wal` but an empty regular file
+separately for its schema check, which refuses a `-wal` that is not a regular
+file ([Initialization and migration](#initialization-and-migration)). An open
 that fails names the database by its path. An empty database file reads as a
 database with no tables, so a read finds it
 [replaced](#database-binding).

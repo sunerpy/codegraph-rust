@@ -1497,13 +1497,14 @@ fn corroborate_current_database_options(
     }
     validate_extraction_stamp(&db_path, stamp)?;
     if check_schema {
-        if allow_live_sidecar && Store::wal_size_bytes_for_path(&db_path)? > 0 {
+        if allow_live_sidecar && !log_is_absent_or_empty(&db_path)? {
             // A writer's log may hold a newer schema the main file lacks. Read
             // it as its next opener would, before any writable open touches
-            // the database (OD-19).
+            // the database (OD-19). That read refuses a log that is not a
+            // regular file.
             check_schema_version_with_log(&db_path)?;
         } else {
-            // No log, or an empty one, so the main file is the whole
+            // No log, or an empty regular file, so the main file is the whole
             // database.
             check_schema_version(&db_path, &conn)?;
         }
@@ -2061,6 +2062,18 @@ fn artifact_len(path: &Path) -> Result<Option<u64>> {
             path: path.to_path_buf(),
             source,
         }),
+    }
+}
+
+/// Whether the database at `db_path` has no `-wal`, or one that is an empty
+/// regular file, so the main file is the whole database. A log of any other
+/// kind, a FIFO or a link among them, is not looked into here.
+fn log_is_absent_or_empty(db_path: &Path) -> Result<bool> {
+    let wal = database_sidecar_path(db_path, "-wal");
+    match std::fs::symlink_metadata(&wal) {
+        Ok(metadata) => Ok(metadata.file_type().is_file() && metadata.len() == 0),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(source) => Err(StoreError::InspectArtifact { path: wal, source }),
     }
 }
 

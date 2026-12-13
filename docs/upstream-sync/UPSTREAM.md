@@ -391,12 +391,13 @@ request and the watcher's drift check now open the main file where it is,
 through a read-only, `immutable` `file:` URI: SQLite reads the pages a query
 needs, takes no lock, and never opens or creates `-wal` or `-shm`
 ([`data-model.md`](../data-model.md#connection-policy)). A sync reads the
-database with its write-ahead log for the schema check only beside a
-non-empty log. A read makes the same checks in the same order as before, and
-an open that fails names the database's path as it did. An empty database
-file is now answered as replaced, as another tool's SQLite file is, where the
-open failed before. This takes the whole-file read (OD-B91) off the list left
-for the next round. It is on the branch and unreleased.
+database with its write-ahead log for the schema check unless the log is
+missing or is an empty regular file, so a log that is not a regular file is
+refused as before. A read makes the same checks in the same order as before,
+and an open that fails names the database's path as it did. An empty
+database file is now answered as replaced, as another tool's SQLite file is,
+where the open failed before. This takes the whole-file read (OD-B91) off the
+list left for the next round. It is on the branch and unreleased.
 
 The graph and the schema are unchanged, so there is no extraction-version
 bump, and the MCP structural goldens are unchanged. Two answers change, both
