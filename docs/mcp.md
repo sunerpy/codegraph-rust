@@ -474,7 +474,12 @@ package in front (`binding.Query`) is a use. A comment, docstring or string that
 names the symbol is not. A line's text is quoted only from a file inside the
 project that matches what the index holds: a file changed since it was indexed
 is listed by its locations alone, and when the definition's own file changed,
-the ranked answer answers. The lists are halved until the answer fits the size
+the ranked answer answers. While auto-sync is recovering or disabled
+([auto-sync health](#auto-sync-health)), the answer is refused whole, as the
+graph answers are: when a file it names changed or disappeared since its last
+sync (a definition's file, the file of a site it lists, of a use it lists for a
+value that holds the definition, or of an unresolved reference it lists), it
+names those files instead. The lists are halved until the answer fits the size
 cap above. `CODEGRAPH_EXPLORE_ONE_SYMBOL=0` turns this answer off. The process
 that answers reads it once when it starts (`codegraph explore`, `codegraph
 serve`, the daemon), so a session the daemon answers follows the environment
@@ -1878,10 +1883,12 @@ per-file banner above:
   persistently). Responses start with `⚠️ CodeGraph auto-sync is DISABLED …` and
   the reason; run `codegraph sync` and restart the server.
 
-In either state `codegraph_search`, `codegraph_callers`, `codegraph_callees`
-and `codegraph_impact` check every indexed file they would name against disk,
-and when one changed or disappeared since its last sync they name those files
-instead of answering from the frozen graph. `codegraph_status` reports the
+In either state `codegraph_search`, `codegraph_callers`, `codegraph_callees`,
+`codegraph_impact` and the
+[one-symbol answer](#tool-usage-notes) of `codegraph_explore` check every
+indexed file they would name against disk, and when one changed or disappeared
+since its last sync they name those files instead of answering from the frozen
+graph. `codegraph_status` reports the
 state as `Auto-sync:`.
 
 ### Source outside the project root
@@ -1914,7 +1921,8 @@ result (`isError: false`) and gives no source, outline, signature, docstring or
 
 A refused file is not drift: it adds no staleness banner, and while auto-sync is
 recovering or disabled it does not make `codegraph_search`, `codegraph_callers`,
-`codegraph_callees` or `codegraph_impact` refuse to answer. The check changes
+`codegraph_callees`, `codegraph_impact` or the one-symbol `codegraph_explore`
+answer refuse to answer. The check changes
 what a view serves, not the index. Its rows stay in the index and in list
 results until a rebuild drops them. Indexing never stores a path outside the
 root, and an index from an older extraction version is rebuilt by `sync`

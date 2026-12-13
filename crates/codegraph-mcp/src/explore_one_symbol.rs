@@ -27,7 +27,7 @@
 //! invariant 6). Upstream reads the current disk. Read-only and query-time:
 //! nothing here writes the index.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -1313,6 +1313,18 @@ pub(crate) struct AnswerSize {
     pub(crate) body_chars: usize,
 }
 
+/// One rendered answer (upstream `OneSymbolAnswer`).
+#[derive(Debug, Clone)]
+pub(crate) struct OneSymbolAnswer {
+    pub(crate) text: String,
+    /// Every file the answer reads from: each definition's file, the files
+    /// of the sites it lists, of the uses it lists for a value holding the
+    /// definition, and of the same-named references it lists. While
+    /// auto-sync is off, one of them changed since its last sync refuses
+    /// the answer, as it does any graph answer (upstream #1959).
+    pub(crate) files: BTreeSet<String>,
+}
+
 /// The answer for `defs` ([`one_symbol_definitions`]), or `None` when a
 /// definition's own file can't be read or changed since it was indexed:
 /// explore's ranked answer then answers, with its handling for such files
@@ -1322,7 +1334,7 @@ pub(crate) fn render_one_symbol_answer(
     size: AnswerSize,
     name: &str,
     defs: &[Node],
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<Option<OneSymbolAnswer>> {
     if defs.iter().any(|def| host.lines(&def.file_path).is_none()) {
         return Ok(None);
     }
@@ -1346,12 +1358,13 @@ pub(crate) fn render_one_symbol_answer(
     let mut memo = Memo::default();
     let mut attempt = 0;
     loop {
-        let text = compose(host, &mut memo, name, &collected, caps, body_chars);
-        if text.len() <= size.max_chars {
-            return Ok(Some(text));
+        let mut answer = compose(host, &mut memo, name, &collected, caps, body_chars);
+        if answer.text.len() <= size.max_chars {
+            return Ok(Some(answer));
         }
         if attempt >= 4 {
-            return Ok(Some(cut_at_line(&text, size.max_chars)));
+            answer.text = cut_at_line(&answer.text, size.max_chars);
+            return Ok(Some(answer));
         }
         attempt += 1;
         caps = caps.halved();
@@ -1389,8 +1402,9 @@ fn compose(
     collected: &[(&Node, SymbolReferences)],
     caps: Caps,
     body_chars: usize,
-) -> String {
+) -> OneSymbolAnswer {
     let mut out: Vec<String> = Vec::new();
+    let mut files = BTreeSet::new();
     let per_def_body = body_chars / collected.len().max(1);
     let per_def_caps = if collected.len() == 1 {
         caps
@@ -1410,9 +1424,21 @@ fn compose(
             out.push("---".to_string());
             out.push(String::new());
         }
-        render_definition(host, memo, def, refs, per_def_caps, per_def_body, &mut out);
+        render_definition(
+            host,
+            memo,
+            def,
+            refs,
+            per_def_caps,
+            per_def_body,
+            &mut out,
+            &mut files,
+        );
     }
-    collapse_blank_runs(&out.join("\n")).trim_end().to_string()
+    OneSymbolAnswer {
+        text: collapse_blank_runs(&out.join("\n")).trim_end().to_string(),
+        files,
+    }
 }
 
 /// `text` with every run of three or more line ends cut to two.
@@ -1442,6 +1468,7 @@ fn is_test_site(host: &impl OneSymbolHost, site: &ReferenceSite) -> bool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_definition(
     host: &impl OneSymbolHost,
     memo: &mut Memo,
@@ -1450,8 +1477,10 @@ fn render_definition(
     caps: Caps,
     body_chars: usize,
     out: &mut Vec<String>,
+    files: &mut BTreeSet<String>,
 ) {
     let store = host.store();
+    files.insert(def.file_path.clone());
     let end = end_line(def);
     let span = if end > def.start_line {
         format!("{}-{end}", def.start_line)
@@ -1582,6 +1611,7 @@ fn render_definition(
             plural(group_files.len(), "file")
         ));
         for site in group {
+            files.insert(site.file_path.clone());
             out.push(format!(
                 "- {}{}",
                 site_line(host, site),
@@ -1591,7 +1621,7 @@ fn render_definition(
                 && let Some(owner) = &site.owner
                 && HOLDER_KINDS.contains(&owner.kind)
                 && owner.id != def.id
-                && let Some(next) = holder_line(host, memo, owner, caps.holder_sites)
+                && let Some(next) = holder_line(host, memo, owner, caps.holder_sites, files)
             {
                 out.push(format!("  - {next}"));
                 holders += 1;
@@ -1678,6 +1708,7 @@ fn render_definition(
             refs.unlinked_total,
             caps.unlinked,
             out,
+            files,
         );
     }
 
@@ -1903,6 +1934,7 @@ fn holder_line(
     memo: &mut Memo,
     holder: &Node,
     cap: usize,
+    files: &mut BTreeSet<String>,
 ) -> Option<String> {
     let refs = memo
         .holders
@@ -1933,6 +1965,7 @@ fn holder_line(
         .iter()
         .take(cap)
         .map(|site| {
+            files.insert(site.file_path.clone());
             let who = site
                 .owner
                 .as_ref()
@@ -1969,6 +2002,7 @@ fn render_unlinked(
     total: usize,
     cap: usize,
     out: &mut Vec<String>,
+    files: &mut BTreeSet<String>,
 ) {
     let store = host.store();
     let mut from_ids: Vec<String> = unlinked.iter().map(|r| r.from_node_id.clone()).collect();
@@ -1997,6 +2031,9 @@ fn render_unlinked(
         } else {
             reference.file_path.as_str()
         };
+        if !file_path.is_empty() {
+            files.insert(file_path.to_string());
+        }
         let lines = host.lines(file_path);
         let text = site_text(lines.as_deref().map(Vec::as_slice), reference.line)
             .map(|text| format!(": {}", inline_code(&text)))

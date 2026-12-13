@@ -598,8 +598,10 @@ impl CodeGraphEngine {
     /// While auto-sync is paused or stopped the graph is frozen: a graph answer
     /// that names a file changed (or gone) since its last sync would present
     /// stale edges as current, so the drifted files are named instead of the
-    /// answer (upstream #1959). `codegraph_node` and explore keep their own
-    /// per-file drift gates, which serve or omit current bytes. A file outside
+    /// answer (upstream #1959). `codegraph_node` and explore's ranked answer
+    /// keep their own per-file drift gates, which serve or omit current
+    /// bytes; explore's one-symbol answer names its files as a graph answer
+    /// does ([`Self::explore_one_symbol`]). A file outside
     /// the project root is never read, so it is not counted: its stored rows
     /// are listed as they are.
     fn refuse_drifted_answer(&self, result: ToolResult) -> ToolResult {
@@ -2163,7 +2165,11 @@ impl CodeGraphEngine {
             // gives a file.
             body_chars: budget.max_chars_per_file.max(budget.max_output_chars / 2),
         };
-        render_one_symbol_answer(&host, size, name, &defs).ok()?
+        let answer = render_one_symbol_answer(&host, size, name, &defs).ok()??;
+        // While auto-sync is off, a listed file that changed since its last
+        // sync refuses the answer ([`Self::refuse_drifted_answer`]).
+        self.answer_files.borrow_mut().extend(answer.files);
+        Some(answer.text)
     }
 
     /// The Flow section (upstream `buildFlowFromNamedSymbols`, `e8ddc4e2`):
