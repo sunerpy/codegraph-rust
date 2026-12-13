@@ -2093,12 +2093,16 @@ pub fn java_dotted_base_renamed_in_other_file_and_back() -> Case {
         .edge_after("class p::Named", "extends", "class p::Outer::Inner")
 }
 
-/// The rename back, with more than 500 parked supertypes sharing the
-/// path's last name in another file: the parked dotted supertype is
-/// retried by its whole path, however many share its tail.
+/// The nested type the path names appears in the type the path starts at,
+/// beside more than 500 parked supertypes sharing the path's last name in
+/// another file: the parked dotted supertype is retried by its whole path,
+/// however many share its tail.
 pub fn java_dotted_base_returns_beside_many_namesake_paths() -> Case {
     Case::new(Change::RenameSymbol, &[Language::Java])
-        .file("src/p/Outer.java", JAVA_DOTTED_WRAP)
+        .file(
+            "src/p/Outer.java",
+            "package p;\n\npublic class Outer {\n    public static class Core {\n    }\n}\n",
+        )
         .file(
             "src/p/Users.java",
             "package p;\n\nclass Named extends Outer.Inner {\n}\n",
