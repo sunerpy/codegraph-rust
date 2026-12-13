@@ -893,15 +893,17 @@ database with no tables, so a read finds it
 A read stays consistent because of the shared lease it holds for its whole
 life: a writer that takes the exclusive lease waits for it, so no cooperating
 writer changes the file under it, and each read lasts one command, one tool
-call or one request. A rename that replaces the database leaves a running read
-on the file it opened. A process that ignores the lease and rewrites the main
-file in place while a read is open, such as `cp` over it, `rsync --inplace`, or
-a `sqlite3` shell that checkpoints into it, can make that read return rows of
-the new content without an error, or fail with `SQLITE_CORRUPT`. A
-`.codegraph` directory that Windows and WSL share is exposed the same way.
-Either way the next open checks the file it finds: it refuses one beside a
-sidecar, and answers one that is not the database the namespace published as
-replaced.
+call or one request. On Unix, a rename that replaces the database leaves a
+running read on the file it opened. On Windows, replacing or deleting the
+database while a read has it open fails instead: SQLite opens the file without
+`FILE_SHARE_DELETE`, as it did when a read copied the file into memory. A
+process that ignores the lease and rewrites the main file in place while a read
+is open, such as `cp` over it, `rsync --inplace`, or a `sqlite3` shell that
+checkpoints into it, can make that read return rows of the new content without
+an error, or fail with `SQLITE_CORRUPT`. A `.codegraph` directory that Windows
+and WSL share is exposed the same way. Either way the next open checks the file
+it finds: it refuses one beside a sidecar, and answers one that is not the
+database the namespace published as replaced.
 
 ## Database binding
 

@@ -1135,7 +1135,7 @@ impl Store {
 
     /// Fold the write-ahead log back into the main database file and truncate the
     /// `-wal` sidecar. Used by the rebuild finalizer to make the extraction stamp
-    /// durable in the main file that `Current` corroboration deserializes.
+    /// durable in the main file that `Current` corroboration reads in place.
     pub(crate) fn checkpoint_wal_truncate(&self) -> Result<()> {
         self.validate_state_write_authority()?;
         self.conn
@@ -1722,8 +1722,12 @@ fn migration_error(
 /// sync's corroboration reads a non-empty log separately. Nothing changes the
 /// file while a read-only Store reads it: the Store holds the namespace's
 /// shared lease, which a cooperating writer's exclusive lease waits for. The
-/// connection keeps the file open for the Store's whole life, so a rename
-/// that replaces the database leaves this read on the file it opened.
+/// connection keeps the file open for the Store's whole life, so on Unix a
+/// rename that replaces the database leaves this read on the file it opened.
+/// On Windows replacing or deleting the database while the Store is open
+/// fails instead: SQLite opens the file without `FILE_SHARE_DELETE`, as it
+/// did for the connection that held the file open while the read copied it
+/// into memory.
 ///
 /// An open that fails names `db_path` where SQLite's message names the URI,
 /// so its error reads as SQLite's open of the path itself reads.
