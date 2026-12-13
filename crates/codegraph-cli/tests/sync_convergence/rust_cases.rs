@@ -12238,3 +12238,142 @@ pub fn rust_path_into_a_lib_rs_test_root_a_sibling_test_declares_converges_as_it
         .edge_before("function go_it", "calls", "function w @tests/lib/x.rs")
         .no_edge_after("function go_it", "calls", "function w @tests/lib/x.rs")
 }
+
+/// The library root's inline module `inner` declares `pub mod x;`, whose
+/// file is `src/inner/x.rs`, and `src/o.rs` calls `crate::inner::x::w()`;
+/// the `mod` line turns into an inline module `x` that holds no `w`, which
+/// the walk finds ahead of that file.
+pub fn rust_path_through_an_inline_module_of_the_library_root_converges_as_a_mod_line_in_it_turns_inline()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/inner/x.rs", "pub fn w() {}\n")
+        .file(
+            "src/lib.rs",
+            "pub mod o;\npub mod inner {\n    pub mod x;\n}\n",
+        )
+        .file(
+            "src/o.rs",
+            "pub fn go_o() {\n    crate::inner::x::w();\n}\n",
+        )
+        .write(
+            "src/lib.rs",
+            "pub mod o;\npub mod inner {\n    pub mod x {\n        pub fn u() {}\n    }\n}\n",
+        )
+        .edge_before("function go_o", "calls", "function w @src/inner/x.rs")
+        .no_edge_after("function go_o", "calls", "function w @src/inner/x.rs")
+}
+
+/// And as it turns back.
+pub fn rust_path_through_an_inline_module_of_the_library_root_converges_as_an_inline_module_in_it_turns_into_a_mod_line()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/inner/x.rs", "pub fn w() {}\n")
+        .file(
+            "src/lib.rs",
+            "pub mod o;\npub mod inner {\n    pub mod x {\n        pub fn u() {}\n    }\n}\n",
+        )
+        .file(
+            "src/o.rs",
+            "pub fn go_o() {\n    crate::inner::x::w();\n}\n",
+        )
+        .write(
+            "src/lib.rs",
+            "pub mod o;\npub mod inner {\n    pub mod x;\n}\n",
+        )
+        .no_edge_before("function go_o", "calls", "function w @src/inner/x.rs")
+        .edge_after("function go_o", "calls", "function w @src/inner/x.rs")
+}
+
+/// `src/a.rs`'s inline module `inner` declares `pub mod x;`, whose file is
+/// `src/a/inner/x.rs`, and `src/o.rs` calls `crate::a::inner::x::w()`; the
+/// `mod` line turns into an inline module `x` that holds no `w`, which the
+/// walk finds ahead of that file.
+pub fn rust_path_through_an_inline_module_of_a_file_module_converges_as_a_mod_line_in_it_turns_inline()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/a.rs", "pub mod inner {\n    pub mod x;\n}\n")
+        .file("src/a/inner/x.rs", "pub fn w() {}\n")
+        .file("src/lib.rs", "pub mod a;\npub mod o;\n")
+        .file(
+            "src/o.rs",
+            "pub fn go_o() {\n    crate::a::inner::x::w();\n}\n",
+        )
+        .write(
+            "src/a.rs",
+            "pub mod inner {\n    pub mod x {\n        pub fn u() {}\n    }\n}\n",
+        )
+        .edge_before("function go_o", "calls", "function w @src/a/inner/x.rs")
+        .no_edge_after("function go_o", "calls", "function w @src/a/inner/x.rs")
+}
+
+/// And as it turns back.
+pub fn rust_path_through_an_inline_module_of_a_file_module_converges_as_an_inline_module_in_it_turns_into_a_mod_line()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file(
+            "src/a.rs",
+            "pub mod inner {\n    pub mod x {\n        pub fn u() {}\n    }\n}\n",
+        )
+        .file("src/a/inner/x.rs", "pub fn w() {}\n")
+        .file("src/lib.rs", "pub mod a;\npub mod o;\n")
+        .file(
+            "src/o.rs",
+            "pub fn go_o() {\n    crate::a::inner::x::w();\n}\n",
+        )
+        .write("src/a.rs", "pub mod inner {\n    pub mod x;\n}\n")
+        .no_edge_before("function go_o", "calls", "function w @src/a/inner/x.rs")
+        .edge_after("function go_o", "calls", "function w @src/a/inner/x.rs")
+}
+
+/// `src/main.rs` declares `mod lib;` for the library root `src/lib.rs` and
+/// globs it, `use lib::*;`, and calls `inner::x::w()`; the root's inline
+/// module `inner` declares `pub mod x;`, whose file is `src/lib/inner/x.rs`
+/// in the directory of the module's name, and the `mod` line turns into an
+/// inline module `x` that holds no `w`, which the walk finds ahead of that
+/// file.
+pub fn rust_glob_of_the_library_root_a_binary_declares_converges_as_a_mod_line_in_its_inline_module_turns_inline()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file(
+            "src/lib.rs",
+            "pub mod inner {\n    pub mod x;\n}\npub fn hf() {}\n",
+        )
+        .file("src/lib/inner/x.rs", "pub fn w() {}\n")
+        .file(
+            "src/main.rs",
+            "mod lib;\nuse lib::*;\n\nfn main() {}\n\npub fn go_m() {\n    inner::x::w();\n}\n",
+        )
+        .write(
+            "src/lib.rs",
+            "pub mod inner {\n    pub mod x {\n        pub fn u() {}\n    }\n}\npub fn hf() {}\n",
+        )
+        .edge_before("function go_m", "calls", "function w @src/lib/inner/x.rs")
+        .no_edge_after("function go_m", "calls", "function w @src/lib/inner/x.rs")
+}
+
+/// And as it turns back.
+pub fn rust_glob_of_the_library_root_a_binary_declares_converges_as_an_inline_module_in_its_inline_module_turns_into_a_mod_line()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file(
+            "src/lib.rs",
+            "pub mod inner {\n    pub mod x {\n        pub fn u() {}\n    }\n}\npub fn hf() {}\n",
+        )
+        .file("src/lib/inner/x.rs", "pub fn w() {}\n")
+        .file(
+            "src/main.rs",
+            "mod lib;\nuse lib::*;\n\nfn main() {}\n\npub fn go_m() {\n    inner::x::w();\n}\n",
+        )
+        .write(
+            "src/lib.rs",
+            "pub mod inner {\n    pub mod x;\n}\npub fn hf() {}\n",
+        )
+        .no_edge_before("function go_m", "calls", "function w @src/lib/inner/x.rs")
+        .edge_after("function go_m", "calls", "function w @src/lib/inner/x.rs")
+}
