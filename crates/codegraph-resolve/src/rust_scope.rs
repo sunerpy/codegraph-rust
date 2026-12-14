@@ -822,6 +822,40 @@ mod tests {
         assert_eq!(rust_manifest_inputs(&[]), ["Cargo.toml"]);
     }
 
+    /// Files that share folders, deeper or shallower in any order, give
+    /// every folder up from each of them once.
+    #[test]
+    fn rust_manifest_inputs_read_each_shared_folder_once_in_any_order() {
+        let files: Vec<String> = [
+            "a/b/c/x.rs",
+            "a/y.rs",
+            "a/b/z.rs",
+            "d/e/w.rs",
+            "a/b/c/d/v.rs",
+            "a/q/r.rs",
+            "./d/e/../f/u.rs",
+            "top.rs",
+        ]
+        .iter()
+        .map(|file| (*file).to_string())
+        .collect();
+        let expected = [
+            "Cargo.toml",
+            "a/Cargo.toml",
+            "a/b/Cargo.toml",
+            "a/b/c/Cargo.toml",
+            "a/b/c/d/Cargo.toml",
+            "a/q/Cargo.toml",
+            "d/Cargo.toml",
+            "d/e/Cargo.toml",
+            "d/f/Cargo.toml",
+        ];
+        assert_eq!(rust_manifest_inputs(&files), expected);
+        let mut reversed = files.clone();
+        reversed.reverse();
+        assert_eq!(rust_manifest_inputs(&reversed), expected);
+    }
+
     /// X08 (OD-B15): the inputs `go_module_inputs` is tested with, `.go`
     /// read as `.rs`. No path that could leave the project is probed: rooted,
     /// UNC, a Windows drive's, absolute or drive-relative, or `..` above the
