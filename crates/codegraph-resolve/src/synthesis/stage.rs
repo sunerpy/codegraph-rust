@@ -24,12 +24,12 @@ use super::footprint::{
 };
 use super::inputs::{INPUTS_KEY, Inputs, UnindexedReader};
 use super::reuse::{Now, Probe, rerun_reason};
+use super::shared_store::{SharedStore, SharedStoreContext, StoreRef};
 use super::{
     EDGES_KEY_SUFFIX, PASS_KEY_PREFIX, STAGE_KEY, angular, arkui, c_fnptr, callback, dispatch,
     erlang, framework, go, go_dispatch, go_func_field, goframe, iface, is_synthesized, jsx, links,
     nix, react_native, registry, sveltekit, tier, vue,
 };
-use crate::context::{SharedStore, StoreRef, StoreResolutionContext};
 use crate::frameworks::route_href::{RouteTableObserver, RouteTables};
 
 /// What one run of the stage did.
@@ -1391,11 +1391,11 @@ impl<'a> View<'a> {
     /// its href readers and import resolution read through (see
     /// [`ViewContext`]).
     pub(super) fn context(&self) -> ViewContext<'_, 'a> {
-        let store = StoreResolutionContext::over_shared(
-            self.store(),
+        let store = SharedStoreContext::new(
+            self.stage.store,
             self.stage.project_root.to_string_lossy().into_owned(),
-        )
-        .with_max_file_size(self.stage.max_file_size);
+            self.stage.max_file_size,
+        );
         ViewContext::new(self, store)
     }
 

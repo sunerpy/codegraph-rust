@@ -9,7 +9,8 @@
 //!   indexed file's [`View::text`], absent for a file the index does not hold
 //!   or one that drifted since it was indexed (W7-14's rule);
 //!   `get_import_mappings` and `get_re_exports` extract from that text as
-//!   [`StoreResolutionContext`] extracts from the file, a barrel's
+//!   [`StoreResolutionContext`](crate::context::StoreResolutionContext)
+//!   extracts from the file, a barrel's
 //!   re-exports in its own file's language; `route_tables` is the stage
 //!   run's, so each router's table is built once a run, through this
 //!   context;
@@ -30,6 +31,8 @@
 //!   Those files are JavaScript's control inputs (`control_inputs.rs`): when
 //!   one changes, the JavaScript class is resolved again and the stage's
 //!   marker withdrawn, so the stage reads the configuration resolution read.
+//!   The store context is the plain one over the store the stage's steps
+//!   share, held for each call alone ([`SharedStoreContext`]).
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -38,8 +41,9 @@ use std::sync::Arc;
 use codegraph_core::types::{Language, Node, NodeKind};
 
 use super::footprint::keys;
+use super::shared_store::SharedStoreContext;
 use super::stage::View;
-use crate::context::{StoreRef, StoreResolutionContext, reads_re_exports_as_typescript};
+use crate::context::reads_re_exports_as_typescript;
 use crate::frameworks::route_href::RouteTables;
 use crate::import_resolver::{extract_import_mappings, extract_re_exports};
 use crate::name_matcher::{FileCallables, FileMethods, NameMatcherTables, PatternCheck};
@@ -52,7 +56,7 @@ use crate::workspace_packages::WorkspacePackages;
 /// [`View`] as a [`ResolutionContext`]: see the module documentation.
 pub(super) struct ViewContext<'v, 'a> {
     view: &'v View<'a>,
-    store: StoreResolutionContext<'a, StoreRef<'a>>,
+    store: SharedStoreContext<'a>,
     imports: RefCell<HashMap<(String, Language), Vec<ImportMapping>>>,
     re_exports: RefCell<HashMap<(String, Language), Vec<ReExport>>>,
     facts: RefCell<HashMap<String, Option<Arc<SourceFacts>>>>,
@@ -63,7 +67,7 @@ pub(super) struct ViewContext<'v, 'a> {
 impl<'v, 'a> ViewContext<'v, 'a> {
     /// The context over `view`, whose base graph `store` holds and whose
     /// files are read under `max_file_size` ([`View::context`]).
-    pub(super) fn new(view: &'v View<'a>, store: StoreResolutionContext<'a, StoreRef<'a>>) -> Self {
+    pub(super) fn new(view: &'v View<'a>, store: SharedStoreContext<'a>) -> Self {
         Self {
             view,
             store,
@@ -140,7 +144,8 @@ impl ResolutionContext for ViewContext<'_, '_> {
         mappings
     }
 
-    /// Read as [`StoreResolutionContext`] reads it: in the barrel file's own
+    /// Read as [`StoreResolutionContext`](crate::context::StoreResolutionContext)
+    /// reads it: in the barrel file's own
     /// language, TypeScript for every file of the JavaScript family and every
     /// ArkTS `.ets` one.
     fn get_re_exports(&self, file_path: &str, language: Language) -> Vec<ReExport> {
@@ -172,76 +177,81 @@ impl ResolutionContext for ViewContext<'_, '_> {
 
     fn get_nodes_in_file(&self, file_path: &str) -> Vec<Node> {
         self.key(keys::file_nodes(file_path));
-        self.store.get_nodes_in_file(file_path)
+        self.store.call(|store| store.get_nodes_in_file(file_path))
     }
 
     fn get_nodes_in_file_shared(&self, file_path: &str) -> Vec<Arc<Node>> {
         self.key(keys::file_nodes(file_path));
-        self.store.get_nodes_in_file_shared(file_path)
+        self.store
+            .call(|store| store.get_nodes_in_file_shared(file_path))
     }
 
     fn get_nodes_by_name(&self, name: &str) -> Vec<Node> {
         self.key(keys::name(name));
-        self.store.get_nodes_by_name(name)
+        self.store.call(|store| store.get_nodes_by_name(name))
     }
 
     fn get_nodes_by_name_shared(&self, name: &str) -> Vec<Arc<Node>> {
         self.key(keys::name(name));
-        self.store.get_nodes_by_name_shared(name)
+        self.store
+            .call(|store| store.get_nodes_by_name_shared(name))
     }
 
     fn get_nodes_by_qualified_name(&self, qualified_name: &str) -> Vec<Node> {
         self.key(keys::qualified(qualified_name));
-        self.store.get_nodes_by_qualified_name(qualified_name)
+        self.store
+            .call(|store| store.get_nodes_by_qualified_name(qualified_name))
     }
 
     fn get_nodes_by_qualified_name_shared(&self, qualified_name: &str) -> Vec<Arc<Node>> {
         self.key(keys::qualified(qualified_name));
         self.store
-            .get_nodes_by_qualified_name_shared(qualified_name)
+            .call(|store| store.get_nodes_by_qualified_name_shared(qualified_name))
     }
 
     fn get_nodes_by_kind(&self, kind: NodeKind) -> Vec<Node> {
         self.key(keys::kind(kind.as_str()));
-        self.store.get_nodes_by_kind(kind)
+        self.store.call(|store| store.get_nodes_by_kind(kind))
     }
 
     fn get_nodes_by_kind_shared(&self, kind: NodeKind) -> Vec<Arc<Node>> {
         self.key(keys::kind(kind.as_str()));
-        self.store.get_nodes_by_kind_shared(kind)
+        self.store
+            .call(|store| store.get_nodes_by_kind_shared(kind))
     }
 
     fn known_node_names(&self) -> Vec<String> {
         self.key(keys::names());
-        self.store.known_node_names()
+        self.store.call(|store| store.known_node_names())
     }
 
     fn file_exists(&self, file_path: &str) -> bool {
         if self.indexed_only {
             self.key(keys::file_row(file_path));
-            self.store.is_indexed_file(file_path)
+            self.store.call(|store| store.is_indexed_file(file_path))
         } else {
             self.untracked("file_exists");
-            self.store.file_exists(file_path)
+            self.store.call(|store| store.file_exists(file_path))
         }
     }
 
     fn is_indexed_file(&self, file_path: &str) -> bool {
         self.key(keys::file_row(file_path));
-        self.store.is_indexed_file(file_path)
+        self.store.call(|store| store.is_indexed_file(file_path))
     }
 
     fn file_has_exported_node(&self, file_path: &str) -> bool {
         self.key(keys::file_nodes(file_path));
-        self.store.file_has_exported_node(file_path)
+        self.store
+            .call(|store| store.file_has_exported_node(file_path))
     }
 
     fn declared_dependencies(&self) -> Arc<BTreeSet<String>> {
-        self.store.declared_dependencies()
+        self.store.call(|store| store.declared_dependencies())
     }
 
     fn get_project_root(&self) -> &str {
-        self.store.get_project_root()
+        self.store.project_root()
     }
 
     fn max_file_size(&self) -> u64 {
@@ -250,144 +260,148 @@ impl ResolutionContext for ViewContext<'_, '_> {
 
     fn get_all_files(&self) -> Vec<String> {
         self.key(keys::files());
-        self.store.get_all_files()
+        self.store.call(|store| store.get_all_files())
     }
 
     fn get_all_files_shared(&self) -> Arc<Vec<String>> {
         self.key(keys::files());
-        self.store.get_all_files_shared()
+        self.store.call(|store| store.get_all_files_shared())
     }
 
     fn get_files_by_basename_shared(&self, basename: &str) -> Arc<Vec<String>> {
         self.key(keys::files());
-        self.store.get_files_by_basename_shared(basename)
+        self.store
+            .call(|store| store.get_files_by_basename_shared(basename))
     }
 
     fn get_nodes_by_lower_name(&self, lower_name: &str) -> Vec<Node> {
         self.key(keys::lower_name(&lower_name.to_ascii_lowercase()));
-        self.store.get_nodes_by_lower_name(lower_name)
+        self.store
+            .call(|store| store.get_nodes_by_lower_name(lower_name))
     }
 
     fn get_nodes_by_lower_name_shared(&self, lower_name: &str) -> Vec<Arc<Node>> {
         self.key(keys::lower_name(&lower_name.to_ascii_lowercase()));
-        self.store.get_nodes_by_lower_name_shared(lower_name)
+        self.store
+            .call(|store| store.get_nodes_by_lower_name_shared(lower_name))
     }
 
     fn get_node_by_id(&self, id: &str) -> Option<Node> {
         self.key(keys::node(id));
-        self.store.get_node_by_id(id)
+        self.store.call(|store| store.get_node_by_id(id))
     }
 
     fn get_node_by_id_shared(&self, id: &str) -> Option<Arc<Node>> {
         self.key(keys::node(id));
-        self.store.get_node_by_id_shared(id)
+        self.store.call(|store| store.get_node_by_id_shared(id))
     }
 
     fn get_project_aliases(&self) -> Option<AliasMap> {
-        self.store.get_project_aliases()
+        self.store.call(|store| store.get_project_aliases())
     }
 
     fn get_nearest_aliases(&self, from_file: &str) -> Option<AliasMap> {
-        self.store.get_nearest_aliases(from_file)
+        self.store
+            .call(|store| store.get_nearest_aliases(from_file))
     }
 
     fn get_workspace_packages(&self) -> Option<WorkspacePackages> {
-        self.store.get_workspace_packages()
+        self.store.call(|store| store.get_workspace_packages())
     }
 
     fn manifest_scope(&self, dir: &str) -> Arc<ManifestScope> {
-        self.store.manifest_scope(dir)
+        self.store.call(|store| store.manifest_scope(dir))
     }
 
     fn get_go_module(&self) -> Option<GoModule> {
-        self.store.get_go_module()
+        self.store.call(|store| store.get_go_module())
     }
 
     fn get_go_modules(&self) -> Vec<GoModule> {
-        self.store.get_go_modules()
+        self.store.call(|store| store.get_go_modules())
     }
 
     fn get_rust_crates(&self) -> Arc<crate::rust_scope::RustCrates> {
-        self.store.get_rust_crates()
+        self.store.call(|store| store.get_rust_crates())
     }
 
     fn list_directories(&self, dir: &str) -> Vec<String> {
         self.untracked("list_directories");
-        self.store.list_directories(dir)
+        self.store.call(|store| store.list_directories(dir))
     }
 
     fn cargo_workspace_crates(&self) -> Arc<crate::frameworks::cargo_workspace::CrateMap> {
-        self.store.cargo_workspace_crates()
+        self.store.call(|store| store.cargo_workspace_crates())
     }
 
     fn get_cpp_include_dirs(&self) -> Vec<String> {
         self.untracked("get_cpp_include_dirs");
-        self.store.get_cpp_include_dirs()
+        self.store.call(|store| store.get_cpp_include_dirs())
     }
 
     fn python_write_index(&self) -> Arc<crate::python_globals::PythonWriteIndex> {
         self.untracked("python_write_index");
-        self.store.python_write_index()
+        self.store.call(|store| store.python_write_index())
     }
 
     fn cpp_namespace_tables(&self) -> Arc<crate::cpp_namespaces::CppNamespaceTables> {
         self.untracked("cpp_namespace_tables");
-        self.store.cpp_namespace_tables()
+        self.store.call(|store| store.cpp_namespace_tables())
     }
 
     fn kotlin_tables(&self) -> Arc<crate::kotlin_scope::KotlinTables> {
         self.untracked("kotlin_tables");
-        self.store.kotlin_tables()
+        self.store.call(|store| store.kotlin_tables())
     }
 
     fn spring_tables(&self) -> Arc<crate::frameworks::spring::SpringTables> {
         self.untracked("spring_tables");
-        self.store.spring_tables()
+        self.store.call(|store| store.spring_tables())
     }
 
     fn drupal_tables(&self) -> Arc<crate::frameworks::drupal::DrupalTables> {
         self.untracked("drupal_tables");
-        self.store.drupal_tables()
+        self.store.call(|store| store.drupal_tables())
     }
 
     fn scala_tables(&self) -> Arc<crate::scala_scope::ScalaTables> {
         self.untracked("scala_tables");
-        self.store.scala_tables()
+        self.store.call(|store| store.scala_tables())
     }
 
     fn csharp_tables(&self) -> Arc<crate::csharp_types::CsharpTables> {
         self.untracked("csharp_tables");
-        self.store.csharp_tables()
+        self.store.call(|store| store.csharp_tables())
     }
 
     fn member_tables(&self) -> Arc<crate::member_types::MemberTables> {
         self.untracked("member_tables");
-        self.store.member_tables()
+        self.store.call(|store| store.member_tables())
     }
 
     fn ruby_tables(&self) -> Arc<crate::ruby_scope::RubyTables> {
         self.untracked("ruby_tables");
-        self.store.ruby_tables()
+        self.store.call(|store| store.ruby_tables())
     }
 
     fn php_tables(&self) -> Arc<crate::php_scope::PhpTables> {
         self.untracked("php_tables");
-        self.store.php_tables()
+        self.store.call(|store| store.php_tables())
     }
 
     fn lua_tables(&self) -> Arc<crate::lua_scope::LuaTables> {
         self.untracked("lua_tables");
-        self.store.lua_tables()
+        self.store.call(|store| store.lua_tables())
     }
 
     fn dart_tables(&self) -> Arc<crate::dart_scope::DartTables> {
         self.untracked("dart_tables");
-        self.store.dart_tables()
+        self.store.call(|store| store.dart_tables())
     }
 
     fn dart_libraries(&self) -> Arc<crate::dart_libraries::DartLibraries> {
         self.untracked("dart_libraries");
-        self.store.dart_libraries()
+        self.store.call(|store| store.dart_libraries())
     }
 
     fn compiled_patterns(
@@ -395,32 +409,32 @@ impl ResolutionContext for ViewContext<'_, '_> {
         key: &str,
         build: &dyn Fn() -> Vec<(regex::Regex, PatternCheck)>,
     ) -> Arc<Vec<(regex::Regex, PatternCheck)>> {
-        self.store.compiled_patterns(key, build)
+        self.store.call(|store| store.compiled_patterns(key, build))
     }
 
     fn cfml_tables(&self) -> Arc<crate::cfml_scope::CfmlTables> {
         self.untracked("cfml_tables");
-        self.store.cfml_tables()
+        self.store.call(|store| store.cfml_tables())
     }
 
     fn swift_tables(&self) -> Arc<crate::swift_type_visibility::SwiftTables> {
         self.untracked("swift_tables");
-        self.store.swift_tables()
+        self.store.call(|store| store.swift_tables())
     }
 
     fn objc_tables(&self) -> Arc<crate::objc_scope::ObjcTables> {
         self.untracked("objc_tables");
-        self.store.objc_tables()
+        self.store.call(|store| store.objc_tables())
     }
 
     fn go_tables(&self) -> Arc<crate::go_packages::GoTables> {
         self.untracked("go_tables");
-        self.store.go_tables()
+        self.store.call(|store| store.go_tables())
     }
 
     fn solidity_tables(&self) -> Arc<crate::solidity_scope::SolidityTables> {
         self.untracked("solidity_tables");
-        self.store.solidity_tables()
+        self.store.call(|store| store.solidity_tables())
     }
 
     fn enclosing_function_lines(
@@ -432,32 +446,32 @@ impl ResolutionContext for ViewContext<'_, '_> {
     ) -> Option<(i64, i64)> {
         self.key(keys::file_nodes(file_path));
         self.store
-            .enclosing_function_lines(file_path, qualified, start, end)
+            .call(|store| store.enclosing_function_lines(file_path, qualified, start, end))
     }
 
     fn file_callables(&self, file_path: &str) -> Arc<FileCallables> {
         self.key(keys::file_nodes(file_path));
-        self.store.file_callables(file_path)
+        self.store.call(|store| store.file_callables(file_path))
     }
 
     fn file_methods(&self, file_path: &str) -> Arc<FileMethods> {
         self.key(keys::file_nodes(file_path));
-        self.store.file_methods(file_path)
+        self.store.call(|store| store.file_methods(file_path))
     }
 
     fn has_callable_named(&self, qualified: &str) -> bool {
         self.key(keys::qualified(qualified));
-        self.store.has_callable_named(qualified)
+        self.store.call(|store| store.has_callable_named(qualified))
     }
 
     fn method_files(&self, name: &str) -> Option<Arc<HashSet<String>>> {
         self.key(keys::name(name));
-        self.store.method_files(name)
+        self.store.call(|store| store.method_files(name))
     }
 
     fn name_matcher_tables(&self) -> Arc<NameMatcherTables> {
         self.untracked("name_matcher_tables");
-        self.store.name_matcher_tables()
+        self.store.call(|store| store.name_matcher_tables())
     }
 }
 

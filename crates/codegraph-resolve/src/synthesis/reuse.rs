@@ -28,8 +28,8 @@ use codegraph_store::{ChangeSet, NodeImage};
 
 use super::footprint::{GateInput, PassRecordHead, Predicate, encoded_holds, keys};
 use super::inputs;
+use super::shared_store::StoreRef;
 use super::stage::{Read, View, gate_named, read_lines};
-use crate::context::StoreRef;
 
 /// What a sync's changes move, as a step's record reads it: the keys of
 /// every changed row, the changed nodes the pattern lookups are asked of,

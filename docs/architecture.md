@@ -777,10 +777,14 @@ earlier pass's error.
 The steps share one stage state:
 
 - the store, through the writer's one connection behind a lock, one query at a
-  time; the stage opens no other connection. The resolution context a step
-  reads through is compiled for this shared store apart from the one over a
-  plain borrow, so reference resolution and every other caller of the plain
-  context read their store directly, with no lock and no branch;
+  time; the stage opens no other connection. A view's own reads hold the lock
+  for one store call each. The resolution context a step reads through is the
+  plain one, kept apart from the store between calls: each call holds the lock
+  for the whole of the context's method, the configuration files it may read
+  from disk included, and runs the context's code over the store. That code is
+  compiled once, so reference resolution and every other caller of the plain
+  context run it over their own borrow of the store, with no lock and no
+  branch;
 - the overlay, which only the stage adds to, between the prerequisite steps;
 - the files' rows, and their texts: those read before the first step are read
   without a lock, and any other read is cached under one, the first read of a

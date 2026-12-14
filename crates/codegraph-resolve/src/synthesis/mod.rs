@@ -52,6 +52,7 @@ mod nix;
 mod react_native;
 mod registry;
 mod reuse;
+mod shared_store;
 mod stage;
 mod sveltekit;
 mod tier;

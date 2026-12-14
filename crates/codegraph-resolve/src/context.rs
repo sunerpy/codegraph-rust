@@ -30,103 +30,13 @@ pub(crate) const DEFAULT_CACHE_LIMIT: usize = 5_000;
 /// once, in parallel: its bound on the text it holds.
 const FILES_CONTAINING_BATCH: usize = 512;
 
-/// A store the threads of one synthesis stage run share: the lock
-/// owns the stage's only borrow of it, so each read holds the one
-/// connection for its own call and the next reader, on any thread, waits
-/// for it. A reader must not call anything that takes another lock or
-/// runs rayon work while it holds this one.
-pub(crate) trait SharedStore: Send + Sync {
-    /// Run `read` over the store, holding the lock for that call alone.
-    fn with_store(&self, read: &mut dyn FnMut(&Store));
-}
-
-impl SharedStore for std::sync::Mutex<&mut Store> {
-    fn with_store(&self, read: &mut dyn FnMut(&Store)) {
-        // A panicking reader leaves no half-done write behind: every reader
-        // only reads, and the panic goes on to fail the stage.
-        let store = self
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        read(&store);
-    }
-}
-
-/// How a synthesis read reaches its store: a borrow of its own, or the
-/// store a synthesis stage run's steps share behind a lock.
-#[derive(Clone, Copy)]
-pub(crate) enum StoreRef<'a> {
-    Borrowed(&'a Store),
-    Shared(&'a (dyn SharedStore + 'a)),
-}
-
-impl<'a> From<&'a Store> for StoreRef<'a> {
-    fn from(store: &'a Store) -> Self {
-        Self::Borrowed(store)
-    }
-}
-
-impl StoreRef<'_> {
-    /// `read` over the store; a shared one is locked for the call alone.
-    pub(crate) fn read<R>(self, read: impl FnOnce(&Store) -> R) -> R {
-        match self {
-            Self::Borrowed(store) => read(store),
-            Self::Shared(shared) => {
-                let mut read = Some(read);
-                let mut answer = None;
-                shared.with_store(&mut |store| {
-                    if let Some(read) = read.take() {
-                        answer = Some(read(store));
-                    }
-                });
-                answer.expect("a shared store runs its reader once")
-            }
-        }
-    }
-}
-
-mod access {
-    use codegraph_store::Store;
-
-    /// How a [`super::StoreResolutionContext`] reads its store. Sealed: only
-    /// this crate names it, and only two stores implement it.
-    pub trait StoreAccess: Copy {
-        /// `read` over the store.
-        fn read<R>(self, read: impl FnOnce(&Store) -> R) -> R;
-    }
-}
-
-pub(crate) use access::StoreAccess;
-
-/// A borrow of the store: each read is the store's own call. The context
-/// is compiled for this store apart from the shared one, so the reads of
-/// reference resolution and the other plain contexts are direct calls, with
-/// no branch on how the store is reached.
-impl StoreAccess for &Store {
-    #[inline(always)]
-    fn read<R>(self, read: impl FnOnce(&Store) -> R) -> R {
-        read(self)
-    }
-}
-
-/// The store a synthesis step reads: a shared one is locked for each read.
-impl StoreAccess for StoreRef<'_> {
-    #[inline]
-    fn read<R>(self, read: impl FnOnce(&Store) -> R) -> R {
-        StoreRef::read(self, read)
-    }
-}
-
 /// A [`ResolutionContext`] over a [`Store`] plus the project root.
 ///
 /// Borrows the store immutably (reads only) — the resolver persists edges through
 /// a separate `&mut Store` handle after a pass, mirroring the upstream read-context /
-/// write-`queries` split. `S` is how it reaches the store: a plain borrow
-/// (the default, [`Self::new`]), or within the crate the store a synthesis
-/// stage run's steps share.
-pub struct StoreResolutionContext<'a, S = &'a Store> {
-    store: S,
-    /// The borrow of the store `S` holds.
-    borrow: std::marker::PhantomData<&'a ()>,
+/// write-`queries` split.
+pub struct StoreResolutionContext<'a> {
+    store: &'a Store,
     project_root: String,
     max_file_size: u64,
     caches: RefCell<Caches>,
@@ -292,24 +202,8 @@ impl Caches {
 impl<'a> StoreResolutionContext<'a> {
     /// Build a context over `store` rooted at `project_root`.
     pub fn new(store: &'a Store, project_root: impl Into<String>) -> Self {
-        Self::over(store, project_root)
-    }
-}
-
-impl<'a> StoreResolutionContext<'a, StoreRef<'a>> {
-    /// Build a context over a synthesis read's `store`, a borrow of its own
-    /// or the store the steps of a stage run share, rooted at
-    /// `project_root`.
-    pub(crate) fn over_shared(store: StoreRef<'a>, project_root: impl Into<String>) -> Self {
-        Self::over(store, project_root)
-    }
-}
-
-impl<S: StoreAccess> StoreResolutionContext<'_, S> {
-    fn over(store: S, project_root: impl Into<String>) -> Self {
         Self {
             store,
-            borrow: std::marker::PhantomData,
             project_root: project_root.into(),
             max_file_size: codegraph_core::config::DEFAULT_MAX_FILE_SIZE,
             caches: RefCell::new(Caches::new()),
@@ -369,7 +263,7 @@ impl<S: StoreAccess> StoreResolutionContext<'_, S> {
         Arc::clone(self.bridge_rows.get_or_init(|| {
             Arc::new(
                 self.store
-                    .read(|store| store.project_metadata_with_prefix(ROW_KEY_PREFIX))
+                    .project_metadata_with_prefix(ROW_KEY_PREFIX)
                     .unwrap_or_default()
                     .into_iter()
                     .filter_map(|(key, value)| {
@@ -424,7 +318,7 @@ impl<S: StoreAccess> StoreResolutionContext<'_, S> {
         }
         let files = Arc::new(
             self.store
-                .read(|store| store.all_files())
+                .all_files()
                 .map(|files| files.into_iter().map(|file| file.path).collect())
                 .unwrap_or_default(),
         );
@@ -462,7 +356,7 @@ impl<S: StoreAccess> StoreResolutionContext<'_, S> {
     }
 }
 
-impl<S: StoreAccess> ResolutionContext for StoreResolutionContext<'_, S> {
+impl ResolutionContext for StoreResolutionContext<'_> {
     fn get_nodes_in_file(&self, file_path: &str) -> Vec<Node> {
         self.get_nodes_in_file_shared(file_path)
             .into_iter()
@@ -477,7 +371,7 @@ impl<S: StoreAccess> ResolutionContext for StoreResolutionContext<'_, S> {
         }
         let result: Vec<Arc<Node>> = self
             .store
-            .read(|store| store.nodes_by_file_path(file_path))
+            .nodes_by_file_path(file_path)
             .unwrap_or_default()
             .into_iter()
             .map(Arc::new)
@@ -498,10 +392,7 @@ impl<S: StoreAccess> ResolutionContext for StoreResolutionContext<'_, S> {
         if let Some(cached) = c.name_cache.get(name) {
             return cached;
         }
-        let mut result = self
-            .store
-            .read(|store| store.nodes_by_name(name))
-            .unwrap_or_default();
+        let mut result = self.store.nodes_by_name(name).unwrap_or_default();
         order_candidates(&mut result);
         let result: Vec<Arc<Node>> = result.into_iter().map(Arc::new).collect();
         c.name_cache.set(name.to_string(), result.clone());
@@ -522,7 +413,7 @@ impl<S: StoreAccess> ResolutionContext for StoreResolutionContext<'_, S> {
         }
         let mut result = self
             .store
-            .read(|store| store.nodes_by_qualified_name(qualified_name))
+            .nodes_by_qualified_name(qualified_name)
             .unwrap_or_default();
         order_candidates(&mut result);
         let result: Vec<Arc<Node>> = result.into_iter().map(Arc::new).collect();
@@ -532,14 +423,12 @@ impl<S: StoreAccess> ResolutionContext for StoreResolutionContext<'_, S> {
     }
 
     fn get_nodes_by_kind(&self, kind: NodeKind) -> Vec<Node> {
-        self.store
-            .read(|store| store.nodes_by_kind(kind))
-            .unwrap_or_default()
+        self.store.nodes_by_kind(kind).unwrap_or_default()
     }
 
     fn get_nodes_by_kind_shared(&self, kind: NodeKind) -> Vec<Arc<Node>> {
         self.store
-            .read(|store| store.nodes_by_kind(kind))
+            .nodes_by_kind(kind)
             .unwrap_or_default()
             .into_iter()
             .map(Arc::new)
@@ -552,7 +441,7 @@ impl<S: StoreAccess> ResolutionContext for StoreResolutionContext<'_, S> {
         languages: &[Language],
     ) -> Vec<Arc<Node>> {
         self.store
-            .read(|store| store.nodes_of_kinds_in_languages(&[kind], languages))
+            .nodes_of_kinds_in_languages(&[kind], languages)
             .unwrap_or_default()
             .into_iter()
             .map(Arc::new)
@@ -566,12 +455,10 @@ impl<S: StoreAccess> ResolutionContext for StoreResolutionContext<'_, S> {
         names: &[String],
     ) -> Vec<Arc<Node>> {
         let found = match key {
-            crate::types::MethodKey::Name => self
-                .store
-                .read(|store| store.methods_named(language, names)),
-            crate::types::MethodKey::FirstKeyword => self
-                .store
-                .read(|store| store.methods_by_first_keyword(language, names)),
+            crate::types::MethodKey::Name => self.store.methods_named(language, names),
+            crate::types::MethodKey::FirstKeyword => {
+                self.store.methods_by_first_keyword(language, names)
+            }
         };
         found
             .unwrap_or_default()
@@ -615,9 +502,7 @@ impl<S: StoreAccess> ResolutionContext for StoreResolutionContext<'_, S> {
     }
 
     fn known_node_names(&self) -> Vec<String> {
-        self.store
-            .read(|store| store.all_node_names())
-            .unwrap_or_default()
+        self.store.all_node_names().unwrap_or_default()
     }
 
     fn file_exists(&self, file_path: &str) -> bool {
@@ -629,16 +514,11 @@ impl<S: StoreAccess> ResolutionContext for StoreResolutionContext<'_, S> {
         // `is_indexed_file` of its candidates instead (W7-27), so only the
         // callers that are not import resolution read the fallback.
         let normalized = file_path.replace('\\', "/");
-        let exists = self
-            .store
-            .read(|store| store.file_by_path(file_path))
-            .ok()
-            .flatten()
-            .is_some()
+        let exists = self.store.file_by_path(file_path).ok().flatten().is_some()
             || (normalized != file_path
                 && self
                     .store
-                    .read(|store| store.file_by_path(&normalized))
+                    .file_by_path(&normalized)
                     .ok()
                     .flatten()
                     .is_some())
@@ -655,7 +535,7 @@ impl<S: StoreAccess> ResolutionContext for StoreResolutionContext<'_, S> {
     fn is_indexed_file(&self, file_path: &str) -> bool {
         let normalized = file_path.replace('\\', "/");
         self.store
-            .read(|store| store.file_by_path(&normalized))
+            .file_by_path(&normalized)
             .ok()
             .flatten()
             .is_some()
@@ -794,7 +674,7 @@ impl<S: StoreAccess> ResolutionContext for StoreResolutionContext<'_, S> {
         }
         let mut result = self
             .store
-            .read(|store| store.nodes_by_lower_name(lower_name))
+            .nodes_by_lower_name(lower_name)
             .unwrap_or_default();
         order_candidates(&mut result);
         let result: Vec<Arc<Node>> = result.into_iter().map(Arc::new).collect();
@@ -818,12 +698,7 @@ impl<S: StoreAccess> ResolutionContext for StoreResolutionContext<'_, S> {
         {
             return node.clone();
         }
-        let node = self
-            .store
-            .read(|store| store.node_by_id(id))
-            .ok()
-            .flatten()
-            .map(Arc::new);
+        let node = self.store.node_by_id(id).ok().flatten().map(Arc::new);
         let mut c = self.caches.borrow_mut();
         if c.nodes_by_id.len() >= NODE_BY_ID_MEMO_LIMIT {
             c.nodes_by_id.pop_front();
@@ -872,12 +747,10 @@ impl<S: StoreAccess> ResolutionContext for StoreResolutionContext<'_, S> {
             for edge_kind in [EdgeKind::Implements, EdgeKind::Extends] {
                 let edges = self
                     .store
-                    .read(|store| store.edges_by_source_kind(&tn.id, Some(edge_kind)))
+                    .edges_by_source_kind(&tn.id, Some(edge_kind))
                     .unwrap_or_default();
                 for edge in edges {
-                    if let Ok(Some(target)) =
-                        self.store.read(|store| store.node_by_id(&edge.target))
-                    {
+                    if let Ok(Some(target)) = self.store.node_by_id(&edge.target) {
                         if !target.name.is_empty() && target.name != type_name {
                             supertypes.insert(target.name);
                         }
@@ -1171,7 +1044,7 @@ impl<S: StoreAccess> ResolutionContext for StoreResolutionContext<'_, S> {
         // index keeps (W5-08).
         let nodes: Vec<Arc<Node>> = self
             .store
-            .read(|store| store.callables_by_file_path(file_path))
+            .callables_by_file_path(file_path)
             .unwrap_or_default()
             .into_iter()
             .map(Arc::new)
@@ -1193,7 +1066,7 @@ impl<S: StoreAccess> ResolutionContext for StoreResolutionContext<'_, S> {
         // (the same index walk): the rows the methods keep (W5-08).
         let nodes: Vec<Arc<Node>> = self
             .store
-            .read(|store| store.methods_by_file_path(file_path))
+            .methods_by_file_path(file_path)
             .unwrap_or_default()
             .into_iter()
             .map(Arc::new)
@@ -1222,9 +1095,7 @@ impl<S: StoreAccess> ResolutionContext for StoreResolutionContext<'_, S> {
             None => {
                 let row = self
                     .store
-                    .read(|store| {
-                        store.get_project_metadata(&crate::class_heads::row_key(&class.file_path))
-                    })
+                    .get_project_metadata(&crate::class_heads::row_key(&class.file_path))
                     .ok()
                     .flatten()
                     .and_then(|value| crate::class_heads::HeadsRow::decode(&value))
@@ -1250,9 +1121,7 @@ impl<S: StoreAccess> ResolutionContext for StoreResolutionContext<'_, S> {
     }
 
     fn has_callable_named(&self, qualified: &str) -> bool {
-        self.store
-            .read(|store| store.has_callable_named(qualified))
-            .unwrap_or(true)
+        self.store.has_callable_named(qualified).unwrap_or(true)
     }
 
     fn method_files(&self, name: &str) -> Option<Arc<std::collections::HashSet<String>>> {
@@ -1521,6 +1390,73 @@ pub fn go_module_inputs(files: &[String]) -> Vec<String> {
             }
         })
         .collect()
+}
+
+/// A [`StoreResolutionContext`] apart from its store: what it has read and
+/// built so far, kept between the calls of a reader that holds the store
+/// for one call at a time (a synthesis stage run's steps, which share the
+/// stage's store behind a lock). [`Self::attach`] gives the context back
+/// over the store for a call and [`StoreResolutionContext::detach`] takes it
+/// apart after, so such a reader runs the context's own code, the one
+/// reference resolution and every other caller run.
+pub(crate) struct DetachedContext {
+    project_root: String,
+    max_file_size: u64,
+    caches: RefCell<Caches>,
+    recorded_heads_stale: Option<Arc<std::collections::HashSet<String>>>,
+    recorded_bridge_stale: Option<Arc<std::collections::HashSet<String>>>,
+    bridge_rows: std::cell::OnceCell<Arc<BridgeRows>>,
+    lua_loaders: Arc<codegraph_extract::LuaLoaders>,
+}
+
+impl StoreResolutionContext<'_> {
+    /// This context apart from its store.
+    pub(crate) fn detach(self) -> DetachedContext {
+        let Self {
+            store: _,
+            project_root,
+            max_file_size,
+            caches,
+            recorded_heads_stale,
+            recorded_bridge_stale,
+            bridge_rows,
+            lua_loaders,
+        } = self;
+        DetachedContext {
+            project_root,
+            max_file_size,
+            caches,
+            recorded_heads_stale,
+            recorded_bridge_stale,
+            bridge_rows,
+            lua_loaders,
+        }
+    }
+}
+
+impl DetachedContext {
+    /// The context again, over `store`.
+    pub(crate) fn attach(self, store: &Store) -> StoreResolutionContext<'_> {
+        let Self {
+            project_root,
+            max_file_size,
+            caches,
+            recorded_heads_stale,
+            recorded_bridge_stale,
+            bridge_rows,
+            lua_loaders,
+        } = self;
+        StoreResolutionContext {
+            store,
+            project_root,
+            max_file_size,
+            caches,
+            recorded_heads_stale,
+            recorded_bridge_stale,
+            bridge_rows,
+            lua_loaders,
+        }
+    }
 }
 
 #[cfg(test)]
