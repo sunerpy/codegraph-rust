@@ -3738,6 +3738,191 @@ mod tests {
             Source::Files(SVELTEKIT_FILES),
             &["svelteKitEdges", "svelteKitPageEdges", "svelteKitLinkEdges"],
         ),
+        (
+            "dispatch",
+            Source::Files(DISPATCH_FILES),
+            &[
+                "fieldEdges",
+                "closureCollEdges",
+                "renderEdges",
+                "pascalEdges",
+                "cppEdges",
+                "registryEdges",
+            ],
+        ),
+        (
+            "tier",
+            Source::Files(&[
+                (
+                    "package.json",
+                    "{\"name\":\"app\",\"private\":true,\"dependencies\":{\"express\":\"^4.0.0\"}}\n",
+                ),
+                (
+                    "apps/api/app.ts",
+                    "import express from 'express';\nconst app = express();\napp.post('/api/users', createUser);\napp.get('/api/orders', listOrders);\nfunction createUser(req, res) {}\nfunction listOrders(req, res) {}\n",
+                ),
+                (
+                    "apps/web/form.ts",
+                    "export function submit() {\n  return fetch('/api/users', { method: 'POST' });\n}\n",
+                ),
+            ]),
+            &["tierEdges"],
+        ),
+        (
+            "laravel",
+            Source::Files(&[
+                ("artisan", "#!/usr/bin/env php\n<?php\n"),
+                (
+                    "routes/api.php",
+                    "<?php\n\nRoute::post('me', 'AuthController@login');\n",
+                ),
+                (
+                    "app/Http/Controllers/AuthController.php",
+                    "<?php\n\nclass AuthController\n{\n    public function login() { return 1; }\n}\n",
+                ),
+                (
+                    "tests/TestCase.php",
+                    "<?php\nabstract class TestCase {\n    protected function postAs(string $url, array $data) {\n        return $this->postJson($url, $data);\n    }\n}\n",
+                ),
+                (
+                    "tests/Feature/LoginTest.php",
+                    "<?php\nclass LoginTest extends TestCase {\n    public function testLoginViaHelper() { $this->postAs('api/me', []); }\n}\n",
+                ),
+            ]),
+            &["testRequestEdges"],
+        ),
+        (
+            "expo",
+            Source::Files(&[
+                (
+                    "package.json",
+                    "{\"name\":\"app\",\"dependencies\":{\"expo\":\"52\",\"expo-router\":\"4\",\"react\":\"18\"}}\n",
+                ),
+                (
+                    "src/app/_layout.tsx",
+                    "export default function Layout() { return null }\n",
+                ),
+                (
+                    "src/app/welcome.tsx",
+                    "export default function Welcome() { return null }\n",
+                ),
+                (
+                    "src/app/home.tsx",
+                    "export default function Home() { return null }\n",
+                ),
+                (
+                    "src/services/route.ts",
+                    "export function pick() {\n  return '/welcome'\n}\n",
+                ),
+                (
+                    "src/services/login.ts",
+                    "import { router } from 'expo-router'\nimport { pick } from './route'\nexport function finish() {\n  router.replace(pick())\n}\n",
+                ),
+            ]),
+            &["expoRouterReturnEdges"],
+        ),
+        (
+            "react-native",
+            Source::Files(&[
+                (
+                    "package.json",
+                    "{\"name\":\"x\",\"dependencies\":{\"react-native\":\"^0.76\"}}",
+                ),
+                (
+                    "CaptureEvents.swift",
+                    "import Foundation\nclass CaptureEvents: RCTEventEmitter {\n  func emitZipComplete() {\n    sendEvent(withName: \"onZipComplete\", body: [\"ok\": true])\n  }\n}\n",
+                ),
+                (
+                    "App.tsx",
+                    "import { useEffect } from 'react'\nexport default function ReviewScreen() {\n  useEffect(() => {\n    const zip = nativeEmitter.addListener('onZipComplete', (data) => {\n      upload(data)\n    })\n    return () => zip.remove()\n  }, [])\n  return null\n}\nfunction upload(d: unknown) {}\n",
+                ),
+                (
+                    "js/RNCSegmentedControlNativeComponent.js",
+                    "import { requireNativeComponent } from 'react-native';\nmodule.exports = requireNativeComponent('RNCSegmentedControl');\n",
+                ),
+                (
+                    "js/SegmentedControl.js",
+                    "import * as React from 'react';\nimport RNCSegmentedControlNativeComponent from './RNCSegmentedControlNativeComponent';\nexport default function SegmentedControl(props) {\n  return <RNCSegmentedControlNativeComponent {...props} />;\n}\n",
+                ),
+                (
+                    "ios/RNCSegmentedControl.m",
+                    "@implementation RNCSegmentedControl\n- (void)setValues:(NSArray *)values { }\n@end\n",
+                ),
+                (
+                    "ios/RNCSegmentedControlManager.m",
+                    "@implementation RNCSegmentedControlManager\nRCT_EXPORT_MODULE()\nRCT_EXPORT_VIEW_PROPERTY(values, NSArray)\n@end\n",
+                ),
+            ]),
+            &["rnEventEdgesList", "fabricNativeEdges"],
+        ),
+    ];
+
+    /// The passes no per-pass fixture draws an edge with, each with the
+    /// reason no fixture can give it one: over their fixtures they run at
+    /// once with other passes, so the guard compares what they read, never
+    /// what they draw. [`every_pass_runs_at_once_over_a_fixture`] fails when
+    /// one of them draws an edge (it then leaves this list) or when a pass
+    /// not listed draws none. Every registered pass draws over a fixture
+    /// today, so the list is empty.
+    const PASSES_WITHOUT_EDGES: &[(&str, &str)] = &[];
+
+    /// Small projects, after the sync matrix's cases (W9-00 row 27), on
+    /// which the passes the corpora give no edge draw theirs: a field
+    /// callback and a React re-render (TypeScript), a closure collection
+    /// (Swift), a Delphi form, a C++ override and an object registry.
+    const DISPATCH_FILES: &[(&str, &str)] = &[
+        (
+            "src/scene.ts",
+            "type Callback = () => void;\nexport class Scene {\n  private callbacks = new Set<Callback>();\n  onUpdate(cb: Callback) {\n    this.callbacks.add(cb);\n  }\n  triggerUpdate() {\n    for (const cb of this.callbacks) cb();\n  }\n}\n",
+        ),
+        (
+            "src/app.ts",
+            "import { Scene } from './scene';\nexport class App {\n  scene = new Scene();\n  constructor() {\n    this.scene.onUpdate(this.triggerRender);\n  }\n  triggerRender() {\n    return 1;\n  }\n  triggerPaint() {\n    return 2;\n  }\n}\n",
+        ),
+        (
+            "src/counter.ts",
+            "export class Counter extends Component {\n  increment() {\n    this.setState({ count: 1 });\n  }\n  render() {\n    return null;\n  }\n}\n",
+        ),
+        (
+            "src/save.ts",
+            "export function saveDoc(x: string) { return x; }\n",
+        ),
+        (
+            "src/load.ts",
+            "export function loadDoc(x: string) { return x; }\n",
+        ),
+        (
+            "src/route.ts",
+            "import { saveDoc } from './save';\nimport { loadDoc } from './load';\nconst handlers = { save: saveDoc, load: loadDoc };\nexport function route(action: string, x: string) {\n  return handlers[action](x);\n}\n",
+        ),
+        (
+            "Sources/A.swift",
+            "class Early {\n    var handlers: [() -> Void] = []\n\n    func runHandlers() {\n        handlers.forEach { $0() }\n    }\n}\n",
+        ),
+        (
+            "Sources/B.swift",
+            "class Late {\n    var validators: [() -> Void] = []\n    var handlers: [() -> Void] = []\n\n    func complete() {\n        validators.forEach { $0() }\n        handlers.forEach { $0() }\n    }\n}\n",
+        ),
+        (
+            "Sources/C.swift",
+            "class Feeder {\n    func feed(_ job: @escaping () -> Void) {\n        validators.append(job)\n        handlers.append(job)\n    }\n}\n",
+        ),
+        (
+            "include/iterator.h",
+            "class Iterator {\n public:\n  virtual void Next() = 0;\n};\n",
+        ),
+        (
+            "src/db_iter.cc",
+            "#include \"iterator.h\"\nclass DBIter : public Iterator {\n public:\n  void Next() override {}\n};\n",
+        ),
+        (
+            "src/UFRMAbout.pas",
+            "unit UFRMAbout;\n\ninterface\n\nimplementation\n\n{$R *.dfm}\n\nend.\n",
+        ),
+        (
+            "src/UFRMAbout.dfm",
+            "object FRMAbout: TFRMAbout\n  Caption = 'About'\nend\n",
+        ),
     ];
 
     /// A SvelteKit app: pages that link to one another, loaders beside two
@@ -4099,14 +4284,18 @@ mod tests {
         }
     }
 
-    /// Every registered pass runs at once with other passes over one of the
-    /// per-pass fixtures at least: a pass that none of them opens has no
-    /// guard on its parallel run, and a new pass needs a fixture in
-    /// [`PASS_FIXTURES`].
+    /// Every registered pass draws an edge while it runs at once with other
+    /// passes over one of the per-pass fixtures at least, so the guard
+    /// compares its output: a pass that no fixture opens, or that runs at
+    /// once only where it draws nothing, has no guard on what it draws, and
+    /// a new pass needs a fixture in [`PASS_FIXTURES`]. The passes of
+    /// [`PASSES_WITHOUT_EDGES`] only run at once over a fixture, and draw
+    /// nothing on any.
     #[test]
     fn every_pass_runs_at_once_over_a_fixture() {
         let options = ExtractOptions::default();
         let mut ran_at_once = std::collections::BTreeSet::new();
+        let mut drew_at_once = std::collections::BTreeSet::new();
         for fixture in PASS_FIXTURES {
             let prepared = Prepared::new(fixture);
             let mut store = prepared.copy("at-once");
@@ -4114,17 +4303,36 @@ mod tests {
             in_pool(2, || {
                 run_stage_dispatching(&mut store, &prepared.project, &options, dispatch).unwrap();
             });
-            ran_at_once.extend(logged(&ran));
+            for pass in logged(&ran) {
+                let row = store.get_project_metadata(&edges_key(pass)).unwrap();
+                if !row
+                    .as_deref()
+                    .and_then(output_edges)
+                    .unwrap_or_default()
+                    .is_empty()
+                {
+                    drew_at_once.insert(pass);
+                }
+                ran_at_once.insert(pass);
+            }
         }
-        let missing: Vec<&str> = PASSES
+        let without_edges = |name: &str| PASSES_WITHOUT_EDGES.iter().any(|(pass, _)| *pass == name);
+        let undrawn: Vec<&str> = PASSES
             .iter()
             .map(|(name, _, _)| *name)
-            .filter(|name| !ran_at_once.contains(name))
+            .filter(|name| !drew_at_once.contains(name) && !without_edges(name))
             .collect();
         assert!(
-            missing.is_empty(),
-            "no fixture runs these at once: {missing:?}"
+            undrawn.is_empty(),
+            "no fixture draws an edge with these at once: {undrawn:?}"
         );
+        for (pass, _) in PASSES_WITHOUT_EDGES {
+            assert!(ran_at_once.contains(pass), "no fixture runs {pass} at once");
+            assert!(
+                !drew_at_once.contains(pass),
+                "{pass} draws an edge now: take it off PASSES_WITHOUT_EDGES"
+            );
+        }
     }
 
     /// The SvelteKit page and link passes read one route table: whichever
