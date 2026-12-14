@@ -10,7 +10,10 @@
 //! ([`HeadRow`]), and a sync compares a changed file's row with its new text:
 //! the names whose entries changed seed a closure over every head naming
 //! one, and the unchanged files declaring a type of a closure name, or an
-//! anonymous class instantiating one, re-resolve whole.
+//! anonymous class instantiating one, re-resolve whole. A written name means
+//! the types of the name a head's file has in reach, so a type that came or
+//! went seeds its name too, when some head writes it, though its own head
+//! names nothing and no row records it.
 //!
 //! An import from outside the project owns its name, and "outside" is read
 //! from the packages the project's Java, Kotlin and Scala files declare. A
@@ -88,6 +91,26 @@ fn is_jvm(language: Language) -> bool {
     )
 }
 
+/// The named Java types `nodes` declare, by simple and qualified name, in
+/// order: the types a supertype name written in a head can mean (an
+/// anonymous class's name is never written).
+fn types_of(nodes: &[Node]) -> Vec<(String, String)> {
+    let mut types: Vec<(String, String)> = nodes
+        .iter()
+        .filter(|node| {
+            node.language == Language::Java
+                && matches!(
+                    node.kind,
+                    NodeKind::Class | NodeKind::Interface | NodeKind::Enum
+                )
+                && !node.name.starts_with('<')
+        })
+        .map(|node| (node.name.clone(), node.qualified_name.clone()))
+        .collect();
+    types.sort();
+    types
+}
+
 /// The packages `nodes` declare: their Java, Kotlin and Scala namespaces.
 fn packages_of(nodes: &[Node]) -> BTreeSet<String> {
     nodes
@@ -112,6 +135,10 @@ struct Change {
     new_row: Option<HeadRow>,
     old_packages: BTreeSet<String>,
     new_packages: BTreeSet<String>,
+    /// Its Java types before the change, by simple and qualified name.
+    old_types: Vec<(String, String)>,
+    /// Its Java types after the change.
+    new_types: Vec<(String, String)>,
 }
 
 /// What a sync's changed files held for the Java lanes.
@@ -132,16 +159,21 @@ impl JavaChanges {
     ) -> Result<()> {
         let old_row = read_row(store, path)?;
         let old_packages = packages_of(old_nodes);
-        let (new_row, new_packages) = match new {
-            Some((language, source, nodes)) => {
-                (row_of(language, source, nodes), packages_of(nodes))
-            }
-            None => (None, BTreeSet::new()),
+        let old_types = types_of(old_nodes);
+        let (new_row, new_packages, new_types) = match new {
+            Some((language, source, nodes)) => (
+                row_of(language, source, nodes),
+                packages_of(nodes),
+                types_of(nodes),
+            ),
+            None => (None, BTreeSet::new(), Vec::new()),
         };
         if old_row.is_none()
             && new_row.is_none()
             && old_packages.is_empty()
             && new_packages.is_empty()
+            && old_types.is_empty()
+            && new_types.is_empty()
         {
             return Ok(());
         }
@@ -153,10 +185,12 @@ impl JavaChanges {
             .or_insert_with(|| Change {
                 old_row,
                 old_packages,
+                old_types,
                 ..Change::default()
             });
         change.new_row = new_row;
         change.new_packages = new_packages;
+        change.new_types = new_types;
         Ok(())
     }
 }
@@ -239,14 +273,41 @@ fn seeds(changes: &JavaChanges) -> BTreeSet<String> {
     seeds
 }
 
-/// `seeds` and the name of every entry whose head names one of the names
-/// already reached, until none is added. The entries are every unchanged
-/// file's row (the store still holds the changed files' old rows) and the
-/// changed files' new rows.
+/// The simple names whose Java types the sync's changed files hold
+/// differently, all of them taken together: a type came or went, or took
+/// another qualified name. A type moving to another changed file keeps
+/// what its name means.
+fn type_seeds(changes: &JavaChanges) -> BTreeSet<String> {
+    let mut before: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut after: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for change in changes.changes.values() {
+        for (name, qualified) in &change.old_types {
+            before.entry(name).or_default().push(qualified);
+        }
+        for (name, qualified) in &change.new_types {
+            after.entry(name).or_default().push(qualified);
+        }
+    }
+    for types in before.values_mut().chain(after.values_mut()) {
+        types.sort_unstable();
+    }
+    before
+        .keys()
+        .chain(after.keys())
+        .filter(|name| before.get(*name) != after.get(*name))
+        .map(|name| (*name).to_string())
+        .collect()
+}
+
+/// `seeds`, each of `types` some head names, and the name of every entry
+/// whose head names one of the names already reached, until none is added.
+/// The entries are every unchanged file's row (the store still holds the
+/// changed files' old rows) and the changed files' new rows.
 fn closure(
     store: &Store,
     changes: &JavaChanges,
-    seeds: BTreeSet<String>,
+    mut seeds: BTreeSet<String>,
+    types: BTreeSet<String>,
 ) -> Result<BTreeSet<String>> {
     let stored: Vec<HeadRow> = store
         .project_metadata_with_prefix(HEAD_ROW_KEY_PREFIX)?
@@ -271,6 +332,7 @@ fn closure(
                 .insert(entry.name.clone());
         }
     }
+    seeds.extend(types.into_iter().filter(|name| naming.contains_key(name)));
     let mut reached = seeds.clone();
     let mut queue: VecDeque<String> = seeds.into_iter().collect();
     while let Some(name) = queue.pop_front() {
@@ -425,8 +487,9 @@ pub(crate) fn java_refresh(
         }
     }
     let seeds = seeds(changes);
-    if !seeds.is_empty() {
-        let closure = closure(store, changes, seeds)?;
+    let types = type_seeds(changes);
+    if !seeds.is_empty() || !types.is_empty() {
+        let closure = closure(store, changes, seeds, types)?;
         refresh
             .files
             .extend(head_dependents(store, &closure, unchanged)?);
@@ -549,6 +612,60 @@ mod tests {
             },
         );
         assert!(seeds(&same).is_empty());
+    }
+
+    /// A changed file's path and its types before and after, by simple and
+    /// qualified name.
+    type Typed<'s> = (&'s str, &'s [(&'s str, &'s str)], &'s [(&'s str, &'s str)]);
+
+    fn typed(files: &[Typed<'_>]) -> JavaChanges {
+        let types = |list: &[(&str, &str)]| -> Vec<(String, String)> {
+            list.iter()
+                .map(|(name, qualified)| (name.to_string(), qualified.to_string()))
+                .collect()
+        };
+        let mut changes = JavaChanges::default();
+        for (path, old, new) in files {
+            changes.changes.insert(
+                path.to_string(),
+                Change {
+                    old_types: types(old),
+                    new_types: types(new),
+                    ..Change::default()
+                },
+            );
+        }
+        changes
+    }
+
+    #[test]
+    fn a_type_that_came_went_or_moved_package_seeds_its_name() {
+        let added = typed(&[("src/c/Top.java", &[], &[("Top", "c::Top")])]);
+        assert_eq!(type_seeds(&added), BTreeSet::from(["Top".to_string()]));
+        let removed = typed(&[("src/c/Top.java", &[("Top", "c::Top")], &[])]);
+        assert_eq!(type_seeds(&removed), BTreeSet::from(["Top".to_string()]));
+        let moved = typed(&[("src/c/Top.java", &[("Top", "c::Top")], &[("Top", "d::Top")])]);
+        assert_eq!(type_seeds(&moved), BTreeSet::from(["Top".to_string()]));
+        let doubled = typed(&[
+            ("src/c/Top.java", &[("Top", "c::Top")], &[("Top", "c::Top")]),
+            ("src/c/Again.java", &[], &[("Top", "c::Top")]),
+        ]);
+        assert_eq!(type_seeds(&doubled), BTreeSet::from(["Top".to_string()]));
+    }
+
+    #[test]
+    fn a_type_kept_or_moved_to_another_changed_file_seeds_nothing() {
+        let kept = typed(&[(
+            "src/c/Top.java",
+            &[("Top", "c::Top"), ("Inner", "c::Top::Inner")],
+            &[("Inner", "c::Top::Inner"), ("Top", "c::Top")],
+        )]);
+        assert!(type_seeds(&kept).is_empty());
+        let moved = typed(&[
+            ("src/c/Top.java", &[("Top", "c::Top")], &[]),
+            ("src/c/Moved.java", &[], &[("Top", "c::Top")]),
+        ]);
+        assert!(type_seeds(&moved).is_empty());
     }
 
     #[test]
