@@ -3307,15 +3307,31 @@ impl ModuleRow {
     pub fn of(text: &str, nodes: &[Node]) -> Self {
         let layout = RustLayout::read(text);
         let lines = LineIndex::new(text);
+        // Each inline module's path of names from the file's top level. The
+        // second and later inline modules of one name in one module (cfg
+        // alternatives) are `name#2`, `name#3`, …: a path from another file
+        // reads the first, so what the others hold is keyed apart from it.
+        // The blocks are in source order, each after the one it is in.
+        let mut paths: HashMap<usize, String> = HashMap::new();
+        let mut seen: HashMap<(Option<usize>, &str), usize> = HashMap::new();
+        for block in &layout.blocks {
+            let nth = seen.entry((block.parent, block.name.as_str())).or_insert(0);
+            *nth += 1;
+            let name = if *nth == 1 {
+                block.name.clone()
+            } else {
+                format!("{}#{nth}", block.name)
+            };
+            let path = match block.parent.and_then(|parent| paths.get(&parent)) {
+                Some(outer) => format!("{outer}/{name}"),
+                None => name,
+            };
+            paths.insert(block.open, path);
+        }
         let block_path = |open: Option<usize>| -> String {
-            let mut names = Vec::new();
-            let mut at = open;
-            while let Some(block) = at.and_then(|open| layout.block(open)) {
-                names.push(block.name.as_str());
-                at = block.parent;
-            }
-            names.reverse();
-            names.join("/")
+            open.and_then(|open| paths.get(&open))
+                .cloned()
+                .unwrap_or_default()
         };
         let mut row = Self {
             mods: layout.mods.clone(),
