@@ -801,7 +801,7 @@ mod tests {
         store
     }
 
-    fn implements(store: &Store, dir: &Path) -> Vec<(String, String)> {
+    fn implements(store: &mut Store, dir: &Path) -> Vec<(String, String)> {
         crate::synthesis::synthesize(store, dir, 1 << 20)
             .unwrap()
             .into_iter()
@@ -816,17 +816,17 @@ mod tests {
     #[test]
     fn an_embedding_in_drifted_text_brings_no_methods() {
         let dir = temp_dir("fresh");
-        let store = closer_project(&dir, STRUCT_GO);
+        let mut store = closer_project(&dir, STRUCT_GO);
         assert_eq!(
-            implements(&store, &dir),
+            implements(&mut store, &dir),
             [("struct:s".to_string(), "interface:c".to_string())]
         );
         drop(store);
         std::fs::remove_dir_all(&dir).unwrap();
 
         let dir = temp_dir("drifted");
-        let store = closer_project(&dir, "package svc\n");
-        assert!(implements(&store, &dir).is_empty());
+        let mut store = closer_project(&dir, "package svc\n");
+        assert!(implements(&mut store, &dir).is_empty());
         drop(store);
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -590,24 +590,25 @@ mod tests {
                         format!("{} {}", node.file_path, node.name)
                     })
             };
-            let mut edges: Vec<String> = crate::synthesis::synthesize(&store, &self.dir, 1 << 20)
-                .unwrap()
-                .into_iter()
-                .filter_map(|edge: Edge| {
-                    let mut metadata = edge.metadata.clone()?;
-                    let by = metadata["synthesizedBy"].as_str()?.to_string();
-                    if by != "jsx-render" && by != "vue-handler" {
-                        return None;
-                    }
-                    metadata.as_object_mut()?.remove("synthesizedBy");
-                    Some(format!(
-                        "{by} {} -> {} {metadata} line {}",
-                        label(&edge.source),
-                        label(&edge.target),
-                        edge.line.unwrap()
-                    ))
-                })
-                .collect();
+            let mut edges: Vec<String> =
+                crate::synthesis::synthesize(&mut store, &self.dir, 1 << 20)
+                    .unwrap()
+                    .into_iter()
+                    .filter_map(|edge: Edge| {
+                        let mut metadata = edge.metadata.clone()?;
+                        let by = metadata["synthesizedBy"].as_str()?.to_string();
+                        if by != "jsx-render" && by != "vue-handler" {
+                            return None;
+                        }
+                        metadata.as_object_mut()?.remove("synthesizedBy");
+                        Some(format!(
+                            "{by} {} -> {} {metadata} line {}",
+                            label(&edge.source),
+                            label(&edge.target),
+                            edge.line.unwrap()
+                        ))
+                    })
+                    .collect();
             edges.sort();
             edges
         }

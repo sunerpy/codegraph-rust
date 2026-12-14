@@ -7,10 +7,9 @@
 //! `null` when it is not read, under [`INPUTS_KEY`]; a sync that finds one
 //! reading differently recomputes the stage.
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::Result;
 use codegraph_core::node_id::hash_content;
@@ -29,13 +28,15 @@ pub const INPUTS_KEY: &str = "synthesis_unindexed_inputs";
 /// reached through a symbolic link, or larger than `indexing.max_file_size`.
 pub type Inputs = BTreeMap<String, Option<String>>;
 
-/// The stage's reader of the files the index does not hold, recording each.
+/// The stage's reader of the files the index does not hold, recording each:
+/// one for a stage run, read by its steps from any thread.
 pub(super) struct UnindexedReader {
     root: PathBuf,
     scope: ScanScope,
     max_file_size: u64,
-    texts: RefCell<HashMap<String, Option<Arc<str>>>>,
-    recorded: RefCell<Inputs>,
+    /// Each file read, with what it read as: the first read of a file is
+    /// the one every later read is given and the one recorded.
+    texts: Mutex<HashMap<String, Option<Arc<str>>>>,
 }
 
 impl UnindexedReader {
@@ -44,8 +45,7 @@ impl UnindexedReader {
             root: root.to_path_buf(),
             scope: ScanScope::new(root, options),
             max_file_size: options.max_file_size,
-            texts: RefCell::new(HashMap::new()),
-            recorded: RefCell::new(Inputs::new()),
+            texts: Mutex::new(HashMap::new()),
         }
     }
 
@@ -60,19 +60,25 @@ impl UnindexedReader {
     /// a file [`read`] does not read.
     pub(super) fn text(&self, path: &str) -> Option<Arc<str>> {
         let relative = Self::relative(path)?;
-        if let Some(cached) = self.texts.borrow().get(&relative) {
+        if let Some(cached) = self.texts().get(&relative) {
             return cached.clone();
         }
         let text = read(&self.root, &self.scope, self.max_file_size, &relative);
-        self.recorded
-            .borrow_mut()
-            .insert(relative.clone(), text.as_deref().map(hash_content));
-        self.texts.borrow_mut().insert(relative, text.clone());
-        text
+        self.texts().entry(relative).or_insert(text).clone()
     }
 
+    fn texts(&self) -> std::sync::MutexGuard<'_, HashMap<String, Option<Arc<str>>>> {
+        self.texts.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Each file read, with the hash of what it read as.
     pub(super) fn into_inputs(self) -> Inputs {
-        self.recorded.into_inner()
+        self.texts
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+            .into_iter()
+            .map(|(relative, text)| (relative, text.as_deref().map(hash_content)))
+            .collect()
     }
 }
 

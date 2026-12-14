@@ -1675,8 +1675,8 @@ mod tests {
 
         /// The pass's edges over the fixture, as [`Self::labels`].
         fn edges(&self) -> Vec<String> {
-            let store = self.store();
-            self.labels(crate::synthesis::synthesize(&store, &self.dir, 1 << 20).unwrap())
+            let mut store = self.store();
+            self.labels(crate::synthesis::synthesize(&mut store, &self.dir, 1 << 20).unwrap())
         }
     }
 
@@ -1907,8 +1907,8 @@ mod tests {
         let fixture = Fixture::new("overloads")
             .file("src/app/x.component.ts", source)
             .class("src/app/x.component.ts", "XComponent", 2, &["go", "go"]);
-        let store = fixture.store();
-        let edges = crate::synthesis::synthesize(&store, &fixture.dir, 1 << 20).unwrap();
+        let mut store = fixture.store();
+        let edges = crate::synthesis::synthesize(&mut store, &fixture.dir, 1 << 20).unwrap();
         let targets: Vec<&str> = edges
             .iter()
             .filter(|edge| {

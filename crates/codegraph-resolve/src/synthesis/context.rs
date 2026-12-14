@@ -470,7 +470,7 @@ mod tests {
     use codegraph_core::types::{Edge, EdgeKind, FileRecord, Language, Node, NodeKind};
     use codegraph_store::Store;
 
-    use super::super::stage::View;
+    use super::super::stage::{View, test_stage};
     use crate::types::ResolutionContext;
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -539,7 +539,7 @@ mod tests {
     #[test]
     fn a_drifted_or_unindexed_file_reads_as_absent() {
         let dir = temp_dir("drift");
-        let store = Store::open(&dir.join("index.db")).unwrap();
+        let mut store = Store::open(&dir.join("index.db")).unwrap();
         let barrel = "import { a } from './a';\nexport { b } from './b';\n";
         index_file(&store, &dir, "src/fresh.ts", barrel, barrel);
         index_file(
@@ -550,7 +550,8 @@ mod tests {
             "import { c } from './c';\nexport { d } from './d';\n",
         );
         std::fs::write(dir.join("src/unindexed.ts"), barrel).unwrap();
-        let view = View::new(&store, &dir, 1 << 20);
+        test_stage!(stage, &mut store, &dir, 1 << 20);
+        let view = View::new(&stage);
         let context = view.context();
         assert_eq!(context.read_file("src/fresh.ts").as_deref(), Some(barrel));
         assert_eq!(
@@ -610,7 +611,8 @@ mod tests {
                 provenance: None,
             }])
             .unwrap();
-        let view = View::new(&store, &dir, 1 << 20);
+        test_stage!(stage, &mut store, &dir, 1 << 20);
+        let view = View::new(&stage);
         let context = view.context();
         assert!(
             context
@@ -631,11 +633,12 @@ mod tests {
     #[test]
     fn an_indexed_only_context_takes_the_first_indexed_candidate() {
         let dir = temp_dir("indexed-only");
-        let store = Store::open(&dir.join("index.db")).unwrap();
+        let mut store = Store::open(&dir.join("index.db")).unwrap();
         let api = "export const api = 1;\n";
         index_file(&store, &dir, "src/api/index.ts", api, api);
         std::fs::write(dir.join("src/api.ts"), api).unwrap();
-        let view = View::new(&store, &dir, 1 << 20);
+        test_stage!(stage, &mut store, &dir, 1 << 20);
+        let view = View::new(&stage);
         let probing = view.context();
         let indexed = view.context().indexed_files_only();
         assert!(probing.file_exists("src/api.ts"));
@@ -671,7 +674,7 @@ mod tests {
     #[test]
     fn every_context_takes_import_candidates_from_the_index() {
         let dir = temp_dir("indexed-candidates");
-        let store = Store::open(&dir.join("index.db")).unwrap();
+        let mut store = Store::open(&dir.join("index.db")).unwrap();
         let api = "export const api = 1;\n";
         index_file(&store, &dir, "src/api/index.ts", api, api);
         std::fs::write(dir.join("src/api.ts"), api).unwrap();
@@ -679,19 +682,9 @@ mod tests {
             std::fs::create_dir_all(dir.join(directory)).unwrap();
         }
         let root = dir.to_str().unwrap();
-        let plain = crate::context::StoreResolutionContext::new(&store, root);
-        let snapshot =
-            crate::snapshot_context::SnapshotResolutionContext::from_store(&store, root).unwrap();
-        let view = View::new(&store, &dir, 1 << 20);
-        let probing = view.context();
-        let indexed = view.context().indexed_files_only();
-        let contexts: [(&str, &dyn ResolutionContext); 4] = [
-            ("store", &plain),
-            ("snapshot", &snapshot),
-            ("view", &probing),
-            ("tier view", &indexed),
-        ];
-        for (name, context) in contexts {
+        // Each context in turn: the view's lock takes the store's only
+        // borrow, so the store's own context is done with first.
+        let check = |name: &str, context: &dyn ResolutionContext| {
             for (path, expected) in [
                 ("src/api/index.ts", true),
                 ("src\\api\\index.ts", true),
@@ -725,12 +718,19 @@ mod tests {
                 None,
                 "{name}"
             );
-        }
-        drop(probing);
-        drop(indexed);
+        };
+        let plain = crate::context::StoreResolutionContext::new(&store, root);
+        check("store", &plain);
+        drop(plain);
+        let snapshot =
+            crate::snapshot_context::SnapshotResolutionContext::from_store(&store, root).unwrap();
+        check("snapshot", &snapshot);
+        test_stage!(stage, &mut store, &dir, 1 << 20);
+        let view = View::new(&stage);
+        check("view", &view.context());
+        check("tier view", &view.context().indexed_files_only());
         drop(view);
         drop(snapshot);
-        drop(plain);
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -742,8 +742,9 @@ mod tests {
     #[test]
     fn the_view_context_reports_the_view_read_limit() {
         let dir = temp_dir("max-file-size");
-        let store = Store::open(&dir.join("index.db")).unwrap();
-        let view = View::new(&store, &dir, 8 * 1024);
+        let mut store = Store::open(&dir.join("index.db")).unwrap();
+        test_stage!(stage, &mut store, &dir, 8 * 1024);
+        let view = View::new(&stage);
         assert_eq!(view.context().max_file_size(), 8 * 1024);
         assert_eq!(
             view.context().indexed_files_only().max_file_size(),

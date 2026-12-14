@@ -24,13 +24,15 @@
 //!   view cannot see into: the pass is not kept.
 //! - **taint**: an indexed file read as drifted (H2): the pass is not kept.
 //!
-//! A route table a link pass builds is shared by every pass that reads it:
-//! what its build read is kept with the table and joins each user's
-//! footprint, whichever pass built it.
+//! Each step records into a [`Recorder`] of its own, so steps that run at
+//! once on several threads keep apart what they read. A route table a link
+//! pass builds is shared by every pass that reads it: what its build read is
+//! kept with the table, in the stage run's [`TableFootprints`], and joins
+//! each user's footprint, whichever pass built it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use codegraph_core::node_id::hash_content;
 use codegraph_core::types::{Edge, Language};
@@ -227,22 +229,39 @@ impl Footprint {
     }
 }
 
-/// Where a stage run's reads go: the pass running, and every route table
-/// being built, which the pass reads through.
+/// Where a step's reads go: the step, and every route table it is
+/// building, which the step reads through.
 #[derive(Default)]
 struct RecorderState {
     pass: Option<Footprint>,
     building: Vec<(&'static str, Footprint)>,
-    tables: HashMap<&'static str, Footprint>,
 }
 
-/// The recorder of one stage run's reads (see the module documentation).
+/// What each built route table's build read, by router: one map for a
+/// stage run, shared by the recorders of all its steps, so a table one step
+/// built joins the footprint of every other step that reads it, whichever
+/// step built it and on whichever thread.
+pub(super) type TableFootprints = Arc<Mutex<HashMap<&'static str, Footprint>>>;
+
+/// The recorder of one step's reads (see the module documentation): each
+/// step of a stage run has its own, so steps running at once on several
+/// threads record apart; the route tables' footprints are the stage run's.
 #[derive(Default)]
 pub(super) struct Recorder {
     state: Mutex<RecorderState>,
+    tables: TableFootprints,
 }
 
 impl Recorder {
+    /// A recorder whose route tables' footprints are `tables`, the stage
+    /// run's.
+    pub(super) fn sharing(tables: &TableFootprints) -> Self {
+        Self {
+            state: Mutex::default(),
+            tables: Arc::clone(tables),
+        }
+    }
+
     fn with(&self, record: impl Fn(&mut Footprint)) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(pass) = state.pass.as_mut() {
@@ -319,26 +338,38 @@ impl Recorder {
         state.building.push((router, Footprint::default()));
     }
 
-    /// A route table's build ended.
+    /// A route table's build ended. The step's own lock is released before
+    /// the stage run's map is taken, so no thread holds both.
     pub(super) fn table_built(&self, router: &'static str) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(at) = state
-            .building
-            .iter()
-            .rposition(|(building, _)| *building == router)
-        {
-            let (_, footprint) = state.building.remove(at);
-            state.tables.insert(router, footprint);
+        let built = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state
+                .building
+                .iter()
+                .rposition(|(building, _)| *building == router)
+                .map(|at| state.building.remove(at).1)
+        };
+        if let Some(footprint) = built {
+            self.tables
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(router, footprint);
         }
     }
 
     /// A built route table is read again: what its build read joins the
     /// reader's footprint.
     pub(super) fn table_reused(&self, router: &'static str) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(table) = state.tables.get(router).cloned() else {
+        let Some(table) = self
+            .tables
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(router)
+            .cloned()
+        else {
             return;
         };
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(pass) = state.pass.as_mut() {
             pass.absorb(&table);
         }

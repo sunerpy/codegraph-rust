@@ -2803,8 +2803,8 @@ mod tests {
         /// The edges the pass naming itself `synthesized_by` draws, as the
         /// stage merges them.
         fn edges(&self, synthesized_by: &str) -> Vec<Edge> {
-            let store = self.store();
-            crate::synthesis::synthesize(&store, &self.dir, 1 << 20)
+            let mut store = self.store();
+            crate::synthesis::synthesize(&mut store, &self.dir, 1 << 20)
                 .unwrap()
                 .into_iter()
                 .filter(|edge| {
@@ -2817,8 +2817,9 @@ mod tests {
 
         /// The edges `pass` draws, before the stage merges the passes'.
         fn pass(&self, pass: fn(&View<'_>) -> Result<Vec<Edge>>) -> Vec<Edge> {
-            let store = self.store();
-            pass(&View::new(&store, &self.dir, 1 << 20)).unwrap()
+            let mut store = self.store();
+            crate::synthesis::stage::test_stage!(stage, &mut store, &self.dir, 1 << 20);
+            pass(&View::new(&stage)).unwrap()
         }
     }
 

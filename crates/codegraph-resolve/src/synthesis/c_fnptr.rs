@@ -2630,7 +2630,7 @@ mod tests {
     }
 
     /// The pass's links as `source -> target` node ids, sorted.
-    fn dispatch_links(store: &Store, dir: &Path) -> Vec<String> {
+    fn dispatch_links(store: &mut Store, dir: &Path) -> Vec<String> {
         let mut links: Vec<String> = crate::synthesis::synthesize(store, dir, 1 << 20)
             .unwrap()
             .into_iter()
@@ -2698,7 +2698,7 @@ mod tests {
                 5,
             ));
         }
-        let store = hand_indexed(
+        let mut store = hand_indexed(
             &dir,
             &[("cmds.h", CMDS_H), ("a.c", &a_c), ("b.c", &b_c)],
             &nodes,
@@ -2709,7 +2709,7 @@ mod tests {
                 expected.push(format!("{run} -> {target}"));
             }
         }
-        assert_eq!(dispatch_links(&store, &dir), expected);
+        assert_eq!(dispatch_links(&mut store, &dir), expected);
         drop(store);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -2730,15 +2730,15 @@ mod tests {
         let dir = temp_dir("one-node");
         let mut nodes = vec![c_node("s1", NodeKind::Struct, "ops", "ops.c", 1)];
         nodes.extend(functions.iter().cloned());
-        let store = hand_indexed(&dir, &[("ops.c", OPS_C)], &nodes);
-        assert_eq!(dispatch_links(&store, &dir), ["go -> f"]);
+        let mut store = hand_indexed(&dir, &[("ops.c", OPS_C)], &nodes);
+        assert_eq!(dispatch_links(&mut store, &dir), ["go -> f"]);
         drop(store);
         std::fs::remove_dir_all(&dir).unwrap();
 
         let dir = temp_dir("two-nodes");
         nodes.push(c_node("s2", NodeKind::Struct, "ops", "ops.c", 1));
-        let store = hand_indexed(&dir, &[("ops.c", OPS_C)], &nodes);
-        assert!(dispatch_links(&store, &dir).is_empty());
+        let mut store = hand_indexed(&dir, &[("ops.c", OPS_C)], &nodes);
+        assert!(dispatch_links(&mut store, &dir).is_empty());
         drop(store);
         std::fs::remove_dir_all(&dir).unwrap();
     }
