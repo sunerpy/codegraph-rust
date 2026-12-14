@@ -2805,7 +2805,24 @@ pub(crate) fn rust_module_refresh(
             .map(|(path, _)| path)
             .collect();
         if !mod_lines.is_empty() {
-            let files = store.file_paths_of_language(Language::Rust)?;
+            // Whether a Rust file is the root of a target other than the
+            // library reads only the manifests at or above it, the deepest
+            // of them its crate's: for files the index holds as Rust files,
+            // those manifests alone are read.
+            let mut held = Vec::new();
+            for path in &mod_lines {
+                if store
+                    .file_by_path(path)?
+                    .is_some_and(|file| file.language == Language::Rust)
+                {
+                    held.push((*path).clone());
+                }
+            }
+            let files = if held.len() == mod_lines.len() {
+                held
+            } else {
+                store.file_paths_of_language(Language::Rust)?
+            };
             let graph = RustCrateGraph::load(&project_root.to_string_lossy(), &files);
             walks = mod_lines.iter().any(|path| graph.is_other_root(path));
         }
