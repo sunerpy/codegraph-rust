@@ -1377,7 +1377,7 @@ impl<'a> View<'a> {
     /// its href readers and import resolution read through (see
     /// [`ViewContext`]).
     pub(super) fn context(&self) -> ViewContext<'_, 'a> {
-        let store = StoreResolutionContext::over(
+        let store = StoreResolutionContext::over_shared(
             self.store(),
             self.stage.project_root.to_string_lossy().into_owned(),
         )

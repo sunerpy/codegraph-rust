@@ -39,7 +39,7 @@ use codegraph_core::types::{Language, Node, NodeKind};
 
 use super::footprint::keys;
 use super::stage::View;
-use crate::context::{StoreResolutionContext, reads_re_exports_as_typescript};
+use crate::context::{StoreRef, StoreResolutionContext, reads_re_exports_as_typescript};
 use crate::frameworks::route_href::RouteTables;
 use crate::import_resolver::{extract_import_mappings, extract_re_exports};
 use crate::name_matcher::{FileCallables, FileMethods, NameMatcherTables, PatternCheck};
@@ -52,7 +52,7 @@ use crate::workspace_packages::WorkspacePackages;
 /// [`View`] as a [`ResolutionContext`]: see the module documentation.
 pub(super) struct ViewContext<'v, 'a> {
     view: &'v View<'a>,
-    store: StoreResolutionContext<'a>,
+    store: StoreResolutionContext<'a, StoreRef<'a>>,
     imports: RefCell<HashMap<(String, Language), Vec<ImportMapping>>>,
     re_exports: RefCell<HashMap<(String, Language), Vec<ReExport>>>,
     facts: RefCell<HashMap<String, Option<Arc<SourceFacts>>>>,
@@ -63,7 +63,7 @@ pub(super) struct ViewContext<'v, 'a> {
 impl<'v, 'a> ViewContext<'v, 'a> {
     /// The context over `view`, whose base graph `store` holds and whose
     /// files are read under `max_file_size` ([`View::context`]).
-    pub(super) fn new(view: &'v View<'a>, store: StoreResolutionContext<'a>) -> Self {
+    pub(super) fn new(view: &'v View<'a>, store: StoreResolutionContext<'a, StoreRef<'a>>) -> Self {
         Self {
             view,
             store,

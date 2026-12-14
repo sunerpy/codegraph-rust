@@ -51,7 +51,7 @@ impl SharedStore for std::sync::Mutex<&mut Store> {
     }
 }
 
-/// How a store context reaches its store: a borrow of its own, or the
+/// How a synthesis read reaches its store: a borrow of its own, or the
 /// store a synthesis stage run's steps share behind a lock.
 #[derive(Clone, Copy)]
 pub(crate) enum StoreRef<'a> {
@@ -84,13 +84,49 @@ impl StoreRef<'_> {
     }
 }
 
+mod access {
+    use codegraph_store::Store;
+
+    /// How a [`super::StoreResolutionContext`] reads its store. Sealed: only
+    /// this crate names it, and only two stores implement it.
+    pub trait StoreAccess: Copy {
+        /// `read` over the store.
+        fn read<R>(self, read: impl FnOnce(&Store) -> R) -> R;
+    }
+}
+
+pub(crate) use access::StoreAccess;
+
+/// A borrow of the store: each read is the store's own call. The context
+/// is compiled for this store apart from the shared one, so the reads of
+/// reference resolution and the other plain contexts are direct calls, with
+/// no branch on how the store is reached.
+impl StoreAccess for &Store {
+    #[inline(always)]
+    fn read<R>(self, read: impl FnOnce(&Store) -> R) -> R {
+        read(self)
+    }
+}
+
+/// The store a synthesis step reads: a shared one is locked for each read.
+impl StoreAccess for StoreRef<'_> {
+    #[inline]
+    fn read<R>(self, read: impl FnOnce(&Store) -> R) -> R {
+        StoreRef::read(self, read)
+    }
+}
+
 /// A [`ResolutionContext`] over a [`Store`] plus the project root.
 ///
 /// Borrows the store immutably (reads only) — the resolver persists edges through
 /// a separate `&mut Store` handle after a pass, mirroring the upstream read-context /
-/// write-`queries` split.
-pub struct StoreResolutionContext<'a> {
-    store: StoreRef<'a>,
+/// write-`queries` split. `S` is how it reaches the store: a plain borrow
+/// (the default, [`Self::new`]), or within the crate the store a synthesis
+/// stage run's steps share.
+pub struct StoreResolutionContext<'a, S = &'a Store> {
+    store: S,
+    /// The borrow of the store `S` holds.
+    borrow: std::marker::PhantomData<&'a ()>,
     project_root: String,
     max_file_size: u64,
     caches: RefCell<Caches>,
@@ -256,14 +292,24 @@ impl Caches {
 impl<'a> StoreResolutionContext<'a> {
     /// Build a context over `store` rooted at `project_root`.
     pub fn new(store: &'a Store, project_root: impl Into<String>) -> Self {
-        Self::over(StoreRef::Borrowed(store), project_root)
+        Self::over(store, project_root)
     }
+}
 
-    /// Build a context over `store`, a borrow of its own or the store the
-    /// steps of a synthesis stage run share, rooted at `project_root`.
-    pub(crate) fn over(store: StoreRef<'a>, project_root: impl Into<String>) -> Self {
+impl<'a> StoreResolutionContext<'a, StoreRef<'a>> {
+    /// Build a context over a synthesis read's `store`, a borrow of its own
+    /// or the store the steps of a stage run share, rooted at
+    /// `project_root`.
+    pub(crate) fn over_shared(store: StoreRef<'a>, project_root: impl Into<String>) -> Self {
+        Self::over(store, project_root)
+    }
+}
+
+impl<S: StoreAccess> StoreResolutionContext<'_, S> {
+    fn over(store: S, project_root: impl Into<String>) -> Self {
         Self {
             store,
+            borrow: std::marker::PhantomData,
             project_root: project_root.into(),
             max_file_size: codegraph_core::config::DEFAULT_MAX_FILE_SIZE,
             caches: RefCell::new(Caches::new()),
@@ -416,7 +462,7 @@ impl<'a> StoreResolutionContext<'a> {
     }
 }
 
-impl ResolutionContext for StoreResolutionContext<'_> {
+impl<S: StoreAccess> ResolutionContext for StoreResolutionContext<'_, S> {
     fn get_nodes_in_file(&self, file_path: &str) -> Vec<Node> {
         self.get_nodes_in_file_shared(file_path)
             .into_iter()
