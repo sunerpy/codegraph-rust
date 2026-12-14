@@ -5655,6 +5655,21 @@ pub(crate) mod tests {
         /// `destinations` when a dependent's navigation calls were.
         static NAVIGATION_STEPS: std::cell::RefCell<Vec<&'static str>> =
             const { std::cell::RefCell::new(Vec::new()) };
+        /// The package and import names the Java head lane read from the
+        /// scopes of the files writing a moved name on this thread, each
+        /// time it hashed one or built its keys.
+        static JAVA_WRITER_SCOPE_NAMES: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+    }
+
+    pub(crate) fn note_java_writer_scope(scope: &codegraph_resolve::java_scope::HeadScope) {
+        let names = 1 + scope.single.len() + scope.demand.len();
+        JAVA_WRITER_SCOPE_NAMES.with(|read| read.set(read.get() + names));
+    }
+
+    /// The writer scope names read since the last call.
+    fn take_java_writer_scope_names() -> usize {
+        JAVA_WRITER_SCOPE_NAMES.with(|read| read.replace(0))
     }
 
     pub(crate) fn note_navigation(step: &'static str) {
@@ -8172,6 +8187,70 @@ pub(crate) mod tests {
                 .into_iter()
                 .filter(|edge| !edge.starts_with(removed))
                 .collect::<Vec<_>>()
+        );
+    }
+
+    /// A headless file declaring again every name the heads of two files
+    /// of many on-demand imports extend changes the types of each name, so
+    /// the Java head lane asks, for each name, what its writers' scopes
+    /// mean by it. It reads each writer file's package and imports a fixed
+    /// number of times however many of the names its heads write: here
+    /// once to tell its scope apart and once for that scope's keys.
+    #[test]
+    fn a_java_namesake_change_reads_each_writer_scope_a_fixed_number_of_times() {
+        const IMPORTS: usize = 2_000;
+        const NAMES: usize = 300;
+        const WRITERS: usize = 2;
+        const READS_PER_SCOPE: usize = 2;
+        let declaring = |package: &str| {
+            let mut text = format!("package {package};\n\n");
+            for j in 0..NAMES {
+                text.push_str(&format!("class N{j} {{\n}}\n"));
+            }
+            text
+        };
+        let writing = |file: usize| {
+            let mut text = format!("package q{file};\n\n");
+            for k in 0..IMPORTS {
+                text.push_str(&format!("import z{k}.*;\n"));
+            }
+            text.push('\n');
+            for j in 0..NAMES {
+                text.push_str(&format!("class C{j} extends N{j} {{\n}}\n"));
+            }
+            text
+        };
+        let (a, b, x) = (declaring("a"), declaring("b"), declaring("x"));
+        let writers: Vec<(String, String)> = (0..WRITERS)
+            .map(|file| (format!("src/q{file}/Big.java"), writing(file)))
+            .collect();
+        let mut initial = vec![
+            ("src/a/All.java", a.as_str()),
+            ("src/b/All.java", b.as_str()),
+        ];
+        initial.extend(
+            writers
+                .iter()
+                .map(|(path, text)| (path.as_str(), text.as_str())),
+        );
+        let dir = TestDir::new("java-namesake-writer-scopes");
+        let db = default_db_path(dir.path()).unwrap();
+        write_files(dir.path(), &initial);
+        sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+        take_java_writer_scope_names();
+        let added = ("src/x/All.java", x.as_str());
+        write_files(dir.path(), &[added]);
+        sync_changed_paths(dir.path(), &db, [added.0]).unwrap();
+        let read = take_java_writer_scope_names();
+        let bound = READS_PER_SCOPE * WRITERS * (1 + IMPORTS);
+        assert!(
+            read > 0 && read <= bound,
+            "writer scope names read: {read}, bound {bound}"
+        );
+        initial.push(added);
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges("java-namesake-writer-scopes-fresh", &initial)
         );
     }
 

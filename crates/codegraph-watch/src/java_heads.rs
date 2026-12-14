@@ -503,6 +503,8 @@ fn moved_writers(
         for entry in &row.entries {
             for written in &entry.ancestors {
                 if names.contains(written) {
+                    #[cfg(test)]
+                    crate::sync::tests::note_java_writer_scope(&row.scope);
                     writers
                         .entry(written.as_str())
                         .or_default()
@@ -551,6 +553,8 @@ fn moved_writers(
                 .collect()
         };
         for (scope, entries) in writers.get(name.as_str()).into_iter().flatten() {
+            #[cfg(test)]
+            crate::sync::tests::note_java_writer_scope(scope);
             let keys = scope.keys();
             if writing(before.meaning(&keys), &headed_before)
                 != writing(after.meaning(&keys), &headed_after)
