@@ -777,6 +777,10 @@ fn impl_bodies(code: &[u8], braces: &[usize]) -> Vec<(usize, usize)> {
     };
     let mut out = Vec::new();
     for at in 0..code.len() {
+        // Either keyword starts with its own byte: no other is one.
+        if !matches!(code[at], b'i' | b't') {
+            continue;
+        }
         let keyword: &[u8] = if word(at, b"impl") {
             b"impl"
         } else if word(at, b"trait") {
