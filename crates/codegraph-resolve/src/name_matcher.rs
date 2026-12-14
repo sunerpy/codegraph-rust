@@ -21144,6 +21144,72 @@ mod ancestor_bound_tests {
         );
     }
 
+    /// One file of many imports writes many names, each of which packages
+    /// `a` and `b` both declare, and a small file's type extends one of the
+    /// large file's types. A site in the small file walks up through that
+    /// one type, so the pass reads the types of the names the walk reaches,
+    /// the small file's `C0` and `C0`'s `N0`, and of no other name the
+    /// large file writes.
+    #[test]
+    fn a_walk_reads_only_the_names_it_reaches() {
+        const IMPORTS: usize = 50;
+        const WRITTEN: usize = 100;
+        const REACHED: usize = 2;
+        let mut big = String::from("package q0;\n\n");
+        for import in 0..IMPORTS {
+            big.push_str(&format!("import z{import}.*;\n"));
+        }
+        for class in 0..WRITTEN {
+            big.push_str(&format!(
+                "class C{class} extends N{class} {{ Reader r() {{ return null; }} }}\n"
+            ));
+        }
+        let namesakes = |package: &str| {
+            let mut text = format!("package {package};\n\n");
+            for class in 0..WRITTEN {
+                text.push_str(&format!("class N{class} {{}}\n"));
+            }
+            text
+        };
+        let small = "package s;\n\nimport q0.C0;\n\nclass S extends C0 {\n    Reader r() { return null; }\n}\n";
+        let files = vec![
+            (
+                "src/o/Own.java".to_string(),
+                "package o;\n\npublic class Own {\n    public interface Reader {}\n}\n".to_string(),
+            ),
+            (
+                "src/o/Sub.java".to_string(),
+                "package o;\n\npublic class Sub extends Own {}\n".to_string(),
+            ),
+            ("src/a/All.java".to_string(), namesakes("a")),
+            ("src/b/All.java".to_string(), namesakes("b")),
+            ("src/q0/Big.java".to_string(), big),
+            ("src/s/S.java".to_string(), small.to_string()),
+        ];
+        let (root, store) = indexed_java_files("walk-reads-reached", &files);
+        let store_context =
+            crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+        let reader = store_context
+            .get_nodes_by_qualified_name("o::Own::Reader")
+            .pop()
+            .expect("Own's Reader");
+        let tables = std::sync::Arc::new(super::NameMatcherTables::default());
+        let context = crate::counted_context::CountedContext::with_name_matcher_tables(
+            &store_context,
+            std::sync::Arc::clone(&tables),
+        );
+        let reference = reader_on("src/s/S.java", small, 6);
+        let seen = crate::java_scope::JavaTypeSite::new(&reference).visible(&reader, &context);
+        let memo = tables.java_ancestors();
+        let (names, meanings) = memo.entries();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(!seen, "S sees Own's Reader");
+        assert!(
+            names <= REACHED && meanings <= REACHED,
+            "the walk from S read the types of {names} names and chose {meanings} meanings, over the {REACHED} it reaches"
+        );
+    }
+
     /// The wide layer, smaller: each site asks about all `K` owner names,
     /// which `Root`, one type up, writes. A site's walk stops once the names
     /// it asks are found: it reads its own supertype (`Root`) and no more,
