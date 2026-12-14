@@ -475,10 +475,10 @@ left with its file alone (`go-method-contains`, no provenance, as a parsed
 `contains` edge has), and a Go struct's or defined type's `implements` edge to
 each interface its method set covers, embeddings and the methods of embedded
 standard-library types included, at the interface's parameter and result
-counts (`go-implements`). It runs its passes in
-upstream's registry order, merges their edges (the first pass to pair a source
-and a target keeps the pair), and replaces the synthesized edges in one
-transaction, an edge whose identity a base edge holds being ignored while its
+counts (`go-implements`). It runs its passes, at once on several threads
+when it can (the end of this section says when), merges their edges in
+upstream's registry order (the first pass to pair a source and a target keeps
+the pair), and replaces the synthesized edges in one transaction, an edge whose identity a base edge holds being ignored while its
 pair stays taken. It writes only the difference: an edge it makes again
 unchanged keeps its row and id, the stored ones it no longer makes, or makes
 differently, go, and the new ones come, so the rows are the ones deleting
@@ -739,6 +739,50 @@ once read, another text or one that does not decode. A step that probed the
 disk, listed a directory, read a table built from the store, or read a drifted
 file is never kept. The TEMP objects live in the connection's temporary schema
 and never reach the database file.
+
+The prerequisite steps run one after another, each adding its edges to the
+overlay the next one and the passes read. The passes whose gates open then run
+on up to six threads of the rayon pool the stage runs in: the process's pool,
+or a rebuild's bounded one. They run at once when two of them or more run, the
+pool has more than one thread and the index holds 32 files or more; otherwise
+one after another. Each of those threads takes the next pass from one queue,
+ordered by a cost table measured on this engine, the heaviest first, as
+upstream's full index hands its passes to its worker pool of at most six. The
+heaviest pass bounds the stage, and more threads only contend for the one
+store connection and the CPU. The outputs are merged in registry
+order whatever order the passes finished in, so the edges, each step's record
+and the steps run and kept are those of a run one after another. A sync's
+step-by-step stage runs the steps it runs again the same way, and reads the
+kept steps' outputs as before.
+
+The steps share one stage state:
+
+- the store, through the writer's one connection behind a lock, one query at a
+  time; the stage opens no other connection;
+- the overlay, which only the stage adds to, between the prerequisite steps;
+- the files' rows, and their texts: those read before the first step are read
+  without a lock, and any other read is cached under one, the first read of a
+  file being the one every later read is given;
+- the reader of the files the index does not hold;
+- the route tables, each built once under the tables' lock, with what its build
+  read.
+
+Each step reads that state through a `View` of its own, with its own recorder,
+so steps that run at once record apart, and a route table's build joins the
+footprint of every step that reads the table, whichever step built it.
+
+A new or changed pass keeps to the same rules:
+
+- It reads the base graph and the files only through its `View` and the context
+  the view hands out. Both are `Send` and `Sync`, and a test keeps them so.
+- It keeps its working state in its own values and writes nothing another pass
+  reads.
+- It reads no other pass's output.
+- It holds no lock across rayon work of its own, since a thread that waits
+  inside that work may run another pass meanwhile. The Go func-field pass masks
+  files in parallel this way.
+- A route table's build runs under the tables' lock, so it runs no rayon work
+  and reads no other table.
 
 ## Query layer
 
