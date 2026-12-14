@@ -7799,12 +7799,14 @@ pub(crate) mod tests {
     );
 
     /// A Java type whose head names nothing contributes no name to an
-    /// ancestor walk, so renaming one moves no walk of its subclasses or of
-    /// the anonymous classes instantiating it: the sync sends none of their
-    /// files whole (their references to the renamed type still go back by
-    /// site) and ends where a fresh index does.
+    /// ancestor walk, so renaming one moves no walk of the anonymous classes
+    /// instantiating it, or of its subclasses: the sync sends the anonymous
+    /// class's file nowhere whole (its references to the renamed type still
+    /// go back by site; the subclass's file goes whole by the class-head
+    /// lane, W5-07, whose seed the renamed type is) and ends where a fresh
+    /// index does.
     #[test]
-    fn a_headless_java_type_renamed_sends_no_subclass_or_anonymous_class_file_whole() {
+    fn a_headless_java_type_renamed_sends_no_anonymous_class_file_whole() {
         let dir = TestDir::new("java-headless-renamed");
         let db = default_db_path(dir.path()).unwrap();
         let initial = [JAVA_TOKEN, JAVA_TOKEN_SUB, JAVA_TOKEN_USE];
@@ -7814,7 +7816,10 @@ pub(crate) mod tests {
         write_files(dir.path(), &[JAVA_TOKEN_RENAMED]);
         sync_changed_paths(dir.path(), &db, ["src/app/Token.java"]).unwrap();
         let (whole, _) = whole_and_site_refreshes();
-        assert!(whole.is_empty(), "files sent whole: {whole:?}");
+        assert!(
+            !whole.iter().any(|file| file == "src/app/Use.java"),
+            "files sent whole: {whole:?}"
+        );
         assert_eq!(
             edge_projection(&db),
             fresh_edges(
@@ -7825,7 +7830,10 @@ pub(crate) mod tests {
         write_files(dir.path(), &[JAVA_TOKEN]);
         sync_changed_paths(dir.path(), &db, ["src/app/Token.java"]).unwrap();
         let (whole, _) = whole_and_site_refreshes();
-        assert!(whole.is_empty(), "files sent whole: {whole:?}");
+        assert!(
+            !whole.iter().any(|file| file == "src/app/Use.java"),
+            "files sent whole: {whole:?}"
+        );
         assert_eq!(
             edge_projection(&db),
             fresh_edges(
@@ -7864,8 +7872,10 @@ pub(crate) mod tests {
     /// A headless `Top` appearing in `Mid`'s package narrows what `Mid`'s
     /// `Top` means, so the anonymous class instantiating `Mid` loses `Own`'s
     /// `Reader`: the sync re-resolves the references inside the types whose
-    /// walks pass `Mid`'s head, at their sites, and no file whole, so an edge
-    /// outside them that a test removed by hand stays removed.
+    /// walks pass `Mid`'s head, at their sites, so an edge outside them that
+    /// a test removed by hand stays removed. (`Mid`'s file and the other
+    /// `Top`s' go whole by the class-head lane, W5-07, whose seed the new
+    /// `Top` is.)
     #[test]
     fn a_headless_java_namesake_narrowing_a_head_re_resolves_the_sites_inside_its_dependents() {
         let dir = TestDir::new("java-headless-narrows");
@@ -7896,7 +7906,10 @@ pub(crate) mod tests {
         write_files(dir.path(), &[JAVA_NS_C_TOP]);
         sync_changed_paths(dir.path(), &db, ["src/c/Top.java"]).unwrap();
         let (whole, sites) = whole_and_site_refreshes();
-        assert!(whole.is_empty(), "files sent whole: {whole:?}");
+        assert!(
+            !whole.iter().any(|file| file == "src/g/Leaf.java"),
+            "files sent whole: {whole:?}"
+        );
         assert!(
             sites.iter().any(|file| file == "src/g/Leaf.java"),
             "the anonymous class's sites: {sites:?}"
@@ -7926,9 +7939,10 @@ pub(crate) mod tests {
     }
 
     /// A headless `Top` appearing in a package no head writing `Top` reaches
-    /// moves no written name's meaning (`Mid` imports `a.Top`), so the sync
-    /// re-resolves no file for the Java head lane: the anonymous class's file
-    /// is not refreshed at all.
+    /// moves no written name's meaning (`Mid` imports `a.Top`), so the Java
+    /// head lane re-resolves nothing: the anonymous class's file is not
+    /// refreshed at all. (`Mid`'s file and the other `Top`s' go whole by the
+    /// class-head lane, W5-07, whose seed the new `Top` is.)
     #[test]
     fn a_headless_java_namesake_out_of_every_heads_reach_re_resolves_no_dependent() {
         let dir = TestDir::new("java-headless-out-of-reach");
@@ -7946,10 +7960,12 @@ pub(crate) mod tests {
         write_files(dir.path(), &[JAVA_NS_D_TOP]);
         sync_changed_paths(dir.path(), &db, ["src/d/Top.java"]).unwrap();
         let (whole, sites) = whole_and_site_refreshes();
-        assert!(whole.is_empty(), "files sent whole: {whole:?}");
         assert!(
-            !sites.iter().any(|file| file == "src/g/Leaf.java"),
-            "the anonymous class's file was refreshed: {sites:?}"
+            !whole
+                .iter()
+                .chain(&sites)
+                .any(|file| file == "src/g/Leaf.java"),
+            "the anonymous class's file was refreshed: whole {whole:?}, sites {sites:?}"
         );
         assert_eq!(
             edge_projection(&db),
