@@ -7,7 +7,7 @@
 //! a first resolution pass has no `extends` edges yet.
 
 use std::cell::{OnceCell, RefCell};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, OnceLock};
 
 use codegraph_core::types::{EdgeKind, Language, Node, NodeKind};
@@ -332,7 +332,7 @@ pub fn declared_package(nodes: &[Node]) -> Option<&str> {
 
 /// A Java file's package and imports, sorted, as [`JavaFileScope`] reads
 /// them.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct HeadScope {
     pub package: String,
     pub single: Vec<String>,
@@ -340,6 +340,17 @@ pub struct HeadScope {
 }
 
 impl HeadScope {
+    /// The keys of the parts a head of a file of this scope sees a written
+    /// name's types through, as the ancestor walks read the file's scope
+    /// ([`JavaAncestors`]): its package, each single-type import and each
+    /// on-demand import's owner.
+    pub fn keys(&self) -> HashSet<String> {
+        std::iter::once(format!("p:{}", self.package))
+            .chain(self.single.iter().map(|single| format!("s:{single}")))
+            .chain(self.demand.iter().map(|owner| format!("d:{owner}")))
+            .collect()
+    }
+
     fn of(scope: &JavaFileScope) -> Self {
         let sorted = |set: &HashSet<String>| {
             let mut names: Vec<String> = set.iter().cloned().collect();
@@ -716,12 +727,13 @@ fn supertype_declarations(
     if in_reach.is_empty() { all } else { in_reach }
 }
 
-/// The names a file reaches the Java type `declaration`, of package
-/// `package`, through: its dotted name (a single-type import of it), its
-/// owner's (an on-demand import of the owner) and, nested, its top-level
-/// type's (a single-type import of that).
-fn reach_names(declaration: &Node, package: &str) -> (String, String, Option<String>) {
-    let segments: Vec<&str> = declaration.qualified_name.split("::").collect();
+/// The names a file reaches the Java type of qualified name
+/// `qualified_name`, whose file is read in package `package`, through: its
+/// dotted name (a single-type import of it), its owner's (an on-demand import
+/// of the owner) and, nested, its top-level type's (a single-type import of
+/// that).
+fn reach_names(qualified_name: &str, package: &str) -> (String, String, Option<String>) {
+    let segments: Vec<&str> = qualified_name.split("::").collect();
     let path = if !package.is_empty() && segments.first() == Some(&package) {
         &segments[1..]
     } else {
@@ -741,6 +753,90 @@ fn reach_names(declaration: &Node, package: &str) -> (String, String, Option<Str
         .to_string();
     let top = (path.len() > 1).then(|| dotted(&path[..1]));
     (fqn, owner, top)
+}
+
+/// The keys of the parts a Java type of qualified name `qualified_name`,
+/// whose file is read in package `package`, is seen through among its
+/// namesakes ([`reach_names`]): its package, its dotted name, nested its
+/// top-level type's (each a single-type import), and its owner's (an
+/// on-demand import).
+fn part_keys(qualified_name: &str, package: &str) -> Vec<String> {
+    let (fqn, owner, top) = reach_names(qualified_name, package);
+    let mut keys = vec![format!("p:{package}"), format!("s:{fqn}")];
+    if let Some(top) = top {
+        keys.push(format!("s:{top}"));
+    }
+    keys.push(format!("d:{owner}"));
+    keys
+}
+
+/// The Java types of one simple name, each by qualified name and the
+/// package its file is read in, parted as the ancestor walks part them
+/// ([`JavaAncestors`]): what a sync reads to tell whether a change of the
+/// name's types moves what a head writing the name means.
+#[derive(Debug, Default)]
+pub struct JavaNamesakes {
+    all: BTreeSet<String>,
+    parts: HashMap<String, BTreeSet<String>>,
+}
+
+impl JavaNamesakes {
+    /// The namesakes `types`, each `(qualified name, read package)`, one
+    /// for each declaration.
+    pub fn new<'t>(types: impl IntoIterator<Item = (&'t str, &'t str)>) -> Self {
+        let types: Vec<(&str, &str)> = types.into_iter().collect();
+        let mut namesakes = Self {
+            all: types
+                .iter()
+                .map(|(qualified, _)| (*qualified).to_string())
+                .collect(),
+            parts: HashMap::new(),
+        };
+        if types.len() < 2 {
+            return namesakes;
+        }
+        for (qualified, package) in types {
+            for key in part_keys(qualified, package) {
+                namesakes
+                    .parts
+                    .entry(key)
+                    .or_default()
+                    .insert(qualified.to_string());
+            }
+        }
+        namesakes
+    }
+
+    /// Every type of the name, by qualified name.
+    pub fn all(&self) -> impl Iterator<Item = &str> {
+        self.all.iter().map(String::as_str)
+    }
+
+    /// The qualified names the name means written in a head of a file whose
+    /// scope has the keys `keys` ([`HeadScope::keys`]): the types of the
+    /// parts those keys see, or all of them when they see none or the name
+    /// has fewer than two types. The fewer of the keys and the name's part
+    /// keys are looked up in the other.
+    pub fn meaning(&self, keys: &HashSet<String>) -> BTreeSet<&str> {
+        let mut meant: BTreeSet<&str> = BTreeSet::new();
+        if keys.len() <= self.parts.len() {
+            for key in keys {
+                if let Some(part) = self.parts.get(key) {
+                    meant.extend(part.iter().map(String::as_str));
+                }
+            }
+        } else {
+            for (key, part) in &self.parts {
+                if keys.contains(key) {
+                    meant.extend(part.iter().map(String::as_str));
+                }
+            }
+        }
+        if meant.is_empty() {
+            meant.extend(self.all());
+        }
+        meant
+    }
 }
 
 /// The types the names written in the heads of the Java types of qualified
@@ -814,20 +910,13 @@ impl AncestorSource for JavaAncestors<'_> {
         }
         for declaration in &declarations {
             let package = file_scope(&declaration.file_path, self.0).package.clone();
-            let (fqn, owner, top) = reach_names(declaration, &package);
-            let mut part = |key: String| {
+            for key in part_keys(&declaration.qualified_name, &package) {
                 namesakes
                     .parts
                     .entry(key)
                     .or_default()
                     .push(declaration.qualified_name.clone());
-            };
-            part(format!("p:{package}"));
-            part(format!("s:{fqn}"));
-            if let Some(top) = top {
-                part(format!("s:{top}"));
             }
-            part(format!("d:{owner}"));
         }
         namesakes
     }
@@ -2037,6 +2126,135 @@ mod tests {
         assert_eq!(meant("h::U"), ["h::Top"]);
         assert_eq!(meant("e::K").len(), 4, "every Top: {:?}", meant("e::K"));
         assert_eq!(meant("g::M"), ["a::Top", "b::Top", "b::Top::Inner"]);
+    }
+
+    /// [`JavaNamesakes`], built from each type's qualified name and the
+    /// package its file is read in, means what [`supertype_declarations`]
+    /// reads a written name as, for every name every head writes: namesakes
+    /// in two packages, single-type, on-demand and owner imports, the same
+    /// package and file, nothing in reach, one type, no package, and files
+    /// read in another package than their types' qualified names carry (a
+    /// text block's `package zz;` line, a package line written with spaces).
+    #[test]
+    fn java_namesakes_mean_what_the_walk_reads_a_written_name_as() {
+        let files: &[(&str, &str)] = &[
+            (
+                "src/a/Top.java",
+                "package a;\n\npublic class Top {\n    public static class Inner {}\n}\n",
+            ),
+            (
+                "src/b/Top.java",
+                "package b;\n\npublic class Top {\n    public static class Inner {}\n}\n",
+            ),
+            (
+                "src/q/r/Top.java",
+                "package q.r;\n\npublic class Top {\n}\n",
+            ),
+            (
+                "src/n/Top.java",
+                "public class Top {\n    String s = \"\"\"\n        package zz;\n        \"\"\";\n}\n",
+            ),
+            (
+                "src/s/Top.java",
+                "package s . t;\n\npublic class Top {\n    public static class Inner {}\n}\n",
+            ),
+            (
+                "src/c/F.java",
+                "package c;\n\nimport b.Top;\n\npublic class F extends Top {\n}\n",
+            ),
+            (
+                "src/c/G.java",
+                "package c;\n\nimport b.Top;\n\npublic class G extends Inner {\n}\n",
+            ),
+            (
+                "src/d/H.java",
+                "package d;\n\nimport a.*;\n\npublic class H extends Top {\n}\n",
+            ),
+            (
+                "src/d/H2.java",
+                "package d;\n\nimport a.Top.*;\n\npublic class H2 extends Inner {\n}\n",
+            ),
+            (
+                "src/e/K.java",
+                "package e;\n\npublic class K extends Top implements Missing {\n}\n",
+            ),
+            (
+                "src/e/One.java",
+                "package e;\n\nclass One extends Solo {\n}\n",
+            ),
+            ("src/f/Solo.java", "package f;\n\npublic class Solo {\n}\n"),
+            (
+                "src/m/N.java",
+                "package m;\n\nimport q.r.Top;\n\nclass N extends Top {\n}\n",
+            ),
+            (
+                "src/h/Two.java",
+                "package h;\n\nclass Top {\n}\n\nclass U extends Top {\n}\n",
+            ),
+            ("src/NoPackage.java", "class NoPackage extends Top {\n}\n"),
+            ("src/zz/Z.java", "package zz;\n\nclass Z extends Top {\n}\n"),
+            (
+                "src/g/M.java",
+                "package g;\n\nimport a.*;\nimport b.Top;\n\nclass M extends Top implements Inner {\n}\n",
+            ),
+        ];
+        let (root, store) = indexed_java_files("namesakes", files);
+        let context = crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+        let mut compared = 0usize;
+        let mut mismatches = Vec::new();
+        for kind in NodeKind::ALL
+            .iter()
+            .copied()
+            .filter(|kind| is_java_type_kind(*kind))
+        {
+            for declaration in
+                context.get_nodes_by_kind_in_languages_shared(kind, &[Language::Java])
+            {
+                let keys = HeadScope::of(&file_scope(&declaration.file_path, &context)).keys();
+                for name in head_of(&declaration, &context).ancestors.iter() {
+                    let types: Vec<(String, String)> = context
+                        .get_nodes_by_name_shared(name)
+                        .iter()
+                        .filter(|node| {
+                            node.language == Language::Java && is_java_type_kind(node.kind)
+                        })
+                        .map(|node| {
+                            (
+                                node.qualified_name.clone(),
+                                file_scope(&node.file_path, &context).package.clone(),
+                            )
+                        })
+                        .collect();
+                    let namesakes = JavaNamesakes::new(
+                        types
+                            .iter()
+                            .map(|(qualified, package)| (qualified.as_str(), package.as_str())),
+                    );
+                    let meant: BTreeSet<String> = namesakes
+                        .meaning(&keys)
+                        .into_iter()
+                        .map(str::to_string)
+                        .collect();
+                    let read: BTreeSet<String> =
+                        supertype_declarations(name, &declaration, &context)
+                            .iter()
+                            .map(|node| node.qualified_name.clone())
+                            .collect();
+                    compared += 1;
+                    if meant != read {
+                        mismatches.push((
+                            declaration.qualified_name.clone(),
+                            name.clone(),
+                            meant,
+                            read,
+                        ));
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
+        assert!(compared >= 12, "{compared} written names compared");
     }
 
     #[test]

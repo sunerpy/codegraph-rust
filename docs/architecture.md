@@ -1081,17 +1081,25 @@ detected); a Java file whose head row moved (a class, interface or enum whose
 head names other types, by the two readers resolution uses and in file order,
 came, went or now names others, or the file's package or imports changed, which
 decide the types each name its heads write can mean, touching every name the
-file's heads carry; the rows are kept per file in `project_metadata`), or whose
-named Java types changed (a type came, went, took another qualified name or is
-now read in another package under a simple name some head writes, which moves
-the types that name means while no row's entries do; the row records the
-package a file is read in where resolution reads another than the one its
-package declaration gives the qualified names, a text block's `package zz;`
-line in a file of no package or a package line it does not read; a type moving
-to another changed file read in the same package moves nothing), sends
-every unchanged file declaring a Java type of a touched name, or an anonymous class instantiating one, down the whole-file lane,
-the names closed over every head that names one, since a bare call's scope walk
-and a type name's ancestor walk read those heads by name across the project; a
+file's heads carry; the rows are kept per file in `project_metadata`), sends
+every unchanged file declaring a Java type of a touched name, or an anonymous
+class instantiating one, down the whole-file lane, the names closed over every
+head that names one, since a bare call's scope walk and a type name's ancestor
+walk read those heads by name across the project; one whose named Java types
+changed (a type came, went, took another qualified name or is now read in
+another package, which moves the types a name some head writes means while no
+row's entries do; the row records the package a file is read in where
+resolution reads another than the one its package declaration gives the
+qualified names, a text block's `package zz;` line in a file of no package or a
+package line it does not read; a type moving to another changed file read in
+the same package moves nothing) touches only the heads writing such a name
+whose meaning of it moved, compared by the types in it whose heads write a name
+(one whose head writes nothing adds no name to a walk, so renaming gson's
+`TypeToken` touches none), and the names whose types an anonymous class
+instantiating one starts from moved by the same measure; closed over every head
+naming a touched name, the references inside each unchanged type of a touched
+name and each anonymous class instantiating one go down the site lane, picked
+by line, since a site walks up from the types around it by line; a
 package the sync makes the project declare, or stop declaring (only Java and
 Kotlin files declare one), sends every unchanged Java file with an import from
 under it down the same lane, since an import from outside the project owns its

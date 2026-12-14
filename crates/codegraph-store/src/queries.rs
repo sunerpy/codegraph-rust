@@ -3597,6 +3597,39 @@ impl Store {
         Ok(out.into_iter().collect())
     }
 
+    /// The sites in `file_path` of its stored references, from both
+    /// reference tables, whose line lies in one of `spans` (each its first
+    /// and last line): the references whose sites read the types around
+    /// them by line, which the Java head lane retries when one of those
+    /// types' ancestor walks moved. Read by file, not by a scan of either
+    /// table. Sorted and deduplicated.
+    pub fn stored_ref_sites_in_lines(
+        &self,
+        file_path: &str,
+        spans: &[(i64, i64)],
+    ) -> rusqlite::Result<Vec<ReferenceSite>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT from_node_id, line, col FROM resolved_refs \
+             WHERE file_path = ?1 AND line BETWEEN ?2 AND ?3 \
+             UNION SELECT from_node_id, line, col FROM unresolved_refs \
+             WHERE file_path = ?1 AND line BETWEEN ?2 AND ?3",
+        )?;
+        let mut out = BTreeSet::new();
+        for &(first, last) in spans {
+            let rows = stmt.query_map(params![file_path, first, last], |row| {
+                Ok(ReferenceSite {
+                    from_node_id: row.get(0)?,
+                    line: row.get(1)?,
+                    col: row.get(2)?,
+                })
+            })?;
+            for row in rows {
+                out.insert(row?);
+            }
+        }
+        Ok(out.into_iter().collect())
+    }
+
     /// The reference sites of the edges into the nodes `ids` names, other
     /// than `contains` edges, each with its source's file (W7-09d); a NULL
     /// coordinate gives its file whole (`site: None`). Sorted and
@@ -6367,6 +6400,77 @@ mod tests {
         assert_eq!(
             store.get_project_metadata("root").unwrap(),
             Some("/tmp/project2".to_string())
+        );
+    }
+
+    /// The stored references of a file inside the lines asked, from both
+    /// tables, once each; another file's and those outside are left out.
+    #[test]
+    fn stored_ref_sites_in_lines_reads_both_tables_of_one_file() {
+        let mut store = store("sites-in-lines");
+        store
+            .upsert_nodes(&[
+                node("method:in", "inside", "src/A.java"),
+                node("method:other", "other", "src/B.java"),
+            ])
+            .unwrap();
+        let reference = |from: &str, line: i64, col: i64, file: &str| UnresolvedRef {
+            id: None,
+            from_node_id: from.to_string(),
+            reference_name: "Reader".to_string(),
+            reference_kind: EdgeKind::References,
+            line,
+            col,
+            candidates: None,
+            file_path: file.to_string(),
+            language: Language::Java,
+            is_function_ref: false,
+            reference_subkind: None,
+        };
+        store
+            .insert_unresolved_refs(&[
+                reference("method:in", 3, 4, "src/A.java"),
+                reference("method:in", 5, 2, "src/A.java"),
+                reference("method:in", 9, 1, "src/A.java"),
+                reference("method:other", 4, 0, "src/B.java"),
+            ])
+            .unwrap();
+        // The first two move into `resolved_refs`, as a resolution pass
+        // moves the ones it resolves; then another row at line 4.
+        let resolved: Vec<i64> = store
+            .all_unresolved_refs()
+            .unwrap()
+            .into_iter()
+            .filter(|reference| reference.line < 6 && reference.file_path == "src/A.java")
+            .filter_map(|reference| reference.id)
+            .collect();
+        assert_eq!(resolved.len(), 2);
+        store.delete_resolved_unresolved_refs(&resolved).unwrap();
+        store
+            .insert_unresolved_refs(&[reference("method:in", 4, 7, "src/A.java")])
+            .unwrap();
+        let site = |line: i64, col: i64| ReferenceSite {
+            from_node_id: "method:in".to_string(),
+            line,
+            col,
+        };
+        assert_eq!(
+            store
+                .stored_ref_sites_in_lines("src/A.java", &[(3, 4), (4, 5)])
+                .unwrap(),
+            [site(3, 4), site(4, 7), site(5, 2)]
+        );
+        assert_eq!(
+            store
+                .stored_ref_sites_in_lines("src/A.java", &[(6, 8)])
+                .unwrap(),
+            []
+        );
+        assert!(
+            store
+                .stored_ref_sites_in_lines("src/A.java", &[])
+                .unwrap()
+                .is_empty()
         );
     }
 

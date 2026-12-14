@@ -10,12 +10,19 @@
 //! ([`HeadRow`]), and a sync compares a changed file's row with its new text:
 //! the names whose entries changed seed a closure over every head naming
 //! one, and the unchanged files declaring a type of a closure name, or an
-//! anonymous class instantiating one, re-resolve whole. A written name means
-//! the types of the name a head's file has in reach, so a type that came or
-//! went seeds its name too, when some head writes it, though its own head
-//! names nothing and no row records it; and so does one whose file is now
-//! read in another package, which its row records where the package
-//! resolution reads is not the one the type's qualified name carries.
+//! anonymous class instantiating one, re-resolve whole.
+//!
+//! A written name means the types of the name a head's file has in reach,
+//! so a type that came, went, took another qualified name or is now read in
+//! another package (its row records the package resolution reads where it
+//! is not the one the type's qualified name carries) can move what a head
+//! writing its name means, though its own head names nothing and no row
+//! records it. Only the heads whose meaning of the name moved seed, and only
+//! by the types in it that write a name: a type whose head writes nothing
+//! adds no name to any walk ([`JavaNamesakes`]). Their closure re-resolves,
+//! at their sites, the references inside the unchanged types of a closure
+//! name and the anonymous classes instantiating one, since a site walks up
+//! from the types around it by line.
 //!
 //! An import from outside the project owns its name, and "outside" is read
 //! from the packages the project's Java, Kotlin and Scala files declare. A
@@ -33,7 +40,8 @@ use anyhow::Result;
 use codegraph_core::source_file::{SourceText, read_stored_source};
 use codegraph_core::types::{Language, Node, NodeKind};
 use codegraph_resolve::java_scope::{
-    HEAD_ROW_KEY_PREFIX, HeadEntry, HeadRow, declared_package, head_row_key,
+    HEAD_ROW_KEY_PREFIX, HeadEntry, HeadRow, HeadScope, JavaNamesakes, declared_package,
+    head_row_key,
 };
 use codegraph_store::Store;
 
@@ -221,6 +229,10 @@ impl JavaChanges {
 pub(crate) struct JavaRefresh {
     /// Unchanged files to re-resolve whole.
     pub(crate) files: BTreeSet<String>,
+    /// Unchanged files none of `files` holds, and the lines in each of the
+    /// types whose ancestor walks moved, each its first and last line: the
+    /// references there re-resolve at their sites.
+    pub(crate) spans: BTreeMap<String, Vec<(i64, i64)>>,
     /// Rows to write once the sync's resolution is persisted (`None`
     /// deletes).
     rows: BTreeMap<String, Option<HeadRow>>,
@@ -327,24 +339,28 @@ fn type_seeds(changes: &JavaChanges) -> BTreeSet<String> {
         .collect()
 }
 
-/// `seeds`, each of `types` some head names, and the name of every entry
-/// whose head names one of the names already reached, until none is added.
-/// The entries are every unchanged file's row (the store still holds the
-/// changed files' old rows) and the changed files' new rows.
-fn closure(
-    store: &Store,
-    changes: &JavaChanges,
-    mut seeds: BTreeSet<String>,
-    types: BTreeSet<String>,
-) -> Result<BTreeSet<String>> {
-    let stored: Vec<HeadRow> = store
+/// Every row the store holds, by path: the unchanged files' and the
+/// changed files' old ones.
+fn stored_rows(store: &Store) -> Result<BTreeMap<String, HeadRow>> {
+    Ok(store
         .project_metadata_with_prefix(HEAD_ROW_KEY_PREFIX)?
         .into_iter()
-        .filter_map(|(_, value)| HeadRow::decode(&value))
-        .collect();
+        .filter_map(|(key, value)| {
+            let path = key.strip_prefix(HEAD_ROW_KEY_PREFIX)?.to_string();
+            HeadRow::decode(&value).map(|row| (path, row))
+        })
+        .collect())
+}
+
+/// Each name some head writes, by either reader, with the names of the
+/// entries writing it: every stored row's and the changed files' new rows'.
+fn naming(
+    rows: &BTreeMap<String, HeadRow>,
+    changes: &JavaChanges,
+) -> HashMap<String, BTreeSet<String>> {
     let mut naming: HashMap<String, BTreeSet<String>> = HashMap::new();
-    for entry in stored
-        .iter()
+    for entry in rows
+        .values()
         .chain(
             changes
                 .changes
@@ -360,7 +376,15 @@ fn closure(
                 .insert(entry.name.clone());
         }
     }
-    seeds.extend(types.into_iter().filter(|name| naming.contains_key(name)));
+    naming
+}
+
+/// `seeds` and the name of every entry whose head names one of the names
+/// already reached, until none is added.
+fn closure(
+    naming: &HashMap<String, BTreeSet<String>>,
+    seeds: BTreeSet<String>,
+) -> BTreeSet<String> {
     let mut reached = seeds.clone();
     let mut queue: VecDeque<String> = seeds.into_iter().collect();
     while let Some(name) = queue.pop_front() {
@@ -370,7 +394,234 @@ fn closure(
             }
         }
     }
-    Ok(reached)
+    reached
+}
+
+fn is_java_type(node: &Node) -> bool {
+    node.language == Language::Java
+        && matches!(
+            node.kind,
+            NodeKind::Class | NodeKind::Interface | NodeKind::Enum
+        )
+}
+
+/// What the changes of the names' types ([`type_seeds`]) move.
+#[derive(Debug, Default)]
+struct TypeMoves {
+    /// The names of the heads whose meaning of a name they write moved.
+    writers: BTreeSet<String>,
+    /// The names whose types an anonymous class instantiating one starts
+    /// its walk from moved.
+    instantiated: BTreeSet<String>,
+}
+
+/// The qualified names of the Java types whose heads write a name to the
+/// ancestor walk: the entries of `rows` with ancestors.
+fn headed<'r>(rows: impl Iterator<Item = &'r HeadRow>) -> HashSet<&'r str> {
+    rows.flat_map(|row| &row.entries)
+        .filter(|entry| !entry.ancestors.is_empty())
+        .map(|entry| entry.qualified_name.as_str())
+        .collect()
+}
+
+/// The package resolution reads an unchanged file declaring the Java type
+/// `node` in: its row's record, else the package its declaration gives
+/// the type's qualified name, the qualified name's first segment when the
+/// file declares that namespace (`declared`, each namespace's files, read
+/// once).
+fn unchanged_read_package(
+    store: &Store,
+    rows: &BTreeMap<String, HeadRow>,
+    node: &Node,
+    declared: &mut HashMap<String, HashSet<String>>,
+) -> Result<String> {
+    if let Some(package) = rows
+        .get(&node.file_path)
+        .and_then(|row| row.read_package.as_ref())
+    {
+        return Ok(package.clone());
+    }
+    let Some((first, _)) = node.qualified_name.split_once("::") else {
+        return Ok(String::new());
+    };
+    if !declared.contains_key(first) {
+        let files = store
+            .nodes_by_qualified_name(first)?
+            .into_iter()
+            .filter(|namespace| {
+                namespace.kind == NodeKind::Namespace && namespace.language == Language::Java
+            })
+            .map(|namespace| namespace.file_path)
+            .collect();
+        declared.insert(first.to_string(), files);
+    }
+    Ok(if declared[first].contains(&node.file_path) {
+        first.to_string()
+    } else {
+        String::new()
+    })
+}
+
+/// What the changes of `names`' types move ([`TypeMoves`]). Each name's
+/// types before and after the changes, each by qualified name and read
+/// package ([`JavaNamesakes`]), are its unchanged files' and each changed
+/// file's on that side; a head writing the name moved when the types it
+/// means, in its file's scope, that write a name differ, and the name's
+/// anonymous classes moved when its types that write a name differ. A type
+/// whose head writes nothing adds no name to a walk, so gson's `TypeToken`
+/// renamed moves nothing.
+fn type_moves(
+    store: &Store,
+    changes: &JavaChanges,
+    rows: &BTreeMap<String, HeadRow>,
+    names: &BTreeSet<String>,
+) -> Result<TypeMoves> {
+    let changed = |path: &str| changes.changes.contains_key(path);
+    let unchanged_rows = || {
+        rows.iter()
+            .filter(|(path, _)| !changed(path))
+            .map(|(_, row)| row)
+    };
+    let headed_before = headed(
+        unchanged_rows().chain(
+            changes
+                .changes
+                .values()
+                .filter_map(|change| change.old_row.as_ref()),
+        ),
+    );
+    let headed_after = headed(
+        unchanged_rows().chain(
+            changes
+                .changes
+                .values()
+                .filter_map(|change| change.new_row.as_ref()),
+        ),
+    );
+    // Each name a head writes to the ancestor walk, with the scopes of the
+    // files writing it and the names of the entries there.
+    let mut writers: HashMap<&str, HashMap<&HeadScope, BTreeSet<&str>>> = HashMap::new();
+    for row in unchanged_rows().chain(
+        changes
+            .changes
+            .values()
+            .filter_map(|change| change.new_row.as_ref()),
+    ) {
+        for entry in &row.entries {
+            for written in &entry.ancestors {
+                if names.contains(written) {
+                    writers
+                        .entry(written.as_str())
+                        .or_default()
+                        .entry(&row.scope)
+                        .or_default()
+                        .insert(entry.name.as_str());
+                }
+            }
+        }
+    }
+    let mut moves = TypeMoves::default();
+    let mut declared = HashMap::new();
+    for name in names {
+        let mut unchanged_types = Vec::new();
+        for node in store.nodes_by_name(name)? {
+            if is_java_type(&node) && !changed(&node.file_path) {
+                let package = unchanged_read_package(store, rows, &node, &mut declared)?;
+                unchanged_types.push((node.qualified_name, package));
+            }
+        }
+        let side = |old: bool| -> Vec<(&str, &str)> {
+            let changed_types = changes.changes.values().flat_map(|change| {
+                let (types, package) = if old {
+                    (&change.old_types, &change.old_package)
+                } else {
+                    (&change.new_types, &change.new_package)
+                };
+                types
+                    .iter()
+                    .filter(|(simple, _)| simple == name)
+                    .map(move |(_, qualified)| (qualified.as_str(), package.as_str()))
+            });
+            unchanged_types
+                .iter()
+                .map(|(qualified, package)| (qualified.as_str(), package.as_str()))
+                .chain(changed_types)
+                .collect()
+        };
+        let before = JavaNamesakes::new(side(true));
+        let after = JavaNamesakes::new(side(false));
+        let writing = |meant: BTreeSet<&str>, headed: &HashSet<&str>| -> BTreeSet<String> {
+            meant
+                .into_iter()
+                .filter(|qualified| headed.contains(qualified))
+                .map(str::to_string)
+                .collect()
+        };
+        if writing(before.all().collect(), &headed_before)
+            != writing(after.all().collect(), &headed_after)
+        {
+            moves.instantiated.insert(name.clone());
+        }
+        for (scope, entries) in writers.get(name.as_str()).into_iter().flatten() {
+            let keys = scope.keys();
+            if writing(before.meaning(&keys), &headed_before)
+                != writing(after.meaning(&keys), &headed_after)
+            {
+                moves
+                    .writers
+                    .extend(entries.iter().map(|entry| (*entry).to_string()));
+            }
+        }
+    }
+    Ok(moves)
+}
+
+/// The lines of the unchanged Java types of a `named` name and of the
+/// anonymous classes instantiating one of those or of `instantiated`, by
+/// file, each its first and last line, sorted and merged: the references
+/// whose sites read those types around them lie there.
+fn dependent_spans(
+    store: &Store,
+    named: &BTreeSet<String>,
+    instantiated: &BTreeSet<String>,
+    unchanged: impl Fn(&str) -> bool,
+) -> Result<BTreeMap<String, Vec<(i64, i64)>>> {
+    let mut spans: BTreeMap<String, Vec<(i64, i64)>> = BTreeMap::new();
+    for name in named {
+        for node in store.nodes_by_name(name)? {
+            if is_java_type(&node) && unchanged(&node.file_path) {
+                spans
+                    .entry(node.file_path)
+                    .or_default()
+                    .push((node.start_line, node.end_line));
+            }
+        }
+    }
+    for name in named.iter().chain(instantiated) {
+        for node in store.nodes_by_name_prefix(&format!("<{name}$anon@"), i64::MAX)? {
+            if node.language == Language::Java
+                && node.kind == NodeKind::Class
+                && unchanged(&node.file_path)
+            {
+                spans
+                    .entry(node.file_path)
+                    .or_default()
+                    .push((node.start_line, node.end_line));
+            }
+        }
+    }
+    for lines in spans.values_mut() {
+        lines.sort_unstable();
+        let mut merged: Vec<(i64, i64)> = Vec::with_capacity(lines.len());
+        for &(first, last) in lines.iter() {
+            match merged.last_mut() {
+                Some((_, end)) if first <= end.saturating_add(1) => *end = (*end).max(last),
+                _ => merged.push((first, last)),
+            }
+        }
+        *lines = merged;
+    }
+    Ok(spans)
 }
 
 /// The unchanged files declaring a Java type of a `closure` name, or an
@@ -516,11 +767,23 @@ pub(crate) fn java_refresh(
     }
     let seeds = seeds(changes);
     let types = type_seeds(changes);
+    let mut spans = BTreeMap::new();
     if !seeds.is_empty() || !types.is_empty() {
-        let closure = closure(store, changes, seeds, types)?;
-        refresh
-            .files
-            .extend(head_dependents(store, &closure, unchanged)?);
+        let rows = stored_rows(store)?;
+        let naming = naming(&rows, changes);
+        if !seeds.is_empty() {
+            let closure = closure(&naming, seeds);
+            refresh
+                .files
+                .extend(head_dependents(store, &closure, unchanged)?);
+        }
+        if !types.is_empty() {
+            let moves = type_moves(store, changes, &rows, &types)?;
+            if !moves.writers.is_empty() || !moves.instantiated.is_empty() {
+                let closure = closure(&naming, moves.writers);
+                spans = dependent_spans(store, &closure, &moves.instantiated, unchanged)?;
+            }
+        }
     }
     let flipped = flipped_packages(store, changes, unchanged)?;
     if !flipped.is_empty() {
@@ -532,6 +795,8 @@ pub(crate) fn java_refresh(
             unchanged,
         )?);
     }
+    spans.retain(|path, _| !refresh.files.contains(path));
+    refresh.spans = spans;
     Ok(refresh)
 }
 

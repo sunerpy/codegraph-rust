@@ -1906,7 +1906,9 @@ fn sync_paths_with_store(
         }
         // What Java resolution in an unchanged file read from a changed
         // file: the heads its scope walks pass through, the packages its
-        // imports are from (W4-JVM-01).
+        // imports are from (W4-JVM-01), and the namesakes the heads' names
+        // mean, whose moves re-resolve the references inside the types
+        // walking past them, at their sites.
         let java = crate::java_heads::java_refresh(
             store,
             project_root,
@@ -1920,6 +1922,17 @@ fn sync_paths_with_store(
             dependent_sites.remove(file);
             dependent_fallbacks.insert(file.clone());
         }
+        java_span_sites(
+            project_root,
+            store,
+            scope,
+            &resolver,
+            &java.spans,
+            &reindexed,
+            stored_refs_marker.is_some(),
+            &mut dependent_sites,
+            &mut dependent_fallbacks,
+        )?;
         // And Kotlin's: the heads its walks pass through, the receivers its
         // lambdas run on, the project-wide receiver types and a Gradle
         // script's owners (W4-JVM-03).
@@ -3200,6 +3213,69 @@ fn binding_names_at(
         }
     }
     Some(names)
+}
+
+/// Send the references the Java head lane retries to their sites: in each
+/// file of `spans`, those whose line lies in one of its spans, the lines of
+/// a type whose ancestor walk moved, since a Java site reads the types
+/// around it by line. They are read from the store while its references
+/// are (`stored_refs`), else from the file's extraction. A file the sync
+/// re-extracted, or one going whole already, is skipped, as is one gone or
+/// unreadable since: its own sync refreshes it.
+#[allow(clippy::too_many_arguments)]
+fn java_span_sites(
+    project_root: &Path,
+    store: &Store,
+    scope: &ProjectScope,
+    resolver: &ReferenceResolver,
+    spans: &BTreeMap<String, Vec<(i64, i64)>>,
+    reindexed: &HashSet<String>,
+    stored_refs: bool,
+    dependent_sites: &mut BTreeMap<String, BTreeSet<ReferenceSite>>,
+    dependent_fallbacks: &mut BTreeSet<String>,
+) -> Result<()> {
+    for (file, lines) in spans {
+        if reindexed.contains(file)
+            || dependent_fallbacks.contains(file)
+            // A stored row outside the root is never probed (S1f).
+            || !is_stored_form(file)
+            || !project_root.join(file).exists()
+        {
+            continue;
+        }
+        let sites = if stored_refs {
+            store.stored_ref_sites_in_lines(file, lines)?
+        } else {
+            let Some(refs) = extract_dependent_refs(project_root, file, scope, resolver) else {
+                continue;
+            };
+            refs.iter()
+                .filter(|reference| {
+                    lines
+                        .iter()
+                        .any(|(first, last)| (*first..=*last).contains(&reference.line))
+                })
+                .map(|reference| ReferenceSite {
+                    from_node_id: reference.from_node_id.clone(),
+                    line: reference.line,
+                    col: reference.col,
+                })
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect()
+        };
+        for site in sites {
+            merge_dependent_site(
+                dependent_sites,
+                dependent_fallbacks,
+                FileReferenceSite {
+                    file_path: file.clone(),
+                    site: Some(site),
+                },
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Lane B's sites (W7-31): for each importer with a binding into a module
