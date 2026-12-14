@@ -83,17 +83,19 @@ fn parent_dir(path: &str) -> String {
 /// an offset still maps to its line and column.
 pub(crate) fn blank_rust_code(source: &str) -> String {
     let mask = crate::rust_lexical::rust_code_mask(source);
-    let mut out = String::with_capacity(source.len());
-    for (at, ch) in source.char_indices() {
-        if mask[at] || ch == '\n' {
-            out.push(ch);
-        } else {
-            for _ in 0..ch.len_utf8() {
-                out.push(' ');
-            }
+    let mut out = source.as_bytes().to_vec();
+    // A char's first byte decides for all of its bytes: kept whole, or a
+    // space for each.
+    let mut keep = true;
+    for (at, byte) in out.iter_mut().enumerate() {
+        if *byte & 0xC0 != 0x80 {
+            keep = mask[at] || *byte == b'\n';
+        }
+        if !keep {
+            *byte = b' ';
         }
     }
-    out
+    String::from_utf8(out).expect("blanking keeps whole chars and writes spaces")
 }
 
 /// An inline `mod name { … }`, by the offsets of its braces.
