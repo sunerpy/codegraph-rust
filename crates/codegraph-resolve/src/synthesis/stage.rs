@@ -3409,4 +3409,137 @@ mod tests {
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    /// A test pass that finds nothing.
+    fn finds_nothing(_: &View<'_>) -> Result<Vec<Edge>> {
+        Ok(Vec::new())
+    }
+
+    /// On more than one thread, wait until a pass registered later has
+    /// failed (`failed` set), a few seconds at most, so that the earlier
+    /// pass fails last; one thread runs the passes in order and never
+    /// reaches the later one.
+    fn fail_after(failed: &std::sync::atomic::AtomicBool) {
+        if rayon::current_num_threads() < 2 {
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !failed.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// What running `passes` over a project the stage dispatches for, in a
+    /// pool of `threads` threads, comes to for a caller that takes their
+    /// results in order: the first failure, an error or a panic's message,
+    /// or `ok`.
+    fn passes_outcome(threads: usize, passes: &[(&'static str, Pass)]) -> String {
+        let (mut store, dir) = temp_store(&format!("failing-{threads}"));
+        for at in 0..PARALLEL_MIN_FILES {
+            indexed(
+                &store,
+                &dir,
+                &format!("src/m{at}.ts"),
+                "export const m = 1;\n",
+            );
+        }
+        let outcome = {
+            test_stage!(stage, &mut store, &dir, 1 << 20);
+            let stage = &stage;
+            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                in_pool(threads, || {
+                    assert!(stage.dispatches(passes.len()).unwrap() || threads == 1);
+                    run_passes(stage, passes)
+                })
+            }));
+            match run {
+                Err(payload) => format!(
+                    "panic: {}",
+                    payload
+                        .downcast_ref::<&str>()
+                        .map(|message| (*message).to_string())
+                        .or_else(|| payload.downcast_ref::<String>().cloned())
+                        .unwrap_or_default()
+                ),
+                Ok(Err(error)) => format!("stage: {error}"),
+                Ok(Ok(runs)) => runs
+                    .into_iter()
+                    .find_map(Result::err)
+                    .map_or_else(|| "ok".to_string(), |error| format!("error: {error}")),
+            }
+        };
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+        outcome
+    }
+
+    /// Set by [`panics_later`] before it panics.
+    static LATER_PANICKED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    fn errs_first(_: &View<'_>) -> Result<Vec<Edge>> {
+        fail_after(&LATER_PANICKED);
+        Err(anyhow::anyhow!("first fails"))
+    }
+
+    fn panics_later(_: &View<'_>) -> Result<Vec<Edge>> {
+        LATER_PANICKED.store(true, std::sync::atomic::Ordering::SeqCst);
+        panic!("later panics");
+    }
+
+    /// A pass that returns an error before a pass registered after it
+    /// panics: on any number of threads the stage fails with that error, as
+    /// one thread does by stopping at it, even when the later pass panics
+    /// first.
+    #[test]
+    fn an_earlier_passs_error_wins_over_a_later_passs_panic_on_any_thread_count() {
+        let passes: [(&'static str, Pass); 4] = [
+            ("findsNothing", finds_nothing),
+            ("errsFirst", errs_first),
+            ("findsNothingAgain", finds_nothing),
+            ("panicsLater", panics_later),
+        ];
+        for threads in [1, 2, 3, 32] {
+            LATER_PANICKED.store(false, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(
+                passes_outcome(threads, &passes),
+                "error: first fails",
+                "{threads} threads"
+            );
+        }
+    }
+
+    /// Set by [`panics_second`] before it panics.
+    static SECOND_PANICKED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    fn panics_first(_: &View<'_>) -> Result<Vec<Edge>> {
+        fail_after(&SECOND_PANICKED);
+        panic!("first panics");
+    }
+
+    fn panics_second(_: &View<'_>) -> Result<Vec<Edge>> {
+        SECOND_PANICKED.store(true, std::sync::atomic::Ordering::SeqCst);
+        panic!("second panics");
+    }
+
+    /// Two passes that panic: on any number of threads the panic that goes
+    /// on is the one registered first, as on one thread, even when the
+    /// other panics first.
+    #[test]
+    fn the_first_registered_panic_goes_on_on_any_thread_count() {
+        let passes: [(&'static str, Pass); 3] = [
+            ("findsNothing", finds_nothing),
+            ("panicsFirst", panics_first),
+            ("panicsSecond", panics_second),
+        ];
+        for threads in [1, 2, 3, 32] {
+            SECOND_PANICKED.store(false, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(
+                passes_outcome(threads, &passes),
+                "panic: first panics",
+                "{threads} threads"
+            );
+        }
+    }
 }
