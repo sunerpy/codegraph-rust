@@ -725,6 +725,8 @@ fn moved_writers(
             #[cfg(test)]
             crate::sync::tests::note_java_writer_keys_dropped(1);
             ids.sort_unstable();
+            #[cfg(test)]
+            crate::sync::tests::note_java_writer_keys_kept(ids.len());
             ids.into_boxed_slice()
         }));
     }
