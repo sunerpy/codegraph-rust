@@ -952,6 +952,9 @@ pub(crate) struct AncestorIndex {
         std::sync::atomic::AtomicUsize,
         std::sync::atomic::AtomicUsize,
     ),
+    /// How many times a scope's keys were read.
+    #[cfg(test)]
+    scope_reads: std::sync::atomic::AtomicUsize,
 }
 
 impl AncestorIndex {
@@ -1135,6 +1138,7 @@ impl AncestorIndex {
         use std::sync::atomic::Ordering::Relaxed;
         let held = self.scope_keys.0.fetch_add(keys, Relaxed) + keys;
         self.scope_keys.1.fetch_max(held, Relaxed);
+        self.scope_reads.fetch_add(1, Relaxed);
     }
 
     #[cfg(not(test))]
@@ -20609,6 +20613,13 @@ mod ancestor_bound_tests {
             })
         }
 
+        /// How many times the pass read a scope's keys.
+        pub(crate) fn scope_reads(&self) -> usize {
+            self.index.get().map_or(0, |index| {
+                index.scope_reads.load(std::sync::atomic::Ordering::Relaxed)
+            })
+        }
+
         /// The types the written names of the type `qualified`'s heads mean,
         /// by qualified name, each once, in order.
         pub(crate) fn direct(&self, source: &impl AncestorSource, qualified: &str) -> Vec<String> {
@@ -21063,6 +21074,73 @@ mod ancestor_bound_tests {
         assert!(
             most <= bound,
             "the pass held {most} scope keys at once, over one file's {bound}"
+        );
+    }
+
+    /// One file of many imports writes many names, each of which packages
+    /// `a` and `b` both declare, so each of its meanings needs its keys.
+    /// The pass reads the file's keys once for all of them, however many
+    /// names it writes.
+    #[test]
+    fn a_scope_of_many_meanings_is_read_once_a_pass() {
+        const IMPORTS: usize = 200;
+        const WRITTEN: usize = 100;
+        let mut big = String::from("package q0;\n\n");
+        for import in 0..IMPORTS {
+            big.push_str(&format!("import z{import}.*;\n"));
+        }
+        let first_site = 3 + IMPORTS;
+        for class in 0..WRITTEN {
+            big.push_str(&format!(
+                "class C{class} extends N{class} {{ Reader r() {{ return null; }} }}\n"
+            ));
+        }
+        let namesakes = |package: &str| {
+            let mut text = format!("package {package};\n\n");
+            for class in 0..WRITTEN {
+                text.push_str(&format!("class N{class} {{}}\n"));
+            }
+            text
+        };
+        let files = vec![
+            (
+                "src/o/Own.java".to_string(),
+                "package o;\n\npublic class Own {\n    public interface Reader {}\n}\n".to_string(),
+            ),
+            (
+                "src/o/Sub.java".to_string(),
+                "package o;\n\npublic class Sub extends Own {}\n".to_string(),
+            ),
+            ("src/a/All.java".to_string(), namesakes("a")),
+            ("src/b/All.java".to_string(), namesakes("b")),
+            ("src/q0/Big.java".to_string(), big.clone()),
+        ];
+        let (root, store) = indexed_java_files("scope-read-once", &files);
+        let store_context =
+            crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+        let reader = store_context
+            .get_nodes_by_qualified_name("o::Own::Reader")
+            .pop()
+            .expect("Own's Reader");
+        let tables = std::sync::Arc::new(super::NameMatcherTables::default());
+        let context = crate::counted_context::CountedContext::with_name_matcher_tables(
+            &store_context,
+            std::sync::Arc::clone(&tables),
+        );
+        let seen: Vec<usize> = (0..WRITTEN)
+            .filter(|class| {
+                let reference = reader_on("src/q0/Big.java", &big, first_site + class);
+                crate::java_scope::JavaTypeSite::new(&reference).visible(&reader, &context)
+            })
+            .collect();
+        let memo = tables.java_ancestors();
+        let (reads, (_, meanings)) = (memo.scope_reads(), memo.entries());
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(seen.is_empty(), "C{seen:?} see Own's Reader");
+        assert_eq!(meanings, WRITTEN, "the meanings read");
+        assert_eq!(
+            reads, 1,
+            "Big's keys read {reads} times for {WRITTEN} meanings"
         );
     }
 
