@@ -30,6 +30,7 @@
 mod support;
 
 mod cases;
+mod escalation;
 #[cfg(unix)]
 mod literal;
 #[cfg(unix)]
@@ -785,6 +786,29 @@ impl Case {
 
 /// Runs one case through both drivers and compares each with a fresh index.
 fn run_case(name: &str, case: &Case) {
+    run_case_observing(name, case, &[], |_| {});
+}
+
+/// What each driver's last sync reported, for a case that checks how the
+/// syncs went beside what they left.
+pub struct LastSyncs<'a> {
+    /// The file rows of the `before` index.
+    pub before_files: usize,
+    /// What `codegraph sync` printed on stderr.
+    pub cli_stderr: &'a str,
+    /// What the watcher-path sync returned.
+    pub watch: &'a codegraph_watch::SyncOutcome,
+}
+
+/// [`run_case`], with `cli_env` set for every `codegraph sync` the CLI
+/// driver runs, and `observe` handed the drivers' last syncs once both match
+/// a fresh index.
+fn run_case_observing(
+    name: &str,
+    case: &Case,
+    cli_env: &[(&str, &str)],
+    observe: impl FnOnce(&LastSyncs<'_>),
+) {
     let final_tree = case.final_tree();
 
     let mut cli = case.index_before("cli");
@@ -803,17 +827,24 @@ fn run_case(name: &str, case: &Case) {
     expect_names(name, "before", cli.graph(), &case.names_before);
     expect_detected(name, "before", &cli.db(), &case.detected_before);
     let mut languages = indexed_languages(cli.graph());
+    let before_files = cli.graph().files.len();
     let mut cli_stage = None;
+    let mut cli_stderr = String::new();
     for edit in case.steps() {
         Case::apply(&mut cli, edit);
-        cli_stage = Some(cli_sync(&mut cli));
+        let (stage, stderr) = cli_sync_with(&mut cli, cli_env);
+        cli_stage = Some(stage);
+        cli_stderr = stderr;
     }
 
     let mut watch = case.index_before("watch");
     let mut watch_stage = None;
+    let mut watch_outcome = None;
     for edit in case.steps() {
         let changed = Case::apply(&mut watch, edit);
-        watch_stage = Some(watcher_sync(&watch, &changed));
+        let (stage, outcome) = watcher_sync_outcome(&watch, &changed);
+        watch_stage = Some(stage);
+        watch_outcome = Some(outcome);
     }
     watch.reload();
 
@@ -1125,6 +1156,11 @@ fn run_case(name: &str, case: &Case) {
         divergent.join("\n"),
         fresh.graph().report(),
     );
+    observe(&LastSyncs {
+        before_files,
+        cli_stderr: &cli_stderr,
+        watch: watch_outcome.as_ref().expect("a case syncs"),
+    });
 }
 
 /// The `prefix` rows of `db`, a control-input row's keys outside the project
@@ -1153,6 +1189,14 @@ fn comparable_rows(db: &Path, prefix: &str) -> Vec<(String, String)> {
 /// The watcher-path driver: what the real watcher runs for one event batch,
 /// and what its synthesis stage did.
 fn watcher_sync(project: &Indexed, changed: &[&str]) -> StageRun {
+    watcher_sync_outcome(project, changed).0
+}
+
+/// [`watcher_sync`], and what the sync returned.
+fn watcher_sync_outcome(
+    project: &Indexed,
+    changed: &[&str],
+) -> (StageRun, codegraph_watch::SyncOutcome) {
     let root = project.root();
     let paths = support::index_paths(root);
     let controls = [
@@ -1178,7 +1222,10 @@ fn watcher_sync(project: &Indexed, changed: &[&str]) -> StageRun {
     };
     let outcome =
         outcome.unwrap_or_else(|err| panic!("watcher-path sync of {}: {err:#}", root.display()));
-    StageRun::of_stats(outcome.synthesis.as_deref().copied(), &project.db())
+    (
+        StageRun::of_stats(outcome.synthesis.as_deref().copied(), &project.db()),
+        outcome,
+    )
 }
 
 /// The absolute path a watcher event names for a case's changed `path`. A
@@ -1294,9 +1341,9 @@ impl StageRun {
     }
 }
 
-/// The CLI driver: `codegraph sync` with its phase-timing lines, and what its
-/// synthesis stage did.
-fn cli_sync(project: &mut Indexed) -> StageRun {
+/// The CLI driver: `codegraph sync` with its phase-timing lines and `env`
+/// set, what its synthesis stage did, and what it printed on stderr.
+fn cli_sync_with(project: &mut Indexed, env: &[(&str, &str)]) -> (StageRun, String) {
     let root = project.root().to_path_buf();
     let output = std::process::Command::new(support::bin())
         .arg("sync")
@@ -1305,6 +1352,7 @@ fn cli_sync(project: &mut Indexed) -> StageRun {
         .env("CODEGRAPH_NO_DAEMON", "1")
         .env("CODEGRAPH_NO_WATCH", "1")
         .env("CODEGRAPH_PHASE_TIMINGS", "1")
+        .envs(env.iter().copied())
         .output()
         .unwrap_or_else(|err| panic!("spawn {}: {err}", support::bin().display()));
     assert!(
@@ -1315,7 +1363,8 @@ fn cli_sync(project: &mut Indexed) -> StageRun {
         String::from_utf8_lossy(&output.stderr),
     );
     project.reload();
-    StageRun::of_phase_lines(&String::from_utf8_lossy(&output.stderr))
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    (StageRun::of_phase_lines(&stderr), stderr)
 }
 
 /// The case's expectations of the last sync's synthesis stage.

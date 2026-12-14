@@ -1568,6 +1568,13 @@ pub struct ReferenceResolver {
     /// The project's custom Lua module loaders and roots, handed to every
     /// context the resolver builds ([`Self::with_lua_loaders`]).
     lua_loaders: Arc<codegraph_extract::LuaLoaders>,
+    /// The pool the batched resolution resolves its chunks in
+    /// ([`Self::with_resolution_pool`]); `None` resolves each where it is
+    /// called from.
+    resolution_pool: Option<Arc<rayon::ThreadPool>>,
+    /// How many threads each chunk's parallel resolution saw, in order.
+    #[cfg(test)]
+    chunk_threads: std::sync::Mutex<Vec<usize>>,
 }
 
 impl ReferenceResolver {
@@ -1592,6 +1599,9 @@ impl ReferenceResolver {
             deferred_this_member_refs: std::sync::Mutex::new(Vec::new()),
             deferred_chain_refs: std::sync::Mutex::new(Vec::new()),
             lua_loaders: codegraph_extract::LuaLoaders::empty(),
+            resolution_pool: None,
+            #[cfg(test)]
+            chunk_threads: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -1610,6 +1620,25 @@ impl ReferenceResolver {
     #[must_use]
     pub fn with_lua_loaders(mut self, lua_loaders: Arc<codegraph_extract::LuaLoaders>) -> Self {
         self.lua_loaders = lua_loaders;
+        self
+    }
+
+    /// Resolve every chunk of the batched resolution in `pool`
+    /// ([`Self::resolve_and_persist_batched`]), the chunk resolved beside the
+    /// writes of the one before it too. That chunk resolves on a thread of
+    /// the resolution's own, which belongs to no pool, so without this its
+    /// parallel resolution runs on rayon's global pool even when the caller
+    /// runs in a smaller one. A caller that bounds the threads a rebuild uses
+    /// hands its pool here. Without a pool each chunk resolves where it is
+    /// called from, as before.
+    ///
+    /// The pool needs at least two threads when the caller itself runs in
+    /// it: the caller's worker waits for the resolution's thread, which
+    /// installs its chunk in the same pool, so a one-thread pool would wait
+    /// forever. `codegraph sync` never rebuilds in a single-thread process.
+    #[must_use]
+    pub fn with_resolution_pool(mut self, pool: Arc<rayon::ThreadPool>) -> Self {
+        self.resolution_pool = Some(pool);
         self
     }
 
@@ -3851,7 +3880,7 @@ impl ReferenceResolver {
                         &mut timings,
                     )?;
                     let started = Instant::now();
-                    let result = self.resolve_chunk_parallel(&batch, &context);
+                    let result = self.resolve_chunk_in_pool(&batch, &context);
                     timings.resolve += started.elapsed();
                     Some((batch, result))
                 }
@@ -3887,7 +3916,7 @@ impl ReferenceResolver {
                                 &mut timings,
                             )?;
                             let started = Instant::now();
-                            let result = self.resolve_chunk_parallel(&next, &context);
+                            let result = self.resolve_chunk_in_pool(&next, &context);
                             timings.resolve += started.elapsed();
                             Some((next, result))
                         }
@@ -3907,7 +3936,7 @@ impl ReferenceResolver {
                 )?;
                 let this: &Self = self;
                 let (written, next_result, waited) = std::thread::scope(|scope| {
-                    let worker = scope.spawn(|| this.resolve_chunk_parallel(&next, &context));
+                    let worker = scope.spawn(|| this.resolve_chunk_in_pool(&next, &context));
                     let written = finish_batch(store, &batch, result, &edges, &mut timings);
                     let waiting = Instant::now();
                     let next_result = worker.join();
@@ -3969,6 +3998,20 @@ impl ReferenceResolver {
         Ok(context)
     }
 
+    /// [`Self::resolve_chunk_parallel`] in the pool
+    /// [`Self::with_resolution_pool`] set, or on the calling thread's pool
+    /// when none is set.
+    fn resolve_chunk_in_pool(
+        &self,
+        batch: &[UnresolvedRef],
+        context: &SnapshotResolutionContext,
+    ) -> ResolutionResult {
+        match &self.resolution_pool {
+            Some(pool) => pool.install(|| self.resolve_chunk_parallel(batch, context)),
+            None => self.resolve_chunk_parallel(batch, context),
+        }
+    }
+
     /// Resolve one chunk's refs in parallel over the `Sync` snapshot context,
     /// then reassemble SERIALLY in index order — byte-identical to the serial
     /// [`Self::resolve_all`].
@@ -3986,6 +4029,11 @@ impl ReferenceResolver {
         let refs: Vec<RefView> = batch.iter().map(to_ref_view).collect();
         let total = refs.len();
 
+        #[cfg(test)]
+        self.chunk_threads
+            .lock()
+            .unwrap()
+            .push(rayon::current_num_threads());
         let results: Vec<(Option<ResolvedRef>, Option<DeferredIntent>)> = refs
             .par_iter()
             .map(|reference| self.resolve_one_pure(reference, context))
@@ -6219,6 +6267,58 @@ mod tests {
                 "the fixture resolves calls: {:?}",
                 piped_tables[1]
             );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With a resolution pool, every chunk resolves in it, the chunks
+    /// resolved beside the writes of the one before them too: each sees the
+    /// pool's threads, not the global pool's. Without one, each resolves on
+    /// the global pool, as the calling thread belongs to no other.
+    #[test]
+    fn a_resolution_pool_resolves_every_chunk() {
+        let dir = fresh_fixture_dir("resolutionpool");
+        let files = write_cross_batch_fixture(&dir);
+        let root = dir.to_string_lossy().to_string();
+        let global = rayon::current_num_threads();
+        // A size the global pool cannot have.
+        let size = global + 1;
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(size)
+                .build()
+                .expect("build the resolution pool"),
+        );
+        for (label, pool, expected) in [("pooled", Some(pool), size), ("global", None, global)] {
+            let (mut store, db) = index_java_fixture(&format!("pool-{label}"), &dir, &files);
+            let mut resolver = ReferenceResolver::new(root.clone());
+            if let Some(pool) = pool {
+                resolver = resolver.with_resolution_pool(pool);
+            }
+            let (_, telemetry) = resolver
+                .resolve_and_persist_batched_inner(
+                    &mut store,
+                    1,
+                    usize::MAX,
+                    u64::MAX,
+                    |_, _| {},
+                    |_| {},
+                )
+                .expect("batched resolution");
+            assert!(!telemetry.streaming, "the snapshot path runs");
+            assert!(
+                telemetry.batches >= 3,
+                "batches of 1 resolve chunks beside writes, got {} batches",
+                telemetry.batches
+            );
+            let seen = resolver.chunk_threads.lock().unwrap().clone();
+            assert_eq!(seen.len(), telemetry.batches, "{label}: {seen:?}");
+            assert!(
+                seen.iter().all(|&threads| threads == expected),
+                "{label}: every chunk sees {expected} threads, saw {seen:?}"
+            );
+            drop(store);
+            let _ = std::fs::remove_file(&db);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

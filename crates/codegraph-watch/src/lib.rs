@@ -63,11 +63,11 @@ pub use policy::{
     watch_disabled_reason,
 };
 pub use sync::{
-    OutdatedUpgrade, PendingChanges, SyncCancellation, SyncNotices, SyncOutcome, SyncTimings,
-    pending_full_inventory, pending_project_changes, pending_project_changes_detailed,
-    sync_changed_paths, sync_project_once, sync_project_once_cancellable,
-    sync_project_once_with_progress, sync_project_once_with_progress_timed,
-    upgrade_outdated_index_once,
+    OutdatedUpgrade, PendingChanges, SyncCancellation, SyncEscalation, SyncNotices, SyncOutcome,
+    SyncRebuild, SyncTimings, pending_full_inventory, pending_project_changes,
+    pending_project_changes_detailed, sync_changed_paths, sync_project_once,
+    sync_project_once_cancellable, sync_project_once_with_progress,
+    sync_project_once_with_progress_timed, upgrade_outdated_index_once,
 };
 pub use watcher::{
     CODEGRAPH_WATCH_SENTINEL_MS, LOCK_RECOVERY_INTERVAL, PendingFile, ProjectWatcher, WatchHealth,

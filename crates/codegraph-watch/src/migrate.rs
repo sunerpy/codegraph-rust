@@ -26,8 +26,12 @@
 //! Unlike the CLI's streaming full index, which spills edges/refs to a temporary
 //! file, this path buffers them in memory for the duration of one migration.
 //! That keeps the crate dependency-free while preserving the exact insert order;
-//! the memory profile matches the pre-existing `extract_project` API and applies
-//! only to the rare extraction-version migration, not to routine indexing.
+//! the memory profile matches the pre-existing `extract_project` API. Besides
+//! the extraction-version migration, it runs when `codegraph sync` would
+//! extract most of a current index again file by file and rebuilds it
+//! instead, under the lease its writer hands back; there the peak is the
+//! whole-graph resolution, which the caller bounds to a small pool, not
+//! these buffers.
 
 use std::path::Path;
 use std::time::Instant;
@@ -63,12 +67,17 @@ const INDEXED_WITH_VERSION_KEY: &str = "indexed_with_version";
 /// tombstone, which only an explicit `init` may rebuild, and a database a newer
 /// codegraph wrote, which the rebuild refuses to replace, are refused before
 /// git runs or a file of the project is read.
+///
+/// `resolution_pool`, when given, is the pool the caller runs this in, and
+/// the batched resolution's own thread resolves in it too
+/// ([`ReferenceResolver::with_resolution_pool`]).
 pub(crate) fn migrate_project(
     project_root: &Path,
     paths: &IndexPaths,
     authorization: StoreWriteAuthorization,
     scope: &ProjectScope,
     started: Instant,
+    resolution_pool: Option<std::sync::Arc<rayon::ThreadPool>>,
     mut on_progress: impl FnMut(usize, usize),
 ) -> Result<SyncOutcome> {
     // Under the lease the authorization retains, as the rebuild checks again.
@@ -93,6 +102,10 @@ pub(crate) fn migrate_project(
     let rebuild = codegraph_store::resume_full_rebuild(paths, authorization)?;
     let mut rebuild = rebuild.open_store()?;
     rebuild.set_bulk_index_pragmas()?;
+    #[cfg(test)]
+    if crate::sync::tests::FAIL_AFTER_REBUILD_BEGINS.with(std::cell::Cell::get) {
+        anyhow::bail!("injected failure once the rebuild has begun");
+    }
 
     let mut pending_nodes: Vec<Node> = Vec::with_capacity(NODE_FLUSH_ROWS);
     let mut surfaces = Vec::new();
@@ -120,6 +133,7 @@ pub(crate) fn migrate_project(
     let mut refs: Vec<UnresolvedRef> = Vec::new();
     let mut outcome = SyncOutcome {
         files_checked: total,
+        rebuilt: true,
         ..SyncOutcome::default()
     };
     outcome.set_unstorable(unstorable);
@@ -370,6 +384,9 @@ pub(crate) fn migrate_project(
     let mut resolver = ReferenceResolver::new(project_root.to_string_lossy())
         .with_max_file_size(options.max_file_size)
         .with_lua_loaders(std::sync::Arc::clone(&options.lua_loaders));
+    if let Some(pool) = resolution_pool {
+        resolver = resolver.with_resolution_pool(pool);
+    }
     {
         let context = resolver.store_context(rebuild.store());
         resolver.initialize(&context);

@@ -131,6 +131,11 @@ pub struct SyncOutcome {
     /// What this sync leaves only to be reported ([`SyncNotices`]). Boxed,
     /// and `None` when there is nothing, so the outcome stays small.
     pub notices: Option<Box<SyncNotices>>,
+    /// Whether the sync rebuilt the whole index from source instead of
+    /// updating it file by file: a sync of an outdated, interrupted or
+    /// replaced index always does, and `codegraph sync` does when it would
+    /// re-extract most of the index ([`SyncEscalation::Rebuild`]).
+    pub rebuilt: bool,
 }
 
 /// What a sync leaves only to be reported, by its caller
@@ -313,6 +318,96 @@ impl PendingChanges {
     }
 }
 
+/// Whether a whole-tree sync may rebuild the index instead of re-extracting
+/// most of it file by file.
+pub enum SyncEscalation<'a> {
+    /// Every file is synced one by one, however many there are: the
+    /// watcher's syncs, the daemon's and a catch-up sync. A rebuild there
+    /// that stopped partway would leave an index no daemon starts on.
+    FileByFile,
+    /// `codegraph sync`: when the sync would extract at least half the files
+    /// the index holds again (rounded up, and never fewer than 200), and the
+    /// process may use more than one thread, the index is rebuilt instead,
+    /// on at most four threads. The callback hears why, once, before the
+    /// rebuild begins.
+    Rebuild(&'a mut dyn FnMut(&SyncRebuild)),
+}
+
+/// Why `codegraph sync` rebuilt the index ([`SyncEscalation::Rebuild`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncRebuild {
+    /// The files the sync would have extracted again one by one: the ones
+    /// the scan found new or changed, with every other Lua file when the
+    /// Lua loaders changed, or, once the frameworks changed, every file
+    /// left to extract again.
+    pub reextract: usize,
+    /// The files the index held when the sync opened it.
+    pub indexed: usize,
+    /// The count at or past which the sync rebuilds an index of `indexed`
+    /// files: half of them, rounded up, and never fewer than 200.
+    pub threshold: usize,
+}
+
+/// The fewest files whose re-extraction makes `codegraph sync` rebuild an
+/// index (see [`rebuild_threshold`]).
+const REBUILD_FLOOR: usize = 200;
+
+/// The most threads a rebuild in place of `codegraph sync` uses, the batched
+/// resolution's included: resolving the whole graph takes more memory the
+/// more threads it runs on.
+const REBUILD_MAX_THREADS: usize = 4;
+
+/// The stack of each thread a rebuild in place of `codegraph sync` runs on:
+/// the CLI's main thread's, which the rebuild would otherwise run on.
+const REBUILD_STACK_BYTES: usize = 8 * 1024 * 1024;
+
+/// The number of files to extract again at or past which `codegraph sync`
+/// rebuilds an index of `indexed` files instead: half of them, rounded up,
+/// and never fewer than 200.
+fn rebuild_threshold(indexed: usize) -> usize {
+    #[cfg(test)]
+    let floor = tests::REBUILD_FLOOR
+        .with(std::cell::Cell::get)
+        .unwrap_or(REBUILD_FLOOR);
+    #[cfg(not(test))]
+    let floor = REBUILD_FLOOR;
+    floor.max(indexed.div_ceil(2))
+}
+
+/// What a sync that may rebuild ([`SyncEscalation::Rebuild`]) weighs a
+/// count against.
+struct RebuildGate<'a> {
+    announce: &'a mut dyn FnMut(&SyncRebuild),
+    indexed: usize,
+    threshold: usize,
+}
+
+impl<'a> RebuildGate<'a> {
+    /// The gate of a sync that opened an index of `indexed` files, or `None`
+    /// when it goes file by file: so asked, or with a single thread to
+    /// rebuild on.
+    fn open(escalation: SyncEscalation<'a>, indexed: usize) -> Option<Self> {
+        match escalation {
+            SyncEscalation::FileByFile => None,
+            SyncEscalation::Rebuild(announce) => (rayon::current_num_threads() > 1).then(|| Self {
+                announce,
+                indexed,
+                threshold: rebuild_threshold(indexed),
+            }),
+        }
+    }
+
+    /// The rebuild that replaces extracting `reextract` files again, when
+    /// that many reach the threshold.
+    fn weigh(&self, reextract: usize) -> Option<SyncRebuild> {
+        (reextract >= self.threshold).then_some(SyncRebuild {
+            reextract,
+            indexed: self.indexed,
+            threshold: self.threshold,
+        })
+    }
+}
+
 /// Compute the same whole-project candidate delta an ordinary full `sync` would
 /// inspect, without acquiring a writer lease or mutating any index byte (#1829).
 ///
@@ -407,12 +502,36 @@ fn full_inventory_on(
     // A path reached through a new, retargeted or unrecorded link is re-read:
     // its stored stat may describe a different file (#935).
     let rehash = RehashUnder::for_scan(store, &scan.links)?;
-    let on_disk = scan.files;
     let tracked = store
         .all_files()?
         .into_iter()
         .map(|file| (file.path.clone(), file))
         .collect::<BTreeMap<_, _>>();
+    Ok(judge_inventory(
+        project_root,
+        scope,
+        &rehash,
+        scan.files,
+        &tracked,
+        max_threads,
+        files_per_thread,
+    ))
+}
+
+/// The full inventory of the scanned files `on_disk` against the `tracked`
+/// file rows, by path: each scanned file judged as [`sync_one`] would judge
+/// it, on at most `max_threads` threads and no more than one for each
+/// `files_per_thread` files ([`judge_scanned`]), and every row the scan did
+/// not find removed.
+fn judge_inventory(
+    project_root: &Path,
+    scope: &ProjectScope,
+    rehash: &RehashUnder,
+    on_disk: Vec<String>,
+    tracked: &BTreeMap<String, FileRecord>,
+    max_threads: usize,
+    files_per_thread: usize,
+) -> PendingChanges {
     let on_disk_set = on_disk.iter().cloned().collect::<BTreeSet<_>>();
 
     let max_file_size = scope.options.max_file_size;
@@ -461,7 +580,107 @@ fn full_inventory_on(
     pending.added.sort();
     pending.modified.sort();
     pending.removed.sort();
-    Ok(pending)
+    pending
+}
+
+/// How many files a sync that found `scanned` on disk would extract again
+/// before its path loop ([`SyncRebuild::reextract`]): the new and changed
+/// files, judged as the full inventory judges them, and every other Lua file
+/// when the Lua loaders changed or their record is missing. A file the sync
+/// removes is not extracted, so it does not count.
+fn files_to_reextract(
+    project_root: &Path,
+    store: &Store,
+    scope: &ProjectScope,
+    rehash: &RehashUnder,
+    scanned: &[String],
+    tracked: Vec<FileRecord>,
+) -> Result<usize> {
+    let tracked = tracked
+        .into_iter()
+        .map(|file| (file.path.clone(), file))
+        .collect::<BTreeMap<_, _>>();
+    let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let pending = judge_inventory(
+        project_root,
+        scope,
+        rehash,
+        scanned.to_vec(),
+        &tracked,
+        cpus.min(INVENTORY_MAX_THREADS),
+        INVENTORY_FILES_PER_THREAD,
+    );
+    let mut reextract = pending.added.len() + pending.modified.len();
+    if matches!(
+        crate::lua_modules::loaders_change(store, &scope.options.lua_loaders)?,
+        crate::lua_modules::LoadersChange::Loaders | crate::lua_modules::LoadersChange::Bootstrap
+    ) {
+        let counted = pending
+            .modified
+            .iter()
+            .chain(&pending.removed)
+            .map(String::as_str)
+            .collect::<HashSet<_>>();
+        reextract +=
+            crate::lua_modules::every_lua_file(store, &|path| counted.contains(path))?.len();
+    }
+    Ok(reextract)
+}
+
+/// Rebuild the index `store`, the writer a sync opened, holds instead of
+/// syncing it file by file ([`SyncEscalation::Rebuild`]): the writer hands
+/// its lease back and the index is rebuilt under it as an outdated one is
+/// migrated, in a pool of at most [`REBUILD_MAX_THREADS`] threads that the
+/// batched resolution's own thread joins too. `on_progress` is called on
+/// this thread, as the sync calls it.
+fn rebuild_instead(
+    project_root: &Path,
+    paths: &IndexPaths,
+    scope: &ProjectScope,
+    store: Box<Store>,
+    started: Instant,
+    on_progress: &mut impl FnMut(usize, usize),
+) -> Result<SyncOutcome> {
+    let authorization = (*store).into_rebuild_authorization()?;
+    let threads = REBUILD_MAX_THREADS.min(rayon::current_num_threads());
+    let pool = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|index| format!("codegraph-rebuild-{index}"))
+            .stack_size(REBUILD_STACK_BYTES)
+            .build()
+            .context("starting the rebuild's threads")?,
+    );
+    #[cfg(test)]
+    let fail_once_begun = tests::FAIL_AFTER_REBUILD_BEGINS.with(std::cell::Cell::get);
+    let (progress, reports) = std::sync::mpsc::channel();
+    std::thread::scope(|threads| {
+        let rebuild = threads.spawn(|| {
+            let resolution = Arc::clone(&pool);
+            pool.install(move || {
+                #[cfg(test)]
+                tests::FAIL_AFTER_REBUILD_BEGINS.with(|fail| fail.set(fail_once_begun));
+                crate::migrate::migrate_project(
+                    project_root,
+                    paths,
+                    authorization,
+                    scope,
+                    started,
+                    Some(resolution),
+                    move |done, total| {
+                        // The receiver goes only once this rebuild returns.
+                        let _ = progress.send((done, total));
+                    },
+                )
+            })
+        });
+        for (done, total) in reports {
+            on_progress(done, total);
+        }
+        rebuild
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
 }
 
 /// What the next sync does with an indexed file it does not keep as it is.
@@ -624,8 +843,15 @@ pub fn sync_project_once_cancellable(
     let project_root = project_root.as_ref();
     let paths = index_paths(project_root)?;
     let scope = ProjectScope::load(project_root, &paths)?;
-    sync_project_once_with_scope(project_root, &paths, &scope, Some(cancel), |_, _| {})
-        .map(|(outcome, _)| outcome)
+    sync_project_once_with_scope(
+        project_root,
+        &paths,
+        &scope,
+        Some(cancel),
+        SyncEscalation::FileByFile,
+        |_, _| {},
+    )
+    .map(|(outcome, _)| outcome)
 }
 
 /// Like [`sync_project_once`] but invokes `on_progress(done, total)` after each
@@ -636,20 +862,23 @@ pub fn sync_project_once_with_progress(
     project_root: impl AsRef<Path>,
     on_progress: impl FnMut(usize, usize),
 ) -> Result<SyncOutcome> {
-    sync_project_once_with_progress_timed(project_root, on_progress).map(|(outcome, _)| outcome)
+    sync_project_once_with_progress_timed(project_root, SyncEscalation::FileByFile, on_progress)
+        .map(|(outcome, _)| outcome)
 }
 
-/// [`sync_project_once_with_progress`], and how long each part of the sync
-/// took (W9-00a): `None` when the index was rebuilt instead, as an outdated
-/// or interrupted one is.
+/// [`sync_project_once_with_progress`], rebuilding the index instead as
+/// `escalation` allows, and how long each part of the sync took (W9-00a):
+/// `None` when the index was rebuilt instead, as an outdated or interrupted
+/// one is.
 pub fn sync_project_once_with_progress_timed(
     project_root: impl AsRef<Path>,
+    escalation: SyncEscalation<'_>,
     on_progress: impl FnMut(usize, usize),
 ) -> Result<(SyncOutcome, Option<SyncTimings>)> {
     let project_root = project_root.as_ref();
     let paths = index_paths(project_root)?;
     let scope = ProjectScope::load(project_root, &paths)?;
-    sync_project_once_with_scope(project_root, &paths, &scope, None, on_progress)
+    sync_project_once_with_scope(project_root, &paths, &scope, None, escalation, on_progress)
 }
 
 fn sync_project_once_with_scope(
@@ -657,6 +886,7 @@ fn sync_project_once_with_scope(
     paths: &IndexPaths,
     scope: &ProjectScope,
     cancel: Option<&SyncCancellation>,
+    escalation: SyncEscalation<'_>,
     mut on_progress: impl FnMut(usize, usize),
 ) -> Result<(SyncOutcome, Option<SyncTimings>)> {
     let options = &scope.options;
@@ -688,10 +918,33 @@ fn sync_project_once_with_scope(
             // that a newly loaded include/exclude/.gitignore rule moved out of
             // scope. Both flow through sync_one's forced-absent branch.
             let on_disk = candidates.iter().cloned().collect::<HashSet<_>>();
+            let tracked = store.all_files()?;
+            // What `codegraph sync` weighs a rebuild against: the files the
+            // index holds as the sync opens it.
+            let mut gate = RebuildGate::open(escalation, tracked.len());
             let mut absent = Vec::new();
-            for tracked in store.all_files()? {
+            for tracked in &tracked {
                 if !on_disk.contains(&tracked.path) {
-                    absent.push(tracked.path);
+                    absent.push(tracked.path.clone());
+                }
+            }
+            // A sync that would extract most of the index again before its
+            // path loop rebuilds it instead, before any file's rows change.
+            if let Some(open) = &mut gate {
+                let reextract =
+                    files_to_reextract(project_root, &store, scope, &rehash, &candidates, tracked)?;
+                if let Some(rebuild) = open.weigh(reextract) {
+                    (open.announce)(&rebuild);
+                    drop(git_capture);
+                    let outcome = rebuild_instead(
+                        project_root,
+                        paths,
+                        scope,
+                        store,
+                        started,
+                        &mut on_progress,
+                    )?;
+                    return Ok((outcome, None));
                 }
             }
             // `all_files` is ordered by path, but sort explicitly so the appended
@@ -700,7 +953,7 @@ fn sync_project_once_with_scope(
             candidates.extend(absent);
             timings.scan = started.elapsed();
 
-            let mut outcome = sync_paths_with_store(
+            let mut outcome = match sync_paths_with_store(
                 &mut store,
                 project_root,
                 candidates,
@@ -709,10 +962,31 @@ fn sync_project_once_with_scope(
                 scope,
                 &include,
                 &exclude,
+                gate.as_ref(),
                 started,
-                on_progress,
+                &mut on_progress,
                 &mut timings,
-            )?;
+            )? {
+                PathsSync::Synced(outcome) => *outcome,
+                // The frameworks changed, and extracting the rest again one
+                // by one would reach the threshold: the rows the sync wrote
+                // go with the database the rebuild replaces.
+                PathsSync::Rebuild(rebuild) => {
+                    if let Some(open) = &mut gate {
+                        (open.announce)(&rebuild);
+                    }
+                    drop(git_capture);
+                    let outcome = rebuild_instead(
+                        project_root,
+                        paths,
+                        scope,
+                        store,
+                        started,
+                        &mut on_progress,
+                    )?;
+                    return Ok((outcome, None));
+                }
+            };
             outcome.set_unstorable(scan.unstorable);
             let mut tail = Lap::now();
             record_followed_links(&store, &scan.links)?;
@@ -729,6 +1003,7 @@ fn sync_project_once_with_scope(
             authorization,
             scope,
             started,
+            None,
             &mut on_progress,
         )
         .map(|outcome| (outcome, None)),
@@ -741,7 +1016,7 @@ pub enum OutdatedUpgrade {
     /// A complete index an older extraction version built, or a current one
     /// whose database is not the one its state slot published, rebuilt from
     /// source into the current namespace.
-    Upgraded(SyncOutcome),
+    Upgraded(Box<SyncOutcome>),
     /// Any other namespace, left untouched; the text says why. A current
     /// index whose state slot names no binding yet is bound on the way, as its
     /// first sync binds it.
@@ -791,9 +1066,10 @@ pub fn upgrade_outdated_index_once(project_root: impl AsRef<Path>) -> Result<Out
                 authorization,
                 &scope,
                 started,
+                None,
                 |_, _| {},
             )
-            .map(OutdatedUpgrade::Upgraded)
+            .map(|outcome| OutdatedUpgrade::Upgraded(Box::new(outcome)))
         }
         // The database is the one the `Current` namespace published, so
         // nothing is rebuilt. The open bound the slot if it named no binding.
@@ -1006,7 +1282,7 @@ fn sync_changed_paths_current_scope(
                 &scope.options,
                 &requested,
             )?;
-            let outcome = sync_paths_with_store(
+            let PathsSync::Synced(outcome) = sync_paths_with_store(
                 &mut store,
                 project_root,
                 changed,
@@ -1015,12 +1291,20 @@ fn sync_changed_paths_current_scope(
                 &scope,
                 &include,
                 &exclude,
+                None,
                 started,
                 |_, _| {},
                 &mut SyncTimings::default(),
-            )?;
+            )?
+            else {
+                // No gate, no rebuild: a scoped sync goes file by file.
+                bail!(
+                    "a scoped sync of {} asked to rebuild the index",
+                    project_root.display()
+                );
+            };
             store.finish_current_mutation()?;
-            Ok(outcome)
+            Ok(*outcome)
         }
         SyncWriter::MigrationRequired(authorization) => crate::migrate::migrate_project(
             project_root,
@@ -1028,9 +1312,18 @@ fn sync_changed_paths_current_scope(
             authorization,
             &scope,
             started,
+            None,
             |_, _| {},
         ),
     }
+}
+
+/// How [`sync_paths_with_store`] ended.
+enum PathsSync {
+    Synced(Box<SyncOutcome>),
+    /// The frameworks changed, and the files left to extract again reach the
+    /// gate's threshold: the caller rebuilds the index instead.
+    Rebuild(SyncRebuild),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1043,10 +1336,11 @@ fn sync_paths_with_store(
     scope: &ProjectScope,
     include: &[String],
     exclude: &[String],
+    gate: Option<&RebuildGate<'_>>,
     started: std::time::Instant,
     mut on_progress: impl FnMut(usize, usize),
     timings: &mut SyncTimings,
-) -> Result<SyncOutcome> {
+) -> Result<PathsSync> {
     let mut lap = Lap::now();
     let policy = WatchPolicy::with_config(
         project_root,
@@ -1406,6 +1700,21 @@ fn sync_paths_with_store(
         }
     }
     if frameworks_changed {
+        // Every file not extracted yet is extracted again below: past the
+        // threshold, `codegraph sync` rebuilds the index instead.
+        if let Some(gate) = gate {
+            let left = store
+                .all_files()?
+                .iter()
+                .filter(|file| {
+                    !reindexed.contains(&file.path)
+                        && !changed_names.removed_files.contains(&file.path)
+                })
+                .count();
+            if let Some(rebuild) = gate.weigh(left) {
+                return Ok(PathsSync::Rebuild(rebuild));
+            }
+        }
         changed_names.begin_mutation(store)?;
         synthesis_reuse.whole(store)?;
         crate::control_inputs::withdraw_frameworks_marker(store)?;
@@ -2806,7 +3115,7 @@ fn sync_paths_with_store(
     outcome.changed_paths = changed_paths;
     outcome.control_paths = Some(crate::control_inputs::recorded_paths(store)?);
     timings.finish += lap.take();
-    Ok(outcome)
+    Ok(PathsSync::Synced(Box::new(outcome)))
 }
 
 /// Each of `paths` with its file row in `store` (`None` once removed), in
@@ -5191,6 +5500,15 @@ pub(crate) mod tests {
         /// purged and one is written back.
         pub(crate) static FAIL_AFTER_DART_LIBRARY_ROW_PURGE: std::cell::Cell<bool> =
             const { std::cell::Cell::new(false) };
+        /// The fewest files a rebuild in place of `codegraph sync` takes,
+        /// instead of 200, so a test project can reach it.
+        pub(crate) static REBUILD_FLOOR: std::cell::Cell<Option<usize>> =
+            const { std::cell::Cell::new(None) };
+        /// Fail a rebuild in place of `codegraph sync` once it has published
+        /// `phase=building` and removed the database. Read on the thread the
+        /// sync runs on, and handed to the rebuild's thread.
+        pub(crate) static FAIL_AFTER_REBUILD_BEGINS: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
         /// Fail the next sync once the theme lane recorded what it found
         /// moved, before the per-path pass.
         pub(crate) static FAIL_AFTER_SHOPIFY_REFRESH: std::cell::Cell<bool> =
@@ -5804,9 +6122,292 @@ pub(crate) mod tests {
         );
     }
 
+    /// The `index`th module of a chain, each importing and calling the
+    /// next; `body` sets what its own function returns besides.
+    fn chain_module(index: usize, body: &str) -> (String, String) {
+        let next = index + 1;
+        (
+            format!("src/m{index}.ts"),
+            format!(
+                "import {{ f{next} }} from './m{next}';\nexport function f{index}() {{\n  \
+                 return f{next}() + {body};\n}}\n"
+            ),
+        )
+    }
+
+    fn write_pairs(root: &Path, files: &[(String, String)]) {
+        let borrowed = files
+            .iter()
+            .map(|(path, contents)| (path.as_str(), contents.as_str()))
+            .collect::<Vec<_>>();
+        write_files(root, &borrowed);
+    }
+
+    fn fresh_owned_edges(name: &str, files: &[(String, String)]) -> Vec<String> {
+        let borrowed = files
+            .iter()
+            .map(|(path, contents)| (path.as_str(), contents.as_str()))
+            .collect::<Vec<_>>();
+        fresh_edges(name, &borrowed)
+    }
+
+    /// A project of `count` chain modules, indexed.
+    fn chain_project(name: &str, count: usize) -> (TestDir, Vec<(String, String)>) {
+        let dir = TestDir::new(name);
+        let files = (0..count)
+            .map(|index| chain_module(index, "0"))
+            .collect::<Vec<_>>();
+        write_pairs(dir.path(), &files);
+        sync_project_once(dir.path()).unwrap();
+        (dir, files)
+    }
+
+    /// `codegraph sync`, which rebuilds the index once it would extract
+    /// [`rebuild_threshold`] files again, here with the threshold's floor at
+    /// `floor` files: the outcome, the timings, and the rebuilds announced.
+    fn cli_sync_with_floor(
+        dir: &Path,
+        floor: usize,
+    ) -> Result<(SyncOutcome, Option<SyncTimings>, Vec<SyncRebuild>)> {
+        let mut heard = Vec::new();
+        REBUILD_FLOOR.with(|cell| cell.set(Some(floor)));
+        let synced = sync_project_once_with_progress_timed(
+            dir,
+            SyncEscalation::Rebuild(&mut |rebuild| heard.push(*rebuild)),
+            |_, _| {},
+        );
+        REBUILD_FLOOR.with(|cell| cell.set(None));
+        let (outcome, timings) = synced?;
+        Ok((outcome, timings, heard))
+    }
+
+    #[test]
+    fn the_rebuild_threshold_is_half_the_index_and_never_under_200() {
+        for (indexed, threshold) in [
+            (0, 200),
+            (1, 200),
+            (400, 200),
+            (401, 201),
+            (402, 201),
+            (1146, 573),
+            (4001, 2001),
+        ] {
+            assert_eq!(rebuild_threshold(indexed), threshold, "{indexed} files");
+        }
+    }
+
+    /// `codegraph sync` rebuilds the index once the files it would extract
+    /// again reach the threshold, and not one file short of it; the rebuild
+    /// equals a fresh index and reports no part timings.
+    #[test]
+    fn codegraph_sync_rebuilds_at_the_threshold() {
+        let (dir, mut files) = chain_project("x20-threshold", 4);
+        files[0] = chain_module(0, "1");
+        write_pairs(dir.path(), &files[..1]);
+        let (outcome, timings, heard) = cli_sync_with_floor(dir.path(), 2).unwrap();
+        assert!(!outcome.rebuilt, "one file short of the threshold");
+        assert!(timings.is_some() && heard.is_empty(), "{heard:?}");
+        assert_eq!(outcome.files_reindexed, 1);
+
+        files[1] = chain_module(1, "2");
+        files[2] = chain_module(2, "3");
+        write_pairs(dir.path(), &files[1..3]);
+        let (outcome, timings, heard) = cli_sync_with_floor(dir.path(), 2).unwrap();
+        assert!(outcome.rebuilt, "two files reach the threshold of 2 for 4");
+        assert!(timings.is_none(), "a rebuild reports no part timings");
+        assert_eq!(
+            heard,
+            [SyncRebuild {
+                reextract: 2,
+                indexed: 4,
+                threshold: 2,
+            }]
+        );
+        let db = default_db_path(dir.path()).unwrap();
+        assert_eq!(
+            edge_projection(&db),
+            fresh_owned_edges("x20-threshold-fresh", &files)
+        );
+    }
+
+    /// A file the sync removes is not extracted again, so removing most of
+    /// the index rebuilds nothing.
+    #[test]
+    fn removed_files_do_not_count_toward_a_rebuild() {
+        let (dir, files) = chain_project("x20-removed", 4);
+        for (path, _) in &files[1..] {
+            fs::remove_file(dir.path().join(path)).unwrap();
+        }
+        let (outcome, timings, heard) = cli_sync_with_floor(dir.path(), 2).unwrap();
+        assert!(!outcome.rebuilt && timings.is_some(), "{heard:?}");
+        assert!(heard.is_empty(), "{heard:?}");
+        assert_eq!(outcome.files_removed, 3);
+    }
+
+    /// New Lua loaders extract every Lua file again, which counts toward
+    /// the threshold though no Lua file changed.
+    #[test]
+    fn a_lua_loader_change_counts_every_lua_file() {
+        let dir = TestDir::new("x20-lua");
+        let initial = [
+            LUA_LOADED,
+            LUA_LOADER_CALLER,
+            ("a.ts", "export const a = 1;\n"),
+        ];
+        write_files(dir.path(), &initial);
+        sync_project_once(dir.path()).unwrap();
+        write_files(dir.path(), &[LUA_LOADER_CONFIG]);
+        let (outcome, timings, heard) = cli_sync_with_floor(dir.path(), 2).unwrap();
+        assert!(outcome.rebuilt && timings.is_none(), "{heard:?}");
+        assert_eq!(
+            heard,
+            [SyncRebuild {
+                reextract: 2,
+                indexed: 3,
+                threshold: 2,
+            }]
+        );
+        let db = default_db_path(dir.path()).unwrap();
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges(
+                "x20-lua-fresh",
+                &[
+                    LUA_LOADER_CONFIG,
+                    LUA_LOADED,
+                    LUA_LOADER_CALLER,
+                    ("a.ts", "export const a = 1;\n")
+                ]
+            )
+        );
+    }
+
+    /// A new framework extracts every file again once the path loop is
+    /// done: the files it did not extract yet count, the changed one it did
+    /// does not.
+    #[test]
+    fn a_framework_change_counts_the_files_left_to_extract() {
+        let (dir, mut files) = chain_project("x20-framework", 4);
+        files[0] = chain_module(0, "1");
+        files.push((
+            "package.json".to_string(),
+            "{ \"dependencies\": { \"react\": \"^18.0.0\" } }\n".to_string(),
+        ));
+        write_pairs(dir.path(), &[files[0].clone(), files[4].clone()]);
+        let (outcome, timings, heard) = cli_sync_with_floor(dir.path(), 2).unwrap();
+        assert!(outcome.rebuilt && timings.is_none(), "{heard:?}");
+        assert_eq!(
+            heard,
+            [SyncRebuild {
+                reextract: 3,
+                indexed: 4,
+                threshold: 2,
+            }]
+        );
+        let db = default_db_path(dir.path()).unwrap();
+        assert_eq!(
+            edge_projection(&db),
+            fresh_owned_edges("x20-framework-fresh", &files)
+        );
+    }
+
+    /// With one thread to rebuild on, `codegraph sync` goes file by file.
+    #[test]
+    fn a_single_thread_never_rebuilds() {
+        let (dir, mut files) = chain_project("x20-one-thread", 4);
+        for (index, file) in files.iter_mut().enumerate() {
+            *file = chain_module(index, "1");
+        }
+        write_pairs(dir.path(), &files);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let (outcome, timings, heard) =
+            pool.install(|| cli_sync_with_floor(dir.path(), 2)).unwrap();
+        assert!(!outcome.rebuilt && timings.is_some(), "{heard:?}");
+        assert!(heard.is_empty(), "{heard:?}");
+        assert_eq!(outcome.files_reindexed, 4);
+    }
+
+    /// The syncs a daemon, a catch-up and the watcher run go file by file,
+    /// however much they extract again: the watcher hands a burst of more
+    /// than 500 paths to [`sync_project_once_cancellable`].
+    #[test]
+    fn the_watcher_and_catch_up_syncs_never_rebuild() {
+        let (dir, mut files) = chain_project("x20-watcher", 4);
+        let db = default_db_path(dir.path()).unwrap();
+        REBUILD_FLOOR.with(|cell| cell.set(Some(2)));
+        let cancel = SyncCancellation::new();
+        let syncs: [(&str, &dyn Fn() -> Result<SyncOutcome>); 3] = [
+            ("sync_project_once", &|| sync_project_once(dir.path())),
+            ("sync_project_once_cancellable", &|| {
+                sync_project_once_cancellable(dir.path(), &cancel)
+            }),
+            ("sync_changed_paths", &|| {
+                sync_changed_paths(
+                    dir.path(),
+                    &db,
+                    (0..4).map(|index| format!("src/m{index}.ts")),
+                )
+            }),
+        ];
+        for (generation, (label, sync)) in syncs.iter().enumerate() {
+            for (index, file) in files.iter_mut().enumerate() {
+                *file = chain_module(index, &format!("{generation}0"));
+            }
+            write_pairs(dir.path(), &files);
+            let outcome = sync();
+            let outcome = outcome.unwrap_or_else(|error| panic!("{label}: {error:#}"));
+            assert!(!outcome.rebuilt, "{label} rebuilt the index");
+            assert_eq!(outcome.files_reindexed, 4, "{label}");
+        }
+        REBUILD_FLOOR.with(|cell| cell.set(None));
+    }
+
+    /// A rebuild in place of `codegraph sync` that stops once it began
+    /// leaves the index building, as an interrupted `index --force` does,
+    /// and the next `codegraph sync` finishes it.
+    #[test]
+    fn a_rebuild_that_stops_once_begun_is_finished_by_the_next_sync() {
+        let (dir, mut files) = chain_project("x20-interrupted", 4);
+        files[0] = chain_module(0, "1");
+        files[1] = chain_module(1, "1");
+        write_pairs(dir.path(), &files[..2]);
+        FAIL_AFTER_REBUILD_BEGINS.with(|fail| fail.set(true));
+        let failed = cli_sync_with_floor(dir.path(), 2);
+        FAIL_AFTER_REBUILD_BEGINS.with(|fail| fail.set(false));
+        let error = failed.expect_err("the injected failure stops the rebuild");
+        assert!(
+            format!("{error:#}").contains("injected failure once the rebuild has begun"),
+            "{error:#}"
+        );
+        let paths = index_paths(dir.path()).unwrap();
+        assert!(
+            matches!(
+                Store::extraction_status(&paths),
+                ExtractionStatus::Building { .. }
+            ),
+            "{}",
+            Store::extraction_status(&paths)
+        );
+
+        let (outcome, timings, heard) = cli_sync_with_floor(dir.path(), 2).unwrap();
+        assert!(outcome.rebuilt && timings.is_none());
+        assert!(heard.is_empty(), "a building index is migrated: {heard:?}");
+        assert_eq!(Store::extraction_status(&paths), ExtractionStatus::Current);
+        let db = default_db_path(dir.path()).unwrap();
+        assert_eq!(
+            edge_projection(&db),
+            fresh_owned_edges("x20-interrupted-fresh", &files)
+        );
+    }
+
     /// The whole-project sync's stage timings.
     fn timed_sync(dir: &Path) -> (SyncOutcome, codegraph_resolve::synthesis::StageTimings) {
-        let (outcome, timings) = sync_project_once_with_progress_timed(dir, |_, _| {}).unwrap();
+        let (outcome, timings) =
+            sync_project_once_with_progress_timed(dir, SyncEscalation::FileByFile, |_, _| {})
+                .unwrap();
         let stage = timings
             .and_then(|timings| timings.stage)
             .expect("the sync runs the synthesis stage");

@@ -2941,7 +2941,7 @@ fn event_loop(ctx: EventLoopCtx) {
                         // mutations. Startup catch-up can win the writer lease and
                         // index the same file first; the watcher still handled this
                         // event and its callback must be able to report that fact.
-                        let outcome = with_trigger_paths(outcome, paths);
+                        let outcome = with_trigger_paths(*outcome, paths);
                         if let Some(callback) = &on_sync_complete {
                             callback(outcome);
                         }
@@ -3120,7 +3120,7 @@ fn handle_watch_error(
 }
 
 enum SyncAttempt {
-    Done(SyncOutcome),
+    Done(Box<SyncOutcome>),
     Degraded(String),
     Error(String),
 }
@@ -3203,7 +3203,7 @@ fn run_with_backoff(
     let mut slept = Duration::ZERO;
     loop {
         match run() {
-            Ok(outcome) => return SyncAttempt::Done(outcome),
+            Ok(outcome) => return SyncAttempt::Done(Box::new(outcome)),
             Err(err) => {
                 if !is_lock_contention(&err) {
                     return SyncAttempt::Error(format!("sync failed: {err}"));
@@ -4867,7 +4867,7 @@ mod tests {
         assert_eq!(consecutive, MAX_CONSECUTIVE_SYNC_ERRORS - 1);
 
         let outcome = SyncOutcome::default();
-        let done = SyncAttempt::Done(outcome);
+        let done = SyncAttempt::Done(Box::new(outcome));
         assert!(matches!(
             classify_persistent_failure(&done, &mut consecutive),
             PersistentFailure::Surface

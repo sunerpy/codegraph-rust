@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use codegraph_core::IndexPaths;
 use codegraph_store::{
-    IndexLease, IndexLeaseError, IndexLeaseValidationError, RebuildKind, Store, begin_full_rebuild,
+    ExtractionStatus, IndexLease, IndexLeaseError, IndexLeaseValidationError, RebuildKind, Store,
+    StoreWriteOpen, StoreWritePurpose, begin_full_rebuild, resume_full_rebuild,
 };
 
 const CHILD_ACTION: &str = "CODEGRAPH_INDEX_LEASE_CHILD_ACTION";
@@ -506,6 +507,66 @@ fn a_clone_keeps_the_single_lock_alive_until_the_final_drop() {
         "ACQUIRED",
         "the final owner must release the kernel lock"
     );
+}
+
+/// An incremental sync's writer hands its lease to a rebuild of the
+/// namespace without letting go of it: from the hand-back through the
+/// rebuild, another process takes neither lease, and once the rebuild is
+/// published it takes both.
+#[test]
+fn a_lease_handed_back_for_a_rebuild_is_never_free() {
+    let project = TempProject::new("hand-back");
+    let paths = project.paths();
+    begin_full_rebuild(
+        &paths,
+        RebuildKind::ExplicitInit,
+        deadline_after(CHILD_WAIT),
+        || false,
+    )
+    .expect("begin the fixture's first build")
+    .open_store()
+    .expect("open the fixture's writer")
+    .finish()
+    .expect("publish the fixture as Current");
+
+    let lease =
+        IndexLease::acquire_exclusive_existing(&paths, deadline_after(CHILD_WAIT), || false)
+            .expect("acquire the sync's exclusive lease");
+    let StoreWriteOpen::Current(store) =
+        Store::open_for_write(&paths, lease, StoreWritePurpose::IncrementalSync)
+            .expect("a Current namespace opens for an incremental sync")
+    else {
+        panic!("a Current namespace stays incremental");
+    };
+    let authorization = store
+        .into_rebuild_authorization()
+        .expect("the sync's writer hands its lease back");
+    for mode in ["exclusive", "shared"] {
+        assert_eq!(
+            run_probe(project.path(), mode, SHORT_DEADLINE),
+            "TIMED_OUT",
+            "a {mode} lease is taken while the handed-back lease waits for its rebuild"
+        );
+    }
+
+    let rebuild = resume_full_rebuild(&paths, authorization)
+        .expect("the handed-back lease resumes a rebuild")
+        .open_store()
+        .expect("open the rebuild writer");
+    assert_eq!(
+        run_probe(project.path(), "exclusive", SHORT_DEADLINE),
+        "TIMED_OUT",
+        "an exclusive lease is taken during the rebuild"
+    );
+    rebuild.finish().expect("publish the rebuild");
+    assert_eq!(Store::extraction_status(&paths), ExtractionStatus::Current);
+    for mode in ["exclusive", "shared"] {
+        assert_eq!(
+            run_probe(project.path(), mode, CHILD_WAIT),
+            "ACQUIRED",
+            "the published rebuild releases the lease for a {mode} holder"
+        );
+    }
 }
 
 #[test]
