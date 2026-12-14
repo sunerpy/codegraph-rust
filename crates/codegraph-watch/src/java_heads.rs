@@ -40,8 +40,7 @@ use anyhow::Result;
 use codegraph_core::source_file::{SourceText, read_stored_source};
 use codegraph_core::types::{Language, Node, NodeKind};
 use codegraph_resolve::java_scope::{
-    HEAD_ROW_KEY_PREFIX, HeadEntry, HeadRow, HeadScope, JavaNamesakes, declared_package,
-    head_row_key,
+    HEAD_ROW_KEY_PREFIX, HeadEntry, HeadRow, JavaNamesakes, declared_package, head_row_key,
 };
 use codegraph_store::Store;
 
@@ -452,49 +451,83 @@ fn unchanged_read_package(
     })
 }
 
-/// The distinct scopes of the files whose heads write a name a sync's type
-/// changes seed, each with its keys ([`HeadScope::keys`]).
-#[derive(Default)]
-struct WriterScopes<'r> {
-    index: HashMap<&'r HeadScope, usize>,
-    keys: Vec<HashSet<String>>,
-}
-
-impl<'r> WriterScopes<'r> {
-    /// `scope`'s index among the distinct scopes, its keys built the first
-    /// time it is seen: one pass over its package and imports to tell it
-    /// apart, and one to build them.
-    fn index_of(&mut self, scope: &'r HeadScope) -> usize {
-        #[cfg(test)]
-        crate::sync::tests::note_java_writer_scope(scope);
-        match self.index.entry(scope) {
-            std::collections::hash_map::Entry::Occupied(found) => *found.get(),
-            std::collections::hash_map::Entry::Vacant(slot) => {
-                #[cfg(test)]
-                crate::sync::tests::note_java_writer_scope(scope);
-                self.keys.push(scope.keys());
-                #[cfg(test)]
-                crate::sync::tests::note_java_writer_keys_built();
-                *slot.insert(self.keys.len() - 1)
-            }
+/// The names of `names` each head of `row` writes to the ancestor walk,
+/// each with the names of the entries writing it.
+fn written<'r>(row: &'r HeadRow, names: &BTreeSet<String>) -> BTreeMap<&'r str, BTreeSet<&'r str>> {
+    let mut written: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for entry in &row.entries {
+        for name in entry
+            .ancestors
+            .iter()
+            .filter(|written| names.contains(*written))
+        {
+            written
+                .entry(name.as_str())
+                .or_default()
+                .insert(entry.name.as_str());
         }
     }
+    written
+}
+
+/// `name`'s Java types before and after the changes ([`JavaNamesakes`]),
+/// each by qualified name and read package: its unchanged files' and each
+/// changed file's on that side.
+fn namesakes_of(
+    store: &Store,
+    changes: &JavaChanges,
+    rows: &BTreeMap<String, HeadRow>,
+    name: &str,
+    declared: &mut HashMap<String, HashSet<String>>,
+) -> Result<(JavaNamesakes, JavaNamesakes)> {
+    let mut unchanged_types = Vec::new();
+    for node in store.nodes_by_name(name)? {
+        if is_java_type(&node) && !changes.changes.contains_key(&node.file_path) {
+            let package = unchanged_read_package(store, rows, &node, declared)?;
+            unchanged_types.push((node.qualified_name, package));
+        }
+    }
+    let side = |old: bool| -> Vec<(&str, &str)> {
+        let changed_types = changes.changes.values().flat_map(|change| {
+            let (types, package) = if old {
+                (&change.old_types, &change.old_package)
+            } else {
+                (&change.new_types, &change.new_package)
+            };
+            types
+                .iter()
+                .filter(|(simple, _)| simple == name)
+                .map(move |(_, qualified)| (qualified.as_str(), package.as_str()))
+        });
+        unchanged_types
+            .iter()
+            .map(|(qualified, package)| (qualified.as_str(), package.as_str()))
+            .chain(changed_types)
+            .collect()
+    };
+    Ok((
+        JavaNamesakes::new(side(true)),
+        JavaNamesakes::new(side(false)),
+    ))
 }
 
 /// The names of the heads whose meaning of one of `names` its types'
 /// changes ([`type_seeds`]) move. Each name's types before and after the
-/// changes, each by qualified name and read package ([`JavaNamesakes`]),
-/// are its unchanged files' and each changed file's on that side; a head
-/// writing the name moved when the types it means, in its file's scope,
-/// that write a name differ. A type whose head writes nothing adds no name
-/// to a walk, so gson's `TypeToken` renamed moves nothing. An anonymous
-/// class instantiating a name starts its walk from all the name's types,
-/// so it moves only when one whose head writes a name comes, goes or takes
-/// another qualified name, which moves that type's row, and the row's lane
-/// sends the anonymous class whole. Each writer file's scope is read once
-/// to tell it apart and each distinct one's keys are built once, so a name
-/// costs, for each scope writing it, two meanings looked up from the fewer
-/// of the scope's keys and the name's part keys.
+/// changes ([`namesakes_of`]) are compared; a head writing the name moved
+/// when the types it means, in its file's scope, that write a name differ.
+/// A type whose head writes nothing adds no name to a walk, so gson's
+/// `TypeToken` renamed moves nothing. An anonymous class instantiating a
+/// name starts its walk from all the name's types, so it moves only when
+/// one whose head writes a name comes, goes or takes another qualified
+/// name, which moves that type's row, and the row's lane sends the
+/// anonymous class whole. The files whose heads write one of the names are
+/// read one at a time: a file's scope keys are built once, every name its
+/// heads write is looked up in them, and they are dropped before the next
+/// file's, so the lane holds one scope's keys however many files write the
+/// names. A name's types are read when the first file writing it is, and
+/// dropped after the last; a name no head writes is not read. So a name
+/// costs, for each file writing it, two meanings looked up from the fewer
+/// of the file's scope keys and the name's part keys.
 fn moved_writers(
     store: &Store,
     changes: &JavaChanges,
@@ -523,83 +556,67 @@ fn moved_writers(
                 .filter_map(|change| change.new_row.as_ref()),
         ),
     );
-    // Each name a head writes to the ancestor walk, with the scopes (by
-    // index) of the files writing it and the names of the entries there.
-    // A file's scope is told apart once however many of the names its
-    // heads write.
-    let mut scopes = WriterScopes::default();
-    let mut writers: HashMap<&str, BTreeMap<usize, BTreeSet<&str>>> = HashMap::new();
-    for row in unchanged_rows().chain(
-        changes
-            .changes
-            .values()
-            .filter_map(|change| change.new_row.as_ref()),
-    ) {
-        let mut row_scope = None;
-        for entry in &row.entries {
-            for written in entry
-                .ancestors
-                .iter()
-                .filter(|written| names.contains(*written))
-            {
-                let scope = *row_scope.get_or_insert_with(|| scopes.index_of(&row.scope));
-                writers
-                    .entry(written.as_str())
-                    .or_default()
-                    .entry(scope)
-                    .or_default()
-                    .insert(entry.name.as_str());
-            }
+    // The rows the heads writing a name sit in after the changes: the
+    // unchanged files' and the changed files' new ones, in one order for
+    // both passes.
+    let writer_rows = || {
+        unchanged_rows().chain(
+            changes
+                .changes
+                .values()
+                .filter_map(|change| change.new_row.as_ref()),
+        )
+    };
+    // How many files write each name, so its types are dropped once the
+    // last one is read.
+    let mut files_left: HashMap<&str, usize> = HashMap::new();
+    for row in writer_rows() {
+        for name in written(row, names).into_keys() {
+            *files_left.entry(name).or_default() += 1;
         }
     }
+    let writing = |meant: BTreeSet<&str>, headed: &HashSet<&str>| -> BTreeSet<String> {
+        meant
+            .into_iter()
+            .filter(|qualified| headed.contains(qualified))
+            .map(str::to_string)
+            .collect()
+    };
     let mut moved = BTreeSet::new();
     let mut declared = HashMap::new();
-    for name in names {
-        let mut unchanged_types = Vec::new();
-        for node in store.nodes_by_name(name)? {
-            if is_java_type(&node) && !changed(&node.file_path) {
-                let package = unchanged_read_package(store, rows, &node, &mut declared)?;
-                unchanged_types.push((node.qualified_name, package));
-            }
+    let mut namesakes: HashMap<&str, (JavaNamesakes, JavaNamesakes)> = HashMap::new();
+    for row in writer_rows() {
+        let written = written(row, names);
+        if written.is_empty() {
+            continue;
         }
-        let side = |old: bool| -> Vec<(&str, &str)> {
-            let changed_types = changes.changes.values().flat_map(|change| {
-                let (types, package) = if old {
-                    (&change.old_types, &change.old_package)
-                } else {
-                    (&change.new_types, &change.new_package)
-                };
-                types
-                    .iter()
-                    .filter(|(simple, _)| simple == name)
-                    .map(move |(_, qualified)| (qualified.as_str(), package.as_str()))
-            });
-            unchanged_types
-                .iter()
-                .map(|(qualified, package)| (qualified.as_str(), package.as_str()))
-                .chain(changed_types)
-                .collect()
-        };
-        let before = JavaNamesakes::new(side(true));
-        let after = JavaNamesakes::new(side(false));
-        let writing = |meant: BTreeSet<&str>, headed: &HashSet<&str>| -> BTreeSet<String> {
-            meant
-                .into_iter()
-                .filter(|qualified| headed.contains(qualified))
-                .map(str::to_string)
-                .collect()
-        };
-        for (scope, entries) in writers.get(name.as_str()).into_iter().flatten() {
-            let keys = &scopes.keys[*scope];
-            if writing(before.meaning(keys), &headed_before)
-                != writing(after.meaning(keys), &headed_after)
+        #[cfg(test)]
+        crate::sync::tests::note_java_writer_scope(&row.scope);
+        let keys = row.scope.keys();
+        #[cfg(test)]
+        crate::sync::tests::note_java_writer_keys_built();
+        for (name, entries) in written {
+            if !namesakes.contains_key(name) {
+                let sides = namesakes_of(store, changes, rows, name, &mut declared)?;
+                namesakes.insert(name, sides);
+            }
+            let (before, after) = &namesakes[name];
+            if writing(before.meaning(&keys), &headed_before)
+                != writing(after.meaning(&keys), &headed_after)
             {
-                moved.extend(entries.iter().map(|entry| (*entry).to_string()));
+                moved.extend(entries.into_iter().map(str::to_string));
+            }
+            if let Some(left) = files_left.get_mut(name) {
+                *left -= 1;
+                if *left == 0 {
+                    namesakes.remove(name);
+                }
             }
         }
+        drop(keys);
+        #[cfg(test)]
+        crate::sync::tests::note_java_writer_keys_dropped(1);
     }
-    #[cfg(test)]
-    crate::sync::tests::note_java_writer_keys_dropped(scopes.keys.len());
     Ok(moved)
 }
 

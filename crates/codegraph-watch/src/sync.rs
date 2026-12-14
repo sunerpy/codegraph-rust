@@ -8218,13 +8218,13 @@ pub(crate) mod tests {
     /// the Java head lane asks, for each name, what its writers' scopes
     /// mean by it. It reads each writer file's package and imports a fixed
     /// number of times however many of the names its heads write: here
-    /// once to tell its scope apart and once for that scope's keys.
+    /// once, for that file's scope keys.
     #[test]
     fn a_java_namesake_change_reads_each_writer_scope_a_fixed_number_of_times() {
         const IMPORTS: usize = 2_000;
         const NAMES: usize = 300;
         const WRITERS: usize = 2;
-        const READS_PER_SCOPE: usize = 2;
+        const READS_PER_SCOPE: usize = 1;
         let declaring = |package: &str| {
             let mut text = format!("package {package};\n\n");
             for j in 0..NAMES {
