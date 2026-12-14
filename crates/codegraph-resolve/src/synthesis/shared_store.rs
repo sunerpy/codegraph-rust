@@ -217,7 +217,6 @@ mod tests {
             context.project_root()
         );
         drop(context);
-        drop(shared);
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -249,7 +248,6 @@ mod tests {
         let other = SharedStoreContext::new(lock, dir.to_string_lossy().into_owned(), 4096);
         assert!(other.call(|context| context.is_indexed_file("src/a.ts")));
         drop((context, other));
-        drop(shared);
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }
