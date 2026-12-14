@@ -379,13 +379,19 @@ reads from the lines of its head and the names its ancestor walk reads, by the
 same readers, and the file's package and imports, which tell the ancestor walk
 which types a name its heads write can mean. `java_type_heads:<path>` holds the
 JSON `{"entries": [{"name", "qualified_name", "supertypes", "ancestors"}],
-"scope": {"package", "single", "demand"}}`, the entries in the order of the
-declarations in the file (the walk reads same-named declarations in that order,
-across files by path), `single` and `demand` the single-type and on-demand
-imports, sorted; a declaration whose head names nothing has no entry, and a
-file with no entry has no row. A full index and a migration write them with the
-namespace rows; a sync writes the rows it changed last, with the other rows.
-`java_type_heads_version` (2) records that no sync left a Java reference
+"scope": {"package", "single", "demand"}, "read_package"}`, the entries in the
+order of the declarations in the file (the walk reads same-named declarations
+in that order, across files by path), `single` and `demand` the single-type and
+on-demand imports, sorted; `read_package`, present only for a file declaring a
+Java type whose package as resolution reads it (the first line outside comments
+that reads `package` and an ASCII dotted name, a text block's line included) is
+not the one its package declaration gives the types' qualified names, is that
+package, by which the ancestor walk parts
+the file's types among their namesakes; a declaration whose head names nothing
+has no entry, and a file with no entry and no `read_package` has no row. A full
+index and a migration write them with the namespace rows; a sync writes the rows
+it changed last, with the other rows.
+`java_type_heads_version` (3) records that no sync left a Java reference
 unrefreshed whose resolution reads another file's heads or the project's
 packages, and that the head rows are current; it is written, withdrawn and
 checked as `cpp_type_surface_version` is, and a sync that finds it missing or at

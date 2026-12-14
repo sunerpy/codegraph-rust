@@ -13,7 +13,9 @@
 //! anonymous class instantiating one, re-resolve whole. A written name means
 //! the types of the name a head's file has in reach, so a type that came or
 //! went seeds its name too, when some head writes it, though its own head
-//! names nothing and no row records it.
+//! names nothing and no row records it; and so does one whose file is now
+//! read in another package, which its row records where the package
+//! resolution reads is not the one the type's qualified name carries.
 //!
 //! An import from outside the project owns its name, and "outside" is read
 //! from the packages the project's Java, Kotlin and Scala files declare. A
@@ -30,13 +32,15 @@ use std::path::Path;
 use anyhow::Result;
 use codegraph_core::source_file::{SourceText, read_stored_source};
 use codegraph_core::types::{Language, Node, NodeKind};
-use codegraph_resolve::java_scope::{HEAD_ROW_KEY_PREFIX, HeadEntry, HeadRow, head_row_key};
+use codegraph_resolve::java_scope::{
+    HEAD_ROW_KEY_PREFIX, HeadEntry, HeadRow, declared_package, head_row_key,
+};
 use codegraph_store::Store;
 
 /// Metadata key present when no sync left a Java dependent unrefreshed.
 pub const VERSION_KEY: &str = "java_type_heads_version";
 /// Value of [`VERSION_KEY`].
-pub const VERSION: &str = "2";
+pub const VERSION: &str = "3";
 
 /// `source`'s head row, `None` when it records nothing: a file that is no
 /// Java file, holds no type whose head names anything, or is not text.
@@ -120,6 +124,16 @@ fn packages_of(nodes: &[Node]) -> BTreeSet<String> {
         .collect()
 }
 
+/// The package resolution reads a file of `nodes` in, whose row is `row`:
+/// what the row records ([`HeadRow::read_package`]), else the package its
+/// package declaration gives its types' qualified names. A file declaring
+/// more than one package always has it recorded.
+fn read_package(row: Option<&HeadRow>, nodes: &[Node]) -> String {
+    row.and_then(|row| row.read_package.clone())
+        .or_else(|| declared_package(nodes).map(str::to_string))
+        .unwrap_or_default()
+}
+
 fn read_row(store: &Store, path: &str) -> Result<Option<HeadRow>> {
     Ok(store
         .get_project_metadata(&head_row_key(path))?
@@ -139,6 +153,10 @@ struct Change {
     old_types: Vec<(String, String)>,
     /// Its Java types after the change.
     new_types: Vec<(String, String)>,
+    /// The package resolution read it in before the change ([`read_package`]).
+    old_package: String,
+    /// The package resolution reads it in after the change.
+    new_package: String,
 }
 
 /// What a sync's changed files held for the Java lanes.
@@ -160,13 +178,14 @@ impl JavaChanges {
         let old_row = read_row(store, path)?;
         let old_packages = packages_of(old_nodes);
         let old_types = types_of(old_nodes);
-        let (new_row, new_packages, new_types) = match new {
-            Some((language, source, nodes)) => (
-                row_of(language, source, nodes),
-                packages_of(nodes),
-                types_of(nodes),
-            ),
-            None => (None, BTreeSet::new(), Vec::new()),
+        let old_package = read_package(old_row.as_ref(), old_nodes);
+        let (new_row, new_packages, new_types, new_package) = match new {
+            Some((language, source, nodes)) => {
+                let row = row_of(language, source, nodes);
+                let package = read_package(row.as_ref(), nodes);
+                (row, packages_of(nodes), types_of(nodes), package)
+            }
+            None => (None, BTreeSet::new(), Vec::new(), String::new()),
         };
         if old_row.is_none()
             && new_row.is_none()
@@ -186,11 +205,13 @@ impl JavaChanges {
                 old_row,
                 old_packages,
                 old_types,
+                old_package,
                 ..Change::default()
             });
         change.new_row = new_row;
         change.new_packages = new_packages;
         change.new_types = new_types;
+        change.new_package = new_package;
         Ok(())
     }
 }
@@ -274,18 +295,25 @@ fn seeds(changes: &JavaChanges) -> BTreeSet<String> {
 }
 
 /// The simple names whose Java types the sync's changed files hold
-/// differently, all of them taken together: a type came or went, or took
-/// another qualified name. A type moving to another changed file keeps
-/// what its name means.
+/// differently, all of them taken together: a type came or went, took
+/// another qualified name, or is read in another package (the namesakes of
+/// a name are parted by package as resolution reads it). A type moving to
+/// another changed file read in the same package keeps what its name means.
 fn type_seeds(changes: &JavaChanges) -> BTreeSet<String> {
-    let mut before: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    let mut after: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut before: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
+    let mut after: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
     for change in changes.changes.values() {
         for (name, qualified) in &change.old_types {
-            before.entry(name).or_default().push(qualified);
+            before
+                .entry(name)
+                .or_default()
+                .push((qualified, &change.old_package));
         }
         for (name, qualified) in &change.new_types {
-            after.entry(name).or_default().push(qualified);
+            after
+                .entry(name)
+                .or_default()
+                .push((qualified, &change.new_package));
         }
     }
     for types in before.values_mut().chain(after.values_mut()) {
@@ -588,6 +616,7 @@ mod tests {
                 single: imports.iter().map(|s| s.to_string()).collect(),
                 demand: Vec::new(),
             },
+            read_package: None,
         };
         let mut changes = JavaChanges::default();
         changes.changes.insert(
@@ -668,13 +697,125 @@ mod tests {
         assert!(type_seeds(&moved).is_empty());
     }
 
+    /// A changed file's path, its types (by simple and qualified name) and
+    /// the package it is read in, before and after.
+    type Read<'s> = (
+        &'s str,
+        (&'s [(&'s str, &'s str)], &'s str),
+        (&'s [(&'s str, &'s str)], &'s str),
+    );
+
+    fn read(files: &[Read<'_>]) -> JavaChanges {
+        let types = |list: &[(&str, &str)]| -> Vec<(String, String)> {
+            list.iter()
+                .map(|(name, qualified)| (name.to_string(), qualified.to_string()))
+                .collect()
+        };
+        let mut changes = JavaChanges::default();
+        for (path, (old, old_package), (new, new_package)) in files {
+            changes.changes.insert(
+                path.to_string(),
+                Change {
+                    old_types: types(old),
+                    new_types: types(new),
+                    old_package: old_package.to_string(),
+                    new_package: new_package.to_string(),
+                    ..Change::default()
+                },
+            );
+        }
+        changes
+    }
+
+    #[test]
+    fn a_type_read_in_another_package_seeds_its_name() {
+        let edited = read(&[(
+            "src/n/Top.java",
+            (&[("Top", "Top")], "zz"),
+            (&[("Top", "Top")], ""),
+        )]);
+        assert_eq!(type_seeds(&edited), BTreeSet::from(["Top".to_string()]));
+        let moved = read(&[
+            ("src/n/Top.java", (&[("Top", "Top")], "zz"), (&[], "")),
+            ("src/m/Top.java", (&[], ""), (&[("Top", "Top")], "")),
+        ]);
+        assert_eq!(type_seeds(&moved), BTreeSet::from(["Top".to_string()]));
+        let same = read(&[
+            ("src/n/Top.java", (&[("Top", "Top")], "zz"), (&[], "")),
+            ("src/m/Top.java", (&[], ""), (&[("Top", "Top")], "zz")),
+        ]);
+        assert!(type_seeds(&same).is_empty());
+    }
+
+    #[test]
+    fn the_read_package_is_recorded_only_where_the_declaration_gives_another() {
+        let node = |kind: NodeKind, name: &str, qualified: &str| Node {
+            id: format!("{}:{qualified}", kind.as_str()),
+            kind,
+            name: name.to_string(),
+            qualified_name: qualified.to_string(),
+            file_path: "src/n/Top.java".to_string(),
+            language: Language::Java,
+            start_line: 1,
+            end_line: 1,
+            start_column: 0,
+            end_column: 0,
+            docstring: None,
+            signature: None,
+            visibility: None,
+            is_exported: false,
+            is_async: false,
+            is_static: false,
+            is_abstract: false,
+            decorators: Vec::new(),
+            type_parameters: Vec::new(),
+            return_type: None,
+            updated_at: 0,
+        };
+        let top = node(NodeKind::Class, "Top", "Top");
+        let block =
+            "public class Top {\n    String s = \"\"\"\n        package zz;\n        \"\"\";\n}\n";
+        let row = HeadRow::of(block, std::slice::from_ref(&top));
+        assert_eq!(row.read_package.as_deref(), Some("zz"));
+        assert!(!row.is_empty());
+        assert_eq!(read_package(Some(&row), std::slice::from_ref(&top)), "zz");
+        let plain = HeadRow::of("public class Top {\n}\n", std::slice::from_ref(&top));
+        assert!(plain.is_empty());
+        assert_eq!(read_package(None, std::slice::from_ref(&top)), "");
+        let packaged = [
+            node(NodeKind::Namespace, "a.b", "a.b"),
+            node(NodeKind::Class, "Top", "a.b::Top"),
+        ];
+        let declared = HeadRow::of("package a.b;\n\npublic class Top {\n}\n", &packaged);
+        assert!(declared.is_empty());
+        assert_eq!(read_package(None, &packaged), "a.b");
+        let spaced = [
+            node(NodeKind::Namespace, "a . b", "a . b"),
+            node(NodeKind::Class, "Top", "a . b::Top"),
+        ];
+        let unread = HeadRow::of("package a . b;\n\npublic class Top {\n}\n", &spaced);
+        assert_eq!(unread.read_package.as_deref(), Some(""));
+        assert_eq!(read_package(Some(&unread), &spaced), "");
+        let none = HeadRow::of(block, &[]);
+        assert!(
+            none.is_empty(),
+            "a file declaring no Java type records nothing"
+        );
+    }
+
     #[test]
     fn rows_round_trip() {
         let row = HeadRow {
             entries: vec![entry("Base", &["Root"]), entry("Child", &["Base"])],
             ..HeadRow::default()
         };
-        assert_eq!(HeadRow::decode(&row.encode()), Some(row));
+        assert_eq!(HeadRow::decode(&row.encode()), Some(row.clone()));
+        assert!(!row.encode().contains("read_package"));
+        let read = HeadRow {
+            read_package: Some("zz".to_string()),
+            ..row
+        };
+        assert_eq!(HeadRow::decode(&read.encode()), Some(read));
         assert_eq!(HeadRow::decode("not json"), None);
     }
 }

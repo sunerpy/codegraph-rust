@@ -303,6 +303,31 @@ pub struct HeadRow {
     /// its heads write can mean (upstream #3188 `javaSupertypeDecls`).
     #[serde(default)]
     pub scope: HeadScope,
+    /// The package resolution reads the file in ([`JavaFileScope`]), kept
+    /// when the file declares a Java type and that package is not the one
+    /// its package declaration gives the types' qualified names
+    /// ([`declared_package`]): a text block line `package zz;` in a file of
+    /// no package, or a package line resolution does not read (written with
+    /// spaces, or with letters other than ASCII). The ancestor walks part
+    /// the file's types among their namesakes by it ([`JavaAncestors`]),
+    /// whether their heads name anything or not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_package: Option<String>,
+}
+
+/// The package `nodes`' package declaration gives the qualified names of
+/// the Java types they declare: their one Java namespace's, empty without
+/// one, and `None` for more than one.
+pub fn declared_package(nodes: &[Node]) -> Option<&str> {
+    let mut namespaces = nodes
+        .iter()
+        .filter(|node| node.language == Language::Java && node.kind == NodeKind::Namespace)
+        .map(|node| node.qualified_name.as_str());
+    match (namespaces.next(), namespaces.next()) {
+        (None, _) => Some(""),
+        (Some(package), None) => Some(package),
+        (Some(_), Some(_)) => None,
+    }
 }
 
 /// A Java file's package and imports, sorted, as [`JavaFileScope`] reads
@@ -359,12 +384,29 @@ impl HeadRow {
         } else {
             HeadScope::of(&facts.java_file_scope())
         };
-        Self { entries, scope }
+        // A package line is read only where `package` is written.
+        let declares_type = nodes
+            .iter()
+            .any(|node| node.language == Language::Java && is_java_type_kind(node.kind));
+        let read_package = declares_type
+            .then(|| {
+                if source.contains("package") {
+                    facts.java_file_scope().package.clone()
+                } else {
+                    String::new()
+                }
+            })
+            .filter(|read| declared_package(nodes) != Some(read.as_str()));
+        Self {
+            entries,
+            scope,
+            read_package,
+        }
     }
 
-    /// No entry: no row records it.
+    /// No entry and no read package: no row records it.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.is_empty() && self.read_package.is_none()
     }
 
     pub fn encode(&self) -> String {

@@ -1082,9 +1082,13 @@ head names other types, by the two readers resolution uses and in file order,
 came, went or now names others, or the file's package or imports changed, which
 decide the types each name its heads write can mean, touching every name the
 file's heads carry; the rows are kept per file in `project_metadata`), or whose
-named Java types changed (a type came, went or took another qualified name
-under a simple name some head writes, which moves the types that name means
-while no row does; a type moving between changed files moves nothing), sends
+named Java types changed (a type came, went, took another qualified name or is
+now read in another package under a simple name some head writes, which moves
+the types that name means while no row's entries do; the row records the
+package a file is read in where resolution reads another than the one its
+package declaration gives the qualified names, a text block's `package zz;`
+line in a file of no package or a package line it does not read; a type moving
+to another changed file read in the same package moves nothing), sends
 every unchanged file declaring a Java type of a touched name, or an anonymous class instantiating one, down the whole-file lane,
 the names closed over every head that names one, since a bare call's scope walk
 and a type name's ancestor walk read those heads by name across the project; a
