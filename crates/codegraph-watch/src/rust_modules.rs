@@ -239,8 +239,11 @@ use codegraph_store::queries::{FileReferenceSite, ReferenceSite};
 /// Metadata key present when no sync left a Rust module dependent
 /// unrefreshed.
 pub const VERSION_KEY: &str = "rust_modules_version";
-/// Value of [`VERSION_KEY`].
-pub const VERSION: &str = "1";
+/// Value of [`VERSION_KEY`]. 2: a row records the block of each `mod` line of
+/// a name an inline module declares by one (`nested_mods`) and keys the
+/// second and later inline modules of one name in one module apart
+/// (`name#2`), so the rows an earlier format wrote are rebuilt.
+pub const VERSION: &str = "2";
 
 /// How deep the walk through globs' modules goes, as the resolver's does.
 const MAX_GLOB_DEPTH: usize = 8;
