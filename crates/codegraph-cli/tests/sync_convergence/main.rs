@@ -4438,6 +4438,132 @@ fn rust_module_rows_of_an_earlier_format_are_rebuilt_as_a_mod_line_leaves_an_inl
     }
 }
 
+/// An index whose Rust module rows the second row format wrote (no order
+/// of a module's `use`s of one name, marker version 2) has them rebuilt
+/// before its next sync reads them: the test fakes that index (the row of
+/// `src/o.rs` with each `use`'s local written without its `#n`, the marker
+/// set back), swaps the two `use`s of `x` in `src/o.rs`, so that
+/// `crate::o::x::v()` walks into `src/b/x.rs`, which holds `v`, and both
+/// drivers must draw the call a fresh index draws and match it, rows and
+/// marker included.
+#[test]
+fn rust_module_rows_that_keep_no_order_of_uses_are_rebuilt_as_two_uses_of_one_name_swap() {
+    const BEFORE: &str =
+        "#[cfg(unix)]\npub use crate::a::x;\n#[cfg(not(unix))]\npub use crate::b::x;\n";
+    const AFTER: &str =
+        "#[cfg(unix)]\npub use crate::b::x;\n#[cfg(not(unix))]\npub use crate::a::x;\n";
+    let tree = [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        ("src/a.rs", "pub mod x;\n"),
+        ("src/a/x.rs", "pub fn w() {}\n"),
+        ("src/b.rs", "pub mod x;\n"),
+        ("src/b/x.rs", "pub fn v() {}\n"),
+        (
+            "src/lib.rs",
+            "pub mod a;\npub mod b;\npub mod o;\npub mod p;\n",
+        ),
+        ("src/o.rs", BEFORE),
+        ("src/p.rs", "pub fn go_p() {\n    crate::o::x::v();\n}\n"),
+    ];
+    let call = |graph: &Graph| {
+        !graph
+            .edges_matching("function go_p", "calls", "function v @src/b/x.rs")
+            .is_empty()
+    };
+    let index_old = |label: &str| {
+        let mut project = tree
+            .iter()
+            .fold(Project::named(label), |project, (path, contents)| {
+                project.file(path, contents)
+            })
+            .index();
+        assert!(!call(project.graph()), "{}", project.graph().report());
+        let conn = rusqlite::Connection::open(project.db()).unwrap();
+        let key = "rust_module:src/o.rs";
+        let value: String = conn
+            .query_row(
+                "SELECT value FROM project_metadata WHERE key = ?1",
+                [key],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let mut row: serde_json::Value = serde_json::from_str(&value).unwrap();
+        let uses: Vec<serde_json::Value> = row["uses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| {
+                let entry = entry.as_str().unwrap();
+                let (head, local) = entry.rsplit_once('|').unwrap();
+                let local = local.split_once('#').map_or(local, |(name, _)| name);
+                serde_json::json!(format!("{head}|{local}"))
+            })
+            .collect();
+        assert_eq!(
+            uses,
+            [
+                serde_json::json!("1||crate::a::x|x"),
+                serde_json::json!("1||crate::b::x|x")
+            ],
+            "{value}"
+        );
+        row["uses"] = serde_json::Value::Array(uses);
+        let updated = conn
+            .execute(
+                "UPDATE project_metadata SET value = ?1 WHERE key = ?2",
+                [row.to_string().as_str(), key],
+            )
+            .unwrap();
+        assert_eq!(updated, 1);
+        let updated = conn
+            .execute(
+                "UPDATE project_metadata SET value = '2' WHERE key = 'rust_modules_version'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(updated, 1);
+        conn.close().unwrap();
+        project.reload();
+        project
+    };
+
+    let mut cli = index_old("cli");
+    cli.write("src/o.rs", AFTER);
+    cli.sync();
+    let mut watch = index_old("watch");
+    watch.write("src/o.rs", AFTER);
+    watcher_sync(&watch, &["src/o.rs"]);
+    watch.reload();
+
+    let fresh = tree
+        .iter()
+        .map(|&(path, contents)| (path, if path == "src/o.rs" { AFTER } else { contents }))
+        .fold(Project::named("fresh"), |project, (path, contents)| {
+            project.file(path, contents)
+        })
+        .index();
+    assert!(call(fresh.graph()), "{}", fresh.graph().report());
+    let expected = canonicalize_db(&fresh.db()).expect("canonicalize the fresh index");
+    let fresh_rows = comparable_rows(&fresh.db(), "rust_module");
+    for (driver, project) in [("cli", &cli), ("watch", &watch)] {
+        let actual = canonicalize_db(&project.db()).expect("canonicalize the synced index");
+        if let Err(diff) = diff_canonical(&expected, &actual, None) {
+            panic!(
+                "[{driver}] the synced index differs from a fresh one\n{}{diff}",
+                readable_difference(fresh.graph(), project.graph()),
+            );
+        }
+        assert_eq!(
+            comparable_rows(&project.db(), "rust_module"),
+            fresh_rows,
+            "[{driver}] the Rust module rows and marker"
+        );
+    }
+}
+
 #[test]
 fn sync_matrix_covers_every_extracted_language() {
     let mut running = BTreeMap::<&str, Vec<&str>>::new();
