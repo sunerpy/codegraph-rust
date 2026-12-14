@@ -20,7 +20,9 @@
 //! - time: at most the sum, over the sites, of the ancestors each site's walk
 //!   reaches times the direct supertypes of each, plus reading each written
 //!   name's types, each file's imports and each (file, written name) meaning
-//!   once;
+//!   once, a meaning choosing its parts by looking up the fewer of its file's
+//!   keys (its package and imports) and its name's part keys in the other
+//!   (at most four for each type of the name);
 //! - memory: the types and their heads' (file, written name) meanings, the
 //!   types listed in the parts read (each type is in at most five parts of its
 //!   own name: all of them, its package's, its own and its top-level owner's
@@ -932,7 +934,7 @@ pub(crate) struct AncestorIndex {
     /// Each type's meanings, by index into `meanings`, each once.
     heads: Vec<Box<[u32]>>,
     meanings: Vec<Meaning>,
-    scopes: Vec<OnceLock<Box<[String]>>>,
+    scopes: Vec<OnceLock<HashSet<String>>>,
     namesakes: Vec<OnceLock<NameParts>>,
     /// The keys looked up to choose the meanings' parts
     /// ([`Self::meaning_parts`]).
@@ -1024,7 +1026,9 @@ impl AncestorIndex {
     }
 
     /// The parts of its name the meaning `at` means: those its scope sees,
-    /// or all its name's types.
+    /// or all its name's types. The fewer of the scope's keys and the name's
+    /// part keys are looked up in the other, so a file of many imports
+    /// writing many names pays for neither product.
     fn meaning_parts(&self, at: u32, source: &impl AncestorSource) -> (&NameParts, &[u32]) {
         let meaning = &self.meanings[at as usize];
         let namesakes = self.namesakes(meaning.name, source);
@@ -1035,15 +1039,26 @@ impl AncestorIndex {
             let seen = self.scopes[meaning.scope as usize].get_or_init(|| {
                 source
                     .read_scope(&self.scope_text[meaning.scope as usize])
-                    .into_boxed_slice()
+                    .into_iter()
+                    .collect()
             });
-            let mut parts: Vec<u32> = seen
-                .iter()
-                .filter_map(|key| {
-                    self.count_key_lookup();
-                    namesakes.keys.get(key).copied()
-                })
-                .collect();
+            let mut parts: Vec<u32> = if seen.len() <= namesakes.keys.len() {
+                seen.iter()
+                    .filter_map(|key| {
+                        self.count_key_lookup();
+                        namesakes.keys.get(key).copied()
+                    })
+                    .collect()
+            } else {
+                namesakes
+                    .keys
+                    .iter()
+                    .filter_map(|(key, &part)| {
+                        self.count_key_lookup();
+                        seen.contains(key).then_some(part)
+                    })
+                    .collect()
+            };
             if parts.is_empty() {
                 parts.push(0);
             }
@@ -20837,6 +20852,71 @@ mod ancestor_bound_tests {
             lookups <= bound,
             "choosing the parts of {WRITTEN} meanings looked up {lookups} keys, over {bound} for {NAME_KEYS} name keys and {} file keys each",
             IMPORTS + 1
+        );
+    }
+
+    /// The other way round: `N` has a namesake in each of `K` packages, so
+    /// three part keys each, and each of `W` files, of its own package and
+    /// no import, writes `N` once. Each file's meaning looks up its one key,
+    /// not the name's `3K`.
+    #[test]
+    fn a_meaning_of_a_name_with_many_namesakes_looks_up_its_few_file_keys() {
+        const NAMESAKES: usize = 200;
+        const WRITERS: usize = 200;
+        const LOOKUPS_PER_KEY: usize = 2;
+        let mut files = vec![
+            (
+                "src/o/Own.java".to_string(),
+                "package o;\n\npublic class Own {\n    public interface Reader {}\n}\n".to_string(),
+            ),
+            (
+                "src/o/Sub.java".to_string(),
+                "package o;\n\npublic class Sub extends Own {}\n".to_string(),
+            ),
+        ];
+        for namesake in 0..NAMESAKES {
+            files.push((
+                format!("src/p{namesake}/N.java"),
+                format!("package p{namesake};\n\npublic class N {{}}\n"),
+            ));
+        }
+        for writer in 0..WRITERS {
+            files.push((
+                format!("src/s{writer}/C.java"),
+                format!(
+                    "package s{writer};\n\nclass C extends N {{\n    Reader r() {{ return null; }}\n}}\n"
+                ),
+            ));
+        }
+        let (root, store) = indexed_java_files("many-namesakes", &files);
+        let store_context =
+            crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+        let reader = store_context
+            .get_nodes_by_qualified_name("o::Own::Reader")
+            .pop()
+            .expect("Own's Reader");
+        let tables = std::sync::Arc::new(super::NameMatcherTables::default());
+        let context = crate::counted_context::CountedContext::with_name_matcher_tables(
+            &store_context,
+            std::sync::Arc::clone(&tables),
+        );
+        let seen: Vec<usize> = (0..WRITERS)
+            .filter(|writer| {
+                let (path, text) = &files[2 + NAMESAKES + writer];
+                let reference = reader_on(path, text, 4);
+                crate::java_scope::JavaTypeSite::new(&reference).visible(&reader, &context)
+            })
+            .collect();
+        let memo = tables.java_ancestors();
+        let (lookups, (_, meanings)) = (memo.key_lookups(), memo.entries());
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(seen.is_empty(), "s{seen:?}.C see Own's Reader");
+        assert_eq!(meanings, WRITERS, "the meanings read");
+        let bound = LOOKUPS_PER_KEY * WRITERS;
+        assert!(
+            lookups <= bound,
+            "choosing the parts of {WRITERS} meanings looked up {lookups} keys, over {bound} for one file key and {} name keys each",
+            3 * NAMESAKES
         );
     }
 
