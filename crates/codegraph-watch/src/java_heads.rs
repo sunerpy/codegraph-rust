@@ -405,16 +405,6 @@ fn is_java_type(node: &Node) -> bool {
         )
 }
 
-/// What the changes of the names' types ([`type_seeds`]) move.
-#[derive(Debug, Default)]
-struct TypeMoves {
-    /// The names of the heads whose meaning of a name they write moved.
-    writers: BTreeSet<String>,
-    /// The names whose types an anonymous class instantiating one starts
-    /// its walk from moved.
-    instantiated: BTreeSet<String>,
-}
-
 /// The qualified names of the Java types whose heads write a name to the
 /// ancestor walk: the entries of `rows` with ancestors.
 fn headed<'r>(rows: impl Iterator<Item = &'r HeadRow>) -> HashSet<&'r str> {
@@ -462,20 +452,23 @@ fn unchanged_read_package(
     })
 }
 
-/// What the changes of `names`' types move ([`TypeMoves`]). Each name's
-/// types before and after the changes, each by qualified name and read
-/// package ([`JavaNamesakes`]), are its unchanged files' and each changed
-/// file's on that side; a head writing the name moved when the types it
-/// means, in its file's scope, that write a name differ, and the name's
-/// anonymous classes moved when its types that write a name differ. A type
-/// whose head writes nothing adds no name to a walk, so gson's `TypeToken`
-/// renamed moves nothing.
-fn type_moves(
+/// The names of the heads whose meaning of one of `names` its types'
+/// changes ([`type_seeds`]) move. Each name's types before and after the
+/// changes, each by qualified name and read package ([`JavaNamesakes`]),
+/// are its unchanged files' and each changed file's on that side; a head
+/// writing the name moved when the types it means, in its file's scope,
+/// that write a name differ. A type whose head writes nothing adds no name
+/// to a walk, so gson's `TypeToken` renamed moves nothing. An anonymous
+/// class instantiating a name starts its walk from all the name's types,
+/// so it moves only when one whose head writes a name comes, goes or takes
+/// another qualified name, which moves that type's row, and the row's lane
+/// sends the anonymous class whole.
+fn moved_writers(
     store: &Store,
     changes: &JavaChanges,
     rows: &BTreeMap<String, HeadRow>,
     names: &BTreeSet<String>,
-) -> Result<TypeMoves> {
+) -> Result<BTreeSet<String>> {
     let changed = |path: &str| changes.changes.contains_key(path);
     let unchanged_rows = || {
         rows.iter()
@@ -520,7 +513,7 @@ fn type_moves(
             }
         }
     }
-    let mut moves = TypeMoves::default();
+    let mut moved = BTreeSet::new();
     let mut declared = HashMap::new();
     for name in names {
         let mut unchanged_types = Vec::new();
@@ -557,33 +550,25 @@ fn type_moves(
                 .map(str::to_string)
                 .collect()
         };
-        if writing(before.all().collect(), &headed_before)
-            != writing(after.all().collect(), &headed_after)
-        {
-            moves.instantiated.insert(name.clone());
-        }
         for (scope, entries) in writers.get(name.as_str()).into_iter().flatten() {
             let keys = scope.keys();
             if writing(before.meaning(&keys), &headed_before)
                 != writing(after.meaning(&keys), &headed_after)
             {
-                moves
-                    .writers
-                    .extend(entries.iter().map(|entry| (*entry).to_string()));
+                moved.extend(entries.iter().map(|entry| (*entry).to_string()));
             }
         }
     }
-    Ok(moves)
+    Ok(moved)
 }
 
 /// The lines of the unchanged Java types of a `named` name and of the
-/// anonymous classes instantiating one of those or of `instantiated`, by
-/// file, each its first and last line, sorted and merged: the references
-/// whose sites read those types around them lie there.
+/// anonymous classes instantiating one, by file, each its first and last
+/// line, sorted and merged: the references whose sites read those types
+/// around them lie there.
 fn dependent_spans(
     store: &Store,
     named: &BTreeSet<String>,
-    instantiated: &BTreeSet<String>,
     unchanged: impl Fn(&str) -> bool,
 ) -> Result<BTreeMap<String, Vec<(i64, i64)>>> {
     let mut spans: BTreeMap<String, Vec<(i64, i64)>> = BTreeMap::new();
@@ -597,7 +582,7 @@ fn dependent_spans(
             }
         }
     }
-    for name in named.iter().chain(instantiated) {
+    for name in named {
         for node in store.nodes_by_name_prefix(&format!("<{name}$anon@"), i64::MAX)? {
             if node.language == Language::Java
                 && node.kind == NodeKind::Class
@@ -778,10 +763,10 @@ pub(crate) fn java_refresh(
                 .extend(head_dependents(store, &closure, unchanged)?);
         }
         if !types.is_empty() {
-            let moves = type_moves(store, changes, &rows, &types)?;
-            if !moves.writers.is_empty() || !moves.instantiated.is_empty() {
-                let closure = closure(&naming, moves.writers);
-                spans = dependent_spans(store, &closure, &moves.instantiated, unchanged)?;
+            let moved = moved_writers(store, changes, &rows, &types)?;
+            if !moved.is_empty() {
+                let closure = closure(&naming, moved);
+                spans = dependent_spans(store, &closure, unchanged)?;
             }
         }
     }

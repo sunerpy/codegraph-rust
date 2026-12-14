@@ -1095,11 +1095,10 @@ package line it does not read; a type moving to another changed file read in
 the same package moves nothing) touches only the heads writing such a name
 whose meaning of it moved, compared by the types in it whose heads write a name
 (one whose head writes nothing adds no name to a walk, so renaming gson's
-`TypeToken` touches none), and the names whose types an anonymous class
-instantiating one starts from moved by the same measure; closed over every head
-naming a touched name, the references inside each unchanged type of a touched
-name and each anonymous class instantiating one go down the site lane, picked
-by line, since a site walks up from the types around it by line; a
+`TypeToken` touches none); closed over every head naming a touched name, the
+references inside each unchanged type of a touched name and each anonymous
+class instantiating one go down the site lane, picked by line, since a site
+walks up from the types around it by line; a
 package the sync makes the project declare, or stop declaring (only Java and
 Kotlin files declare one), sends every unchanged Java file with an import from
 under it down the same lane, since an import from outside the project owns its
