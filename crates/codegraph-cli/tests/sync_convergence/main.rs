@@ -1942,6 +1942,7 @@ matrix! {
     java_supertype_namesake_appears_in_reach,
     java_supertype_namesake_appears_in_reach_six_levels_down,
     java_anonymous_class_loses_a_supertype_to_a_headless_namesake,
+    java_anonymous_class_loses_a_supertype_to_a_headless_namesake_moving_package,
     java_anonymous_class_regains_a_supertype_when_a_headless_namesake_goes,
     java_anonymous_class_two_heads_down_loses_a_supertype_to_a_headless_namesake,
     java_anonymous_class_loses_a_supertype_to_two_headless_namesakes_on_demand,

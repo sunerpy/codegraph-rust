@@ -2387,6 +2387,28 @@ pub fn java_anonymous_class_loses_a_supertype_to_a_headless_namesake() -> Case {
         )
 }
 
+/// The headless `Top` of package `b` moves to `Mid`'s package by its
+/// package line alone: the file keeps its path, and `Mid`'s `Top` means it.
+pub fn java_anonymous_class_loses_a_supertype_to_a_headless_namesake_moving_package() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Java])
+        .file("src/o/Own.java", JAVA_ANON_OWN)
+        .file("src/a/Top.java", JAVA_ANON_A_TOP)
+        .file("src/b/Top.java", JAVA_ANON_B_TOP)
+        .file("src/c/Mid.java", JAVA_ANON_C_MID)
+        .file("src/g/Leaf.java", JAVA_ANON_LEAF)
+        .write("src/b/Top.java", JAVA_ANON_C_TOP)
+        .edge_before(
+            "method g::Leaf::make::<Mid$anon@7>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+        .no_edge_after(
+            "method g::Leaf::make::<Mid$anon@7>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+}
+
 /// The other way: the headless `Top` in `Mid`'s package goes, `Mid`'s `Top`
 /// means both others again, and the anonymous class inherits `Own`'s
 /// `Reader`.
