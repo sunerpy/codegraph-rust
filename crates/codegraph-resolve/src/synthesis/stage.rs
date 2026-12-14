@@ -2900,4 +2900,156 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
         assert!(read.is_empty(), "read outside the root: {read:?}");
     }
+
+    /// How many plain modules [`many_pass_store`] holds beside its channel
+    /// and its view: a project of this many files is no small one.
+    const PLAIN_MODULES: usize = 64;
+
+    /// An index whose stage opens many steps: an emitter channel, a JSX
+    /// view and [`PLAIN_MODULES`] plain modules, each file written as the
+    /// index holds it.
+    fn many_pass_store(name: &str) -> (Store, PathBuf) {
+        let (mut store, dir) = temp_store(name);
+        let mut save = function("save", "src/bus.ts");
+        save.end_line = 3;
+        let mut handle = function("handle", "src/bus.ts");
+        handle.start_line = 4;
+        handle.end_line = 4;
+        let mut nodes = vec![save, handle, function("V", "src/view.tsx")];
+        for at in 0..PLAIN_MODULES {
+            nodes.push(function(
+                &format!("plain{at}"),
+                &format!("src/plain{at}.ts"),
+            ));
+        }
+        store.upsert_nodes(&nodes).unwrap();
+        indexed(
+            &store,
+            &dir,
+            "src/bus.ts",
+            "function save() {\n  bus.emit('saved');\n}\nfunction handle() { bus.on('saved', handle); }\n",
+        );
+        indexed(
+            &store,
+            &dir,
+            "src/view.tsx",
+            "export const V = () => <Child />;\n",
+        );
+        for at in 0..PLAIN_MODULES {
+            indexed(
+                &store,
+                &dir,
+                &format!("src/plain{at}.ts"),
+                &format!("export function plain{at}() {{ bus.emit('plain{at}'); }}\n"),
+            );
+        }
+        (store, dir)
+    }
+
+    /// What one stage run left: its stats, the steps that ran and the ones
+    /// it kept in the order they are listed, every edge the index holds and
+    /// every row the stage keeps beside them.
+    type Left = (
+        StageStats,
+        Vec<&'static str>,
+        Vec<&'static str>,
+        Vec<String>,
+    );
+
+    /// The [`Left`] of a stage run over `store`.
+    fn left_by(store: &Store, stats: StageStats, timings: &StageTimings) -> Left {
+        let mut rows: Vec<String> = Vec::new();
+        let mut statement = store
+            .connection()
+            .prepare(
+                "SELECT source, target, kind, line, col, metadata FROM edges \
+                 ORDER BY source, target, kind, line, col, metadata",
+            )
+            .unwrap();
+        let edges = statement
+            .query_map([], |row| {
+                Ok(format!(
+                    "{}>{} {} {:?}:{:?} {:?}",
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                ))
+            })
+            .unwrap();
+        for edge in edges {
+            rows.push(edge.unwrap());
+        }
+        for (key, value) in store.project_metadata_with_prefix("synthesis").unwrap() {
+            rows.push(format!("{key}={value}"));
+        }
+        (
+            stats,
+            timings.passes.iter().map(|(name, _)| *name).collect(),
+            timings.kept.iter().map(|(name, _)| *name).collect(),
+            rows,
+        )
+    }
+
+    /// `run` in a pool of `threads` threads, as `RAYON_NUM_THREADS` sizes
+    /// the process's own.
+    fn in_pool<R: Send>(threads: usize, run: impl FnOnce() -> R + Send) -> R {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+            .install(run)
+    }
+
+    /// The stage leaves the same index on one thread as on many: the same
+    /// edges, the same record of what each step read and emitted, and the
+    /// same steps run and kept, for a whole run and for a sync's run that
+    /// keeps the steps its change leaves alone; each step run alone in a
+    /// view of its own records what it records among the others.
+    #[test]
+    fn the_stage_leaves_the_same_index_on_one_thread_and_many() {
+        let options = ExtractOptions::default();
+        let mut left = Vec::new();
+        for threads in [1, 32] {
+            let (mut store, dir) = many_pass_store(&format!("threads-{threads}"));
+            let whole = in_pool(threads, || {
+                let (stats, timings) = run_stage_timed(&mut store, &dir, &options).unwrap();
+                left_by(&store, stats, &timings)
+            });
+            assert!(whole.1.len() > 10, "{:?}", whole.1);
+            let mut alone = records_alone(&store, &dir, &options).unwrap();
+            alone.sort();
+            let mut in_stage = store.project_metadata_with_prefix(PASS_KEY_PREFIX).unwrap();
+            in_stage.sort();
+            assert_eq!(alone, in_stage, "{threads} threads");
+
+            // The channel's file gains an emit, so the steps that read it
+            // run again and the others keep their output.
+            store.begin_change_log(1000).unwrap();
+            indexed(
+                &store,
+                &dir,
+                "src/bus.ts",
+                "function save() {\n  bus.emit('saved');\n  bus.emit('again');\n}\nfunction handle() { bus.on('saved', handle); bus.on('again', handle); }\n",
+            );
+            let changes = store.take_change_log().unwrap().expect("the log holds it");
+            let synced = in_pool(threads, || {
+                let (stats, timings) = run_stage_reusing(&mut store, &dir, &options, &changes)
+                    .unwrap()
+                    .expect("the records vouch for the stage");
+                left_by(&store, stats, &timings)
+            });
+            assert!(synced.1.len() >= 2, "{:?}", synced.1);
+            assert!(!synced.2.is_empty(), "{:?}", synced.2);
+            left.push((threads, whole, synced));
+            drop(store);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+        let (_, one_whole, one_synced) = &left[0];
+        let (_, many_whole, many_synced) = &left[1];
+        assert_eq!(one_whole, many_whole);
+        assert_eq!(one_synced, many_synced);
+    }
 }

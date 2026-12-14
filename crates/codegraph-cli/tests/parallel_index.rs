@@ -468,3 +468,147 @@ fn full_index_leaves_synchronous_at_normal() {
         );
     }
 }
+
+/// `codegraph <args>` with `RAYON_NUM_THREADS=threads` and the phase timings
+/// on: its stderr.
+fn timed_with_threads(args: &[&str], threads: &str) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_codegraph"))
+        .args(args)
+        .env("RAYON_NUM_THREADS", threads)
+        .env("CODEGRAPH_PHASE_TIMINGS", "1")
+        .env("CODEGRAPH_NO_DAEMON", "1")
+        .env("CODEGRAPH_NO_WATCH", "1")
+        .output()
+        .expect("run codegraph binary");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        output.status.success(),
+        "codegraph {args:?} ({threads} threads) failed: {}\n{stderr}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    stderr
+}
+
+/// The synthesis steps a run's phase timings list, in the order listed:
+/// the ones it ran (`synthesis.<step>`) and the ones it kept
+/// (`synthesis.<step>.reused`), without the stage's own parts.
+fn stage_steps(stderr: &str) -> (Vec<String>, Vec<String>) {
+    const PARTS: &[&str] = &["read", "decide", "merge", "replace", "restore", "inputs"];
+    let (mut ran, mut kept) = (Vec::new(), Vec::new());
+    for line in stderr.lines() {
+        let fields: Vec<&str> = line.split('\t').collect();
+        if fields.len() != 4 || fields[0] != "codegraph-phase" {
+            continue;
+        }
+        let Some(step) = fields[2].strip_prefix("synthesis.") else {
+            continue;
+        };
+        if let Some(step) = step.strip_suffix(".reused") {
+            kept.push(step.to_string());
+        } else if !PARTS.contains(&step) {
+            ran.push(step.to_string());
+        }
+    }
+    (ran, kept)
+}
+
+/// Every row the synthesis stage keeps beside its edges: the marker, the
+/// stage's record, each step's record and raw output, and what it read
+/// beside the index.
+fn synthesis_rows(project: &Path) -> Vec<(String, String)> {
+    let conn = rusqlite::Connection::open(db_path(project)).unwrap();
+    let mut statement = conn
+        .prepare("SELECT key, value FROM project_metadata WHERE key LIKE 'synthesis%' ORDER BY key")
+        .unwrap();
+    statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// A line comment at the end of each source file the comment syntax of
+/// which is known: every file reads differently and keeps its nodes.
+fn append_comments(dir: &Path) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            append_comments(&path);
+            continue;
+        }
+        let comment = match path.extension().and_then(|extension| extension.to_str()) {
+            Some("ts" | "tsx" | "js" | "go" | "c" | "h" | "java" | "cs" | "kt" | "php" | "cpp") => {
+                "// edited\n"
+            }
+            Some("py" | "rb") => "# edited\n",
+            Some("vue") => "<!-- edited -->\n",
+            _ => continue,
+        };
+        let mut text = fs::read_to_string(&path).unwrap();
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(comment);
+        fs::write(&path, text).unwrap();
+    }
+}
+
+/// What one run left for the comparison: the canonical graph, the stage's
+/// rows and the steps it ran and kept.
+type Left = (
+    codegraph_bench::oracle::CanonicalDb,
+    Vec<(String, String)>,
+    (Vec<String>, Vec<String>),
+);
+
+/// The synthesis stage leaves the same index at one thread as at 32, for
+/// the synthesis and Vue golden corpora: the same graph, the same record of
+/// what each step read and emitted, and the same steps run and kept, after
+/// `init` and after a `sync` that edits every source file (its stage keeps
+/// the steps that read no file text and runs the others again).
+#[test]
+fn the_synthesis_stage_leaves_the_same_index_at_one_thread_and_32() {
+    for fixture in ["synthesis", "vue"] {
+        let mut left: Vec<(Left, Left)> = Vec::new();
+        for threads in ["1", "32"] {
+            let dir = TestDir::new(&format!("stage-threads-{fixture}-{threads}"));
+            let project = dir.path().join(fixture);
+            copy_tree(
+                &workspace_root()
+                    .join("crates/codegraph-bench/fixtures")
+                    .join(fixture),
+                &project,
+            );
+            let project_arg = project.to_str().unwrap();
+            let init = stage_steps(&timed_with_threads(&["init", project_arg], threads));
+            assert!(init.0.len() >= 2, "{fixture} init at {threads}: {init:?}");
+            let after_init = (
+                canonicalize_db(&db_path(&project)).unwrap(),
+                synthesis_rows(&project),
+                init,
+            );
+            append_comments(&project);
+            let sync = stage_steps(&timed_with_threads(&["sync", project_arg], threads));
+            if fixture == "synthesis" {
+                assert!(sync.0.len() >= 2, "{fixture} sync at {threads}: {sync:?}");
+                assert!(!sync.1.is_empty(), "{fixture} sync at {threads}: {sync:?}");
+            }
+            let after_sync = (
+                canonicalize_db(&db_path(&project)).unwrap(),
+                synthesis_rows(&project),
+                sync,
+            );
+            left.push((after_init, after_sync));
+        }
+        let (one_init, one_sync) = &left[0];
+        let (many_init, many_sync) = &left[1];
+        diff_canonical(&one_init.0, &many_init.0, None)
+            .unwrap_or_else(|error| panic!("{fixture} init graph moved with the threads: {error}"));
+        assert_eq!(one_init.1, many_init.1, "{fixture} init rows");
+        assert_eq!(one_init.2, many_init.2, "{fixture} init steps");
+        diff_canonical(&one_sync.0, &many_sync.0, None)
+            .unwrap_or_else(|error| panic!("{fixture} sync graph moved with the threads: {error}"));
+        assert_eq!(one_sync.1, many_sync.1, "{fixture} sync rows");
+        assert_eq!(one_sync.2, many_sync.2, "{fixture} sync steps");
+    }
+}
