@@ -7770,6 +7770,203 @@ pub(crate) mod tests {
         );
     }
 
+    /// The files a sync refreshed whole, and those it refreshed at sites.
+    fn whole_and_site_refreshes() -> (Vec<String>, Vec<String>) {
+        let (whole, sites): (Vec<_>, Vec<_>) = take_dependent_refreshes()
+            .into_iter()
+            .partition(|refresh| refresh.whole);
+        (
+            whole.into_iter().map(|refresh| refresh.file).collect(),
+            sites.into_iter().map(|refresh| refresh.file).collect(),
+        )
+    }
+
+    const JAVA_TOKEN: (&str, &str) = (
+        "src/app/Token.java",
+        "package app;\n\npublic class Token<T> {\n    public Object type() { return null; }\n}\n",
+    );
+    const JAVA_TOKEN_RENAMED: (&str, &str) = (
+        "src/app/Token.java",
+        "package app;\n\npublic class TokenRenamed<T> {\n    public Object type() { return null; }\n}\n",
+    );
+    const JAVA_TOKEN_SUB: (&str, &str) = (
+        "src/app/Sub.java",
+        "package app;\n\npublic class Sub extends Token<String> {\n    void go() {\n        type();\n    }\n}\n",
+    );
+    const JAVA_TOKEN_USE: (&str, &str) = (
+        "src/app/Use.java",
+        "package app;\n\npublic class Use {\n    Object make() {\n        return new Token<String>() { }.type();\n    }\n\n    void other() {\n        make();\n    }\n}\n",
+    );
+
+    /// A Java type whose head names nothing contributes no name to an
+    /// ancestor walk, so renaming one moves no walk of its subclasses or of
+    /// the anonymous classes instantiating it: the sync sends none of their
+    /// files whole (their references to the renamed type still go back by
+    /// site) and ends where a fresh index does.
+    #[test]
+    fn a_headless_java_type_renamed_sends_no_subclass_or_anonymous_class_file_whole() {
+        let dir = TestDir::new("java-headless-renamed");
+        let db = default_db_path(dir.path()).unwrap();
+        let initial = [JAVA_TOKEN, JAVA_TOKEN_SUB, JAVA_TOKEN_USE];
+        write_files(dir.path(), &initial);
+        sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+        take_dependent_refreshes();
+        write_files(dir.path(), &[JAVA_TOKEN_RENAMED]);
+        sync_changed_paths(dir.path(), &db, ["src/app/Token.java"]).unwrap();
+        let (whole, _) = whole_and_site_refreshes();
+        assert!(whole.is_empty(), "files sent whole: {whole:?}");
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges(
+                "java-headless-renamed-fresh",
+                &[JAVA_TOKEN_RENAMED, JAVA_TOKEN_SUB, JAVA_TOKEN_USE]
+            )
+        );
+        write_files(dir.path(), &[JAVA_TOKEN]);
+        sync_changed_paths(dir.path(), &db, ["src/app/Token.java"]).unwrap();
+        let (whole, _) = whole_and_site_refreshes();
+        assert!(whole.is_empty(), "files sent whole: {whole:?}");
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges(
+                "java-headless-renamed-back-fresh",
+                &[JAVA_TOKEN, JAVA_TOKEN_SUB, JAVA_TOKEN_USE]
+            )
+        );
+    }
+
+    const JAVA_NS_OWN: (&str, &str) = (
+        "src/o/Own.java",
+        "package o;\n\npublic class Own {\n    public interface Reader {\n    }\n}\n",
+    );
+    const JAVA_NS_A_TOP: (&str, &str) = (
+        "src/a/Top.java",
+        "package a;\n\nimport o.Own;\n\npublic class Top extends Own {\n}\n",
+    );
+    const JAVA_NS_B_TOP: (&str, &str) = ("src/b/Top.java", "package b;\n\npublic class Top {\n}\n");
+    const JAVA_NS_MID: (&str, &str) = (
+        "src/c/Mid.java",
+        "package c;\n\npublic class Mid extends Top {\n}\n",
+    );
+    const JAVA_NS_MID_IMPORTING: (&str, &str) = (
+        "src/c/Mid.java",
+        "package c;\n\nimport a.Top;\n\npublic class Mid extends Top {\n}\n",
+    );
+    /// The anonymous class instantiating `Mid` reads the nested `Reader`;
+    /// `other` and `helper` are outside it.
+    const JAVA_NS_LEAF: (&str, &str) = (
+        "src/g/Leaf.java",
+        "package g;\n\nimport c.Mid;\n\npublic class Leaf {\n    Object make() {\n        return new Mid() {\n            Reader r() { return null; }\n        };\n    }\n\n    void other() {\n        helper();\n    }\n\n    void helper() { }\n}\n",
+    );
+    const JAVA_NS_C_TOP: (&str, &str) = ("src/c/Top.java", "package c;\n\npublic class Top {\n}\n");
+    const JAVA_NS_D_TOP: (&str, &str) = ("src/d/Top.java", "package d;\n\npublic class Top {\n}\n");
+
+    /// A headless `Top` appearing in `Mid`'s package narrows what `Mid`'s
+    /// `Top` means, so the anonymous class instantiating `Mid` loses `Own`'s
+    /// `Reader`: the sync re-resolves the references inside the types whose
+    /// walks pass `Mid`'s head, at their sites, and no file whole, so an edge
+    /// outside them that a test removed by hand stays removed.
+    #[test]
+    fn a_headless_java_namesake_narrowing_a_head_re_resolves_the_sites_inside_its_dependents() {
+        let dir = TestDir::new("java-headless-narrows");
+        let db = default_db_path(dir.path()).unwrap();
+        let initial = [
+            JAVA_NS_OWN,
+            JAVA_NS_A_TOP,
+            JAVA_NS_B_TOP,
+            JAVA_NS_MID,
+            JAVA_NS_LEAF,
+        ];
+        write_files(dir.path(), &initial);
+        sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+        let removed = "src/g/Leaf.java:g::Leaf::other -[calls]-> src/g/Leaf.java:g::Leaf::helper";
+        {
+            let store = Store::open(&db).unwrap();
+            let dropped = store
+                .connection()
+                .execute(
+                    "DELETE FROM edges WHERE kind = 'calls' AND target = (SELECT id FROM nodes \
+                     WHERE qualified_name = 'g::Leaf::helper')",
+                    [],
+                )
+                .unwrap();
+            assert_eq!(dropped, 1, "the call edge removed by hand");
+        }
+        take_dependent_refreshes();
+        write_files(dir.path(), &[JAVA_NS_C_TOP]);
+        sync_changed_paths(dir.path(), &db, ["src/c/Top.java"]).unwrap();
+        let (whole, sites) = whole_and_site_refreshes();
+        assert!(whole.is_empty(), "files sent whole: {whole:?}");
+        assert!(
+            sites.iter().any(|file| file == "src/g/Leaf.java"),
+            "the anonymous class's sites: {sites:?}"
+        );
+        let fresh = fresh_edges(
+            "java-headless-narrows-fresh",
+            &[
+                JAVA_NS_OWN,
+                JAVA_NS_A_TOP,
+                JAVA_NS_B_TOP,
+                JAVA_NS_MID,
+                JAVA_NS_LEAF,
+                JAVA_NS_C_TOP,
+            ],
+        );
+        assert!(
+            fresh.iter().any(|edge| edge.starts_with(removed)),
+            "{fresh:#?}"
+        );
+        assert_eq!(
+            edge_projection(&db),
+            fresh
+                .into_iter()
+                .filter(|edge| !edge.starts_with(removed))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// A headless `Top` appearing in a package no head writing `Top` reaches
+    /// moves no written name's meaning (`Mid` imports `a.Top`), so the sync
+    /// re-resolves no file for the Java head lane: the anonymous class's file
+    /// is not refreshed at all.
+    #[test]
+    fn a_headless_java_namesake_out_of_every_heads_reach_re_resolves_no_dependent() {
+        let dir = TestDir::new("java-headless-out-of-reach");
+        let db = default_db_path(dir.path()).unwrap();
+        let initial = [
+            JAVA_NS_OWN,
+            JAVA_NS_A_TOP,
+            JAVA_NS_B_TOP,
+            JAVA_NS_MID_IMPORTING,
+            JAVA_NS_LEAF,
+        ];
+        write_files(dir.path(), &initial);
+        sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+        take_dependent_refreshes();
+        write_files(dir.path(), &[JAVA_NS_D_TOP]);
+        sync_changed_paths(dir.path(), &db, ["src/d/Top.java"]).unwrap();
+        let (whole, sites) = whole_and_site_refreshes();
+        assert!(whole.is_empty(), "files sent whole: {whole:?}");
+        assert!(
+            !sites.iter().any(|file| file == "src/g/Leaf.java"),
+            "the anonymous class's file was refreshed: {sites:?}"
+        );
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges(
+                "java-headless-out-of-reach-fresh",
+                &[
+                    JAVA_NS_OWN,
+                    JAVA_NS_A_TOP,
+                    JAVA_NS_B_TOP,
+                    JAVA_NS_MID_IMPORTING,
+                    JAVA_NS_LEAF,
+                    JAVA_NS_D_TOP,
+                ]
+            )
+        );
+    }
+
     fn kotlin_marker(db: &Path) -> Option<String> {
         Store::open(db)
             .unwrap()
