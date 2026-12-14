@@ -3526,6 +3526,54 @@ mod tests {
         }
     }
 
+    /// The thread [`records_its_thread`] last ran on.
+    static HEAVIEST_RAN_ON: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
+
+    /// A test pass that finds nothing and records the thread it ran on.
+    fn records_its_thread(_: &View<'_>) -> Result<Vec<Edge>> {
+        *HEAVIEST_RAN_ON.lock().unwrap() = Some(std::thread::current().id());
+        Ok(Vec::new())
+    }
+
+    /// Run at once, the heaviest pass runs on the thread that runs the
+    /// stage, as it does one after another, so that what it allocates comes
+    /// from the memory that thread freed before the stage: the C library's
+    /// allocator gives each thread an arena of its own. The test's thread is
+    /// outside the pool, as the CLI's index thread is.
+    #[test]
+    fn the_heaviest_pass_runs_on_the_thread_that_runs_the_stage() {
+        let (mut store, dir) = temp_store("heaviest");
+        for at in 0..PARALLEL_MIN_FILES {
+            indexed(
+                &store,
+                &dir,
+                &format!("src/m{at}.ts"),
+                "export const m = 1;\n",
+            );
+        }
+        let passes: [(&'static str, Pass); 4] = [
+            ("fieldEdges", finds_nothing),
+            ("tierEdges", finds_nothing),
+            ("cFnPtrEdges", records_its_thread),
+            ("registryEdges", finds_nothing),
+        ];
+        {
+            test_stage!(stage, &mut store, &dir, 1 << 20);
+            assert!(
+                stage.dispatches(passes.len()).unwrap() || rayon::current_num_threads() == 1,
+                "the stage runs its passes at once"
+            );
+            let runs = run_passes(&stage, &passes).unwrap();
+            assert_eq!(runs.len(), passes.len());
+            assert_eq!(
+                *HEAVIEST_RAN_ON.lock().unwrap(),
+                Some(std::thread::current().id())
+            );
+        }
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// What running `passes` over a project the stage dispatches for, in a
     /// pool of `threads` threads, comes to for a caller that takes their
     /// results in order: the first failure, an error or a panic's message,
