@@ -2726,6 +2726,51 @@ pub fn java_anonymous_class_regains_a_supertype_when_a_text_block_follows_a_spac
         )
 }
 
+/// A named subclass of no package reads the nested `Reader` in its own
+/// body: once the text block's package line goes, `Mid`'s `Top` means the
+/// headless one alone, and `Mid` no longer inherits it. No head and no
+/// declaration's name changes, so only the Java head lane sees it.
+pub fn java_named_subclass_loses_a_supertype_when_a_text_block_drops_a_package_line() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Java])
+        .file("src/o/Own.java", JAVA_ANON_OWN)
+        .file("src/a/Top.java", JAVA_ANON_A_TOP)
+        .file("src/n/Top.java", JAVA_TEXT_BLOCK_TOP)
+        .file(
+            "src/Mid.java",
+            "public class Mid extends Top {\n    Reader r() { return null; }\n}\n",
+        )
+        .write("src/n/Top.java", JAVA_TEXT_BLOCK_TOP_PLAIN)
+        .edge_before("method Mid::r", "references", "interface o::Own::Reader")
+        .no_edge_after("method Mid::r", "references", "interface o::Own::Reader")
+}
+
+/// Two heads down: the anonymous class instantiates `Leaf2`, which extends
+/// `Mid`, whose `Top` narrows once the text block's package line goes.
+pub fn java_anonymous_class_two_heads_down_loses_a_supertype_when_a_text_block_drops_a_package_line()
+-> Case {
+    Case::new(Change::BodyEdit, &[Language::Java])
+        .file("src/o/Own.java", JAVA_ANON_OWN)
+        .file("src/a/Top.java", JAVA_ANON_A_TOP)
+        .file("src/n/Top.java", JAVA_TEXT_BLOCK_TOP)
+        .file("src/Mid.java", JAVA_NO_PACKAGE_MID)
+        .file("src/Leaf2.java", "public class Leaf2 extends Mid {\n}\n")
+        .file(
+            "src/Use.java",
+            "public class Use {\n    Object make() {\n        return new Leaf2() {\n            Reader r() { return null; }\n        };\n    }\n}\n",
+        )
+        .write("src/n/Top.java", JAVA_TEXT_BLOCK_TOP_PLAIN)
+        .edge_before(
+            "method Use::make::<Leaf2$anon@3>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+        .no_edge_after(
+            "method Use::make::<Leaf2$anon@3>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+}
+
 /// Upstream #2415: in a React app, a Python call never reaches a React hook
 /// by the React resolver's rules, before or after its body changes; the
 /// app's own call still does.

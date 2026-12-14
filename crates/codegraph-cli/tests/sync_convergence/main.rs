@@ -1954,6 +1954,8 @@ matrix! {
     java_anonymous_class_loses_a_supertype_when_a_text_block_follows_an_unread_package,
     java_anonymous_class_regains_a_supertype_when_a_text_block_follows_an_unread_package,
     java_anonymous_class_regains_a_supertype_when_a_text_block_follows_a_spaced_package,
+    java_named_subclass_loses_a_supertype_when_a_text_block_drops_a_package_line,
+    java_anonymous_class_two_heads_down_loses_a_supertype_when_a_text_block_drops_a_package_line,
     python_call_ignores_a_react_hook_body_edit,
     typescript_type_parameter_added_body_edit,
     typescript_local_receiver_declared_above_repeated_calls,

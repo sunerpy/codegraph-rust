@@ -8059,6 +8059,122 @@ pub(crate) mod tests {
         );
     }
 
+    const JAVA_TOKEN_USE_HELPER: (&str, &str) = (
+        "src/app/Use.java",
+        "package app;\n\npublic class Use {\n    Object make() {\n        return new Token<String>() {\n            void m() {\n                helper();\n            }\n        };\n    }\n\n    void helper() { }\n}\n",
+    );
+
+    /// Renaming a headless type moves no walk of the anonymous classes
+    /// instantiating it, so the Java head lane re-resolves nothing inside
+    /// them: a call in one's body that a test removed by hand stays
+    /// removed (the references to the renamed type go back by site).
+    #[test]
+    fn a_headless_java_type_renamed_re_resolves_nothing_inside_its_anonymous_classes() {
+        let dir = TestDir::new("java-headless-renamed-inside");
+        let db = default_db_path(dir.path()).unwrap();
+        let initial = [JAVA_TOKEN, JAVA_TOKEN_USE_HELPER];
+        write_files(dir.path(), &initial);
+        sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+        let removed = "src/app/Use.java:app::Use::make::<Token$anon@5>::m -[calls]-> src/app/Use.java:app::Use::helper";
+        assert!(
+            edge_projection(&db)
+                .iter()
+                .any(|edge| edge.starts_with(removed)),
+            "{:#?}",
+            edge_projection(&db)
+        );
+        {
+            let store = Store::open(&db).unwrap();
+            let dropped = store
+                .connection()
+                .execute(
+                    "DELETE FROM edges WHERE kind = 'calls' AND target = (SELECT id FROM nodes \
+                     WHERE qualified_name = 'app::Use::helper')",
+                    [],
+                )
+                .unwrap();
+            assert_eq!(dropped, 1, "the call edge removed by hand");
+        }
+        write_files(dir.path(), &[JAVA_TOKEN_RENAMED]);
+        sync_changed_paths(dir.path(), &db, ["src/app/Token.java"]).unwrap();
+        let fresh = fresh_edges(
+            "java-headless-renamed-inside-fresh",
+            &[JAVA_TOKEN_RENAMED, JAVA_TOKEN_USE_HELPER],
+        );
+        assert!(
+            fresh.iter().any(|edge| edge.starts_with(removed)),
+            "{fresh:#?}"
+        );
+        assert_eq!(
+            edge_projection(&db),
+            fresh
+                .into_iter()
+                .filter(|edge| !edge.starts_with(removed))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// A head's meaning that moves only among types whose heads write
+    /// nothing moves no walk: once the text block's package line goes,
+    /// `Mid` in package `zz` means both headless `Top`s instead of the one
+    /// read in `zz`, and the Java head lane re-resolves nothing inside the
+    /// anonymous class instantiating `Mid`, so a call there that a test
+    /// removed by hand stays removed.
+    #[test]
+    fn a_java_meaning_moving_among_headless_types_re_resolves_nothing() {
+        let dir = TestDir::new("java-headless-meaning");
+        let db = default_db_path(dir.path()).unwrap();
+        let b_top = ("src/b/Top.java", "package b;\n\npublic class Top {\n}\n");
+        let mid = (
+            "src/zz/Mid.java",
+            "package zz;\n\npublic class Mid extends Top {\n}\n",
+        );
+        let leaf = (
+            "src/g/Leaf.java",
+            "package g;\n\nimport zz.Mid;\n\npublic class Leaf {\n    Object make() {\n        return new Mid() {\n            void m() {\n                helper();\n            }\n        };\n    }\n\n    void helper() { }\n}\n",
+        );
+        let initial = [b_top, JAVA_TB_TOP, mid, leaf];
+        write_files(dir.path(), &initial);
+        sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+        let removed = "src/g/Leaf.java:g::Leaf::make::<Mid$anon@7>::m -[calls]-> src/g/Leaf.java:g::Leaf::helper";
+        assert!(
+            edge_projection(&db)
+                .iter()
+                .any(|edge| edge.starts_with(removed)),
+            "{:#?}",
+            edge_projection(&db)
+        );
+        {
+            let store = Store::open(&db).unwrap();
+            let dropped = store
+                .connection()
+                .execute(
+                    "DELETE FROM edges WHERE kind = 'calls' AND target = (SELECT id FROM nodes \
+                     WHERE qualified_name = 'g::Leaf::helper')",
+                    [],
+                )
+                .unwrap();
+            assert_eq!(dropped, 1, "the call edge removed by hand");
+        }
+        write_files(dir.path(), &[JAVA_TB_TOP_PLAIN]);
+        sync_changed_paths(dir.path(), &db, ["src/n/Top.java"]).unwrap();
+        let fresh = fresh_edges(
+            "java-headless-meaning-fresh",
+            &[b_top, JAVA_TB_TOP_PLAIN, mid, leaf],
+        );
+        assert!(
+            fresh.iter().any(|edge| edge.starts_with(removed)),
+            "{fresh:#?}"
+        );
+        assert_eq!(
+            edge_projection(&db),
+            fresh
+                .into_iter()
+                .filter(|edge| !edge.starts_with(removed))
+                .collect::<Vec<_>>()
+        );
+    }
+
     fn kotlin_marker(db: &Path) -> Option<String> {
         Store::open(db)
             .unwrap()
