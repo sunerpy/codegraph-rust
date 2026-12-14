@@ -626,7 +626,7 @@ module structure (upstream #3014): `rust_module:<path>` holds the JSON
 `{"uses", "renames", "held", "mods", "nested_mods", "path_mods", "nested_path_mods", "pub_mods", "reaches",
 "blocks", "items", "nested", "balanced"}`: each module-level `use` binding as
 `reach|block path|segments|local` (a glob's local `*`; the reach `1` for `pub`,
-`0` for none or `pub(self)`, else `crate`, `super` or `in:<path>`; the second and later bindings of one
+`0` for none, `self` for `pub(self)`, which a path from outside the module reads as it reads any `pub`, else `crate`, `super` or `in:<path>`; the second and later bindings of one
 name in one module, in source order, `name#2`, `name#3`, …, its second and later globs `*#2`, …, since a path
 from another file walks the first `use` of a name that names a module and links the first item they bring in), each
 `[leaf, local]` pair a `use` anywhere in the file renames, each `[leaf, local]`
