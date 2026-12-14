@@ -7690,6 +7690,86 @@ pub(crate) mod tests {
         );
     }
 
+    const JAVA_TB_OWN: (&str, &str) = (
+        "src/o/Own.java",
+        "package o;\n\npublic class Own {\n    public interface Reader {\n    }\n}\n",
+    );
+    const JAVA_TB_A_TOP: (&str, &str) = (
+        "src/a/Top.java",
+        "package a;\n\nimport o.Own;\n\npublic class Top extends Own {\n}\n",
+    );
+    /// A headless `Top` of no package read in package `zz`: its text block
+    /// holds a line `package zz;`.
+    const JAVA_TB_TOP: (&str, &str) = (
+        "src/n/Top.java",
+        "public class Top {\n    String s = \"\"\"\n        package zz;\n        \"\"\";\n}\n",
+    );
+    const JAVA_TB_TOP_PLAIN: (&str, &str) = (
+        "src/n/Top.java",
+        "public class Top {\n    String s = \"\"\"\n        pack zz;\n        \"\"\";\n}\n",
+    );
+    const JAVA_TB_MID: (&str, &str) = ("src/Mid.java", "public class Mid extends Top {\n}\n");
+    const JAVA_TB_ANON: (&str, &str) = (
+        "src/Anon.java",
+        "public class Anon {\n    Object make() {\n        return new Mid() {\n            Reader r() { return null; }\n        };\n    }\n}\n",
+    );
+
+    /// An index whose Java head rows are of the previous version, which
+    /// recorded no file's package as resolution reads it, rebuilds them on
+    /// its next sync: the edit that moves the package a headless namesake is
+    /// read in (a text block's `package zz;` line going) ends where a fresh
+    /// index does, the anonymous class no longer inheriting `Own`'s `Reader`.
+    #[test]
+    fn an_index_of_java_head_rows_recording_no_read_package_rebuilds_them() {
+        let version = Some(crate::java_heads::VERSION.to_string());
+        let dir = TestDir::new("java-heads-read-package");
+        let db = default_db_path(dir.path()).unwrap();
+        let initial = [
+            JAVA_TB_OWN,
+            JAVA_TB_A_TOP,
+            JAVA_TB_TOP,
+            JAVA_TB_MID,
+            JAVA_TB_ANON,
+        ];
+        write_files(dir.path(), &initial);
+        sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+        assert_eq!(java_marker(&db), version);
+        assert!(
+            edge_projection(&db)
+                .iter()
+                .any(|edge| edge.contains("<Mid$anon@3>::r -[references]-> src/o/Own.java")),
+            "the anonymous class inherits `Reader` while `Top` is read in `zz`"
+        );
+        // The rows a previous version wrote: none records a read package.
+        {
+            let store = Store::open(&db).unwrap();
+            for (key, value) in head_rows(&db) {
+                if value.contains("read_package") {
+                    store.delete_project_metadata(&key).unwrap();
+                }
+            }
+            store
+                .set_project_metadata(crate::java_heads::VERSION_KEY, "2")
+                .unwrap();
+        }
+        write_files(dir.path(), &[JAVA_TB_TOP_PLAIN]);
+        sync_changed_paths(dir.path(), &db, ["src/n/Top.java"]).unwrap();
+        assert_eq!(java_marker(&db), version);
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges(
+                "java-heads-read-package-fresh",
+                &[
+                    JAVA_TB_OWN,
+                    JAVA_TB_A_TOP,
+                    JAVA_TB_TOP_PLAIN,
+                    JAVA_TB_MID,
+                    JAVA_TB_ANON
+                ]
+            )
+        );
+    }
+
     fn kotlin_marker(db: &Path) -> Option<String> {
         Store::open(db)
             .unwrap()
