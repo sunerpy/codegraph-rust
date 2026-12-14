@@ -770,6 +770,31 @@ fn part_keys(qualified_name: &str, package: &str) -> Vec<String> {
     keys
 }
 
+/// A file's scope keys ([`HeadScope::keys`]), or those of them that can
+/// be a name's part keys, as [`JavaNamesakes::meaning`] looks them up.
+pub trait ScopeKeys {
+    /// How many keys there are.
+    fn key_count(&self) -> usize;
+    /// Each key, once.
+    fn each_key(&self) -> impl Iterator<Item = &str>;
+    /// Whether `key` is one of them.
+    fn has_key(&self, key: &str) -> bool;
+}
+
+impl ScopeKeys for HashSet<String> {
+    fn key_count(&self) -> usize {
+        self.len()
+    }
+
+    fn each_key(&self) -> impl Iterator<Item = &str> {
+        self.iter().map(String::as_str)
+    }
+
+    fn has_key(&self, key: &str) -> bool {
+        self.contains(key)
+    }
+}
+
 /// The Java types of one simple name, each by qualified name and the
 /// package its file is read in, parted as the ancestor walks part them
 /// ([`JavaAncestors`]): what a sync reads to tell whether a change of the
@@ -812,22 +837,28 @@ impl JavaNamesakes {
         self.all.iter().map(String::as_str)
     }
 
+    /// The keys of the name's parts: none when it has fewer than two
+    /// types. A scope key that is none of them adds nothing to a meaning.
+    pub fn part_keys(&self) -> impl Iterator<Item = &str> {
+        self.parts.keys().map(String::as_str)
+    }
+
     /// The qualified names the name means written in a head of a file whose
     /// scope has the keys `keys` ([`HeadScope::keys`]): the types of the
     /// parts those keys see, or all of them when they see none or the name
     /// has fewer than two types. The fewer of the keys and the name's part
     /// keys are looked up in the other.
-    pub fn meaning(&self, keys: &HashSet<String>) -> BTreeSet<&str> {
+    pub fn meaning(&self, keys: &impl ScopeKeys) -> BTreeSet<&str> {
         let mut meant: BTreeSet<&str> = BTreeSet::new();
-        if keys.len() <= self.parts.len() {
-            for key in keys {
+        if keys.key_count() <= self.parts.len() {
+            for key in keys.each_key() {
                 if let Some(part) = self.parts.get(key) {
                     meant.extend(part.iter().map(String::as_str));
                 }
             }
         } else {
             for (key, part) in &self.parts {
-                if keys.contains(key) {
+                if keys.has_key(key) {
                     meant.extend(part.iter().map(String::as_str));
                 }
             }
