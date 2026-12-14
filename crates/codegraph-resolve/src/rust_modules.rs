@@ -3867,6 +3867,136 @@ fn reuse() {}
         assert_eq!(three.blocks, set(&["imp", "imp#2", "imp#3", "imp#3/imp"]));
     }
 
+    /// A row keeps the order of a module's `use`s of one name and of its
+    /// globs, the second and later in one module as `name#n` and `*#n`: a
+    /// path from another file walks the first `use` of a name that names a
+    /// module and links the first item its `use`s or globs bring in, so a
+    /// swap changes the row. [`ModuleRow::use_entries`] reads them by name.
+    #[test]
+    fn a_row_keeps_the_order_of_a_modules_uses_of_one_name_and_of_its_globs() {
+        let set = |entries: &[&str]| {
+            entries
+                .iter()
+                .map(|entry| (*entry).to_string())
+                .collect::<BTreeSet<_>>()
+        };
+        let uses = |first: &str, second: &str| {
+            format!(
+                "#[cfg(unix)]\npub use crate::{first}::x;\n#[cfg(not(unix))]\npub use crate::{second}::x;\n\
+                 use std::io::x;\npub use crate::{first}::*;\npub use crate::{second}::*;\n\
+                 pub mod inner {{\n    pub use crate::{second}::x;\n    pub(crate) use crate::c::x;\n}}\n"
+            )
+        };
+        let row = ModuleRow::of(&uses("a", "b"), &[]);
+        assert_eq!(
+            row.uses,
+            set(&[
+                "0||std::io::x|x#3",
+                "1||crate::a::x|x",
+                "1||crate::a|*",
+                "1||crate::b::x|x#2",
+                "1||crate::b|*#2",
+                "1|inner|crate::b::x|x",
+                "crate|inner|crate::c::x|x#2",
+            ])
+        );
+        assert_ne!(row, ModuleRow::of(&uses("b", "a"), &[]));
+        let entries: Vec<(&str, Vec<&str>, Option<&str>)> = row
+            .use_entries()
+            .map(|(_, block, segs, local)| (block, segs, local))
+            .collect();
+        assert!(entries.contains(&("", vec!["crate", "b", "x"], Some("x"))));
+        assert!(entries.contains(&("", vec!["crate", "b"], None)));
+    }
+
+    /// A row records each restricted item by its block and its place among
+    /// its module's items of its name (`block|name#n|reach`): a glob from
+    /// outside sees each item where its own reach reaches, so one that turns
+    /// `pub` beside a restricted namesake changes the row.
+    #[test]
+    fn a_row_records_each_restricted_item_by_its_block_and_its_place() {
+        let set = |entries: &[&str]| {
+            entries
+                .iter()
+                .map(|entry| (*entry).to_string())
+                .collect::<BTreeSet<_>>()
+        };
+        let item = |line: i64, column: i64| Node {
+            id: format!("function:f{line}"),
+            kind: NodeKind::Function,
+            name: "f".to_string(),
+            qualified_name: "f".to_string(),
+            file_path: "src/o/q.rs".to_string(),
+            language: Language::Rust,
+            start_line: line,
+            end_line: line,
+            start_column: column,
+            end_column: column + 8,
+            docstring: None,
+            signature: None,
+            visibility: Some("public".to_string()),
+            is_exported: true,
+            is_async: false,
+            is_static: false,
+            is_abstract: false,
+            decorators: Vec::new(),
+            type_parameters: Vec::new(),
+            return_type: None,
+            updated_at: 0,
+        };
+        let items = [item(2, 0), item(4, 0), item(6, 4), item(9, 4)];
+        let items_text = |first: &str, second: &str, inner: &str| {
+            format!(
+                "#[cfg(unix)]\n{first} fn f() {{}}\n#[cfg(not(unix))]\n{second} fn f() {{}}\n\
+                 pub mod inner {{\n    {inner} fn f() {{}}\n}}\npub mod inner {{\n    pub(crate) fn f() {{}}\n}}\n"
+            )
+        };
+        let reaches = |first: &str, second: &str, inner: &str| {
+            ModuleRow::of(&items_text(first, second, inner), &items).reaches
+        };
+        assert_eq!(
+            reaches("pub(super)", "pub", "pub(super)"),
+            set(&["inner#2|f|crate", "inner|f|super", "|f|super"])
+        );
+        assert_eq!(
+            reaches("pub", "pub(super)", "pub(super)"),
+            set(&["inner#2|f|crate", "inner|f|super", "|f#2|super"])
+        );
+        assert_ne!(
+            reaches("pub", "pub(super)", "pub(super)"),
+            reaches("pub(super)", "pub(super)", "pub")
+        );
+    }
+
+    /// A row records each `#[path]` module of a name an inline module
+    /// declares with one by its block, the top level's too: from a glob
+    /// outside, the block that declares it privately holds no module of the
+    /// name, another one can't be followed. A file whose `#[path]` modules
+    /// are all at its top level records none, and its row encodes as before.
+    #[test]
+    fn a_row_records_the_block_of_a_path_module_of_a_name_an_inline_module_declares() {
+        let set = |entries: &[&str]| {
+            entries
+                .iter()
+                .map(|entry| (*entry).to_string())
+                .collect::<BTreeSet<_>>()
+        };
+        let path_mods = ModuleRow::of(
+            "#[path = \"a.rs\"]\nmod x;\npub mod inner {\n    #[path = \"b.rs\"]\n    mod x;\n    \
+             #[cfg_attr(unix, path = \"c.rs\")]\n    mod y {}\n}\n#[path = \"d.rs\"]\nmod z;\n",
+            &[],
+        );
+        assert_eq!(path_mods.path_mods, set(&["x", "y", "z"]));
+        let encoded: serde_json::Value =
+            serde_json::from_str(&path_mods.encode()).expect("a row decodes");
+        assert_eq!(
+            encoded["nested_path_mods"],
+            serde_json::json!(["inner|x", "inner|y", "|x"])
+        );
+        let top = ModuleRow::of("#[path = \"a.rs\"]\nmod x;\npub mod inner {}\n", &[]);
+        assert!(!top.encode().contains("nested_path_mods"));
+    }
+
     #[test]
     fn a_held_turbofish_is_no_part_of_the_path() {
         assert_eq!(strip_held_turbofish("take::<u8>"), "take");
