@@ -2771,6 +2771,30 @@ pub fn java_anonymous_class_two_heads_down_loses_a_supertype_when_a_text_block_d
         )
 }
 
+/// A headless `Top` of no package appears beside the unchanged one a text
+/// block puts in package `zz`: `Mid`, of no package, now means the two
+/// read in no package, and only the unchanged file's recorded package
+/// tells that the one in `zz` was not among them before.
+pub fn java_anonymous_class_loses_a_supertype_to_a_namesake_beside_a_text_block_one() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Java])
+        .file("src/o/Own.java", JAVA_ANON_OWN)
+        .file("src/a/Top.java", JAVA_ANON_A_TOP)
+        .file("src/n/Top.java", JAVA_TEXT_BLOCK_TOP)
+        .file("src/Mid.java", JAVA_NO_PACKAGE_MID)
+        .file("src/Anon.java", JAVA_NO_PACKAGE_ANON)
+        .write("src/m/Top.java", "public class Top {\n}\n")
+        .edge_before(
+            "method Anon::make::<Mid$anon@3>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+        .no_edge_after(
+            "method Anon::make::<Mid$anon@3>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+}
+
 /// Upstream #2415: in a React app, a Python call never reaches a React hook
 /// by the React resolver's rules, before or after its body changes; the
 /// app's own call still does.
