@@ -383,7 +383,13 @@ impl ScopeText {
             parts.push((start, comma));
             start = comma + 1;
         }
-        if !self.code[start..to].trim().is_empty() {
+        // A span that starts past its end (a pattern's path read on past the
+        // pattern into a bracket) has no part.
+        if self
+            .code
+            .get(start..to)
+            .is_some_and(|rest| !rest.trim().is_empty())
+        {
             parts.push((start, to));
         }
         parts
