@@ -920,10 +920,13 @@ struct Meaning {
 /// One language's type heads for a pass, read once
 /// ([`AncestorSource::read_heads`]): each type, by qualified name, with an
 /// index, and the (scope, written name) meanings of its heads. Each written
-/// name's types ([`NameParts`]), each scope's keys and each meaning's parts
-/// are read when a walk first needs them and are shared by every type that
-/// writes the name in that scope, so a family of namesakes is listed once
-/// per part, not once per type that names it.
+/// name's types ([`NameParts`]) and each meaning's parts are read when a
+/// walk first needs them and are shared by every type that writes the name
+/// in that scope, so a family of namesakes is listed once per part, not
+/// once per type that names it. A scope's keys are read once a pass, when
+/// a meaning of it first needs them, to choose the parts of all its
+/// meanings at once, and dropped then, so the pass holds one scope's keys
+/// at a time, not every scope's.
 #[derive(Debug, Default)]
 pub(crate) struct AncestorIndex {
     ids: HashMap<String, u32>,
@@ -934,7 +937,10 @@ pub(crate) struct AncestorIndex {
     /// Each type's meanings, by index into `meanings`, each once.
     heads: Vec<Box<[u32]>>,
     meanings: Vec<Meaning>,
-    scopes: Vec<OnceLock<HashSet<String>>>,
+    /// Each scope's meanings, by index into `meanings`, in order.
+    scope_meanings: Vec<Box<[u32]>>,
+    /// Set once a scope's keys were read and its meanings' parts chosen.
+    scopes_read: Vec<OnceLock<()>>,
     namesakes: Vec<OnceLock<NameParts>>,
     /// The keys looked up to choose the meanings' parts
     /// ([`Self::meaning_parts`]).
@@ -954,6 +960,7 @@ impl AncestorIndex {
         let mut scope_ids: HashMap<String, u32> = HashMap::new();
         let mut meaning_ids: HashMap<(u32, u32), u32> = HashMap::new();
         let mut heads: Vec<Vec<u32>> = Vec::new();
+        let mut scope_meanings: Vec<Vec<u32>> = Vec::new();
         for head in type_heads {
             let at = match index.ids.get(&head.qualified_name) {
                 Some(&at) => at,
@@ -969,6 +976,7 @@ impl AncestorIndex {
             }
             let scope = *scope_ids.entry(head.scope).or_insert_with_key(|scope| {
                 index.scope_text.push(scope.clone());
+                scope_meanings.push(Vec::new());
                 u32::try_from(index.scope_text.len() - 1).expect("under 2^32 scopes")
             });
             for written in head.writes {
@@ -982,7 +990,10 @@ impl AncestorIndex {
                         name,
                         parts: OnceLock::new(),
                     });
-                    u32::try_from(index.meanings.len() - 1).expect("under 2^32 meanings")
+                    let meaning =
+                        u32::try_from(index.meanings.len() - 1).expect("under 2^32 meanings");
+                    scope_meanings[scope as usize].push(meaning);
+                    meaning
                 });
                 let meanings = &mut heads[at as usize];
                 if !meanings.contains(&meaning) {
@@ -991,7 +1002,11 @@ impl AncestorIndex {
             }
         }
         index.heads = heads.into_iter().map(Vec::into_boxed_slice).collect();
-        index.scopes = (0..index.scope_text.len())
+        index.scope_meanings = scope_meanings
+            .into_iter()
+            .map(Vec::into_boxed_slice)
+            .collect();
+        index.scopes_read = (0..index.scope_text.len())
             .map(|_| OnceLock::new())
             .collect();
         index.namesakes = (0..index.name_text.len())
@@ -1032,49 +1047,78 @@ impl AncestorIndex {
     }
 
     /// The parts of its name the meaning `at` means: those its scope sees,
-    /// or all its name's types. The fewer of the scope's keys and the name's
-    /// part keys are looked up in the other, so a file of many imports
-    /// writing many names pays for neither product.
+    /// or all its name's types. A meaning whose name has parts is chosen
+    /// with every meaning of its scope ([`Self::choose_scope_parts`]).
     fn meaning_parts(&self, at: u32, source: &impl AncestorSource) -> (&NameParts, &[u32]) {
         let meaning = &self.meanings[at as usize];
         let namesakes = self.namesakes(meaning.name, source);
-        let parts = meaning.parts.get_or_init(|| {
+        if meaning.parts.get().is_none() {
             if namesakes.keys.is_empty() {
-                return Box::new([0]);
-            }
-            let seen = self.scopes[meaning.scope as usize].get_or_init(|| {
-                let seen: HashSet<String> = source
-                    .read_scope(&self.scope_text[meaning.scope as usize])
-                    .into_iter()
-                    .collect();
-                self.count_scope_keys_built(seen.len());
-                seen
-            });
-            let mut parts: Vec<u32> = if seen.len() <= namesakes.keys.len() {
-                seen.iter()
-                    .filter_map(|key| {
-                        self.count_key_lookup();
-                        namesakes.keys.get(key).copied()
-                    })
-                    .collect()
+                let _ = meaning.parts.set(Box::new([0]));
             } else {
-                namesakes
-                    .keys
-                    .iter()
-                    .filter_map(|(key, &part)| {
-                        self.count_key_lookup();
-                        seen.contains(key).then_some(part)
-                    })
-                    .collect()
-            };
-            if parts.is_empty() {
-                parts.push(0);
+                self.choose_scope_parts(meaning.scope, source);
             }
-            parts.sort_unstable();
-            parts.dedup();
-            parts.into_boxed_slice()
-        });
+        }
+        let parts = meaning
+            .parts
+            .get()
+            .expect("a scope's meanings are chosen with its keys");
         (namesakes, parts)
+    }
+
+    /// Read scope `scope`'s keys, once a pass, and choose the parts of each
+    /// of its meanings not yet chosen; the keys are dropped then. The fewer
+    /// of the scope's keys and a name's part keys are looked up in the
+    /// other, so a file of many imports writing many names pays for
+    /// neither product.
+    fn choose_scope_parts(&self, scope: u32, source: &impl AncestorSource) {
+        self.scopes_read[scope as usize].get_or_init(|| {
+            let seen: HashSet<String> = source
+                .read_scope(&self.scope_text[scope as usize])
+                .into_iter()
+                .collect();
+            self.count_scope_keys_built(seen.len());
+            for &at in &self.scope_meanings[scope as usize] {
+                let meaning = &self.meanings[at as usize];
+                if meaning.parts.get().is_some() {
+                    continue;
+                }
+                let namesakes = self.namesakes(meaning.name, source);
+                let _ = meaning.parts.set(self.parts_seen(namesakes, &seen));
+            }
+            self.count_scope_keys_dropped(seen.len());
+        });
+    }
+
+    /// The parts of `namesakes` the keys `seen` see, or all its types
+    /// (part 0) when they see none, as when it has no parts.
+    fn parts_seen(&self, namesakes: &NameParts, seen: &HashSet<String>) -> Box<[u32]> {
+        if namesakes.keys.is_empty() {
+            return Box::new([0]);
+        }
+        let mut parts: Vec<u32> = if seen.len() <= namesakes.keys.len() {
+            seen.iter()
+                .filter_map(|key| {
+                    self.count_key_lookup();
+                    namesakes.keys.get(key).copied()
+                })
+                .collect()
+        } else {
+            namesakes
+                .keys
+                .iter()
+                .filter_map(|(key, &part)| {
+                    self.count_key_lookup();
+                    seen.contains(key).then_some(part)
+                })
+                .collect()
+        };
+        if parts.is_empty() {
+            parts.push(0);
+        }
+        parts.sort_unstable();
+        parts.dedup();
+        parts.into_boxed_slice()
     }
 
     #[cfg(test)]
@@ -1095,6 +1139,16 @@ impl AncestorIndex {
 
     #[cfg(not(test))]
     fn count_scope_keys_built(&self, _keys: usize) {}
+
+    #[cfg(test)]
+    fn count_scope_keys_dropped(&self, keys: usize) {
+        self.scope_keys
+            .0
+            .fetch_sub(keys, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(not(test))]
+    fn count_scope_keys_dropped(&self, _keys: usize) {}
 }
 
 /// A set of indexes below a known count: listed while small, then one bit
@@ -20523,12 +20577,10 @@ mod ancestor_bound_tests {
                     chosen += parts.len();
                 }
             }
-            let keys: usize = index
-                .scopes
-                .iter()
-                .filter_map(OnceLock::get)
-                .map(|keys| keys.len())
-                .sum();
+            let keys = index
+                .scope_keys
+                .0
+                .load(std::sync::atomic::Ordering::Relaxed);
             (
                 meanings + listed + chosen + keys,
                 format!(
