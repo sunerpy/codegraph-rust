@@ -5664,6 +5664,19 @@ pub(crate) mod tests {
         /// thread, and the most it held at once.
         static JAVA_WRITER_KEYS: std::cell::Cell<(usize, usize)> =
             const { std::cell::Cell::new((0, 0)) };
+        /// The stored Java head rows the syncs on this thread read with
+        /// their scopes.
+        static JAVA_SCOPED_ROWS_READ: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+    }
+
+    pub(crate) fn note_java_scoped_row_read() {
+        JAVA_SCOPED_ROWS_READ.with(|read| read.set(read.get() + 1));
+    }
+
+    /// The stored rows read with their scopes since the last call.
+    fn take_java_scoped_rows_read() -> usize {
+        JAVA_SCOPED_ROWS_READ.with(|read| read.replace(0))
     }
 
     pub(crate) fn note_java_writer_keys_built() {
@@ -8326,6 +8339,75 @@ pub(crate) mod tests {
         assert_eq!(
             edge_projection(&db),
             fresh_edges("java-namesake-writer-keys-fresh", &initial)
+        );
+    }
+
+    /// A headless file declaring again the name the heads of two files
+    /// extend changes that name's types, so the Java head lane reads what
+    /// those files' scopes mean by it. Beside the changed file's own old
+    /// row, it reads only those two stored rows with their scopes, however
+    /// many other files' heads name something under their own imports.
+    #[test]
+    fn a_java_namesake_change_reads_only_the_writer_rows_with_their_scopes() {
+        const WRITERS: usize = 2;
+        const OTHERS: usize = 60;
+        const IMPORTS: usize = 30;
+        let file = |package: &str, owner: &str, class: &str, base: &str| {
+            let mut text = format!("package {package};\n\n");
+            for k in 0..IMPORTS {
+                text.push_str(&format!("import {owner}{k}.*;\n"));
+            }
+            text.push_str(&format!("\nclass {class} extends {base} {{\n}}\n"));
+            text
+        };
+        let mut files: Vec<(String, String)> = (0..WRITERS)
+            .map(|w| {
+                (
+                    format!("src/q{w}/W.java"),
+                    file(&format!("q{w}"), &format!("z{w}_"), &format!("C{w}"), "N0"),
+                )
+            })
+            .collect();
+        files.extend((0..OTHERS).map(|u| {
+            (
+                format!("src/r{u}/O.java"),
+                file(
+                    &format!("r{u}"),
+                    &format!("y{u}_"),
+                    &format!("D{u}"),
+                    "Base",
+                ),
+            )
+        }));
+        let mut initial = vec![
+            ("src/a/All.java", "package a;\n\nclass N0 {\n}\n"),
+            ("src/b/All.java", "package b;\n\nclass N0 {\n}\n"),
+        ];
+        initial.extend(
+            files
+                .iter()
+                .map(|(path, text)| (path.as_str(), text.as_str())),
+        );
+        let dir = TestDir::new("java-namesake-scoped-rows");
+        let db = default_db_path(dir.path()).unwrap();
+        write_files(dir.path(), &initial);
+        sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+        take_java_writer_scope_names();
+        take_java_scoped_rows_read();
+        let added = ("src/x/All.java", "package x;\n\nclass N0 {\n}\n");
+        write_files(dir.path(), &[added]);
+        sync_changed_paths(dir.path(), &db, [added.0]).unwrap();
+        assert!(take_java_writer_scope_names() > 0, "no writer scope read");
+        let read = take_java_scoped_rows_read();
+        let bound = WRITERS + 1;
+        assert!(
+            read <= bound,
+            "stored rows read with their scopes: {read}, bound {bound}"
+        );
+        initial.push(added);
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges("java-namesake-scoped-rows-fresh", &initial)
         );
     }
 

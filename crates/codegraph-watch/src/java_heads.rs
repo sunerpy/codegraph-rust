@@ -142,9 +142,14 @@ fn read_package(row: Option<&HeadRow>, nodes: &[Node]) -> String {
 }
 
 fn read_row(store: &Store, path: &str) -> Result<Option<HeadRow>> {
-    Ok(store
+    let row = store
         .get_project_metadata(&head_row_key(path))?
-        .and_then(|value| HeadRow::decode(&value)))
+        .and_then(|value| HeadRow::decode(&value));
+    #[cfg(test)]
+    if row.is_some() {
+        crate::sync::tests::note_java_scoped_row_read();
+    }
+    Ok(row)
 }
 
 /// What one sync recorded of a changed file.
@@ -346,7 +351,10 @@ fn stored_rows(store: &Store) -> Result<BTreeMap<String, HeadRow>> {
         .into_iter()
         .filter_map(|(key, value)| {
             let path = key.strip_prefix(HEAD_ROW_KEY_PREFIX)?.to_string();
-            HeadRow::decode(&value).map(|row| (path, row))
+            let row = HeadRow::decode(&value)?;
+            #[cfg(test)]
+            crate::sync::tests::note_java_scoped_row_read();
+            Some((path, row))
         })
         .collect())
 }
