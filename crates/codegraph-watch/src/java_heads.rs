@@ -473,6 +473,8 @@ impl<'r> WriterScopes<'r> {
                 #[cfg(test)]
                 crate::sync::tests::note_java_writer_scope(scope);
                 self.keys.push(scope.keys());
+                #[cfg(test)]
+                crate::sync::tests::note_java_writer_keys_built();
                 *slot.insert(self.keys.len() - 1)
             }
         }
@@ -596,6 +598,8 @@ fn moved_writers(
             }
         }
     }
+    #[cfg(test)]
+    crate::sync::tests::note_java_writer_keys_dropped(scopes.keys.len());
     Ok(moved)
 }
 

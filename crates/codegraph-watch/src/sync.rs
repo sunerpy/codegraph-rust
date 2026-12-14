@@ -5660,6 +5660,29 @@ pub(crate) mod tests {
         /// time it hashed one or built its keys.
         static JAVA_WRITER_SCOPE_NAMES: std::cell::Cell<usize> =
             const { std::cell::Cell::new(0) };
+        /// The writer scope keys sets the Java head lane holds on this
+        /// thread, and the most it held at once.
+        static JAVA_WRITER_KEYS: std::cell::Cell<(usize, usize)> =
+            const { std::cell::Cell::new((0, 0)) };
+    }
+
+    pub(crate) fn note_java_writer_keys_built() {
+        JAVA_WRITER_KEYS.with(|keys| {
+            let (alive, most) = keys.get();
+            keys.set((alive + 1, most.max(alive + 1)));
+        });
+    }
+
+    pub(crate) fn note_java_writer_keys_dropped(sets: usize) {
+        JAVA_WRITER_KEYS.with(|keys| {
+            let (alive, most) = keys.get();
+            keys.set((alive - sets, most));
+        });
+    }
+
+    /// The most writer scope keys sets held at once since the last call.
+    fn take_java_writer_keys_held_at_once() -> usize {
+        JAVA_WRITER_KEYS.with(|keys| keys.replace((0, 0)).1)
     }
 
     pub(crate) fn note_java_writer_scope(scope: &codegraph_resolve::java_scope::HeadScope) {
@@ -8251,6 +8274,58 @@ pub(crate) mod tests {
         assert_eq!(
             edge_projection(&db),
             fresh_edges("java-namesake-writer-scopes-fresh", &initial)
+        );
+    }
+
+    /// A headless file declaring again the name the heads of many files,
+    /// each in its own package with its own on-demand imports, extend
+    /// changes that name's types, so the Java head lane asks what each
+    /// writer file's scope means by it. It holds the keys of one writer
+    /// scope at a time, however many distinct scopes write the name.
+    #[test]
+    fn a_java_namesake_change_holds_one_writer_scopes_keys_at_a_time() {
+        const WRITERS: usize = 40;
+        const IMPORTS: usize = 30;
+        const HELD_AT_ONCE: usize = 1;
+        let writing = |file: usize| {
+            let mut text = format!("package q{file};\n\n");
+            for k in 0..IMPORTS {
+                text.push_str(&format!("import z{file}_{k}.*;\n"));
+            }
+            text.push_str(&format!("\nclass C{file} extends N0 {{\n}}\n"));
+            text
+        };
+        let writers: Vec<(String, String)> = (0..WRITERS)
+            .map(|file| (format!("src/q{file}/W.java"), writing(file)))
+            .collect();
+        let mut initial = vec![
+            ("src/a/All.java", "package a;\n\nclass N0 {\n}\n"),
+            ("src/b/All.java", "package b;\n\nclass N0 {\n}\n"),
+        ];
+        initial.extend(
+            writers
+                .iter()
+                .map(|(path, text)| (path.as_str(), text.as_str())),
+        );
+        let dir = TestDir::new("java-namesake-writer-keys");
+        let db = default_db_path(dir.path()).unwrap();
+        write_files(dir.path(), &initial);
+        sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+        take_java_writer_scope_names();
+        take_java_writer_keys_held_at_once();
+        let added = ("src/x/All.java", "package x;\n\nclass N0 {\n}\n");
+        write_files(dir.path(), &[added]);
+        sync_changed_paths(dir.path(), &db, [added.0]).unwrap();
+        assert!(take_java_writer_scope_names() > 0, "no writer scope read");
+        let held = take_java_writer_keys_held_at_once();
+        assert!(
+            held <= HELD_AT_ONCE,
+            "writer scope keys sets held at once: {held}, bound {HELD_AT_ONCE}"
+        );
+        initial.push(added);
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges("java-namesake-writer-keys-fresh", &initial)
         );
     }
 
