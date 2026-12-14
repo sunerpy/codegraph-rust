@@ -2642,17 +2642,18 @@ impl Store {
         let mut stmt = self.conn.prepare_cached(
             "SELECT id, reference_name FROM unresolved_refs WHERE instr(reference_name, '::') > 0",
         )?;
+        // Each name is read where SQLite holds it, never copied.
         let mut ids = Vec::new();
-        for row in stmt.query_map([], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        })? {
-            let (id, name) = row?;
-            let base = strip_erlang_arity(&name);
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let name = row.get_ref(1)?.as_str()?;
+            let base = strip_erlang_arity(name);
             let tail = base.rfind(['.', ':']).map_or(base, |at| &base[at + 1..]);
-            if (name.contains('/') || names.contains(tail)) && keep(&name) {
-                ids.push(id);
+            if (name.contains('/') || names.contains(tail)) && keep(name) {
+                ids.push(row.get::<_, i64>(0)?);
             }
         }
+        drop(rows);
         ids.sort_unstable();
         let mut by_id = self.conn.prepare_cached(
             "SELECT reference_name, reference_kind, language, file_path, from_node_id, line, col \
