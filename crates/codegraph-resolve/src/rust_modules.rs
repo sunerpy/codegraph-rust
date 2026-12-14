@@ -4144,6 +4144,50 @@ fn reuse() {}
         }
     }
 
+    /// The `use` items a layout reads and the locals a row records as
+    /// holding a module path, at their edges: a `use` right after another's
+    /// `;` (which the first one's match took), one whose tree is whitespace
+    /// alone, a `use` after a brace or a non-ASCII space, a tree across
+    /// lines; a `let` after a word char or a `$`, `let mut` with no name
+    /// after it, a held path with a turbofish, a `==`, a value that opens a
+    /// brace, a typed `let`.
+    #[test]
+    fn a_layout_reads_uses_and_lets_at_their_edges() {
+        let source = "use a::b;use c::d; use  ;\nuse ;\n{use e::f;}\n\u{2028}use g::h;\n\
+                      use\ni::j\n;\nreuse k::l;\n";
+        let layout = RustLayout::read(source);
+        let uses: Vec<String> = layout
+            .uses
+            .iter()
+            .map(|path| format!("{}@{}", path.segs.join("::"), path.at))
+            .collect();
+        let at = |needle: &str| source.find(needle).unwrap();
+        assert_eq!(
+            uses,
+            [
+                format!("a::b@{}", at("use a::b")),
+                format!("e::f@{}", at("{use e::f")),
+                format!("g::h@{}", at("\u{2028}use g::h")),
+                format!("i::j@{}", at("\nuse\ni::j")),
+            ]
+        );
+        let held: Vec<String> = let_held_paths(
+            "let f = crate::a::take;\nlet mut g = super::b::give ;\nlet mut = x::y::z;\n\
+             xlet h = a::b;\n$let i = a::b;\nlet\tj\n=\ta::b::c\n;let k == a::b;\nlet l = {a::b};\n\
+             let m = a::b::<u8>;\nlet n = A::b;\nlet o: T = a::b;\nfn x() { let p = q::r; }\n\
+             let u = a::b; let v = c::d;let w=e::f;",
+        )
+        .into_iter()
+        .map(|(leaf, local)| format!("{local}={leaf}"))
+        .collect();
+        assert_eq!(
+            held,
+            [
+                "m=b", "u=b", "j=c", "v=d", "w=f", "g=give", "p=r", "f=take", "mut=z",
+            ]
+        );
+    }
+
     /// Blanking keeps each char of code whole and writes one space for each
     /// byte of a char in a comment, a string or a char literal, newlines
     /// kept, so every offset is the source's.
