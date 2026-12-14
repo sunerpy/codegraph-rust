@@ -940,6 +940,12 @@ pub(crate) struct AncestorIndex {
     /// ([`Self::meaning_parts`]).
     #[cfg(test)]
     key_lookups: std::sync::atomic::AtomicUsize,
+    /// The scope keys the index holds, and the most it held at once.
+    #[cfg(test)]
+    scope_keys: (
+        std::sync::atomic::AtomicUsize,
+        std::sync::atomic::AtomicUsize,
+    ),
 }
 
 impl AncestorIndex {
@@ -1037,10 +1043,12 @@ impl AncestorIndex {
                 return Box::new([0]);
             }
             let seen = self.scopes[meaning.scope as usize].get_or_init(|| {
-                source
+                let seen: HashSet<String> = source
                     .read_scope(&self.scope_text[meaning.scope as usize])
                     .into_iter()
-                    .collect()
+                    .collect();
+                self.count_scope_keys_built(seen.len());
+                seen
             });
             let mut parts: Vec<u32> = if seen.len() <= namesakes.keys.len() {
                 seen.iter()
@@ -1077,6 +1085,16 @@ impl AncestorIndex {
 
     #[cfg(not(test))]
     fn count_key_lookup(&self) {}
+
+    #[cfg(test)]
+    fn count_scope_keys_built(&self, keys: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let held = self.scope_keys.0.fetch_add(keys, Relaxed) + keys;
+        self.scope_keys.1.fetch_max(held, Relaxed);
+    }
+
+    #[cfg(not(test))]
+    fn count_scope_keys_built(&self, _keys: usize) {}
 }
 
 /// A set of indexes below a known count: listed while small, then one bit
@@ -20529,6 +20547,16 @@ mod ancestor_bound_tests {
             })
         }
 
+        /// The most scope keys the pass held at once.
+        pub(crate) fn scope_keys_most_held(&self) -> usize {
+            self.index.get().map_or(0, |index| {
+                index
+                    .scope_keys
+                    .1
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            })
+        }
+
         /// The types the written names of the type `qualified`'s heads mean,
         /// by qualified name, each once, in order.
         pub(crate) fn direct(&self, source: &impl AncestorSource, qualified: &str) -> Vec<String> {
@@ -20917,6 +20945,72 @@ mod ancestor_bound_tests {
             lookups <= bound,
             "choosing the parts of {WRITERS} meanings looked up {lookups} keys, over {bound} for one file key and {} name keys each",
             3 * NAMESAKES
+        );
+    }
+
+    /// Many files write `N`, which packages `a` and `b` both declare, each
+    /// file of its own package with on-demand imports of its own, so each
+    /// file's meaning of `N` reads the file's keys. The pass holds one
+    /// file's keys at a time, never every writer's.
+    #[test]
+    fn the_pass_holds_one_scopes_keys_at_a_time() {
+        const WRITERS: usize = 60;
+        const IMPORTS: usize = 40;
+        let mut files = vec![
+            (
+                "src/o/Own.java".to_string(),
+                "package o;\n\npublic class Own {\n    public interface Reader {}\n}\n".to_string(),
+            ),
+            (
+                "src/o/Sub.java".to_string(),
+                "package o;\n\npublic class Sub extends Own {}\n".to_string(),
+            ),
+            (
+                "src/a/N.java".to_string(),
+                "package a;\n\npublic class N {}\n".to_string(),
+            ),
+            (
+                "src/b/N.java".to_string(),
+                "package b;\n\npublic class N {}\n".to_string(),
+            ),
+        ];
+        for writer in 0..WRITERS {
+            let mut text = format!("package s{writer};\n\n");
+            for import in 0..IMPORTS {
+                text.push_str(&format!("import z{writer}_{import}.*;\n"));
+            }
+            text.push_str("\nclass C extends N {\n    Reader r() { return null; }\n}\n");
+            files.push((format!("src/s{writer}/C.java"), text));
+        }
+        let (root, store) = indexed_java_files("scope-keys-held", &files);
+        let store_context =
+            crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+        let reader = store_context
+            .get_nodes_by_qualified_name("o::Own::Reader")
+            .pop()
+            .expect("Own's Reader");
+        let tables = std::sync::Arc::new(super::NameMatcherTables::default());
+        let context = crate::counted_context::CountedContext::with_name_matcher_tables(
+            &store_context,
+            std::sync::Arc::clone(&tables),
+        );
+        let site_line = 5 + IMPORTS;
+        let seen: Vec<usize> = (0..WRITERS)
+            .filter(|writer| {
+                let (path, text) = &files[4 + writer];
+                let reference = reader_on(path, text, site_line);
+                crate::java_scope::JavaTypeSite::new(&reference).visible(&reader, &context)
+            })
+            .collect();
+        let memo = tables.java_ancestors();
+        let (most, (_, meanings)) = (memo.scope_keys_most_held(), memo.entries());
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(seen.is_empty(), "s{seen:?}.C see Own's Reader");
+        assert_eq!(meanings, WRITERS, "the meanings read");
+        let bound = 1 + IMPORTS;
+        assert!(
+            most <= bound,
+            "the pass held {most} scope keys at once, over one file's {bound}"
         );
     }
 
