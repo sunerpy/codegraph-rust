@@ -3345,6 +3345,7 @@ fn held_lets(code: &str) -> Vec<(&str, &str)> {
 }
 
 /// [`held_paths_of_code`] of `source`, blanked first, as a row reads it.
+#[cfg(test)]
 fn let_held_paths(source: &str) -> BTreeSet<(String, String)> {
     if !source.contains("let") || !source.contains("::") {
         return BTreeSet::new();
@@ -3556,7 +3557,8 @@ pub struct ModuleRow {
 impl ModuleRow {
     /// The row of `text`, a Rust file whose extraction gave `nodes`.
     pub fn of(text: &str, nodes: &[Node]) -> Self {
-        let layout = RustLayout::read(text);
+        let code = blank_rust_code(text);
+        let layout = RustLayout::of_code(&code);
         let lines = LineIndex::new(text);
         // Each inline module's path of names from the file's top level. The
         // second and later inline modules of one name in one module (cfg
@@ -3662,7 +3664,11 @@ impl ModuleRow {
                 }
             }
         }
-        row.held = let_held_paths(text);
+        // The held lets of the text the layout read, for a text that can
+        // hold one.
+        if text.contains("let") && text.contains("::") {
+            row.held = held_paths_of_code(&code);
+        }
         // The module-level items in source order: a restricted one is kept
         // by its block and its place among its module's items of its name,
         // the second and later as `name#2`, …, since a glob from outside
