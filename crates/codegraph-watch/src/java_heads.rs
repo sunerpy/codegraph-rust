@@ -547,6 +547,12 @@ fn namesakes_of(
     ))
 }
 
+/// How many types a name's namesakes before and after the changes hold.
+#[cfg(test)]
+fn namesakes_types(sides: &(JavaNamesakes, JavaNamesakes)) -> usize {
+    sides.0.all().count() + sides.1.all().count()
+}
+
 /// Where the heads of a file writing a name after a sync's changes read
 /// it in: an unchanged file's scope is in its stored row, read when the
 /// file's turn comes; a changed file's in its new row.
@@ -658,6 +664,8 @@ fn moved_writers(
                 Some(keys) => {
                     if !namesakes.contains_key(name) {
                         let sides = namesakes_of(store, changes, rows, name, &mut declared)?;
+                        #[cfg(test)]
+                        crate::sync::tests::note_java_namesakes_built(namesakes_types(&sides));
                         namesakes.insert(name, sides);
                     }
                     let (before, after) = &namesakes[name];
@@ -672,6 +680,10 @@ fn moved_writers(
             if let Some(left) = files_left.get_mut(name) {
                 *left -= 1;
                 if *left == 0 {
+                    #[cfg(test)]
+                    if let Some(sides) = namesakes.get(name) {
+                        crate::sync::tests::note_java_namesakes_dropped(namesakes_types(sides));
+                    }
                     namesakes.remove(name);
                 }
             }

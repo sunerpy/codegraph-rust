@@ -5668,6 +5668,30 @@ pub(crate) mod tests {
         /// their scopes.
         static JAVA_SCOPED_ROWS_READ: std::cell::Cell<usize> =
             const { std::cell::Cell::new(0) };
+        /// The Java types of seed names the Java head lane holds on this
+        /// thread, each name's before and after the changes, and the most
+        /// it held at once.
+        static JAVA_NAMESAKES_HELD: std::cell::Cell<(usize, usize)> =
+            const { std::cell::Cell::new((0, 0)) };
+    }
+
+    pub(crate) fn note_java_namesakes_built(types: usize) {
+        JAVA_NAMESAKES_HELD.with(|held| {
+            let (alive, most) = held.get();
+            held.set((alive + types, most.max(alive + types)));
+        });
+    }
+
+    pub(crate) fn note_java_namesakes_dropped(types: usize) {
+        JAVA_NAMESAKES_HELD.with(|held| {
+            let (alive, most) = held.get();
+            held.set((alive - types, most));
+        });
+    }
+
+    /// The most seed name types held at once since the last call.
+    fn take_java_namesakes_held_at_once() -> usize {
+        JAVA_NAMESAKES_HELD.with(|held| held.replace((0, 0)).1)
     }
 
     pub(crate) fn note_java_scoped_row_read() {
@@ -8408,6 +8432,65 @@ pub(crate) mod tests {
         assert_eq!(
             edge_projection(&db),
             fresh_edges("java-namesake-scoped-rows-fresh", &initial)
+        );
+    }
+
+    /// A headless file declaring again every name the heads of two files
+    /// extend, each name already declared in three packages, changes the
+    /// types of each name, so the Java head lane compares what both
+    /// writer files mean by each name before and after. It holds one
+    /// name's types at a time, however many names the two files write.
+    #[test]
+    fn a_java_namesake_change_holds_one_names_types_at_a_time() {
+        const PACKAGES: usize = 3;
+        const NAMES: usize = 200;
+        const WRITERS: usize = 2;
+        let declaring = |package: &str| {
+            let mut text = format!("package {package};\n\n");
+            for j in 0..NAMES {
+                text.push_str(&format!("class N{j} {{\n}}\n"));
+            }
+            text
+        };
+        let writing = |file: usize| {
+            let mut text = format!("package q{file};\n\nimport p0.*;\n\n");
+            for j in 0..NAMES {
+                text.push_str(&format!("class C{j} extends N{j} {{\n}}\n"));
+            }
+            text
+        };
+        let declared: Vec<(String, String)> = (0..PACKAGES)
+            .map(|p| (format!("src/p{p}/All.java"), declaring(&format!("p{p}"))))
+            .collect();
+        let writers: Vec<(String, String)> = (0..WRITERS)
+            .map(|file| (format!("src/q{file}/Big.java"), writing(file)))
+            .collect();
+        let mut initial: Vec<(&str, &str)> = declared
+            .iter()
+            .chain(&writers)
+            .map(|(path, text)| (path.as_str(), text.as_str()))
+            .collect();
+        let dir = TestDir::new("java-namesake-types-held");
+        let db = default_db_path(dir.path()).unwrap();
+        write_files(dir.path(), &initial);
+        sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+        take_java_writer_scope_names();
+        take_java_namesakes_held_at_once();
+        let x = declaring("x");
+        let added = ("src/x/All.java", x.as_str());
+        write_files(dir.path(), &[added]);
+        sync_changed_paths(dir.path(), &db, [added.0]).unwrap();
+        assert!(take_java_writer_scope_names() > 0, "no writer scope read");
+        let held = take_java_namesakes_held_at_once();
+        let bound = PACKAGES + (PACKAGES + 1);
+        assert!(
+            held > 0 && held <= bound,
+            "seed name types held at once: {held}, bound {bound}"
+        );
+        initial.push(added);
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges("java-namesake-types-held-fresh", &initial)
         );
     }
 
