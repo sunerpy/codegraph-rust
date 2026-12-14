@@ -452,6 +452,33 @@ fn unchanged_read_package(
     })
 }
 
+/// The distinct scopes of the files whose heads write a name a sync's type
+/// changes seed, each with its keys ([`HeadScope::keys`]).
+#[derive(Default)]
+struct WriterScopes<'r> {
+    index: HashMap<&'r HeadScope, usize>,
+    keys: Vec<HashSet<String>>,
+}
+
+impl<'r> WriterScopes<'r> {
+    /// `scope`'s index among the distinct scopes, its keys built the first
+    /// time it is seen: one pass over its package and imports to tell it
+    /// apart, and one to build them.
+    fn index_of(&mut self, scope: &'r HeadScope) -> usize {
+        #[cfg(test)]
+        crate::sync::tests::note_java_writer_scope(scope);
+        match self.index.entry(scope) {
+            std::collections::hash_map::Entry::Occupied(found) => *found.get(),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                #[cfg(test)]
+                crate::sync::tests::note_java_writer_scope(scope);
+                self.keys.push(scope.keys());
+                *slot.insert(self.keys.len() - 1)
+            }
+        }
+    }
+}
+
 /// The names of the heads whose meaning of one of `names` its types'
 /// changes ([`type_seeds`]) move. Each name's types before and after the
 /// changes, each by qualified name and read package ([`JavaNamesakes`]),
@@ -462,7 +489,10 @@ fn unchanged_read_package(
 /// class instantiating a name starts its walk from all the name's types,
 /// so it moves only when one whose head writes a name comes, goes or takes
 /// another qualified name, which moves that type's row, and the row's lane
-/// sends the anonymous class whole.
+/// sends the anonymous class whole. Each writer file's scope is read once
+/// to tell it apart and each distinct one's keys are built once, so a name
+/// costs, for each scope writing it, two meanings looked up from the fewer
+/// of the scope's keys and the name's part keys.
 fn moved_writers(
     store: &Store,
     changes: &JavaChanges,
@@ -491,27 +521,32 @@ fn moved_writers(
                 .filter_map(|change| change.new_row.as_ref()),
         ),
     );
-    // Each name a head writes to the ancestor walk, with the scopes of the
-    // files writing it and the names of the entries there.
-    let mut writers: HashMap<&str, HashMap<&HeadScope, BTreeSet<&str>>> = HashMap::new();
+    // Each name a head writes to the ancestor walk, with the scopes (by
+    // index) of the files writing it and the names of the entries there.
+    // A file's scope is told apart once however many of the names its
+    // heads write.
+    let mut scopes = WriterScopes::default();
+    let mut writers: HashMap<&str, BTreeMap<usize, BTreeSet<&str>>> = HashMap::new();
     for row in unchanged_rows().chain(
         changes
             .changes
             .values()
             .filter_map(|change| change.new_row.as_ref()),
     ) {
+        let mut row_scope = None;
         for entry in &row.entries {
-            for written in &entry.ancestors {
-                if names.contains(written) {
-                    #[cfg(test)]
-                    crate::sync::tests::note_java_writer_scope(&row.scope);
-                    writers
-                        .entry(written.as_str())
-                        .or_default()
-                        .entry(&row.scope)
-                        .or_default()
-                        .insert(entry.name.as_str());
-                }
+            for written in entry
+                .ancestors
+                .iter()
+                .filter(|written| names.contains(*written))
+            {
+                let scope = *row_scope.get_or_insert_with(|| scopes.index_of(&row.scope));
+                writers
+                    .entry(written.as_str())
+                    .or_default()
+                    .entry(scope)
+                    .or_default()
+                    .insert(entry.name.as_str());
             }
         }
     }
@@ -553,11 +588,9 @@ fn moved_writers(
                 .collect()
         };
         for (scope, entries) in writers.get(name.as_str()).into_iter().flatten() {
-            #[cfg(test)]
-            crate::sync::tests::note_java_writer_scope(scope);
-            let keys = scope.keys();
-            if writing(before.meaning(&keys), &headed_before)
-                != writing(after.meaning(&keys), &headed_after)
+            let keys = &scopes.keys[*scope];
+            if writing(before.meaning(keys), &headed_before)
+                != writing(after.meaning(keys), &headed_after)
             {
                 moved.extend(entries.iter().map(|entry| (*entry).to_string()));
             }
