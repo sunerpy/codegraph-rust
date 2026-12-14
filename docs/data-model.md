@@ -638,10 +638,13 @@ declares `pub` of any reach but `pub(self)`, inline or not, as `block path|name`
 the names of the items it declares at module level (never an `impl`'s or a
 function's), those an inline module declares as `block path/name`, and whether
 a walk can follow it (its braces close and every `use` reads to its `;` with
-its braces paired), every list sorted. `held`, `nested_mods`, `pub_mods`,
+its braces paired), every list sorted. In every block path the second and later
+inline modules of one name in one module (cfg alternatives) are `name#2`,
+`name#3`, …, since a path from another file reads the first. `held`, `nested_mods`, `pub_mods`,
 `reaches` and `nested` are left out when empty. A Rust file with none of these and balanced braces has no row. They are written, withdrawn and checked like the head rows under
-`rust_modules_version` (1); a sync that finds it missing or at another version
-re-resolves every Rust file and rebuilds the rows. Neither is a canonical
+`rust_modules_version` (2: the rows record `nested_mods` and key apart inline modules
+of one name); a sync that finds it missing or at another version
+re-resolves every Rust file and rebuilds the rows instead of comparing them. Neither is a canonical
 surface.
 
 The Play routes lane stores no rows, only its marker: `play_routes_version` (1)

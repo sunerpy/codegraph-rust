@@ -1315,7 +1315,7 @@ type of its name, and the `rust_receivers_version` marker is withdrawn and resto
 others; a bare Rust name's scope, and a Rust `use` or module path, read other files' module
 structure (upstream #3014): each Rust file's `rust_module:<path>` row records its module-level
 `use`s and how far each `pub` reaches, the names its `use`s rename, its `mod` declarations (and which reach outside
-their module, and the block of each `mod` line of a name an inline module declares by one) and `#[path]` attributes, its inline modules, its module-level items (and which have a restricted `pub`)
+their module, and the block of each `mod` line of a name an inline module declares by one) and `#[path]` attributes, its inline modules (the second and later of one name in one module, cfg alternatives, keyed apart as `name#2`, …, since a path from another file reads the first), its module-level items (and which have a restricted `pub`)
 and whether its braces close and its `use`s read, and a sync compares a changed
 file's row before and after the change and touches the names whose reach moved — the name
 and item of a module-level `use` that came or went, and what a path finds in the module of
@@ -1463,8 +1463,8 @@ is a touched name re-resolve at their sites however many share the tail, and so 
 name's module convention links to the file of a module of that name (`z()` to `src/z.rs`,
 `src/z/mod.rs` or a project crate's root), from the unchanged Rust files, when the lane or the sync
 touches the name; the `rust_modules_version` marker is
-withdrawn and restored with the others, and a sync that finds it missing re-resolves every Rust
-file and rebuilds the rows; the `Cargo.toml` files at or above a Rust file are no source files
+withdrawn and restored with the others, and a sync that finds it missing or at another version
+re-resolves every Rust file and rebuilds the rows; the `Cargo.toml` files at or above a Rust file are no source files
 (a `Cargo.toml` change is the control-input lane's, below);
 a Spring config file (`application.yml`, `bootstrap-dev.properties`, …) that a sync of a
 Spring project rebuilds or removes re-resolves every reference a key can bind (a Java or

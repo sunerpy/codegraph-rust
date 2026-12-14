@@ -3288,6 +3288,9 @@ pub struct ModuleRow {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub reaches: BTreeSet<String>,
     /// The inline modules, by the path of names from the file's top level.
+    /// In this and every other entry's block path, the second and later
+    /// inline modules of one name in one module (cfg alternatives) are
+    /// `name#2`, `name#3`, …: a path from another file reads the first.
     pub blocks: BTreeSet<String>,
     /// The names of the items the file declares at module level (in an
     /// inline module too), never an `impl`'s or a function's.

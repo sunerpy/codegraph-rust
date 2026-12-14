@@ -10,7 +10,9 @@
 //! ([`ModuleRow`]: its module-level `use`s with their reach, the names its
 //! `use`s rename, its `mod` declarations and those that reach outside their
 //! module, with the block of each `mod` line of a name an inline module
-//! declares by one, its inline modules, its module-level items and those
+//! declares by one, its inline modules (the second and later of one name in
+//! one module, cfg alternatives, as `name#2`, …: a path from another file
+//! reads the first), its module-level items and those
 //! whose `pub` is restricted, whether its braces close and its `use`s
 //! read). A sync compares a changed file's row before and after the change
 //! and touches the names whose reach moved; a `mod` line that moved between
@@ -524,7 +526,9 @@ fn is_within(inner: &str, outer: &str, roots: &Roots) -> bool {
 
 /// A module a `use` path may name: a file's own (`block` empty), or an
 /// inline module of the file, by its path of names from the file's top
-/// level (`outer/inner`).
+/// level (`outer/inner`). Of the inline modules of one name in one module,
+/// a path walks into the first; a row's entries of the others (`inner#2`)
+/// name no module a path walks into.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Target {
     file: String,
