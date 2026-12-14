@@ -207,11 +207,9 @@ impl Reach {
     /// The reach of the `pub` that ends just before `at` in blanked `code`,
     /// `Private` for none.
     fn before(code: &str, at: usize) -> Self {
-        match pub_before_pattern().captures(tail_before(code, at, 160)) {
+        match trailing_pub(tail_before(code, at, 160)) {
             None => Self::Private,
-            Some(captures) => captures
-                .get(1)
-                .map_or(Self::Pub, |inner| Self::of_restriction(inner.as_str())),
+            Some(inside) => inside.map_or(Self::Pub, Self::of_restriction),
         }
     }
 
@@ -295,10 +293,23 @@ fn use_pattern() -> &'static Regex {
     PATTERN.get_or_init(|| Regex::new(r"(?:^|[;{}\s])use\s+([^;]+);").expect("Rust use pattern"))
 }
 
-/// The start of a `use` item, whether or not its `;` comes.
-fn use_keyword_pattern() -> &'static Regex {
-    static PATTERN: OnceLock<Regex> = OnceLock::new();
-    PATTERN.get_or_init(|| Regex::new(r"(?:^|[;{}\s])use\s").expect("Rust use keyword"))
+/// Whether `byte` is a word byte of ASCII, as `(?-u:\b)` reads one.
+fn is_ascii_word(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// Whether `text` holds the start of a `use` item, whether or not its `;`
+/// comes: `use` at its start or after a `;`, a brace or whitespace, with
+/// whitespace after it, as `(?:^|[;{}\s])use\s` finds one (whitespace is the
+/// White_Space property, which `\s` and `char::is_whitespace` read).
+fn holds_use_keyword(text: &str) -> bool {
+    text.match_indices("use").any(|(at, _)| {
+        text[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|before| matches!(before, ';' | '{' | '}') || before.is_whitespace())
+            && text[at + 3..].starts_with(char::is_whitespace)
+    })
 }
 
 /// Whether the braces of a `use` tree pair: none closes before it opens,
@@ -318,20 +329,51 @@ fn use_tree_braces_pair(tree: &str) -> bool {
     depth == 0
 }
 
-fn pub_before_pattern() -> &'static Regex {
-    static PATTERN: OnceLock<Regex> = OnceLock::new();
-    PATTERN.get_or_init(|| {
-        Regex::new(r"(?-u:\b)pub(?:\s*\(([^()]*)\))?\s*$").expect("Rust pub pattern")
+/// The inside of the restriction that `text` starts with past whitespace,
+/// `(…)` with no parenthesis inside, and the rest of `text` after it.
+fn restriction_at(text: &str) -> Option<(&str, &str)> {
+    let inside = text.trim_start().strip_prefix('(')?;
+    let close = inside.find(['(', ')'])?;
+    (inside.as_bytes()[close] == b')').then(|| (&inside[..close], &inside[close + 1..]))
+}
+
+/// The occurrences of `word` in `text` at an ASCII word boundary before it.
+fn words<'t>(text: &'t str, word: &'t str) -> impl Iterator<Item = usize> + 't {
+    text.match_indices(word)
+        .map(|(at, _)| at)
+        .filter(move |at| *at == 0 || !is_ascii_word(text.as_bytes()[at - 1]))
+}
+
+/// The `pub` that ends `text`, bare or restricted, with whitespace alone
+/// after it, as `(?-u:\b)pub(?:\s*\(([^()]*)\))?\s*$` finds the first:
+/// `Some(None)` for a bare `pub`, `Some(Some(inside))` for `pub(inside)`.
+fn trailing_pub(text: &str) -> Option<Option<&str>> {
+    words(text, "pub").find_map(|at| {
+        let rest = &text[at + 3..];
+        if rest.trim_start().is_empty() {
+            return Some(None);
+        }
+        let (inside, after) = restriction_at(rest)?;
+        after.trim_start().is_empty().then_some(Some(inside))
     })
 }
 
-/// A restricted `pub(…)`: `pub(crate)`, `pub(super)`, `pub(self)`,
-/// `pub(in path)`.
-fn restricted_pub_pattern() -> &'static Regex {
-    static PATTERN: OnceLock<Regex> = OnceLock::new();
-    PATTERN.get_or_init(|| {
-        Regex::new(r"(?-u:\b)pub\s*\(([^()]*)\)").expect("Rust restricted pub pattern")
-    })
+/// Each restricted `pub(…)` of `code` (`pub(crate)`, `pub(super)`,
+/// `pub(self)`, `pub(in path)`) in order, as `(?-u:\b)pub\s*\(([^()]*)\)`
+/// finds them: where its `pub` starts and its restriction's inside.
+fn restricted_pubs(code: &str) -> Vec<(usize, &str)> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    for at in words(code, "pub") {
+        if at < from {
+            continue;
+        }
+        if let Some((inside, after)) = restriction_at(&code[at + 3..]) {
+            out.push((at, inside));
+            from = code.len() - after.len();
+        }
+    }
+    out
 }
 
 fn path_mod_pattern() -> &'static Regex {
@@ -344,27 +386,103 @@ fn path_mod_pattern() -> &'static Regex {
     })
 }
 
-fn mod_decl_pattern() -> &'static Regex {
-    static PATTERN: OnceLock<Regex> = OnceLock::new();
-    PATTERN.get_or_init(|| {
-        Regex::new(r"(?-u:\b)mod\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)\s*;")
-            .expect("Rust mod decl pattern")
-    })
+/// A module's head: `mod name;` or `mod name {`.
+struct ModHead<'c> {
+    /// Where its `mod` starts.
+    at: usize,
+    name: &'c str,
+    /// Just past its `;` or `{`.
+    end: usize,
+    /// Whether a `{` ends it.
+    block: bool,
 }
 
-fn mod_block_pattern() -> &'static Regex {
-    static PATTERN: OnceLock<Regex> = OnceLock::new();
-    PATTERN.get_or_init(|| {
-        Regex::new(r"(?-u:\b)mod\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)\s*\{")
-            .expect("Rust mod block pattern")
-    })
+/// Every module head of `code` in order: `mod` at an ASCII word boundary,
+/// whitespace, a name with or without `r#`, whitespace or none, then `;` or
+/// `{`, as `(?-u:\b)mod\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)\s*;` and its `\{`
+/// twin find them. No `mod` inside a head starts another (one in its name
+/// has a word byte or no whitespace after it), so one pass finds both.
+fn mod_heads(code: &str) -> Vec<ModHead<'_>> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    for at in words(code, "mod") {
+        if at < from {
+            continue;
+        }
+        let after = &code[at + 3..];
+        let rest = after.trim_start();
+        if rest.len() == after.len() {
+            continue;
+        }
+        let rest = rest.strip_prefix("r#").unwrap_or(rest);
+        let len = rest.bytes().take_while(|byte| is_ascii_word(*byte)).count();
+        if len == 0 || rest.as_bytes()[0].is_ascii_digit() {
+            continue;
+        }
+        let tail = rest[len..].trim_start();
+        let block = match tail.as_bytes().first() {
+            Some(b';') => false,
+            Some(b'{') => true,
+            _ => continue,
+        };
+        let end = code.len() - tail.len() + 1;
+        out.push(ModHead {
+            at,
+            name: &rest[..len],
+            end,
+            block,
+        });
+        from = end;
+    }
+    out
 }
 
-fn use_token_pattern() -> &'static Regex {
-    static PATTERN: OnceLock<Regex> = OnceLock::new();
-    PATTERN.get_or_init(|| {
-        Regex::new(r"(?:r#)?\$?[A-Za-z_][A-Za-z0-9_]*|::|[{},*]").expect("Rust use token")
-    })
+/// The tokens of a `use` tree in order: a name, with its `r#` or a macro's
+/// `$`, `::`, a brace, a comma or `*`, whatever else skipped, as
+/// `(?:r#)?\$?[A-Za-z_][A-Za-z0-9_]*|::|[{},*]` finds them.
+fn use_tokens(tree: &str) -> Vec<&str> {
+    let bytes = tree.as_bytes();
+    // The end of a name, with a macro's `$`, that starts at `at`.
+    let name_end = |at: usize| -> Option<usize> {
+        let start = if bytes.get(at) == Some(&b'$') {
+            at + 1
+        } else {
+            at
+        };
+        let first = *bytes.get(start)?;
+        if !(first.is_ascii_alphabetic() || first == b'_') {
+            return None;
+        }
+        Some(
+            start
+                + 1
+                + bytes[start + 1..]
+                    .iter()
+                    .take_while(|byte| is_ascii_word(**byte))
+                    .count(),
+        )
+    };
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let raw = if bytes[at..].starts_with(b"r#") {
+            name_end(at + 2)
+        } else {
+            None
+        };
+        let end = raw
+            .or_else(|| name_end(at))
+            .or_else(|| bytes[at..].starts_with(b"::").then_some(at + 2))
+            .or_else(|| matches!(bytes[at], b'{' | b'}' | b',' | b'*').then_some(at + 1));
+        match end {
+            Some(end) => {
+                out.push(&tree[at..end]);
+                at = end;
+            }
+            None => at += 1,
+        }
+    }
+    out
 }
 
 /// The slice of `text` that ends at `end` and starts at most `back` bytes
@@ -382,10 +500,7 @@ fn tail_before(text: &str, end: usize, back: usize) -> &str {
 /// `crate::sync::watch` and `Rx` to `crate::sync::watch::Receiver`, and
 /// globs `crate::sync` (local `None`).
 pub(crate) fn use_tree_bindings(tree: &str) -> Vec<(Vec<String>, Option<String>)> {
-    let tokens: Vec<&str> = use_token_pattern()
-        .find_iter(tree)
-        .map(|m| m.as_str())
-        .collect();
+    let tokens = use_tokens(tree);
     let mut out = Vec::new();
     let mut at = 0;
     while at < tokens.len() {
@@ -535,12 +650,11 @@ impl RustLayout {
             .map(|(at, _)| at)
             .collect();
         // The inline modules.
-        let heads: HashMap<usize, String> = mod_block_pattern()
-            .captures_iter(&code)
-            .filter_map(|captures| {
-                let whole = captures.get(0)?;
-                Some((whole.end() - 1, captures.get(1)?.as_str().to_string()))
-            })
+        let mod_heads = mod_heads(&code);
+        let heads: HashMap<usize, String> = mod_heads
+            .iter()
+            .filter(|head| head.block)
+            .map(|head| (head.end - 1, head.name.to_string()))
             .collect();
         let mut open: Vec<Option<usize>> = Vec::new();
         let mut inner: Option<usize> = None;
@@ -584,7 +698,7 @@ impl RustLayout {
             };
             let keyword = whole.start() + whole.as_str().find("use").unwrap_or(0);
             let reach = Reach::before(&code, keyword);
-            marks.push(pub_before_pattern().is_match(tail_before(&code, keyword, 160)));
+            marks.push(trailing_pub(tail_before(&code, keyword, 160)).is_some());
             // A tree whose braces don't pair before its `;` can't be read.
             if !use_tree_braces_pair(tree.as_str()) {
                 layout.uses_read = false;
@@ -593,7 +707,7 @@ impl RustLayout {
         }
         // A `use` after the file's last `;` never ends.
         let last = code.rfind(';').map_or(0, |at| at + 1);
-        if use_keyword_pattern().is_match(&code[last..]) {
+        if holds_use_keyword(&code[last..]) {
             layout.uses_read = false;
         }
         let module_opens: HashSet<usize> = layout.blocks.iter().map(|b| b.open).collect();
@@ -646,41 +760,28 @@ impl RustLayout {
                     .push((block_at(&layout.blocks, at), name.as_str().to_string()));
             }
         }
-        for captures in mod_decl_pattern().captures_iter(&code) {
-            let (Some(whole), Some(name)) = (captures.get(0), captures.get(1)) else {
-                continue;
-            };
-            if !path_mod_at.contains(&whole.start()) {
-                layout.mods.insert(name.as_str().to_string());
-                layout.mod_lines.push((
-                    block_at(&layout.blocks, whole.start()),
-                    name.as_str().to_string(),
-                ));
+        for head in mod_heads.iter().filter(|head| !head.block) {
+            if !path_mod_at.contains(&head.at) {
+                layout.mods.insert(head.name.to_string());
+                layout
+                    .mod_lines
+                    .push((block_at(&layout.blocks, head.at), head.name.to_string()));
             }
         }
         // Every declaration, `mod name;` or `mod name {`, by the inline
         // module it is in, and how far its `pub` reaches: the declarations
         // under either cfg give the wider reach.
-        for pattern in [mod_decl_pattern(), mod_block_pattern()] {
-            for captures in pattern.captures_iter(&code) {
-                let (Some(whole), Some(name)) = (captures.get(0), captures.get(1)) else {
-                    continue;
-                };
-                let at = whole.start();
-                let reach = Reach::before(&code, at);
-                let key = (block_at(&layout.blocks, at), name.as_str().to_string());
+        for block in [false, true] {
+            for head in mod_heads.iter().filter(|head| head.block == block) {
+                let reach = Reach::before(&code, head.at);
+                let key = (block_at(&layout.blocks, head.at), head.name.to_string());
                 let entry = layout.mod_decls.entry(key).or_insert(Reach::Private);
                 *entry = std::mem::replace(entry, Reach::Private).widest(reach);
             }
         }
         // Every restricted `pub(…)`, where an item's text starts.
-        for captures in restricted_pub_pattern().captures_iter(&code) {
-            let (Some(whole), Some(inner)) = (captures.get(0), captures.get(1)) else {
-                continue;
-            };
-            layout
-                .restricted
-                .push((whole.start(), Reach::of_restriction(inner.as_str())));
+        for (at, inside) in restricted_pubs(&code) {
+            layout.restricted.push((at, Reach::of_restriction(inside)));
         }
         // Kept for the whole pass, once per file: no room past what it holds.
         layout.named.shrink_to_fit();
@@ -3968,6 +4069,78 @@ fn reuse() {}
             ("\u{3000}use\u{2028}", true),
         ] {
             assert_eq!(RustLayout::read(tail).uses_read, !open, "{tail:?}");
+        }
+    }
+
+    /// Each scanner a layout reads with finds what its pattern finds, on
+    /// text made of the pieces those patterns turn on.
+    #[test]
+    fn the_layout_scanners_find_what_their_patterns_find() {
+        let use_keyword = Regex::new(r"(?:^|[;{}\s])use\s").unwrap();
+        let pub_before = Regex::new(r"(?-u:\b)pub(?:\s*\(([^()]*)\))?\s*$").unwrap();
+        let restricted = Regex::new(r"(?-u:\b)pub\s*\(([^()]*)\)").unwrap();
+        let decl = Regex::new(r"(?-u:\b)mod\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)\s*;").unwrap();
+        let block = Regex::new(r"(?-u:\b)mod\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)\s*\{").unwrap();
+        let token = Regex::new(r"(?:r#)?\$?[A-Za-z_][A-Za-z0-9_]*|::|[{},*]").unwrap();
+        let pieces = [
+            "mod", "pub", "use", "us", "e", " ", "  ", "\n", "\u{a0}", "\u{2028}", "\u{3000}", "(",
+            ")", "((", "crate", "in", "self", "r#", "r", "#", "x", "_y", "1", ";", "{", "}", ",",
+            "*", "::", ":", "$", "\u{e9}", "a", "modx", "xpub", "amod", "use;",
+        ];
+        let mut seed: u64 = 0x5eed_2026;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize
+        };
+        for _ in 0..40_000 {
+            let len = next() % 14;
+            let text: String = (0..len).map(|_| pieces[next() % pieces.len()]).collect();
+            assert_eq!(
+                holds_use_keyword(&text),
+                use_keyword.is_match(&text),
+                "{text:?}"
+            );
+            assert_eq!(
+                trailing_pub(&text),
+                pub_before
+                    .captures(&text)
+                    .map(|captures| captures.get(1).map(|inside| inside.as_str())),
+                "{text:?}"
+            );
+            let want: Vec<(usize, &str)> = restricted
+                .captures_iter(&text)
+                .map(|captures| {
+                    (
+                        captures.get(0).unwrap().start(),
+                        captures.get(1).unwrap().as_str(),
+                    )
+                })
+                .collect();
+            assert_eq!(restricted_pubs(&text), want, "{text:?}");
+            let heads = mod_heads(&text);
+            for (pattern, is_block) in [(&decl, false), (&block, true)] {
+                let want: Vec<(usize, &str, usize)> = pattern
+                    .captures_iter(&text)
+                    .map(|captures| {
+                        let whole = captures.get(0).unwrap();
+                        (
+                            whole.start(),
+                            captures.get(1).unwrap().as_str(),
+                            whole.end(),
+                        )
+                    })
+                    .collect();
+                let got: Vec<(usize, &str, usize)> = heads
+                    .iter()
+                    .filter(|head| head.block == is_block)
+                    .map(|head| (head.at, head.name, head.end))
+                    .collect();
+                assert_eq!(got, want, "{text:?}");
+            }
+            let want: Vec<&str> = token.find_iter(&text).map(|m| m.as_str()).collect();
+            assert_eq!(use_tokens(&text), want, "{text:?}");
         }
     }
 
