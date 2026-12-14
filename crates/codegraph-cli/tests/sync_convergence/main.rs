@@ -3382,6 +3382,12 @@ matrix! {
     rust_glob_from_outside_of_an_inline_restricted_item_beside_a_namesake_converges_as_it_turns_pub,
     rust_glob_from_outside_of_the_first_of_two_inline_modules_of_one_name_with_a_restricted_item_converges_as_it_turns_pub,
     rust_glob_from_outside_of_the_first_of_two_restricted_items_of_one_name_converges_as_it_turns_pub,
+    rust_glob_from_outside_of_a_restricted_item_beside_an_inline_namesake_converges_as_it_turns_restricted_again,
+    rust_glob_from_outside_of_a_pub_in_item_beside_an_inline_namesake_converges_as_it_turns_restricted_again,
+    rust_glob_from_outside_of_a_restricted_item_beside_two_inline_namesakes_converges_as_its_reach_narrows_again,
+    rust_glob_from_outside_of_an_inline_restricted_item_beside_a_namesake_converges_as_it_turns_restricted_again,
+    rust_glob_from_outside_of_the_first_of_two_inline_modules_of_one_name_with_a_restricted_item_converges_as_it_turns_restricted_again,
+    rust_glob_from_outside_of_the_first_of_two_restricted_items_of_one_name_converges_as_it_turns_restricted_again,
     #[ignore = "B-RS2: a walk through a #[path] or cfg_attr-path module that a use, a glob or a cut use elsewhere reaches; closed by porting upstream #3064 and #3184"]
     rust_block_use_converges_as_a_glob_through_a_path_module_goes,
     #[ignore = "B-RS2: a walk through a #[path] or cfg_attr-path module that a use, a glob or a cut use elsewhere reaches; closed by porting upstream #3064 and #3184"]

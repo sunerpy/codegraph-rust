@@ -14771,3 +14771,135 @@ pub fn rust_glob_from_outside_of_the_first_of_two_restricted_items_of_one_name_c
         .no_edge_before("function go_p", "calls", "function f @src/o/q.rs:2")
         .edge_after("function go_p", "calls", "function f @src/o/q.rs:2")
 }
+
+/// And back again: the edge from `src/p.rs` into the changed file
+/// re-resolves with that file, so this way converges whatever the row
+/// records.
+pub fn rust_glob_from_outside_of_a_restricted_item_beside_an_inline_namesake_converges_as_it_turns_restricted_again()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod o;\npub mod p;\n")
+        .file("src/o.rs", "pub mod q;\n")
+        .file(
+            "src/o/q.rs",
+            "pub fn f() {}\npub mod inner {\n    pub(super) fn f() {}\n}\n",
+        )
+        .file(
+            "src/p.rs",
+            "use crate::o::q::*;\npub fn go_p() {\n    f();\n}\n",
+        )
+        .write(
+            "src/o/q.rs",
+            "pub(super) fn f() {}\npub mod inner {\n    pub(super) fn f() {}\n}\n",
+        )
+        .edge_before("function go_p", "calls", "function f @src/o/q.rs:1")
+        .no_edge_after("function go_p", "calls", "function f @src/o/q.rs:1")
+}
+
+/// And back again: the edge from `src/p.rs` into the changed file
+/// re-resolves with that file, so this way converges whatever the row
+/// records.
+pub fn rust_glob_from_outside_of_a_pub_in_item_beside_an_inline_namesake_converges_as_it_turns_restricted_again()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod o;\npub mod p;\n")
+        .file("src/o.rs", "pub mod q;\n")
+        .file(
+            "src/o/q.rs",
+            "pub fn f() {}\npub mod inner {\n    pub(in crate::o) fn f() {}\n}\n",
+        )
+        .file(
+            "src/p.rs",
+            "use crate::o::q::*;\npub fn go_p() {\n    f();\n}\n",
+        )
+        .write(
+            "src/o/q.rs",
+            "pub(in crate::o) fn f() {}\npub mod inner {\n    pub(in crate::o) fn f() {}\n}\n",
+        )
+        .edge_before("function go_p", "calls", "function f @src/o/q.rs:1")
+        .no_edge_after("function go_p", "calls", "function f @src/o/q.rs:1")
+}
+
+/// And back again: the edge from `src/p.rs` into the changed file
+/// re-resolves with that file, so this way converges whatever the row
+/// records.
+pub fn rust_glob_from_outside_of_a_restricted_item_beside_two_inline_namesakes_converges_as_its_reach_narrows_again()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod o;\npub mod p;\n")
+        .file("src/o.rs", "pub mod q;\n")
+        .file("src/o/q.rs", "pub(crate) fn f() {}\npub mod inner {\n    pub(crate) fn f() {}\n}\npub mod other {\n    pub(super) fn f() {}\n}\n")
+        .file("src/p.rs", "use crate::o::q::*;\npub fn go_p() {\n    f();\n}\n")
+        .write("src/o/q.rs", "pub(super) fn f() {}\npub mod inner {\n    pub(crate) fn f() {}\n}\npub mod other {\n    pub(super) fn f() {}\n}\n")
+        .edge_before("function go_p", "calls", "function f @src/o/q.rs:1")
+        .no_edge_after("function go_p", "calls", "function f @src/o/q.rs:1")
+}
+
+/// And back again: the edge from `src/p.rs` into the changed file
+/// re-resolves with that file, so this way converges whatever the row
+/// records.
+pub fn rust_glob_from_outside_of_an_inline_restricted_item_beside_a_namesake_converges_as_it_turns_restricted_again()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod o;\npub mod p;\n")
+        .file("src/o.rs", "pub mod q;\n")
+        .file(
+            "src/o/q.rs",
+            "pub(super) fn f() {}\npub mod inner {\n    pub fn f() {}\n}\n",
+        )
+        .file(
+            "src/p.rs",
+            "use crate::o::q::inner::*;\npub fn go_p() {\n    f();\n}\n",
+        )
+        .write(
+            "src/o/q.rs",
+            "pub(super) fn f() {}\npub mod inner {\n    pub(super) fn f() {}\n}\n",
+        )
+        .edge_before("function go_p", "calls", "function f @src/o/q.rs:3")
+        .no_edge_after("function go_p", "calls", "function f @src/o/q.rs:3")
+}
+
+/// And back again: the edge from `src/p.rs` into the changed file
+/// re-resolves with that file, so this way converges whatever the row
+/// records.
+pub fn rust_glob_from_outside_of_the_first_of_two_inline_modules_of_one_name_with_a_restricted_item_converges_as_it_turns_restricted_again()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod o;\npub mod p;\n")
+        .file("src/o.rs", "pub mod q;\n")
+        .file("src/o/q.rs", "#[cfg(unix)]\npub mod imp {\n    pub fn f() {}\n}\n#[cfg(not(unix))]\npub mod imp {\n    pub(super) fn f() {}\n}\n")
+        .file("src/p.rs", "use crate::o::q::imp::*;\npub fn go_p() {\n    f();\n}\n")
+        .write("src/o/q.rs", "#[cfg(unix)]\npub mod imp {\n    pub(super) fn f() {}\n}\n#[cfg(not(unix))]\npub mod imp {\n    pub(super) fn f() {}\n}\n")
+        .edge_before("function go_p", "calls", "function f @src/o/q.rs:3")
+        .no_edge_after("function go_p", "calls", "function f @src/o/q.rs:3")
+}
+
+/// And back again: the edge from `src/p.rs` into the changed file
+/// re-resolves with that file, so this way converges whatever the row
+/// records.
+pub fn rust_glob_from_outside_of_the_first_of_two_restricted_items_of_one_name_converges_as_it_turns_restricted_again()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod o;\npub mod p;\n")
+        .file("src/o.rs", "pub mod q;\n")
+        .file(
+            "src/o/q.rs",
+            "#[cfg(unix)]\npub fn f() {}\n#[cfg(not(unix))]\npub(super) fn f() {}\n",
+        )
+        .file(
+            "src/p.rs",
+            "use crate::o::q::*;\npub fn go_p() {\n    f();\n}\n",
+        )
+        .write(
+            "src/o/q.rs",
+            "#[cfg(unix)]\npub(super) fn f() {}\n#[cfg(not(unix))]\npub(super) fn f() {}\n",
+        )
+        .edge_before("function go_p", "calls", "function f @src/o/q.rs:2")
+        .no_edge_after("function go_p", "calls", "function f @src/o/q.rs:2")
+}
