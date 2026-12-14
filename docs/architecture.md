@@ -1314,8 +1314,11 @@ through it, since a CamelCase path receiver is an outside type unless the projec
 type of its name, and the `rust_receivers_version` marker is withdrawn and restored with the
 others; a bare Rust name's scope, and a Rust `use` or module path, read other files' module
 structure (upstream #3014): each Rust file's `rust_module:<path>` row records its module-level
-`use`s and how far each `pub` reaches, the names its `use`s rename, its `mod` declarations (and which reach outside
-their module, and the block of each `mod` line of a name an inline module declares by one) and `#[path]` attributes, its inline modules (the second and later of one name in one module, cfg alternatives, keyed apart as `name#2`, …, since a path from another file reads the first), its module-level items (and which have a restricted `pub`)
+`use`s and how far each `pub` reaches (the second and later `use`s of one name in one module, and its second and
+later globs, by their order as `x#2` and `*#2`, since a path from another file walks the first `use` of a name that
+names a module and links the first item they bring in), the names its `use`s rename, its `mod` declarations (and which reach outside
+their module, and the block of each `mod` line of a name an inline module declares by one) and `#[path]` attributes (with the block of
+each `#[path]` module of a name an inline module declares with one), its inline modules (the second and later of one name in one module, cfg alternatives, keyed apart as `name#2`, …, since a path from another file reads the first), its module-level items (and which have a restricted `pub`, each by its block and its place among its namesakes there, since a glob from outside sees each by its own reach)
 and whether its braces close and its `use`s read, and a sync compares a changed
 file's row before and after the change and touches the names whose reach moved — the name
 and item of a module-level `use` that came or went, and what a path finds in the module of
@@ -1332,7 +1335,8 @@ that file's items count), and of a crate of that name (none for a path from `std
 `core`, `alloc` or `proc_macro`), a glob's read as the resolver's lookup reads them: at each
 module's own level, all of a module the glob's file is inside (`use super::*;` sees its parent's
 private `use`s), the `pub` part of any other; for a `#[path]` attribute or a `cfg_attr` path that came or went (on a `mod`
-line, or with a `mod` line or a file that holds one), every Rust file re-resolves whole, as for a manifest edit, since a
+line, or with a `mod` line or a file that holds one), or such a module that moved between the file's top level and an
+inline module, or between two (a glob from outside reads the block of a private one), every Rust file re-resolves whole, as for a manifest edit, since a
 walk through such a module can't be followed and what any Rust name reaches through it may move; for an inline module that came or went, or braces that stopped closing or a `use` that stopped reading, the
 file's own items and those of the file the module shadows, and for the braces or the `use`, the names
 its `use`s bind, the items they rename and what its globs bring in, which a path through it, or through a module that
@@ -1341,13 +1345,16 @@ declaration, a `mod` line or a Rust file) in a module whose `use` binds its name
 (`use crate::a::x;` beside `mod x {}`), what the `use` binds, as for a `use` that came or went (for a `mod` line, what
 each `use` of that name in the file binds, at the top level or in an inline module, whether the file has a glob or not);
 a `mod` line that moved between a file's top level and an inline module, or between two, which a row records by its
-block for a name an inline module declares by a `mod` line, counts as one that came or went at either block; for a Rust
+block for a name an inline module declares by a `mod` line, counts as one that came or went at either block, and a
+`use` that moved past another `use` of its name in its module, or a glob past another glob, which a row records by their
+order, counts as one that came and went; for a Rust
 file that
 came or went, which
 a module path walks through or no longer can whatever the file declares, what each Rust file below
 its module's directory passes on, and those files re-resolve whole, since a walk up out of them
 (`super::super`) climbs through it; for an item that moved into or out of an inline module, its
-name; for an item whose restricted `pub` changed reach (`pub(super)` to `pub`), its name; for a
+name; for an item whose restricted `pub` changed reach (`pub(super)` to `pub`), beside a namesake of the same reach
+or not (in another inline module or at the same level, which the row tells apart by block and place), its name; for a
 `mod` line that came or went in the root of a binary, a test, an example, a bench or a build script
 (`src/main.rs` too, and one named `lib.rs` or `mod.rs`: `tests/lib.rs`, `[[test]] path =
 "tests/mod.rs"`), whose modules the resolver reads by those lines alone, what the file it names and

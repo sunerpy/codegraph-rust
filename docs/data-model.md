@@ -623,27 +623,32 @@ not a canonical surface.
 
 Rust module rows record what a Rust name in another file reads of a file's
 module structure (upstream #3014): `rust_module:<path>` holds the JSON
-`{"uses", "renames", "held", "mods", "nested_mods", "path_mods", "pub_mods", "reaches",
+`{"uses", "renames", "held", "mods", "nested_mods", "path_mods", "nested_path_mods", "pub_mods", "reaches",
 "blocks", "items", "nested", "balanced"}`: each module-level `use` binding as
 `reach|block path|segments|local` (a glob's local `*`; the reach `1` for `pub`,
-`0` for none or `pub(self)`, else `crate`, `super` or `in:<path>`), each
+`0` for none or `pub(self)`, else `crate`, `super` or `in:<path>`; the second and later bindings of one
+name in one module, in source order, `name#2`, `name#3`, …, its second and later globs `*#2`, …, since a path
+from another file walks the first `use` of a name that names a module and links the first item they bring in), each
 `[leaf, local]` pair a `use` anywhere in the file renames, each `[leaf, local]`
 pair a `let` binds to a module path (`let f = crate::a::take;`), the modules its
 `mod name;` lines declare without a `#[path]` attribute, each such line of a name an
 inline module declares by one as `block path|name` (an empty block path at the top
-level), the modules its `mod name;` lines declare with one, the modules it
+level), the modules its `mod name;` lines declare with one, each of those of a name an inline module declares with
+one as `block path|name`, the modules it
 declares `pub` of any reach but `pub(self)`, inline or not, as `block path|name`
 (`block path|name|reach` for a restricted one), each module-level item whose
-`pub` is restricted as `name|reach`, its inline modules by their path of names,
+`pub` is restricted as `block path|name|reach` (the second and later items of one name in one module, in source
+order and restricted or not, `name#2`, …, since a glob from outside sees each by its own reach), its inline modules by their path of names,
 the names of the items it declares at module level (never an `impl`'s or a
 function's), those an inline module declares as `block path/name`, and whether
 a walk can follow it (its braces close and every `use` reads to its `;` with
 its braces paired), every list sorted. In every block path the second and later
 inline modules of one name in one module (cfg alternatives) are `name#2`,
-`name#3`, …, since a path from another file reads the first. `held`, `nested_mods`, `pub_mods`,
+`name#3`, …, since a path from another file reads the first. `held`, `nested_mods`, `nested_path_mods`, `pub_mods`,
 `reaches` and `nested` are left out when empty. A Rust file with none of these and balanced braces has no row. They are written, withdrawn and checked like the head rows under
-`rust_modules_version` (2: the rows record `nested_mods` and key apart inline modules
-of one name); a sync that finds it missing or at another version
+`rust_modules_version` (3: the rows keep the order of a module's `use`s of one name and of its globs, record each
+restricted item by its block and place and the blocks of `#[path]` modules; 2 recorded `nested_mods` and keyed apart
+inline modules of one name); a sync that finds it missing or at another version
 re-resolves every Rust file and rebuilds the rows instead of comparing them. Neither is a canonical
 surface.
 

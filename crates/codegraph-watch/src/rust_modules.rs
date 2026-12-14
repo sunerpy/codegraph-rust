@@ -7,13 +7,17 @@
 //! its module-level `use`s and globs, and how far each `pub` reaches decide
 //! what a name in an unchanged file means, though no node of that name
 //! changes. Every full index and migration writes a row per Rust file
-//! ([`ModuleRow`]: its module-level `use`s with their reach, the names its
-//! `use`s rename, its `mod` declarations and those that reach outside their
-//! module, with the block of each `mod` line of a name an inline module
-//! declares by one, its inline modules (the second and later of one name in
-//! one module, cfg alternatives, as `name#2`, …: a path from another file
-//! reads the first), its module-level items and those
-//! whose `pub` is restricted, whether its braces close and its `use`s
+//! ([`ModuleRow`]: its module-level `use`s with their reach, the second and
+//! later of one name in one module, and of its globs, by their order
+//! (`x#2`, `*#2`: a path from another file walks the first `use` of a name
+//! that names a module and links the first item they bring in), the names
+//! its `use`s rename, its `mod` declarations and those that reach outside
+//! their module, with the block of each `mod` line, and of each `#[path]`
+//! module, of a name an inline module declares by one, its inline modules
+//! (the second and later of one name in one module, cfg alternatives, as
+//! `name#2`, …: a path from another file reads the first), its module-level
+//! items and those whose `pub` is restricted, each by its block and its
+//! place among its namesakes there, whether its braces close and its `use`s
 //! read). A sync compares a changed file's row before and after the change
 //! and touches the names whose reach moved; a `mod` line that moved between
 //! the file's top level and an inline module, or between two, counts as one
@@ -22,7 +26,9 @@
 //! came or went, and every Rust file for a `#[path]` set that moved (as for
 //! a manifest edit):
 //!
-//! - a module-level `use` that came or went: the name it binds and the item
+//! - a module-level `use` that came or went (one that moved past another
+//!   `use` of its name in its module, or a glob past another glob, came and
+//!   went, by the row's order): the name it binds and the item
 //!   its path ends in, and what a path finds in the module of that name the
 //!   module's globs bring in, which the `use` shadows or no longer does
 //!   (`use std::q;` beside `pub use crate::c::*;`); a module name such a
@@ -91,9 +97,11 @@
 //!   touch for one. A `pub` glob also passes those modules on to a path
 //!   through its module from elsewhere: what a path finds in them;
 //! - a `#[path]` attribute or a `cfg_attr` path that came or went (on a
-//!   `mod` line, or with a `mod` line or a file that holds one): a walk
-//!   through such a module can't be followed, so what any Rust name reaches
-//!   through it may move; every Rust file re-resolves whole;
+//!   `mod` line, or with a `mod` line or a file that holds one), or such a
+//!   module that moved between the file's top level and an inline module, or
+//!   between two (a glob from outside reads the block of a private one): a
+//!   walk through such a module can't be followed, so what any Rust name
+//!   reaches through it may move; every Rust file re-resolves whole;
 //! - a module declared `pub` that came or went, or whose reach changed (a
 //!   `mod` line turning `pub`, `pub(…)` or private, or its inline module):
 //!   what its file passes on and what it and the files below it hold;
@@ -126,7 +134,9 @@
 //!   root not named `mod.rs`, in the directory of its name, where the
 //!   modules of the module another file makes of the root live
 //!   (`tests/lib/` for `tests/lib.rs` under `mod lib;` in `tests/it.rs`);
-//! - an item whose restricted `pub` changed reach (`pub(super)` to `pub`):
+//! - an item whose restricted `pub` changed reach (`pub(super)` to `pub`),
+//!   beside a namesake of the same reach or not (in another inline module,
+//!   or at the same level, which the row tells apart by block and place):
 //!   its name, which a glob from outside its module sees in other places;
 //! - an inline module that came or went, or braces that stopped closing or a
 //!   `use` that stopped reading: the file's own items, and those of the file
