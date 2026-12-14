@@ -364,9 +364,14 @@ fn run_step(stage: &Stage<'_>, step: Pass) -> Result<StepRun> {
 
 /// Each of `passes` run over `stage`, its result in `passes`' order, up to
 /// the first that fails: when the stage [`Stage::dispatches`] them, at once
-/// on up to [`MAX_PASS_LANES`] threads of the pool the stage runs in, each
-/// thread taking the next pass from one queue, the heaviest first
-/// ([`PASS_COST_HINT`]); otherwise one after another. A pass reads only the
+/// on up to [`MAX_PASS_LANES`] threads, the calling thread and threads of
+/// the pool the stage runs in, each thread taking the next pass from one
+/// queue, the heaviest first ([`PASS_COST_HINT`]); otherwise one after
+/// another. The calling thread takes the heaviest pass before the others
+/// start: what that pass allocates comes from the memory the calling thread
+/// freed before the stage, as in a run one after another, since the C
+/// library's allocator gives each thread an arena of its own and one
+/// arena's free memory is not another's. A pass reads only the
 /// stage and its own view, so each makes and records what it would alone.
 /// The caller takes the results in order and stops at the error that ends
 /// them. A failure is what a run one after another meets first, the first
@@ -405,35 +410,44 @@ fn run_passes(stage: &Stage<'_>, passes: &[(&'static str, Pass)]) -> Result<Vec<
     let lanes = rayon::current_num_threads()
         .min(MAX_PASS_LANES)
         .min(passes.len());
-    // Each lane takes the next pass in `order` until none is left. A thread
-    // that waits inside a pass's own rayon work may run another lane
-    // meanwhile; no pass holds a lock across such work. A pass's panic is
+    // A pass after the first failure seen is not started. A pass's panic is
     // kept as its result, so that the other lanes go on and the first
     // failure in order is the one that goes on.
-    rayon::scope(|scope| {
-        for _ in 0..lanes {
-            let (runs, order, next, first_failed) = (&runs, &order, &next, &first_failed);
-            scope.spawn(move |_| {
-                while let Some(&at) = order.get(next.fetch_add(1, Relaxed)) {
-                    if at > first_failed.load(Relaxed) {
-                        continue;
-                    }
-                    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        run_step(stage, passes[at].1)
-                    }));
-                    if !matches!(run, Ok(Ok(_))) {
-                        first_failed.fetch_min(at, Relaxed);
-                    }
-                    #[cfg(test)]
-                    if let Some(ran) = &stage.dispatch.ran_at_once {
-                        ran.lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .push(passes[at].0);
-                    }
-                    *runs[at].lock().unwrap_or_else(PoisonError::into_inner) = Some(run);
-                }
-            });
+    let run_at = |at: usize| {
+        if at > first_failed.load(Relaxed) {
+            return;
         }
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_step(stage, passes[at].1)
+        }));
+        if !matches!(run, Ok(Ok(_))) {
+            first_failed.fetch_min(at, Relaxed);
+        }
+        #[cfg(test)]
+        if let Some(ran) = &stage.dispatch.ran_at_once {
+            ran.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(passes[at].0);
+        }
+        *runs[at].lock().unwrap_or_else(PoisonError::into_inner) = Some(run);
+    };
+    // Each lane takes the next pass in `order` until none is left. A thread
+    // that waits inside a pass's own rayon work may run another lane
+    // meanwhile; no pass holds a lock across such work.
+    let lane = || {
+        while let Some(&at) = order.get(next.fetch_add(1, Relaxed)) {
+            run_at(at);
+        }
+    };
+    // The calling thread is a lane, and takes the first pass in `order`
+    // before the other lanes start.
+    rayon::in_place_scope(|scope| {
+        let first = order[next.fetch_add(1, Relaxed)];
+        for _ in 1..lanes {
+            scope.spawn(|_| lane());
+        }
+        run_at(first);
+        lane();
     });
     let mut results = Vec::with_capacity(passes.len());
     for run in runs {
