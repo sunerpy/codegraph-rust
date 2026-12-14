@@ -3857,6 +3857,68 @@ fn reuse() {}
         assert_eq!(line_offset(None, 4, 5), 5);
     }
 
+    /// Blanking keeps each char of code whole and writes one space for each
+    /// byte of a char in a comment, a string or a char literal, newlines
+    /// kept, so every offset is the source's.
+    #[test]
+    fn blanking_keeps_code_whole_and_spaces_each_byte_of_the_rest() {
+        let source = "fn é() {} // ü\nlet s = \"ö\n\"; /* ä\n */ let c = 'ß'; x\n";
+        let code = blank_rust_code(source);
+        assert_eq!(code.len(), source.len());
+        assert_eq!(
+            code,
+            "fn é() {}      \nlet s =    \n ;      \n    let c =     ; x\n"
+        );
+        for (at, ch) in source.char_indices() {
+            let kept = &code[at..at + ch.len_utf8()];
+            assert!(
+                kept == ch.to_string() || kept.bytes().all(|b| b == b' '),
+                "{ch:?} at {at}"
+            );
+        }
+    }
+
+    /// The bodies of `impl` and `trait` items are read by the keyword
+    /// alone: never an identifier that holds it, nor the `impl Trait` of a
+    /// type.
+    #[test]
+    fn a_layout_reads_impl_and_trait_bodies_by_their_keyword_alone() {
+        let source = "fn implement() -> impl Iterator<Item = u8> { simpl(); traits(); }\n\
+                      impl Widget { fn new() {} }\n\
+                      unsafe impl Send for Widget {}\n\
+                      pub trait Shape: Clone { fn area(&self); }\n\
+                      struct impl_like; fn subtrait() { impl_like; }\n";
+        let layout = RustLayout::read(source);
+        let at = |needle: &str| source.find(needle).unwrap();
+        let body = |head: &str| {
+            let open = at(head) + head.len() - 1;
+            let mut depth = 0;
+            let close = (open..source.len())
+                .find(|&p| {
+                    match source.as_bytes()[p] {
+                        b'{' => depth += 1,
+                        b'}' => depth -= 1,
+                        _ => {}
+                    }
+                    depth == 0
+                })
+                .unwrap();
+            (open, close)
+        };
+        assert_eq!(
+            layout.impl_bodies,
+            [
+                body("impl Widget {"),
+                body("Send for Widget {"),
+                body("Shape: Clone {")
+            ]
+        );
+        assert!(!layout.in_impl_body(at("simpl")));
+        assert!(layout.in_impl_body(at("fn new")));
+        assert!(layout.in_impl_body(at("fn area")));
+        assert!(!layout.in_impl_body(at("impl_like;")));
+    }
+
     #[test]
     fn a_row_records_the_locals_that_hold_a_module_path() {
         let row = ModuleRow::of(
