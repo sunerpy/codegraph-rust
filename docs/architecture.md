@@ -794,6 +794,10 @@ A new or changed pass keeps to the same rules:
   files in parallel this way.
 - A route table's build runs under the tables' lock, so it runs no rayon work
   and reads no other table.
+- It has a fixture in the stage's per-pass guard (`PASS_FIXTURES` in
+  `synthesis/stage.rs`) over which it runs at once with other passes, at 1, 2,
+  3 and 32 threads, and again with the passes started in reverse order. A test
+  fails while a registered pass has none.
 
 ## Query layer
 

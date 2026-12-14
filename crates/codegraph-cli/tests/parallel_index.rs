@@ -565,7 +565,10 @@ type Left = (
 /// the synthesis and Vue golden corpora: the same graph, the same record of
 /// what each step read and emitted, and the same steps run and kept, after
 /// `init` and after a `sync` that edits every source file (its stage keeps
-/// the steps that read no file text and runs the others again).
+/// the steps that read no file text and runs the others again). The Vue
+/// corpus holds fewer files than the stage runs its passes at once for, so
+/// its half compares two runs one after another; the resolve crate's
+/// per-pass guard runs every pass at once over a fixture of its own.
 #[test]
 fn the_synthesis_stage_leaves_the_same_index_at_one_thread_and_32() {
     for fixture in ["synthesis", "vue"] {
