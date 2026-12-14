@@ -1051,6 +1051,33 @@ mod tests {
         assert_eq!(bound_at(&src, "v", "v; }"), Some(BindingKind::Let));
     }
 
+    /// A pattern whose path reads on past the pattern's end (`a::` before a
+    /// `for`'s `in` or an arm's `if`) binds nothing from the brackets after
+    /// that end.
+    #[test]
+    fn a_path_read_past_its_pattern_binds_nothing_after_it() {
+        for src in [
+            "fn f(v: u8) { for a::in(v) { } }",
+            "fn f(v: u8) { for a:: in (v) { } }",
+        ] {
+            let read = std::panic::catch_unwind(|| bound_at(src, "v", "v) {"));
+            assert_eq!(read.ok(), Some(Some(BindingKind::Param)), "{src:?}");
+        }
+        for (src, marker) in [
+            (
+                "fn f(v: u8) { match v { a:: if (b) => 1, _ => 2 } }",
+                "b) =>",
+            ),
+            (
+                "fn f(v: u8) { match v { a:: if {b} => 1, _ => 2 } }",
+                "b} =>",
+            ),
+        ] {
+            let read = std::panic::catch_unwind(|| bound_at(src, "b", marker));
+            assert_eq!(read.ok(), Some(None), "{src:?}");
+        }
+    }
+
     #[test]
     fn a_nested_fn_and_its_block_are_found() {
         let src = "fn outer(take: fn()) { fn inner() { take(); } }\n";
