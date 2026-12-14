@@ -4439,15 +4439,17 @@ fn rust_module_rows_of_an_earlier_format_are_rebuilt_as_a_mod_line_leaves_an_inl
 }
 
 /// An index whose Rust module rows the second row format wrote (no order
-/// of a module's `use`s of one name, marker version 2) has them rebuilt
-/// before its next sync reads them: the test fakes that index (the row of
-/// `src/o.rs` with each `use`'s local written without its `#n`, the marker
-/// set back), swaps the two `use`s of `x` in `src/o.rs`, so that
-/// `crate::o::x::v()` walks into `src/b/x.rs`, which holds `v`, and both
-/// drivers must draw the call a fresh index draws and match it, rows and
-/// marker included.
+/// of a module's `use`s of one name, each restricted item as `name|reach`,
+/// no block of a `#[path]` module; marker version 2) has them rebuilt
+/// before its next sync reads them: the test fakes that index (every row
+/// written so, the marker set back), swaps the two `use`s of `x` in
+/// `src/o.rs`, so that `crate::o::x::v()` walks into `src/b/x.rs`, which
+/// holds `v`, and both drivers must draw the call a fresh index draws and
+/// match it, rows and marker included: the row of `src/q.rs`, which no
+/// change touches, too.
 #[test]
 fn rust_module_rows_that_keep_no_order_of_uses_are_rebuilt_as_two_uses_of_one_name_swap() {
+    use codegraph_resolve::rust_modules::ModuleRow;
     const BEFORE: &str =
         "#[cfg(unix)]\npub use crate::a::x;\n#[cfg(not(unix))]\npub use crate::b::x;\n";
     const AFTER: &str =
@@ -4463,10 +4465,11 @@ fn rust_module_rows_that_keep_no_order_of_uses_are_rebuilt_as_two_uses_of_one_na
         ("src/b/x.rs", "pub fn v() {}\n"),
         (
             "src/lib.rs",
-            "pub mod a;\npub mod b;\npub mod o;\npub mod p;\n",
+            "pub mod a;\npub mod b;\npub mod o;\npub mod p;\npub mod q;\n",
         ),
         ("src/o.rs", BEFORE),
         ("src/p.rs", "pub fn go_p() {\n    crate::o::x::v();\n}\n"),
+        ("src/q.rs", "pub(crate) fn u() {}\n"),
     ];
     let call = |graph: &Graph| {
         !graph
@@ -4482,42 +4485,66 @@ fn rust_module_rows_that_keep_no_order_of_uses_are_rebuilt_as_two_uses_of_one_na
             .index();
         assert!(!call(project.graph()), "{}", project.graph().report());
         let conn = rusqlite::Connection::open(project.db()).unwrap();
-        let key = "rust_module:src/o.rs";
-        let value: String = conn
-            .query_row(
-                "SELECT value FROM project_metadata WHERE key = ?1",
-                [key],
-                |row| row.get(0),
-            )
-            .unwrap();
-        let mut row: serde_json::Value = serde_json::from_str(&value).unwrap();
-        let uses: Vec<serde_json::Value> = row["uses"]
-            .as_array()
+        // The second format: a `use`'s local and an item's name without
+        // their `#n`, a restricted item as `name|reach`, no blocks of
+        // `#[path]` modules; written as the row encoder writes a row.
+        let second = |value: &str| -> String {
+            let unnumbered = |name: &str| {
+                name.split_once('#')
+                    .map_or(name, |(base, _)| base)
+                    .to_string()
+            };
+            let mut row = ModuleRow::decode(value).expect("a Rust module row");
+            row.nested_path_mods.clear();
+            row.uses = row
+                .uses
+                .iter()
+                .map(|entry| {
+                    let (head, local) = entry.rsplit_once('|').unwrap();
+                    format!("{head}|{}", unnumbered(local))
+                })
+                .collect();
+            row.reaches = row
+                .reaches
+                .iter()
+                .map(|entry| match entry.split('|').collect::<Vec<_>>()[..] {
+                    [_, name, reach] => format!("{}|{reach}", unnumbered(name)),
+                    _ => entry.clone(),
+                })
+                .collect();
+            row.encode()
+        };
+        let rows: Vec<(String, String)> = conn
+            .prepare("SELECT key, value FROM project_metadata WHERE key LIKE 'rust_module:%'")
             .unwrap()
-            .iter()
-            .map(|entry| {
-                let entry = entry.as_str().unwrap();
-                let (head, local) = entry.rsplit_once('|').unwrap();
-                let local = local.split_once('#').map_or(local, |(name, _)| name);
-                serde_json::json!(format!("{head}|{local}"))
-            })
-            .collect();
-        assert_eq!(
-            uses,
-            [
-                serde_json::json!("1||crate::a::x|x"),
-                serde_json::json!("1||crate::b::x|x")
-            ],
-            "{value}"
-        );
-        row["uses"] = serde_json::Value::Array(uses);
-        let updated = conn
-            .execute(
-                "UPDATE project_metadata SET value = ?1 WHERE key = ?2",
-                [row.to_string().as_str(), key],
-            )
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(updated, 1);
+        let faked: BTreeMap<String, String> = rows
+            .iter()
+            .map(|(key, value)| (key.clone(), second(value)))
+            .collect();
+        let o = ModuleRow::decode(&faked["rust_module:src/o.rs"]).unwrap();
+        assert_eq!(
+            o.uses.iter().collect::<Vec<_>>(),
+            ["1||crate::a::x|x", "1||crate::b::x|x"]
+        );
+        assert!(
+            faked
+                .get("rust_module:src/q.rs")
+                .is_some_and(|row| row.contains("\"reaches\":[\"u|crate\"]")),
+            "{faked:?}"
+        );
+        for (key, value) in &faked {
+            let updated = conn
+                .execute(
+                    "UPDATE project_metadata SET value = ?1 WHERE key = ?2",
+                    [value.as_str(), key.as_str()],
+                )
+                .unwrap();
+            assert_eq!(updated, 1);
+        }
         let updated = conn
             .execute(
                 "UPDATE project_metadata SET value = '2' WHERE key = 'rust_modules_version'",
