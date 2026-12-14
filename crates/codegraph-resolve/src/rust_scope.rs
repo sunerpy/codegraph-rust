@@ -44,10 +44,12 @@ pub fn rust_manifest_inputs(files: &[String]) -> Vec<String> {
         let Some(file) = pathutil::lexical_relative(file) else {
             continue;
         };
+        // A folder already read has every folder above it read too.
         let mut dir = pathutil::dirname(&file);
-        while !dir.is_empty() {
-            dirs.insert(dir.clone());
-            dir = pathutil::dirname(&dir);
+        while !dir.is_empty() && !dirs.contains(&dir) {
+            let up = pathutil::dirname(&dir);
+            dirs.insert(dir);
+            dir = up;
         }
     }
     dirs.into_iter()
