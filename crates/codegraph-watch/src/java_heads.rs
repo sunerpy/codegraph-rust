@@ -70,11 +70,20 @@ fn row_of_text(language: Language, text: &str, nodes: &[Node]) -> Option<HeadRow
     (!row.is_empty()).then_some(row)
 }
 
-/// Write the rows of a full index or a migration (any order).
-pub fn write_index_rows(store: &Store, rows: &mut [(String, HeadRow)]) -> Result<()> {
+/// `source`'s head row as the store holds it ([`HeadRow::encode`]), `None`
+/// when it records nothing ([`row_of`]): what a full index or a migration
+/// keeps of each file until it writes the rows, one string in place of the
+/// row's package, imports and names.
+pub fn encoded_row_of(language: Language, source: &SourceText, nodes: &[Node]) -> Option<String> {
+    row_of(language, source, nodes).map(|row| row.encode())
+}
+
+/// Write the rows of a full index or a migration (any order), each encoded
+/// ([`encoded_row_of`]).
+pub fn write_index_rows(store: &Store, rows: &mut [(String, String)]) -> Result<()> {
     rows.sort_by(|a, b| a.0.cmp(&b.0));
     for (path, row) in rows.iter() {
-        store.set_project_metadata(&head_row_key(path), &row.encode())?;
+        store.set_project_metadata(&head_row_key(path), row)?;
     }
     Ok(())
 }
@@ -239,9 +248,10 @@ pub(crate) struct JavaRefresh {
     /// types whose ancestor walks moved, each its first and last line: the
     /// references there re-resolve at their sites.
     pub(crate) spans: BTreeMap<String, Vec<(i64, i64)>>,
-    /// Rows to write once the sync's resolution is persisted (`None`
-    /// deletes).
-    rows: BTreeMap<String, Option<HeadRow>>,
+    /// Rows to write once the sync's resolution is persisted, encoded
+    /// ([`HeadRow::encode`]; `None` deletes), so a sync rebuilding every
+    /// row holds one string a file.
+    rows: BTreeMap<String, Option<String>>,
     /// Whether every row was rebuilt, so the prefix is cleared first.
     rebuilt: bool,
 }
@@ -255,8 +265,8 @@ impl JavaRefresh {
         for (path, row) in &self.rows {
             let key = head_row_key(path);
             match row {
-                Some(row) if !row.is_empty() => {
-                    store.set_project_metadata(&key, &row.encode())?;
+                Some(row) => {
+                    store.set_project_metadata(&key, row)?;
                 }
                 _ if !self.rebuilt => {
                     store.delete_project_metadata(&key)?;
@@ -266,6 +276,12 @@ impl JavaRefresh {
         }
         Ok(())
     }
+}
+
+/// `row` as [`JavaRefresh::write_rows`] writes it: encoded, `None` for no
+/// row or an empty one, which no row records.
+fn encoded(row: Option<&HeadRow>) -> Option<String> {
+    row.filter(|row| !row.is_empty()).map(HeadRow::encode)
 }
 
 fn read_text(project_root: &Path, path: &str, max_file_size: u64) -> Option<String> {
@@ -837,12 +853,11 @@ pub(crate) fn java_refresh(
                 continue;
             }
             let row = match changes.changes.get(&file.path) {
-                Some(change) => change.new_row.clone(),
+                Some(change) => encoded(change.new_row.as_ref()),
                 None => read_text(project_root, &file.path, max_file_size).and_then(|text| {
-                    store
-                        .nodes_by_file_path(&file.path)
-                        .ok()
-                        .and_then(|nodes| row_of_text(file.language, &text, &nodes))
+                    store.nodes_by_file_path(&file.path).ok().and_then(|nodes| {
+                        encoded(row_of_text(file.language, &text, &nodes).as_ref())
+                    })
                 }),
             };
             if unchanged(&file.path) {
@@ -854,7 +869,9 @@ pub(crate) fn java_refresh(
     }
     for (path, change) in &changes.changes {
         if change.old_row.is_some() || change.new_row.is_some() {
-            refresh.rows.insert(path.clone(), change.new_row.clone());
+            refresh
+                .rows
+                .insert(path.clone(), encoded(change.new_row.as_ref()));
         }
     }
     let seeds = seeds(changes);
@@ -1174,5 +1191,34 @@ mod tests {
         };
         assert_eq!(HeadRow::decode(&read.encode()), Some(read));
         assert_eq!(HeadRow::decode("not json"), None);
+    }
+
+    /// A full index keeps each row encoded and writes it as kept; a sync
+    /// reads every row back without its scope, and one file's whole row,
+    /// scope included, when it asks for that file.
+    #[test]
+    fn index_rows_are_written_as_kept_and_read_back_without_their_scopes() {
+        let row = HeadRow {
+            entries: vec![entry("Child", &["Base"])],
+            scope: HeadScope {
+                package: "q".to_string(),
+                single: vec!["a.Base".to_string()],
+                demand: vec!["z".to_string()],
+            },
+            read_package: Some("zz".to_string()),
+        };
+        let path = "src/q/Child.java";
+        let dir = crate::sync::tests::TestDir::new("java-index-rows");
+        let store = Store::open(&crate::sync::default_db_path(dir.path()).unwrap()).unwrap();
+        write_index_rows(&store, &mut [(path.to_string(), row.encode())]).unwrap();
+        assert_eq!(
+            store.get_project_metadata(&head_row_key(path)).unwrap(),
+            Some(row.encode())
+        );
+        let stored = stored_rows(&store).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[path].entries, row.entries);
+        assert_eq!(stored[path].read_package, row.read_package);
+        assert_eq!(read_row(&store, path).unwrap(), Some(row));
     }
 }

@@ -8732,7 +8732,8 @@ fn index_project_inner(
         ExtractionResult,
         Option<ModuleSurface>,
         Option<codegraph_watch::cpp_namespace_rows::NamespaceScan>,
-        Option<codegraph_resolve::java_scope::HeadRow>,
+        // The Java head row, encoded.
+        Option<String>,
         Option<codegraph_resolve::kotlin_scope::KotlinSurface>,
         Option<codegraph_resolve::scala_scope::ScalaSurface>,
         Option<codegraph_resolve::csharp_types::CsharpSurface>,
@@ -8757,7 +8758,9 @@ fn index_project_inner(
     let mut surfaces: Vec<(String, ModuleSurface)> = Vec::new();
     let mut namespace_scans: Vec<(String, codegraph_watch::cpp_namespace_rows::NamespaceScan)> =
         Vec::new();
-    let mut head_rows: Vec<(String, codegraph_resolve::java_scope::HeadRow)> = Vec::new();
+    // Each Java file's head row encoded as the store holds it, one string a
+    // file until the rows are written.
+    let mut head_rows: Vec<(String, String)> = Vec::new();
     let mut kotlin_rows: Vec<(String, codegraph_resolve::kotlin_scope::KotlinSurface)> = Vec::new();
     let mut scala_rows: Vec<(String, codegraph_resolve::scala_scope::ScalaSurface)> = Vec::new();
     let mut csharp_rows: Vec<(String, codegraph_resolve::csharp_types::CsharpSurface)> = Vec::new();
@@ -8861,7 +8864,8 @@ fn index_project_inner(
             let surface = codegraph_watch::module_surfaces::surface_of(relative, language, &source);
             let namespace_scan =
                 codegraph_watch::cpp_namespace_rows::scan_of(relative, language, &source);
-            let head_row = codegraph_watch::java_heads::row_of(language, &source, &result.nodes);
+            let head_row =
+                codegraph_watch::java_heads::encoded_row_of(language, &source, &result.nodes);
             let kotlin_row = codegraph_watch::kotlin_surfaces::row_of(
                 relative,
                 language,

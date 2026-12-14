@@ -200,7 +200,8 @@ pub(crate) fn migrate_project(
         if let Some(scan) = crate::cpp_namespace_rows::scan_of(relative, file.language, &source) {
             namespace_scans.push((relative.clone(), scan));
         }
-        if let Some(row) = crate::java_heads::row_of(file.language, &source, &result.nodes) {
+        if let Some(row) = crate::java_heads::encoded_row_of(file.language, &source, &result.nodes)
+        {
             head_rows.push((relative.clone(), row));
         }
         if let Some(row) =
