@@ -1303,25 +1303,71 @@ fn strip_js_comments(content: &str) -> String {
 /// groups (`use a::{b, c::d}`), `as` aliases, and `self`; a glob (`use a::*`)
 /// binds no nameable symbol and is skipped rather than guessed at.
 ///
+/// A line that starts with `use` or `pub use` is read declaration by
+/// declaration, as Rust reads them: each tree ends at its own `;`, the first
+/// outside its braces, and a `use` right after that `;` is read on its own;
+/// anything else after it ends the line's reading. A tree whose braces don't
+/// pair binds nothing, and nothing after it on its line is read.
+///
 /// Paths are returned verbatim so the caller decides locality — this function has
 /// no notion of in-repo.
 pub fn extract_rust_use_bindings(content: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for raw in content.lines() {
-        let line = raw.trim();
-        let Some(rest) = line
+        let mut line = raw.trim();
+        while let Some(rest) = line
             .strip_prefix("pub use ")
             .or_else(|| line.strip_prefix("use "))
-        else {
-            continue;
-        };
-        let body = rest.trim().trim_end_matches(';').trim();
-        if body.is_empty() {
-            continue;
+        {
+            let Some((tree, after)) = split_rust_use_tree(rest) else {
+                break;
+            };
+            let body = tree.trim();
+            if !body.is_empty() {
+                expand_rust_use_tree("", body, &mut out);
+            }
+            let Some(after) = after else {
+                break;
+            };
+            line = after.trim_start();
         }
-        expand_rust_use_tree("", body, &mut out);
     }
     out
+}
+
+/// The `use` tree `text` starts with, up to the `;` that ends it (the first
+/// outside its braces), and what follows that `;`; the whole of `text` when
+/// no `;` ends the tree. `None` when its braces don't pair: a `}` that closes
+/// nothing, or a `{` left open.
+fn split_rust_use_tree(text: &str) -> Option<(&str, Option<&str>)> {
+    let mut depth = 0usize;
+    for (at, byte) in text.bytes().enumerate() {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => depth = depth.checked_sub(1)?,
+            b';' if depth == 0 => return Some((&text[..at], Some(&text[at + 1..]))),
+            _ => {}
+        }
+    }
+    (depth == 0).then_some((text, None))
+}
+
+/// The offset of the `}` that closes the `{` at `open` in `text`.
+fn rust_use_group_close(text: &str, open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (at, byte) in text.bytes().enumerate().skip(open) {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(at);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Expand one `use` tree body under `prefix`, appending each `(local_name, path)`.
@@ -1331,12 +1377,17 @@ fn expand_rust_use_tree(prefix: &str, body: &str, out: &mut Vec<(String, String)
         return;
     }
     // A brace group splits into its members, each re-expanded under the prefix
-    // that precedes the brace.
+    // that precedes the brace. The group is the tree's last part: one that
+    // never closes, or a brace after its `}`, makes no tree, and binds
+    // nothing.
     if let Some(open) = body.find('{') {
         let head = body[..open].trim().trim_end_matches("::").trim();
-        let Some(close) = body.rfind('}') else {
+        let Some(close) = rust_use_group_close(body, open) else {
             return;
         };
+        if body[close + 1..].contains(['{', '}']) {
+            return;
+        }
         let inner = &body[open + 1..close];
         let nested_prefix = join_rust_path(prefix, head);
         for member in split_top_level_commas(inner) {
@@ -4258,7 +4309,7 @@ mod tests {
                 "pub use a::b; use c::{d, e as f}; fn g() {}",
                 &[("b", "a::b"), ("d", "c::d"), ("f", "c::e")],
             ),
-            ("use a::{b} /* } */; // }", &[("b", "a::b")]),
+            ("use a::{b} /* x */; // }", &[("b", "a::b")]),
         ];
         for (line, want) in cases {
             assert_eq!(
@@ -4275,7 +4326,8 @@ mod tests {
     }
 
     /// A tree whose braces don't pair binds nothing: a `}` before its `{`, a
-    /// `{` that never closes, a `}` that closes nothing before the `;`.
+    /// `{` that never closes, a `}` that closes nothing before the `;`, even
+    /// one in a comment.
     #[test]
     fn rust_use_bindings_bind_nothing_from_braces_that_dont_pair() {
         for line in [
@@ -4287,6 +4339,7 @@ mod tests {
             "use a::{b, {c};",
             "pub use a::{b}}; use c::d;",
             "use {a}{b};",
+            "use a::{b} /* } */;",
         ] {
             assert_eq!(extract_rust_use_bindings(line), Vec::new(), "{line:?}");
         }

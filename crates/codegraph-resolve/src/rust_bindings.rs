@@ -727,7 +727,9 @@ impl BindingReader<'_> {
             if !word_at(self.code(), at, "let") {
                 continue;
             }
-            let before = self.scopes.code[at.saturating_sub(16)..at].trim_end();
+            // The 16 bytes before the `let`, from the char they start inside.
+            let code = &self.scopes.code;
+            let before = code[code.floor_char_boundary(at.saturating_sub(16))..at].trim_end();
             let cond = before.ends_with("&&")
                 || ["if", "while"].iter().any(|word| {
                     before.strip_suffix(word).is_some_and(|rest| {
@@ -801,7 +803,8 @@ impl BindingReader<'_> {
                         || code[i] == b'}'
                         || (code[i] == b'e'
                             && word_at(code, i, "else")
-                            && !self.scopes.code[i.saturating_sub(64)..i]
+                            && !self.scopes.code
+                                [self.scopes.code.floor_char_boundary(i.saturating_sub(64))..i]
                                 .trim_end()
                                 .ends_with('}'))
                 });

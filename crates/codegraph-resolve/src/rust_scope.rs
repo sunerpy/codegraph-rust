@@ -349,7 +349,7 @@ fn path_before(line: &str, end: usize) -> (String, String, bool) {
         while p > 0 && bytes[p - 1].is_ascii_whitespace() {
             p -= 1;
         }
-        if p < 2 || &line[p - 2..p] != "::" {
+        if p < 2 || &bytes[p - 2..p] != b"::" {
             break;
         }
         p -= 2;
