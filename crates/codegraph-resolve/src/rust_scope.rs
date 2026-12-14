@@ -1046,6 +1046,29 @@ mod tests {
         );
     }
 
+    /// The walk back along a path reads no half char: a segment that starts
+    /// with a non-ASCII char is read by its ASCII part, as before, and a
+    /// non-ASCII space after a `::` ends the path, as a 2-byte one does. The
+    /// two bytes before the walk's place lie inside the 3-byte char.
+    #[test]
+    fn a_path_beside_a_non_ascii_char_reads_no_half_char() {
+        let line = "pub fn f(v: \u{540d}a::X) {}";
+        let column = line.find('X').unwrap();
+        assert_eq!(
+            written_path(line, column, "X"),
+            Some(("a".into(), "a".into(), true))
+        );
+        for space in ["\u{2028}", "\u{85}"] {
+            let line = format!("pub fn f(v: a::{space}X) {{}}");
+            let column = line.find('X').unwrap();
+            assert_eq!(
+                written_path(&line, column, "X"),
+                Some((String::new(), String::new(), true)),
+                "{line:?}"
+            );
+        }
+    }
+
     #[test]
     fn an_impl_or_trait_header_and_a_generic_parameter_are_read_around_a_reference() {
         assert!(opens_impl_or_trait("impl<'de, E> Deserializer for X<E> {"));

@@ -1026,6 +1026,28 @@ mod tests {
         assert_eq!(scopes.bindings, text.read_bindings(), "the bindings");
     }
 
+    /// The look-backs before a `let` (16 bytes) and an `else` (64 bytes)
+    /// read whole chars: a non-ASCII name the window would start inside is
+    /// read with it, and the binding is read as with an ASCII name.
+    #[test]
+    fn a_look_back_across_a_non_ascii_name_reads_whole_chars() {
+        let src = format!(
+            "pub fn \u{e9}() {{}}\npub fn g() {{ \u{e9}();{}let x = 1; x(); }}\n",
+            " ".repeat(12)
+        );
+        let at = src.find("let").unwrap();
+        assert!(!src.is_char_boundary(at - 16), "{src:?}");
+        assert_eq!(bound_at(&src, "x", "x(); }"), Some(BindingKind::Let));
+        let src = format!(
+            "pub fn \u{e9}(o: Option<u8>) -> Option<u8> {{ o }}\n\
+             pub fn g(o: Option<u8>) {{ let Some(v) = \u{e9}(o){}else {{ return; }}; v; }}\n",
+            " ".repeat(60)
+        );
+        let at = src.find("else").unwrap();
+        assert!(!src.is_char_boundary(at - 64), "{src:?}");
+        assert_eq!(bound_at(&src, "v", "v; }"), Some(BindingKind::Let));
+    }
+
     #[test]
     fn a_nested_fn_and_its_block_are_found() {
         let src = "fn outer(take: fn()) { fn inner() { take(); } }\n";

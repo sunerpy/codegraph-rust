@@ -4226,6 +4226,98 @@ mod tests {
         );
     }
 
+    fn owned_bindings(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(local, path)| ((*local).to_string(), (*path).to_string()))
+            .collect()
+    }
+
+    /// A `use` ends at its own `;`, as Rust reads one: what follows on its
+    /// line is no part of its tree, and a `use` after it is read on its own.
+    /// The second and third lines are two of this repository's test-source
+    /// lines, whose strings write `\n` between a `use` and more text.
+    #[test]
+    fn rust_use_bindings_end_each_use_at_its_semicolon() {
+        let cases: [(&str, &[(&str, &str)]); 7] = [
+            (
+                "use m::{b, c}; fn f() { b(); c(); }",
+                &[("b", "m::b"), ("c", "m::c")],
+            ),
+            (
+                "     use prelude::{take as consume, Guard};\\npub fn work() {\\n    consume();\\n}\\n\\",
+                &[("consume", "prelude::take"), ("Guard", "prelude::Guard")],
+            ),
+            (
+                "                 use std::io::x;\\npub use crate::{first}::*;\\npub use crate::{second}::*;\\n\\",
+                &[("x", "std::io::x")],
+            ),
+            ("use a::{b}; struct S {}", &[("b", "a::b")]),
+            ("use a::b; use c::d;", &[("b", "a::b"), ("d", "c::d")]),
+            (
+                "pub use a::b; use c::{d, e as f}; fn g() {}",
+                &[("b", "a::b"), ("d", "c::d"), ("f", "c::e")],
+            ),
+            ("use a::{b} /* } */; // }", &[("b", "a::b")]),
+        ];
+        for (line, want) in cases {
+            assert_eq!(
+                extract_rust_use_bindings(line),
+                owned_bindings(want),
+                "{line:?}"
+            );
+        }
+        // Code after the `;` that is no `use` ends the line's reading.
+        assert_eq!(
+            extract_rust_use_bindings("use a::b; fn f() {} use c::d;"),
+            owned_bindings(&[("b", "a::b")])
+        );
+    }
+
+    /// A tree whose braces don't pair binds nothing: a `}` before its `{`, a
+    /// `{` that never closes, a `}` that closes nothing before the `;`.
+    #[test]
+    fn rust_use_bindings_bind_nothing_from_braces_that_dont_pair() {
+        for line in [
+            "use a::{b, c;",
+            "use a::b};",
+            "use {",
+            "use }",
+            "use a::}b{;",
+            "use a::{b, {c};",
+            "pub use a::{b}}; use c::d;",
+            "use {a}{b};",
+        ] {
+            assert_eq!(extract_rust_use_bindings(line), Vec::new(), "{line:?}");
+        }
+    }
+
+    /// No line of `use` tree pieces makes the reader panic, whatever their
+    /// order: names (one non-ASCII), `::`, braces, commas, `;`, globs, `as`,
+    /// `self`, whitespace and quotes.
+    #[test]
+    fn rust_use_bindings_never_panic_on_generated_use_lines() {
+        let pieces = [
+            "use ", "pub use ", "use", "a", "b2", "_c", "\u{e9}", "\u{540d}", "::", "{", "}", ",",
+            ";", "*", " as ", "as", "self", "super", " ", "\t", "\"", "'", "r#", "$crate",
+        ];
+        let mut seed: u64 = 0x5eed_1340;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize
+        };
+        for _ in 0..100_000 {
+            let mut line = ["use ", "pub use ", ""][next() % 3].to_string();
+            for _ in 0..next() % 16 {
+                line.push_str(pieces[next() % pieces.len()]);
+            }
+            let read = std::panic::catch_unwind(|| extract_rust_use_bindings(&line));
+            assert!(read.is_ok(), "{line:?}");
+        }
+    }
+
     #[test]
     fn stdlib_rooted_use_is_out_of_repo_but_crate_rooted_is_not() {
         let mut ctx = TestContext {
