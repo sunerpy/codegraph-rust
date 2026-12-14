@@ -5574,6 +5574,77 @@ mod tests {
         assert!(flags.iter().any(|p5| p5 & 0xc0 == 0xc0), "{flags:?}");
     }
 
+    /// A prefix read and delete take exactly the keys that start with the
+    /// prefix, at the edges of its range too: the key that is the prefix,
+    /// one whose next char is past the prefix's last, a shorter one, one
+    /// past it by a non-ASCII char, and a prefix that is not ASCII or ends
+    /// in the last ASCII char.
+    #[test]
+    fn project_metadata_prefix_takes_the_keys_at_the_edges_of_its_range() {
+        let keys = [
+            "rust_module:",
+            "rust_module:src/a.rs",
+            "rust_module:\u{e9}.rs",
+            "rust_module:\u{10ffff}",
+            "rust_module;x",
+            "rust_module",
+            "rust_modulf:",
+            "rust_modulE:x",
+            "\u{e9}:a",
+            "\u{e9}:",
+            "\u{e9};",
+            "\u{ea}",
+            "a~",
+            "a~b",
+            "a\u{7f}",
+            "b",
+        ];
+        let prefixes = [
+            "rust_module:",
+            "rust_module",
+            "rust_mod",
+            "\u{e9}:",
+            "\u{e9}",
+            "a~",
+            "a",
+            "",
+            "zz",
+        ];
+        let read = store("metadata-prefix-edges");
+        for key in keys {
+            read.set_project_metadata(key, key).unwrap();
+        }
+        for (index, prefix) in prefixes.into_iter().enumerate() {
+            let mut expected: Vec<(String, String)> = keys
+                .iter()
+                .filter(|key| key.starts_with(prefix))
+                .map(|key| ((*key).to_string(), (*key).to_string()))
+                .collect();
+            expected.sort();
+            assert_eq!(
+                read.project_metadata_with_prefix(prefix).unwrap(),
+                expected,
+                "{prefix:?}"
+            );
+            let delete = store(&format!("metadata-prefix-delete-{index}"));
+            for key in keys {
+                delete.set_project_metadata(key, key).unwrap();
+            }
+            assert_eq!(
+                delete.delete_project_metadata_with_prefix(prefix).unwrap(),
+                expected.len(),
+                "{prefix:?}"
+            );
+            for key in keys {
+                assert_eq!(
+                    delete.get_project_metadata(key).unwrap().is_some(),
+                    !key.starts_with(prefix),
+                    "{prefix:?} {key:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn project_metadata_prefix_reads_and_deletes_only_its_rows() {
         let store = store("metadata-prefix");
