@@ -287,10 +287,62 @@ pub(crate) struct RustLayout {
     globs: Vec<usize>,
 }
 
-/// A `use` item: its tree runs to its `;`, however long it is.
-fn use_pattern() -> &'static Regex {
-    static PATTERN: OnceLock<Regex> = OnceLock::new();
-    PATTERN.get_or_init(|| Regex::new(r"(?:^|[;{}\s])use\s+([^;]+);").expect("Rust use pattern"))
+/// A `use` item: where its match starts (the `;`, brace or whitespace before
+/// its `use`, or the `use` at the text's start), where its `use` starts, and
+/// its tree, which runs to its `;` however long it is.
+struct UseItem<'c> {
+    at: usize,
+    keyword: usize,
+    tree: &'c str,
+}
+
+/// Every `use` item of `code` in order, as `(?:^|[;{}\s])use\s+([^;]+);` finds
+/// them: a match takes the char before its `use`, so a `use` right after the
+/// last one's `;` is none; whitespace after `use` and a tree up to the first
+/// `;`, one char of the whitespace left to the tree when nothing else comes
+/// before the `;`.
+fn use_items(code: &str) -> Vec<UseItem<'_>> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    for (keyword, _) in code.match_indices("use") {
+        let at = match code[..keyword].chars().next_back() {
+            None => 0,
+            Some(before) if matches!(before, ';' | '{' | '}') || before.is_whitespace() => {
+                keyword - before.len_utf8()
+            }
+            Some(_) => continue,
+        };
+        if at < from {
+            continue;
+        }
+        let after = &code[keyword + 3..];
+        let Some(semi) = after.find(';') else {
+            break;
+        };
+        let rest = after.trim_start();
+        let spaces = after.len() - rest.len();
+        if spaces == 0 {
+            continue;
+        }
+        let start = if spaces < semi {
+            spaces
+        } else {
+            // Only whitespace before the `;`: the tree takes its last char,
+            // if one is left to the whitespace before it.
+            let last = after[..semi].chars().next_back().map_or(0, char::len_utf8);
+            if semi == last {
+                continue;
+            }
+            semi - last
+        };
+        out.push(UseItem {
+            at,
+            keyword,
+            tree: &after[start..semi],
+        });
+        from = keyword + 3 + semi + 1;
+    }
+    out
 }
 
 /// Whether `byte` is a word byte of ASCII, as `(?-u:\b)` reads one.
@@ -636,7 +688,11 @@ enum Brace {
 impl RustLayout {
     /// Read `source`'s layout.
     pub(crate) fn read(source: &str) -> Self {
-        let code = blank_rust_code(source);
+        Self::of_code(&blank_rust_code(source))
+    }
+
+    /// The layout of a Rust file's blanked text ([`blank_rust_code`]).
+    fn of_code(code: &str) -> Self {
         let bytes = code.as_bytes();
         let mut layout = Self {
             balanced: true,
@@ -650,7 +706,7 @@ impl RustLayout {
             .map(|(at, _)| at)
             .collect();
         // The inline modules.
-        let mod_heads = mod_heads(&code);
+        let mod_heads = mod_heads(code);
         let heads: HashMap<usize, String> = mod_heads
             .iter()
             .filter(|head| head.block)
@@ -692,18 +748,14 @@ impl RustLayout {
         // The `use` items, each with the block it binds its names in.
         let mut items: Vec<(usize, usize, String, Reach)> = Vec::new();
         let mut marks: Vec<bool> = Vec::new();
-        for captures in use_pattern().captures_iter(&code) {
-            let (Some(whole), Some(tree)) = (captures.get(0), captures.get(1)) else {
-                continue;
-            };
-            let keyword = whole.start() + whole.as_str().find("use").unwrap_or(0);
-            let reach = Reach::before(&code, keyword);
-            marks.push(trailing_pub(tail_before(&code, keyword, 160)).is_some());
+        for UseItem { at, keyword, tree } in use_items(code) {
+            let reach = Reach::before(code, keyword);
+            marks.push(trailing_pub(tail_before(code, keyword, 160)).is_some());
             // A tree whose braces don't pair before its `;` can't be read.
-            if !use_tree_braces_pair(tree.as_str()) {
+            if !use_tree_braces_pair(tree) {
                 layout.uses_read = false;
             }
-            items.push((whole.start(), keyword, tree.as_str().to_string(), reach));
+            items.push((at, keyword, tree.to_string(), reach));
         }
         // A `use` after the file's last `;` never ends.
         let last = code.rfind(';').map_or(0, |at| at + 1);
@@ -747,7 +799,7 @@ impl RustLayout {
         }
         // `#[path = "…"] mod imp;`, `#[cfg_attr(docsrs, path = "…")] pub mod de;`
         let mut path_mod_at = HashSet::new();
-        for captures in path_mod_pattern().captures_iter(&code) {
+        for captures in path_mod_pattern().captures_iter(code) {
             let (Some(whole), Some(name)) = (captures.get(0), captures.get(1)) else {
                 continue;
             };
@@ -773,14 +825,14 @@ impl RustLayout {
         // under either cfg give the wider reach.
         for block in [false, true] {
             for head in mod_heads.iter().filter(|head| head.block == block) {
-                let reach = Reach::before(&code, head.at);
+                let reach = Reach::before(code, head.at);
                 let key = (block_at(&layout.blocks, head.at), head.name.to_string());
                 let entry = layout.mod_decls.entry(key).or_insert(Reach::Private);
                 *entry = std::mem::replace(entry, Reach::Private).widest(reach);
             }
         }
         // Every restricted `pub(…)`, where an item's text starts.
-        for (at, inside) in restricted_pubs(&code) {
+        for (at, inside) in restricted_pubs(code) {
             layout.restricted.push((at, Reach::of_restriction(inside)));
         }
         // Kept for the whole pass, once per file: no room past what it holds.
@@ -3218,32 +3270,98 @@ pub(crate) fn match_use_bound_name(
 }
 
 /// A `let` that holds a value: its name and what follows its `=`.
-fn let_held_pattern() -> &'static Regex {
-    static PATTERN: OnceLock<Regex> = OnceLock::new();
-    PATTERN.get_or_init(|| {
-        Regex::new(
-            r"(?:^|[^A-Za-z0-9_$])let[ \t\r\n]+(?:mut[ \t\r\n]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t\r\n]*=([^;{}=][^;{}]*)",
-        )
-        .expect("Rust let pattern")
-    })
-}
-
-/// Each `(leaf, local)` a `let` in `source` binds to a module path, as
-/// [`match_use_bound_name`] reads a local that holds a function by its path
-/// (`let f = crate::a::take;` gives `(take, f)`): a path of two segments or
-/// more whose next-to-last segment names no type. A superset of the locals
-/// the resolver reads, which a sync touches by the leaf's name.
-fn let_held_paths(source: &str) -> BTreeSet<(String, String)> {
-    let mut out = BTreeSet::new();
-    if !source.contains("let") || !source.contains("::") {
-        return out;
-    }
-    let code = blank_rust_code(source);
-    for captures in let_held_pattern().captures_iter(&code) {
-        let (Some(local), Some(init)) = (captures.get(1), captures.get(2)) else {
+/// Each `let` of blanked `code` that holds a value, in order: its name and
+/// what follows its `=` up to a `;` or a brace, as
+/// `(?:^|[^A-Za-z0-9_$])let[ \t\r\n]+(?:mut[ \t\r\n]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t\r\n]*=([^;{}=][^;{}]*)`
+/// finds them: a match takes the char before its `let`, and `let mut = …`
+/// names `mut` when no name follows `mut`.
+fn held_lets(code: &str) -> Vec<(&str, &str)> {
+    let is_space = |byte: &u8| matches!(byte, b' ' | b'\t' | b'\r' | b'\n');
+    let spaces = |text: &str| text.bytes().take_while(is_space).count();
+    let name_len = |text: &str| -> usize {
+        match text.bytes().next() {
+            Some(first) if first.is_ascii_alphabetic() || first == b'_' => {
+                text.bytes().take_while(|byte| is_ascii_word(*byte)).count()
+            }
+            _ => 0,
+        }
+    };
+    // The name and the value of a `let` whose name starts `text`, if one
+    // does: its name, spaces, `=`, a value.
+    let named = |text: &str| -> Option<(usize, usize, usize)> {
+        let len = name_len(text);
+        if len == 0 {
+            return None;
+        }
+        let eq = len + spaces(&text[len..]);
+        if text.as_bytes().get(eq) != Some(&b'=') {
+            return None;
+        }
+        let value = eq + 1;
+        let first = text[value..].chars().next()?;
+        if matches!(first, ';' | '{' | '}' | '=') {
+            return None;
+        }
+        let end = value
+            + text[value..]
+                .find([';', '{', '}'])
+                .unwrap_or(text.len() - value);
+        Some((len, value, end))
+    };
+    let mut out = Vec::new();
+    let mut from = 0;
+    for (keyword, _) in code.match_indices("let") {
+        let at = match code[..keyword].chars().next_back() {
+            None => 0,
+            Some(before) if !(before.is_ascii_alphanumeric() || before == '_' || before == '$') => {
+                keyword - before.len_utf8()
+            }
+            Some(_) => continue,
+        };
+        if at < from {
+            continue;
+        }
+        let after = &code[keyword + 3..];
+        let lead = spaces(after);
+        if lead == 0 {
+            continue;
+        }
+        let rest = &after[lead..];
+        let with_mut = rest
+            .strip_prefix("mut")
+            .filter(|tail| spaces(tail) > 0)
+            .map(|tail| 3 + spaces(tail));
+        let found = with_mut
+            .and_then(|skip| named(&rest[skip..]).map(|(len, value, end)| (skip, len, value, end)))
+            .or_else(|| named(rest).map(|(len, value, end)| (0, len, value, end)));
+        let Some((skip, len, value, end)) = found else {
             continue;
         };
-        let held = strip_held_turbofish(init.as_str().trim());
+        let base = keyword + 3 + lead + skip;
+        out.push((&code[base..base + len], &code[base + value..base + end]));
+        from = base + end;
+    }
+    out
+}
+
+/// [`held_paths_of_code`] of `source`, blanked first, as a row reads it.
+fn let_held_paths(source: &str) -> BTreeSet<(String, String)> {
+    if !source.contains("let") || !source.contains("::") {
+        return BTreeSet::new();
+    }
+    held_paths_of_code(&blank_rust_code(source))
+}
+
+/// Each `(leaf, local)` a `let` in a Rust file's blanked text
+/// ([`blank_rust_code`]) binds to a module path, as [`match_use_bound_name`]
+/// reads a local that holds a function by its path (`let f =
+/// crate::a::take;` gives `(take, f)`): a path of two segments or more whose
+/// next-to-last segment names no type. A superset of the locals the
+/// resolver reads, which a sync touches by the leaf's name.
+fn held_paths_of_code(code: &str) -> BTreeSet<(String, String)> {
+    let mut out = BTreeSet::new();
+    for (local, init) in held_lets(code) {
+        let held = strip_held_turbofish(init.trim());
         let held = held.trim_start_matches("::");
         let segs: Vec<&str> = held.split("::").collect();
         if segs.len() < 2
@@ -3252,7 +3370,7 @@ fn let_held_paths(source: &str) -> BTreeSet<(String, String)> {
         {
             continue;
         }
-        out.insert((segs[segs.len() - 1].to_string(), local.as_str().to_string()));
+        out.insert((segs[segs.len() - 1].to_string(), local.to_string()));
     }
     out
 }
@@ -4186,6 +4304,56 @@ fn reuse() {}
                 "m=b", "u=b", "j=c", "v=d", "w=f", "g=give", "p=r", "f=take", "mut=z",
             ]
         );
+    }
+
+    /// The use item and held let scanners find what their patterns find, on
+    /// text made of the pieces those patterns turn on.
+    #[test]
+    fn the_use_and_let_scanners_find_what_their_patterns_find() {
+        let use_item = Regex::new(r"(?:^|[;{}\s])use\s+([^;]+);").unwrap();
+        let held = Regex::new(
+            r"(?:^|[^A-Za-z0-9_$])let[ \t\r\n]+(?:mut[ \t\r\n]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t\r\n]*=([^;{}=][^;{}]*)",
+        )
+        .unwrap();
+        let pieces = [
+            "use", "let", "mut", " ", "  ", "\t", "\n", "\r", "\u{a0}", "\u{2028}", ";", "{", "}",
+            "=", "==", "x", "_y", "1", "$", "a::b", "\u{e9}", "re", "us", "e", "le", "t", "m",
+            "ut",
+        ];
+        let mut seed: u64 = 0x5eed_4004;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize
+        };
+        for _ in 0..40_000 {
+            let len = next() % 14;
+            let text: String = (0..len).map(|_| pieces[next() % pieces.len()]).collect();
+            let want: Vec<(usize, usize, &str)> = use_item
+                .captures_iter(&text)
+                .map(|captures| {
+                    let whole = captures.get(0).unwrap();
+                    let keyword = whole.start() + whole.as_str().find("use").unwrap();
+                    (whole.start(), keyword, captures.get(1).unwrap().as_str())
+                })
+                .collect();
+            let got: Vec<(usize, usize, &str)> = use_items(&text)
+                .into_iter()
+                .map(|item| (item.at, item.keyword, item.tree))
+                .collect();
+            assert_eq!(got, want, "{text:?}");
+            let want: Vec<(&str, &str)> = held
+                .captures_iter(&text)
+                .map(|captures| {
+                    (
+                        captures.get(1).unwrap().as_str(),
+                        captures.get(2).unwrap().as_str(),
+                    )
+                })
+                .collect();
+            assert_eq!(held_lets(&text), want, "{text:?}");
+        }
     }
 
     /// Blanking keeps each char of code whole and writes one space for each
