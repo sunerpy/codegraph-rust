@@ -4362,6 +4362,61 @@ fn reuse() {}
         }
     }
 
+    /// How a manifest's dependencies read at their edges: a quoted key and
+    /// one with a lone quote, a dotted key with spaces, an inline table that
+    /// renames and places one, a key that is no key, a dependency table of
+    /// its own, a target's, one whose target holds dots, the workspace's, a
+    /// header that names no table of dependencies, a field whose name only
+    /// ends a longer one.
+    #[test]
+    fn a_manifest_reads_its_dependencies_at_their_edges() {
+        let text = "[dependencies]\n\"quoted\" = \"1\"\n\"half = \"1\"\nplain.workspace = true\n\
+                    dotted . path = \"../d\"\nspaced   =   { path = \"../s\", package = \"real-name\" }\n\
+                    bad name = \"1\"\nnum1 = \"1\"\nmypath = { mypath = \"x\", workspace=truex }\n\
+                    ws2 = { workspace\u{a0}=\u{a0}true }\nempty = { path = \"\", package = \"\" }\n\
+                    [dev-dependencies]\ndev_dep = { workspace = true }\n\
+                    [build-dependencies.tool]\npath = \"../tool\"\npackage=\"tool-real\"\n\
+                    [target.'cfg(unix)'.dependencies]\nunix_dep = \"1\"\n\
+                    [target.a.dependencies.b.dependencies]\nnested = \"1\"\n\
+                    [target.x.dependencies.foo]\npath=\"../foo\"\n\
+                    [workspace.dependencies]\nshared = { path = \"crates/shared\" }\n\
+                    [target.dependencies]\nnot_dep = \"1\"\n[dependencies.]\nweird = \"1\"\n\
+                    [target..dependencies]\ndot = \"1\"\n[[bin]]\nname = \"x\"\n";
+        let deps: Vec<String> = manifest_dependencies(text)
+            .into_iter()
+            .map(|dep| {
+                format!(
+                    "{:?}|{}|{}|{}|{}",
+                    dep.kind,
+                    dep.key,
+                    dep.package,
+                    dep.path.as_deref().unwrap_or("-"),
+                    dep.workspace
+                )
+            })
+            .collect();
+        assert_eq!(
+            deps,
+            [
+                "Normal|dotted|dotted|../d|false",
+                "Normal|empty|empty|-|false",
+                "Normal|foo|foo|../foo|false",
+                "Normal|half|half|-|false",
+                "Normal|mypath|mypath|-|false",
+                "Normal|nested|nested|-|false",
+                "Normal|num1|num1|-|false",
+                "Normal|plain|plain|-|true",
+                "Normal|quoted|quoted|-|false",
+                "Normal|spaced|real_name|../s|false",
+                "Normal|unix_dep|unix_dep|-|false",
+                "Normal|ws2|ws2|-|true",
+                "Dev|dev_dep|dev_dep|-|true",
+                "Build|tool|tool_real|../tool|false",
+                "Workspace|shared|shared|crates/shared|false",
+            ]
+        );
+    }
+
     /// Blanking keeps each char of code whole and writes one space for each
     /// byte of a char in a comment, a string or a char literal, newlines
     /// kept, so every offset is the source's.
