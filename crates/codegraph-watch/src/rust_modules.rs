@@ -748,10 +748,8 @@ impl Rows {
             })
             .collect();
         let files = store
-            .all_files()?
+            .file_paths_of_language(Language::Rust)?
             .into_iter()
-            .filter(|file| file.language == Language::Rust)
-            .map(|file| file.path)
             .chain(changes.changes.keys().cloned())
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -2807,12 +2805,7 @@ pub(crate) fn rust_module_refresh(
             .map(|(path, _)| path)
             .collect();
         if !mod_lines.is_empty() {
-            let files: Vec<String> = store
-                .all_files()?
-                .into_iter()
-                .filter(|file| file.language == Language::Rust)
-                .map(|file| file.path)
-                .collect();
+            let files = store.file_paths_of_language(Language::Rust)?;
             let graph = RustCrateGraph::load(&project_root.to_string_lossy(), &files);
             walks = mod_lines.iter().any(|path| graph.is_other_root(path));
         }
@@ -3046,19 +3039,11 @@ pub(crate) fn rust_module_refresh(
     // re-resolve at their sites, however many there are.
     let retry: Vec<String> = names.union(&moved_items).cloned().collect();
     if !retry.is_empty() {
-        for reference in store.unresolved_refs_by_name_tails(&retry, usize::MAX)? {
-            if reference.language == Language::Rust
-                && unchanged(&reference.file_path)
-                && is_module_path(&reference.reference_name)
-            {
-                refresh.sites.push(FileReferenceSite {
-                    file_path: reference.file_path,
-                    site: Some(ReferenceSite {
-                        from_node_id: reference.from_node_id,
-                        line: reference.line,
-                        col: reference.col,
-                    }),
-                });
+        for (language, site) in
+            store.unresolved_path_ref_sites_by_name_tails(&retry, is_module_path)?
+        {
+            if language == Language::Rust && unchanged(&site.file_path) {
+                refresh.sites.push(site);
             }
         }
     }
