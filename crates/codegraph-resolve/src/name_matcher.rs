@@ -13,23 +13,27 @@
 //! type writing the name is found, and goes on from there for the site's next
 //! name ([`AncestorWalk`]); the walk goes with the site, and nothing is kept
 //! for a name or for a (name, type) pair. A written name's types are read once
-//! a pass, split into the parts a file can see them through, each part listed
-//! once and shared by every head whose file sees it. So, for one pass and one
-//! language, with no depth limit:
+//! a pass, when a walk first reaches a head writing it, split into the parts a
+//! file can see them through, each part listed once and shared by every head
+//! whose file sees it. So, for one pass and one language, with no depth limit:
 //!
 //! - time: at most the sum, over the sites, of the ancestors each site's walk
-//!   reaches times the direct supertypes of each, plus reading each written
-//!   name's types, each file's imports and each (file, written name) meaning
-//!   once, a meaning choosing its parts by looking up the fewer of its file's
-//!   keys (its package and imports) and its name's part keys in the other
-//!   (at most four for each type of the name);
+//!   reaches times the direct supertypes of each, plus reading the types of
+//!   each written name a walk reaches and choosing each (file, written name)
+//!   meaning it reaches once, a meaning choosing its parts by looking up the
+//!   fewer of its file's keys (its package and imports) and its name's part
+//!   keys in the other (at most four for each type of the name), and reading
+//!   a file's imports when a meaning of it is first chosen and again only when
+//!   one is chosen after more than [`SCOPES_KEPT`] other files with meanings
+//!   left to choose were read or used since;
 //! - memory: the types and their heads' (file, written name) meanings, the
 //!   types listed in the parts read (each type is in at most five parts of its
 //!   own name: all of them, its package's, its own and its top-level owner's
 //!   single-type import, its owner's on-demand import), the parts each meaning
-//!   chose, the keys of each file read, and the walk of each site in progress
-//!   (the types it reached, the names they write, the parts it read), dropped
-//!   with the site.
+//!   chose, the keys of at most [`SCOPES_KEPT`] files with meanings left to
+//!   choose and of the one file each thread is reading, and the walk of each
+//!   site in progress (the types it reached, the names they write, the parts
+//!   it read), dropped with the site.
 
 use crate::frameworks::fabric::is_view_manager_node;
 use crate::member_types::TYPE_ARGS;
@@ -44,7 +48,8 @@ use codegraph_core::types::{EdgeKind, Language, Node, NodeKind};
 use regex::Regex;
 use std::borrow::Borrow;
 use std::cell::OnceCell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Ceiling on same-name candidates a proximity-SCORED strategy will rank
@@ -917,16 +922,23 @@ struct Meaning {
     parts: OnceLock<Box<[u32]>>,
 }
 
+/// The most scopes whose keys the ancestor pass keeps for the meanings
+/// they have left to choose ([`AncestorIndex::choose_parts`]).
+const SCOPES_KEPT: usize = 64;
+
 /// One language's type heads for a pass, read once
 /// ([`AncestorSource::read_heads`]): each type, by qualified name, with an
 /// index, and the (scope, written name) meanings of its heads. Each written
-/// name's types ([`NameParts`]) and each meaning's parts are read when a
-/// walk first needs them and are shared by every type that writes the name
-/// in that scope, so a family of namesakes is listed once per part, not
-/// once per type that names it. A scope's keys are read once a pass, when
-/// a meaning of it first needs them, to choose the parts of all its
-/// meanings at once, and dropped then, so the pass holds one scope's keys
-/// at a time, not every scope's.
+/// name's types ([`NameParts`]) are read when a walk first reaches a head
+/// writing the name, and each meaning's parts are chosen then; both are
+/// shared by every type that writes the name in that scope, so a family of
+/// namesakes is listed once per part, not once per type that names it. A
+/// scope's keys, once read, choose the parts of every meaning of the scope
+/// whose name's types are read, and are kept only while the scope has a
+/// meaning left to choose, for at most [`SCOPES_KEPT`] scopes, the one used
+/// longest ago going first; a scope needed after its keys went is read
+/// again. So a walk reads no name it does not reach, and the pass holds a
+/// bounded number of scopes' keys, not every scope's.
 #[derive(Debug, Default)]
 pub(crate) struct AncestorIndex {
     ids: HashMap<String, u32>,
@@ -939,8 +951,11 @@ pub(crate) struct AncestorIndex {
     meanings: Vec<Meaning>,
     /// Each scope's meanings, by index into `meanings`, in order.
     scope_meanings: Vec<Box<[u32]>>,
-    /// Set once a scope's keys were read and its meanings' parts chosen.
-    scopes_read: Vec<OnceLock<()>>,
+    /// How many of each scope's meanings have no parts chosen yet.
+    scope_unchosen: Vec<AtomicU32>,
+    /// The keys of the scopes read that still have a meaning to choose,
+    /// the one used longest ago first, at most [`SCOPES_KEPT`].
+    kept_scopes: Mutex<VecDeque<(u32, HashSet<String>)>>,
     namesakes: Vec<OnceLock<NameParts>>,
     /// The keys looked up to choose the meanings' parts
     /// ([`Self::meaning_parts`]).
@@ -1009,8 +1024,12 @@ impl AncestorIndex {
             .into_iter()
             .map(Vec::into_boxed_slice)
             .collect();
-        index.scopes_read = (0..index.scope_text.len())
-            .map(|_| OnceLock::new())
+        index.scope_unchosen = index
+            .scope_meanings
+            .iter()
+            .map(|meanings| {
+                AtomicU32::new(u32::try_from(meanings.len()).expect("under 2^32 meanings"))
+            })
             .collect();
         index.namesakes = (0..index.name_text.len())
             .map(|_| OnceLock::new())
@@ -1051,46 +1070,87 @@ impl AncestorIndex {
 
     /// The parts of its name the meaning `at` means: those its scope sees,
     /// or all its name's types. A meaning whose name has parts is chosen
-    /// with every meaning of its scope ([`Self::choose_scope_parts`]).
+    /// from its scope's keys ([`Self::choose_parts`]).
     fn meaning_parts(&self, at: u32, source: &impl AncestorSource) -> (&NameParts, &[u32]) {
         let meaning = &self.meanings[at as usize];
         let namesakes = self.namesakes(meaning.name, source);
         if meaning.parts.get().is_none() {
             if namesakes.keys.is_empty() {
-                let _ = meaning.parts.set(Box::new([0]));
+                self.set_parts(at, Box::new([0]));
             } else {
-                self.choose_scope_parts(meaning.scope, source);
+                self.choose_parts(at, namesakes, source);
             }
         }
         let parts = meaning
             .parts
             .get()
-            .expect("a scope's meanings are chosen with its keys");
+            .expect("a meaning's parts are chosen once its name is read");
         (namesakes, parts)
     }
 
-    /// Read scope `scope`'s keys, once a pass, and choose the parts of each
-    /// of its meanings not yet chosen; the keys are dropped then. The fewer
-    /// of the scope's keys and a name's part keys are looked up in the
-    /// other, so a file of many imports writing many names pays for
-    /// neither product.
-    fn choose_scope_parts(&self, scope: u32, source: &impl AncestorSource) {
-        self.scopes_read[scope as usize].get_or_init(|| {
-            let seen: HashSet<String> = source
-                .read_scope(&self.scope_text[scope as usize])
-                .into_iter()
-                .collect();
-            self.count_scope_keys_built(seen.len());
-            for &at in &self.scope_meanings[scope as usize] {
-                let meaning = &self.meanings[at as usize];
-                if meaning.parts.get().is_some() {
-                    continue;
+    /// Set the meaning `at`'s parts, unless another thread did first.
+    fn set_parts(&self, at: u32, parts: Box<[u32]>) {
+        let meaning = &self.meanings[at as usize];
+        if meaning.parts.set(parts).is_ok() {
+            self.scope_unchosen[meaning.scope as usize].fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Choose the parts of the meaning `at`, whose name's types
+    /// `namesakes` are read, from its scope's keys: those kept, else the
+    /// scope read again, which chooses every meaning of the scope whose
+    /// name's types are read. The keys are kept while the scope has a
+    /// meaning left to choose, for at most [`SCOPES_KEPT`] scopes, the one
+    /// used longest ago dropped first. The fewer of the scope's keys and a
+    /// name's part keys are looked up in the other, so a file of many
+    /// imports writing many names pays for neither product.
+    fn choose_parts(&self, at: u32, namesakes: &NameParts, source: &impl AncestorSource) {
+        let scope = self.meanings[at as usize].scope;
+        let left = || self.scope_unchosen[scope as usize].load(Ordering::Relaxed);
+        {
+            let mut kept = self
+                .kept_scopes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(found) = kept.iter().position(|(kept, _)| *kept == scope) {
+                self.set_parts(at, self.parts_seen(namesakes, &kept[found].1));
+                if let Some(entry) = kept.remove(found) {
+                    if left() == 0 {
+                        self.count_scope_keys_dropped(entry.1.len());
+                    } else {
+                        kept.push_back(entry);
+                    }
                 }
-                let namesakes = self.namesakes(meaning.name, source);
-                let _ = meaning.parts.set(self.parts_seen(namesakes, &seen));
+                return;
             }
-            self.count_scope_keys_dropped(seen.len());
-        });
+        }
+        let keys: HashSet<String> = source
+            .read_scope(&self.scope_text[scope as usize])
+            .into_iter()
+            .collect();
+        self.count_scope_keys_built(keys.len());
+        for &other in &self.scope_meanings[scope as usize] {
+            let meaning = &self.meanings[other as usize];
+            if meaning.parts.get().is_none()
+                && let Some(read) = self.namesakes[meaning.name as usize].get()
+            {
+                self.set_parts(other, self.parts_seen(read, &keys));
+            }
+        }
+        let mut kept = self
+            .kept_scopes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if left() == 0 || kept.iter().any(|(kept, _)| *kept == scope) {
+            self.count_scope_keys_dropped(keys.len());
+            return;
+        }
+        kept.push_back((scope, keys));
+        if kept.len() > SCOPES_KEPT
+            && let Some((_, oldest)) = kept.pop_front()
+        {
+            self.count_scope_keys_dropped(oldest.len());
+        }
     }
 
     /// The parts of `namesakes` the keys `seen` see, or all its types
