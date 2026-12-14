@@ -368,17 +368,17 @@ fn run_step(stage: &Stage<'_>, step: Pass) -> Result<StepRun> {
 /// the pool the stage runs in, each thread taking the next pass from one
 /// queue, the heaviest first ([`PASS_COST_HINT`]); otherwise one after
 /// another. The calling thread takes the heaviest pass before the others
-/// start: what that pass allocates comes from the memory the calling thread
-/// freed before the stage, as in a run one after another, since the C
-/// library's allocator gives each thread an arena of its own and one
-/// arena's free memory is not another's. A pass reads only the
-/// stage and its own view, so each makes and records what it would alone.
-/// The caller takes the results in order and stops at the error that ends
-/// them. A failure is what a run one after another meets first, the first
-/// in `passes`' order whichever failed first in time: an error ends the
-/// results, a panic goes on from here with its own payload. At once, a pass
-/// after a failure already seen is not started, and one that started runs
-/// to its end and is dropped.
+/// start. With glibc, where each thread allocates from an arena of its own
+/// and one arena's free memory is not another's, that pass then reuses the
+/// memory the calling thread freed before the stage, as in a run one after
+/// another; with other allocators (mimalloc in the static Linux builds) the
+/// choice does no harm. A pass reads only the stage and its own view, so
+/// each makes and records what it would alone. The caller takes the results
+/// in order and stops at the error that ends them. A failure is what a run
+/// one after another meets first, the first in `passes`' order whichever
+/// failed first in time: an error ends the results, a panic goes on from
+/// here with its own payload. At once, a pass after a failure already seen
+/// is not started, and one that started runs to its end and is dropped.
 fn run_passes(stage: &Stage<'_>, passes: &[(&'static str, Pass)]) -> Result<Vec<Result<StepRun>>> {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     if !stage.dispatches(passes.len())? {
@@ -3551,8 +3551,8 @@ mod tests {
 
     /// Run at once, the heaviest pass runs on the thread that runs the
     /// stage, as it does one after another, so that what it allocates comes
-    /// from the memory that thread freed before the stage: the C library's
-    /// allocator gives each thread an arena of its own. The test's thread is
+    /// from the memory that thread freed before the stage (glibc gives each
+    /// thread an arena of its own). The test's thread is
     /// outside the pool, as the CLI's index thread is.
     #[test]
     fn the_heaviest_pass_runs_on_the_thread_that_runs_the_stage() {

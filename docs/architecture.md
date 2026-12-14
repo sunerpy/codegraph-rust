@@ -751,10 +751,13 @@ ordered by a cost table measured on this engine, the heaviest first, as
 upstream's full index hands its passes to its worker pool of at most six. The
 heaviest pass bounds the stage, and more threads only contend for the one
 store connection and the CPU. The stage's own thread takes the heaviest pass
-before the others start, so that pass allocates from the memory that thread
-freed earlier in the run, as a run one after another does: the C library's
-allocator gives each thread an arena of its own, and memory one arena frees is
-not another's. The outputs are merged in registry
+before the others start. With glibc, the C library of builds for the
+`linux-gnu` targets, each thread allocates from an arena of its own and memory
+one arena frees is not another's, so that pass allocates from the memory the
+stage's thread freed earlier in the run, as a run one after another does. With
+other allocators, such as the mimalloc the static Linux release builds use, the
+choice does no harm: the same number of threads run passes either way. The
+outputs are merged in registry
 order whatever order the passes finished in, so the edges, each step's record
 and the steps run and kept are those of a run one after another. A sync's
 step-by-step stage runs the steps it runs again the same way, and reads the
