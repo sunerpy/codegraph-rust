@@ -2515,6 +2515,217 @@ pub fn java_anonymous_class_loses_a_supertype_to_a_headless_namesake_of_no_packa
         )
 }
 
+/// A headless `Top` of no package whose text block holds a line reading
+/// `package zz;`: resolution reads a file's package from its first such
+/// line outside comments, strings to their line's end included, so its
+/// namesakes see this `Top` in package `zz`, though its qualified name has
+/// no package.
+const JAVA_TEXT_BLOCK_TOP: &str =
+    "public class Top {\n    String s = \"\"\"\n        package zz;\n        \"\"\";\n}\n";
+/// The same `Top` once its text block no longer holds a package line.
+const JAVA_TEXT_BLOCK_TOP_PLAIN: &str =
+    "public class Top {\n    String s = \"\"\"\n        pack zz;\n        \"\"\";\n}\n";
+/// `Mid` and the anonymous class instantiating it, of no package.
+const JAVA_NO_PACKAGE_MID: &str = "public class Mid extends Top {\n}\n";
+const JAVA_NO_PACKAGE_ANON: &str = "public class Anon {\n    Object make() {\n        return new Mid() {\n            Reader r() { return null; }\n        };\n    }\n}\n";
+
+/// The text block's package line goes: the headless `Top` is read in no
+/// package, `Mid`'s `Top` means it alone, and the anonymous class
+/// instantiating `Mid` no longer inherits `Own`'s `Reader`. No node's
+/// name or qualified name moves.
+pub fn java_anonymous_class_loses_a_supertype_when_a_text_block_drops_a_package_line() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Java])
+        .file("src/o/Own.java", JAVA_ANON_OWN)
+        .file("src/a/Top.java", JAVA_ANON_A_TOP)
+        .file("src/n/Top.java", JAVA_TEXT_BLOCK_TOP)
+        .file("src/Mid.java", JAVA_NO_PACKAGE_MID)
+        .file("src/Anon.java", JAVA_NO_PACKAGE_ANON)
+        .write("src/n/Top.java", JAVA_TEXT_BLOCK_TOP_PLAIN)
+        .edge_before(
+            "method Anon::make::<Mid$anon@3>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+        .no_edge_after(
+            "method Anon::make::<Mid$anon@3>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+}
+
+/// The other way: the text block gains the package line, the headless
+/// `Top` is read in package `zz`, `Mid`'s `Top` means both again, and the
+/// anonymous class inherits `Own`'s `Reader`.
+pub fn java_anonymous_class_regains_a_supertype_when_a_text_block_gains_a_package_line() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Java])
+        .file("src/o/Own.java", JAVA_ANON_OWN)
+        .file("src/a/Top.java", JAVA_ANON_A_TOP)
+        .file("src/n/Top.java", JAVA_TEXT_BLOCK_TOP_PLAIN)
+        .file("src/Mid.java", JAVA_NO_PACKAGE_MID)
+        .file("src/Anon.java", JAVA_NO_PACKAGE_ANON)
+        .write("src/n/Top.java", JAVA_TEXT_BLOCK_TOP)
+        .no_edge_before(
+            "method Anon::make::<Mid$anon@3>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+        .edge_after(
+            "method Anon::make::<Mid$anon@3>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+}
+
+/// `Mid` in package `zz` means the headless `Top` its text block puts there;
+/// once the package line goes, `Mid`'s `Top` means both, and the anonymous
+/// class inherits `Own`'s `Reader`.
+pub fn java_anonymous_class_regains_a_supertype_when_a_text_block_package_leaves_its_writer() -> Case
+{
+    Case::new(Change::BodyEdit, &[Language::Java])
+        .file("src/o/Own.java", JAVA_ANON_OWN)
+        .file("src/a/Top.java", JAVA_ANON_A_TOP)
+        .file("src/n/Top.java", JAVA_TEXT_BLOCK_TOP)
+        .file(
+            "src/zz/Mid.java",
+            "package zz;\n\npublic class Mid extends Top {\n}\n",
+        )
+        .file(
+            "src/g/Leaf.java",
+            "package g;\n\nimport zz.Mid;\n\npublic class Leaf {\n    Object make() {\n        return new Mid() {\n            Reader r() { return null; }\n        };\n    }\n}\n",
+        )
+        .write("src/n/Top.java", JAVA_TEXT_BLOCK_TOP_PLAIN)
+        .no_edge_before(
+            "method g::Leaf::make::<Mid$anon@7>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+        .edge_after(
+            "method g::Leaf::make::<Mid$anon@7>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+}
+
+/// The headless `Top` moves to another file of no package without the text
+/// block: its simple and qualified names stay, only the package it is read
+/// in moves, from `zz` to none.
+pub fn java_anonymous_class_loses_a_supertype_when_a_text_block_namesake_moves_file() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Java])
+        .file("src/o/Own.java", JAVA_ANON_OWN)
+        .file("src/a/Top.java", JAVA_ANON_A_TOP)
+        .file("src/n/Top.java", JAVA_TEXT_BLOCK_TOP)
+        .file("src/Mid.java", JAVA_NO_PACKAGE_MID)
+        .file("src/Anon.java", JAVA_NO_PACKAGE_ANON)
+        .remove("src/n/Top.java")
+        .write("src/m/Top.java", "public class Top {\n}\n")
+        .edge_before(
+            "method Anon::make::<Mid$anon@3>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+        .no_edge_after(
+            "method Anon::make::<Mid$anon@3>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+}
+
+/// A package line resolution cannot read (`package é;`, not ASCII) leaves
+/// the text block's line to name the file's package, `zz`, while the
+/// qualified name is `é::Top`. The text block's line goes, and `Mid`, of
+/// no package, sees this `Top` in its own package.
+pub fn java_anonymous_class_loses_a_supertype_when_a_text_block_follows_an_unread_package() -> Case
+{
+    Case::new(Change::BodyEdit, &[Language::Java])
+        .file("src/o/Own.java", JAVA_ANON_OWN)
+        .file("src/a/Top.java", JAVA_ANON_A_TOP)
+        .file(
+            "src/n/Top.java",
+            "package \u{e9};\n\npublic class Top {\n    String s = \"\"\"\n        package zz;\n        \"\"\";\n}\n",
+        )
+        .file("src/Mid.java", JAVA_NO_PACKAGE_MID)
+        .file("src/Anon.java", JAVA_NO_PACKAGE_ANON)
+        .write(
+            "src/n/Top.java",
+            "package \u{e9};\n\npublic class Top {\n    String s = \"\"\"\n        pack zz;\n        \"\"\";\n}\n",
+        )
+        .edge_before(
+            "method Anon::make::<Mid$anon@3>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+        .no_edge_after(
+            "method Anon::make::<Mid$anon@3>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+}
+
+/// The other way: the text block after the unread `package é;` gains the
+/// package line.
+pub fn java_anonymous_class_regains_a_supertype_when_a_text_block_follows_an_unread_package() -> Case
+{
+    Case::new(Change::BodyEdit, &[Language::Java])
+        .file("src/o/Own.java", JAVA_ANON_OWN)
+        .file("src/a/Top.java", JAVA_ANON_A_TOP)
+        .file(
+            "src/n/Top.java",
+            "package \u{e9};\n\npublic class Top {\n    String s = \"\"\"\n        pack zz;\n        \"\"\";\n}\n",
+        )
+        .file("src/Mid.java", JAVA_NO_PACKAGE_MID)
+        .file("src/Anon.java", JAVA_NO_PACKAGE_ANON)
+        .write(
+            "src/n/Top.java",
+            "package \u{e9};\n\npublic class Top {\n    String s = \"\"\"\n        package zz;\n        \"\"\";\n}\n",
+        )
+        .no_edge_before(
+            "method Anon::make::<Mid$anon@3>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+        .edge_after(
+            "method Anon::make::<Mid$anon@3>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+}
+
+/// A package line written with spaces (`package n . m;`), which resolution
+/// does not read either, before a text block's `package zz;`: `Mid` in
+/// package `zz` means this `Top` alone until the text block's line goes.
+pub fn java_anonymous_class_regains_a_supertype_when_a_text_block_follows_a_spaced_package() -> Case
+{
+    Case::new(Change::BodyEdit, &[Language::Java])
+        .file("src/o/Own.java", JAVA_ANON_OWN)
+        .file("src/a/Top.java", JAVA_ANON_A_TOP)
+        .file(
+            "src/n/Top.java",
+            "package n . m;\n\npublic class Top {\n    String s = \"\"\"\n        package zz;\n        \"\"\";\n}\n",
+        )
+        .file(
+            "src/zz/Mid.java",
+            "package zz;\n\npublic class Mid extends Top {\n}\n",
+        )
+        .file(
+            "src/g/Leaf.java",
+            "package g;\n\nimport zz.Mid;\n\npublic class Leaf {\n    Object make() {\n        return new Mid() {\n            Reader r() { return null; }\n        };\n    }\n}\n",
+        )
+        .write(
+            "src/n/Top.java",
+            "package n . m;\n\npublic class Top {\n    String s = \"\"\"\n        pack zz;\n        \"\"\";\n}\n",
+        )
+        .no_edge_before(
+            "method g::Leaf::make::<Mid$anon@7>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+        .edge_after(
+            "method g::Leaf::make::<Mid$anon@7>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+}
+
 /// Upstream #2415: in a React app, a Python call never reaches a React hook
 /// by the React resolver's rules, before or after its body changes; the
 /// app's own call still does.
