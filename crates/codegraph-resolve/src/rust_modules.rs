@@ -3863,6 +3863,114 @@ fn reuse() {}
         assert_eq!(line_offset(None, 4, 5), 5);
     }
 
+    /// What a layout reads of a file's module heads, `pub`s and `use`s at
+    /// their edges: a head's `mod` at an ASCII word boundary with whitespace
+    /// after it (a non-ASCII one too), `r#` names, a name that is `mod`, a
+    /// head whose name runs into `;` or `{` past whitespace; the `pub` right
+    /// before a `use` or a `mod`, bare, restricted or with parentheses inside;
+    /// restricted `pub`s; a `use` after the last `;` that never ends; the
+    /// tokens of a use tree.
+    #[test]
+    fn a_layout_reads_heads_pubs_and_uses_at_their_edges() {
+        let source = "mod a;\nmodx;\namod b;\nmod\u{a0}c;\nmod r#type {}\nmod mod;\n\
+                      mod  d\n;\npub(crate) mod e {}\npub (in crate::a) mod f;\n\
+                      pub(self) mod g;\npub((x)) mod h;\nxpub mod i;\npub\u{2028}mod j;\n\
+                      mod 1k;\nmod l{}\nmod m mod n;\npub use crate::a::{b::{self, C as D}, *};\n\
+                      pub(super) use super::r#mod;\nfn f() { pub(in a::b) struct S; }\n";
+        let layout = RustLayout::read(source);
+        assert!(layout.balanced && layout.uses_read);
+        let mods: Vec<&str> = layout.mods.iter().map(String::as_str).collect();
+        assert_eq!(mods, ["a", "c", "d", "f", "g", "h", "i", "j", "mod", "n"]);
+        let blocks: Vec<&str> = layout.blocks.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(blocks, ["type", "e", "l"]);
+        let decls: Vec<String> = layout
+            .mod_decls
+            .iter()
+            .map(|((open, name), reach)| format!("{open:?}|{name}|{}", reach.tag()))
+            .collect();
+        assert_eq!(
+            decls,
+            [
+                "None|a|0",
+                "None|c|0",
+                "None|d|0",
+                "None|e|crate",
+                "None|f|in:crate::a",
+                "None|g|0",
+                "None|h|0",
+                "None|i|0",
+                "None|j|1",
+                "None|l|0",
+                "None|mod|0",
+                "None|n|0",
+                "None|type|0",
+            ]
+        );
+        let restricted: Vec<(usize, String)> = layout
+            .restricted
+            .iter()
+            .map(|(at, reach)| (*at, reach.tag()))
+            .collect();
+        let at = |needle: &str| source.find(needle).unwrap();
+        assert_eq!(
+            restricted,
+            [
+                (at("pub(crate) mod e"), "crate".to_string()),
+                (at("pub (in crate::a)"), "in:crate::a".to_string()),
+                (at("pub(self)"), "0".to_string()),
+                (at("pub(super) use"), "super".to_string()),
+                (at("pub(in a::b)"), "in:a::b".to_string()),
+            ]
+        );
+        let uses: Vec<String> = layout
+            .uses
+            .iter()
+            .map(|path| {
+                format!(
+                    "{}|{}|{}|{}",
+                    path.segs.join("::"),
+                    path.local.as_deref().unwrap_or("*"),
+                    path.reach.tag(),
+                    path.marked
+                )
+            })
+            .collect();
+        assert_eq!(
+            uses,
+            [
+                "crate::a::b|b|1|true",
+                "crate::a::b::C|D|1|true",
+                "crate::a|*|1|true",
+                "super::mod|mod|super|true",
+            ]
+        );
+        assert_eq!(
+            use_tree_bindings("super::r#mod::{$x, r#, ::y , *}"),
+            [
+                (
+                    vec!["super".to_string(), "mod".to_string(), "r".to_string()],
+                    Some("r".to_string())
+                ),
+                (
+                    vec!["super".to_string(), "mod".to_string(), "y".to_string()],
+                    Some("y".to_string())
+                ),
+                (vec!["super".to_string(), "mod".to_string()], None),
+            ]
+        );
+        for (tail, open) in [
+            ("fn f() {}\nuse crate::a", true),
+            ("fn f() {}\nuse", false),
+            ("use\u{a0}x", true),
+            ("}use x", true),
+            ("reuse x", false),
+            ("x.use y", false),
+            ("\u{3000}use\u{2028}", true),
+        ] {
+            assert_eq!(RustLayout::read(tail).uses_read, !open, "{tail:?}");
+        }
+    }
+
     /// Blanking keeps each char of code whole and writes one space for each
     /// byte of a char in a comment, a string or a char literal, newlines
     /// kept, so every offset is the source's.
