@@ -2601,6 +2601,14 @@ fn seeds(
     }
 }
 
+/// The name of a `reaches` entry (`block|name|reach`, the second and later
+/// of one name in one module `block|name#n|reach`).
+fn reach_entry_name(entry: &str) -> Option<&str> {
+    let mut parts = entry.splitn(3, '|');
+    let (_, name, _) = (parts.next()?, parts.next()?, parts.next()?);
+    Some(unnumbered(name))
+}
+
 /// The block path and the name of a `pub_mods` entry (`block|name`, a
 /// restricted one `block|name|reach`).
 fn pub_mod_entry(entry: &str) -> Option<(&str, &str)> {
@@ -2670,8 +2678,8 @@ fn own_seeds(old: &ModuleRow, new: &ModuleRow, names: &mut BTreeSet<String>) {
     names.extend(
         old.reaches
             .symmetric_difference(&new.reaches)
-            .filter_map(|entry| entry.split_once('|'))
-            .map(|(name, _)| name.to_string()),
+            .filter_map(|entry| reach_entry_name(entry))
+            .map(str::to_string),
     );
     if old.blocks != new.blocks || old.balanced != new.balanced {
         names.extend(old.items.iter().cloned());

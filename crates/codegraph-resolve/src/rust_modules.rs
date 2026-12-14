@@ -3285,9 +3285,14 @@ pub struct ModuleRow {
     /// module brings in from outside.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub pub_mods: BTreeSet<String>,
-    /// Each module-level item whose `pub` is restricted, as `name|reach`
-    /// (`take|super`): a glob from outside the module sees it only where it
-    /// reaches, though its node stays the same as the reach changes.
+    /// Each module-level item whose `pub` is restricted, by the path of
+    /// names of the inline module it is declared in (empty for the top
+    /// level), its name and its reach (`|take|super`, `inner|take|crate`):
+    /// a glob from outside the module sees it only where it reaches, though
+    /// its node stays the same as the reach changes. The second and later
+    /// items of one name in one module, in source order, are `name#2`, …,
+    /// whether their `pub` is restricted or not: the glob sees each by its
+    /// own reach.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub reaches: BTreeSet<String>,
     /// The inline modules, by the path of names from the file's top level.
@@ -3406,24 +3411,44 @@ impl ModuleRow {
             }
         }
         row.held = let_held_paths(text);
-        for node in nodes {
-            if node.language != Language::Rust
-                || node.qualified_name != node.name
-                || !is_module_item_kind(node.kind)
-            {
-                continue;
-            }
-            let at = line_offset(Some(&lines), node.start_line, node.start_column);
-            if layout.in_impl_body(at) {
-                continue;
-            }
+        // The module-level items in source order: a restricted one is kept
+        // by its block and its place among its module's items of its name,
+        // the second and later as `name#2`, …, since a glob from outside
+        // sees each item where its own reach reaches.
+        let mut items: Vec<(usize, &Node)> = nodes
+            .iter()
+            .filter(|node| {
+                node.language == Language::Rust
+                    && node.qualified_name == node.name
+                    && is_module_item_kind(node.kind)
+            })
+            .map(|node| {
+                (
+                    line_offset(Some(&lines), node.start_line, node.start_column),
+                    node,
+                )
+            })
+            .filter(|(at, _)| !layout.in_impl_body(*at))
+            .collect();
+        items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.id.cmp(&b.1.id)));
+        let mut nth_item: HashMap<(Option<usize>, &str), usize> = HashMap::new();
+        for (at, node) in items {
             row.items.insert(node.name.clone());
+            let block = block_at(&layout.blocks, at);
+            let nth = nth_item.entry((block, node.name.as_str())).or_insert(0);
+            *nth += 1;
             if node.visibility.as_deref() != Some("private")
                 && let Some(reach) = layout.restriction_at(at)
             {
-                row.reaches.insert(format!("{}|{}", node.name, reach.tag()));
+                let name = if *nth == 1 {
+                    node.name.clone()
+                } else {
+                    format!("{}#{nth}", node.name)
+                };
+                row.reaches
+                    .insert(format!("{}|{name}|{}", block_path(block), reach.tag()));
             }
-            if let Some(open) = block_at(&layout.blocks, at) {
+            if let Some(open) = block {
                 row.nested
                     .insert(format!("{}/{}", block_path(Some(open)), node.name));
             }
