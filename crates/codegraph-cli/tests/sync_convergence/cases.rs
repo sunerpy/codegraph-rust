@@ -2350,6 +2350,149 @@ pub fn java_supertype_namesake_appears_in_reach() -> Case {
         )
 }
 
+/// `Own` nests the `Reader` an anonymous class reads; of the two `Top`s, only
+/// `a`'s extends `Own`.
+const JAVA_ANON_OWN: &str =
+    "package o;\n\npublic class Own {\n    public interface Reader {\n    }\n}\n";
+const JAVA_ANON_A_TOP: &str = "package a;\n\nimport o.Own;\n\npublic class Top extends Own {\n}\n";
+const JAVA_ANON_B_TOP: &str = "package b;\n\npublic class Top {\n}\n";
+/// `Mid` names `Top` without an import: every `Top` until its own package
+/// has one.
+const JAVA_ANON_C_MID: &str = "package c;\n\npublic class Mid extends Top {\n}\n";
+const JAVA_ANON_C_TOP: &str = "package c;\n\npublic class Top {\n}\n";
+/// An anonymous class instantiating `Mid` reads the nested `Reader`.
+const JAVA_ANON_LEAF: &str = "package g;\n\nimport c.Mid;\n\npublic class Leaf {\n    Object make() {\n        return new Mid() {\n            Reader r() { return null; }\n        };\n    }\n}\n";
+
+/// Upstream #3188 with an anonymous class (KEEP-RUST): a `Top` with no
+/// supertype appearing in `Mid`'s package takes the name `Mid`'s head
+/// writes, though no head changes, so the anonymous class instantiating
+/// `Mid` in a third file no longer inherits `Own`'s `Reader`.
+pub fn java_anonymous_class_loses_a_supertype_to_a_headless_namesake() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Java])
+        .file("src/o/Own.java", JAVA_ANON_OWN)
+        .file("src/a/Top.java", JAVA_ANON_A_TOP)
+        .file("src/b/Top.java", JAVA_ANON_B_TOP)
+        .file("src/c/Mid.java", JAVA_ANON_C_MID)
+        .file("src/g/Leaf.java", JAVA_ANON_LEAF)
+        .write("src/c/Top.java", JAVA_ANON_C_TOP)
+        .edge_before(
+            "method g::Leaf::make::<Mid$anon@7>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+        .no_edge_after(
+            "method g::Leaf::make::<Mid$anon@7>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+}
+
+/// The other way: the headless `Top` in `Mid`'s package goes, `Mid`'s `Top`
+/// means both others again, and the anonymous class inherits `Own`'s
+/// `Reader`.
+pub fn java_anonymous_class_regains_a_supertype_when_a_headless_namesake_goes() -> Case {
+    Case::new(Change::DeleteImportedModule, &[Language::Java])
+        .file("src/o/Own.java", JAVA_ANON_OWN)
+        .file("src/a/Top.java", JAVA_ANON_A_TOP)
+        .file("src/b/Top.java", JAVA_ANON_B_TOP)
+        .file("src/c/Mid.java", JAVA_ANON_C_MID)
+        .file("src/c/Top.java", JAVA_ANON_C_TOP)
+        .file("src/g/Leaf.java", JAVA_ANON_LEAF)
+        .remove("src/c/Top.java")
+        .no_edge_before(
+            "method g::Leaf::make::<Mid$anon@7>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+        .edge_after(
+            "method g::Leaf::make::<Mid$anon@7>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+}
+
+/// The headless namesake two heads down: the anonymous class instantiates
+/// `Leaf2`, which extends `Mid`.
+pub fn java_anonymous_class_two_heads_down_loses_a_supertype_to_a_headless_namesake() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Java])
+        .file("src/o/Own.java", JAVA_ANON_OWN)
+        .file("src/a/Top.java", JAVA_ANON_A_TOP)
+        .file("src/b/Top.java", JAVA_ANON_B_TOP)
+        .file("src/c/Mid.java", JAVA_ANON_C_MID)
+        .file(
+            "src/g/Leaf2.java",
+            "package g;\n\nimport c.Mid;\n\npublic class Leaf2 extends Mid {\n}\n",
+        )
+        .file(
+            "src/h/Use.java",
+            "package h;\n\nimport g.Leaf2;\n\npublic class Use {\n    Object make() {\n        return new Leaf2() {\n            Reader r() { return null; }\n        };\n    }\n}\n",
+        )
+        .write("src/c/Top.java", JAVA_ANON_C_TOP)
+        .edge_before(
+            "method h::Use::make::<Leaf2$anon@7>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+        .no_edge_after(
+            "method h::Use::make::<Leaf2$anon@7>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+}
+
+/// Two headless `Top`s appearing at once in the packages `Mid` imports on
+/// demand take its `Top` from the other two.
+pub fn java_anonymous_class_loses_a_supertype_to_two_headless_namesakes_on_demand() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Java])
+        .file("src/o/Own.java", JAVA_ANON_OWN)
+        .file("src/a/Top.java", JAVA_ANON_A_TOP)
+        .file("src/b/Top.java", JAVA_ANON_B_TOP)
+        .file("src/d/Dx.java", "package d;\n\npublic class Dx {\n}\n")
+        .file("src/e/Ex.java", "package e;\n\npublic class Ex {\n}\n")
+        .file(
+            "src/c/Mid.java",
+            "package c;\n\nimport d.*;\nimport e.*;\n\npublic class Mid extends Top {\n}\n",
+        )
+        .file("src/g/Leaf.java", JAVA_ANON_LEAF)
+        .write("src/d/Top.java", "package d;\n\npublic class Top {\n}\n")
+        .write("src/e/Top.java", "package e;\n\npublic class Top {\n}\n")
+        .edge_before(
+            "method g::Leaf::make::<Mid$anon@7>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+        .no_edge_after(
+            "method g::Leaf::make::<Mid$anon@7>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+}
+
+/// The headless namesake in a file of no package that holds nothing else:
+/// `Mid`, of no package too, means it alone once it appears.
+pub fn java_anonymous_class_loses_a_supertype_to_a_headless_namesake_of_no_package() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Java])
+        .file("src/o/Own.java", JAVA_ANON_OWN)
+        .file("src/a/Top.java", JAVA_ANON_A_TOP)
+        .file("src/b/Top.java", JAVA_ANON_B_TOP)
+        .file("src/Mid.java", "public class Mid extends Top {\n}\n")
+        .file(
+            "src/Leaf.java",
+            "public class Leaf {\n    Object make() {\n        return new Mid() {\n            Reader r() { return null; }\n        };\n    }\n}\n",
+        )
+        .write("src/Top.java", "public class Top {\n}\n")
+        .edge_before(
+            "method Leaf::make::<Mid$anon@3>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+        .no_edge_after(
+            "method Leaf::make::<Mid$anon@3>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+}
+
 /// Upstream #2415: in a React app, a Python call never reaches a React hook
 /// by the React resolver's rules, before or after its body changes; the
 /// app's own call still does.
