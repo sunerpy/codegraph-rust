@@ -1065,42 +1065,112 @@ enum DependencyKind {
     Workspace,
 }
 
-fn dependency_header_pattern() -> &'static Regex {
-    static PATTERN: OnceLock<Regex> = OnceLock::new();
-    PATTERN.get_or_init(|| {
-        Regex::new(
-            r"^(?:(workspace)\.|target\..+\.)?(dev-|build-)?dependencies(?:\.([A-Za-z0-9_-]+))?$",
-        )
-        .expect("Cargo dependency header")
+/// A dependency table's header, past its brackets, as
+/// `^(?:(workspace)\.|target\..+\.)?(dev-|build-)?dependencies(?:\.([A-Za-z0-9_-]+))?$`
+/// reads it: whether it is the workspace's, its `dev-` or `build-` and the
+/// dependency it names; a target's (`target.….`) is the one whose last `.`
+/// before a table of dependencies leaves one, as the pattern's greedy `.+`.
+fn dependency_header(header: &str) -> Option<(bool, Option<&str>, Option<&str>)> {
+    // `(dev-|build-)?dependencies(?:\.([A-Za-z0-9_-]+))?$`
+    fn table(text: &str) -> Option<(Option<&str>, Option<&str>)> {
+        let (kind, rest) = if let Some(rest) = text.strip_prefix("dev-") {
+            (Some("dev-"), rest)
+        } else if let Some(rest) = text.strip_prefix("build-") {
+            (Some("build-"), rest)
+        } else {
+            (None, text)
+        };
+        let rest = rest.strip_prefix("dependencies")?;
+        if rest.is_empty() {
+            return Some((kind, None));
+        }
+        let name = rest.strip_prefix('.')?;
+        (!name.is_empty()
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'))
+        .then_some((kind, Some(name)))
+    }
+    if let Some(rest) = header.strip_prefix("workspace.")
+        && let Some((kind, name)) = table(rest)
+    {
+        return Some((true, kind, name));
+    }
+    if let Some(rest) = header.strip_prefix("target.") {
+        // `.+\.`: a non-empty part with no newline, then the last `.` that
+        // leaves a table of dependencies.
+        let mut ends: Vec<usize> = rest.match_indices('.').map(|(at, _)| at).collect();
+        ends.reverse();
+        for at in ends {
+            if at > 0
+                && !rest[..at].contains('\n')
+                && let Some((kind, name)) = table(&rest[at + 1..])
+            {
+                return Some((false, kind, name));
+            }
+        }
+    }
+    table(header).map(|(kind, name)| (false, kind, name))
+}
+
+/// A dependency line of a manifest, as
+/// `^"?([A-Za-z0-9_-]+)"?\s*(?:\.\s*([A-Za-z_-]+)\s*)?=\s*(.*)$` reads it: its
+/// key (quoted or not, a lone quote too), the second part of a dotted key,
+/// and its value past the whitespace after `=`.
+fn dependency_line(line: &str) -> Option<(&str, Option<&str>, &str)> {
+    let rest = line.strip_prefix('"').unwrap_or(line);
+    let len = rest
+        .bytes()
+        .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_' || *byte == b'-')
+        .count();
+    if len == 0 {
+        return None;
+    }
+    let key = &rest[..len];
+    let rest = rest[len..]
+        .strip_prefix('"')
+        .unwrap_or(&rest[len..])
+        .trim_start();
+    let (dotted, rest) = match rest.strip_prefix('.') {
+        Some(after) => {
+            let after = after.trim_start();
+            let len = after
+                .bytes()
+                .take_while(|byte| byte.is_ascii_alphabetic() || *byte == b'_' || *byte == b'-')
+                .count();
+            if len == 0 {
+                return None;
+            }
+            (Some(&after[..len]), after[len..].trim_start())
+        }
+        None => (None, rest),
+    };
+    // `\s*(.*)$`: the value holds no newline past its leading whitespace.
+    let value = rest.strip_prefix('=')?.trim_start();
+    (!value.contains('\n')).then_some((key, dotted, value))
+}
+
+/// The first `field = "…"` of `fields` with a non-empty value, `field` at
+/// an ASCII word boundary, as `(?-u:\b)field\s*=\s*"([^"]+)"` finds it: the
+/// value.
+fn quoted_field<'f>(fields: &'f str, field: &str) -> Option<&'f str> {
+    words(fields, field).find_map(|at| {
+        let rest = fields[at + field.len()..].trim_start().strip_prefix('=')?;
+        let inside = rest.trim_start().strip_prefix('"')?;
+        let close = inside.find('"')?;
+        (close > 0).then(|| &inside[..close])
     })
 }
 
-fn dependency_line_pattern() -> &'static Regex {
-    static PATTERN: OnceLock<Regex> = OnceLock::new();
-    PATTERN.get_or_init(|| {
-        Regex::new(r#"^"?([A-Za-z0-9_-]+)"?\s*(?:\.\s*([A-Za-z_-]+)\s*)?=\s*(.*)$"#)
-            .expect("Cargo dependency line")
-    })
-}
-
-fn field_pattern(field: &str) -> Regex {
-    Regex::new(&format!(r#"(?-u:\b){field}\s*=\s*"([^"]+)""#)).expect("Cargo field")
-}
-
-fn package_field() -> &'static Regex {
-    static PATTERN: OnceLock<Regex> = OnceLock::new();
-    PATTERN.get_or_init(|| field_pattern("package"))
-}
-
-fn path_field() -> &'static Regex {
-    static PATTERN: OnceLock<Regex> = OnceLock::new();
-    PATTERN.get_or_init(|| field_pattern("path"))
-}
-
-fn workspace_field() -> &'static Regex {
-    static PATTERN: OnceLock<Regex> = OnceLock::new();
-    PATTERN.get_or_init(|| {
-        Regex::new(r"(?-u:\b)workspace\s*=\s*true(?-u:\b)").expect("Cargo workspace field")
+/// Whether `fields` holds `workspace = true`, `workspace` and `true` each at
+/// ASCII word boundaries, as `(?-u:\b)workspace\s*=\s*true(?-u:\b)` finds it.
+fn holds_workspace_true(fields: &str) -> bool {
+    words(fields, "workspace").any(|at| {
+        fields[at + "workspace".len()..]
+            .trim_start()
+            .strip_prefix('=')
+            .and_then(|rest| rest.trim_start().strip_prefix("true"))
+            .is_some_and(|after| !after.bytes().next().is_some_and(is_ascii_word))
     })
 }
 
@@ -1130,13 +1200,13 @@ fn manifest_dependencies(text: &str) -> Vec<ManifestDependency> {
             })
     }
     fn read(dep: &mut ManifestDependency, fields: &str) {
-        if let Some(package) = package_field().captures(fields).and_then(|c| c.get(1)) {
-            dep.package = package.as_str().replace('-', "_");
+        if let Some(package) = quoted_field(fields, "package") {
+            dep.package = package.replace('-', "_");
         }
-        if let Some(path) = path_field().captures(fields).and_then(|c| c.get(1)) {
-            dep.path = Some(path.as_str().replace('\\', "/"));
+        if let Some(path) = quoted_field(fields, "path") {
+            dep.path = Some(path.replace('\\', "/"));
         }
-        if workspace_field().is_match(fields) {
+        if holds_workspace_true(fields) {
             dep.workspace = true;
         }
     }
@@ -1151,19 +1221,19 @@ fn manifest_dependencies(text: &str) -> Vec<ManifestDependency> {
             if line.starts_with("[[") {
                 continue;
             }
-            if let Some(captures) = dependency_header_pattern().captures(header) {
-                let of = if captures.get(1).is_some() {
+            if let Some((workspace, prefix, named)) = dependency_header(header) {
+                let of = if workspace {
                     DependencyKind::Workspace
                 } else {
-                    match captures.get(2).map(|m| m.as_str()) {
+                    match prefix {
                         Some("dev-") => DependencyKind::Dev,
                         Some("build-") => DependencyKind::Build,
                         _ => DependencyKind::Normal,
                     }
                 };
-                match captures.get(3) {
+                match named {
                     Some(name) => {
-                        let key = entry(&mut deps, of, name.as_str()).key.clone();
+                        let key = entry(&mut deps, of, name).key.clone();
                         table = Some((of, key));
                     }
                     None => kind = Some(of),
@@ -1180,17 +1250,14 @@ fn manifest_dependencies(text: &str) -> Vec<ManifestDependency> {
         let Some(of) = kind else {
             continue;
         };
-        let Some(captures) = dependency_line_pattern().captures(line) else {
+        let Some((name, dotted, value)) = dependency_line(line) else {
             continue;
         };
-        let (Some(name), Some(value)) = (captures.get(1), captures.get(3)) else {
-            continue;
+        let fields = match dotted {
+            Some(dotted) => format!("{dotted} = {value}"),
+            None => value.to_string(),
         };
-        let fields = match captures.get(2) {
-            Some(dotted) => format!("{} = {}", dotted.as_str(), value.as_str()),
-            None => value.as_str().to_string(),
-        };
-        read(entry(&mut deps, of, name.as_str()), &fields);
+        read(entry(&mut deps, of, name), &fields);
     }
     deps.into_values().collect()
 }
@@ -1250,7 +1317,7 @@ fn edition_field(text: &str, table: &str) -> Option<EditionField> {
         };
         let rest = rest.trim_start();
         if let Some(dotted) = rest.strip_prefix('.') {
-            if workspace_field().is_match(dotted) && dotted.trim_start().starts_with("workspace") {
+            if holds_workspace_true(dotted) && dotted.trim_start().starts_with("workspace") {
                 return Some(EditionField::Inherited);
             }
             continue;
@@ -1260,7 +1327,7 @@ fn edition_field(text: &str, table: &str) -> Option<EditionField> {
         };
         let value = value.trim();
         if value.starts_with('{') {
-            return Some(if workspace_field().is_match(value) {
+            return Some(if holds_workspace_true(value) {
                 EditionField::Inherited
             } else {
                 EditionField::Written(value.to_string())
@@ -4415,6 +4482,91 @@ fn reuse() {}
                 "Workspace|shared|shared|crates/shared|false",
             ]
         );
+    }
+
+    /// The manifest scanners find what their patterns find, on text made of
+    /// the pieces those patterns turn on.
+    #[test]
+    fn the_manifest_scanners_find_what_their_patterns_find() {
+        let header = Regex::new(
+            r"^(?:(workspace)\.|target\..+\.)?(dev-|build-)?dependencies(?:\.([A-Za-z0-9_-]+))?$",
+        )
+        .unwrap();
+        let line =
+            Regex::new(r#"^"?([A-Za-z0-9_-]+)"?\s*(?:\.\s*([A-Za-z_-]+)\s*)?=\s*(.*)$"#).unwrap();
+        let package = Regex::new(r#"(?-u:\b)package\s*=\s*"([^"]+)""#).unwrap();
+        let path = Regex::new(r#"(?-u:\b)path\s*=\s*"([^"]+)""#).unwrap();
+        let workspace = Regex::new(r"(?-u:\b)workspace\s*=\s*true(?-u:\b)").unwrap();
+        let pieces = [
+            "workspace",
+            "target",
+            "dev-",
+            "build-",
+            "dependencies",
+            ".",
+            "..",
+            "x",
+            "-",
+            "_",
+            "1",
+            "'",
+            "(",
+            ")",
+            "\"",
+            " ",
+            "\u{a0}",
+            "\n",
+            "=",
+            "path",
+            "package",
+            "true",
+            "mypath",
+            "a",
+            "\u{e9}",
+            "{",
+            "}",
+            ",",
+            "truex",
+            "\r",
+        ];
+        let mut seed: u64 = 0x5eed_5005;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize
+        };
+        for _ in 0..60_000 {
+            let len = next() % 10;
+            let text: String = (0..len).map(|_| pieces[next() % pieces.len()]).collect();
+            let want = header.captures(&text).map(|captures| {
+                (
+                    captures.get(1).is_some(),
+                    captures.get(2).map(|m| m.as_str()),
+                    captures.get(3).map(|m| m.as_str()),
+                )
+            });
+            assert_eq!(dependency_header(&text), want, "{text:?}");
+            let want = line.captures(&text).map(|captures| {
+                (
+                    captures.get(1).unwrap().as_str(),
+                    captures.get(2).map(|m| m.as_str()),
+                    captures.get(3).unwrap().as_str(),
+                )
+            });
+            assert_eq!(dependency_line(&text), want, "{text:?}");
+            for (pattern, field) in [(&package, "package"), (&path, "path")] {
+                let want = pattern
+                    .captures(&text)
+                    .map(|captures| captures.get(1).unwrap().as_str());
+                assert_eq!(quoted_field(&text, field), want, "{field} {text:?}");
+            }
+            assert_eq!(
+                holds_workspace_true(&text),
+                workspace.is_match(&text),
+                "{text:?}"
+            );
+        }
     }
 
     /// Blanking keeps each char of code whole and writes one space for each
