@@ -244,8 +244,12 @@ pub const VERSION_KEY: &str = "rust_modules_version";
 /// Value of [`VERSION_KEY`]. 2: a row records the block of each `mod` line of
 /// a name an inline module declares by one (`nested_mods`) and keys the
 /// second and later inline modules of one name in one module apart
-/// (`name#2`), so the rows an earlier format wrote are rebuilt.
-pub const VERSION: &str = "2";
+/// (`name#2`). 3: it keeps the order of a module's `use`s of one name and of
+/// its globs (`x#2`, `*#2`), records each restricted item by its block and
+/// its place among its namesakes (`block|name#n|reach`) and the block of
+/// each `#[path]` module of a name an inline module declares with one
+/// (`nested_path_mods`). The rows an earlier format wrote are rebuilt.
+pub const VERSION: &str = "3";
 
 /// How deep the walk through globs' modules goes, as the resolver's does.
 const MAX_GLOB_DEPTH: usize = 8;
