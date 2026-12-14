@@ -3249,26 +3249,48 @@ impl Store {
             .execute("DELETE FROM project_metadata WHERE key = ?", [key])
     }
 
-    /// Every `project_metadata` row whose key starts with `prefix`, by key.
+    /// Every `project_metadata` row whose key starts with `prefix`, by key:
+    /// a range of the key's index ([`prefix_key_range`]), so the other rows
+    /// stay unread.
     pub fn project_metadata_with_prefix(
         &self,
         prefix: &str,
     ) -> rusqlite::Result<Vec<(String, String)>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT key, value FROM project_metadata WHERE substr(key, 1, ?2) = ?1 ORDER BY key",
-        )?;
-        let rows = stmt.query_map(params![prefix, prefix.chars().count() as i64], |row| {
+        let read = |row: &Row<'_>| -> rusqlite::Result<(String, String)> {
             Ok((row.get(0)?, row.get(1)?))
-        })?;
-        rows.collect()
+        };
+        match prefix_key_range(prefix) {
+            Some(past) => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT key, value FROM project_metadata WHERE key >= ?1 AND key < ?2 \
+                     ORDER BY key",
+                )?;
+                let rows = stmt.query_map(params![prefix, past], read)?;
+                rows.collect()
+            }
+            None => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT key, value FROM project_metadata WHERE substr(key, 1, ?2) = ?1 \
+                     ORDER BY key",
+                )?;
+                let rows = stmt.query_map(params![prefix, prefix.chars().count() as i64], read)?;
+                rows.collect()
+            }
+        }
     }
 
     /// Delete every `project_metadata` row whose key starts with `prefix`.
     pub fn delete_project_metadata_with_prefix(&self, prefix: &str) -> rusqlite::Result<usize> {
-        self.conn.execute(
-            "DELETE FROM project_metadata WHERE substr(key, 1, ?2) = ?1",
-            params![prefix, prefix.chars().count() as i64],
-        )
+        match prefix_key_range(prefix) {
+            Some(past) => self.conn.execute(
+                "DELETE FROM project_metadata WHERE key >= ?1 AND key < ?2",
+                params![prefix, past],
+            ),
+            None => self.conn.execute(
+                "DELETE FROM project_metadata WHERE substr(key, 1, ?2) = ?1",
+                params![prefix, prefix.chars().count() as i64],
+            ),
+        }
     }
 
     /// `project_metadata` key for the incomplete-resolution MARKER (#1187).
@@ -4606,6 +4628,20 @@ fn millis_column(row: &Row<'_>, name: &str) -> rusqlite::Result<i64> {
             other.data_type(),
         )),
     }
+}
+
+/// The key just past every key that starts with `prefix`: the prefix with its
+/// last char one past. Keys compare as UTF-8 bytes (the column's `BINARY`
+/// order), which is the order of their chars, so a key starts with `prefix`
+/// exactly when it is at least `prefix` and less than this one. `None` for an
+/// empty prefix, or one whose last char has no char past it.
+fn prefix_key_range(prefix: &str) -> Option<String> {
+    let last = prefix.chars().next_back()?;
+    let past = char::from_u32(u32::from(last) + 1)?;
+    Some(format!(
+        "{}{past}",
+        &prefix[..prefix.len() - last.len_utf8()]
+    ))
 }
 
 /// The tail a parked reference waits under (upstream `referenceNameTail`,
