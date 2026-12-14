@@ -233,7 +233,7 @@ use anyhow::Result;
 use codegraph_core::source_file::{SourceText, read_stored_source};
 use codegraph_core::types::{Language, Node};
 use codegraph_resolve::rust_modules::{
-    MODULE_ROW_KEY_PREFIX, ModuleRow, RustCrateGraph, STD_ROOTS, module_row_key,
+    MODULE_ROW_KEY_PREFIX, ModuleRow, RustCrateGraph, STD_ROOTS, module_row_key, unnumbered,
 };
 use codegraph_store::Store;
 use codegraph_store::queries::{FileReferenceSite, ReferenceSite};
@@ -2272,6 +2272,9 @@ fn seeds(
             continue;
         };
         let segs: Vec<String> = segs.split("::").map(str::to_string).collect();
+        // The second and later of one name in one module (`x#2`, `*#2`)
+        // bind that name, as the first does.
+        let local = unnumbered(local);
         if local == "*" {
             rows.glob_names(path, block, &segs, project_root, names);
             // A path's head, here and in every module inside this one under

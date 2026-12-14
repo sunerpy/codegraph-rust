@@ -3255,7 +3255,10 @@ pub struct ModuleRow {
     /// Each module-level `use` binding: `reach|block path|segments|local`,
     /// a glob's local `*`; the reach `1` for `pub`, `0` for none, else
     /// `crate`, `super`, `in:<path>` or `self` (`pub(self)`, which a path
-    /// from outside the module reads as it reads any `pub`).
+    /// from outside the module reads as it reads any `pub`). The second and
+    /// later bindings of one name in one module, in source order, are
+    /// `name#2`, `name#3`, …, its second and later globs `*#2`, …: a path
+    /// from another file reads the first that finds something.
     pub uses: BTreeSet<String>,
     /// Each `(leaf, local)` a `use` anywhere in the file renames.
     pub renames: BTreeSet<(String, String)>,
@@ -3342,6 +3345,12 @@ impl ModuleRow {
             balanced: layout.followable(),
             ..Self::default()
         };
+        // The second and later `use`s of one name in one module are
+        // `name#2`, `name#3`, …, and its second and later globs `*#2`, …,
+        // in source order: a path from another file walks the first `use`
+        // of a name that names a module and links the first item the
+        // module's `use`s or globs bring in, so a swap changes the row.
+        let mut nth_use: HashMap<(String, &str), usize> = HashMap::new();
         for path in &layout.uses {
             if let Some(local) = &path.local
                 && path.segs.last() != Some(local)
@@ -3350,12 +3359,19 @@ impl ModuleRow {
                 row.renames.insert((leaf.clone(), local.clone()));
             }
             if path.scope.is_none() {
+                let block = block_path(block_at(&layout.blocks, path.at));
+                let local = path.local.as_deref().unwrap_or("*");
+                let nth = nth_use.entry((block.clone(), local)).or_insert(0);
+                *nth += 1;
+                let local = if *nth == 1 {
+                    local.to_string()
+                } else {
+                    format!("{local}#{nth}")
+                };
                 row.uses.insert(format!(
-                    "{}|{}|{}|{}",
+                    "{}|{block}|{}|{local}",
                     path.tag(),
-                    block_path(block_at(&layout.blocks, path.at)),
                     path.segs.join("::"),
-                    path.local.as_deref().unwrap_or("*")
                 ));
             }
         }
@@ -3425,16 +3441,31 @@ impl ModuleRow {
 
     /// Each module-level `use` binding: whether it writes a `pub` of any
     /// form (`pub(self)` too), its block path, its segments and the name it
-    /// binds (`None` for a glob).
+    /// binds (`None` for a glob), read without its place among the module's
+    /// `use`s of that name ([`unnumbered`]).
     pub fn use_entries(&self) -> impl Iterator<Item = (bool, &str, Vec<&str>, Option<&str>)> {
         self.uses.iter().filter_map(|entry| {
             let mut parts = entry.splitn(4, '|');
             let is_pub = parts.next()? != "0";
             let block = parts.next()?;
             let segs: Vec<&str> = parts.next()?.split("::").collect();
-            let local = parts.next()?;
+            let local = unnumbered(parts.next()?);
             Some((is_pub, block, segs, (local != "*").then_some(local)))
         })
+    }
+}
+
+/// A row entry's name without the `#n` that keeps the second and later of
+/// one name in one module apart: `x#2` is `x`, `*#2` is `*`, `inner#2` is
+/// `inner`. A name with no such suffix is itself (`r#type` too).
+pub fn unnumbered(name: &str) -> &str {
+    match name.rsplit_once('#') {
+        Some((base, nth))
+            if !base.is_empty() && !nth.is_empty() && nth.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            base
+        }
+        _ => name,
     }
 }
 
