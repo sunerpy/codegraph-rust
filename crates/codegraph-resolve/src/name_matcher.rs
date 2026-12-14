@@ -934,6 +934,10 @@ pub(crate) struct AncestorIndex {
     meanings: Vec<Meaning>,
     scopes: Vec<OnceLock<Box<[String]>>>,
     namesakes: Vec<OnceLock<NameParts>>,
+    /// The keys looked up to choose the meanings' parts
+    /// ([`Self::meaning_parts`]).
+    #[cfg(test)]
+    key_lookups: std::sync::atomic::AtomicUsize,
 }
 
 impl AncestorIndex {
@@ -1035,7 +1039,10 @@ impl AncestorIndex {
             });
             let mut parts: Vec<u32> = seen
                 .iter()
-                .filter_map(|key| namesakes.keys.get(key).copied())
+                .filter_map(|key| {
+                    self.count_key_lookup();
+                    namesakes.keys.get(key).copied()
+                })
                 .collect();
             if parts.is_empty() {
                 parts.push(0);
@@ -1046,6 +1053,15 @@ impl AncestorIndex {
         });
         (namesakes, parts)
     }
+
+    #[cfg(test)]
+    fn count_key_lookup(&self) {
+        self.key_lookups
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(not(test))]
+    fn count_key_lookup(&self) {}
 }
 
 /// A set of indexes below a known count: listed while small, then one bit
@@ -20490,6 +20506,14 @@ mod ancestor_bound_tests {
     }
 
     impl AncestorMemo {
+        /// How many keys the pass looked up to choose the parts of the
+        /// meanings it read.
+        pub(crate) fn key_lookups(&self) -> usize {
+            self.index.get().map_or(0, |index| {
+                index.key_lookups.load(std::sync::atomic::Ordering::Relaxed)
+            })
+        }
+
         /// The types the written names of the type `qualified`'s heads mean,
         /// by qualified name, each once, in order.
         pub(crate) fn direct(&self, source: &impl AncestorSource, qualified: &str) -> Vec<String> {
@@ -20737,6 +20761,82 @@ mod ancestor_bound_tests {
         assert!(
             reads <= read_bound,
             "the pass read the context {reads} times, over {read_bound} for {types} types, {written} written names and 2 questions"
+        );
+    }
+
+    /// Many imports and many written names in one file: `Big` imports `I`
+    /// packages on demand and declares `W` classes, `C{j} extends N{j}`,
+    /// each with a `Reader` reference judged against `Own`'s, which `Sub`
+    /// writes; packages `a` and `b` each declare every `N{j}`, so each
+    /// `N{j}` has six part keys (two packages, two single-type imports, two
+    /// owners imported on demand) and `Big` has `I + 1`. Choosing the parts
+    /// of each of `Big`'s `W` meanings looks up no more keys than a few
+    /// times the fewer of the two, never the file's every import for each
+    /// name it writes.
+    #[test]
+    fn a_meaning_looks_up_the_fewer_of_its_file_keys_and_its_name_keys() {
+        const IMPORTS: usize = 2_000;
+        const WRITTEN: usize = 300;
+        const NAME_KEYS: usize = 6;
+        const LOOKUPS_PER_KEY: usize = 2;
+        let mut big = String::from("package q0;\n\n");
+        for import in 0..IMPORTS {
+            big.push_str(&format!("import z{import}.*;\n"));
+        }
+        let first_site = 3 + IMPORTS;
+        for class in 0..WRITTEN {
+            big.push_str(&format!(
+                "class C{class} extends N{class} {{ Reader r() {{ return null; }} }}\n"
+            ));
+        }
+        let namesakes = |package: &str| {
+            let mut text = format!("package {package};\n\n");
+            for class in 0..WRITTEN {
+                text.push_str(&format!("class N{class} {{}}\n"));
+            }
+            text
+        };
+        let files = vec![
+            (
+                "src/o/Own.java".to_string(),
+                "package o;\n\npublic class Own {\n    public interface Reader {}\n}\n".to_string(),
+            ),
+            (
+                "src/o/Sub.java".to_string(),
+                "package o;\n\npublic class Sub extends Own {}\n".to_string(),
+            ),
+            ("src/a/All.java".to_string(), namesakes("a")),
+            ("src/b/All.java".to_string(), namesakes("b")),
+            ("src/q0/Big.java".to_string(), big.clone()),
+        ];
+        let (root, store) = indexed_java_files("many-imports", &files);
+        let store_context =
+            crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+        let reader = store_context
+            .get_nodes_by_qualified_name("o::Own::Reader")
+            .pop()
+            .expect("Own's Reader");
+        let tables = std::sync::Arc::new(super::NameMatcherTables::default());
+        let context = crate::counted_context::CountedContext::with_name_matcher_tables(
+            &store_context,
+            std::sync::Arc::clone(&tables),
+        );
+        let seen: Vec<usize> = (0..WRITTEN)
+            .filter(|class| {
+                let reference = reader_on("src/q0/Big.java", &big, first_site + class);
+                crate::java_scope::JavaTypeSite::new(&reference).visible(&reader, &context)
+            })
+            .collect();
+        let memo = tables.java_ancestors();
+        let (lookups, (_, meanings)) = (memo.key_lookups(), memo.entries());
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(seen.is_empty(), "C{seen:?} see Own's Reader");
+        assert_eq!(meanings, WRITTEN, "the meanings read");
+        let bound = LOOKUPS_PER_KEY * WRITTEN * NAME_KEYS.min(IMPORTS + 1);
+        assert!(
+            lookups <= bound,
+            "choosing the parts of {WRITTEN} meanings looked up {lookups} keys, over {bound} for {NAME_KEYS} name keys and {} file keys each",
+            IMPORTS + 1
         );
     }
 
