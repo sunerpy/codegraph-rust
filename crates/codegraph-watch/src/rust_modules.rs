@@ -2745,13 +2745,17 @@ pub(crate) fn rust_module_refresh(
     }
     let empty = empty_row();
     // A `#[path]` set that moved (an attribute or a `cfg_attr` path, or a
-    // `mod` line or a file that holds one, came or went): a walk through
-    // such a module can't be followed, so what any Rust name reaches
-    // through it may move. Every Rust file re-resolves whole, as for a
-    // manifest edit.
+    // `mod` line or a file that holds one, came or went, or such a module
+    // moved between the file's top level and an inline module, or between
+    // two): a walk through such a module can't be followed, so what any
+    // Rust name reaches through it may move. Every Rust file re-resolves
+    // whole, as for a manifest edit.
     if changes.changes.values().any(|change| {
-        change.old_row.as_ref().unwrap_or(&empty).path_mods
-            != change.new_row.as_ref().unwrap_or(&empty).path_mods
+        let (old, new) = (
+            change.old_row.as_ref().unwrap_or(&empty),
+            change.new_row.as_ref().unwrap_or(&empty),
+        );
+        old.path_mods != new.path_mods || old.nested_path_mods != new.nested_path_mods
     }) {
         for (path, change) in &changes.changes {
             refresh.rows.insert(path.clone(), change.new_row.clone());

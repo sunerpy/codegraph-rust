@@ -263,6 +263,9 @@ pub(crate) struct RustLayout {
     /// Modules declared with a `#[path = "…"]` of their own, whose file
     /// cannot be told from their name.
     pub(crate) path_mods: BTreeSet<String>,
+    /// Each of those by the open brace of the inline module it is declared
+    /// in (`None` for the top level) and its name, in source order.
+    pub(crate) path_mod_lines: Vec<(Option<usize>, String)>,
     /// Every module the file declares, inline or not, by the open brace of
     /// the inline module it is declared in (`None` for the top level) and
     /// its name → how far its `pub` reaches (the widest of its
@@ -634,7 +637,11 @@ impl RustLayout {
             };
             layout.path_mods.insert(name.as_str().to_string());
             if let Some(keyword) = whole.as_str().rfind("mod") {
-                path_mod_at.insert(whole.start() + keyword);
+                let at = whole.start() + keyword;
+                path_mod_at.insert(at);
+                layout
+                    .path_mod_lines
+                    .push((block_at(&layout.blocks, at), name.as_str().to_string()));
             }
         }
         for captures in mod_decl_pattern().captures_iter(&code) {
@@ -678,6 +685,7 @@ impl RustLayout {
         layout.std_named.shrink_to_fit();
         layout.globs.shrink_to_fit();
         layout.blocks.shrink_to_fit();
+        layout.path_mod_lines.shrink_to_fit();
         layout.impl_bodies.shrink_to_fit();
         layout.restricted.shrink_to_fit();
         layout
@@ -3278,6 +3286,13 @@ pub struct ModuleRow {
     pub nested_mods: BTreeSet<String>,
     /// Modules declared with a `#[path]` of their own.
     pub path_mods: BTreeSet<String>,
+    /// Each of those of a name an inline module declares with a `#[path]`,
+    /// by the path of names of the inline module it is declared in (empty
+    /// for the top level) and its name (`inner|x`, `|x`): a step from a
+    /// glob outside the module reads the block that declares it, where a
+    /// private one is no module, before the `#[path]` set by name.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub nested_path_mods: BTreeSet<String>,
     /// Each module it declares `pub` (of any reach but `pub(self)`), inline
     /// or not, by the path of names of the inline module it is declared in
     /// and its name (`block|name`), a restricted one with its reach
@@ -3392,6 +3407,18 @@ impl ModuleRow {
         for (open, name) in &layout.mod_lines {
             if nested.contains(name.as_str()) {
                 row.nested_mods
+                    .insert(format!("{}|{name}", block_path(*open)));
+            }
+        }
+        let nested_paths: BTreeSet<&str> = layout
+            .path_mod_lines
+            .iter()
+            .filter(|(open, _)| open.is_some())
+            .map(|(_, name)| name.as_str())
+            .collect();
+        for (open, name) in &layout.path_mod_lines {
+            if nested_paths.contains(name.as_str()) {
+                row.nested_path_mods
                     .insert(format!("{}|{name}", block_path(*open)));
             }
         }
