@@ -2942,6 +2942,38 @@ aliases `require` a module is resolved again whole, since a call through such
 an alias follows the module. A running watcher reloads either file on change
 and runs one full reconcile.
 
+### A sync that would extract most of the index again
+
+`codegraph sync` rebuilds the index from source, as `index --force` does, when
+it would otherwise extract at least half the files the index holds again,
+rounded up and never fewer than 200. Before it changes a file it counts the
+files its scan finds new or changed, and every other Lua and Luau file when the
+`[lua]` loader names changed; a file it removes does not count. When the
+frameworks the project uses change, it counts again once it has synced the
+changed files: every file it has not extracted yet would be extracted again. A
+rebuild runs on at most four threads, and a process with a single thread
+syncs file by file.
+
+Before it rebuilds, `sync` prints one line on stderr, then its usual `Synced`
+line:
+
+```text
+Rebuilding the index: 201 of 402 indexed files need re-extracting (the threshold is 201)
+```
+
+After a rebuild the `Synced` line counts every file the rebuild indexed as
+reindexed and reports no skipped or removed files: a file that was deleted is
+simply not in the new index. The diagnostics log's `filesRemoved` is 0 for the same
+reason.
+
+`--quiet` prints neither. While the index is rebuilt its state is `building`,
+as during `index --force`
+([Read commands and `status` while another process writes the index](#read-commands-and-status-while-another-process-writes-the-index)),
+and a rebuild that stops partway leaves it as a stopped `index --force` does
+([An index whose last build did not finish](#an-index-whose-last-build-did-not-finish)).
+Either way the result equals a fresh `init`. The watcher's syncs, the daemon's
+and a catch-up sync always sync file by file, however many files changed.
+
 ### Extraction-version upgrades
 
 After upgrading the binary, let diagnostics choose the least destructive path:
@@ -3132,6 +3164,11 @@ process holds the index lock:
 
 An index left `building` without its permanent lock cannot be checked this
 way: `init` refuses it with a message that says to run `codegraph status`.
+
+A `codegraph sync` that stops while it rebuilds the index
+([A sync that would extract most of the index again](#a-sync-that-would-extract-most-of-the-index-again))
+leaves it the same way as a stopped `index --force`: the next
+`codegraph sync` rebuilds it, and until then a daemon refuses to start on it.
 
 ### Read commands and `status` while another process writes the index
 
@@ -3381,8 +3418,10 @@ Each phase name appears once per command:
   which then includes its decision, and `read` is zero unless a step that
   ran scans files. When it kept every step, `synthesis.restore` is the
   writing back of the edges the re-extraction's cascade dropped, and `merge`
-  and `replace` are zero. A sync that rebuilds an outdated index prints only
-  `sync`.
+  and `replace` are zero. A sync that rebuilds the index, an outdated one or
+  one it would otherwise extract most of again
+  ([A sync that would extract most of the index again](#a-sync-that-would-extract-most-of-the-index-again)),
+  prints only `sync`.
 
 The parts are printed only on stderr, never into the JSONL log, so its
 `phase_end` durations still add up to the command. Stdout and the index are

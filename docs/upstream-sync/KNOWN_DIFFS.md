@@ -1926,7 +1926,8 @@ name back (`frameworks/aspnet.rs`), where colby's sync keeps the old name.
 
 A framework that arrives or goes needs no lane either: a sync whose detection
 finds another framework set than the index's re-extracts and re-resolves every
-file, so it ends where a fresh index does (`sync.rs`, `control_inputs.rs`).
+file, or in `codegraph sync` rebuilds the index when that is most of it, so it
+ends where a fresh index does (`sync.rs`, `control_inputs.rs`).
 colby's sync detects again when what detection read has changed (`31ec9082`,
 #2941), but leaves the files indexed before the change as they were and
 records `frameworksChangedSinceIndex`, so that `status` recommends

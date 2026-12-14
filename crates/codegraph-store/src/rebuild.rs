@@ -674,7 +674,10 @@ fn remove_owner_mismatched_state_slots(
 ///
 /// This is the migration entry point for an incremental sync that classified
 /// `Missing`, `Outdated`, `Replaced`, or a recoverable `Building` under its one
-/// outer exclusive lease (frozen plan lines 557-565). No lease is acquired
+/// outer exclusive lease (frozen plan lines 557-565), and for one whose
+/// writer of a `Current` namespace handed its lease back to rebuild it
+/// ([`crate::Store::into_rebuild_authorization`], the only way an incremental
+/// sync's authorization records `Current`). No lease is acquired
 /// here: doing so would be a nested acquisition of a lock this process already
 /// holds. The retained authorization's status is the accepted classification,
 /// so no reclassification-after-precheck TOCTOU is possible.
@@ -696,12 +699,14 @@ fn resume_full_rebuild_with(
             status: authorization.status().clone(),
         }));
     }
-    // Only the states the sync gate escalates may migrate. `Uninitialized` is
+    // Only the states the sync gate escalates may migrate, and a `Current`
+    // namespace whose sync writer handed its lease back. `Uninitialized` is
     // never escalated: it is reserved for an explicit `init`.
     match authorization.status() {
         crate::ExtractionStatus::Missing
         | crate::ExtractionStatus::Outdated { .. }
         | crate::ExtractionStatus::Replaced { .. }
+        | crate::ExtractionStatus::Current
         | crate::ExtractionStatus::Building { .. } => {}
         other => {
             return Err(RebuildError::Store(StoreError::WritePurposeRejected {
@@ -2358,9 +2363,114 @@ mod tests {
         );
     }
 
+    /// The writer an incremental sync opened over a Current namespace hands
+    /// its lease back: the authorization records Current and still owns the
+    /// one exclusive lease, and the rebuild it resumes publishes
+    /// `phase=building` before it removes the database the sync wrote, then
+    /// finalizes to a readable Current.
+    #[test]
+    fn an_incremental_writer_hands_its_lease_back_for_a_rebuild() {
+        let project = TempProject::new("hand-back");
+        let paths = project.paths();
+        run_successful_rebuild(&paths, RebuildKind::ExplicitInit);
+
+        let lease = IndexLease::acquire_or_create_exclusive(&paths, deadline(), || false)
+            .expect("acquire the one outer exclusive lease");
+        let StoreWriteOpen::Current(store) =
+            Store::open_for_write(&paths, lease, StoreWritePurpose::IncrementalSync)
+                .expect("a Current namespace opens for an incremental sync")
+        else {
+            panic!("a Current namespace stays incremental");
+        };
+        store
+            .set_project_metadata("indexed_with_version", "a sync's change")
+            .expect("the sync writes before it hands the lease back");
+        let authorization = store
+            .into_rebuild_authorization()
+            .expect("an incremental sync's writer hands its lease back");
+        assert_eq!(authorization.status(), &ExtractionStatus::Current);
+        assert_eq!(authorization.purpose(), StoreWritePurpose::IncrementalSync);
+        assert!(
+            authorization.retains_exclusive_lease(),
+            "the handed-back authorization owns the one outer exclusive lease"
+        );
+        assert_eq!(Store::extraction_status(&paths), ExtractionStatus::Current);
+
+        let rebuild = resume_full_rebuild(&paths, authorization)
+            .expect("the handed-back authorization resumes a rebuild");
+        assert_eq!(
+            Store::extraction_status(&paths),
+            ExtractionStatus::Building {
+                built: CURRENT_EXTRACTION_VERSION,
+            }
+        );
+        assert!(
+            !paths.current_db().exists(),
+            "the synced database is removed once phase=building is durable"
+        );
+        let rebuild = rebuild.open_store().expect("open the rebuild writer");
+        build_graph(&rebuild);
+        rebuild.finish().expect("finalize the rebuild");
+        assert_eq!(Store::extraction_status(&paths), ExtractionStatus::Current);
+        let read = Store::open_for_read(&paths, deadline(), || false)
+            .expect("the rebuilt namespace is readable");
+        assert_eq!(
+            read.get_project_metadata("indexed_with_version")
+                .expect("read the rebuilt metadata")
+                .as_deref(),
+            Some("test"),
+            "the rebuild replaced what the sync wrote"
+        );
+    }
+
+    /// Only an incremental sync's writer hands its lease back: a Current
+    /// mutation's writer and a read Store are refused, and the namespace
+    /// stays as it was.
+    #[test]
+    fn only_an_incremental_writer_hands_its_lease_back() {
+        let project = TempProject::new("hand-back-refused");
+        let paths = project.paths();
+        run_successful_rebuild(&paths, RebuildKind::ExplicitInit);
+        let before = std::fs::read(paths.current_db()).expect("read the Current database bytes");
+
+        let lease = IndexLease::acquire_or_create_exclusive(&paths, deadline(), || false)
+            .expect("acquire exclusive");
+        let StoreWriteOpen::Current(store) =
+            Store::open_for_write(&paths, lease, StoreWritePurpose::CurrentMutation)
+                .expect("a Current namespace opens for a mutation")
+        else {
+            panic!("a Current namespace opens a writer");
+        };
+        let error = store
+            .into_rebuild_authorization()
+            .expect_err("a Current mutation's writer is not a sync's");
+        assert!(
+            matches!(error, StoreError::HandBackNotAuthorized),
+            "unexpected refusal: {error}"
+        );
+
+        let read = Store::open_for_read(&paths, deadline(), || false).expect("open for read");
+        let error = read
+            .into_rebuild_authorization()
+            .expect_err("a read Store holds no writer's lease");
+        assert!(
+            matches!(error, StoreError::HandBackNotAuthorized),
+            "unexpected refusal: {error}"
+        );
+
+        assert_eq!(Store::extraction_status(&paths), ExtractionStatus::Current);
+        assert_eq!(
+            std::fs::read(paths.current_db()).expect("re-read the database bytes"),
+            before,
+            "a refused hand-back changes no database byte"
+        );
+    }
+
     /// `resume_full_rebuild` refuses an authorization whose retained status it
     /// did not accept for escalation, so no caller can smuggle a Current or
-    /// Uninitialized namespace into a destructive migration.
+    /// Uninitialized namespace into a destructive migration: a Current one
+    /// resumes only from an incremental sync's writer that handed its lease
+    /// back.
     #[test]
     fn resume_full_rebuild_refuses_a_non_migratable_authorization() {
         let project = TempProject::new("resume-refuses");

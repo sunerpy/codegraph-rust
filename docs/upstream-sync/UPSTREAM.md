@@ -133,8 +133,6 @@
   - value references in `.jsx` files (`has_value_refs` lacks JSX, OD-B68);
   - a shorter sync-convergence matrix on Windows CI, such as an in-process CLI
     driver (OD-B77);
-  - a rebuild in place of a sync that would re-extract too many files
-    (OD-B92);
   - running the synthesis passes in parallel, W9-00's row 9, `DEFER` with its
     prefilter result (OD-B93);
   - a session keeps the slot of a project it opened through `projectPath`

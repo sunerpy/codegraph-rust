@@ -355,6 +355,10 @@ pub enum StoreError {
     StampNotAuthorized,
     #[error("only a state-gated write Store may be closed as a rebuild finalizer")]
     CloseNotAuthorized,
+    #[error(
+        "only an incremental sync's writer of a current index may hand its lease back for a rebuild"
+    )]
+    HandBackNotAuthorized,
     #[error("failed to close the final SQLite connection for {path}: {source}")]
     Close {
         path: PathBuf,
@@ -443,6 +447,9 @@ pub struct Store {
     /// The node scans a read-only open keeps the answers of; the other
     /// accesses leave it empty.
     pub(crate) node_scans: NodeScans,
+    /// The purpose [`Self::open_for_write`] opened this writer of a
+    /// `Current` namespace for; `None` for every other Store.
+    write_purpose: Option<StoreWritePurpose>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -489,6 +496,7 @@ impl Store {
             guarded_paths: None,
             lease: None,
             node_scans: NodeScans::default(),
+            write_purpose: None,
         })
     }
 
@@ -814,6 +822,7 @@ impl Store {
                     guarded_paths: Some(paths.clone()),
                     lease: Some(lease),
                     node_scans: NodeScans::default(),
+                    write_purpose: Some(purpose),
                 };
                 // A slot an older release published names no binding. The
                 // first sync binds it, before its own first change, and a
@@ -951,6 +960,7 @@ impl Store {
             guarded_paths: Some(paths.clone()),
             lease: Some(lease.clone()),
             node_scans: NodeScans::default(),
+            write_purpose: None,
         })
     }
 
@@ -1169,6 +1179,7 @@ impl Store {
             guarded_paths: _,
             lease,
             node_scans: _,
+            write_purpose: _,
         } = self;
         conn.close().map_err(|(_conn, source)| StoreError::Close {
             path: path.clone(),
@@ -1178,6 +1189,47 @@ impl Store {
         // handle for this namespace remains open in this process.
         drop(lease);
         Ok(())
+    }
+
+    /// Close this incremental sync's writer and hand the exclusive lease it
+    /// holds to a rebuild of its `Current` namespace, which
+    /// [`crate::resume_full_rebuild`] accepts as it accepts the authorization
+    /// an `Outdated` namespace's sync is given: the namespace is rebuilt from
+    /// source under the same lease, which no other writer or reader takes in
+    /// between.
+    ///
+    /// Only a writer [`Self::open_for_write`] opened for
+    /// [`StoreWritePurpose::IncrementalSync`] is handed back; any other Store
+    /// is refused with [`StoreError::HandBackNotAuthorized`] and closed as it
+    /// drops. The connection closes without a checkpoint of its own: the
+    /// rebuild removes the database it wrote, whatever the sync changed in
+    /// it.
+    pub fn into_rebuild_authorization(self) -> Result<StoreWriteAuthorization> {
+        if self.write_purpose != Some(StoreWritePurpose::IncrementalSync) {
+            return Err(StoreError::HandBackNotAuthorized);
+        }
+        self.validate_state_write_authority()?;
+        let Self {
+            conn,
+            path,
+            access: _,
+            guarded_paths: _,
+            lease,
+            node_scans: _,
+            write_purpose: _,
+        } = self;
+        let lease = lease.expect("a validated state-gated writer holds its lease");
+        // No SQLite handle of the namespace stays open in this process once
+        // the lease passes to the rebuild.
+        conn.close().map_err(|(_conn, source)| StoreError::Close {
+            path: path.clone(),
+            source,
+        })?;
+        Ok(StoreWriteAuthorization {
+            status: ExtractionStatus::Current,
+            purpose: StoreWritePurpose::IncrementalSync,
+            lease,
+        })
     }
 
     /// Write the store-owned extraction metadata key and exact current decimal
@@ -1356,6 +1408,7 @@ fn open_current_read_only(
         guarded_paths: Some(paths.clone()),
         lease: Some(lease),
         node_scans: NodeScans::default(),
+        write_purpose: None,
     }))
 }
 

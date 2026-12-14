@@ -1375,6 +1375,21 @@ leaves, as a fresh index's do, except for a file the stat still passes that the
 re-extraction drops when it reads it (a `.ts` file that became an MPEG-TS
 stream, say): what the sync read there stays in the rows until a later sync
 reads those inputs again, as the CLI's full sync always does.
+`codegraph sync` alone weighs a sync against a rebuild: when the files it
+would extract again (the new and changed files its scan finds, every other Lua
+and Luau file for new loader names, and, once a framework change shows after
+the changed files are synced, every file not extracted yet) reach half the
+files the index held when the sync opened it, rounded up and never fewer than
+200, and the process may use more than one thread, its writer hands the
+exclusive lease back (`Store::into_rebuild_authorization`) and the index is
+rebuilt from source under that lease, as an outdated index is migrated. The
+rebuild runs in a pool of at most four threads, which the batched resolution's
+own thread joins too (`ReferenceResolver::with_resolution_pool`): resolving
+the whole graph takes more memory the more threads it runs on. It publishes
+`building` before it removes the database, so a rebuild that stops leaves the
+index as a stopped `index --force` does. The watcher's, the daemon's and a
+catch-up sync always go file by file
+([CLI reference](cli.md#a-sync-that-would-extract-most-of-the-index-again)).
 The `control_inputs_version` marker is withdrawn and restored with the others,
 and `frameworks_version` only by a sync re-extracting for a framework change.
 The watcher hands a control file's event to the sync, ignored or not, and an
