@@ -21137,6 +21137,78 @@ mod ancestor_bound_tests {
         );
     }
 
+    /// Many files, each of its own package with on-demand imports of its
+    /// own, write `N` and `M`, which packages `a` and `b` both declare. A
+    /// site in each file's `C` walks up through `N` only, so each file's
+    /// meaning of `M` is left to choose and its keys are worth keeping. The
+    /// pass keeps the keys of a bounded number of such files, beside the
+    /// one it reads, however many there are.
+    #[test]
+    fn the_pass_keeps_a_bounded_number_of_scopes_keys() {
+        const FILES: usize = 2 * super::SCOPES_KEPT;
+        const IMPORTS: usize = 10;
+        let mut files = vec![
+            (
+                "src/o/Own.java".to_string(),
+                "package o;\n\npublic class Own {\n    public interface Reader {}\n}\n".to_string(),
+            ),
+            (
+                "src/o/Sub.java".to_string(),
+                "package o;\n\npublic class Sub extends Own {}\n".to_string(),
+            ),
+        ];
+        for package in ["a", "b"] {
+            for class in ["N", "M"] {
+                files.push((
+                    format!("src/{package}/{class}.java"),
+                    format!("package {package};\n\npublic class {class} {{}}\n"),
+                ));
+            }
+        }
+        let first = files.len();
+        for file in 0..FILES {
+            let mut text = format!("package s{file};\n\n");
+            for import in 0..IMPORTS {
+                text.push_str(&format!("import z{file}_{import}.*;\n"));
+            }
+            text.push_str(
+                "\nclass C extends N {\n    Reader r() { return null; }\n}\n\nclass D extends M {}\n",
+            );
+            files.push((format!("src/s{file}/C.java"), text));
+        }
+        let (root, store) = indexed_java_files("scope-keys-kept", &files);
+        let store_context =
+            crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+        let reader = store_context
+            .get_nodes_by_qualified_name("o::Own::Reader")
+            .pop()
+            .expect("Own's Reader");
+        let tables = std::sync::Arc::new(super::NameMatcherTables::default());
+        let context = crate::counted_context::CountedContext::with_name_matcher_tables(
+            &store_context,
+            std::sync::Arc::clone(&tables),
+        );
+        let site_line = 5 + IMPORTS;
+        let seen: Vec<usize> = (0..FILES)
+            .filter(|file| {
+                let (path, text) = &files[first + file];
+                let reference = reader_on(path, text, site_line);
+                crate::java_scope::JavaTypeSite::new(&reference).visible(&reader, &context)
+            })
+            .collect();
+        let memo = tables.java_ancestors();
+        let (most, (_, meanings)) = (memo.scope_keys_most_held(), memo.entries());
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(seen.is_empty(), "s{seen:?}.C see Own's Reader");
+        assert_eq!(meanings, FILES, "the meanings read");
+        let bound = (super::SCOPES_KEPT + 1) * (1 + IMPORTS);
+        assert!(
+            most <= bound,
+            "the pass held {most} scope keys at once, over {} files' {bound}",
+            super::SCOPES_KEPT + 1
+        );
+    }
+
     /// One file of many imports writes many names, each of which packages
     /// `a` and `b` both declare, so each of its meanings needs its keys.
     /// The pass reads the file's keys once for all of them, however many
