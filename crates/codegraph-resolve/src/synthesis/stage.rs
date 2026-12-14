@@ -334,15 +334,20 @@ fn run_step(stage: &Stage<'_>, step: Pass) -> Result<StepRun> {
     Ok((made, footprint, started.elapsed()))
 }
 
-/// Each of `passes` run over `stage`, its result in `passes`' order: when
-/// the stage [`Stage::dispatches`] them, at once on up to
-/// [`MAX_PASS_LANES`] threads of the pool the stage runs in, each thread
-/// taking the next pass from one queue, the heaviest first
-/// ([`PASS_COST_HINT`]); otherwise one after another, up to the first that
-/// fails. A pass reads only the stage and its own view, so each makes
-/// and records what it would alone. The caller takes the results in order
-/// and stops at the first error, as a run one after another stops at it.
+/// Each of `passes` run over `stage`, its result in `passes`' order, up to
+/// the first that fails: when the stage [`Stage::dispatches`] them, at once
+/// on up to [`MAX_PASS_LANES`] threads of the pool the stage runs in, each
+/// thread taking the next pass from one queue, the heaviest first
+/// ([`PASS_COST_HINT`]); otherwise one after another. A pass reads only the
+/// stage and its own view, so each makes and records what it would alone.
+/// The caller takes the results in order and stops at the error that ends
+/// them. A failure is what a run one after another meets first, the first
+/// in `passes`' order whichever failed first in time: an error ends the
+/// results, a panic goes on from here with its own payload. At once, a pass
+/// after a failure already seen is not started, and one that started runs
+/// to its end and is dropped.
 fn run_passes(stage: &Stage<'_>, passes: &[(&'static str, Pass)]) -> Result<Vec<Result<StepRun>>> {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     if !stage.dispatches(passes.len())? {
         let mut runs = Vec::with_capacity(passes.len());
         for &(_, pass) in passes {
@@ -357,30 +362,56 @@ fn run_passes(stage: &Stage<'_>, passes: &[(&'static str, Pass)]) -> Result<Vec<
     }
     let mut order: Vec<usize> = (0..passes.len()).collect();
     order.sort_by_key(|&at| (Reverse(cost_hint(passes[at].0)), at));
-    let runs: Vec<OnceLock<Result<StepRun>>> = passes.iter().map(|_| OnceLock::new()).collect();
-    let next = std::sync::atomic::AtomicUsize::new(0);
+    // A slot per pass, written once by the lane that runs it (a panic's
+    // payload is `Send` but not `Sync`, so a lock rather than a cell).
+    let runs: Vec<Mutex<Option<std::thread::Result<Result<StepRun>>>>> =
+        passes.iter().map(|_| Mutex::new(None)).collect();
+    let next = AtomicUsize::new(0);
+    // The first pass in `passes`' order seen failing so far: a pass after it
+    // is never one a run one after another reaches.
+    let first_failed = AtomicUsize::new(usize::MAX);
     let lanes = rayon::current_num_threads()
         .min(MAX_PASS_LANES)
         .min(passes.len());
     // Each lane takes the next pass in `order` until none is left. A thread
     // that waits inside a pass's own rayon work may run another lane
-    // meanwhile; no pass holds a lock across such work.
+    // meanwhile; no pass holds a lock across such work. A pass's panic is
+    // kept as its result, so that the other lanes go on and the first
+    // failure in order is the one that goes on.
     rayon::scope(|scope| {
         for _ in 0..lanes {
-            let (runs, order, next) = (&runs, &order, &next);
+            let (runs, order, next, first_failed) = (&runs, &order, &next, &first_failed);
             scope.spawn(move |_| {
-                while let Some(&at) =
-                    order.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
-                {
-                    let _ = runs[at].set(run_step(stage, passes[at].1));
+                while let Some(&at) = order.get(next.fetch_add(1, Relaxed)) {
+                    if at > first_failed.load(Relaxed) {
+                        continue;
+                    }
+                    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run_step(stage, passes[at].1)
+                    }));
+                    if !matches!(run, Ok(Ok(_))) {
+                        first_failed.fetch_min(at, Relaxed);
+                    }
+                    *runs[at].lock().unwrap_or_else(PoisonError::into_inner) = Some(run);
                 }
             });
         }
     });
-    Ok(runs
-        .into_iter()
-        .map(|run| run.into_inner().expect("each pass ran in the scope"))
-        .collect())
+    let mut results = Vec::with_capacity(passes.len());
+    for run in runs {
+        // A pass is passed over only after one before it failed, which ends
+        // this loop first.
+        let run = run.into_inner().unwrap_or_else(PoisonError::into_inner);
+        match run.expect("each pass before a failure ran") {
+            Ok(Ok(run)) => results.push(Ok(run)),
+            Ok(Err(error)) => {
+                results.push(Err(error));
+                break;
+            }
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+    Ok(results)
 }
 
 /// Compute every synthesized edge over `store`'s base graph and replace the

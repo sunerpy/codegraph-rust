@@ -755,6 +755,17 @@ and the steps run and kept are those of a run one after another. A sync's
 step-by-step stage runs the steps it runs again the same way, and reads the
 kept steps' outputs as before.
 
+A stage whose passes fail fails as a run one after another does, which stops at
+the first pass that fails in registry order. Run at once, the passes' errors
+and panics are kept per pass. The first failure in registry order wins, even
+when a later pass failed first in time: an error is the stage's error, and a
+panic goes on with that pass's payload. A thread does not start a pass that
+comes after a failure already seen, and a pass already started runs to its end
+and its result is dropped. This relies on panics unwinding, as in every
+profile of the workspace (the release profile sets `panic = "unwind"`). Under
+`panic = "abort"`, the first panic in time would end the process, even after an
+earlier pass's error.
+
 The steps share one stage state:
 
 - the store, through the writer's one connection behind a lock, one query at a
