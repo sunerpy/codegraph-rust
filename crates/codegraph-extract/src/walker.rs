@@ -1068,13 +1068,16 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             }
             self.maybe_cpp_construction(node);
             // A type walked above captured its own function values, and so
-            // did a Go initializer walked under the spec it declares.
+            // did a Go initializer walked under the spec it declares and a
+            // Python value walked under the name it assigns.
             let mut walked: Vec<usize> = defined_type
                 .map(|defined| defined.id())
                 .into_iter()
                 .collect();
             if self.spec.language() == Language::Go {
                 walked.extend(self.extract_go_variable(node));
+            } else if self.spec.language() == Language::Python {
+                walked.extend(self.extract_python_assignment(node));
             } else {
                 self.extract_variable(node);
             }
@@ -4798,10 +4801,6 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             self.extract_lua_variable(node);
             return;
         }
-        if self.spec.language() == Language::Python {
-            self.extract_python_assignment(node);
-            return;
-        }
         if self.spec.language() == Language::Solidity {
             // #1170 — file-scope `constant_variable_declaration` (`uint256 constant
             // MAX = 100;`) carries a direct `name` field. Emit a Constant (const)
@@ -6009,24 +6008,45 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
         );
     }
 
-    fn extract_python_assignment(&mut self, node: SyntaxNode<'tree>) {
-        let Some(left) = child_by_field(node, "left").or_else(|| node.named_child(0)) else {
-            return;
+    /// A Python assignment the walk reaches outside a class or function
+    /// body: one to a single name (`app = FastAPI()`, `registry: Registry =
+    /// Registry()`) is a variable of that name, signed with its value's text.
+    /// The value is walked under it, so what a module builds at import time
+    /// (`ENGINE = create_engine(url)`, `handler = lambda: run()`) is that
+    /// name's (upstream #693). Any other target (a tuple, an attribute, a
+    /// subscript) mints nothing, and its value is walked under the scope
+    /// around it, the file. Returns the value walked under a node: it
+    /// captured its own function values, so the declaration's scan skips it,
+    /// as the file would otherwise keep a second reference to each function
+    /// from the same spot (upstream #2743 for Python).
+    fn extract_python_assignment(&mut self, node: SyntaxNode<'tree>) -> Vec<usize> {
+        let right = child_by_field(node, "right");
+        let created = child_by_field(node, "left")
+            .or_else(|| node.named_child(0))
+            .filter(|left| left.kind() == "identifier")
+            .and_then(|left| {
+                let name = node_text(left, self.source);
+                self.create_node(
+                    NodeKind::Variable,
+                    &name,
+                    node,
+                    NodeExtra {
+                        signature: value_signature(right, self.source),
+                        ..NodeExtra::default()
+                    },
+                )
+            });
+        let Some(right) = right else {
+            return Vec::new();
         };
-        if left.kind() != "identifier" {
-            return;
-        }
-        let name = node_text(left, self.source);
-        let signature = value_signature(child_by_field(node, "right"), self.source);
-        self.create_node(
-            NodeKind::Variable,
-            &name,
-            node,
-            NodeExtra {
-                signature,
-                ..NodeExtra::default()
-            },
-        );
+        let Some(created) = created else {
+            self.visit_function_body(right);
+            return Vec::new();
+        };
+        self.node_stack.push(created.id.clone());
+        self.visit_function_body(right);
+        self.node_stack.pop();
+        vec![right.id()]
     }
 
     /// A Go `var` or `const` declaration (upstream `extractVariable`'s Go

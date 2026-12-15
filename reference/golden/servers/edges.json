@@ -500,7 +500,7 @@
       "resolvedBy": "function-ref"
     },
     "provenance": null,
-    "source": "file:django/shop/urls.py",
+    "source": "variable:9df1d4a53d2df042760d2c8d1024bee5",
     "target": "function:c7f3c01d15e858886375c57ef6bd694e"
   },
   {
