@@ -743,6 +743,8 @@ fn is_macro_brace(code: &[u8], at: usize) -> bool {
 /// or before `offset`, or the nearest module around it that still holds
 /// `offset`.
 pub(crate) fn block_at(blocks: &[ModBlock], offset: usize) -> Option<usize> {
+    #[cfg(test)]
+    tests::BLOCK_SEARCHES.with(|searches| searches.set(searches.get() + 1));
     let mut index = blocks
         .partition_point(|block| block.open <= offset)
         .checked_sub(1)?;
@@ -752,6 +754,8 @@ pub(crate) fn block_at(blocks: &[ModBlock], offset: usize) -> Option<usize> {
             return Some(block.open);
         }
         let parent = block.parent?;
+        #[cfg(test)]
+        tests::BLOCK_SEARCHES.with(|searches| searches.set(searches.get() + 1));
         index = blocks.partition_point(|block| block.open < parent);
     }
 }
@@ -3985,6 +3989,13 @@ impl RustCrateGraph {
 mod tests {
     use super::*;
 
+    std::thread_local! {
+        /// The binary searches over the blocks that finding the innermost
+        /// inline module at an offset has run on this thread.
+        pub(crate) static BLOCK_SEARCHES: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+    }
+
     #[test]
     fn a_use_tree_binds_each_leaf_by_its_path() {
         let bindings = use_tree_bindings(
@@ -5264,5 +5275,34 @@ fn reuse() {}
                 );
             }
         }
+    }
+
+    /// Finding the innermost inline module at an offset past a closed chain
+    /// of 2,000 inline modules takes a search or two, not a climb through
+    /// the chain: 4,000 `mod b;` lines and a `use` of 4,000 names after it
+    /// (56 KB) read with no more searches than the text has bytes, and each
+    /// is at the top level.
+    #[test]
+    fn the_module_at_an_offset_past_a_deep_chain_takes_a_search_or_two() {
+        let text = format!(
+            "{}{}{}use a::{{{}}};\n",
+            "pub mod a {".repeat(2_000),
+            "}".repeat(2_000),
+            "mod b;".repeat(4_000),
+            vec!["b"; 4_000].join(", ")
+        );
+        BLOCK_SEARCHES.with(|searches| searches.set(0));
+        let layout = RustLayout::read(&text);
+        let row = ModuleRow::of(&text, &[]);
+        let searches = BLOCK_SEARCHES.with(std::cell::Cell::get);
+        assert!(
+            searches <= text.len(),
+            "{searches} searches for {} bytes",
+            text.len()
+        );
+        assert_eq!(layout.mod_lines.len(), 4_000);
+        assert!(layout.mod_lines.iter().all(|(open, _)| open.is_none()));
+        assert_eq!(row.uses.len(), 4_000);
+        assert!(row.uses.iter().all(|entry| entry.starts_with("0||a::b|b")));
     }
 }
