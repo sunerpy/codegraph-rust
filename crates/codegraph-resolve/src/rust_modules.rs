@@ -326,6 +326,9 @@ pub(crate) struct RustLayout {
     std_named: Vec<usize>,
     /// The project's globs.
     globs: Vec<usize>,
+    /// Whether two of the project's globs walk one path: only then does a
+    /// lookup through the globs note the paths it meets.
+    pub(crate) globs_repeat: bool,
     /// The bounds [`RustLayout::row_weight`] gives its module row: by each
     /// module's bytes, and by its distinct words (which the layout reads
     /// only where the first passes the budget).
@@ -1025,6 +1028,11 @@ impl RustLayout {
                 (None, false) => layout.globs.push(index),
             }
         }
+        let mut paths = HashSet::new();
+        layout.globs_repeat = !layout
+            .globs
+            .iter()
+            .all(|index| paths.insert(layout.uses[*index].segs.as_slice()));
         let uses = &layout.uses;
         for list in [&mut layout.named, &mut layout.std_named] {
             list.sort_by(|a, b| uses[*a].local.cmp(&uses[*b].local).then(a.cmp(b)));
@@ -1228,6 +1236,7 @@ impl RustLayout {
         self.named = Vec::new();
         self.std_named = Vec::new();
         self.globs = Vec::new();
+        self.globs_repeat = false;
     }
 
     /// How far an item whose text starts at `at` reaches, by its `pub`:
@@ -2741,7 +2750,7 @@ impl Modules<'_> {
         // A second glob of one path walks as the first did.
         let mut walked: HashSet<&[String]> = HashSet::new();
         for glob in layout.globs().filter(|path| seen(path)) {
-            if !walked.insert(glob.segs.as_slice()) {
+            if layout.globs_repeat && !walked.insert(glob.segs.as_slice()) {
                 continue;
             }
             #[cfg(test)]
@@ -3033,7 +3042,14 @@ impl Modules<'_> {
                 }
             }
             let globs: Vec<&UsePath> = layout.globs().filter(|path| here(path)).collect();
-            let found = self.globbed_items(&globs, &|_| m.clone(), name, seen, through);
+            let found = self.globbed_items(
+                &globs,
+                layout.globs_repeat,
+                &|_| m.clone(),
+                name,
+                seen,
+                through,
+            );
             if let Some(memo) = memo {
                 lock(&self.tables.lookups).insert(memo, found.clone());
             }
@@ -3053,6 +3069,7 @@ impl Modules<'_> {
     fn globbed_items(
         &self,
         globs: &[&UsePath],
+        repeat: bool,
         from_of: &dyn Fn(&UsePath) -> RustModule,
         name: &str,
         seen: &mut OpenLookups,
@@ -3061,14 +3078,23 @@ impl Modules<'_> {
         let mut found = Vec::new();
         let mut unfollowed = false;
         let mut untold = false;
-        // Globs of one path written in one module walk alike: the walk of
-        // a path met a second time is kept, and every later glob of that
-        // path from that module brings in what it brought. Only repeated
-        // paths are kept, so globs of distinct paths keep no walk.
+        // Globs of one path written in one module walk alike: where the
+        // file's globs repeat a path (`repeat`), the walk of a path met a
+        // second time is kept, and every later glob of that path from that
+        // module brings in what it brought.
         let mut met: HashMap<&[String], usize> = HashMap::new();
         let mut kept: Vec<(RustModule, GlobBrought)> = Vec::new();
         for glob in globs {
             let from = from_of(glob);
+            if !repeat {
+                match self.glob_brings(glob, &from, name, seen, through) {
+                    None => {}
+                    Some(Lookup::Found(items)) => found.extend(items),
+                    Some(Lookup::Unfollowed) => unfollowed = true,
+                    Some(Lookup::Untold) => untold = true,
+                }
+                continue;
+            }
             let segs = glob.segs.as_slice();
             let brought = match met.get(segs).copied() {
                 None => {
@@ -3403,6 +3429,7 @@ impl Modules<'_> {
             }
             let items = match self.globbed_items(
                 &globs,
+                layout.globs_repeat,
                 &|glob: &UsePath| self.module_at(file, glob.at),
                 name,
                 &mut HashSet::new(),
