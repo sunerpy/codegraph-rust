@@ -328,6 +328,79 @@ fn pr2608_python_global_call_is_not_shadowed_by_a_helpers_nested_class() {
     );
 }
 
+// ----- the base a class's own file binds -----------------------------------
+
+/// Three modules each declare a `Service` with `other`, a `Child(Service)`,
+/// a module instance of it and a function calling `other` through the
+/// instance: each call is its own module's `Service::other`, the base the
+/// class's own file declares, never a namesake another module declares.
+#[test]
+fn pr2608_python_global_call_takes_the_base_its_class_file_declares() {
+    let modules: Vec<(String, String)> = (0..3)
+        .map(|index| {
+            (
+                format!("m{index}.py"),
+                format!(
+                    "class Service:\n    def other(self):\n        return {index}\n\n\nclass Child(Service):\n    pass\n\n\nsvc = Child()\n\n\ndef f{index}():\n    svc.other()\n"
+                ),
+            )
+        })
+        .collect();
+    let mut project = Project::new();
+    for (path, source) in &modules {
+        project = project.file(path, source);
+    }
+    let project = project.index();
+    let graph = project.graph();
+    for index in 0..3 {
+        assert_eq!(
+            outgoing(graph, &id_of(graph, "function", &format!("f{index}"))),
+            [format!("Service::other@m{index}.py")],
+            "f{index}"
+        );
+    }
+}
+
+/// A base the class's file imports is the imported module's class, though
+/// another module declares a namesake; a base nothing in the class's file
+/// binds, while two modules declare its name, types no call through the
+/// instance: neither namesake's method is the call's.
+#[test]
+fn pr2608_python_global_call_takes_the_base_its_class_file_imports() {
+    const ABASE: &str = "class Base:\n    def m(self):\n        return 1\n";
+    const ZBASE: &str = "class Base:\n    def m(self):\n        return 2\n";
+    const SVC: &str = "from child import Child\n\nsvc = Child()\n\n\ndef use():\n    svc.m()\n";
+    assert_eq!(
+        calls(
+            &[
+                ("abase.py", ABASE),
+                ("zbase.py", ZBASE),
+                (
+                    "child.py",
+                    "from zbase import Base\n\n\nclass Child(Base):\n    pass\n"
+                ),
+                ("svc.py", SVC),
+            ],
+            "use"
+        ),
+        ["Base::m@zbase.py"]
+    );
+    let out = calls(
+        &[
+            ("abase.py", ABASE),
+            ("zbase.py", ZBASE),
+            ("child.py", "class Child(Base):\n    pass\n"),
+            ("svc.py", SVC),
+        ],
+        "use",
+    );
+    assert!(
+        !out.contains(&"Base::m@abase.py".to_string())
+            && !out.contains(&"Base::m@zbase.py".to_string()),
+        "{out:?}"
+    );
+}
+
 // ----- negatives -----------------------------------------------------------
 
 /// The research probe `b62-py-module-instance`, and the global's class
