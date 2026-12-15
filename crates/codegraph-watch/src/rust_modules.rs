@@ -270,14 +270,16 @@ const MAX_GLOB_DEPTH: usize = 8;
 /// How many row entries the lane's walks may read per entry of the rows
 /// they can read (every stored row, and a changed file's before and after
 /// its change), past [`LANE_READS_BASE`], each row they read counted
-/// whole. A sync whose walks would read more re-resolves every Rust file
-/// whole instead, as for a `#[path]` that moved: what a fresh index would
-/// give them, however its walks would have gone.
-const LANE_READS_PER_ENTRY: usize = 64;
+/// whole, with the globs and files their scans of the project go through.
+/// A sync whose walks would read more re-resolves every Rust file whole
+/// instead, as for a `#[path]` that moved: what a fresh index would give
+/// them, however its walks would have gone. A glob that comes in the root
+/// of the whole tokio checkout reads about 119 per entry.
+const LANE_READS_PER_ENTRY: usize = 256;
 
 /// The row entries the lane's walks may read beside
 /// [`LANE_READS_PER_ENTRY`] per entry: room for a small project's walks.
-const LANE_READS_BASE: usize = 1 << 20;
+const LANE_READS_BASE: usize = 1 << 22;
 
 /// The entries of `row`, by its sets: what reading it costs the lane.
 fn row_size(row: &ModuleRow) -> usize {

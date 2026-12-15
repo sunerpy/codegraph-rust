@@ -1353,7 +1353,7 @@ private `use`s), the `pub` part of any other; for a `#[path]` attribute or a `cf
 line, or with a `mod` line or a file that holds one), or such a module that moved between the file's top level and an
 inline module, or between two (a glob from outside reads the block of a private one), every Rust file re-resolves whole, as for a manifest edit, since a
 walk through such a module can't be followed and what any Rust name reaches through it may move; so it does where the lane's walks would read more
-than 64 row entries per entry of the rows they can read, plus a million, the globs and files their scans of the project go through counted
+than 256 row entries per entry of the rows they can read, plus about four million, the globs and files their scans of the project go through counted
 with them: they stop there, and a fresh index's answers come from the whole re-resolve; for an inline module that came or went, or braces that stopped closing or a `use` that stopped reading, the
 file's own items and those of the file the module shadows, and for the braces or the `use`, the names
 its `use`s bind, the items they rename and what its globs bring in, which a path through it, or through a module that
