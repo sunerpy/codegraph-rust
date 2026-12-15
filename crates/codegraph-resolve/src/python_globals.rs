@@ -1685,6 +1685,9 @@ pub(crate) fn global_receiver_call(
         return None;
     }
     let global = Arc::clone(table.globals.get(receiver)?);
+    if !may_be_constructed(&global, &facts) {
+        return None;
+    }
     let memo = facts.python_global_memo(&global.id);
     let class = constructed_class(&global, &memo, reference, context)?;
     if memo
@@ -1822,6 +1825,24 @@ impl CallGlobals {
         }
         None
     }
+}
+
+/// Whether `global`'s own binding can be a whole constructor call, as its
+/// stored value reads (`= SceneService(…)`): [`constructed_class`] reads
+/// every binding of its module, its own among them unless a `__main__`
+/// block holds it, and takes a class only when each one is. Read before
+/// anything else of the global, so a factory's global (`handler = make()`)
+/// costs no read of its module, and a module's reads stay within
+/// [`CALL_GLOBALS_PER_FILE`] whatever its other globals hold.
+fn may_be_constructed(global: &Node, facts: &SourceFacts) -> bool {
+    global
+        .signature
+        .as_deref()
+        .and_then(|signature| signature.strip_prefix("= "))
+        .is_some_and(starts_constructor_like)
+        || usize::try_from(global.start_line - 1)
+            .ok()
+            .is_some_and(|line| file_scan(facts).script.get(line).copied().unwrap_or(false))
 }
 
 /// Whether a value starts with a call of a capitalized dotted name
