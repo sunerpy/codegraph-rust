@@ -834,6 +834,14 @@ impl Rows {
         self.read.get() > self.limit
     }
 
+    /// Counts `entries` more toward the walks' limit: the files, globs or
+    /// modules a scan goes through, as [`Self::of`] counts a row's entries.
+    fn charge(&self, entries: usize) {
+        self.read.set(self.read.get().saturating_add(entries));
+        #[cfg(test)]
+        tests::LANE_READS.with(|reads| reads.set(reads.get() + entries));
+    }
+
     /// Whether the lane can tell which modules a `use` path `segs` written
     /// in `path` (at `block`) walks: not one from the standard library or
     /// from a crate outside the project (whose modules a walk can't follow,
@@ -1108,6 +1116,7 @@ impl Rows {
         } else {
             format!("{}/{name}", target.block)
         };
+        self.charge(self.files.len());
         let namesake = self.files.iter().any(|file| {
             named_module(file) == Some(name)
                 && own_dirs
@@ -1244,12 +1253,18 @@ impl Rows {
     /// after this sync ([`Self::may_name`]).
     fn globbers_of(&mut self, module: &Target, project_root: &Path) -> Vec<Target> {
         let count = self.load_globs();
+        self.charge(count);
         let mut out = Vec::new();
+        let mut listed = BTreeSet::new();
         for at in 0..count {
+            if self.past_limit() {
+                break;
+            }
             #[cfg(test)]
             tests::LANE_SCANS.with(|scans| scans.set(scans.get() + 1));
             let (globber, segs, _) = self.globs.as_ref().expect("the globs are read")[at].clone();
-            if !out.contains(&globber) && self.may_name(&globber, &segs, module, project_root) {
+            if !listed.contains(&globber) && self.may_name(&globber, &segs, module, project_root) {
+                listed.insert(globber.clone());
                 out.push(globber);
             }
         }
@@ -1275,6 +1290,10 @@ impl Rows {
         for _ in 0..=MAX_GLOB_DEPTH {
             let mut next = Vec::new();
             for (seen, public) in &at {
+                self.charge(count.saturating_mul(1 + out.len()));
+                if self.past_limit() {
+                    return out;
+                }
                 for index in 0..count {
                     #[cfg(test)]
                     tests::LANE_SCANS.with(|scans| scans.set(scans.get() + 1));
@@ -1616,11 +1635,13 @@ impl Rows {
             format!("{dir}/")
         };
         let start = self.files.partition_point(|file| *file < prefix);
-        self.files[start..]
+        let found: Vec<String> = self.files[start..]
             .iter()
             .take_while(|file| file.starts_with(&prefix))
             .cloned()
-            .collect()
+            .collect();
+        self.charge(found.len());
+        found
     }
 
     /// The names of the modules whose files sit right in the directory
@@ -2192,23 +2213,27 @@ impl Rows {
                 .collect();
         }
         let mut targets: Vec<Target> = Vec::new();
+        let mut listed = BTreeSet::new();
         for name in self.module_names(last) {
+            self.charge(self.files.len());
             #[cfg(test)]
             tests::LANE_SCANS.with(|scans| scans.set(scans.get() + self.files.len()));
             for file in &self.files {
-                let target = Target::file(file.clone());
-                if named_module(file) == Some(name.as_str()) && !targets.contains(&target) {
-                    targets.push(target);
+                if named_module(file) == Some(name.as_str()) {
+                    let target = Target::file(file.clone());
+                    if listed.insert(target.clone()) {
+                        targets.push(target);
+                    }
                 }
             }
             for target in self.inline_named(&name) {
-                if !targets.contains(&target) {
+                if listed.insert(target.clone()) {
                     targets.push(target);
                 }
             }
             for root in self.graph(project_root).lib_roots_named(&name) {
                 let target = Target::file(root);
-                if self.files.binary_search(&target.file).is_ok() && !targets.contains(&target) {
+                if self.files.binary_search(&target.file).is_ok() && listed.insert(target.clone()) {
                     targets.push(target);
                 }
             }
@@ -2251,6 +2276,7 @@ impl Rows {
     fn inline_named(&mut self, name: &str) -> Vec<Target> {
         if self.inline.is_none() {
             let mut inline: BTreeMap<String, Vec<Target>> = BTreeMap::new();
+            let mut listed = BTreeSet::new();
             for path in &self.files {
                 for row in self.of(path) {
                     for block in &row.blocks {
@@ -2259,21 +2285,23 @@ impl Rows {
                             block: block.clone(),
                         };
                         let named = block.rsplit('/').next().unwrap_or(block);
-                        let entry = inline.entry(named.to_string()).or_default();
-                        if !entry.contains(&target) {
-                            entry.push(target);
+                        if listed.insert(target.clone()) {
+                            inline.entry(named.to_string()).or_default().push(target);
                         }
                     }
                 }
             }
             self.inline = Some(inline);
         }
-        self.inline
+        let named = self
+            .inline
             .as_ref()
             .expect("the inline modules are read")
             .get(name)
             .cloned()
-            .unwrap_or_default()
+            .unwrap_or_default();
+        self.charge(named.len());
+        named
     }
 
     /// `name`, and the names a `use` renames to it, in turn (any file's,
@@ -2368,6 +2396,10 @@ fn seeds(
     // passes on; a glob, what it brings in.
     let mut seeded = HashSet::new();
     for entry in old.uses.symmetric_difference(&new.uses) {
+        // Walks past their limit: the sync sends every Rust file whole.
+        if rows.past_limit() {
+            return;
+        }
         let mut parts = entry.splitn(4, '|');
         let (Some(is_pub), Some(block), Some(segs), Some(local)) =
             (parts.next(), parts.next(), parts.next(), parts.next())
@@ -2553,6 +2585,9 @@ fn seeds(
         }))
         .collect();
     for (block, name) in &declared_moved {
+        if rows.past_limit() {
+            return;
+        }
         rows.shadowed_names(path, block, name, project_root, names);
     }
     // And so it does in a module that reaches it other than through this
@@ -2593,6 +2628,9 @@ fn seeds(
         }))
         .collect();
     for (block, name) in &moved_here {
+        if rows.past_limit() {
+            return;
+        }
         // It shadows, or no longer shadows, what this module's `use` of its
         // name binds.
         rows.bound_names(path, block, name, project_root, names);
@@ -2668,6 +2706,9 @@ fn seeds(
     // brings it in or no longer does, so a path through it finds what it
     // and the modules below it hold, or no longer does.
     for entry in old.pub_mods.symmetric_difference(&new.pub_mods) {
+        if rows.past_limit() {
+            return;
+        }
         let Some((block, name)) = pub_mod_entry(entry) else {
             continue;
         };
@@ -2958,6 +2999,9 @@ pub(crate) fn rust_module_refresh(
     let mut scoped = Vec::new();
     let mut whole = BTreeSet::new();
     for (path, change) in &changes.changes {
+        if rows.as_ref().is_some_and(Rows::past_limit) {
+            break;
+        }
         refresh.rows.insert(path.clone(), change.new_row.clone());
         let old = change.old_row.as_ref().unwrap_or(&empty);
         let new = change.new_row.as_ref().unwrap_or(&empty);
