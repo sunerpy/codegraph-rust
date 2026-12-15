@@ -4106,6 +4106,26 @@ pub fn python_module_global_base_changes() -> Case {
     .edge_after("function remove", "calls", "method Base::delete")
 }
 
+/// Upstream #2608: the base of the instance's class, in a third module,
+/// comes to extend a class with the method; neither the instance's module
+/// nor its class's changes, and the call through the instance reaches the
+/// method two levels up, as a fresh index does.
+pub fn python_module_global_base_of_its_class_changes() -> Case {
+    python_instance_files(
+        Case::new(Change::EditHeritage, &[Language::Python]),
+        "from mid import Mid\n\n\nclass SceneService(Mid):\n    pass\n",
+    )
+    .file(
+        "mid.py",
+        "from plain import Plain\nfrom base import Base\n\n\nclass Mid(Plain):\n    pass\n",
+    )
+    .write(
+        "mid.py",
+        "from plain import Plain\nfrom base import Base\n\n\nclass Mid(Base):\n    pass\n",
+    )
+    .edge_after("function remove", "calls", "method Base::delete")
+}
+
 /// The same edit the other way: the class comes to extend a base without
 /// the method, and the call through the instance loses its edge.
 pub fn python_module_global_base_changes_away() -> Case {

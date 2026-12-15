@@ -1789,6 +1789,7 @@ fn sync_paths_with_store(
             store,
             scope,
             &reindexed,
+            stored_refs_marker.is_some(),
             &mut changed_names,
             &mut dependent_sites,
             &mut dependent_fallbacks,
@@ -2153,6 +2154,7 @@ fn sync_paths_with_store(
             &reindexed,
             &changed_names.removed_files,
             class_heads_bootstrap,
+            stored_refs_marker.is_some(),
             &resolver,
         )?;
         merge_class_head_sites(
@@ -4385,12 +4387,16 @@ fn note_python_fixture_readers(
 /// the modules it declares or can write a global of are read: the
 /// unresolved method values through a global the type can now come from are
 /// retried by name, and the resolved ones through any global it had are
-/// refreshed by site, in the module and in its importers.
+/// refreshed by site, in the module and in its importers. So are the calls
+/// through such a global in its own module (upstream #2608), resolved or
+/// not, at their sites ([`crate::class_heads::python_global_call_sites`]).
+#[allow(clippy::too_many_arguments)]
 fn note_python_global_readers(
     project_root: &Path,
     store: &Store,
     scope: &ProjectScope,
     reindexed: &HashSet<String>,
+    stored_refs: bool,
     changed_names: &mut ChangedNames,
     dependent_sites: &mut BTreeMap<String, BTreeSet<ReferenceSite>>,
     dependent_fallbacks: &mut BTreeSet<String>,
@@ -4430,6 +4436,14 @@ fn note_python_global_readers(
             }
             if globals.is_empty() {
                 continue;
+            }
+            if !reindexed.contains(&module) {
+                sites.extend(crate::class_heads::python_global_call_sites(
+                    store,
+                    &module,
+                    &typable,
+                    stored_refs,
+                )?);
             }
             readers.insert(module.clone());
             let readers: Vec<String> = readers
@@ -10250,6 +10264,53 @@ pub(crate) mod tests {
         assert_eq!(class_heads_marker(&db), version);
         assert_eq!(class_head_rows(&db), rows);
         assert_eq!(edge_projection(&db), expected);
+    }
+
+    /// Upstream #2608: under the marker a full index wrote, a sync that gives
+    /// a class the method an unchanged module calls through its module-level
+    /// instance re-resolves that module from its stored references, at the
+    /// sites of the calls through the instance, not whole: its other calls
+    /// are not resolved again however many there are. With the stored
+    /// references not standing in, the module goes whole.
+    #[test]
+    fn a_class_gaining_a_method_re_resolves_only_the_calls_through_its_instances() {
+        let mut module = String::from(
+            "from scene import SceneService\n\n_svc = SceneService()\n\n\ndef remove(obj):\n    _svc.delete(obj)\n\n\ndef noise():\n",
+        );
+        for index in 0..200 {
+            module.push_str(&format!("    helper{index}({index})\n"));
+        }
+        let scene = (
+            "scene.py",
+            "class SceneService:\n    def purge(self):\n        return 1\n",
+        );
+        let scene_gains = (
+            "scene.py",
+            "class SceneService:\n    def purge(self):\n        return 1\n\n    def delete(self, obj):\n        return obj\n",
+        );
+        let reaches = |db: &Path| {
+            edge_projection(db).iter().any(|edge| {
+                edge.starts_with("svc.py:remove -[calls]-> scene.py:SceneService::delete")
+            })
+        };
+
+        let (dir, db) = fully_indexed("python-instance-call-sites", &[scene, ("svc.py", &module)]);
+        take_dependent_refreshes();
+        write_files(dir.path(), &[scene_gains]);
+        sync_changed_paths(dir.path(), &db, ["scene.py"]).unwrap();
+        assert!(reaches(&db), "{:#?}", edge_projection(&db));
+        assert_eq!(take_dependent_refreshes(), [refresh("svc.py", true, false)]);
+
+        let dir = TestDir::new("python-instance-call-sites-unstored");
+        let db = default_db_path(dir.path()).unwrap();
+        write_files(dir.path(), &[scene, ("svc.py", &module)]);
+        sync_changed_paths(dir.path(), &db, ["scene.py", "svc.py"]).unwrap();
+        assert_eq!(stored_refs_marker(&db), None);
+        take_dependent_refreshes();
+        write_files(dir.path(), &[scene_gains]);
+        sync_changed_paths(dir.path(), &db, ["scene.py"]).unwrap();
+        assert!(reaches(&db), "{:#?}", edge_projection(&db));
+        assert_eq!(take_dependent_refreshes(), [refresh("svc.py", false, true)]);
     }
 
     fn metadata(db: &Path, key: &str) -> Option<String> {

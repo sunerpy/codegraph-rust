@@ -34,7 +34,18 @@
 //! - the parked calls through any receiver named like a TS/JS target's
 //!   method (`s.area` for `Shape::area`) are retried at their sites, however
 //!   many there are: a typed call climbs its type's own `extends` and
-//!   `implements` edges (upstream #2726), from a declaration below the seed.
+//!   `implements` edges (upstream #2726), from a declaration below the seed;
+//! - the calls through a Python module-level instance of a receiver
+//!   (`_svc.delete(obj)` after `_svc = SceneService()`, upstream #2608), in
+//!   the instance's own module, are re-resolved at their sites, resolved or
+//!   not, however many there are.
+//!
+//! A call through such an instance also reads its class's body (the method,
+//! an attribute or property of the name) in a file no head change may move:
+//! the calls through the instances of every Python class a changed file
+//! declares, before or after the change, are re-resolved at their sites as
+//! well. The instances are found by the stored values of the modules'
+//! variables (`= SceneService(…)`), never by reading a file.
 //!
 //! The rows are written last, with the other rows. An index without the
 //! marker at [`VERSION`] re-resolves every file such a walk reads once and
@@ -332,6 +343,9 @@ pub(crate) struct ClassHeadRefresh {
 pub(crate) struct ClassHeadSpread {
     pub(crate) names: BTreeSet<String>,
     pub(crate) sites: Vec<FileReferenceSite>,
+    /// The Python receivers whose walk reads a moved head: the calls through
+    /// their module-level instances re-resolve too.
+    pub(crate) python_receivers: BTreeSet<String>,
 }
 
 impl ClassHeadRefresh {
@@ -699,6 +713,7 @@ pub(crate) fn class_head_refresh(
     reindexed: &std::collections::HashSet<String>,
     removed: &BTreeSet<String>,
     bootstrap: bool,
+    stored_refs: bool,
     resolver: &ReferenceResolver,
 ) -> Result<ClassHeadRefresh> {
     let mut refresh = ClassHeadRefresh::default();
@@ -728,17 +743,105 @@ pub(crate) fn class_head_refresh(
     for (path, change) in &changes.changes {
         refresh.rows.insert(path.clone(), change.new_row.clone());
     }
+    // The Python classes the changed files declare, before or after: a call
+    // through an instance of one reads its body.
+    let mut instance_classes: BTreeSet<String> = changes
+        .changes
+        .values()
+        .flat_map(|change| change.old_row.iter().chain(&change.new_row))
+        .flat_map(|row| &row.entries)
+        .filter(|entry| entry.language == Language::Python)
+        .map(|entry| entry.name.clone())
+        .collect();
     let mut seeds = seeds(changes);
     let moved = moved_supertypes(store, changes, &seeds, resolver)?;
     seeds.extend(moved.keys().cloned());
     refresh.seeded.clone_from(&seeds);
-    if seeds.is_empty() {
-        return Ok(refresh);
+    if !seeds.is_empty() {
+        let ClassHeadSpread {
+            names,
+            sites,
+            python_receivers,
+        } = spread(store, changes, &seeds, &moved, &unchanged)?;
+        refresh.names = names;
+        refresh.sites = sites;
+        instance_classes.extend(python_receivers);
     }
-    let ClassHeadSpread { names, sites } = spread(store, changes, &seeds, &moved, &unchanged)?;
-    refresh.names = names;
-    refresh.sites = sites;
+    refresh.sites.extend(python_instance_call_sites(
+        store,
+        &instance_classes,
+        &unchanged,
+        stored_refs,
+    )?);
     Ok(refresh)
+}
+
+/// The calls through a Python module-level instance of one of `classes`
+/// (`_svc.delete(obj)` after `_svc = SceneService()`, upstream #2608) in
+/// each instance's own module, for the modules `unchanged` holds: what a
+/// sync re-resolves at their sites when such a class's head or body may
+/// read otherwise. The instances are the variables whose stored value calls
+/// one of `classes` first ([`Store::python_constructed_globals`]).
+fn python_instance_call_sites(
+    store: &Store,
+    classes: &BTreeSet<String>,
+    unchanged: &dyn Fn(&str) -> bool,
+    stored_refs: bool,
+) -> Result<Vec<FileReferenceSite>> {
+    let mut out = Vec::new();
+    for (file, globals) in store.python_constructed_globals(classes)? {
+        if unchanged(&file) {
+            out.extend(python_global_call_sites(
+                store,
+                &file,
+                &globals,
+                stored_refs,
+            )?);
+        }
+    }
+    Ok(out)
+}
+
+/// The Python calls of `file` written through one of its module globals
+/// `globals` (`_svc.delete`), resolved or not, each at its site, however many
+/// there are; `file` whole while its stored references do not stand in for
+/// its extraction (`stored_refs` false).
+pub(crate) fn python_global_call_sites(
+    store: &Store,
+    file: &str,
+    globals: &BTreeSet<String>,
+    stored_refs: bool,
+) -> Result<Vec<FileReferenceSite>> {
+    if globals.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !stored_refs {
+        return Ok(vec![FileReferenceSite {
+            file_path: file.to_string(),
+            site: None,
+        }]);
+    }
+    let mut out = Vec::new();
+    for reference in store.stored_refs_of_file(file)? {
+        if reference.language != Language::Python || reference.reference_kind != EdgeKind::Calls {
+            continue;
+        }
+        let through = reference
+            .reference_name
+            .split_once('.')
+            .is_some_and(|(receiver, _)| globals.contains(receiver));
+        if through {
+            out.push(FileReferenceSite {
+                file_path: file.to_string(),
+                site: Some(ReferenceSite {
+                    from_node_id: reference.from_node_id,
+                    line: reference.line,
+                    col: reference.col,
+                }),
+            });
+        }
+    }
+    Ok(out)
 }
 
 /// What the `seeds` call for (`moved`: the types a moved type's edges led
@@ -850,6 +953,11 @@ fn spread(
             refresh.sites.push(call.site);
         }
     }
+    refresh.python_receivers = receivers
+        .iter()
+        .filter(|(language, _)| *language == Language::Python.as_str())
+        .map(|(_, name)| name.clone())
+        .collect();
     // A call written through a receiver waits for its method's name, which
     // the shared tail lookup caps at 500 per tail; the ones whose walk reads
     // a seed's head are retried at their sites, however many there are.

@@ -984,6 +984,36 @@ impl Store {
         )
     }
 
+    /// The Python variables whose stored value starts with a call of one of
+    /// `callees` by its last name (`= SceneService(…)`, `= models.Store()`),
+    /// each file's names sorted: the module-level instances of a class whose
+    /// calls a sync re-resolves when the class changes (upstream #2608). One
+    /// read of the variables through `idx_nodes_kind`; a value is read only
+    /// up to the call's `(`.
+    pub fn python_constructed_globals(
+        &self,
+        callees: &BTreeSet<String>,
+    ) -> rusqlite::Result<BTreeMap<String, BTreeSet<String>>> {
+        let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        if callees.is_empty() {
+            return Ok(out);
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT file_path, name, signature FROM nodes \
+             WHERE kind = 'variable' AND language = 'python' AND signature LIKE '= %(%'",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let signature = text_column(row, 2)?;
+            if constructed_callee(signature).is_some_and(|callee| callees.contains(callee)) {
+                out.entry(text_column(row, 0)?.to_string())
+                    .or_default()
+                    .insert(text_column(row, 1)?.to_string());
+            }
+        }
+        Ok(out)
+    }
+
     /// Whether a function or method has the qualified name `qualified`
     /// (W5-08): the qualified-name index's rows, none of them read.
     pub fn has_callable_named(&self, qualified: &str) -> rusqlite::Result<bool> {
@@ -4874,6 +4904,24 @@ pub fn route_module_stem(module_path: &str) -> Option<&str> {
     (!stem.chars().all(|c| c == '.')).then_some(stem)
 }
 
+/// The last name of the callee a stored value signature `= a.b.Cls(…)` calls
+/// first, `Cls`, parentheses around the value skipped (`= (Cls())`); `None`
+/// when the value does not start with a dotted name and `(`.
+fn constructed_callee(signature: &str) -> Option<&str> {
+    let value = signature
+        .strip_prefix("= ")?
+        .trim_start_matches(|c: char| c == '(' || c.is_whitespace());
+    let end = value
+        .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+        .unwrap_or(value.len());
+    let (callee, rest) = value.split_at(end);
+    if !rest.trim_start().starts_with('(') {
+        return None;
+    }
+    let last = callee.rsplit('.').next()?;
+    (!last.is_empty() && !last.starts_with(|c: char| c.is_ascii_digit())).then_some(last)
+}
+
 /// A text column of `row`, borrowed rather than copied.
 fn text_column<'row>(row: &'row Row<'_>, index: usize) -> rusqlite::Result<&'row str> {
     let value = row.get_ref(index)?;
@@ -5885,6 +5933,64 @@ mod tests {
         rec.generated = true;
         store.upsert_file(&rec).unwrap();
         assert!(store.file_by_path("payroll.go").unwrap().unwrap().generated);
+    }
+
+    /// The Python variables a constructed-global lookup returns: those whose
+    /// stored value starts with a call of a named class by its last name,
+    /// parentheses around it skipped; never another language's, another kind
+    /// of node, a factory of another name or a value that calls nothing.
+    #[test]
+    fn python_constructed_globals_read_the_callee_of_a_stored_value() {
+        let mut store = store("python-constructed-globals");
+        let mut nodes = Vec::new();
+        for (id, name, file, signature) in [
+            ("variable:a", "_svc", "svc.py", "= SceneService()"),
+            (
+                "variable:b",
+                "conn",
+                "db.py",
+                "= models.SceneService(url, pool=4)",
+            ),
+            ("variable:c", "wrapped", "svc.py", "= (SceneService())"),
+            ("variable:d", "made", "svc.py", "= make_service()"),
+            ("variable:e", "plain", "svc.py", "= SceneService"),
+            ("variable:f", "other", "other.py", "= Other()"),
+            ("variable:g", "spaced", "svc.py", "= SceneService (1)"),
+        ] {
+            let mut row = node(id, name, file);
+            row.kind = NodeKind::Variable;
+            row.language = Language::Python;
+            row.signature = Some(signature.to_string());
+            nodes.push(row);
+        }
+        let mut function = node("function:h", "factory", "svc.py");
+        function.language = Language::Python;
+        function.signature = Some("= SceneService()".to_string());
+        nodes.push(function);
+        let mut rust = node("variable:i", "rusty", "lib.rs");
+        rust.kind = NodeKind::Variable;
+        rust.signature = Some("= SceneService()".to_string());
+        nodes.push(rust);
+        store.upsert_nodes(&nodes).unwrap();
+        let callees = BTreeSet::from(["SceneService".to_string()]);
+        let found = store.python_constructed_globals(&callees).unwrap();
+        let expected: BTreeMap<String, BTreeSet<String>> = BTreeMap::from([
+            ("db.py".to_string(), BTreeSet::from(["conn".to_string()])),
+            (
+                "svc.py".to_string(),
+                ["_svc", "spaced", "wrapped"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+            ),
+        ]);
+        assert_eq!(found, expected);
+        assert!(
+            store
+                .python_constructed_globals(&BTreeSet::new())
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
