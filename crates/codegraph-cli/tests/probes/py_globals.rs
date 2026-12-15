@@ -428,6 +428,44 @@ fn pr2608_python_global_call_takes_the_base_its_class_file_imports() {
     );
 }
 
+/// A supertype on the way that sets the member as an attribute (`m = None`
+/// on `Mid`, between the instance's class and `Base`) leaves the call
+/// through the instance untyped: no edge to `Base::m` above it.
+#[test]
+fn pr2608_python_global_call_stops_at_an_attribute_a_supertype_sets() {
+    let code = "class Base:\n    def m(self):\n        return 1\n\n\nclass Mid(Base):\n    m = None\n\n\nclass A(Mid):\n    pass\n\n\n_svc = A()\n\n\ndef use():\n    _svc.m()\n";
+    let out = calls(
+        &[
+            ("svc.py", code),
+            ("other.py", "class Z:\n    def m(self):\n        return 2\n"),
+        ],
+        "use",
+    );
+    assert!(!out.contains(&"Base::m@svc.py".to_string()), "{out:?}");
+}
+
+/// A global whose first module-level binding sits in a `__main__` block,
+/// a factory's value there, and which a function declaring it `global`
+/// builds: the bindings outside that block type it, so the call through it
+/// reaches the class's method, however the block's value reads.
+#[test]
+fn pr2608_python_global_call_reads_the_bindings_outside_a_main_block() {
+    let code = "class A:\n    def run(self):\n        return 1\n\n\ndef make():\n    return None\n\n\ndef init():\n    global _svc\n    _svc = A()\n\n\ndef use():\n    _svc.run()\n\n\nif __name__ == \"__main__\":\n    _svc = make()\n";
+    assert_eq!(
+        calls(
+            &[
+                ("svc.py", code),
+                (
+                    "other.py",
+                    "class Z:\n    def run(self):\n        return 2\n"
+                ),
+            ],
+            "use"
+        ),
+        ["A::run@svc.py"]
+    );
+}
+
 // ----- negatives -----------------------------------------------------------
 
 /// The research probe `b62-py-module-instance`, and the global's class
