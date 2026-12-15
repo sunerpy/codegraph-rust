@@ -112,7 +112,11 @@ pub(crate) struct ModBlock {
     /// longer than [`INLINE_MOD_MAX_PATH`] bytes. One that can't be is a
     /// module whose lookups are [`Lookup::Untold`] (its file's braces read
     /// as untrusted), a walk steps on from it to nothing, and a module row
-    /// records nothing written in it.
+    /// keys no entry by it: neither the module itself nor the `use`s, `mod`
+    /// lines, `pub` modules and items written in it. The row's file-wide
+    /// sets (`mods`, `path_mods`, `items`, `renames`, `held`) still hold
+    /// what is written in it, and its declaration in a module that can be
+    /// told stays.
     pub(crate) told: bool,
 }
 
@@ -3752,8 +3756,9 @@ pub struct ModuleRow {
     /// Whether its braces close, its inline modules nest no deeper and no
     /// longer than its readers go, and every `use` reads to its `;` with
     /// its braces paired, its groups nested no deeper and its paths no
-    /// longer than its readers go. Nothing written in an inline module past
-    /// those limits is recorded.
+    /// longer than its readers go. An inline module past those limits keys
+    /// no entry of the row ([`ModBlock::told`]); the file-wide sets still
+    /// hold what is written in it.
     pub balanced: bool,
 }
 
@@ -3768,8 +3773,9 @@ impl ModuleRow {
         // alternatives) are `name#2`, `name#3`, …: a path from another file
         // reads the first, so what the others hold is keyed apart from it.
         // The blocks are in source order, each after the one it is in. A
-        // block that can't be told ([`ModBlock::told`]) has no path, and
-        // nothing written in it is recorded: neither it nor what it holds.
+        // block that can't be told ([`ModBlock::told`]) has no path, and no
+        // entry is keyed by it: neither it nor what it holds, though the
+        // file-wide sets read the whole text.
         let mut paths: HashMap<usize, String> = HashMap::new();
         let mut seen: HashMap<(Option<usize>, &str), usize> = HashMap::new();
         for block in layout.blocks.iter().filter(|block| block.told) {
@@ -5182,9 +5188,9 @@ fn reuse() {}
     }
 
     /// Inline modules 64 deep are told. At 65 the 65th can't be: its file's
-    /// braces read as untrusted, and the row records nothing written in it
-    /// (its `use`, its `mod` line), though it records the 64 around it and
-    /// the 65th's declaration in the 64th, and the file's `mod` lines by
+    /// braces read as untrusted, and the row keys no entry by it (its
+    /// `use`, its `mod` line), though it records the 64 around it and the
+    /// 65th's declaration in the 64th, and the file's `mod` lines by
     /// name.
     #[test]
     fn inline_modules_are_told_to_64_deep() {
