@@ -2191,6 +2191,10 @@ type VisibleKey = (String, String, i64, usize);
 /// the module.
 type StepKey = (RustModule, String, usize, View);
 
+/// What a glob brings in under a name ([`Modules::glob_brings`]): `None`
+/// for nothing.
+type GlobBrought = Option<Lookup<Vec<Arc<Node>>>>;
+
 /// A lookup [`Modules::module_items`] takes into a module's globs, with no
 /// other lookup open: the module, the name, whether the reader is inside the
 /// module, the glob's module from outside it and whether the lookup goes
@@ -3060,8 +3064,7 @@ impl Modules<'_> {
         // Globs of one path written in one module walk alike: each such
         // path is walked once, and every glob of it brings in what the
         // first does.
-        let mut walked_once: HashMap<(&[String], RustModule), Option<Lookup<Vec<Arc<Node>>>>> =
-            HashMap::new();
+        let mut walked_once: HashMap<(&[String], RustModule), GlobBrought> = HashMap::new();
         for glob in globs {
             let from = from_of(glob);
             let key = (glob.segs.as_slice(), from);
@@ -3101,7 +3104,7 @@ impl Modules<'_> {
         name: &str,
         seen: &mut OpenLookups,
         through: bool,
-    ) -> Option<Lookup<Vec<Arc<Node>>>> {
+    ) -> GlobBrought {
         #[cfg(test)]
         tests::GLOB_WALKS.with(|walks| walks.set(walks.get() + 1));
         let walked = self
