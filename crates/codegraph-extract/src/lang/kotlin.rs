@@ -1586,9 +1586,11 @@ fun String.decorate(prefix: String): String = prefix + this
                 "no {qualified_name} in {got:#?}"
             );
         }
-        // Text that is not an enum's entries keeps its bytes: a member before
-        // the enum's `;`, a brace where an entry's name should be.
+        // Text that is not an enum's entries keeps its bytes: an `init` block
+        // after the enum's `;`, a member before it, a brace where an entry's
+        // name should be.
         for src in [
+            "enum class E {\n    A, B;\n    init { g() }\n}\n",
             "enum class E { A, B\n    fun f() { g() }\n}\n",
             "enum class E {\n    A, { g() }\n}\n",
         ] {
