@@ -419,3 +419,67 @@ fn pr2608_python_global_call_is_shadowed_by_a_local_binding() {
         );
     }
 }
+
+// ----- budgets ---------------------------------------------------------------
+
+/// A module holding `globals` module-level instances of `A`, `g0` to
+/// `g<globals - 1>`, and a function calling through the first.
+fn many_instances(globals: usize) -> String {
+    let mut code = String::from("class A:\n    def run(self):\n        return 1\n\n\n");
+    for index in 0..globals {
+        code.push_str(&format!("g{index} = A()\n"));
+    }
+    code.push_str("\n\ndef use():\n    g0.run()\n");
+    code
+}
+
+/// Each module-level instance is read across its whole module once a pass,
+/// so a module of 64 constructed globals types calls through them and one
+/// of 65 types none: its calls are left to the strategies after this one, as
+/// before.
+#[test]
+fn pr2608_python_global_calls_stop_past_64_constructed_globals_in_a_module() {
+    assert_eq!(
+        calls(&[("svc.py", &many_instances(64))], "use"),
+        ["A::run@svc.py"]
+    );
+    assert_eq!(
+        calls(&[("svc.py", &many_instances(65))], "use"),
+        Vec::<String>::new()
+    );
+}
+
+/// A test file that installs a double into the global binds only its own
+/// references (upstream #2291 a), so the module's own call through the
+/// global still reaches its class's method; a production module writing
+/// another class into it leaves the call to the strategies after this one.
+#[test]
+fn pr2608_python_global_call_reads_production_writes_only() {
+    let svc = "class A:\n    def run(self):\n        return 1\n\n\nsvc = A()\n\n\ndef use():\n    svc.run()\n";
+    assert_eq!(
+        calls(
+            &[
+                ("svc.py", svc),
+                (
+                    "tests/test_svc.py",
+                    "import svc\n\n\nclass Fake:\n    def run(self):\n        return 0\n\n\ndef test_use():\n    svc.svc = Fake()\n    svc.use()\n",
+                ),
+            ],
+            "use"
+        ),
+        ["A::run@svc.py"]
+    );
+    assert_eq!(
+        calls(
+            &[
+                ("svc.py", svc),
+                (
+                    "reset.py",
+                    "import svc\n\n\nclass Other:\n    def run(self):\n        return 0\n\n\ndef reset():\n    svc.svc = Other()\n",
+                ),
+            ],
+            "use"
+        ),
+        Vec::<String>::new()
+    );
+}
