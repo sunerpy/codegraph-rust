@@ -1246,6 +1246,8 @@ impl Rows {
         let count = self.load_globs();
         let mut out = Vec::new();
         for at in 0..count {
+            #[cfg(test)]
+            tests::LANE_SCANS.with(|scans| scans.set(scans.get() + 1));
             let (globber, segs, _) = self.globs.as_ref().expect("the globs are read")[at].clone();
             if !out.contains(&globber) && self.may_name(&globber, &segs, module, project_root) {
                 out.push(globber);
@@ -1274,6 +1276,8 @@ impl Rows {
             let mut next = Vec::new();
             for (seen, public) in &at {
                 for index in 0..count {
+                    #[cfg(test)]
+                    tests::LANE_SCANS.with(|scans| scans.set(scans.get() + 1));
                     let (globber, segs, is_pub) =
                         self.globs.as_ref().expect("the globs are read")[index].clone();
                     if globber == *module
@@ -2189,6 +2193,8 @@ impl Rows {
         }
         let mut targets: Vec<Target> = Vec::new();
         for name in self.module_names(last) {
+            #[cfg(test)]
+            tests::LANE_SCANS.with(|scans| scans.set(scans.get() + self.files.len()));
             for file in &self.files {
                 let target = Target::file(file.clone());
                 if named_module(file) == Some(name.as_str()) && !targets.contains(&target) {
@@ -3212,6 +3218,9 @@ pub(crate) mod tests {
         /// Whether a lane on this thread sent every Rust file whole for
         /// walks past their limit.
         pub(crate) static WENT_WHOLE: Cell<bool> = const { Cell::new(false) };
+        /// The globs and files the lane's scans of the project's globs and
+        /// files on this thread have gone through.
+        pub(crate) static LANE_SCANS: Cell<usize> = const { Cell::new(0) };
     }
 
     /// The row entries the lane reads in a sync of `src/user.rs` from a
@@ -3337,6 +3346,50 @@ pub(crate) mod tests {
             "{:?}",
             index_state(&fresh)
         );
+    }
+
+    /// A sync into a chain of 2,000 inline modules each globbing the next
+    /// (`pub mod m0 {pub use super::m1::*;} …`, 80 KB) or into 2,000 globs
+    /// of distinct modules (`pub mod m {use a::{b0::*, …};}`), with the
+    /// walks' limit at 64 row entries per entry of the file's rows: the
+    /// walks stop near the limit, scans of the project's globs and files
+    /// counted, and the sync sends every Rust file whole. Each glob's seed
+    /// scanned every glob of the project once per module that sees it, so
+    /// the scans grew with the square of the globs past any limit on the
+    /// rows read.
+    #[test]
+    fn a_sync_into_many_globs_stops_its_scans_at_the_walks_limit() {
+        let mut past = Vec::new();
+        for (label, text) in [
+            (
+                "chain",
+                (0..2_000)
+                    .map(|i| format!("pub mod m{i} {{pub use super::m{}::*;}}\n", i + 1))
+                    .collect::<String>(),
+            ),
+            (
+                "distinct",
+                format!(
+                    "pub mod m {{use a::{{{}}};}}\n",
+                    (0..2_000).map(|i| format!("b{i}::*, ")).collect::<String>()
+                ),
+            ),
+        ] {
+            let limit = 64 * 2_000;
+            LANE_READ_LIMIT.with(|cell| cell.set(Some(limit)));
+            WENT_WHOLE.with(|whole| whole.set(false));
+            LANE_SCANS.with(|scans| scans.set(0));
+            let reads = lane_reads_of_a_sync_into(label, &text);
+            LANE_READ_LIMIT.with(|cell| cell.set(None));
+            let scans = LANE_SCANS.with(Cell::get);
+            if reads + scans > 2 * limit || !WENT_WHOLE.with(Cell::get) {
+                past.push(format!(
+                    "{label}: {reads} row entries read and {scans} globs and files scanned past a limit of {limit}, whole {}",
+                    WENT_WHOLE.with(Cell::get)
+                ));
+            }
+        }
+        assert!(past.is_empty(), "{}", past.join("\n"));
     }
 
     /// A sync into a module of 200 globs of itself (`pub mod a {use a::{*,
