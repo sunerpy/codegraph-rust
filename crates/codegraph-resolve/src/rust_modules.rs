@@ -2245,6 +2245,9 @@ pub struct RustTables {
     /// The `use`s visible in a file's module under a name no `use` written
     /// in a block binds, by the file, the name and the module.
     visible_uses: Mutex<HashMap<VisibleUseKey, Option<Arc<VisibleUse>>>>,
+    /// The first segments of the project's `use` paths that bind a name in
+    /// a file ([`bound_from`]), by the file and the name.
+    bound_roots: Mutex<HashMap<(String, String), BTreeSet<String>>>,
 }
 
 impl RustTables {
@@ -3572,10 +3575,15 @@ pub(crate) fn bound_from(
     context: &dyn ResolutionContext,
 ) -> BTreeSet<String> {
     let modules = modules(context);
+    let key = (file.to_string(), name.to_string());
+    let known = lock(&modules.tables.bound_roots).get(&key).cloned();
+    if let Some(known) = known {
+        return known;
+    }
     let Some(layout) = modules.layout(file) else {
         return BTreeSet::new();
     };
-    layout
+    let roots: BTreeSet<String> = layout
         .named(name)
         .inspect(|_| {
             #[cfg(test)]
@@ -3584,7 +3592,9 @@ pub(crate) fn bound_from(
         .filter_map(|path| path.segs.first())
         .filter(|root| !modules.outside.dependencies.contains(root.as_str()))
         .cloned()
-        .collect()
+        .collect();
+    lock(&modules.tables.bound_roots).insert(key, roots.clone());
+    roots
 }
 
 /// Whether a `use` path from one of `roots` can name `candidate`, by its
