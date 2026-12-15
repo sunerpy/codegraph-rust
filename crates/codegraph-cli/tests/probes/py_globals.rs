@@ -466,6 +466,30 @@ fn pr2608_python_global_call_reads_the_bindings_outside_a_main_block() {
     );
 }
 
+/// The nearest supertype declaring the member answers for those above it
+/// (`Mid::m` over `Base::m`); two bases declaring different ones leave the
+/// call untyped, as which one Python's method order takes is not read.
+#[test]
+fn pr2608_python_global_call_takes_the_nearest_override_and_no_rival_base() {
+    let files = [
+        (
+            "svc.py",
+            "class Base:\n    def m(self):\n        return 1\n\n\nclass Mid(Base):\n    def m(self):\n        return 2\n\n\nclass A(Mid):\n    pass\n\n\nclass Left:\n    def n(self):\n        return 3\n\n\nclass Right:\n    def n(self):\n        return 4\n\n\nclass B(Left, Right):\n    pass\n\n\n_a = A()\n_b = B()\n\n\ndef use():\n    _a.m()\n\n\ndef pick():\n    _b.n()\n",
+        ),
+        (
+            "other.py",
+            "class Z:\n    def m(self):\n        return 5\n\n    def n(self):\n        return 6\n",
+        ),
+    ];
+    assert_eq!(calls(&files, "use"), ["Mid::m@svc.py"]);
+    let out = calls(&files, "pick");
+    assert!(
+        !out.contains(&"Left::n@svc.py".to_string())
+            && !out.contains(&"Right::n@svc.py".to_string()),
+        "{out:?}"
+    );
+}
+
 // ----- negatives -----------------------------------------------------------
 
 /// The research probe `b62-py-module-instance`, and the global's class
