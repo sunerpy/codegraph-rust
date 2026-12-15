@@ -166,6 +166,10 @@ pub struct SourceFacts {
     awaited_index: OnceLock<Arc<AwaitedIndex>>,
     rust_use_scopes: OnceLock<crate::rust_lexical::RustUseScopes>,
     rust_layout: OnceLock<Arc<crate::rust_modules::RustLayout>>,
+    /// Each name the file's `use` lines bind, as the out-of-repo gate reads
+    /// them ([`crate::import_resolver::extract_rust_use_bindings`]) → the
+    /// distinct paths that bind it, in the order they come.
+    rust_use_paths: OnceLock<HashMap<String, Vec<String>>>,
     rust_scopes: OnceLock<Arc<crate::rust_bindings::RustScopes>>,
     /// What the file's `use` items bring in, read against the crates of the
     /// pass that first asked.
@@ -230,6 +234,7 @@ impl SourceFacts {
             awaited_index: OnceLock::new(),
             rust_use_scopes: OnceLock::new(),
             rust_layout: OnceLock::new(),
+            rust_use_paths: OnceLock::new(),
             rust_scopes: OnceLock::new(),
             rust_uses: OnceLock::new(),
             python_from_imports: OnceLock::new(),
@@ -326,6 +331,25 @@ impl SourceFacts {
             self.rust_layout
                 .get_or_init(|| Arc::new(crate::rust_modules::RustLayout::read(&self.source))),
         )
+    }
+
+    /// The distinct paths the file's `use` lines bind `name` to, as the
+    /// out-of-repo gate reads them, read once for the whole file.
+    pub(crate) fn rust_use_paths(&self, name: &str) -> &[String] {
+        self.rust_use_paths
+            .get_or_init(|| {
+                let mut paths: HashMap<String, Vec<String>> = HashMap::new();
+                let mut seen: HashSet<(String, String)> = HashSet::new();
+                for (local, path) in crate::import_resolver::extract_rust_use_bindings(&self.source)
+                {
+                    if seen.insert((local.clone(), path.clone())) {
+                        paths.entry(local).or_default().push(path);
+                    }
+                }
+                paths
+            })
+            .get(name)
+            .map_or(&[], Vec::as_slice)
     }
 
     /// The Rust file's local bindings, read once (upstream `rust-scopes.ts`).

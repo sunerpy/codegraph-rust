@@ -329,6 +329,10 @@ pub(crate) struct RustLayout {
     /// Whether two of the project's globs walk one path: only then does a
     /// lookup through the globs note the paths it meets.
     pub(crate) globs_repeat: bool,
+    /// The names a `use` written in a block (a function's body, a block in
+    /// one) binds: what is visible of any other name follows from the
+    /// module a reference is in.
+    pub(crate) scoped_names: HashSet<String>,
     /// The bounds [`RustLayout::row_weight`] gives its module row: by each
     /// module's bytes, and by its distinct words (which the layout reads
     /// only where the first passes the budget).
@@ -1028,6 +1032,12 @@ impl RustLayout {
                 (None, false) => layout.globs.push(index),
             }
         }
+        layout.scoped_names = layout
+            .uses
+            .iter()
+            .filter(|path| path.scope.is_some())
+            .filter_map(|path| path.local.clone())
+            .collect();
         let mut paths = HashSet::new();
         layout.globs_repeat = !layout
             .globs
@@ -1237,6 +1247,7 @@ impl RustLayout {
         self.std_named = Vec::new();
         self.globs = Vec::new();
         self.globs_repeat = false;
+        self.scoped_names = HashSet::new();
     }
 
     /// How far an item whose text starts at `at` reaches, by its `pub`:
@@ -2200,6 +2211,10 @@ type VisibleKey = (String, String, i64, usize);
 /// the module.
 type StepKey = (RustModule, String, usize, View);
 
+/// A file, a name and a module of the file (`None` for its top level):
+/// what [`Modules::visible_use`] keeps an answer by.
+type VisibleUseKey = (String, String, Option<usize>);
+
 /// What a glob brings in under a name ([`Modules::glob_brings`]): `None`
 /// for nothing.
 type GlobBrought = Option<Lookup<Vec<Arc<Node>>>>;
@@ -2227,6 +2242,9 @@ pub struct RustTables {
     /// What a module's globs bring in under a name, for the lookups taken
     /// with no other lookup open, as for `steps`.
     lookups: Mutex<HashMap<LookupKey, Lookup<Vec<Arc<Node>>>>>,
+    /// The `use`s visible in a file's module under a name no `use` written
+    /// in a block binds, by the file, the name and the module.
+    visible_uses: Mutex<HashMap<VisibleUseKey, Option<Arc<VisibleUse>>>>,
 }
 
 impl RustTables {
@@ -3340,12 +3358,36 @@ impl Modules<'_> {
     /// them: those of the innermost block around it, else those of the
     /// module it is written in. `None` when none binds it there, or the
     /// file's braces don't close.
-    fn visible_use(&self, name: &str, file: &str, offset: usize) -> Option<VisibleUse> {
+    fn visible_use(&self, name: &str, file: &str, offset: usize) -> Option<Arc<VisibleUse>> {
         let layout = self.layout(file)?;
         if !layout.followable() {
             return None;
         }
         let module = layout.block_at(offset);
+        // Where no `use` written in a block binds the name, what is visible
+        // follows from the module alone: read once for it.
+        let key: Option<VisibleUseKey> = (!layout.scoped_names.contains(name))
+            .then(|| (file.to_string(), name.to_string(), module));
+        if let Some(key) = &key {
+            let known = lock(&self.tables.visible_uses).get(key).cloned();
+            if let Some(known) = known {
+                return known;
+            }
+        }
+        let best = Self::visible_in(&layout, name, offset, module).map(Arc::new);
+        if let Some(key) = key {
+            lock(&self.tables.visible_uses).insert(key, best.clone());
+        }
+        best
+    }
+
+    /// [`Self::visible_use`], read through the bindings of `name`.
+    fn visible_in(
+        layout: &RustLayout,
+        name: &str,
+        offset: usize,
+        module: Option<usize>,
+    ) -> Option<VisibleUse> {
         let mut best: Option<VisibleUse> = None;
         let candidates = layout
             .named(name)
@@ -3829,7 +3871,7 @@ pub(crate) fn match_use_bound_name(
     let local = if reference.reference_kind == EdgeKind::References {
         None
     } else {
-        shadowing_local(name, reference, offset, visible.as_ref(), context)
+        shadowing_local(name, reference, offset, visible.as_deref(), context)
     };
     let target: Option<Arc<Node>> = if let Some(local) = local {
         // A `let` that holds a function by its path is that function.

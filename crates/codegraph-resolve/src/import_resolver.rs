@@ -1525,6 +1525,14 @@ pub fn is_bound_to_out_of_repo_module(
     }
 
     if reference.language == Language::Rust {
+        // The file's bindings, read once for it: each distinct path that
+        // binds the head, as a read of its `use` lines per reference finds.
+        if let Some(facts) = context.source_facts(&reference.file_path) {
+            return facts
+                .rust_use_paths(head)
+                .iter()
+                .any(|path| rust_use_path_is_out_of_repo(path, reference, context));
+        }
         let Some(content) = context.read_file(&reference.file_path) else {
             return false;
         };
