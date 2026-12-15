@@ -340,9 +340,10 @@ fn has_descendant_kind(node: Node<'_>, kind: &str) -> bool {
 ///   that would otherwise read as a template once the prefix is gone, loses
 ///   the `$` before its `{` ([`LayoutReader`]);
 /// - a type body opened and closed on one line, `class Ledger { fun post()
-///   {} }`, ends its last member with `;`: the grammar wants a separator
-///   after a body's last member, and without one two such bodies in a row
-///   lose both types ([`LayoutReader`]);
+///   {} }` or an enum entry's `PLUS { override fun apply(a: Int) = a }`,
+///   ends its last member with `;`: the grammar wants a separator after a
+///   body's last member, and without one two such bodies in a row lose both
+///   types, or the enum and everything after it ([`LayoutReader`]);
 /// - an explicit backing field (Kotlin 2.x) under a property, `field =
 ///   MutableStateFlow(…)` or `field: T = …`, loses `field` and its type, so
 ///   `= …` is the property's initializer, which kotlin-ng reads
@@ -486,8 +487,8 @@ struct Fill {
 /// What a `{` opens.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Opens {
-    /// A class, interface, object, enum class, companion object or object
-    /// expression body.
+    /// A class, interface, object, enum class, enum entry, companion object
+    /// or object expression body.
     TypeBody,
     /// A string template, `${…}`.
     Template,
@@ -520,6 +521,10 @@ struct Brace {
     parens: usize,
     /// Its last code token, and the line breaks read before that token.
     last: Option<(Token, usize)>,
+    /// An enum class's body before its first `;` at its own level, where its
+    /// entries are: a `{` there after an entry's name or its arguments' `)`
+    /// opens the entry's own body.
+    entries: bool,
 }
 
 impl Brace {
@@ -529,8 +534,18 @@ impl Brace {
             breaks,
             parens: 0,
             last: None,
+            entries: false,
         }
     }
+}
+
+/// A type declaration waiting for its body.
+#[derive(Clone, Copy)]
+struct Head {
+    /// The frame and the parenthesis depth its keyword was read at.
+    depth: (usize, usize),
+    /// An `enum class`, whose body starts with its entries.
+    enum_class: bool,
 }
 
 /// What [`LayoutReader`] is reading at a byte.
@@ -588,7 +603,10 @@ const HEAD_GOES_ON_WITH: &[&[u8]] = &[
 /// `interface` or `object` keyword (not `::class`) of the same brace and
 /// parenthesis depth has no body yet opens a type body; a `;`, an `=`, a
 /// declaration keyword (`fun`, `val`, `var`, `typealias`, `init`, `import`,
-/// `package`) or a line that starts a new statement ends the wait.
+/// `package`) or a line that starts a new statement ends the wait. In an
+/// enum class's body, before its first `;`, a `{` after an entry's name or
+/// arguments opens the entry's own body, a type body too; a declaration
+/// keyword there (no entry is named by one) ends the entries.
 ///
 /// One pass: every byte is read once (a backing field's type twice), the
 /// frames and the heads waiting for a body are at most as many as the text
@@ -618,9 +636,8 @@ struct LayoutReader<'a> {
     /// The file's top level, then the braces and strings open at `at`,
     /// innermost last.
     frames: Vec<Frame>,
-    /// The type declarations waiting for their body: the frame and the
-    /// parenthesis depth their keyword was read at, innermost last.
-    heads: Vec<(usize, usize)>,
+    /// The type declarations waiting for their body, innermost last.
+    heads: Vec<Head>,
     fills: Vec<Fill>,
 }
 
@@ -667,10 +684,15 @@ impl<'a> LayoutReader<'a> {
         Some((frame, self.code()?.parens))
     }
 
+    /// Whether the innermost head waiting for a body waits at `depth`.
+    fn waiting(&self, depth: (usize, usize)) -> bool {
+        self.heads.last().is_some_and(|head| head.depth == depth)
+    }
+
     /// A head waiting at the current depth waits no more.
     fn end_head(&mut self) -> Option<()> {
         let depth = self.depth()?;
-        if self.heads.last() == Some(&depth) {
+        if self.waiting(depth) {
             self.heads.pop();
         }
         Some(())
@@ -685,7 +707,7 @@ impl<'a> LayoutReader<'a> {
         let bytes = self.bytes;
         let depth = self.depth()?;
         let breaks = self.breaks;
-        if self.heads.last() == Some(&depth)
+        if self.waiting(depth)
             && let Some((token, last_breaks)) = self.code()?.last
             && breaks > last_breaks
             && match token {
@@ -768,7 +790,10 @@ impl<'a> LayoutReader<'a> {
                 let brace = self.code()?;
                 brace.parens = brace.parens.saturating_sub(1);
                 let (frame, parens) = self.depth()?;
-                while matches!(self.heads.last(), Some(&(at, depth)) if at == frame && depth > parens)
+                while self
+                    .heads
+                    .last()
+                    .is_some_and(|head| head.depth.0 == frame && head.depth.1 > parens)
                 {
                     self.heads.pop();
                 }
@@ -777,6 +802,10 @@ impl<'a> LayoutReader<'a> {
             }
             b';' => {
                 self.end_head()?;
+                let brace = self.code()?;
+                if brace.parens == 0 {
+                    brace.entries = false;
+                }
                 self.token(Token::Semicolon);
                 self.at += 1;
             }
@@ -814,10 +843,20 @@ impl<'a> LayoutReader<'a> {
         let breaks = self.breaks;
         let last = self.code()?.last;
         self.line_start_ends_head(Some(word))?;
+        if depth.1 == 0
+            && matches!(
+                word,
+                b"class" | b"fun" | b"interface" | b"object" | b"typealias" | b"val" | b"var"
+            )
+        {
+            self.code()?.entries = false;
+        }
         match word {
             b"class" | b"interface" | b"object" if !bytes[..start].ends_with(b"::") => {
-                if self.heads.last() != Some(&depth) {
-                    self.heads.push(depth);
+                if !self.waiting(depth) {
+                    let enum_class = word == b"class"
+                        && matches!(last, Some((Token::Word { start, end }, _)) if &bytes[start..end] == b"enum");
+                    self.heads.push(Head { depth, enum_class });
                 }
             }
             b"fun" | b"val" | b"var" | b"typealias" | b"init" | b"import" | b"package" => {
@@ -943,16 +982,26 @@ impl<'a> LayoutReader<'a> {
 
     fn open_brace(&mut self) -> Option<()> {
         let depth = self.depth()?;
-        let opens = if self.heads.last() == Some(&depth) {
-            self.heads.pop();
-            Opens::TypeBody
+        let brace = self.code()?;
+        let entry_body = brace.entries
+            && brace.parens == 0
+            && matches!(
+                brace.last,
+                Some((Token::Word { .. } | Token::Punct(b')'), _))
+            );
+        let (opens, entries) = if self.waiting(depth) {
+            let head = self.heads.pop()?;
+            (Opens::TypeBody, head.enum_class)
+        } else if entry_body {
+            (Opens::TypeBody, false)
         } else {
-            Opens::Block
+            (Opens::Block, false)
         };
         self.token(Token::Punct(b'{'));
         self.at += 1;
-        self.frames
-            .push(Frame::Code(Brace::new(opens, self.breaks)));
+        let mut brace = Brace::new(opens, self.breaks);
+        brace.entries = entries;
+        self.frames.push(Frame::Code(brace));
         Some(())
     }
 
@@ -965,7 +1014,7 @@ impl<'a> LayoutReader<'a> {
             return None;
         };
         let frame = self.frames.len();
-        while matches!(self.heads.last(), Some(&(at, _)) if at >= frame) {
+        while self.heads.last().is_some_and(|head| head.depth.0 >= frame) {
             self.heads.pop();
         }
         // A type body opened on this line with a member and a blank before
