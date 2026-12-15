@@ -112,15 +112,15 @@ classifications:
 - `.kt` and `.kts` pass a preparse that rewrites syntax `tree-sitter-kotlin-ng`
   1.1.0 does not read to same-length equivalents, ASCII for ASCII, so offsets,
   lines and UTF-16 columns are kept (`when` guards, multi-dollar strings and the
-  literal `${` in them, explicit backing fields, and type bodies opened and
-  closed on one line, which the grammar wants ended with `;`); revisit it when
-  the grammar learns them; a statement-start call named `open` or `inline`,
-  which the grammar lexes as a modifier, has no such rewrite; a Kotlin text that
-  does not end in a newline (a file, the source a branch-guard label reads, a
-  viewer code-block slice) is parsed with one newline appended, which only the
-  parser reads, because the grammar's 1.1.0 scanner does not return on a
-  trailing `@` or annotation; node positions and text still come from the
-  original;
+  literal `${` in them, explicit backing fields, and type bodies, an enum
+  entry's included, opened and closed on one line, which the grammar wants ended
+  with `;`); revisit it when the grammar learns them; a statement-start call
+  named `open` or `inline`, which the grammar lexes as a modifier, has no such
+  rewrite; a Kotlin text that does not end in a newline (a file, the source a
+  branch-guard label reads, a viewer code-block slice) is parsed with one
+  newline appended, which only the parser reads, because the grammar's 1.1.0
+  scanner does not return on a trailing `@` or annotation; node positions and
+  text still come from the original;
 - a JavaScript or JSX file whose leading comments carry Flow's `@flow` pragma
   (not `@noflow`) is TSX, parsed with the TSX grammar after the TypeScript
   spec's preparse blanks Flow-only syntax in `.js`, `.jsx`, `.mjs` and `.cjs`

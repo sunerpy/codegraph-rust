@@ -2167,19 +2167,26 @@ to match.
   `arkui_component_expression`. The extractor reads the 0.3.0 shapes and keeps
   colby's detached-chain branch, which this grammar does not produce
   (`lang/arkts.rs`, `walker.rs`).
-- **Kotlin on tree-sitter-kotlin-ng 1.1.0 (#3419, `69bbb389`).** colby moved
-  to a newer Kotlin grammar; the port stays on kotlin-ng 1.1.0 and rewrites
-  what it cannot read to same-length text before the parse: a type body opened
-  and closed on one line ends its last member with `;`, an explicit backing
-  field's `field` and the type after it become blanks, so its `= …` is the
-  property's initializer, and a multi-dollar string loses its prefix and the
-  `$` before each `{` of a `${` in it that is text (colby reads the string as
-  written). The backing field's own type is no `references` edge from the
-  property. A class's own `open()` or `inline(…)` called at the start of a
-  statement has no such rewrite: kotlin-ng lexes the name as a modifier, the
-  class around the call is lost, and colby's Door case (`open()` and
-  `inline(1)` reached from `reopen`, `toggle` and `widen`) stays unported
-  until the grammar moves (`lang/kotlin.rs`).
+- **Kotlin on tree-sitter-kotlin-ng 1.1.0 (#3419, `69bbb389`).** colby moved to
+  a newer Kotlin grammar; the port stays on kotlin-ng 1.1.0 and rewrites what it
+  cannot read to same-length text before the parse: a type body opened and
+  closed on one line, an enum entry's included, ends its last member with `;`,
+  an explicit backing field's `field` and the type after it become blanks, so
+  its `= …` is the property's initializer, and a multi-dollar string loses its
+  prefix and the `$` before each `{` of a `${` in it that is text (colby reads
+  the string as written). The backing field's own type is no `references` edge
+  from the property. A class's own `open()` or `inline(…)` called at the start
+  of a statement has no such rewrite: kotlin-ng lexes the name as a modifier,
+  the class around the call is lost, and colby's Door case (`open()` and
+  `inline(1)` reached from `reopen`, `toggle` and `widen`) stays unported until
+  the grammar moves. A class written on one line reads as the same class over
+  several lines does: of two in a row whose head delegates through a constructor
+  call (`class A : B by C() { … }`), the first one's body is its class body, as
+  it is over several lines, so that class has no `calls C` for the delegation;
+  kotlin-ng's reading of the text as written took the body for `C()`'s trailing
+  lambda and gave it one. A `when` guard's condition ends at any line
+  terminator, where colby's pattern goes on past a lone `\r`, U+2028 or U+2029:
+  a guard whose `if` follows one of those keeps its bytes (`lang/kotlin.rs`).
 
 ### Scan scope
 
