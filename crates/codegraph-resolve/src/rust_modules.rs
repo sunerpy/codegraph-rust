@@ -3023,7 +3023,7 @@ impl Modules<'_> {
                     return known;
                 }
             }
-            let globs: Vec<UsePath> = layout.globs().filter(|path| here(path)).cloned().collect();
+            let globs: Vec<&UsePath> = layout.globs().filter(|path| here(path)).collect();
             let found = self.globbed_items(&globs, &|_| m.clone(), name, seen, through);
             if let Some(memo) = memo {
                 lock(&self.tables.lookups).insert(memo, found.clone());
@@ -3043,7 +3043,7 @@ impl Modules<'_> {
     /// the project ([`Stopped::Outside`]) brings in nothing.
     fn globbed_items(
         &self,
-        globs: &[UsePath],
+        globs: &[&UsePath],
         from_of: &dyn Fn(&UsePath) -> RustModule,
         name: &str,
         seen: &mut OpenLookups,
@@ -3351,7 +3351,7 @@ impl Modules<'_> {
             return hit.clone();
         }
         let ids = self.layout(file).map_or(Lookup::Unfollowed, |layout| {
-            let globs: Vec<UsePath> = layout.globs().cloned().collect();
+            let globs: Vec<&UsePath> = layout.globs().collect();
             if !layout.followable() || globs.is_empty() {
                 return Lookup::Unfollowed;
             }
