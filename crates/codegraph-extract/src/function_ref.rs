@@ -1823,7 +1823,13 @@ fun setup() {
 fun register(cb: () -> Unit) {}
 "#;
         let refs = fn_refs("nav.kt", src, Language::Kotlin);
-        assert!(has_fn_ref(&refs, "process"), "names={:?}", names(&refs));
+        // `Helper`'s one-line body is read whole, so the reference keeps its
+        // capitalized receiver, as upstream's function-ref.ts qualifies it.
+        assert!(
+            has_fn_ref(&refs, "Helper::process"),
+            "names={:?}",
+            names(&refs)
+        );
     }
 
     #[test]
@@ -2077,7 +2083,13 @@ fun reg(cb: () -> Unit) {}
 fun w() { reg(Handler::handle) }
 "#;
         let refs = fn_refs("k1.kt", src, Language::Kotlin);
-        assert!(has_fn_ref(&refs, "handle"), "names={:?}", names(&refs));
+        // `Handler`'s one-line body is read whole, so the reference keeps
+        // its receiver, as upstream's function-ref.ts qualifies it.
+        assert!(
+            has_fn_ref(&refs, "Handler::handle"),
+            "names={:?}",
+            names(&refs)
+        );
     }
 
     #[test]

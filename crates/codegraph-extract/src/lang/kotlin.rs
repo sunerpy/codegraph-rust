@@ -326,15 +326,21 @@ fn has_descendant_kind(node: Node<'_>, kind: &str) -> bool {
     false
 }
 
-/// Kotlin syntax newer than tree-sitter-kotlin-ng 1.1.0, rewritten to an
-/// older equivalent of the same length so every offset survives (upstream
-/// #2182 `rewriteNewerKotlinSyntax`); either one otherwise made the file
+/// Kotlin syntax newer than tree-sitter-kotlin-ng 1.1.0, or terser than it
+/// reads, rewritten to an equivalent of the same length so every offset
+/// survives; each one otherwise made the file, or the types around it,
 /// contribute nothing:
 ///
 /// - a `when` guard (Kotlin 2.1), `is H2Dialect if dialect.mode == X ->`,
 ///   becomes a second condition, `is H2Dialect,   dialect.mode == X ->`, so
-///   the guard's references are kept;
-/// - a multi-dollar string (2.1), `$$"?(@.a == $x)"`, loses its prefix.
+///   the guard's references are kept (upstream #2182
+///   `rewriteNewerKotlinSyntax`);
+/// - a multi-dollar string (2.1), `$$"?(@.a == $x)"`, loses its prefix
+///   (upstream #2182);
+/// - a type body opened and closed on one line, `class Ledger { fun post()
+///   {} }`, ends its last member with `;`: the grammar wants a separator
+///   after a body's last member, and without one two such bodies in a row
+///   lose both types ([`LayoutReader`]).
 ///
 /// The grammar parses an open-ended range (`1..<n`) and a nullable
 /// function-type receiver (`Op<Boolean>?.() -> …`) itself, so upstream's
@@ -348,6 +354,12 @@ pub(crate) fn rewrite_newer_kotlin_syntax(source: &str) -> String {
     }
     if source.contains("$$") {
         blank_multi_dollar_prefixes(&mut out);
+    }
+    // The reader's rewrites touch none of the bytes the two above do.
+    if let Some(fills) = LayoutReader::read(source.as_bytes()) {
+        for fill in fills {
+            out[fill.start..fill.end].fill(fill.byte);
+        }
     }
     // Only ASCII bytes were replaced, by ASCII bytes.
     String::from_utf8(out).unwrap_or_else(|_| source.to_string())
@@ -456,6 +468,464 @@ fn blank_multi_dollar_prefixes(bytes: &mut [u8]) {
         }
         at = end;
     }
+}
+
+/// A rewrite [`LayoutReader`] asks for: `start..end` becomes `byte`s.
+struct Fill {
+    start: usize,
+    end: usize,
+    byte: u8,
+}
+
+/// What a `{` opens.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Opens {
+    /// A class, interface, object, enum class, companion object or object
+    /// expression body.
+    TypeBody,
+    /// A string template, `${…}`.
+    Template,
+    /// Anything else: a lambda, a function or accessor body, a `when`.
+    Block,
+}
+
+/// A code token, as far as [`LayoutReader`] tells them apart.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Token {
+    Word {
+        start: usize,
+        end: usize,
+    },
+    Semicolon,
+    Punct(u8),
+    /// A string or character literal, or a backticked name.
+    Literal,
+}
+
+/// A `{` [`LayoutReader`] is inside (or the file's top level).
+struct Brace {
+    opens: Opens,
+    /// The line breaks read before its `{`.
+    breaks: usize,
+    /// The `(` and `[` open in it.
+    parens: usize,
+    /// Its last code token, and the line breaks read before that token.
+    last: Option<(Token, usize)>,
+}
+
+impl Brace {
+    fn new(opens: Opens, breaks: usize) -> Self {
+        Self {
+            opens,
+            breaks,
+            parens: 0,
+            last: None,
+        }
+    }
+}
+
+/// What [`LayoutReader`] is reading at a byte.
+enum Frame {
+    Code(Brace),
+    /// A string, raw (`"""…"""`) or not, and the `$`s that start a template
+    /// in it: 1, or a multi-dollar string's prefix.
+    Text {
+        raw: bool,
+        dollars: usize,
+    },
+}
+
+/// Words after which a type declaration's head goes on over a line break.
+const HEAD_GOES_ON_AFTER: &[&[u8]] = &[
+    b"abstract",
+    b"actual",
+    b"annotation",
+    b"by",
+    b"class",
+    b"companion",
+    b"constructor",
+    b"data",
+    b"enum",
+    b"expect",
+    b"fun",
+    b"inner",
+    b"interface",
+    b"internal",
+    b"object",
+    b"open",
+    b"private",
+    b"protected",
+    b"public",
+    b"sealed",
+    b"value",
+    b"where",
+];
+
+/// Words that go on a type declaration's head at the start of a line.
+const HEAD_GOES_ON_WITH: &[&[u8]] = &[
+    b"by",
+    b"constructor",
+    b"internal",
+    b"private",
+    b"protected",
+    b"public",
+    b"where",
+];
+
+/// Reads a Kotlin text's tokens once, comments, strings, string templates,
+/// characters and backticked names apart from code, to find the type bodies
+/// written on one line: a `{` read where a `class`, `interface` or `object`
+/// keyword (not `::class`) of the same brace and parenthesis depth has no
+/// body yet opens a type body; a `;`, an `=`, a declaration keyword (`fun`,
+/// `val`, `var`, `typealias`, `init`, `import`, `package`) or a line that
+/// starts a new statement ends the wait.
+///
+/// One pass: every byte is read once, the frames and the heads waiting for
+/// a body are at most as many as the text nests, and a one-line body costs
+/// one comparison of line-break counts. A text the reader cannot follow to
+/// its end (a string, character, name or comment left open, a `}` closing
+/// nothing, a brace left open) gets none of its rewrites: what it read past
+/// such a point is not trusted. A misread head can only end a lambda's or
+/// block's last statement with `;`, which the grammar reads as before.
+struct LayoutReader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+    /// The line breaks (`\n` or `\r`) read so far.
+    breaks: usize,
+    /// The file's top level, then the braces and strings open at `at`,
+    /// innermost last.
+    frames: Vec<Frame>,
+    /// The type declarations waiting for their body: the frame and the
+    /// parenthesis depth their keyword was read at, innermost last.
+    heads: Vec<(usize, usize)>,
+    fills: Vec<Fill>,
+}
+
+impl<'a> LayoutReader<'a> {
+    /// The rewrites of `bytes`, `None` when the reader cannot follow it to
+    /// its end.
+    fn read(bytes: &'a [u8]) -> Option<Vec<Fill>> {
+        let mut reader = Self {
+            bytes,
+            at: 0,
+            breaks: 0,
+            frames: vec![Frame::Code(Brace::new(Opens::Block, 0))],
+            heads: Vec::new(),
+            fills: Vec::new(),
+        };
+        while reader.at < bytes.len() {
+            match reader.frames.last()? {
+                &Frame::Text { raw, dollars } => reader.text_byte(raw, dollars)?,
+                Frame::Code(_) => reader.code_byte()?,
+            }
+        }
+        (reader.frames.len() == 1).then_some(reader.fills)
+    }
+
+    /// The innermost frame, a brace while code is read.
+    fn code(&mut self) -> Option<&mut Brace> {
+        match self.frames.last_mut() {
+            Some(Frame::Code(brace)) => Some(brace),
+            _ => None,
+        }
+    }
+
+    /// `token` is the innermost brace's last.
+    fn token(&mut self, token: Token) {
+        let breaks = self.breaks;
+        if let Some(brace) = self.code() {
+            brace.last = Some((token, breaks));
+        }
+    }
+
+    /// The innermost frame and its parenthesis depth.
+    fn depth(&mut self) -> Option<(usize, usize)> {
+        let frame = self.frames.len() - 1;
+        Some((frame, self.code()?.parens))
+    }
+
+    /// A head waiting at the current depth waits no more.
+    fn end_head(&mut self) -> Option<()> {
+        let depth = self.depth()?;
+        if self.heads.last() == Some(&depth) {
+            self.heads.pop();
+        }
+        Some(())
+    }
+
+    fn code_byte(&mut self) -> Option<()> {
+        let bytes = self.bytes;
+        let byte = bytes[self.at];
+        match byte {
+            b'\n' | b'\r' => {
+                self.breaks += 1;
+                self.at += 1;
+            }
+            b' ' | b'\t' | 0x0c => self.at += 1,
+            b'/' if bytes.get(self.at + 1) == Some(&b'/') => {
+                while self.at < bytes.len() && !matches!(bytes[self.at], b'\n' | b'\r') {
+                    self.at += 1;
+                }
+            }
+            b'/' if bytes.get(self.at + 1) == Some(&b'*') => self.block_comment()?,
+            b'"' => {
+                self.token(Token::Literal);
+                self.open_text(1);
+            }
+            b'\'' => {
+                self.token(Token::Literal);
+                self.char_literal()?;
+            }
+            b'`' => {
+                self.at += 1;
+                loop {
+                    match bytes.get(self.at)? {
+                        b'`' => break,
+                        b'\n' | b'\r' => return None,
+                        _ => self.at += 1,
+                    }
+                }
+                self.at += 1;
+                self.token(Token::Literal);
+            }
+            b'$' => {
+                let run = bytes[self.at..].iter().take_while(|&&b| b == b'$').count();
+                // Upstream's multi-dollar prefix: two or more `$` before a
+                // quote, not after a word character, a `$` or a quote.
+                let after_word = self.at > 0
+                    && (bytes[self.at - 1].is_ascii_alphanumeric()
+                        || matches!(bytes[self.at - 1], b'_' | b'$' | b'"'));
+                self.at += run;
+                if run >= 2 && !after_word && bytes.get(self.at) == Some(&b'"') {
+                    self.token(Token::Literal);
+                    self.open_text(run);
+                } else {
+                    self.token(Token::Punct(b'$'));
+                }
+            }
+            b'{' => self.open_brace()?,
+            b'}' => self.close_brace()?,
+            b'(' | b'[' => {
+                self.code()?.parens += 1;
+                self.token(Token::Punct(byte));
+                self.at += 1;
+            }
+            b')' | b']' => {
+                let brace = self.code()?;
+                brace.parens = brace.parens.saturating_sub(1);
+                let (frame, parens) = self.depth()?;
+                while matches!(self.heads.last(), Some(&(at, depth)) if at == frame && depth > parens)
+                {
+                    self.heads.pop();
+                }
+                self.token(Token::Punct(byte));
+                self.at += 1;
+            }
+            b';' => {
+                self.end_head()?;
+                self.token(Token::Semicolon);
+                self.at += 1;
+            }
+            b'=' => {
+                self.end_head()?;
+                self.token(Token::Punct(byte));
+                self.at += 1;
+            }
+            _ if is_word_byte(byte) => self.word()?,
+            _ => {
+                self.token(Token::Punct(byte));
+                self.at += 1;
+            }
+        }
+        Some(())
+    }
+
+    fn word(&mut self) -> Option<()> {
+        let bytes = self.bytes;
+        let start = self.at;
+        while self.at < bytes.len() && is_word_byte(bytes[self.at]) {
+            self.at += 1;
+        }
+        let end = self.at;
+        let word = &bytes[start..end];
+        let depth = self.depth()?;
+        let breaks = self.breaks;
+        let last = self.code()?.last;
+        // A line that starts with a name after a head that could end: a new
+        // statement, as `foo { … }` is after `class A` in a script.
+        if self.heads.last() == Some(&depth)
+            && let Some((token, last_breaks)) = last
+            && breaks > last_breaks
+            && match token {
+                Token::Word { start, end } => !HEAD_GOES_ON_AFTER.contains(&&bytes[start..end]),
+                Token::Punct(punct) => matches!(punct, b')' | b']' | b'>' | b'?' | b'*'),
+                Token::Semicolon | Token::Literal => true,
+            }
+            && !HEAD_GOES_ON_WITH.contains(&word)
+        {
+            self.heads.pop();
+        }
+        match word {
+            b"class" | b"interface" | b"object" if !bytes[..start].ends_with(b"::") => {
+                if self.heads.last() != Some(&depth) {
+                    self.heads.push(depth);
+                }
+            }
+            b"fun" | b"val" | b"var" | b"typealias" | b"init" | b"import" | b"package" => {
+                self.end_head()?;
+            }
+            _ => {}
+        }
+        self.token(Token::Word { start, end });
+        Some(())
+    }
+
+    /// A string at `at`, its prefix of `dollars` `$` read.
+    fn open_text(&mut self, dollars: usize) {
+        let raw = self.bytes[self.at..].starts_with(b"\"\"\"");
+        self.at += if raw { 3 } else { 1 };
+        self.frames.push(Frame::Text { raw, dollars });
+    }
+
+    fn text_byte(&mut self, raw: bool, dollars: usize) -> Option<()> {
+        let bytes = self.bytes;
+        match bytes[self.at] {
+            b'\\' if !raw => {
+                if matches!(bytes.get(self.at + 1), None | Some(b'\n' | b'\r')) {
+                    return None;
+                }
+                self.at += 2;
+            }
+            b'"' if !raw => {
+                self.frames.pop();
+                self.at += 1;
+            }
+            b'"' => {
+                let quotes = bytes[self.at..].iter().take_while(|&&b| b == b'"').count();
+                if quotes >= 3 {
+                    self.frames.pop();
+                }
+                self.at += quotes;
+            }
+            b'\n' | b'\r' if !raw => return None,
+            b'\n' | b'\r' => {
+                self.breaks += 1;
+                self.at += 1;
+            }
+            b'$' => {
+                let run = bytes[self.at..].iter().take_while(|&&b| b == b'$').count();
+                self.at += run;
+                if bytes.get(self.at) == Some(&b'{') {
+                    self.at += 1;
+                    if run >= dollars {
+                        self.frames
+                            .push(Frame::Code(Brace::new(Opens::Template, self.breaks)));
+                    }
+                }
+            }
+            _ => self.at += 1,
+        }
+        Some(())
+    }
+
+    fn open_brace(&mut self) -> Option<()> {
+        let depth = self.depth()?;
+        let opens = if self.heads.last() == Some(&depth) {
+            self.heads.pop();
+            Opens::TypeBody
+        } else {
+            Opens::Block
+        };
+        self.token(Token::Punct(b'{'));
+        self.at += 1;
+        self.frames
+            .push(Frame::Code(Brace::new(opens, self.breaks)));
+        Some(())
+    }
+
+    fn close_brace(&mut self) -> Option<()> {
+        if self.frames.len() == 1 {
+            // A brace closing nothing.
+            return None;
+        }
+        let Some(Frame::Code(brace)) = self.frames.pop() else {
+            return None;
+        };
+        let frame = self.frames.len();
+        while matches!(self.heads.last(), Some(&(at, _)) if at >= frame) {
+            self.heads.pop();
+        }
+        // GAP-KT-ONELINE: a type body opened on this line with a member and
+        // a blank before its `}` ends that member with `;`, unless it ends
+        // in one already (`;;` is an error).
+        if brace.opens == Opens::TypeBody
+            && brace.breaks == self.breaks
+            && matches!(brace.last, Some((token, _)) if token != Token::Semicolon)
+            && matches!(self.bytes[self.at - 1], b' ' | b'\t')
+        {
+            self.fills.push(Fill {
+                start: self.at - 1,
+                end: self.at,
+                byte: b';',
+            });
+        }
+        self.at += 1;
+        if brace.opens != Opens::Template {
+            self.token(Token::Punct(b'}'));
+        }
+        Some(())
+    }
+
+    /// A character literal at `at`: its quote, one character or escape, and
+    /// the closing quote, on one line.
+    fn char_literal(&mut self) -> Option<()> {
+        let bytes = self.bytes;
+        let mut at = self.at + 1;
+        match bytes.get(at)? {
+            b'\\' if !matches!(bytes.get(at + 1)?, b'\n' | b'\r') => at += 2,
+            b'\n' | b'\r' | b'\\' => return None,
+            _ => at += 1,
+        }
+        loop {
+            match bytes.get(at)? {
+                b'\'' => break,
+                b'\n' | b'\r' => return None,
+                _ => at += 1,
+            }
+        }
+        self.at = at + 1;
+        Some(())
+    }
+
+    /// A block comment at `at`, nested ones inside it.
+    fn block_comment(&mut self) -> Option<()> {
+        let bytes = self.bytes;
+        let mut depth = 0usize;
+        loop {
+            let rest = &bytes[self.at..];
+            if rest.starts_with(b"/*") {
+                depth += 1;
+                self.at += 2;
+            } else if rest.starts_with(b"*/") {
+                depth -= 1;
+                self.at += 2;
+                if depth == 0 {
+                    return Some(());
+                }
+            } else {
+                if matches!(rest.first()?, b'\n' | b'\r') {
+                    self.breaks += 1;
+                }
+                self.at += 1;
+            }
+        }
+    }
+}
+
+/// A byte of a Kotlin name or number: ASCII alphanumeric, `_`, or part of a
+/// character outside ASCII.
+fn is_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte >= 0x80
 }
 
 fn is_ident(text: &str) -> bool {
