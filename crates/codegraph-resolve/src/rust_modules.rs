@@ -283,6 +283,10 @@ pub(crate) struct RustLayout {
     /// innermost block ([`inner_spans`]): what [`RustLayout::block_at`]
     /// searches.
     spans: Vec<(usize, Option<usize>)>,
+    /// The first block of each name declared in each block (by its open
+    /// brace; `None` for the top level), by index: the module a path's step
+    /// walks into.
+    pub(crate) children: HashMap<(Option<usize>, String), usize>,
     /// Whether every brace closes and every inline module can be told
     /// ([`ModBlock::told`]), so `blocks` and the scopes can be trusted.
     pub(crate) balanced: bool,
@@ -960,6 +964,12 @@ impl RustLayout {
             layout.balanced = false;
         }
         layout.spans = inner_spans(&layout.blocks);
+        for (index, block) in layout.blocks.iter().enumerate() {
+            layout
+                .children
+                .entry((block.parent, block.name.clone()))
+                .or_insert(index);
+        }
         layout.impl_bodies = impl_bodies(bytes, &braces);
         // The `use` items, each with the block it binds its names in.
         let mut items: Vec<(usize, usize, String, Reach)> = Vec::new();
@@ -2097,7 +2107,7 @@ pub(crate) enum Stopped {
 type StepsOpen = Vec<(String, Option<usize>, String)>;
 
 /// How a step sees the module it looks a name up in.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct View {
     /// From outside it, through a glob of the module given: only what
     /// reaches that one — the modules it declares `pub` so far, its `use`s
@@ -2176,6 +2186,17 @@ type NamesInFile = Arc<Vec<Arc<Node>>>;
 /// A `use`'s items where a reference is: file, name, block, `use` offset.
 type VisibleKey = (String, String, i64, usize);
 
+/// A step [`Modules::submodule`] takes to what a module passes on, with no
+/// step open: the module, the name, how deep the walk is and how it sees
+/// the module.
+type StepKey = (RustModule, String, usize, View);
+
+/// A lookup [`Modules::module_items`] takes into a module's globs, with no
+/// other lookup open: the module, the name, whether the reader is inside the
+/// module, the glob's module from outside it and whether the lookup goes
+/// through it.
+type LookupKey = (RustModule, String, bool, Option<RustModule>, bool);
+
 /// The memos of one resolution pass.
 #[derive(Debug, Default)]
 pub struct RustTables {
@@ -2186,6 +2207,13 @@ pub struct RustTables {
     glob_items: Mutex<HashMap<(String, String), Lookup<Ids>>>,
     path_targets: Mutex<HashMap<String, Option<Arc<Node>>>>,
     scoped: Mutex<HashSet<ScopedKey>>,
+    /// What a module passes on under a name, for the steps taken with no
+    /// step open, which follows from the question alone: in a module whose
+    /// globs all walk through it, each glob's walk asks it.
+    steps: Mutex<HashMap<StepKey, Result<RustModule, Stopped>>>,
+    /// What a module's globs bring in under a name, for the lookups taken
+    /// with no other lookup open, as for `steps`.
+    lookups: Mutex<HashMap<LookupKey, Lookup<Vec<Arc<Node>>>>>,
 }
 
 impl RustTables {
@@ -2533,9 +2561,9 @@ impl Modules<'_> {
             return Err(Stopped::Unfollowed);
         }
         if let Some(block) = layout
-            .blocks
-            .iter()
-            .find(|block| block.name == name && block.parent == m.block)
+            .children
+            .get(&(m.block, name.to_string()))
+            .map(|index| &layout.blocks[*index])
         {
             return Ok(RustModule {
                 file: m.file.clone(),
@@ -2569,9 +2597,23 @@ impl Modules<'_> {
             // the step doesn't.
             return Err(Stopped::Nowhere);
         }
+        // With no step open, what the module passes on follows from the
+        // question alone: read once, not once per glob that walks it.
+        let memo = open
+            .is_empty()
+            .then(|| (m.clone(), name.to_string(), depth, view.clone()));
+        if let Some(memo) = &memo {
+            let known = lock(&self.tables.steps).get(memo).cloned();
+            if let Some(known) = known {
+                return known;
+            }
+        }
         open.push(key);
         let found = self.passed_on(m, name, &layout, depth, open, view);
         open.pop();
+        if let Some(memo) = memo {
+            lock(&self.tables.steps).insert(memo, found.clone());
+        }
         found
     }
 
@@ -2936,6 +2978,17 @@ impl Modules<'_> {
         if !layout.followable() {
             return Lookup::Untold;
         }
+        // With no other lookup open, what the globs bring in follows from
+        // the question alone: read once, not once per glob that walks it.
+        let memo = seen.is_empty().then(|| {
+            (
+                m.clone(),
+                name.to_string(),
+                inside,
+                outside.cloned(),
+                through,
+            )
+        });
         seen.insert(key.clone());
         let result = (|| {
             let declared = self.declared_items(m, name, outside);
@@ -2964,8 +3017,18 @@ impl Modules<'_> {
             if untold {
                 return Lookup::Untold;
             }
+            if let Some(memo) = &memo {
+                let known = lock(&self.tables.lookups).get(memo).cloned();
+                if let Some(known) = known {
+                    return known;
+                }
+            }
             let globs: Vec<UsePath> = layout.globs().filter(|path| here(path)).cloned().collect();
-            self.globbed_items(&globs, &|_| m.clone(), name, seen, through)
+            let found = self.globbed_items(&globs, &|_| m.clone(), name, seen, through);
+            if let Some(memo) = memo {
+                lock(&self.tables.lookups).insert(memo, found.clone());
+            }
+            found
         })();
         seen.remove(&key);
         result
