@@ -84,6 +84,9 @@ pub(crate) struct GlobalMemo {
     /// The names the constructed class assigns as attributes
     /// ([`class_attributes`]).
     attributes: OnceLock<BTreeSet<String>>,
+    /// The constructed class's supertypes as their files bind them
+    /// ([`CallSupertypes`]), `None` where a file cannot tell a name's class.
+    supertypes: OnceLock<Option<CallSupertypes>>,
     /// What a call through the global reaches, per member name.
     calls: std::sync::Mutex<HashMap<String, Option<Arc<Node>>>>,
 }
@@ -1640,9 +1643,9 @@ const CALL_GLOBALS_PER_FILE: usize = 64;
 /// reaches (upstream #2608, `pythonGlobalReceiverTarget` for a call):
 /// `_svc.delete(obj)` in a function, after `_svc = SceneService()` at
 /// module scope, is the method `SceneService` declares, else the one its
-/// supertypes give, nearest first (upstream #2180's walk by name, which the
-/// class-head lane keeps current). A recursive call through the global
-/// keeps its edge.
+/// supertypes give, each supertype as the file of the class naming it binds
+/// it ([`CallSupertypes`], which the class-head lane keeps current). A
+/// recursive call through the global keeps its edge.
 ///
 /// `None` leaves the call to the strategies after this one: the receiver is
 /// no such global where the call is (the calling function or one around it
@@ -1651,10 +1654,12 @@ const CALL_GLOBALS_PER_FILE: usize = 64;
 /// project class (a factory, `None` rebound later, an annotation over
 /// another value, a conditional, a tuple target) or the global's bindings
 /// and the production writes into it construct more than one class; the
-/// class sets the member as an attribute (`handler = None`, `self.handler
-/// = h`) or makes it a property; or neither the class nor its supertypes
-/// declare it. So does a file past [`CALL_GLOBALS_PER_FILE`] constructed
-/// globals.
+/// class or a supertype on the way sets the member as an attribute
+/// (`handler = None`, `self.handler = h`) or makes it a property; neither
+/// the class nor its supertypes declare it, or two supertypes declare
+/// different ones; or a class's file cannot tell which of several
+/// namesakes its head names. So does a file past [`CALL_GLOBALS_PER_FILE`]
+/// constructed globals.
 ///
 /// Reads, once per pass: each file's declarations, sorted; each global's
 /// module (its bindings, its namespace dict, its scopes: every line once,
@@ -1696,7 +1701,7 @@ pub(crate) fn global_receiver_call(
     if let Some(known) = known {
         return known;
     }
-    let target = call_target(&class, member, &memo, context);
+    let target = call_target(&class, member, &memo, reference, context);
     memo.calls
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1883,14 +1888,15 @@ fn constructed_class(
 }
 
 /// What a call `member` through an instance of `class` reaches: `class`'s
-/// own method of the name, else the one its supertypes give (upstream
-/// #2180's walk), unless `class` assigns the name as an attribute, declares
-/// it more than once or as something other than a method, or the method is
-/// a property.
+/// own method of the name, else the one its supertypes give
+/// ([`CallSupertypes::member`]), unless `class` assigns the name as an
+/// attribute, declares it more than once or as something other than a
+/// method, or the method is a property.
 fn call_target(
     class: &Arc<Node>,
     member: &str,
     memo: &GlobalMemo,
+    reference: &RefView,
     context: &dyn ResolutionContext,
 ) -> Option<Arc<Node>> {
     if memo
@@ -1900,19 +1906,151 @@ fn call_target(
     {
         return None;
     }
-    let own: Vec<Arc<Node>> = context
-        .get_nodes_by_qualified_name_shared(&format!("{}::{member}", class.qualified_name))
-        .into_iter()
-        .filter(|node| node.file_path == class.file_path)
-        .collect();
-    let target = match own.as_slice() {
-        [] => crate::name_matcher::inherited_method_of_class(class, member, context)?,
+    let target = match own_members(class, member, context).as_slice() {
+        [] => memo
+            .supertypes
+            .get_or_init(|| CallSupertypes::build(class, reference, context))
+            .as_ref()?
+            .member(member, context)?,
         [own] => Arc::clone(own),
         _ => return None,
     };
     (matches!(target.kind, NodeKind::Method | NodeKind::Function)
         && !crate::member_value::is_python_property(&target, context))
     .then_some(target)
+}
+
+/// `class`'s own declarations of `member`, in its own file.
+fn own_members(class: &Node, member: &str, context: &dyn ResolutionContext) -> Vec<Arc<Node>> {
+    context
+        .get_nodes_by_qualified_name_shared(&format!("{}::{member}", class.qualified_name))
+        .into_iter()
+        .filter(|node| node.file_path == class.file_path)
+        .collect()
+}
+
+/// How many levels up a call through an instance reads its class's
+/// supertypes, as upstream #2180's walk does.
+const SUPERTYPE_LEVELS: usize = 5;
+
+/// One supertype of a constructed class, reached from the class's head.
+#[derive(Debug)]
+struct CallSupertype {
+    class: Arc<Node>,
+    /// The names it assigns as attributes ([`class_attributes`]).
+    attributes: BTreeSet<String>,
+    /// The supertype whose head named it first, `None` for the class's own.
+    parent: Option<usize>,
+}
+
+/// A constructed class's supertypes, level by level at most
+/// [`SUPERTYPE_LEVELS`] up, each once, the nearest first: the classes each
+/// one's head names (the class-head reading,
+/// [`crate::class_heads::declared_supertypes`]) as its own file binds the
+/// name ([`python_ref_class`]: an import of it, else the one class of it
+/// the file declares), else the one project class of the name. A name an
+/// import binds to nothing in the project (`from thirdparty import
+/// Session`) or no project class bears is a supertype from outside, which
+/// gives nothing. Read once per global, whatever the member.
+#[derive(Debug)]
+struct CallSupertypes {
+    supertypes: Vec<CallSupertype>,
+}
+
+impl CallSupertypes {
+    /// `None` when a file binds a name its head writes to no class while
+    /// the project declares several of it: which one it means is not read.
+    fn build(class: &Node, reference: &RefView, context: &dyn ResolutionContext) -> Option<Self> {
+        let mut supertypes: Vec<CallSupertype> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::from([class.id.clone()]);
+        let mut level: Vec<(Arc<Node>, Option<usize>)> = vec![(Arc::new(class.clone()), None)];
+        for _ in 0..SUPERTYPE_LEVELS {
+            let mut next = Vec::new();
+            for (current, at) in &level {
+                for base in scoped_supertypes(current, reference, context)? {
+                    if !seen.insert(base.id.clone()) {
+                        continue;
+                    }
+                    supertypes.push(CallSupertype {
+                        attributes: class_attributes(&base, context),
+                        class: Arc::clone(&base),
+                        parent: *at,
+                    });
+                    next.push((base, Some(supertypes.len() - 1)));
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            level = next;
+        }
+        Some(Self { supertypes })
+    }
+
+    /// The method `member` the supertypes give: each one's own declaration
+    /// of the name, else what those above it give. `None` when none gives
+    /// one; when two give different ones (which one Python's method order
+    /// takes is not read); or when one on the way declares the name more
+    /// than once or sets it as an attribute.
+    fn member(&self, member: &str, context: &dyn ResolutionContext) -> Option<Arc<Node>> {
+        let mut answered = vec![false; self.supertypes.len()];
+        let mut found: Option<Arc<Node>> = None;
+        for (at, supertype) in self.supertypes.iter().enumerate() {
+            if supertype.parent.is_some_and(|parent| answered[parent]) {
+                answered[at] = true;
+                continue;
+            }
+            if supertype.attributes.contains(member) {
+                return None;
+            }
+            match own_members(&supertype.class, member, context).as_slice() {
+                [] => {}
+                [own] => {
+                    if found.as_ref().is_some_and(|found| found.id != own.id) {
+                        return None;
+                    }
+                    found = Some(Arc::clone(own));
+                    answered[at] = true;
+                }
+                _ => return None,
+            }
+        }
+        found
+    }
+}
+
+/// The classes `class`'s head names, as [`CallSupertypes`] reads them:
+/// `None` when its file binds a name to no class while the project
+/// declares several of it.
+fn scoped_supertypes(
+    class: &Node,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Option<Vec<Arc<Node>>> {
+    let mut at_class = reference.clone();
+    at_class.file_path = class.file_path.clone();
+    let imports = context.get_import_mappings(&class.file_path, Language::Python);
+    let mut out = Vec::new();
+    for name in crate::class_heads::declared_supertypes(class, context) {
+        if let Some(base) = python_ref_class(&name, &at_class, context) {
+            out.push(Arc::new(base));
+            continue;
+        }
+        if imports.iter().any(|import| import.local_name == name) {
+            continue;
+        }
+        let namesakes: Vec<Arc<Node>> = context
+            .get_nodes_by_name_shared(&name)
+            .into_iter()
+            .filter(|node| node.language == Language::Python && node.kind == NodeKind::Class)
+            .collect();
+        match namesakes.as_slice() {
+            [] => {}
+            [one] => out.push(Arc::clone(one)),
+            _ => return None,
+        }
+    }
+    Some(out)
 }
 
 /// The names `class`'s body assigns as attributes on a statement of their

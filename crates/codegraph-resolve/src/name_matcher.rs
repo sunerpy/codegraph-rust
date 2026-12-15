@@ -2447,17 +2447,6 @@ fn inherited_class_method(
     }
 }
 
-/// [`inherited_class_method`] walked from the one declaration `class`: the
-/// method `name` its supertypes give, nearest first, at most five levels up.
-pub(crate) fn inherited_method_of_class(
-    class: &Arc<Node>,
-    name: &str,
-    context: &dyn ResolutionContext,
-) -> Option<Arc<Node>> {
-    let walk = Mutex::new(SupertypeWalk::new(vec![Arc::clone(class)]));
-    inherited_class_method(&walk, name, context)
-}
-
 /// The walk of upstream #2180 from the classes of one language and name,
 /// level by level up to five: each class's declared supertypes, each name's
 /// declarations of the class's language that own methods, every declaration
