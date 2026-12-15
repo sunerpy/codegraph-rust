@@ -504,6 +504,9 @@ enum Token {
     },
     Semicolon,
     Punct(u8),
+    /// `->`: after a lambda's parameters, a `when` branch's conditions or a
+    /// function type's parameters.
+    Arrow,
     /// A string or character literal, or a backticked name.
     Literal,
 }
@@ -594,9 +597,19 @@ const HEAD_GOES_ON_WITH: &[&[u8]] = &[
 /// break, so every offset, line and UTF-16 column survives. A text the
 /// reader cannot follow to its end (a string, character, name or comment
 /// left open, a `}` closing nothing, a brace left open) gets none of its
-/// rewrites: what it read past such a point is not trusted. A misread head
-/// can only end a lambda's or block's last statement with `;`, which the
-/// grammar reads as before.
+/// rewrites: what it read past such a point is not trusted.
+///
+/// A head can be misread: a type with no body followed by a statement whose
+/// first token could go on with the head, or a head whose delegate is a call
+/// with a trailing lambda (`class A : B by r { _ -> }`), which the grammar
+/// reads as the call's. A misread head's `{` is a lambda's or a block's, and
+/// the one-line rule then ends its last statement with `;`. The grammar
+/// reads that to the same tree, except after a lambda's parameters,
+/// `{ _ ->;}`, which it cannot read: a body whose last token is `->` gets no
+/// `;` (no type body ends in one). A line that starts with a name, `(`, a
+/// string, a character, a backticked name or a prefix `!`, `-` or `+` ends a
+/// head that could end on the line before, so the statements after a
+/// bodyless local or script type keep their bytes.
 struct LayoutReader<'a> {
     bytes: &'a [u8],
     at: usize,
@@ -663,6 +676,30 @@ impl<'a> LayoutReader<'a> {
         Some(())
     }
 
+    /// A token that starts a line after a head that could end on the line
+    /// before starts a new statement, as `foo { … }` or `(x).let { … }` does
+    /// after `class A` in a script: the head waits no more. `word` is the
+    /// token's text when it is a name; a head goes on with a few of those
+    /// (`by`, `where`, a visibility) at a line's start.
+    fn line_start_ends_head(&mut self, word: Option<&[u8]>) -> Option<()> {
+        let bytes = self.bytes;
+        let depth = self.depth()?;
+        let breaks = self.breaks;
+        if self.heads.last() == Some(&depth)
+            && let Some((token, last_breaks)) = self.code()?.last
+            && breaks > last_breaks
+            && match token {
+                Token::Word { start, end } => !HEAD_GOES_ON_AFTER.contains(&&bytes[start..end]),
+                Token::Punct(punct) => matches!(punct, b')' | b']' | b'>' | b'?' | b'*'),
+                Token::Arrow | Token::Semicolon | Token::Literal => true,
+            }
+            && word.is_none_or(|word| !HEAD_GOES_ON_WITH.contains(&word))
+        {
+            self.heads.pop();
+        }
+        Some(())
+    }
+
     fn code_byte(&mut self) -> Option<()> {
         let bytes = self.bytes;
         let byte = bytes[self.at];
@@ -679,14 +716,17 @@ impl<'a> LayoutReader<'a> {
             }
             b'/' if bytes.get(self.at + 1) == Some(&b'*') => self.block_comment()?,
             b'"' => {
+                self.line_start_ends_head(None)?;
                 self.token(Token::Literal);
                 self.open_text(1);
             }
             b'\'' => {
+                self.line_start_ends_head(None)?;
                 self.token(Token::Literal);
                 self.char_literal()?;
             }
             b'`' => {
+                self.line_start_ends_head(None)?;
                 self.at += 1;
                 loop {
                     match bytes.get(self.at)? {
@@ -707,6 +747,7 @@ impl<'a> LayoutReader<'a> {
                         || matches!(bytes[self.at - 1], b'_' | b'$' | b'"'));
                 self.at += run;
                 if run >= 2 && !after_word && bytes.get(self.at) == Some(&b'"') {
+                    self.line_start_ends_head(None)?;
                     self.token(Token::Literal);
                     self.open_text(run);
                 } else {
@@ -716,6 +757,9 @@ impl<'a> LayoutReader<'a> {
             b'{' => self.open_brace()?,
             b'}' => self.close_brace()?,
             b'(' | b'[' => {
+                if byte == b'(' {
+                    self.line_start_ends_head(None)?;
+                }
                 self.code()?.parens += 1;
                 self.token(Token::Punct(byte));
                 self.at += 1;
@@ -741,8 +785,16 @@ impl<'a> LayoutReader<'a> {
                 self.token(Token::Punct(byte));
                 self.at += 1;
             }
+            b'-' if bytes.get(self.at + 1) == Some(&b'>') => {
+                self.token(Token::Arrow);
+                self.at += 2;
+            }
             _ if is_word_byte(byte) => self.word()?,
             _ => {
+                // A prefix operator.
+                if matches!(byte, b'!' | b'-' | b'+') {
+                    self.line_start_ends_head(None)?;
+                }
                 self.token(Token::Punct(byte));
                 self.at += 1;
             }
@@ -761,20 +813,7 @@ impl<'a> LayoutReader<'a> {
         let depth = self.depth()?;
         let breaks = self.breaks;
         let last = self.code()?.last;
-        // A line that starts with a name after a head that could end: a new
-        // statement, as `foo { … }` is after `class A` in a script.
-        if self.heads.last() == Some(&depth)
-            && let Some((token, last_breaks)) = last
-            && breaks > last_breaks
-            && match token {
-                Token::Word { start, end } => !HEAD_GOES_ON_AFTER.contains(&&bytes[start..end]),
-                Token::Punct(punct) => matches!(punct, b')' | b']' | b'>' | b'?' | b'*'),
-                Token::Semicolon | Token::Literal => true,
-            }
-            && !HEAD_GOES_ON_WITH.contains(&word)
-        {
-            self.heads.pop();
-        }
+        self.line_start_ends_head(Some(word))?;
         match word {
             b"class" | b"interface" | b"object" if !bytes[..start].ends_with(b"::") => {
                 if self.heads.last() != Some(&depth) {
@@ -929,12 +968,17 @@ impl<'a> LayoutReader<'a> {
         while matches!(self.heads.last(), Some(&(at, _)) if at >= frame) {
             self.heads.pop();
         }
-        // A type body opened on this line with a member and
-        // a blank before its `}` ends that member with `;`, unless it ends
-        // in one already (`;;` is an error).
+        // A type body opened on this line with a member and a blank before
+        // its `}` ends that member with `;`, unless it ends in one already
+        // (`;;` is an error) or in a lambda's `->`, which no member ends in:
+        // the body is a lambda's after a misread head, and `{ _ ->;}` is an
+        // error.
         if brace.opens == Opens::TypeBody
             && brace.breaks == self.breaks
-            && matches!(brace.last, Some((token, _)) if token != Token::Semicolon)
+            && matches!(
+                brace.last,
+                Some((token, _)) if !matches!(token, Token::Semicolon | Token::Arrow)
+            )
             && matches!(self.bytes[self.at - 1], b' ' | b'\t')
         {
             self.fills.push(Fill {
