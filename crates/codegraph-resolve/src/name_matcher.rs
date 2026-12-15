@@ -6166,6 +6166,13 @@ pub(crate) fn infer_local_receiver_declaration(
     if !has_receiver_patterns(reference.language) {
         return None;
     }
+    // A Python module-level comprehension's target or lambda's parameter is
+    // a name of its own: the declaration above is the module's.
+    if reference.language == Language::Python
+        && crate::python_globals::module_statement_binds_its_own(scan_receiver, reference, context)
+    {
+        return None;
+    }
     let escaped = regex_escape(scan_receiver);
     // The scan compiles its patterns only once a line could match one
     // ([`line_may_declare`]): compiled for every member call, CFML's eight

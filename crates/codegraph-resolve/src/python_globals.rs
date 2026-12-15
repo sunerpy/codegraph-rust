@@ -566,8 +566,6 @@ fn line_bindings(
     static DECLARED: OnceLock<Regex> = OnceLock::new();
     static CASE: OnceLock<Regex> = OnceLock::new();
     static DEL: OnceLock<Regex> = OnceLock::new();
-    static LOOP: OnceLock<Regex> = OnceLock::new();
-    static LAMBDA: OnceLock<Regex> = OnceLock::new();
     let name = patterns.name;
     let statement = scan.statements.get(index).copied().unwrap_or(false);
     let line = statement_at(lines, scan, index);
@@ -678,21 +676,72 @@ fn line_bindings(
     if patterns.walrus_or_as.is_match(&line) {
         out.push(Binding::Other);
     }
-    let for_loop = LOOP
-        .get_or_init(|| Regex::new(r"(?-u:\b)for\s+([^:]+?)\s+in(?-u:\b)").expect("for target"));
-    for found in for_loop.captures_iter(&line) {
-        if has_word(&found[1], name) {
-            out.push(Binding::Other);
-        }
-    }
-    let lambda =
-        LAMBDA.get_or_init(|| Regex::new(r"(?-u:\b)lambda(?-u:\b)([^:]*):").expect("lambda"));
-    for found in lambda.captures_iter(&line) {
-        if has_word(&found[1], name) {
-            out.push(Binding::Other);
+    for pattern in [for_target(), lambda_parameters()] {
+        for found in pattern.captures_iter(&line) {
+            if has_word(&found[1], name) {
+                out.push(Binding::Other);
+            }
         }
     }
     out
+}
+
+/// A `for` loop's or comprehension's targets, between `for` and `in`.
+fn for_target() -> &'static Regex {
+    static LOOP: OnceLock<Regex> = OnceLock::new();
+    LOOP.get_or_init(|| Regex::new(r"(?-u:\b)for\s+([^:]+?)\s+in(?-u:\b)").expect("for target"))
+}
+
+/// A lambda's parameters, between `lambda` and `:`.
+fn lambda_parameters() -> &'static Regex {
+    static LAMBDA: OnceLock<Regex> = OnceLock::new();
+    LAMBDA.get_or_init(|| Regex::new(r"(?-u:\b)lambda(?-u:\b)([^:]*):").expect("lambda"))
+}
+
+/// Whether the statement holding `reference`, outside every function,
+/// binds `name` itself as a loop's or comprehension's target or a lambda's
+/// parameter (`RESULTS = [svc.run() for svc in items]`, `handler = lambda
+/// svc: svc.run()`): the name read there need not be the one the module
+/// binds above the statement, which the scan for a receiver's declaration
+/// reads. Upstream #693 walks such a value under its variable. Read from
+/// the statement's own lines; a reference in a function goes on as before.
+pub(crate) fn module_statement_binds_its_own(
+    name: &str,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> bool {
+    if !is_ascii_word(name) {
+        return false;
+    }
+    let Some(facts) = context.source_facts(&reference.file_path) else {
+        return false;
+    };
+    let lines = Lines::of(&facts);
+    let scan = file_scan(&facts);
+    let Some(mut start) = usize::try_from(reference.line - 1)
+        .ok()
+        .filter(|&line| line < lines.len())
+    else {
+        return false;
+    };
+    while start > 0 && !scan.statements.get(start).copied().unwrap_or(true) {
+        start -= 1;
+    }
+    let statement = statement_at(&lines, &scan, start);
+    if !statement.contains("for") && !statement.contains("lambda") {
+        return false;
+    }
+    let binds = [for_target(), lambda_parameters()]
+        .into_iter()
+        .any(|pattern| {
+            pattern
+                .captures_iter(&statement)
+                .any(|found| has_word(&found[1], name))
+        });
+    binds
+        && !context
+            .get_node_by_id_shared(&reference.from_node_id)
+            .is_some_and(|from| matches!(from.kind, NodeKind::Function | NodeKind::Method))
 }
 
 /// Whether `name`, read at the reference, is bound by the calling function
