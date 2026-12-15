@@ -376,7 +376,11 @@ pub(crate) fn rewrite_newer_kotlin_syntax(source: &str) -> String {
 /// `^([ \t]*!?(?:is|in)[ \t]+(?:(?!->)[^\n])*?[\w>?)\]'"])([ \t]+)if(?=[ \t(])`
 /// (global, multiline), replaced by the condition, a comma and the gap and
 /// `if` as spaces. The condition stops short of `->`: `is X -> if (…)` is a
-/// branch whose body is an `if`.
+/// branch whose body is an `if`. It also ends at its line's end, at any
+/// terminator a line starts after ([`js_line_starts`]), where upstream's
+/// `[^\n]` goes on past a `\r`, U+2028 or U+2029: a guard is read on its own
+/// line, and a text broken by those alone is read line by line, not from
+/// every line start to its end.
 fn rewrite_when_guards(bytes: &mut [u8]) {
     let mut resume = 0;
     for start in js_line_starts(bytes) {
@@ -445,9 +449,14 @@ fn when_guard_at(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
                 return Some((at + 1, gap_end + 2));
             }
         }
-        // The condition goes on through any character but a line feed and
-        // the start of `->`.
-        if byte == b'\n' || (byte == b'-' && bytes.get(at + 1) == Some(&b'>')) {
+        // The condition goes on through any character but a line
+        // terminator and the start of `->`.
+        if matches!(byte, b'\n' | b'\r')
+            || (byte == b'-' && bytes.get(at + 1) == Some(&b'>'))
+            || (byte == 0xE2
+                && bytes.get(at + 1) == Some(&0x80)
+                && matches!(bytes.get(at + 2), Some(0xA8 | 0xA9)))
+        {
             return None;
         }
         at += 1;
