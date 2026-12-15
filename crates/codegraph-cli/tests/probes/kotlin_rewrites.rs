@@ -1,7 +1,7 @@
 //! Kotlin that tree-sitter-kotlin-ng 1.1.0 cannot read, indexed after a
 //! rewrite of the same length: a type body opened and closed on one line
-//! (D's GAP-KT-ONELINE), an explicit backing field and a multi-dollar
-//! string's literal `${…}` (upstream `69bbb389` #3419, which moved to a newer
+//! (two in a row lose both types), an explicit backing field and a
+//! multi-dollar string's literal `${…}` (upstream `69bbb389` #3419, which moved to a newer
 //! grammar instead). Before, each lost the types around it without a
 //! warning; here the types are indexed and a call in another file reaches
 //! their members. A class's own `open()` or `inline(…)` called at a
@@ -39,8 +39,7 @@ fn callees(graph: &Graph, source: &str) -> Vec<String> {
     out
 }
 
-/// D's x1 (`01e0ac3a`): two one-line class bodies in a row, then classes
-/// over several lines.
+/// Two one-line class bodies in a row, then classes over several lines.
 const ONE_LINE_SCREENS: &str = "package p\nclass Ledger { fun post() {} }\nclass Feed { fun refresh() {} }\nabstract class BaseScreen(protected val source: Feed) : java.io.Serializable {\n    protected lateinit var model: Ledger\n}\nopen class MidScreen(origin: Feed) : BaseScreen(origin)\n";
 
 /// One-line bodies of each kind of type, and an object expression's.

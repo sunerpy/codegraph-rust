@@ -929,7 +929,7 @@ impl<'a> LayoutReader<'a> {
         while matches!(self.heads.last(), Some(&(at, _)) if at >= frame) {
             self.heads.pop();
         }
-        // GAP-KT-ONELINE: a type body opened on this line with a member and
+        // A type body opened on this line with a member and
         // a blank before its `}` ends that member with `;`, unless it ends
         // in one already (`;;` is an error).
         if brace.opens == Opens::TypeBody
@@ -1305,7 +1305,7 @@ fun String.decorate(prefix: String): String = prefix + this
         parse(src).root_node().has_error()
     }
 
-    /// GAP-KT-ONELINE (G29): kotlin-ng 1.1.0 wants a separator after a type
+    /// One-line type bodies: kotlin-ng 1.1.0 wants a separator after a type
     /// body's last member, and a body written on one line has none; two
     /// such bodies in a row lose both types. The blank before the body's
     /// `}` becomes `;`, every offset intact: a class, interface, object,
@@ -1505,7 +1505,7 @@ fun String.decorate(prefix: String): String = prefix + this
         }
     }
 
-    /// D's one-line shapes (`01e0ac3a` side probes x1–x8, y1–y8, w1–w8):
+    /// One-line shapes seen to lose their types (labels x1–x8, y1–y8, w1–w8):
     /// each extracts the nodes its text with `;` before every one-line
     /// body's `}` extracts, which kotlin-ng reads whole, and keeps its types.
     #[test]
