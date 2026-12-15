@@ -2734,7 +2734,12 @@ impl Modules<'_> {
         // brings in nothing.
         let mut brought: Option<RustModule> = None;
         let mut outside = false;
+        // A second glob of one path walks as the first did.
+        let mut walked: HashSet<&[String]> = HashSet::new();
         for glob in layout.globs().filter(|path| seen(path)) {
+            if !walked.insert(glob.segs.as_slice()) {
+                continue;
+            }
             #[cfg(test)]
             tests::GLOB_WALKS.with(|walks| walks.set(walks.get() + 1));
             let walked = self
@@ -3052,34 +3057,28 @@ impl Modules<'_> {
         let mut found = Vec::new();
         let mut unfollowed = false;
         let mut untold = false;
+        // Globs of one path written in one module walk alike: each such
+        // path is walked once, and every glob of it brings in what the
+        // first does.
+        let mut walked_once: HashMap<(&[String], RustModule), Option<Lookup<Vec<Arc<Node>>>>> =
+            HashMap::new();
         for glob in globs {
-            #[cfg(test)]
-            tests::GLOB_WALKS.with(|walks| walks.set(walks.get() + 1));
             let from = from_of(glob);
-            let walked = self
-                .use_origin(&glob.segs, &from)
-                .and_then(|origin| self.walk(&glob.segs, &origin, &from, 0));
-            match walked {
-                // A glob of a module the project does not hold brings in
-                // nothing.
-                Ok(Walked::Outside) | Err(Stopped::Nowhere) => {}
-                Err(Stopped::Outside) if through => {}
-                Err(Stopped::Unfollowed | Stopped::Outside) => unfollowed = true,
-                Ok(Walked::Module(module)) => {
-                    let outside = (!self.module_within(&from, &module)).then_some(&from);
-                    match self.module_items(
-                        &module,
-                        name,
-                        seen,
-                        &from,
-                        outside,
-                        through || outside.is_some(),
-                    ) {
-                        Lookup::Found(items) => found.extend(items),
-                        Lookup::Unfollowed => unfollowed = true,
-                        Lookup::Untold => untold = true,
-                    }
+            let key = (glob.segs.as_slice(), from);
+            let brought = match walked_once.get(&key) {
+                Some(brought) => brought.clone(),
+                None => {
+                    let from = &key.1;
+                    let brought = self.glob_brings(glob, from, name, seen, through);
+                    walked_once.insert(key, brought.clone());
+                    brought
                 }
+            };
+            match brought {
+                None => {}
+                Some(Lookup::Found(items)) => found.extend(items),
+                Some(Lookup::Unfollowed) => unfollowed = true,
+                Some(Lookup::Untold) => untold = true,
             }
         }
         if !found.is_empty() || !(unfollowed || untold) {
@@ -3088,6 +3087,43 @@ impl Modules<'_> {
             Lookup::Unfollowed
         } else {
             Lookup::Untold
+        }
+    }
+
+    /// What `glob`, written in `from`, brings in under `name` for
+    /// [`Self::globbed_items`]: `None` for nothing, as for a glob of a
+    /// module the project does not hold; else what a lookup of the name in
+    /// the module it walks to finds.
+    fn glob_brings(
+        &self,
+        glob: &UsePath,
+        from: &RustModule,
+        name: &str,
+        seen: &mut OpenLookups,
+        through: bool,
+    ) -> Option<Lookup<Vec<Arc<Node>>>> {
+        #[cfg(test)]
+        tests::GLOB_WALKS.with(|walks| walks.set(walks.get() + 1));
+        let walked = self
+            .use_origin(&glob.segs, from)
+            .and_then(|origin| self.walk(&glob.segs, &origin, from, 0));
+        match walked {
+            // A glob of a module the project does not hold brings in
+            // nothing.
+            Ok(Walked::Outside) | Err(Stopped::Nowhere) => None,
+            Err(Stopped::Outside) if through => None,
+            Err(Stopped::Unfollowed | Stopped::Outside) => Some(Lookup::Unfollowed),
+            Ok(Walked::Module(module)) => {
+                let outside = (!self.module_within(from, &module)).then_some(from);
+                Some(self.module_items(
+                    &module,
+                    name,
+                    seen,
+                    from,
+                    outside,
+                    through || outside.is_some(),
+                ))
+            }
         }
     }
 
