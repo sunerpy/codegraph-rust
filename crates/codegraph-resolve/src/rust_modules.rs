@@ -3061,21 +3061,28 @@ impl Modules<'_> {
         let mut found = Vec::new();
         let mut unfollowed = false;
         let mut untold = false;
-        // Globs of one path written in one module walk alike: each such
-        // path is walked once, and every glob of it brings in what the
-        // first does.
-        let mut walked_once: HashMap<(&[String], RustModule), GlobBrought> = HashMap::new();
+        // Globs of one path written in one module walk alike: the walk of
+        // a path met a second time is kept, and every later glob of that
+        // path from that module brings in what it brought. Only repeated
+        // paths are kept, so globs of distinct paths keep no walk.
+        let mut met: HashMap<&[String], usize> = HashMap::new();
+        let mut kept: Vec<(RustModule, GlobBrought)> = Vec::new();
         for glob in globs {
             let from = from_of(glob);
-            let key = (glob.segs.as_slice(), from);
-            let brought = match walked_once.get(&key) {
-                Some(brought) => brought.clone(),
+            let segs = glob.segs.as_slice();
+            let brought = match met.get(segs).copied() {
                 None => {
-                    let from = &key.1;
-                    let brought = self.glob_brings(glob, from, name, seen, through);
-                    walked_once.insert(key, brought.clone());
+                    met.insert(segs, usize::MAX);
+                    self.glob_brings(glob, &from, name, seen, through)
+                }
+                Some(usize::MAX) => {
+                    let brought = self.glob_brings(glob, &from, name, seen, through);
+                    met.insert(segs, kept.len());
+                    kept.push((from, brought.clone()));
                     brought
                 }
+                Some(at) if kept[at].0 == from => kept[at].1.clone(),
+                Some(_) => self.glob_brings(glob, &from, name, seen, through),
             };
             match brought {
                 None => {}
