@@ -336,7 +336,9 @@ fn has_descendant_kind(node: Node<'_>, kind: &str) -> bool {
 ///   the guard's references are kept (upstream #2182
 ///   `rewriteNewerKotlinSyntax`);
 /// - a multi-dollar string (2.1), `$$"?(@.a == $x)"`, loses its prefix
-///   (upstream #2182);
+///   (upstream #2182), and a `${` in it with fewer `$` than the prefix, text
+///   that would otherwise read as a template once the prefix is gone, loses
+///   the `$` before its `{` ([`LayoutReader`]);
 /// - a type body opened and closed on one line, `class Ledger { fun post()
 ///   {} }`, ends its last member with `;`: the grammar wants a separator
 ///   after a body's last member, and without one two such bodies in a row
@@ -578,19 +580,23 @@ const HEAD_GOES_ON_WITH: &[&[u8]] = &[
 
 /// Reads a Kotlin text's tokens once, comments, strings, string templates,
 /// characters and backticked names apart from code, to find the type bodies
-/// written on one line: a `{` read where a `class`, `interface` or `object`
-/// keyword (not `::class`) of the same brace and parenthesis depth has no
-/// body yet opens a type body; a `;`, an `=`, a declaration keyword (`fun`,
-/// `val`, `var`, `typealias`, `init`, `import`, `package`) or a line that
-/// starts a new statement ends the wait.
+/// written on one line, the explicit backing fields in type bodies and the
+/// literal `${` of multi-dollar strings. A `{` read where a `class`,
+/// `interface` or `object` keyword (not `::class`) of the same brace and
+/// parenthesis depth has no body yet opens a type body; a `;`, an `=`, a
+/// declaration keyword (`fun`, `val`, `var`, `typealias`, `init`, `import`,
+/// `package`) or a line that starts a new statement ends the wait.
 ///
-/// One pass: every byte is read once, the frames and the heads waiting for
-/// a body are at most as many as the text nests, and a one-line body costs
-/// one comparison of line-break counts. A text the reader cannot follow to
-/// its end (a string, character, name or comment left open, a `}` closing
-/// nothing, a brace left open) gets none of its rewrites: what it read past
-/// such a point is not trusted. A misread head can only end a lambda's or
-/// block's last statement with `;`, which the grammar reads as before.
+/// One pass: every byte is read once (a backing field's type twice), the
+/// frames and the heads waiting for a body are at most as many as the text
+/// nests, and a one-line body costs one comparison of line-break counts.
+/// Its rewrites only put ASCII bytes where ASCII bytes were, never a line
+/// break, so every offset, line and UTF-16 column survives. A text the
+/// reader cannot follow to its end (a string, character, name or comment
+/// left open, a `}` closing nothing, a brace left open) gets none of its
+/// rewrites: what it read past such a point is not trusted. A misread head
+/// can only end a lambda's or block's last statement with `;`, which the
+/// grammar reads as before.
 struct LayoutReader<'a> {
     bytes: &'a [u8],
     at: usize,
@@ -879,6 +885,15 @@ impl<'a> LayoutReader<'a> {
                     if run >= dollars {
                         self.frames
                             .push(Frame::Code(Brace::new(Opens::Template, self.breaks)));
+                    } else {
+                        // Text in a multi-dollar string: without the prefix,
+                        // which upstream's rewrite blanks, the `$` before
+                        // `{` would start a template.
+                        self.fills.push(Fill {
+                            start: self.at - 2,
+                            end: self.at - 1,
+                            byte: b' ',
+                        });
                     }
                 }
             }
