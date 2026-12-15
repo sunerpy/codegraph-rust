@@ -656,7 +656,11 @@ its braces paired, its groups nested at most 64 deep and its paths, written out,
 within 16 bytes per byte of the tree; an inline module past those limits keys no
 entry, neither itself nor the `use`s, `mod` lines, `pub` modules and items written
 in it, while `mods`, `path_mods`, `items`, `renames` and `held` still hold what is
-written there and its declaration in a module within them stays), every list sorted. In every block path the second and later
+written there and its declaration in a module within them stays; a file whose row
+could take more than 16 bytes per byte of the file and 256 KiB, counted from what
+its text tells with its items bounded by its words, has no inline module told and no
+`use` read, so its row keys nothing by an inline module and holds no `use`), every
+list sorted. In every block path the second and later
 inline modules of one name in one module (cfg alternatives) are `name#2`,
 `name#3`, …, since a path from another file reads the first. `held`, `nested_mods`, `nested_path_mods`, `pub_mods`,
 `reaches` and `nested` are left out when empty. A Rust file with none of these and balanced braces has no row. They are written, withdrawn and checked like the head rows under

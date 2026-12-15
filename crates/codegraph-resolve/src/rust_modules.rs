@@ -109,7 +109,8 @@ pub(crate) struct ModBlock {
     pub(crate) parent: Option<usize>,
     /// Whether it can be told: it and every inline module around it nest
     /// no deeper than [`INLINE_MOD_MAX_DEPTH`], with a path of names no
-    /// longer than [`INLINE_MOD_MAX_PATH`] bytes. One that can't be is a
+    /// longer than [`INLINE_MOD_MAX_PATH`] bytes, and its file's module row
+    /// stays within its budget ([`ROW_MAX_PER_BYTE`]). One that can't be is a
     /// module whose lookups are [`Lookup::Untold`] (its file's braces read
     /// as untrusted), a walk steps on from it to nothing, and a module row
     /// keys no entry by it: neither the module itself nor the `use`s, `mod`
@@ -156,6 +157,15 @@ impl UsePath {
             "self".to_string()
         } else {
             self.reach.tag()
+        }
+    }
+
+    /// The bytes of its [`UsePath::tag`].
+    fn tag_len(&self) -> usize {
+        if self.marked && !self.is_pub() {
+            4
+        } else {
+            self.reach.tag_len()
         }
     }
 
@@ -240,6 +250,15 @@ impl Reach {
         }
     }
 
+    /// The bytes of its [`Reach::tag`].
+    fn tag_len(&self) -> usize {
+        match self {
+            Self::Pub | Self::Private => 1,
+            Self::Crate | Self::Super => 5,
+            Self::In(segs) => 3 + written_len(segs),
+        }
+    }
+
     /// How a module row writes it: `1` for `pub`, `0` for none, else
     /// `crate`, `super` or `in:<path>`.
     pub(crate) fn tag(&self) -> String {
@@ -269,8 +288,9 @@ pub(crate) struct RustLayout {
     pub(crate) balanced: bool,
     /// Whether every `use` reads to its `;` with its braces paired, its
     /// groups nested no deeper than [`USE_TREE_MAX_DEPTH`] and its paths
-    /// within [`USE_TREE_MAX_EXPANSION`], so `uses` holds all the file
-    /// binds.
+    /// within [`USE_TREE_MAX_EXPANSION`], and the file's module row stays
+    /// within its budget ([`ROW_MAX_PER_BYTE`]), so `uses` holds all the
+    /// file binds.
     pub(crate) uses_read: bool,
     /// `mod name;` with no `#[path]` of its own.
     pub(crate) mods: BTreeSet<String>,
@@ -302,6 +322,11 @@ pub(crate) struct RustLayout {
     std_named: Vec<usize>,
     /// The project's globs.
     globs: Vec<usize>,
+    /// The bounds [`RustLayout::row_weight`] gives its module row: by each
+    /// module's bytes, and by its distinct words (which the layout reads
+    /// only where the first passes the budget).
+    #[cfg(test)]
+    pub(crate) weights: (usize, usize),
 }
 
 /// A `use` item: where its match starts (the `;`, brace or whitespace before
@@ -594,6 +619,78 @@ pub(crate) const INLINE_MOD_MAX_DEPTH: usize = 64;
 /// nesting. The same scan found none longer than 125.
 pub(crate) const INLINE_MOD_MAX_PATH: usize = 1024;
 
+/// How many bytes a module row ([`ModuleRow`]) may take per byte of its
+/// file, past [`ROW_MAX_BASE`]. A row writes each inline module's path of
+/// names in every entry of the module and a `use` item's reach in every
+/// binding it makes, so a long path or reach before many short entries
+/// writes far more than the file holds: a file whose row could take more
+/// than this can't be told ([`RustLayout::row_weight`]), as if none of its
+/// inline modules could be and none of its `use`s read. Real files' rows
+/// take a few bytes per byte: a scan of 77,482 crates.io sources found
+/// none past 3, and no bound past 29% of its budget.
+pub(crate) const ROW_MAX_PER_BYTE: usize = 16;
+
+/// The bytes a module row may take beside [`ROW_MAX_PER_BYTE`] per byte of
+/// its file: room for what inline modules nested to the readers' limits
+/// write of their paths in a short file. Each of 64 nested modules writes
+/// its path, of up to 1,024 bytes, in the row's inline modules and its
+/// `pub` modules, a few times 64 KiB in all, which a file of a kilobyte
+/// holds.
+pub(crate) const ROW_MAX_BASE: usize = 256 * 1024;
+
+/// The bytes of a module row's frame, with every field written and empty,
+/// or more.
+const ROW_FRAME: usize = 256;
+
+/// The bytes `segs` take written out as `a::b::c`.
+fn written_len(segs: &[String]) -> usize {
+    segs.iter()
+        .map(|seg| seg.len() + 2)
+        .sum::<usize>()
+        .saturating_sub(2)
+}
+
+/// The bytes of the `#n` that keeps the `n`th of one name in one module
+/// apart in a row: none for the first.
+fn nth_len(nth: usize) -> usize {
+    if nth < 2 {
+        0
+    } else {
+        1 + nth.to_string().len()
+    }
+}
+
+/// The words of `text` in order, each with its offset: runs of
+/// alphanumeric chars and `_`, a raw identifier's `r#` kept with its name.
+/// Every name an item declares is one of them.
+fn words_of(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut chars = text.char_indices().peekable();
+    std::iter::from_fn(move || {
+        loop {
+            let (start, first) = chars.next()?;
+            if !is_word(first) {
+                continue;
+            }
+            let mut end = start + first.len_utf8();
+            while let Some(&(at, c)) = chars.peek() {
+                if is_word(c) {
+                    end = at + c.len_utf8();
+                } else if c == '#'
+                    && &text[start..end] == "r"
+                    && text[at + 1..].starts_with(is_word)
+                {
+                    end = at + 1;
+                } else {
+                    break;
+                }
+                chars.next();
+            }
+            return Some((start, &text[start..end]));
+        }
+    })
+}
+
 /// What one `use` tree binds, by the path each binding names:
 /// `crate::sync::{watch::{self, Receiver as Rx}, *}` binds `watch` to
 /// `crate::sync::watch` and `Rx` to `crate::sync::watch::Receiver`, and
@@ -625,9 +722,7 @@ struct Unread;
 /// Takes the bytes of `segs` written out as `a::b::c` from `budget`, which
 /// is what a binding's path may still hold; [`Unread`] when it holds less.
 fn spend(segs: &[String], budget: &mut usize) -> Result<(), Unread> {
-    let written = segs.iter().map(|seg| seg.len() + 2).sum::<usize>();
-    let written = written.saturating_sub(2);
-    *budget = budget.checked_sub(written).ok_or(Unread)?;
+    *budget = budget.checked_sub(written_len(segs)).ok_or(Unread)?;
     Ok(())
 }
 
@@ -778,11 +873,12 @@ enum Brace {
 impl RustLayout {
     /// Read `source`'s layout.
     pub(crate) fn read(source: &str) -> Self {
-        Self::of_code(&blank_rust_code(source))
+        Self::of_code(source, &blank_rust_code(source))
     }
 
-    /// The layout of a Rust file's blanked text ([`blank_rust_code`]).
-    fn of_code(code: &str) -> Self {
+    /// The layout of a Rust file, `text`, by its blanked text, `code`
+    /// ([`blank_rust_code`]).
+    fn of_code(text: &str, code: &str) -> Self {
         let bytes = code.as_bytes();
         let mut layout = Self {
             balanced: true,
@@ -805,23 +901,37 @@ impl RustLayout {
         let mut open: Vec<Option<usize>> = Vec::new();
         let mut inner: Option<usize> = None;
         let mut block_index: HashMap<usize, usize> = HashMap::new();
-        // Each block's depth and the length of its path of names.
-        let mut measures: Vec<(usize, usize)> = Vec::new();
+        // Each block's depth, the length of its path of names and, for one
+        // that can be told, the bytes a module row writes for that path,
+        // with the `#n` of the second and later of one name in one module.
+        let mut measures: Vec<(usize, usize, usize)> = Vec::new();
+        let mut nth: HashMap<(Option<usize>, &str), usize> = HashMap::new();
         for &at in &braces {
             if bytes[at] == b'{' {
                 let block = heads.get(&at).map(|name| {
-                    let (depth, path, told) = match inner.map(|parent| block_index[&parent]) {
-                        Some(index) => {
-                            let (depth, path) = measures[index];
-                            (depth + 1, path + 1 + name.len(), layout.blocks[index].told)
-                        }
-                        None => (1, name.len(), true),
-                    };
+                    let (depth, path, written, told) =
+                        match inner.map(|parent| block_index[&parent]) {
+                            Some(index) => {
+                                let (depth, path, written) = measures[index];
+                                (
+                                    depth + 1,
+                                    path + 1 + name.len(),
+                                    written + 1,
+                                    layout.blocks[index].told,
+                                )
+                            }
+                            None => (1, name.len(), 0, true),
+                        };
                     let told = told && depth <= INLINE_MOD_MAX_DEPTH && path <= INLINE_MOD_MAX_PATH;
-                    if !told {
+                    let written = if told {
+                        let count = nth.entry((inner, name.as_str())).or_insert(0);
+                        *count += 1;
+                        written + name.len() + nth_len(*count)
+                    } else {
                         layout.balanced = false;
-                    }
-                    measures.push((depth, path));
+                        0
+                    };
+                    measures.push((depth, path, written));
                     layout.blocks.push(ModBlock {
                         name: name.clone(),
                         open: at,
@@ -947,6 +1057,26 @@ impl RustLayout {
         for (at, inside) in restricted_pubs(code) {
             layout.restricted.push((at, Reach::of_restriction(inside)));
         }
+        // A file whose module row could pass its budget can't be told: the
+        // bound by each module's bytes first, then, past it, the closer one
+        // by each module's distinct words.
+        let written: Vec<usize> = measures.iter().map(|(_, _, written)| *written).collect();
+        let budget = text
+            .len()
+            .saturating_mul(ROW_MAX_PER_BYTE)
+            .saturating_add(ROW_MAX_BASE);
+        let cheap = layout.row_weight(text, &written, &block_index, false);
+        let precise =
+            (cheap > budget).then(|| layout.row_weight(text, &written, &block_index, true));
+        #[cfg(test)]
+        {
+            let precise =
+                precise.unwrap_or_else(|| layout.row_weight(text, &written, &block_index, true));
+            layout.weights = (cheap, precise);
+        }
+        if precise.is_some_and(|precise| precise > budget) {
+            layout.untell();
+        }
         // Kept for the whole pass, once per file: no room past what it holds.
         layout.named.shrink_to_fit();
         layout.std_named.shrink_to_fit();
@@ -957,6 +1087,137 @@ impl RustLayout {
         layout.impl_bodies.shrink_to_fit();
         layout.restricted.shrink_to_fit();
         layout
+    }
+
+    /// At most how many bytes the module row of the file `text` takes
+    /// ([`ModuleRow::of`], encoded), `written` holding the bytes the row
+    /// writes for each block's path (by index; `index` maps a block's open
+    /// brace to it). What the layout reads, the row writes as it is: each
+    /// `use` binding with its reach and its block's path, each rename, each
+    /// inline module, `mod` line, `pub` module and restricted `pub` with
+    /// its block's path. What the row reads from the file's nodes is
+    /// bounded: an inline module's items by the bytes of its own text (its
+    /// text less its inner modules'), or with `precise` by its distinct
+    /// words ([`words_of`]), each item's name being one; the names of those
+    /// items and of the restricted ones, the file's items and its held
+    /// `let`s each by the file's bytes, since each is a name the text
+    /// writes with at least as many bytes around it as the row does.
+    pub(crate) fn row_weight(
+        &self,
+        text: &str,
+        written: &[usize],
+        index: &HashMap<usize, usize>,
+        precise: bool,
+    ) -> usize {
+        let told = |open: Option<usize>| open.is_none_or(|open| self.blocks[index[&open]].told);
+        let path = |open: Option<usize>| open.map_or(0, |open| written[index[&open]]);
+        let mut weight = ROW_FRAME + 4 * text.len();
+        weight += self
+            .mods
+            .iter()
+            .chain(&self.path_mods)
+            .map(|name| name.len() + 3)
+            .sum::<usize>();
+        let mut nth: HashMap<(Option<usize>, &str), usize> = HashMap::new();
+        for used in &self.uses {
+            if let (Some(local), Some(leaf)) = (&used.local, used.segs.last())
+                && leaf != local
+            {
+                weight += leaf.len() + local.len() + 8;
+            }
+            if used.scope.is_some() {
+                continue;
+            }
+            let open = self.block_at(used.at);
+            if !told(open) {
+                continue;
+            }
+            let local = used.local.as_deref().unwrap_or("*");
+            let count = nth.entry((open, local)).or_insert(0);
+            *count += 1;
+            weight += used.tag_len()
+                + path(open)
+                + written_len(&used.segs)
+                + local.len()
+                + nth_len(*count)
+                + 6;
+        }
+        for (open, name) in self.mod_lines.iter().chain(&self.path_mod_lines) {
+            if told(*open) {
+                weight += path(*open) + name.len() + 4;
+            }
+        }
+        for ((open, name), reach) in &self.mod_decls {
+            if told(*open) && *reach != Reach::Private {
+                weight += path(*open) + name.len() + reach.tag_len() + 5;
+            }
+        }
+        for (at, reach) in &self.restricted {
+            let open = self.block_at(*at);
+            if told(open) {
+                weight += path(open) + reach.tag_len() + 13;
+            }
+        }
+        let items = if precise {
+            self.own_words(text, index)
+        } else {
+            self.own_lens(text.len(), index)
+        };
+        for (at, block) in self.blocks.iter().enumerate() {
+            if block.told {
+                weight += written[at] + 3 + (written[at] + 4) * items[at];
+            }
+        }
+        weight
+    }
+
+    /// The bytes of each block's own text (its text less its inner
+    /// modules'), by index.
+    fn own_lens(&self, len: usize, index: &HashMap<usize, usize>) -> Vec<usize> {
+        let mut lens = vec![0; self.blocks.len()];
+        for (at, (start, open)) in self.spans.iter().enumerate() {
+            let end = self.spans.get(at + 1).map_or(len, |(next, _)| *next);
+            if let Some(open) = open {
+                lens[index[open]] += end.saturating_sub(*start);
+            }
+        }
+        lens
+    }
+
+    /// The distinct words of each block's own text that can be told, by
+    /// index.
+    fn own_words(&self, text: &str, index: &HashMap<usize, usize>) -> Vec<usize> {
+        let mut counts = vec![0; self.blocks.len()];
+        let mut seen: HashSet<(usize, &str)> = HashSet::new();
+        let mut span = 0;
+        for (at, word) in words_of(text) {
+            while span < self.spans.len() && self.spans[span].0 <= at {
+                span += 1;
+            }
+            let Some(open) = span.checked_sub(1).and_then(|span| self.spans[span].1) else {
+                continue;
+            };
+            let block = index[&open];
+            if self.blocks[block].told && seen.insert((block, word)) {
+                counts[block] += 1;
+            }
+        }
+        counts
+    }
+
+    /// Leaves the file untold, as one whose module row could pass its
+    /// budget ([`ROW_MAX_PER_BYTE`]): none of its inline modules can be told
+    /// and none of its `use`s is read.
+    fn untell(&mut self) {
+        for block in &mut self.blocks {
+            block.told = false;
+        }
+        self.balanced = false;
+        self.uses_read = false;
+        self.uses = Vec::new();
+        self.named = Vec::new();
+        self.std_named = Vec::new();
+        self.globs = Vec::new();
     }
 
     /// How far an item whose text starts at `at` reaches, by its `pub`:
@@ -3756,9 +4017,12 @@ pub struct ModuleRow {
     /// Whether its braces close, its inline modules nest no deeper and no
     /// longer than its readers go, and every `use` reads to its `;` with
     /// its braces paired, its groups nested no deeper and its paths no
-    /// longer than its readers go. An inline module past those limits keys
-    /// no entry of the row ([`ModBlock::told`]); the file-wide sets still
-    /// hold what is written in it.
+    /// longer than its readers go, and the row could take no more than its
+    /// budget ([`ROW_MAX_PER_BYTE`] per byte of the file and
+    /// [`ROW_MAX_BASE`]). An inline module past those limits keys no entry
+    /// of the row ([`ModBlock::told`]); the file-wide sets still hold what
+    /// is written in it. A file whose row could pass its budget has no
+    /// inline module told and no `use` read.
     pub balanced: bool,
 }
 
@@ -3766,7 +4030,7 @@ impl ModuleRow {
     /// The row of `text`, a Rust file whose extraction gave `nodes`.
     pub fn of(text: &str, nodes: &[Node]) -> Self {
         let code = blank_rust_code(text);
-        let layout = RustLayout::of_code(&code);
+        let layout = RustLayout::of_code(text, &code);
         let lines = LineIndex::new(text);
         // Each inline module's path of names from the file's top level. The
         // second and later inline modules of one name in one module (cfg
@@ -5343,6 +5607,113 @@ fn reuse() {}
             }
         }
         assert!(past.is_empty(), "{}", past.join("\n"));
+    }
+
+    /// The item nodes an extractor gives the functions, structs, constants
+    /// and statics of `text`, each from where its text starts, a `pub(…)`
+    /// with it.
+    fn item_nodes(text: &str) -> Vec<Node> {
+        let pattern = Regex::new(
+            r"(?:pub(?:\([^)]*\))?\s+)?(?:fn|struct|const|static)\s+([A-Za-z_][A-Za-z0-9_]*)",
+        )
+        .expect("item pattern");
+        let (mut line, mut line_start, mut scanned) = (1i64, 0usize, 0usize);
+        let mut nodes = Vec::new();
+        for captures in pattern.captures_iter(text) {
+            let start = captures.get(0).expect("whole match").start();
+            for (at, _) in text[scanned..start].match_indices('\n') {
+                line += 1;
+                line_start = scanned + at + 1;
+            }
+            scanned = start;
+            let name = captures[1].to_string();
+            let column = i64::try_from(start - line_start).expect("a column");
+            nodes.push(Node {
+                id: format!("function:{name}:{start}"),
+                kind: NodeKind::Function,
+                name: name.clone(),
+                qualified_name: name,
+                file_path: "src/deep.rs".to_string(),
+                language: Language::Rust,
+                start_line: line,
+                end_line: line,
+                start_column: column,
+                end_column: column + 1,
+                docstring: None,
+                signature: None,
+                visibility: Some("public".to_string()),
+                is_exported: true,
+                is_async: false,
+                is_static: false,
+                is_abstract: false,
+                decorators: Vec::new(),
+                type_parameters: Vec::new(),
+                return_type: None,
+                updated_at: 0,
+            });
+        }
+        nodes
+    }
+
+    /// A row stays within [`ROW_MAX_PER_BYTE`] per byte of its file and
+    /// [`ROW_MAX_BASE`], told or not: a file the layout tells writes no
+    /// more than [`RustLayout::row_weight`] bounds, which is within that
+    /// budget, and one whose bound passes it is left untold. Shapes of
+    /// growing size near the budget and past it, with item nodes for the
+    /// items they declare: restricted functions, globs, `pub mod` lines and
+    /// modules in macro input in modules with long names, globs under a
+    /// long reach, `pub use` lines and restricted statics with `mod` lines
+    /// 64 modules deep.
+    #[test]
+    fn a_row_stays_within_its_bound_and_its_budget() {
+        let lines = |count: usize, line: &str| -> String {
+            (0..count)
+                .map(|i| line.replace('#', &i.to_string()))
+                .collect()
+        };
+        let mut texts = Vec::new();
+        for count in [10, 100, 300, 1_000, 3_000] {
+            texts.push(long_module(1000, &lines(count, "pub(crate) fn f#() {}\n")));
+            texts.push(long_module(
+                1024,
+                &format!("use a::{{{}}};", "*,".repeat(count)),
+            ));
+            texts.push(long_module(1000, &lines(count, "pub mod b#;")));
+            texts.push(long_module(1000, &"m!{mod a{mod a{}}}".repeat(count)));
+            texts.push(format!(
+                "pub(in crate::{}) use a::{{{}}};\n",
+                "a".repeat(140),
+                "*,".repeat(count)
+            ));
+            texts.push(nested_mods(64, &lines(count, "pub use crate::m::x#;\n")));
+            texts.push(format!(
+                "{}{}{}\n",
+                format!("pub mod {} {{", "m".repeat(15)).repeat(64),
+                lines(count, "pub(crate) static S#: u8 = 0;\nmod l#;\n"),
+                "}".repeat(64)
+            ));
+        }
+        let (mut told, mut untold) = (0, 0);
+        for text in &texts {
+            let layout = RustLayout::read(text);
+            let row = ModuleRow::of(text, &item_nodes(text)).encode().len();
+            let budget = ROW_MAX_PER_BYTE * text.len() + ROW_MAX_BASE;
+            let (cheap, precise) = layout.weights;
+            let label = &text[..text.len().min(60)];
+            assert!(row <= budget, "{label}: a {row}-byte row past {budget}");
+            assert!(precise <= cheap, "{label}: bounds {cheap}, {precise}");
+            if precise > budget {
+                untold += 1;
+                assert!(!layout.balanced && layout.uses.is_empty(), "{label}");
+            } else {
+                told += 1;
+                assert!(
+                    row <= precise,
+                    "{label}: a {row}-byte row past its bound {precise}"
+                );
+            }
+        }
+        assert!(told >= 10 && untold >= 10, "{told} told, {untold} untold");
     }
 
     /// [`RustLayout::block_at`] finds the block a scan of every block finds: the last
