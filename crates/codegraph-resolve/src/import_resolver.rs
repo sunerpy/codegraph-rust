@@ -12,6 +12,7 @@ use crate::name_matcher::{
 };
 use crate::path_aliases::apply_aliases;
 use crate::pathutil;
+use crate::rust_modules::USE_TREE_MAX_DEPTH;
 use crate::source_facts::SourceFacts;
 use crate::types::{ImportMapping, ReExport, RefView, ResolutionContext, ResolvedBy, ResolvedRef};
 use crate::workspace_packages::resolve_workspace_import;
@@ -1307,7 +1308,8 @@ fn strip_js_comments(content: &str) -> String {
 /// declaration, as Rust reads them: each tree ends at its own `;`, the first
 /// outside its braces, and a `use` right after that `;` is read on its own;
 /// anything else after it ends the line's reading. A tree whose braces don't
-/// pair binds nothing, and nothing after it on its line is read.
+/// pair, or whose groups nest deeper than `USE_TREE_MAX_DEPTH` (64), binds
+/// nothing, and nothing after it on its line is read.
 ///
 /// Paths are returned verbatim so the caller decides locality — this function has
 /// no notion of in-repo.
@@ -1324,7 +1326,7 @@ pub fn extract_rust_use_bindings(content: &str) -> Vec<(String, String)> {
             };
             let body = tree.trim();
             if !body.is_empty() {
-                expand_rust_use_tree("", body, &mut out);
+                expand_rust_use_tree(&mut String::new(), body, &mut out);
             }
             let Some(after) = after else {
                 break;
@@ -1338,11 +1340,14 @@ pub fn extract_rust_use_bindings(content: &str) -> Vec<(String, String)> {
 /// The `use` tree `text` starts with, up to the `;` that ends it (the first
 /// outside its braces), and what follows that `;`; the whole of `text` when
 /// no `;` ends the tree. `None` when its braces don't pair: a `}` that closes
-/// nothing, or a `{` left open.
+/// nothing, or a `{` left open; and when its groups nest deeper than
+/// [`USE_TREE_MAX_DEPTH`], which [`expand_rust_use_tree`] would enter one
+/// call deeper each.
 fn split_rust_use_tree(text: &str) -> Option<(&str, Option<&str>)> {
     let mut depth = 0usize;
     for (at, byte) in text.bytes().enumerate() {
         match byte {
+            b'{' if depth == USE_TREE_MAX_DEPTH => return None,
             b'{' => depth += 1,
             b'}' => depth = depth.checked_sub(1)?,
             b';' if depth == 0 => return Some((&text[..at], Some(&text[at + 1..]))),
@@ -1370,8 +1375,10 @@ fn rust_use_group_close(text: &str, open: usize) -> Option<usize> {
     None
 }
 
-/// Expand one `use` tree body under `prefix`, appending each `(local_name, path)`.
-fn expand_rust_use_tree(prefix: &str, body: &str, out: &mut Vec<(String, String)>) {
+/// Expand one `use` tree body under `prefix`, appending each `(local_name, path)`,
+/// and leave `prefix` as it was. Each group is one call deeper, so a tree
+/// [`split_rust_use_tree`] gives takes at most [`USE_TREE_MAX_DEPTH`].
+fn expand_rust_use_tree(prefix: &mut String, body: &str, out: &mut Vec<(String, String)>) {
     let body = body.trim();
     if body.is_empty() {
         return;
@@ -1389,10 +1396,12 @@ fn expand_rust_use_tree(prefix: &str, body: &str, out: &mut Vec<(String, String)
             return;
         }
         let inner = &body[open + 1..close];
-        let nested_prefix = join_rust_path(prefix, head);
+        let outer = prefix.len();
+        push_rust_path(prefix, head);
         for member in split_top_level_commas(inner) {
-            expand_rust_use_tree(&nested_prefix, &member, out);
+            expand_rust_use_tree(prefix, &member, out);
         }
+        prefix.truncate(outer);
         return;
     }
     if body.ends_with('*') {
@@ -1425,6 +1434,17 @@ fn join_rust_path(prefix: &str, segment: &str) -> String {
         (true, _) => segment.to_string(),
         (false, true) => prefix.to_string(),
         (false, false) => format!("{prefix}::{segment}"),
+    }
+}
+
+/// [`join_rust_path`] in place: `path` becomes the join of itself and
+/// `segment`.
+fn push_rust_path(path: &mut String, segment: &str) {
+    if path.is_empty() {
+        path.push_str(segment);
+    } else if !segment.is_empty() {
+        path.push_str("::");
+        path.push_str(segment);
     }
 }
 

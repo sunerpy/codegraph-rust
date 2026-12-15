@@ -252,8 +252,9 @@ pub(crate) struct RustLayout {
     /// Whether every brace closes, so `blocks` and the scopes can be
     /// trusted.
     pub(crate) balanced: bool,
-    /// Whether every `use` reads to its `;` with its braces paired, so
-    /// `uses` holds all the file binds.
+    /// Whether every `use` reads to its `;` with its braces paired and its
+    /// groups nested no deeper than [`USE_TREE_MAX_DEPTH`], so `uses` holds
+    /// all the file binds.
     pub(crate) uses_read: bool,
     /// `mod name;` with no `#[path]` of its own.
     pub(crate) mods: BTreeSet<String>,
@@ -547,31 +548,46 @@ fn tail_before(text: &str, end: usize, back: usize) -> &str {
     &text[start..end]
 }
 
+/// How many groups deep a `use` tree's readers go: `a::{b::{c}}` nests
+/// two. Each group a reader enters is one call deeper on its stack, and a
+/// stack overflow aborts the whole process, so a tree nested deeper is not
+/// read at all, as one whose braces don't pair. Real trees nest a few
+/// groups: a scan of crates.io sources found none deeper than 8.
+pub(crate) const USE_TREE_MAX_DEPTH: usize = 64;
+
 /// What one `use` tree binds, by the path each binding names:
 /// `crate::sync::{watch::{self, Receiver as Rx}, *}` binds `watch` to
 /// `crate::sync::watch` and `Rx` to `crate::sync::watch::Receiver`, and
-/// globs `crate::sync` (local `None`).
-pub(crate) fn use_tree_bindings(tree: &str) -> Vec<(Vec<String>, Option<String>)> {
+/// globs `crate::sync` (local `None`). `None` when the reader would go more
+/// than [`USE_TREE_MAX_DEPTH`] groups deep: such a tree is not read.
+pub(crate) fn use_tree_bindings(tree: &str) -> Option<Vec<(Vec<String>, Option<String>)>> {
     let tokens = use_tokens(tree);
     let mut out = Vec::new();
+    let mut segs = Vec::new();
     let mut at = 0;
     while at < tokens.len() {
         let before = at;
-        read_use_tree(&tokens, &mut at, &[], &mut out);
+        read_use_tree(&tokens, &mut at, &mut segs, 0, &mut out).ok()?;
         if at == before {
             at += 1;
         }
     }
-    out
+    Some(out)
 }
 
+/// A `use` tree's group nested past [`USE_TREE_MAX_DEPTH`].
+struct TooDeep;
+
+/// Reads one tree from `tokens[*at]` on, `depth` groups in, under the path
+/// `segs` holds, which it leaves as it found it.
 fn read_use_tree(
     tokens: &[&str],
     at: &mut usize,
-    prefix: &[String],
+    segs: &mut Vec<String>,
+    depth: usize,
     out: &mut Vec<(Vec<String>, Option<String>)>,
-) {
-    let mut segs: Vec<String> = prefix.to_vec();
+) -> Result<(), TooDeep> {
+    let prefix = segs.len();
     while *at < tokens.len() {
         let token = tokens[*at];
         if token == "::" {
@@ -580,22 +596,27 @@ fn read_use_tree(
         }
         if token == "*" {
             *at += 1;
-            out.push((segs, None));
-            return;
+            out.push((segs.clone(), None));
+            segs.truncate(prefix);
+            return Ok(());
         }
         if token == "{" {
+            if depth == USE_TREE_MAX_DEPTH {
+                return Err(TooDeep);
+            }
             *at += 1;
             while *at < tokens.len() && tokens[*at] != "}" {
                 let before = *at;
-                read_use_tree(tokens, at, &segs, out);
+                read_use_tree(tokens, at, segs, depth + 1, out)?;
                 if tokens.get(*at) == Some(&",") || *at == before {
                     *at += 1;
                 }
             }
             *at += 1;
-            return;
+            segs.truncate(prefix);
+            return Ok(());
         }
-        if token == "," || token == "}" || (token == "as" && segs.len() > prefix.len()) {
+        if token == "," || token == "}" || (token == "as" && segs.len() > prefix) {
             break;
         }
         segs.push(token.strip_prefix("r#").unwrap_or(token).to_string());
@@ -604,26 +625,29 @@ fn read_use_tree(
             break;
         }
     }
-    if segs.len() == prefix.len() {
-        return;
+    if segs.len() == prefix {
+        return Ok(());
     }
+    let mut path = segs.clone();
+    segs.truncate(prefix);
     let mut local: Option<String> = None;
     if tokens.get(*at) == Some(&"as") {
         local = tokens.get(*at + 1).map(|alias| (*alias).to_string());
         *at += 2;
     }
     // `watch::{self, …}` binds the module itself.
-    if segs.last().is_some_and(|last| last == "self") {
-        segs.pop();
+    if path.last().is_some_and(|last| last == "self") {
+        path.pop();
     }
-    let local = local.or_else(|| segs.last().cloned());
+    let local = local.or_else(|| path.last().cloned());
     if let Some(local) = local
-        && !segs.is_empty()
+        && !path.is_empty()
         && local != "_"
         && is_identifier(&local)
     {
-        out.push((segs, Some(local)));
+        out.push((path, Some(local)));
     }
+    Ok(())
 }
 
 /// Whether the `{` at `at` opens a macro's input: `name! {`,
@@ -767,7 +791,12 @@ impl RustLayout {
         for (index, (at, _, tree, reach)) in items.into_iter().enumerate() {
             let scope = scopes.as_ref().and_then(|scopes| scopes[index]);
             let marked = marks[index];
-            for (segs, local) in use_tree_bindings(&tree) {
+            // A tree nested too deep to read binds nothing, and can't be read.
+            let Some(bindings) = use_tree_bindings(&tree) else {
+                layout.uses_read = false;
+                continue;
+            };
+            for (segs, local) in bindings {
                 // A macro's own `use $crate::…` names no module of this file's.
                 if segs.first().is_none_or(|first| first.starts_with('$')) {
                     continue;
@@ -3617,7 +3646,7 @@ pub struct ModuleRow {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub nested: BTreeSet<String>,
     /// Whether its braces close and every `use` reads to its `;` with its
-    /// braces paired.
+    /// braces paired and its groups nested no deeper than its readers go.
     pub balanced: bool,
 }
 
@@ -3865,7 +3894,8 @@ mod tests {
     fn a_use_tree_binds_each_leaf_by_its_path() {
         let bindings = use_tree_bindings(
             "crate::sync::{watch::{self, Receiver as Rx}, *, r#type::Kind, _hidden as _}",
-        );
+        )
+        .expect("a tree two groups deep is read");
         let shown: Vec<String> = bindings
             .into_iter()
             .map(|(segs, local)| {
@@ -4237,7 +4267,8 @@ fn reuse() {}
             ]
         );
         assert_eq!(
-            use_tree_bindings("super::r#mod::{$x, r#, ::y , *}"),
+            use_tree_bindings("super::r#mod::{$x, r#, ::y , *}")
+                .expect("a tree one group deep is read"),
             [
                 (
                     vec!["super".to_string(), "mod".to_string(), "r".to_string()],
