@@ -133,8 +133,6 @@
   - value references in `.jsx` files (`has_value_refs` lacks JSX, OD-B68);
   - a shorter sync-convergence matrix on Windows CI, such as an in-process CLI
     driver (OD-B77);
-  - running the synthesis passes in parallel, W9-00's row 9, `DEFER` with its
-    prefilter result (OD-B93);
   - a session keeps the slot of a project it opened through `projectPath`
     until the session ends (over HTTP, until the server restarts, since all
     its sessions share one broker), even after the project folder is deleted.
@@ -373,6 +371,38 @@ below remain immutable historical evidence.
 > that records colby parity — do not infer it from `Cargo.toml`.
 
 ## Sync log
+
+### 2026-12-14 — The synthesis passes run at once
+
+Not an upstream port: a Rust-side performance change. Upstream's full index
+hands its synthesis passes to its resolver pool, one pass to a worker at a
+time, the heaviest first by a fixed cost table, and merges them by registry
+index (`src/resolution/callback-synthesizer.ts:5425-5460` at `17395382`); its
+sync runs them one after another on its main thread.
+
+The stage still runs its two Go prerequisite steps one after another. It then
+runs the passes whose gates open at once on up to six threads of the rayon
+pool it runs in, the heaviest first by a cost table measured on this engine,
+when two passes or more run, the pool has more than one thread and the index
+holds 32 files or more. That holds for `init`, `index`, a migration, a rebuild and a
+sync's step-by-step stage. Each pass reads the stage's shared state through a
+view of its own, with its own record of what it read. The writer's one store
+connection is shared behind a lock, one query at a time; no other connection
+is opened, and the index lease and state gates are untouched
+([`architecture.md`](../architecture.md#synthesis)). The merge reads the
+passes' outputs in registry order, so the edges, each step's record and the
+steps run and kept are the ones a run one after another leaves. This takes
+running the synthesis passes in parallel (OD-B93) off the list left for the
+next round. It is on the branch and unreleased.
+
+The graph and the schema are unchanged, so there is no extraction-version
+bump, and the MCP structural goldens are unchanged. With the passes running at
+once, their `CODEGRAPH_PHASE_TIMINGS` lines overlap and can add up to more than
+the stage ([`cli.md`](../cli.md#index-diagnostics)). A resolve test runs the
+stage at 1 and 32 threads over one index, whole and step by step after an
+edit, and a CLI test indexes and syncs the synthesis and Vue corpora with
+`RAYON_NUM_THREADS` 1 and 32; both compare the edges, every synthesis record
+and the steps run and kept.
 
 ### 2026-12-13 — A read-only open reads a published index in place
 

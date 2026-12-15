@@ -475,10 +475,10 @@ left with its file alone (`go-method-contains`, no provenance, as a parsed
 `contains` edge has), and a Go struct's or defined type's `implements` edge to
 each interface its method set covers, embeddings and the methods of embedded
 standard-library types included, at the interface's parameter and result
-counts (`go-implements`). It runs its passes in
-upstream's registry order, merges their edges (the first pass to pair a source
-and a target keeps the pair), and replaces the synthesized edges in one
-transaction, an edge whose identity a base edge holds being ignored while its
+counts (`go-implements`). It runs its passes, at once on several threads
+when it can (the end of this section says when), merges their edges in
+upstream's registry order (the first pass to pair a source and a target keeps
+the pair), and replaces the synthesized edges in one transaction, an edge whose identity a base edge holds being ignored while its
 pair stays taken. It writes only the difference: an edge it makes again
 unchanged keeps its row and id, the stored ones it no longer makes, or makes
 differently, go, and the new ones come, so the rows are the ones deleting
@@ -739,6 +739,89 @@ once read, another text or one that does not decode. A step that probed the
 disk, listed a directory, read a table built from the store, or read a drifted
 file is never kept. The TEMP objects live in the connection's temporary schema
 and never reach the database file.
+
+The prerequisite steps run one after another, each adding its edges to the
+overlay the next one and the passes read. The passes whose gates open then run
+on up to six threads: the stage's own thread and threads of the rayon pool the
+stage runs in, the process's pool or a rebuild's bounded one, as many in all as
+the pool has threads. They run at once when two of them or more run, the pool
+has more than one thread and the index holds 32 files or more; otherwise one
+after another. Each of those threads takes the next pass from one queue,
+ordered by a cost table measured on this engine, the heaviest first, as
+upstream's full index hands its passes to its worker pool of at most six. The
+heaviest pass bounds the stage, and more threads only contend for the one
+store connection and the CPU. The stage's own thread takes the heaviest pass
+before the others start. With glibc, the C library of builds for the
+`linux-gnu` targets, each thread allocates from an arena of its own and memory
+one arena frees is not another's, so that pass allocates from the memory the
+stage's thread freed earlier in the run, as a run one after another does. With
+other allocators, such as the mimalloc the static Linux release builds use, the
+choice does no harm: the same number of threads run passes either way. The
+outputs are merged in registry
+order whatever order the passes finished in, so the edges, each step's record
+and the steps run and kept are those of a run one after another. A sync's
+step-by-step stage runs the steps it runs again the same way, and reads the
+kept steps' outputs as before.
+
+A stage whose passes fail fails as a run one after another does, which stops at
+the first pass that fails in registry order. Run at once, the passes' errors
+and panics are kept per pass. The first failure in registry order wins, even
+when a later pass failed first in time: an error is the stage's error, and a
+panic goes on with that pass's payload. A thread does not start a pass that
+comes after a failure already seen, and a pass already started runs to its end
+and its result is dropped. This relies on panics unwinding, as in every
+profile of the workspace (the release profile sets `panic = "unwind"`). Under
+`panic = "abort"`, the first panic in time would end the process, even after an
+earlier pass's error.
+
+The steps share one stage state:
+
+- the store, through the writer's one connection behind a lock, one query at a
+  time; the stage opens no other connection. A view's own reads hold the lock
+  for one store call each. The resolution context a step reads through is the
+  plain one, kept apart from the store between calls: each call holds the lock
+  for the whole of the context's method, the configuration files it may read
+  from disk included, and runs the context's code over the store. That code is
+  compiled once, so reference resolution and every other caller of the plain
+  context run it over their own borrow of the store, with no lock and no
+  branch;
+- the overlay, which only the stage adds to, between the prerequisite steps;
+- the files' rows, and their texts: those read before the first step are read
+  without a lock, and any other read is cached under one, the first read of a
+  file being the one every later read is given;
+- the reader of the files the index does not hold;
+- the route tables, each built once under the tables' lock, with what its build
+  read. They are of the type the plain context holds, so the routers' table
+  code is compiled once for reference resolution and the stage. A step's view
+  names the step's recorder for its thread when it hands the tables out, and
+  each build or reuse on that thread is told to that recorder.
+
+Each step reads that state through a `View` of its own, with its own recorder,
+so steps that run at once record apart, and a route table's build joins the
+footprint of every step that reads the table, whichever step built it.
+
+A new or changed pass keeps to the same rules:
+
+- It reads the base graph and the files only through its `View` and the context
+  the view hands out. The view is `Send` and `Sync`, and a test keeps it so. The
+  context is `Send` but not `Sync`, so a pass uses it only on its own thread.
+- It keeps its working state in its own values and writes nothing another pass
+  reads.
+- It reads no other pass's output.
+- It holds no lock across rayon work of its own, since a thread that waits
+  inside that work may run another pass meanwhile. The Go func-field pass masks
+  files in parallel this way.
+- A route table's build runs under the tables' lock, so it runs no rayon work
+  and reads no other table. A router reads the tables as soon as the context
+  hands them out, on that thread (`context.route_tables().get_or_build(…)`),
+  and keeps no handle on them; a read that no view named fails the step.
+- It has a fixture in the stage's per-pass guard (`PASS_FIXTURES` in
+  `synthesis/stage.rs`) over which it draws an edge while it runs at once with
+  other passes. The guard compares runs at once on 2, 3 and 32 threads, and
+  with the passes started in reverse order, against a run one after another on
+  one thread. A test fails while a registered pass draws no edge at once over
+  any fixture, unless the guard's list of passes without edges names it with
+  the reason no fixture can give it one.
 
 ## Query layer
 

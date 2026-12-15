@@ -6,8 +6,10 @@
 //! `this.callbacks` calling each, and nothing there names the
 //! `triggerRender` that `scene.onUpdate(this.triggerRender)` registered.
 //! After base resolution a whole-graph stage reads the base graph, runs each
-//! pass, merges their edges in registry order and replaces every synthesized
-//! edge with the result in one transaction. A synthesized edge has
+//! pass (at once on a few threads of the pool it runs in, when it has
+//! several to run over a project that is not small), merges their edges in
+//! registry order and replaces every synthesized edge with the result in one
+//! transaction. A synthesized edge has
 //! `provenance: "heuristic"` and `metadata.synthesizedBy` naming its pass,
 //! with `registeredAt` where the channel was wired up; a Go type's
 //! `contains` edge to a method of another file (`go-method-contains`) has
@@ -50,6 +52,7 @@ mod nix;
 mod react_native;
 mod registry;
 mod reuse;
+mod shared_store;
 mod stage;
 mod sveltekit;
 mod tier;

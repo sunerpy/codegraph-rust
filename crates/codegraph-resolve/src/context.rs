@@ -1392,6 +1392,73 @@ pub fn go_module_inputs(files: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// A [`StoreResolutionContext`] apart from its store: what it has read and
+/// built so far, kept between the calls of a reader that holds the store
+/// for one call at a time (a synthesis stage run's steps, which share the
+/// stage's store behind a lock). [`Self::attach`] gives the context back
+/// over the store for a call and [`StoreResolutionContext::detach`] takes it
+/// apart after, so such a reader runs the context's own code, the one
+/// reference resolution and every other caller run.
+pub(crate) struct DetachedContext {
+    project_root: String,
+    max_file_size: u64,
+    caches: RefCell<Caches>,
+    recorded_heads_stale: Option<Arc<std::collections::HashSet<String>>>,
+    recorded_bridge_stale: Option<Arc<std::collections::HashSet<String>>>,
+    bridge_rows: std::cell::OnceCell<Arc<BridgeRows>>,
+    lua_loaders: Arc<codegraph_extract::LuaLoaders>,
+}
+
+impl StoreResolutionContext<'_> {
+    /// This context apart from its store.
+    pub(crate) fn detach(self) -> DetachedContext {
+        let Self {
+            store: _,
+            project_root,
+            max_file_size,
+            caches,
+            recorded_heads_stale,
+            recorded_bridge_stale,
+            bridge_rows,
+            lua_loaders,
+        } = self;
+        DetachedContext {
+            project_root,
+            max_file_size,
+            caches,
+            recorded_heads_stale,
+            recorded_bridge_stale,
+            bridge_rows,
+            lua_loaders,
+        }
+    }
+}
+
+impl DetachedContext {
+    /// The context again, over `store`.
+    pub(crate) fn attach(self, store: &Store) -> StoreResolutionContext<'_> {
+        let Self {
+            project_root,
+            max_file_size,
+            caches,
+            recorded_heads_stale,
+            recorded_bridge_stale,
+            bridge_rows,
+            lua_loaders,
+        } = self;
+        StoreResolutionContext {
+            store,
+            project_root,
+            max_file_size,
+            caches,
+            recorded_heads_stale,
+            recorded_bridge_stale,
+            bridge_rows,
+            lua_loaders,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
