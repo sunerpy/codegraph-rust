@@ -886,9 +886,7 @@ pub(crate) fn decode_segment(seg: &str) -> String {
 /// pass ([`crate::types::ResolutionContext::route_tables`]).
 #[derive(Default)]
 pub struct RouteTables {
-    /// The tables by router: shared by every [`Self::observed_by`] over
-    /// these, so each table is built once for all of them.
-    tables: Arc<Mutex<HashMap<&'static str, Arc<dyn Any + Send + Sync>>>>,
+    tables: Mutex<HashMap<&'static str, Arc<dyn Any + Send + Sync>>>,
     /// Told when a table is built and read again: the synthesis stage's
     /// recorder keeps what a build read with the table (W9-00 row 27).
     observer: Option<Arc<dyn RouteTableObserver>>,
@@ -905,14 +903,10 @@ pub(crate) trait RouteTableObserver: Send + Sync {
 }
 
 impl RouteTables {
-    /// These tables, whose builds and reads through the result `observer` is
-    /// told of: a table either builds is built once for both. Each step of a
-    /// synthesis stage run reads the run's tables through one of its own, so
-    /// its own recorder is told (W9-00 row 27). A build runs under the lock
-    /// of the tables, so it must not run rayon work or read a table itself.
-    pub(crate) fn observed_by(&self, observer: Arc<dyn RouteTableObserver>) -> Self {
+    /// Tables whose builds and reads `observer` is told of.
+    pub(crate) fn observed(observer: Arc<dyn RouteTableObserver>) -> Self {
         Self {
-            tables: Arc::clone(&self.tables),
+            tables: Mutex::default(),
             observer: Some(observer),
         }
     }

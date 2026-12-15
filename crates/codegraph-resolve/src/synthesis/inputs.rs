@@ -34,9 +34,21 @@ pub(super) struct UnindexedReader {
     root: PathBuf,
     scope: ScanScope,
     max_file_size: u64,
-    /// Each file read, with what it read as: the first read of a file is
-    /// the one every later read is given and the one recorded.
-    texts: Mutex<HashMap<String, Option<Arc<str>>>>,
+    /// Each file read: the first read of a file is the one every later read
+    /// is given and the one recorded.
+    reads: Mutex<Reads>,
+}
+
+/// What an [`UnindexedReader`] read: each file's text, and its hash as
+/// [`Inputs`] records it.
+#[derive(Default)]
+struct Reads {
+    texts: HashMap<String, Option<Arc<str>>>,
+    /// Each first read's hash, inserted as it is read. Built from the texts
+    /// at the end instead, the map would add a sort of `(String,
+    /// Option<String>)` pairs, and with it more users of helpers the
+    /// release build inlines into code reference resolution runs.
+    recorded: Inputs,
 }
 
 impl UnindexedReader {
@@ -45,7 +57,7 @@ impl UnindexedReader {
             root: root.to_path_buf(),
             scope: ScanScope::new(root, options),
             max_file_size: options.max_file_size,
-            texts: Mutex::new(HashMap::new()),
+            reads: Mutex::default(),
         }
     }
 
@@ -60,25 +72,31 @@ impl UnindexedReader {
     /// a file [`read`] does not read.
     pub(super) fn text(&self, path: &str) -> Option<Arc<str>> {
         let relative = Self::relative(path)?;
-        if let Some(cached) = self.texts().get(&relative) {
+        if let Some(cached) = self.reads().texts.get(&relative) {
             return cached.clone();
         }
         let text = read(&self.root, &self.scope, self.max_file_size, &relative);
-        self.texts().entry(relative).or_insert(text).clone()
+        let hash = text.as_deref().map(hash_content);
+        let mut reads = self.reads();
+        // A step on another thread may have read the file meanwhile.
+        if let Some(cached) = reads.texts.get(&relative) {
+            return cached.clone();
+        }
+        reads.recorded.insert(relative.clone(), hash);
+        reads.texts.insert(relative, text.clone());
+        text
     }
 
-    fn texts(&self) -> std::sync::MutexGuard<'_, HashMap<String, Option<Arc<str>>>> {
-        self.texts.lock().unwrap_or_else(PoisonError::into_inner)
+    fn reads(&self) -> std::sync::MutexGuard<'_, Reads> {
+        self.reads.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Each file read, with the hash of what it read as.
     pub(super) fn into_inputs(self) -> Inputs {
-        self.texts
+        self.reads
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner)
-            .into_iter()
-            .map(|(relative, text)| (relative, text.as_deref().map(hash_content)))
-            .collect()
+            .recorded
     }
 }
 

@@ -791,7 +791,10 @@ The steps share one stage state:
   file being the one every later read is given;
 - the reader of the files the index does not hold;
 - the route tables, each built once under the tables' lock, with what its build
-  read.
+  read. They are of the type the plain context holds, so the routers' table
+  code is compiled once for reference resolution and the stage. A step's view
+  names the step's recorder for its thread when it hands the tables out, and
+  each build or reuse on that thread is told to that recorder.
 
 Each step reads that state through a `View` of its own, with its own recorder,
 so steps that run at once record apart, and a route table's build joins the
@@ -808,7 +811,9 @@ A new or changed pass keeps to the same rules:
   inside that work may run another pass meanwhile. The Go func-field pass masks
   files in parallel this way.
 - A route table's build runs under the tables' lock, so it runs no rayon work
-  and reads no other table.
+  and reads no other table. A router reads the tables as soon as the context
+  hands them out, on that thread (`context.route_tables().get_or_build(…)`),
+  and keeps no handle on them; a read that no view named fails the step.
 - It has a fixture in the stage's per-pass guard (`PASS_FIXTURES` in
   `synthesis/stage.rs`) over which it draws an edge while it runs at once with
   other passes. The guard compares runs at once on 2, 3 and 32 threads, and

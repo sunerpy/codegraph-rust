@@ -20,7 +20,8 @@ use rayon::prelude::*;
 use super::context::ViewContext;
 use super::footprint::{
     Footprint, GateInput, PASS_RECORD_VERSION, PassRecord, PassRecordHead, Predicate, Recorder,
-    STAGE_RECORD_SCHEME, Slice, StageRecord, TableFootprints, TextGate, decode_output_row, keys,
+    STAGE_RECORD_SCHEME, Slice, StageRecord, TableFootprints, TableReaders, TextGate,
+    decode_output_row, keys,
 };
 use super::inputs::{INPUTS_KEY, Inputs, UnindexedReader};
 use super::reuse::{Now, Probe, rerun_reason};
@@ -393,12 +394,21 @@ fn run_passes(stage: &Stage<'_>, passes: &[(&'static str, Pass)]) -> Result<Vec<
         }
         return Ok(runs);
     }
-    let mut order: Vec<usize> = (0..passes.len()).collect();
-    order.sort_by_key(|&at| (Reverse(cost_hint(passes[at].0)), at));
+    // The passes as (cost, place) pairs, the heaviest first, no two alike.
+    // The pairs are sorted rather than the places: the release build
+    // inlines `<[usize]>::reverse` into code reference resolution runs, and
+    // a sort of `usize`s here would give it another caller.
+    let mut by_cost: Vec<(Reverse<u32>, usize)> = passes
+        .iter()
+        .enumerate()
+        .map(|(at, &(name, _))| (Reverse(cost_hint(name)), at))
+        .collect();
+    by_cost.sort_unstable();
     #[cfg(test)]
     if stage.dispatch.reversed {
-        order.reverse();
+        by_cost.reverse();
     }
+    let order: Vec<usize> = by_cost.into_iter().map(|(_, at)| at).collect();
     // A slot per pass, written once by the lane that runs it (a panic's
     // payload is `Send` but not `Sync`, so a lock rather than a cell).
     let runs: Vec<Mutex<Option<std::thread::Result<Result<StepRun>>>>> =
@@ -1256,8 +1266,13 @@ pub(super) struct Stage<'a> {
     /// read them ([`run_stage`]; never under [`synthesize`]).
     unindexed: Option<UnindexedReader>,
     /// The routers' route tables of this stage run, each built the first
-    /// time a step asks for it through a [`ViewContext`] (W7-18a).
-    route_tables: RouteTables,
+    /// time a step asks for it through a [`ViewContext`] (W7-18a). Every
+    /// step reads these, through [`View::route_tables`], which names the
+    /// step's recorder to [`Self::table_readers`].
+    route_tables: Arc<RouteTables>,
+    /// The observer of [`Self::route_tables`]: which step's recorder is told
+    /// of a build or reuse on each thread.
+    table_readers: Arc<TableReaders>,
     /// What each route table's build read, which joins each reader's
     /// footprint.
     table_footprints: TableFootprints,
@@ -1271,6 +1286,7 @@ impl<'a> Stage<'a> {
         project_root: &Path,
         max_file_size: u64,
     ) -> Self {
+        let table_readers = Arc::new(TableReaders::default());
         Self {
             store,
             project_root: project_root.to_path_buf(),
@@ -1280,7 +1296,10 @@ impl<'a> Stage<'a> {
             texts: Mutex::new(HashMap::new()),
             files: OnceLock::new(),
             unindexed: None,
-            route_tables: RouteTables::default(),
+            route_tables: Arc::new(RouteTables::observed(
+                Arc::clone(&table_readers) as Arc<dyn RouteTableObserver>
+            )),
+            table_readers,
             table_footprints: TableFootprints::default(),
             dispatch: Dispatch::default(),
         }
@@ -1351,29 +1370,19 @@ impl<'a> Stage<'a> {
 
 /// What a step reads: the stage run's shared [`Stage`], each read recorded
 /// into the step's own footprint (W9-00 row 27, `footprint.rs`). Each step
-/// has one of its own, with its own recorder and its own handle on the stage
-/// run's route tables, so steps that run at once record apart.
+/// has one of its own, with its own recorder, so steps that run at once
+/// record apart.
 pub(super) struct View<'a> {
     stage: &'a Stage<'a>,
     /// What this step reads.
     recorder: Arc<Recorder>,
-    /// The stage run's route tables, telling this step's recorder of each
-    /// build and reuse.
-    route_tables: Arc<RouteTables>,
 }
 
 impl<'a> View<'a> {
     pub(super) fn new(stage: &'a Stage<'a>) -> Self {
-        let recorder = Arc::new(Recorder::sharing(&stage.table_footprints));
-        let route_tables = Arc::new(
-            stage
-                .route_tables
-                .observed_by(Arc::clone(&recorder) as Arc<dyn RouteTableObserver>),
-        );
         Self {
             stage,
-            recorder,
-            route_tables,
+            recorder: Arc::new(Recorder::sharing(&stage.table_footprints)),
         }
     }
 
@@ -1399,9 +1408,12 @@ impl<'a> View<'a> {
         ViewContext::new(self, store)
     }
 
-    /// The route tables of this stage run ([`ViewContext`]'s).
+    /// The route tables of this stage run ([`ViewContext`]'s), whose next
+    /// build or reuse on this thread is told to this step's recorder
+    /// ([`TableReaders`]).
     pub(super) fn route_tables(&self) -> Arc<RouteTables> {
-        Arc::clone(&self.route_tables)
+        self.stage.table_readers.reading(&self.recorder);
+        Arc::clone(&self.stage.route_tables)
     }
 
     /// The text of `path`, a file the index does not hold, as
@@ -1725,9 +1737,16 @@ impl<'a> View<'a> {
     ) -> Result<Vec<Node>> {
         let names: Vec<&str> = kinds.iter().map(|kind| kind.as_str()).collect();
         self.record_kinds_in(&names, languages);
-        let mut nodes = self
-            .store()
-            .read(|store| store.nodes_of_kinds_in_languages(kinds, languages))?;
+        // Empty kinds never reach the store from here, as from no other
+        // caller: the release build then compiles the store's function
+        // without its empty-kinds test, as reference resolution runs it.
+        let mut nodes = self.store().read(|store| {
+            if kinds.is_empty() {
+                Ok(Vec::new())
+            } else {
+                store.nodes_of_kinds_in_languages(kinds, languages)
+            }
+        })?;
         nodes.sort_by(node_order);
         Ok(nodes)
     }
@@ -3611,6 +3630,28 @@ mod tests {
         assert!(holds(&bystander, keys::node("other")));
         assert!(!holds(&bystander, keys::node("routed")));
         assert!(!holds(&bystander, keys::node("linked")));
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A read of the stage run's route tables that no step's view named, as
+    /// a second read through tables a view handed out once, fails rather
+    /// than join no step's footprint, and the tables still serve after.
+    #[test]
+    fn a_route_table_read_no_step_named_fails() {
+        let (mut store, dir) = temp_store("unnamed-table");
+        test_stage!(stage, &mut store, &dir, 1 << 20);
+        let view = View::new(&stage);
+        view.recorder.begin_pass();
+        let tables = view.route_tables();
+        assert!(*tables.get_or_build("router", || true));
+        let again = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            tables.get_or_build("router", || true)
+        }));
+        assert!(again.is_err());
+        let served = view.route_tables().get_or_build("router", || false);
+        assert!(*served, "the table built first");
+        drop((tables, view));
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }

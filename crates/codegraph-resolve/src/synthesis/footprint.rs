@@ -28,11 +28,13 @@
 //! once on several threads keep apart what they read. A route table a link
 //! pass builds is shared by every pass that reads it: what its build read is
 //! kept with the table, in the stage run's [`TableFootprints`], and joins
-//! each user's footprint, whichever pass built it.
+//! each user's footprint, whichever pass built it; [`TableReaders`] tells
+//! each build and reuse to the step that reads the table.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::thread::ThreadId;
 
 use codegraph_core::node_id::hash_content;
 use codegraph_core::types::{Edge, Language};
@@ -379,17 +381,63 @@ impl Recorder {
     }
 }
 
-impl crate::frameworks::route_href::RouteTableObserver for Recorder {
+/// The observer of a stage run's route tables, which every step of the run
+/// reads, so that each table is built once for the run: it tells each build
+/// and reuse to the recorder of the step that reads the table. A step's view
+/// names its recorder for its thread when it hands the tables out
+/// ([`Self::reading`]), and a router reads them at once on that thread
+/// (`context.route_tables().get_or_build(…)`). A build runs under the
+/// tables' lock and runs no rayon work, so no other step reads the tables on
+/// that thread before the build ends.
+#[derive(Default)]
+pub(super) struct TableReaders {
+    /// By thread, the recorder of the step whose view last handed the
+    /// tables out on it, until the build or reuse that follows is told to it.
+    readers: Mutex<HashMap<ThreadId, Weak<Recorder>>>,
+}
+
+impl TableReaders {
+    /// `recorder`'s step reads the route tables next on this thread.
+    pub(super) fn reading(&self, recorder: &Arc<Recorder>) {
+        self.readers()
+            .insert(std::thread::current().id(), Arc::downgrade(recorder));
+    }
+
+    /// The recorder of the step reading the route tables on this thread,
+    /// kept for the end of the build that begins (`keep`) or taken. A read
+    /// that no step's view named fails: what it read would join no
+    /// footprint.
+    fn reader(&self, keep: bool) -> Arc<Recorder> {
+        let thread = std::thread::current().id();
+        let reader = {
+            let mut readers = self.readers();
+            if keep {
+                readers.get(&thread).cloned()
+            } else {
+                readers.remove(&thread)
+            }
+        };
+        reader
+            .and_then(|reader| reader.upgrade())
+            .expect("a stage run's route tables are read through a step's view")
+    }
+
+    fn readers(&self) -> std::sync::MutexGuard<'_, HashMap<ThreadId, Weak<Recorder>>> {
+        self.readers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl crate::frameworks::route_href::RouteTableObserver for TableReaders {
     fn building(&self, router: &'static str) {
-        self.table_building(router);
+        self.reader(true).table_building(router);
     }
 
     fn built(&self, router: &'static str) {
-        self.table_built(router);
+        self.reader(false).table_built(router);
     }
 
     fn reused(&self, router: &'static str) {
-        self.table_reused(router);
+        self.reader(false).table_reused(router);
     }
 }
 
