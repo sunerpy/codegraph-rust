@@ -1248,6 +1248,35 @@ fun String.decorate(prefix: String): String = prefix + this
         }
     }
 
+    /// A signature is the text as written: a multi-dollar string's prefix and
+    /// literal `$`, and the `;` that ends a one-line object expression's
+    /// body, which the pre-parse rewrites, keep their bytes in it.
+    #[test]
+    fn kotlin_signatures_keep_the_text_as_written() {
+        let src = "package p\nfun render(t: String = $$\"Hi ${name}\"): String = t\nfun make(r: Runnable = object : Runnable { override fun run() {} }) = r\nclass C { fun m(x: String = $$\"${a}\") = x }\n";
+        let result = crate::extract_source("src/p/S.kt", src, Some(Language::Kotlin));
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        for (qualified_name, signature) in [
+            ("p::render", "(t: String = $$\"Hi ${name}\"): String"),
+            (
+                "p::make",
+                "(r: Runnable = object : Runnable { override fun run() {} })",
+            ),
+            ("p::C::m", "(x: String = $$\"${a}\")"),
+        ] {
+            let node = result
+                .nodes
+                .iter()
+                .find(|node| node.qualified_name == qualified_name)
+                .unwrap_or_else(|| panic!("no {qualified_name}"));
+            assert_eq!(
+                node.signature.as_deref(),
+                Some(signature),
+                "{qualified_name}"
+            );
+        }
+    }
+
     #[test]
     fn visibility_public_default_and_modifiers() {
         let src = "class C {\n  private fun a() {}\n  protected fun b() {}\n  internal fun c() {}\n  fun d() {}\n}\n";
