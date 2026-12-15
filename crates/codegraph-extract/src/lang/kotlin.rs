@@ -1370,6 +1370,65 @@ fun String.decorate(prefix: String): String = prefix + this
         );
     }
 
+    /// A type with no body, then a statement the reader could take for the
+    /// rest of its head: a line that starts with `(`, a string, a character,
+    /// a backticked name or a prefix `!`, `-` or `+` starts a new statement,
+    /// as a line that starts with a name does, and a body whose last token is
+    /// a lambda's `->` is no type body (`{ _ ->;}` does not parse). Each text
+    /// parses as written and keeps its bytes and its declarations; a line
+    /// that goes on with a head that could not end there still opens the
+    /// type's body.
+    #[test]
+    fn a_statement_after_a_bodyless_type_keeps_its_bytes() {
+        for (path, src) in [
+            (
+                "src/p/Rows.kt",
+                "package p\n\nfun main() {\n    data class Row(val a: Int)\n    (1..3).forEach { _ -> }\n    helper()\n}\n\nfun helper() {}\n",
+            ),
+            (
+                "src/p/Local.kt",
+                "package p\n\nfun main() {\n    class Local\n    \"x\".let { _ -> }\n    helper()\n}\n\nfun helper() {}\n",
+            ),
+        ] {
+            assert!(!has_parse_error(src), "{src:?}");
+            assert_eq!(rewrite_newer_kotlin_syntax(src), src, "{src:?}");
+            let result = crate::extract_source(path, src, Some(Language::Kotlin));
+            assert!(result.errors.is_empty(), "{path}: {:?}", result.errors);
+            for name in ["p::main", "p::helper"] {
+                assert!(
+                    result
+                        .nodes
+                        .iter()
+                        .any(|node| node.kind == NodeKind::Function && node.qualified_name == name),
+                    "{path}: no {name}"
+                );
+            }
+            let calls = refs_from(&result, "main");
+            assert!(
+                calls.iter().any(|call| call == "calls helper"),
+                "{path}: {calls:?}"
+            );
+        }
+        for src in [
+            "class A\n(f).let { _ -> }\n",
+            "class A\n(1..3).forEach { x -> g(x) }\nclass B\n\"x\".let { g(it) }\nclass C\n'c'.let { g(it) }\nclass D\n`f`(1) { g(it) }\nclass E\n!x.let { g(it) }\nclass F\n-x.let { g(it) }\nclass G\n+x.let { g(it) }\nclass H\n$$\"x\".let { g(it) }\n",
+            "fun main() {\n    class Local : Runnable by\n        r { _ -> }\n}\n",
+        ] {
+            assert!(!has_parse_error(src), "{src:?}");
+            // Only upstream's multi-dollar prefix is blanked.
+            assert_eq!(
+                rewrite_newer_kotlin_syntax(src),
+                src.replace("$$\"x\"", "  \"x\""),
+                "{src:?}"
+            );
+        }
+        let src = "class A :\n    (Int) -> Unit { override fun invoke(x: Int) {} }\nclass B\n    @Inject constructor(x: Int) { fun b() {} }\n";
+        assert_eq!(
+            rewrite_newer_kotlin_syntax(src),
+            "class A :\n    (Int) -> Unit { override fun invoke(x: Int) {};}\nclass B\n    @Inject constructor(x: Int) { fun b() {};}\n"
+        );
+    }
+
     /// Upstream `kotlin-backing-field.test.ts`'s source: an explicit backing
     /// field (Kotlin 2.x) under a property with no initializer.
     const KOTLIN_BACKING_FIELDS: &str = "package app\n\nclass StatsViewModel : ViewModel() {\n    val state: StateFlow<State>\n        field = MutableStateFlow(State())\n\n    val refreshing: StateFlow<Boolean>\n        field: MutableStateFlow<Boolean> = MutableStateFlow(loading())\n\n    fun loading(): Boolean = false\n}\n\nclass State\n";
