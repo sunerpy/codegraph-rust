@@ -101,7 +101,9 @@
 //!   module that moved between the file's top level and an inline module, or
 //!   between two (a glob from outside reads the block of a private one): a
 //!   walk through such a module can't be followed, so what any Rust name
-//!   reaches through it may move; every Rust file re-resolves whole;
+//!   reaches through it may move; every Rust file re-resolves whole, as it
+//!   does where the walks below would read past their limit
+//!   ([`LANE_READS_PER_ENTRY`]);
 //! - a module declared `pub` that came or went, or whose reach changed (a
 //!   `mod` line turning `pub`, `pub(…)` or private, or its inline module):
 //!   what its file passes on and what it and the files below it hold;
