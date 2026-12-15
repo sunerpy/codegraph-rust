@@ -719,6 +719,7 @@ impl AncestorSource for CsharpAncestors<'_> {
                     .unwrap_or_default();
                 heads.push(TypeHead {
                     qualified_name: decl.qualified_name.clone(),
+                    name: decl.name.clone(),
                     scope: String::new(),
                     writes,
                 });
@@ -740,9 +741,9 @@ impl AncestorSource for CsharpAncestors<'_> {
         }
     }
 
-    fn read_scope(&self, _scope: &str) -> Vec<String> {
-        Vec::new()
-    }
+    fn read_scope(&self, _scope: &str, _each: &mut dyn FnMut(&str)) {}
+
+    fn read_part_keys(&self, _scope: &str, _types: &[&str], _each: &mut dyn FnMut(&str)) {}
 }
 
 /// Whether the C# types `qualified` derives from, through every partial

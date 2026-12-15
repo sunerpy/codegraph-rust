@@ -914,6 +914,7 @@ impl AncestorSource for JavaAncestors<'_> {
             {
                 heads.push(TypeHead {
                     qualified_name: declaration.qualified_name.clone(),
+                    name: declaration.name.clone(),
                     scope: declaration.file_path.clone(),
                     writes: head_of(&declaration, self.0).ancestors.clone(),
                 });
@@ -952,12 +953,27 @@ impl AncestorSource for JavaAncestors<'_> {
         namesakes
     }
 
-    fn read_scope(&self, scope: &str) -> Vec<String> {
+    fn read_scope(&self, scope: &str, each: &mut dyn FnMut(&str)) {
         let here = file_scope(scope, self.0);
-        std::iter::once(format!("p:{}", here.package))
-            .chain(here.single.iter().map(|single| format!("s:{single}")))
-            .chain(here.demand.iter().map(|owner| format!("d:{owner}")))
-            .collect()
+        let mut key = format!("p:{}", here.package);
+        each(&key);
+        for (prefix, names) in [("s:", &here.single), ("d:", &here.demand)] {
+            for name in names {
+                key.clear();
+                key.push_str(prefix);
+                key.push_str(name);
+                each(&key);
+            }
+        }
+    }
+
+    fn read_part_keys(&self, scope: &str, types: &[&str], each: &mut dyn FnMut(&str)) {
+        let here = file_scope(scope, self.0);
+        for qualified in types {
+            for key in part_keys(qualified, &here.package) {
+                each(&key);
+            }
+        }
     }
 }
 
