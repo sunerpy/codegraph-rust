@@ -4983,4 +4983,152 @@ fn reuse() {}
         assert_eq!(read(64), (vec![path], true, true));
         assert_eq!(read(65), (Vec::new(), false, false));
     }
+
+    /// `pub mod a {` `depth` times around `inner`, then the closing braces,
+    /// on one line: `pub mod a {pub mod a {…pub struct Z;}…}`.
+    fn nested_mods(depth: usize, inner: &str) -> String {
+        format!(
+            "{}{inner}{}\n",
+            "pub mod a {".repeat(depth),
+            "}".repeat(depth)
+        )
+    }
+
+    /// `use a::a::…::{x0, …};`: `prefix` segments before a group of
+    /// `members`.
+    fn wide_use(prefix: usize, members: usize) -> String {
+        let members: Vec<String> = (0..members).map(|i| format!("x{i}")).collect();
+        format!("use {}{{{}}};\n", "a::".repeat(prefix), members.join(", "))
+    }
+
+    /// At most this many bytes of module row, and of path segments the
+    /// layout's bindings hold (in number and in bytes), per byte of a text.
+    /// A real file's row holds fewer bytes than the file and its bindings
+    /// fewer segments; 16 leaves room for any shape that grows with the
+    /// text, while one that grows with the square of its nesting or of a
+    /// tree's width passes it long before a file's size limit.
+    const KEPT_PER_BYTE: usize = 16;
+
+    /// What reading `text` keeps stays within [`KEPT_PER_BYTE`].
+    fn assert_kept_linear(label: &str, text: &str) {
+        let layout = RustLayout::read(text);
+        let segs: usize = layout.uses.iter().map(|path| path.segs.len()).sum();
+        let seg_bytes: usize = layout
+            .uses
+            .iter()
+            .flat_map(|path| &path.segs)
+            .map(String::len)
+            .sum();
+        let row = ModuleRow::of(text, &[]).encode().len();
+        let most = KEPT_PER_BYTE * text.len();
+        assert!(
+            row <= most && segs <= most && seg_bytes <= most,
+            "{label}: {} bytes of text keep a {row}-byte row and {segs} segments of {seg_bytes} bytes",
+            text.len()
+        );
+    }
+
+    /// Inline modules 25,000 deep (300 KB, under the default 1 MiB file
+    /// limit): each module's path of names grows with its depth, so a row
+    /// that wrote every one grew with the square of the depth. The modules
+    /// past the readers' limit can't be told: the row records the 64 around
+    /// them, and neither it nor the layout is trusted.
+    #[test]
+    fn inline_modules_25000_deep_keep_what_is_read_linear() {
+        let text = nested_mods(25_000, "pub struct Z;");
+        assert_kept_linear("nested", &text);
+        let row = ModuleRow::of(&text, &[]);
+        assert!(!RustLayout::read(&text).balanced && !row.balanced);
+        assert_eq!(row.blocks.len(), 64);
+    }
+
+    /// `use a::a::…(4,000 segments)::{x0, …, x3999};` (39 KB): each binding
+    /// holds its whole path, so its bindings would hold 4,000 paths of 4,001
+    /// segments. The tree binds nothing and can't be read.
+    #[test]
+    fn a_use_tree_4000_segments_by_4000_members_keeps_what_is_read_linear() {
+        let text = wide_use(4_000, 4_000);
+        assert_kept_linear("wide", &text);
+        let layout = RustLayout::read(&text);
+        assert!(layout.uses.is_empty() && !layout.uses_read);
+        assert!(!ModuleRow::of(&text, &[]).balanced);
+    }
+
+    /// The wide tree in the innermost of 25,000 inline modules.
+    #[test]
+    fn a_wide_use_tree_in_inline_modules_25000_deep_keeps_what_is_read_linear() {
+        let inner = format!("{}pub struct Z;", wide_use(4_000, 4_000));
+        let text = nested_mods(25_000, &inner);
+        assert_kept_linear("nested wide", &text);
+        assert!(!ModuleRow::of(&text, &[]).balanced);
+    }
+
+    /// Inline modules 64 deep are told. At 65 the 65th can't be: its file's
+    /// braces read as untrusted, and the row records nothing written in it
+    /// (its `use`, its `mod` line), though it records the 64 around it and
+    /// the 65th's declaration in the 64th, and the file's `mod` lines by
+    /// name.
+    #[test]
+    fn inline_modules_are_told_to_64_deep() {
+        let inner = "use crate::m::b;\nmod x;\npub struct Z;";
+        let row = |depth: usize| ModuleRow::of(&nested_mods(depth, inner), &[]);
+        let path = |depth: usize| vec!["a"; depth].join("/");
+        let told = row(64);
+        assert!(told.balanced);
+        assert_eq!(told.blocks.len(), 64);
+        assert_eq!(
+            told.uses,
+            BTreeSet::from([format!("0|{}|crate::m::b|b", path(64))])
+        );
+        assert_eq!(
+            told.nested_mods,
+            BTreeSet::from([format!("{}|x", path(64))])
+        );
+        assert_eq!(told.pub_mods.len(), 64);
+        let untold = row(65);
+        assert!(!untold.balanced);
+        assert_eq!(untold.blocks, told.blocks);
+        assert!(untold.uses.is_empty() && untold.nested_mods.is_empty());
+        assert_eq!(untold.mods, BTreeSet::from(["x".to_string()]));
+        assert_eq!(untold.pub_mods.len(), 65);
+        assert!(untold.pub_mods.contains(&format!("{}|a", path(64))));
+    }
+
+    /// An inline module's path of names may be 1,024 bytes long: a module
+    /// `bb` in one whose name is 1,021 bytes is told, one in a module whose
+    /// name is a byte longer is not, though the outer one is.
+    #[test]
+    fn inline_module_paths_are_told_to_1024_bytes() {
+        let text = |outer: usize| {
+            format!(
+                "pub mod {} {{\n    pub mod bb {{\n        use crate::m::b;\n    }}\n}}\n",
+                "a".repeat(outer)
+            )
+        };
+        let told = ModuleRow::of(&text(1021), &[]);
+        assert!(told.balanced);
+        assert_eq!(told.blocks.len(), 2);
+        assert_eq!(told.uses.len(), 1);
+        let untold = ModuleRow::of(&text(1022), &[]);
+        assert!(!untold.balanced);
+        assert_eq!(untold.blocks, BTreeSet::from(["a".repeat(1022)]));
+        assert!(untold.uses.is_empty());
+    }
+
+    /// A tree's bindings may hold 16 bytes of path, written out as
+    /// `a::b::c`, per byte of the tree: `a::a::…(20 segments)::{b, …}` with
+    /// 73 members holds 73 × 61 = 4,453 bytes against 16 × 279 = 4,464, and
+    /// binds; with 74, 4,514 against 4,512, and binds nothing.
+    #[test]
+    fn a_use_tree_binds_to_16_bytes_of_path_per_byte_of_the_tree() {
+        let tree =
+            |members: usize| format!("{}{{{}}}", "a::".repeat(20), vec!["b"; members].join(", "));
+        assert_eq!(
+            use_tree_bindings(&tree(73)).map(|bindings| bindings.len()),
+            Some(73)
+        );
+        assert_eq!(use_tree_bindings(&tree(74)), None);
+        let layout = RustLayout::read(&format!("use {};\n", tree(74)));
+        assert!(layout.uses.is_empty() && !layout.uses_read);
+    }
 }

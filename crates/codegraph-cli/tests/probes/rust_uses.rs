@@ -2813,6 +2813,194 @@ fn a_use_tree_30000_groups_deep_leaves_init_to_finish() {
     );
 }
 
+// ----- inline modules and `use` trees past the readers' limits ---------------
+
+/// `pub mod a {` `depth` times around `inner`, then the closing braces, on
+/// one line.
+fn nested_mods(depth: usize, inner: &str) -> String {
+    format!(
+        "{}{inner}{}\n",
+        "pub mod a {".repeat(depth),
+        "}".repeat(depth)
+    )
+}
+
+/// `use a::a::…::{x0, …};`: `prefix` segments before a group of `members`.
+fn wide_use(prefix: usize, members: usize) -> String {
+    let members: Vec<String> = (0..members).map(|i| format!("x{i}")).collect();
+    format!("use {}{{{}}};\n", "a::".repeat(prefix), members.join(", "))
+}
+
+/// A crate whose `src/deep.rs` holds `deep`, beside a `Widget` and a
+/// `make` in `src/types.rs`, their namesakes in `src/decoy.rs`, and
+/// `src/run.rs`, which names both through `crate::types`.
+fn deep_file_project(deep: &str) -> Indexed {
+    index(&[
+        ("Cargo.toml", APP_2021_MANIFEST),
+        (
+            "src/lib.rs",
+            "pub mod types;\npub mod decoy;\npub mod deep;\npub mod run;\n",
+        ),
+        ("src/types.rs", "pub struct Widget;\npub fn make() {}\n"),
+        ("src/decoy.rs", "pub struct Widget;\npub fn make() {}\n"),
+        ("src/deep.rs", deep),
+        (
+            "src/run.rs",
+            "use crate::types::Widget;\n\npub fn build(widget: Widget) -> Widget {\n    \
+             crate::types::make();\n    widget\n}\n",
+        ),
+    ])
+}
+
+/// What a sync must leave as a fresh index does: every node, edge,
+/// unresolved reference and file, described and sorted, and every module
+/// row with the lane's marker.
+fn index_state(project: &Indexed) -> (Vec<String>, Vec<(String, String)>) {
+    let graph = project.graph();
+    let mut rows: Vec<String> = graph
+        .nodes
+        .iter()
+        .map(|node| format!("node {}", graph.describe(&node.id)))
+        .chain(
+            graph
+                .edges
+                .iter()
+                .map(|edge| format!("edge {}", graph.describe_edge(edge))),
+        )
+        .chain(
+            graph
+                .unresolved
+                .iter()
+                .map(|reference| format!("ref {}", graph.describe_ref(reference))),
+        )
+        .chain(
+            graph
+                .files
+                .iter()
+                .map(|file| format!("file {} ({})", file.path, file.language)),
+        )
+        .collect();
+    rows.sort();
+    let modules = crate::support::project_metadata_with_prefix(&project.db(), "rust_module");
+    (rows, modules)
+}
+
+/// `deep`, a file whose inline modules or `use` tree go past the readers'
+/// limits, in a fresh index and through a sync each way: `codegraph init`
+/// finishes, the file's module row holds at most 16 bytes per byte of the
+/// file (a real file's row holds fewer bytes than the file; one that grows
+/// with the square of the nesting or of the tree is past it long before
+/// the default 1 MiB file limit), the crate's other names link as they do
+/// beside a small file, and a sync into the file and out of it leaves what
+/// a fresh index leaves.
+fn assert_deep_file_indexes_and_syncs(label: &str, deep: &str) {
+    const SMALL: &str = "pub struct Z;\n";
+    let fresh = deep_file_project(deep);
+    let graph = fresh.graph();
+    let row = crate::support::project_metadata_with_prefix(&fresh.db(), "rust_module:src/deep.rs");
+    let row_bytes: usize = row.iter().map(|(_, value)| value.len()).sum();
+    assert!(
+        row_bytes <= 16 * deep.len(),
+        "{label}: a {}-byte file has a {row_bytes}-byte module row",
+        deep.len()
+    );
+    assert_eq!(
+        targets_of(graph, "src/run.rs", "Widget", &["references"]),
+        strings(&["src/types.rs@1"]),
+        "{label}\n{}",
+        graph.report()
+    );
+    assert_eq!(
+        targets_of(graph, "src/run.rs", "make", &["calls"]),
+        strings(&["src/types.rs@2"]),
+        "{label}\n{}",
+        graph.report()
+    );
+    let mut into = deep_file_project(SMALL);
+    into.write("src/deep.rs", deep);
+    into.sync();
+    assert!(
+        index_state(&into) == index_state(&fresh),
+        "{label}: a sync into the file diverges from a fresh index\nsynced:\n{}\nfresh:\n{}",
+        into.graph().report(),
+        graph.report()
+    );
+    let mut out = deep_file_project(deep);
+    out.write("src/deep.rs", SMALL);
+    out.sync();
+    let small = deep_file_project(SMALL);
+    assert!(
+        index_state(&out) == index_state(&small),
+        "{label}: a sync out of the file diverges from a fresh index\nsynced:\n{}\nfresh:\n{}",
+        out.graph().report(),
+        small.graph().report()
+    );
+}
+
+/// Inline modules 25,000 deep (300 KB): their module row grew with the
+/// square of the depth, past what SQLite stores, and `codegraph init`
+/// failed.
+#[test]
+fn inline_modules_25000_deep_index_and_sync_as_a_fresh_index() {
+    assert_deep_file_indexes_and_syncs("nested", &nested_mods(25_000, "pub struct Z;"));
+}
+
+/// `use a::a::…(4,000 segments)::{x0, …, x3999};` (39 KB): each binding
+/// held its whole path, so the row held 4,000 paths of 4,001 segments.
+#[test]
+fn a_use_tree_4000_segments_by_4000_members_indexes_and_syncs_as_a_fresh_index() {
+    assert_deep_file_indexes_and_syncs("wide", &wide_use(4_000, 4_000));
+}
+
+/// The wide tree in the innermost of 25,000 inline modules.
+#[test]
+fn a_wide_use_tree_in_inline_modules_25000_deep_indexes_and_syncs_as_a_fresh_index() {
+    let inner = format!("{}pub struct Z;", wide_use(4_000, 4_000));
+    assert_deep_file_indexes_and_syncs("nested wide", &nested_mods(25_000, &inner));
+}
+
+/// Inline modules 64 deep are told: a call path from another file walks
+/// into the 64th to the function it holds. At 65 deep the 65th can't be
+/// told, so the path links nothing, not even a namesake; a path written in
+/// it from the crate's root still links.
+#[test]
+fn an_inline_module_past_64_deep_is_no_module_a_path_walks_into() {
+    for (depth, found) in [(64, strings(&["src/deep.rs@1"])), (65, strings(&[]))] {
+        let deep = nested_mods(
+            depth,
+            "pub fn z() {}\npub fn go() {\n    crate::types::make();\n}\n",
+        );
+        let run = format!(
+            "pub fn reach() {{\n    crate::deep::{}z();\n}}\n",
+            "a::".repeat(depth)
+        );
+        let project = index(&[
+            ("Cargo.toml", APP_2021_MANIFEST),
+            (
+                "src/lib.rs",
+                "pub mod types;\npub mod decoy;\npub mod deep;\npub mod run;\n",
+            ),
+            ("src/types.rs", "pub struct Widget;\npub fn make() {}\n"),
+            ("src/decoy.rs", "pub fn z() {}\npub fn make() {}\n"),
+            ("src/deep.rs", &deep),
+            ("src/run.rs", &run),
+        ]);
+        let graph = project.graph();
+        assert_eq!(
+            targets_of(graph, "src/run.rs", "z", &["calls"]),
+            found,
+            "{depth}\n{}",
+            graph.report()
+        );
+        assert_eq!(
+            targets_of(graph, "src/deep.rs", "make", &["calls"]),
+            strings(&["src/types.rs@2"]),
+            "{depth}\n{}",
+            graph.report()
+        );
+    }
+}
+
 // ----- a module whose contents can't be told --------------------------------
 
 /// A path that walks to a module whose braces don't close names nothing:
