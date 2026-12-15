@@ -3577,6 +3577,10 @@ pub(crate) fn bound_from(
     };
     layout
         .named(name)
+        .inspect(|_| {
+            #[cfg(test)]
+            tests::BOUND_SCANS.with(|scans| scans.set(scans.get() + 1));
+        })
         .filter_map(|path| path.segs.first())
         .filter(|root| !modules.outside.dependencies.contains(root.as_str()))
         .cloned()
@@ -4472,6 +4476,10 @@ pub(crate) mod tests {
         /// The bindings finding the `use`s visible at an offset has gone
         /// through on this thread.
         pub(crate) static VISIBLE_SCANS: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+        /// The bindings reading where a name's `use`s come from has gone
+        /// through on this thread.
+        pub(crate) static BOUND_SCANS: std::cell::Cell<usize> =
             const { std::cell::Cell::new(0) };
     }
 
@@ -5921,7 +5929,7 @@ fn reuse() {}
     /// [`glob_walks_resolving`]'s resolution, counted: the globs walked,
     /// the texts the out-of-repo gate read for their `use` bindings, and
     /// the bindings finding the visible `use`s went through.
-    fn resolving_counts(label: &str, files: &[(&str, &str)]) -> (usize, usize, usize) {
+    fn resolving_counts(label: &str, files: &[(&str, &str)]) -> (usize, usize, usize, usize) {
         use codegraph_core::types::FileRecord;
         let root = std::env::temp_dir().join(format!(
             "codegraph-rust-glob-walks-{label}-{}",
@@ -5966,6 +5974,7 @@ fn reuse() {}
             GLOB_WALKS.with(|walks| walks.set(0));
             GATE_READS.with(|reads| reads.set(0));
             VISIBLE_SCANS.with(|scans| scans.set(0));
+            BOUND_SCANS.with(|scans| scans.set(0));
             let mut resolver = crate::ReferenceResolver::new(root_text.clone());
             resolver.initialize(&crate::StoreResolutionContext::new(&store, &root_text));
             resolver
@@ -5975,6 +5984,7 @@ fn reuse() {}
                 GLOB_WALKS.with(std::cell::Cell::get),
                 GATE_READS.with(std::cell::Cell::get),
                 VISIBLE_SCANS.with(std::cell::Cell::get),
+                BOUND_SCANS.with(std::cell::Cell::get),
             )
         });
         drop(store);
@@ -6045,7 +6055,7 @@ fn reuse() {}
     fn resolving_many_calls_of_a_name_bound_many_times_reads_the_bindings_a_bounded_number_of_times()
      {
         let calls = "    make();\n".repeat(200);
-        let (_, reads, scans) = resolving_counts(
+        let (_, reads, scans, _) = resolving_counts(
             "bound",
             &[
                 ("src/lib.rs", "pub mod types;\npub mod user;\n"),
@@ -6062,6 +6072,32 @@ fn reuse() {}
         assert!(
             reads <= 4 && scans <= 16 * 200,
             "{reads} reads of the use bindings and {scans} bindings gone through for 200 calls"
+        );
+    }
+
+    /// Resolving 200 calls of a name one `use` binds 200 times reads where
+    /// the name's `use`s come from going through no more than 16 bindings
+    /// per binding: each call went through every binding of its name.
+    #[test]
+    fn resolving_many_calls_of_a_name_bound_many_times_reads_its_roots_a_bounded_number_of_times() {
+        let calls = "    make();\n".repeat(200);
+        let (_, _, _, scans) = resolving_counts(
+            "roots",
+            &[
+                ("src/lib.rs", "pub mod types;\npub mod user;\n"),
+                ("src/types.rs", "pub fn make() {}\n"),
+                (
+                    "src/user.rs",
+                    &format!(
+                        "use crate::types::{{{}}};\npub fn g() {{\n{calls}}}\n",
+                        vec!["make"; 200].join(", ")
+                    ),
+                ),
+            ],
+        );
+        assert!(
+            scans <= 16 * 200,
+            "{scans} bindings gone through for 200 calls"
         );
     }
 
