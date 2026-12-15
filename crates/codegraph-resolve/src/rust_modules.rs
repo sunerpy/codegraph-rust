@@ -256,6 +256,10 @@ pub(crate) struct RustLayout {
     pub(crate) uses: Vec<UsePath>,
     /// The inline modules, in source order.
     pub(crate) blocks: Vec<ModBlock>,
+    /// The spans the blocks' braces cut the text into, each with its
+    /// innermost block ([`inner_spans`]): what [`RustLayout::block_at`]
+    /// searches.
+    spans: Vec<(usize, Option<usize>)>,
     /// Whether every brace closes and every inline module can be told
     /// ([`ModBlock::told`]), so `blocks` and the scopes can be trusted.
     pub(crate) balanced: bool,
@@ -736,28 +740,28 @@ fn is_macro_brace(code: &[u8], at: usize) -> bool {
     trimmed.ends_with(b"macro_rules")
 }
 
-/// The innermost inline module whose braces hold `offset`: its open
-/// brace, or `None` for the file's top level. The blocks are in source
-/// order, and every block still open where another opens is one it is
-/// declared in, in turn: so the innermost is the last block that opens at
-/// or before `offset`, or the nearest module around it that still holds
-/// `offset`.
-pub(crate) fn block_at(blocks: &[ModBlock], offset: usize) -> Option<usize> {
-    #[cfg(test)]
-    tests::BLOCK_SEARCHES.with(|searches| searches.set(searches.get() + 1));
-    let mut index = blocks
-        .partition_point(|block| block.open <= offset)
-        .checked_sub(1)?;
-    loop {
-        let block = &blocks[index];
-        if offset < block.close {
-            return Some(block.open);
+/// The spans the inline modules' braces cut a text into, in order: where
+/// each starts and the open brace of the innermost module whose braces hold
+/// it (`None` for the file's top level). A module holds its `{` and what
+/// follows up to its `}`, which belongs to the module around it. The blocks
+/// are in source order and nest as their braces do, also where braces don't
+/// pair (an unclosed module runs to the text's end), so a stack of the
+/// modules still open finds each span's module as it goes.
+fn inner_spans(blocks: &[ModBlock]) -> Vec<(usize, Option<usize>)> {
+    let mut spans = Vec::with_capacity(2 * blocks.len());
+    let mut open: Vec<&ModBlock> = Vec::new();
+    for block in blocks {
+        while let Some(&done) = open.last().filter(|top| top.close <= block.open) {
+            open.pop();
+            spans.push((done.close, open.last().map(|outer| outer.open)));
         }
-        let parent = block.parent?;
-        #[cfg(test)]
-        tests::BLOCK_SEARCHES.with(|searches| searches.set(searches.get() + 1));
-        index = blocks.partition_point(|block| block.open < parent);
+        open.push(block);
+        spans.push((block.open, Some(block.open)));
     }
+    while let Some(done) = open.pop() {
+        spans.push((done.close, open.last().map(|outer| outer.open)));
+    }
+    spans
 }
 
 /// One entry of the scope stack [`RustLayout::read`] keeps.
@@ -841,6 +845,7 @@ impl RustLayout {
         if !open.is_empty() {
             layout.balanced = false;
         }
+        layout.spans = inner_spans(&layout.blocks);
         layout.impl_bodies = impl_bodies(bytes, &braces);
         // The `use` items, each with the block it binds its names in.
         let mut items: Vec<(usize, usize, String, Reach)> = Vec::new();
@@ -912,7 +917,7 @@ impl RustLayout {
                 path_mod_at.insert(at);
                 layout
                     .path_mod_lines
-                    .push((block_at(&layout.blocks, at), name.as_str().to_string()));
+                    .push((layout.block_at(at), name.as_str().to_string()));
             }
         }
         for head in mod_heads.iter().filter(|head| !head.block) {
@@ -920,7 +925,7 @@ impl RustLayout {
                 layout.mods.insert(head.name.to_string());
                 layout
                     .mod_lines
-                    .push((block_at(&layout.blocks, head.at), head.name.to_string()));
+                    .push((layout.block_at(head.at), head.name.to_string()));
             }
         }
         // Every declaration, `mod name;` or `mod name {`, by the inline
@@ -929,7 +934,7 @@ impl RustLayout {
         for block in [false, true] {
             for head in mod_heads.iter().filter(|head| head.block == block) {
                 let reach = Reach::before(code, head.at);
-                let key = (block_at(&layout.blocks, head.at), head.name.to_string());
+                let key = (layout.block_at(head.at), head.name.to_string());
                 let entry = layout.mod_decls.entry(key).or_insert(Reach::Private);
                 *entry = std::mem::replace(entry, Reach::Private).widest(reach);
             }
@@ -943,6 +948,7 @@ impl RustLayout {
         layout.std_named.shrink_to_fit();
         layout.globs.shrink_to_fit();
         layout.blocks.shrink_to_fit();
+        layout.spans.shrink_to_fit();
         layout.path_mod_lines.shrink_to_fit();
         layout.impl_bodies.shrink_to_fit();
         layout.restricted.shrink_to_fit();
@@ -988,6 +994,16 @@ impl RustLayout {
     /// `use` reads.
     pub(crate) fn followable(&self) -> bool {
         self.balanced && self.uses_read
+    }
+
+    /// The innermost inline module whose braces hold `offset`: its open
+    /// brace, or `None` for the file's top level. One search of the spans
+    /// the blocks' braces cut the text into, however deep they nest.
+    pub(crate) fn block_at(&self, offset: usize) -> Option<usize> {
+        #[cfg(test)]
+        tests::BLOCK_SEARCHES.with(|searches| searches.set(searches.get() + 1));
+        let index = self.spans.partition_point(|(start, _)| *start <= offset);
+        index.checked_sub(1).and_then(|index| self.spans[index].1)
     }
 
     /// The inline module whose open brace is at `open` (the blocks are in
@@ -2026,7 +2042,7 @@ impl Modules<'_> {
         let Some(layout) = self.layout(file) else {
             return own;
         };
-        let Some(open) = block_at(&layout.blocks, offset) else {
+        let Some(open) = layout.block_at(offset) else {
             return own;
         };
         let mut names = Vec::new();
@@ -2375,8 +2391,7 @@ impl Modules<'_> {
         open: &mut StepsOpen,
         view: &View,
     ) -> Result<RustModule, Stopped> {
-        let here =
-            |path: &UsePath| path.scope.is_none() && block_at(&layout.blocks, path.at) == m.block;
+        let here = |path: &UsePath| path.scope.is_none() && layout.block_at(path.at) == m.block;
         let seen = |path: &UsePath| {
             here(path)
                 && path.seen(view.inside)
@@ -2598,7 +2613,7 @@ impl Modules<'_> {
                     }
                 }
                 // An `impl`'s or a trait's associated item is the type's.
-                if block_at(&layout.blocks, at) == block && !layout.in_impl_body(at) {
+                if layout.block_at(at) == block && !layout.in_impl_body(at) {
                     out.push(node);
                 }
             }
@@ -2664,7 +2679,7 @@ impl Modules<'_> {
                 path.seen(inside)
                     && outside.is_none_or(|glober| self.reaches(&path.reach, m, glober))
                     && path.scope.is_none()
-                    && block_at(&layout.blocks, path.at) == m.block
+                    && layout.block_at(path.at) == m.block
             };
             let mut found = Vec::new();
             let mut untold = false;
@@ -2926,7 +2941,7 @@ impl Modules<'_> {
         if !layout.followable() {
             return None;
         }
-        let module = block_at(&layout.blocks, offset);
+        let module = layout.block_at(offset);
         let mut best: Option<VisibleUse> = None;
         let candidates = layout
             .named(name)
@@ -2938,7 +2953,7 @@ impl Modules<'_> {
             {
                 continue;
             }
-            if block_at(&layout.blocks, path.at) != module {
+            if layout.block_at(path.at) != module {
                 continue;
             }
             let block = path.scope.map_or(-1, |(open, _)| open as i64);
@@ -3207,7 +3222,8 @@ pub(crate) fn is_in_inline_module(
         candidate.start_line,
         candidate.start_column,
     );
-    block_at(&layout.blocks, at)
+    layout
+        .block_at(at)
         .and_then(|open| layout.block(open))
         .is_some_and(|block| block.name == name)
 }
@@ -3795,10 +3811,7 @@ impl ModuleRow {
             {
                 row.renames.insert((leaf.clone(), local.clone()));
             }
-            let open = path
-                .scope
-                .is_none()
-                .then(|| block_at(&layout.blocks, path.at));
+            let open = path.scope.is_none().then(|| layout.block_at(path.at));
             if let Some(open) = open.filter(|open| told(*open)) {
                 let block = block_path(open);
                 let local = path.local.as_deref().unwrap_or("*");
@@ -3884,7 +3897,7 @@ impl ModuleRow {
         let mut nth_item: HashMap<(Option<usize>, &str), usize> = HashMap::new();
         for (at, node) in items {
             row.items.insert(node.name.clone());
-            let block = block_at(&layout.blocks, at);
+            let block = layout.block_at(at);
             if !told(block) {
                 continue;
             }
@@ -4054,10 +4067,7 @@ mod tests {
         assert_eq!(layout.blocks.len(), 1);
         assert_eq!(layout.blocks[0].name, "inline");
         let inline_use = &layout.uses[3];
-        assert_eq!(
-            block_at(&layout.blocks, inline_use.at),
-            Some(layout.blocks[0].open)
-        );
+        assert_eq!(layout.block_at(inline_use.at), Some(layout.blocks[0].open));
         assert!(!layout.uses[0].is_pub() && inline_use.is_pub());
     }
 
@@ -5240,7 +5250,7 @@ fn reuse() {}
         assert!(layout.uses.is_empty() && !layout.uses_read);
     }
 
-    /// [`block_at`] finds the block a scan of every block finds: the last
+    /// [`RustLayout::block_at`] finds the block a scan of every block finds: the last
     /// in source order whose braces hold the offset. Every offset of texts
     /// whose braces close, don't close or close too often, with blocks
     /// beside, inside and after others.
@@ -5269,7 +5279,7 @@ fn reuse() {}
             assert!(!layout.blocks.is_empty(), "{text}");
             for offset in 0..=text.len() {
                 assert_eq!(
-                    block_at(&layout.blocks, offset),
+                    layout.block_at(offset),
                     scan(&layout.blocks, offset),
                     "{text} at {offset}"
                 );
