@@ -727,46 +727,64 @@ fn supertype_declarations(
     if in_reach.is_empty() { all } else { in_reach }
 }
 
-/// The names a file reaches the Java type of qualified name
-/// `qualified_name`, whose file is read in package `package`, through: its
-/// dotted name (a single-type import of it), its owner's (an on-demand import
-/// of the owner) and, nested, its top-level type's (a single-type import of
-/// that).
-fn reach_names(qualified_name: &str, package: &str) -> (String, String, Option<String>) {
-    let segments: Vec<&str> = qualified_name.split("::").collect();
-    let path = if !package.is_empty() && segments.first() == Some(&package) {
-        &segments[1..]
-    } else {
-        &segments[..]
-    };
-    let dotted = |parts: &[&str]| {
-        std::iter::once(package)
-            .chain(parts.iter().copied())
+/// Each key of the parts a Java type of qualified name `qualified_name`,
+/// whose file is read in package `package`, is seen through among its
+/// namesakes, built in `key` and handed to `each` in turn: its package
+/// (`p:`), its dotted name (`s:`, a single-type import of it), its owner's
+/// (`d:`, an on-demand import of the owner) and, nested, its top-level
+/// type's (`s:`, a single-type import of that). The dotted names start with
+/// the package and go on with the qualified name's segments after it (all of
+/// them when the first is not the package), empty parts left out.
+fn each_part_key(
+    qualified_name: &str,
+    package: &str,
+    key: &mut String,
+    each: &mut dyn FnMut(&str),
+) {
+    fn push_dotted<'a>(key: &mut String, package: &'a str, parts: impl Iterator<Item = &'a str>) {
+        let mut first = true;
+        for part in std::iter::once(package)
+            .chain(parts)
             .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join(".")
-    };
-    let fqn = dotted(path);
-    let owner = fqn
-        .rsplit_once('.')
-        .map_or("", |(owner, _)| owner)
-        .to_string();
-    let top = (path.len() > 1).then(|| dotted(&path[..1]));
-    (fqn, owner, top)
+        {
+            if !first {
+                key.push('.');
+            }
+            key.push_str(part);
+            first = false;
+        }
+    }
+    let skip =
+        usize::from(!package.is_empty() && qualified_name.split("::").next() == Some(package));
+    let path = || qualified_name.split("::").skip(skip);
+    key.clear();
+    key.push_str("p:");
+    key.push_str(package);
+    each(key);
+    key.clear();
+    key.push_str("s:");
+    push_dotted(key, package, path());
+    each(key);
+    let owner = key[2..].rfind('.').unwrap_or(0);
+    key.truncate(2 + owner);
+    key.replace_range(..2, "d:");
+    each(key);
+    if path().nth(1).is_some() {
+        key.clear();
+        key.push_str("s:");
+        push_dotted(key, package, path().take(1));
+        each(key);
+    }
 }
 
 /// The keys of the parts a Java type of qualified name `qualified_name`,
 /// whose file is read in package `package`, is seen through among its
-/// namesakes ([`reach_names`]): its package, its dotted name, nested its
-/// top-level type's (each a single-type import), and its owner's (an
-/// on-demand import).
+/// namesakes ([`each_part_key`]).
 fn part_keys(qualified_name: &str, package: &str) -> Vec<String> {
-    let (fqn, owner, top) = reach_names(qualified_name, package);
-    let mut keys = vec![format!("p:{package}"), format!("s:{fqn}")];
-    if let Some(top) = top {
-        keys.push(format!("s:{top}"));
-    }
-    keys.push(format!("d:{owner}"));
+    let mut keys = Vec::with_capacity(4);
+    each_part_key(qualified_name, package, &mut String::new(), &mut |key| {
+        keys.push(key.to_string());
+    });
     keys
 }
 
@@ -969,10 +987,9 @@ impl AncestorSource for JavaAncestors<'_> {
 
     fn read_part_keys(&self, scope: &str, types: &[&str], each: &mut dyn FnMut(&str)) {
         let here = file_scope(scope, self.0);
+        let mut key = String::new();
         for qualified in types {
-            for key in part_keys(qualified, &here.package) {
-                each(&key);
-            }
+            each_part_key(qualified, &here.package, &mut key, each);
         }
     }
 }
@@ -1444,6 +1461,64 @@ mod tests {
         assert_eq!(listed_names(" 9ab "), ["ab"]);
         assert!(listed_names(" Comparable> ").is_empty());
         assert_eq!(listed_names(" X implementsY"), ["implementsY"]);
+    }
+
+    /// The keys a type is seen through, written into one buffer, are the
+    /// package, the dotted name, the owner and, nested, the top-level type
+    /// a file can name it by, as joined parts: whether the qualified name
+    /// starts with the package or not, in the default package and with
+    /// empty segments.
+    #[test]
+    fn a_types_part_keys_are_its_package_dotted_name_owner_and_top_level_type() {
+        fn joined(qualified_name: &str, package: &str) -> BTreeSet<String> {
+            let segments: Vec<&str> = qualified_name.split("::").collect();
+            let path = if !package.is_empty() && segments.first() == Some(&package) {
+                &segments[1..]
+            } else {
+                &segments[..]
+            };
+            let dotted = |parts: &[&str]| {
+                std::iter::once(package)
+                    .chain(parts.iter().copied())
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(".")
+            };
+            let fqn = dotted(path);
+            let owner = fqn.rsplit_once('.').map_or("", |(owner, _)| owner);
+            let mut keys = BTreeSet::from([
+                format!("p:{package}"),
+                format!("s:{fqn}"),
+                format!("d:{owner}"),
+            ]);
+            if path.len() > 1 {
+                keys.insert(format!("s:{}", dotted(&path[..1])));
+            }
+            keys
+        }
+        for (qualified, package) in [
+            ("a.b::C", "a.b"),
+            ("a::B::", "a"),
+            ("a.b::Outer::Inner", "a.b"),
+            ("a.b::Outer::Mid::Inner", "a.b"),
+            ("C", ""),
+            ("Outer::Inner", ""),
+            ("a.b::C", ""),
+            ("a.b::C", "x.y"),
+            ("x.y::Outer::C", "a"),
+            ("a::<Runnable$anon@4>", "a"),
+            ("::C", "a"),
+            ("a::", "a"),
+            ("", ""),
+            ("", "a"),
+        ] {
+            let keys: BTreeSet<String> = part_keys(qualified, package).into_iter().collect();
+            assert_eq!(
+                keys,
+                joined(qualified, package),
+                "{qualified} in {package:?}"
+            );
+        }
     }
 
     #[test]

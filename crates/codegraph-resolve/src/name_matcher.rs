@@ -959,6 +959,9 @@ pub(crate) struct AncestorIndex {
     /// declarations), by the scope of each declaration's head, each
     /// scope's in order: the types [`Self::part_keys`] reads the keys of.
     namesake_types: Box<[(u32, Box<[u32]>)]>,
+    /// How many declarations [`Self::namesake_types`] lists, so many at
+    /// least the part keys hold one key each for.
+    namesake_count: usize,
     /// Every key a type of [`Self::namesake_types`] is seen through among
     /// its namesakes, each with an index, read once a pass when first
     /// needed.
@@ -996,17 +999,22 @@ impl AncestorIndex {
                 }
             }
         }
+        let head_names: Vec<Option<u32>> = type_heads
+            .iter()
+            .map(|head| index.names.get(head.name.as_str()).copied())
+            .collect();
         let mut declared = vec![0u32; index.name_text.len()];
-        for head in &type_heads {
-            if let Some(&name) = index.names.get(head.name.as_str()) {
-                declared[name as usize] = declared[name as usize].saturating_add(1);
-            }
+        for &name in head_names.iter().flatten() {
+            declared[name as usize] = declared[name as usize].saturating_add(1);
         }
         let mut scope_ids: HashMap<String, u32> = HashMap::new();
         let mut meaning_ids: HashMap<(u32, u32), u32> = HashMap::new();
         let mut heads: Vec<Vec<u32>> = Vec::new();
         let mut namesake_types: Vec<Vec<u32>> = Vec::new();
-        for head in type_heads {
+        let mut namesake_count = 0usize;
+        // Heads come file by file, so a head's scope is most often the last one's.
+        let mut last_scope: Option<u32> = None;
+        for (head, name) in type_heads.into_iter().zip(head_names) {
             let at = match index.ids.get(&head.qualified_name) {
                 Some(&at) => at,
                 None => {
@@ -1016,20 +1024,22 @@ impl AncestorIndex {
                     at
                 }
             };
-            let has_namesakes = index
-                .names
-                .get(head.name.as_str())
-                .is_some_and(|&name| declared[name as usize] >= 2);
+            let has_namesakes = name.is_some_and(|name| declared[name as usize] >= 2);
             if head.writes.is_empty() && !has_namesakes {
                 continue;
             }
-            let scope = *scope_ids.entry(head.scope).or_insert_with_key(|scope| {
-                index.scope_text.push(scope.clone());
-                namesake_types.push(Vec::new());
-                u32::try_from(index.scope_text.len() - 1).expect("under 2^32 scopes")
-            });
+            let scope = match last_scope {
+                Some(last) if index.scope_text[last as usize] == head.scope => last,
+                _ => *scope_ids.entry(head.scope).or_insert_with_key(|scope| {
+                    index.scope_text.push(scope.clone());
+                    namesake_types.push(Vec::new());
+                    u32::try_from(index.scope_text.len() - 1).expect("under 2^32 scopes")
+                }),
+            };
+            last_scope = Some(scope);
             if has_namesakes {
                 namesake_types[scope as usize].push(at);
+                namesake_count += 1;
             }
             for written in head.writes {
                 let name = index.names[written.as_str()];
@@ -1058,6 +1068,7 @@ impl AncestorIndex {
                 (scope, types.into_boxed_slice())
             })
             .collect();
+        index.namesake_count = namesake_count;
         index.scope_part_keys = (0..index.scope_text.len())
             .map(|_| OnceLock::new())
             .collect();
@@ -1116,7 +1127,7 @@ impl AncestorIndex {
             for (name, &at) in &self.ids {
                 qualified[at as usize] = name;
             }
-            let mut keys: HashMap<String, u32> = HashMap::new();
+            let mut keys: HashMap<String, u32> = HashMap::with_capacity(self.namesake_count);
             let mut types: Vec<&str> = Vec::new();
             for (scope, of_scope) in self.namesake_types.iter() {
                 types.clear();
