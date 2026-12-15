@@ -2693,6 +2693,8 @@ impl Modules<'_> {
         let mut brought: Option<RustModule> = None;
         let mut outside = false;
         for glob in layout.globs().filter(|path| seen(path)) {
+            #[cfg(test)]
+            tests::GLOB_WALKS.with(|walks| walks.set(walks.get() + 1));
             let walked = self
                 .use_origin(&glob.segs, m)
                 .and_then(|from| self.walk_open(&glob.segs, &from, m, depth + 1, open));
@@ -2988,6 +2990,8 @@ impl Modules<'_> {
         let mut unfollowed = false;
         let mut untold = false;
         for glob in globs {
+            #[cfg(test)]
+            tests::GLOB_WALKS.with(|walks| walks.set(walks.get() + 1));
             let from = from_of(glob);
             let walked = self
                 .use_origin(&glob.segs, &from)
@@ -4276,6 +4280,10 @@ mod tests {
         /// The binary searches over the blocks that finding the innermost
         /// inline module at an offset has run on this thread.
         pub(crate) static BLOCK_SEARCHES: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+        /// The globs whose paths lookups and steps on this thread have
+        /// walked.
+        pub(crate) static GLOB_WALKS: std::cell::Cell<usize> =
             const { std::cell::Cell::new(0) };
     }
 
@@ -5714,6 +5722,85 @@ fn reuse() {}
             }
         }
         assert!(told >= 10 && untold >= 10, "{told} told, {untold} untold");
+    }
+
+    /// Indexes and resolves the crate `files` (with a 2021 manifest) in a
+    /// fresh store on one thread: the globs its lookups and steps walk.
+    fn glob_walks_resolving(label: &str, files: &[(&str, &str)]) -> usize {
+        use codegraph_core::types::FileRecord;
+        let root = std::env::temp_dir().join(format!(
+            "codegraph-rust-glob-walks-{label}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).expect("create fixture root");
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .expect("write manifest");
+        let mut store = codegraph_store::Store::open(&root.join("graph.db")).expect("open store");
+        for (file, source) in files {
+            std::fs::write(root.join(file), source).expect("write fixture");
+            let result = codegraph_extract::extract_file(&root, file).expect("extract fixture");
+            store
+                .upsert_file(&FileRecord {
+                    path: (*file).to_string(),
+                    content_hash: "fixture".to_string(),
+                    language: Language::Rust,
+                    size: 0,
+                    modified_at: 0,
+                    indexed_at: 0,
+                    node_count: result.nodes.len() as i64,
+                    errors: Vec::new(),
+                    generated: false,
+                })
+                .expect("upsert file");
+            store.upsert_nodes(&result.nodes).expect("upsert nodes");
+            store.insert_edges(&result.edges).expect("insert edges");
+            store
+                .insert_unresolved_refs(&result.unresolved_references)
+                .expect("insert unresolved refs");
+        }
+        let root_text = root.to_string_lossy().to_string();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .expect("a one-thread pool");
+        let walks = pool.install(|| {
+            GLOB_WALKS.with(|walks| walks.set(0));
+            let mut resolver = crate::ReferenceResolver::new(root_text.clone());
+            resolver.initialize(&crate::StoreResolutionContext::new(&store, &root_text));
+            resolver
+                .resolve_and_persist(&mut store)
+                .expect("resolve fixture");
+            GLOB_WALKS.with(std::cell::Cell::get)
+        });
+        drop(store);
+        let _ = std::fs::remove_dir_all(&root);
+        walks
+    }
+
+    /// Resolving a module of 200 globs whose paths start with a name only
+    /// those globs could bring in (`pub mod m {use a::{b0::*, b1::*, …};}`)
+    /// walks a bounded number of globs: no more than 16 per glob. Each of
+    /// the module's references looked the name up through every glob, and
+    /// each glob's walk asked what the module's globs pass on under it, so
+    /// the walks grew with the cube of the globs.
+    #[test]
+    fn resolving_many_globs_through_one_name_walks_each_glob_a_bounded_number_of_times() {
+        let globs: String = (0..200).map(|i| format!("b{i}::*, ")).collect();
+        let walks = glob_walks_resolving(
+            "names",
+            &[
+                ("src/lib.rs", "pub mod user;\n"),
+                (
+                    "src/user.rs",
+                    &format!("pub mod m {{use a::{{{globs}}};}}\n"),
+                ),
+            ],
+        );
+        assert!(walks <= 16 * 200, "{walks} glob walks for 200 globs");
     }
 
     /// [`RustLayout::block_at`] finds the block a scan of every block finds: the last
