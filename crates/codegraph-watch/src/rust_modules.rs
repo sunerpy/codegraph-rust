@@ -1564,10 +1564,15 @@ impl Rows {
 
     /// The rows `path` held before and after this sync.
     fn of(&self, path: &str) -> Vec<&ModuleRow> {
-        match self.changed.get(path) {
+        let rows: Vec<&ModuleRow> = match self.changed.get(path) {
             Some(rows) => rows.iter().collect(),
             None => self.stored.get(path).into_iter().collect(),
-        }
+        };
+        #[cfg(test)]
+        tests::LANE_READS.with(|reads| {
+            reads.set(reads.get() + rows.iter().map(|row| tests::row_size(row)).sum::<usize>());
+        });
+        rows
     }
 
     /// The names a path written where `readers` say finds in the modules of
@@ -3069,8 +3074,97 @@ pub(crate) fn rust_module_refresh(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::sync::tests::TestDir;
+    use crate::sync::{default_db_path, sync_changed_paths};
+    use std::fs;
+
+    std::thread_local! {
+        /// The row entries the lane's walks have read on this thread, each
+        /// row they read counted whole.
+        pub(crate) static LANE_READS: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+    }
+
+    /// The entries of `row`, by its sets.
+    pub(crate) fn row_size(row: &ModuleRow) -> usize {
+        1 + row.uses.len()
+            + row.renames.len()
+            + row.held.len()
+            + row.mods.len()
+            + row.nested_mods.len()
+            + row.path_mods.len()
+            + row.nested_path_mods.len()
+            + row.pub_mods.len()
+            + row.reaches.len()
+            + row.blocks.len()
+            + row.items.len()
+            + row.nested.len()
+    }
+
+    /// The row entries the lane reads in a sync of `src/user.rs` from a
+    /// small file to `text`, in a crate whose root declares it.
+    fn lane_reads_of_a_sync_into(label: &str, text: &str) -> usize {
+        let dir = TestDir::new(&format!("watch-rust-lane-reads-{label}"));
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub mod user;\npub mod run;\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("src/user.rs"), "pub struct Z;\n").unwrap();
+        fs::write(
+            dir.path().join("src/run.rs"),
+            "use crate::user::Z;\npub fn go(_: Z) {}\n",
+        )
+        .unwrap();
+        let db = default_db_path(dir.path()).unwrap();
+        sync_changed_paths(
+            dir.path(),
+            &db,
+            ["Cargo.toml", "src/lib.rs", "src/user.rs", "src/run.rs"],
+        )
+        .unwrap();
+        fs::write(dir.path().join("src/user.rs"), text).unwrap();
+        LANE_READS.with(|reads| reads.set(0));
+        sync_changed_paths(dir.path(), &db, ["src/user.rs"]).unwrap();
+        LANE_READS.with(std::cell::Cell::get)
+    }
+
+    /// A sync into a module of 200 globs of itself (`pub mod a {use a::{*,
+    /// *, …};}`) or into 2,000 bindings of one name (`use a::{b, b, …};`)
+    /// reads the rows a bounded number of times: no more than 64 times the
+    /// entries the file's rows hold. Each glob or binding was a seed, and
+    /// each seed's walk read the module's every glob and, for each, every
+    /// entry of the file.
+    #[test]
+    fn the_lane_reads_a_sync_into_many_namesakes_a_bounded_number_of_times() {
+        let mut past = Vec::new();
+        for (label, text, entries) in [
+            (
+                "self-globs",
+                format!("pub mod a {{use a::{{{}}};}}\n", "*,".repeat(200)),
+                200,
+            ),
+            (
+                "one-name",
+                format!("use a::{{{}}};\n", "b,".repeat(2_000)),
+                2_000,
+            ),
+        ] {
+            let reads = lane_reads_of_a_sync_into(label, &text);
+            if reads > 64 * (entries + 16) {
+                past.push(format!("{label}: the lane read {reads} row entries"));
+            }
+        }
+        assert!(past.is_empty(), "{}", past.join("\n"));
+    }
 
     /// The target roots of `files` in a project no manifest describes: its
     /// `lib.rs` and `main.rs` files.
