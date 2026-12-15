@@ -4291,6 +4291,33 @@ pub fn python_module_global_method_added_past_tail_ceiling() -> Case {
     .edge_after("function remove", "calls", "method SceneService::delete")
 }
 
+/// Upstream #2608: the instance is of a subclass another module declares,
+/// whose base, in a third module, gains the method with its head as it was;
+/// neither the instance's module nor its class's changes, and the call
+/// through the instance reaches the base's method however many parked calls
+/// share its name's tail, as a fresh index does.
+pub fn python_module_global_subclass_base_gains_method_past_tail_ceiling() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Python])
+        .file(
+            "base.py",
+            "class Base:\n    def purge(self):\n        return 1\n",
+        )
+        .file(
+            "child.py",
+            "from base import Base\n\n\nclass Child(Base):\n    pass\n",
+        )
+        .file(
+            "svc.py",
+            "from child import Child\n\n_svc = Child()\n\n\ndef remove(obj):\n    _svc.delete(obj)\n",
+        )
+        .file("noise.py", UNTYPED_DELETE_CALLS.as_str())
+        .write(
+            "base.py",
+            "class Base:\n    def purge(self):\n        return 1\n\n    def delete(self, obj):\n        return obj\n",
+        )
+        .edge_after("function remove", "calls", "method Base::delete")
+}
+
 /// Upstream #2263: a CommonJS `require('./application')` imports that file once
 /// it appears, though the binding is only ever used as a value.
 pub fn javascript_require_imports_an_added_module() -> Case {
