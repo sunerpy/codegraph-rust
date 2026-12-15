@@ -1188,6 +1188,8 @@ fn own_writes(global: &Node, context: &dyn ResolutionContext) -> Option<Vec<Glob
         .python_global_memo(&global.id)
         .own_writes
         .get_or_init(|| {
+            #[cfg(test)]
+            tests::OWN_WRITE_READS.with(|reads| reads.set(reads.get() + 1));
             let file = &global.file_path;
             if dynamic_global_write(&global.name, file, context) {
                 return None;
@@ -2363,6 +2365,98 @@ mod tests {
         assignment, blank_strings, constructor_call, has_word, imports_explicitly_as,
         parameter_names,
     };
+    use codegraph_core::types::{FileRecord, Language};
+
+    thread_local! {
+        /// The globals whose own module [`super::own_writes`] has read
+        /// across on this thread.
+        pub(crate) static OWN_WRITE_READS: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+    }
+
+    /// Index and resolve the Python `files` on one thread, and count the
+    /// globals whose own module was read across.
+    fn own_write_reads(label: &str, files: &[(&str, &str)]) -> usize {
+        let root = std::env::temp_dir().join(format!(
+            "codegraph-python-globals-{label}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create fixture root");
+        let mut store = codegraph_store::Store::open(&root.join("graph.db")).expect("open store");
+        for (file, source) in files {
+            std::fs::write(root.join(file), source).expect("write fixture");
+            let result = codegraph_extract::extract_file(&root, file).expect("extract fixture");
+            store
+                .upsert_file(&FileRecord {
+                    path: (*file).to_string(),
+                    content_hash: "fixture".to_string(),
+                    language: Language::Python,
+                    size: 0,
+                    modified_at: 0,
+                    indexed_at: 0,
+                    node_count: result.nodes.len() as i64,
+                    errors: Vec::new(),
+                    generated: false,
+                })
+                .expect("upsert file");
+            store.upsert_nodes(&result.nodes).expect("upsert nodes");
+            store.insert_edges(&result.edges).expect("insert edges");
+            store
+                .insert_unresolved_refs(&result.unresolved_references)
+                .expect("insert unresolved refs");
+        }
+        let root_text = root.to_string_lossy().to_string();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .expect("a one-thread pool");
+        let reads = pool.install(|| {
+            OWN_WRITE_READS.with(|reads| reads.set(0));
+            let mut resolver = crate::ReferenceResolver::new(root_text.clone());
+            resolver.initialize(&crate::StoreResolutionContext::new(&store, &root_text));
+            resolver
+                .resolve_and_persist(&mut store)
+                .expect("resolve fixture");
+            OWN_WRITE_READS.with(std::cell::Cell::get)
+        });
+        drop(store);
+        let _ = std::fs::remove_dir_all(&root);
+        reads
+    }
+
+    /// A module of 200 globals a factory makes (`g0 = make()`), each called
+    /// through from a function of its own: no call through one reads the
+    /// module across for the global, which no constructor builds, so the
+    /// reads stay within the bound on a module's constructed globals however
+    /// many such globals there are. Each read went through the whole module,
+    /// once per global.
+    #[test]
+    fn calls_through_factory_globals_read_their_module_a_bounded_number_of_times() {
+        let mut module = String::from(
+            "class A:\n    def run(self):\n        return 1\n\n\ndef make():\n    return A()\n\n\n",
+        );
+        for index in 0..200 {
+            module.push_str(&format!("g{index} = make()\n"));
+        }
+        for index in 0..200 {
+            module.push_str(&format!("\n\ndef h{index}():\n    g{index}.run()\n"));
+        }
+        let reads = own_write_reads(
+            "factory",
+            &[
+                ("svc.py", module.as_str()),
+                (
+                    "other.py",
+                    "class Z:\n    def run(self):\n        return 2\n",
+                ),
+            ],
+        );
+        assert!(
+            reads <= super::CALL_GLOBALS_PER_FILE,
+            "{reads} globals read across their module for 200 calls"
+        );
+    }
 
     #[test]
     fn parameter_names_read_a_signature() {
