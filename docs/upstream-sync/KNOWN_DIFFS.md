@@ -827,9 +827,13 @@ to match.
   make()`) or one bound to `None` and rebound under `global`, and one several
   classes construct by the nearest declaration they share. Colby reads the
   bases through the class file's imports and an attribute or property of the
-  member at each class it walks; the port walks the supertypes by name, as a
-  call through the class name does (#2180), reads an attribute of the member on
-  the instance's own class and a property on the method it finds. Where the
+  member at each class it walks. The port reads each base as the file of the
+  class naming it binds the name (an import of it, else the one class of the
+  name the file declares) and an attribute of the member at each class it
+  walks, as colby does; it also takes the one project class of a name nothing
+  in that file binds, leaves the call untyped where several modules declare
+  such a name or two bases give different methods (colby follows its walk's
+  order), and reads a property on the method it finds. Where the
   instance types nothing, colby goes on to name matching and the port to its
   receiver words (above). The port reads each instance across its module once,
   so a module holding more than 64 module-level variables built by a

@@ -1752,15 +1752,18 @@ as it started reads the heads of a file it neither rebuilds nor removes from
 that file's row rather than its source; the `class_heads_version` marker is
 withdrawn and restored with the others. A Python call through a module-level
 instance (`_svc.delete(obj)` after `_svc = SceneService()` in the same module)
-reads its class's head and the class's body, the method, an attribute or a
-property of the name, which may change with no head changing: a sync
-re-resolves, at their sites and however many there are, the calls through the
-instances of a seed or a type below it and of every Python class a changed file
-declares before or after the change, each in the instance's own module. The
+reads the heads of its class and of the supertypes above it, the files that
+bind the names those heads write, and each one's body, the method, an
+attribute or a property of the name, which may change with no head changing: a
+sync re-resolves, at their sites and however many there are, the calls through
+the instances of a seed or a type below it, of every Python class a changed
+file declares before or after the change, and of the classes below one at most
+five levels down the rows' heads, each in the instance's own module. The
 instances are found by the stored values of the modules' variables (`=
-SceneService(…)`), never by reading a file, and the calls among the module's
-stored references, or the module whole while those do not stand in for its
-extraction; the rows keep their format. Resolution also reads control files, which are no
+SceneService(…)`, or `= Svc(…)` where a stored import binds the class, or a
+name it is imported as, as `Svc`), never by reading a file, and the calls among
+the module's stored references, or the module whole while those do not stand
+in for its extraction; the rows keep their format. Resolution also reads control files, which are no
 source files: the JS/TS path-alias configs along their `extends` chains (the
 root's, and those in each directory above a JavaScript-family file), the
 workspace manifests and each folder a workspace glob's walk lists, the
