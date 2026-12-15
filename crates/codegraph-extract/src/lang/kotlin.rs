@@ -1346,6 +1346,8 @@ fun String.decorate(prefix: String): String = prefix + this
         for src in [
             "fun f() { g() }\nval x = run { g() }\nfun h() = items.map { it.size }\nval w = when (x) { 1 -> a else -> b }\n",
             "class A\nfoo { g() }\nclass B : C()\nbar { h() }\ninterface I : J<K>\nbaz { i() }\n",
+            // A declaration after a modifier that could go on a head.
+            "class A\nprivate fun f() { g() }\nclass B\ninternal val v = run { h() }\n",
             "val k = foo(Bar::class) { g() }\nval j = Bar::class.java.let { it }\n",
             "class A {fun a() {}}\nclass B {}\nclass C { }\nclass D { /* note */ }\nclass E { fun e() {}; }\nclass F { fun f() {} /* c */; }\n",
             "class A {\n    fun a() {} }\nclass B { fun b() {}\n}\nclass C { fun c() {}\r\n}\n",
