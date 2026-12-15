@@ -5250,6 +5250,95 @@ fn reuse() {}
         assert!(layout.uses.is_empty() && !layout.uses_read);
     }
 
+    /// `pub mod <name bytes of a> {inner}`.
+    fn long_module(name: usize, inner: &str) -> String {
+        format!("pub mod {} {{{inner}}}\n", "a".repeat(name))
+    }
+
+    /// A row writes an inline module's path of names in every entry of the
+    /// module, and a `use` item's reach in every binding it makes, so a path
+    /// near the 1,024-byte limit (or a long `pub(in …)`) before many short
+    /// entries wrote about a kilobyte per entry: 20,000 globs `*,` in a
+    /// module with a 1,024-byte name (41 KB) made a 21 MB row. What a row
+    /// keeps of each such text stays within [`KEPT_PER_BYTE`] per byte; a
+    /// text whose row would pass it can't be told, so neither its inline
+    /// modules nor its `use`s are read.
+    #[test]
+    fn long_paths_and_reaches_before_many_entries_keep_what_is_read_linear() {
+        let globs = format!("use a::{{{}}};", "*,".repeat(20_000));
+        let lines = |line: &str| -> String {
+            (0..5_000)
+                .map(|i| line.replace('#', &i.to_string()))
+                .collect()
+        };
+        let deep = format!(
+            "{}{globs}{}\n",
+            format!("pub mod {} {{", "m".repeat(15)).repeat(64),
+            "}".repeat(64)
+        );
+        let mut past = Vec::new();
+        for (label, text) in [
+            ("globs in a long module", long_module(1024, &globs)),
+            (
+                "modules in a long module",
+                long_module(1022, &"mod a{}".repeat(5_000)),
+            ),
+            (
+                "modules in macros in a long module",
+                long_module(1000, &"m!{mod a{mod a{}}}".repeat(3_000)),
+            ),
+            (
+                "mod lines in a long module",
+                long_module(1000, &lines("mod b#;")),
+            ),
+            (
+                "pub mod lines in a long module",
+                long_module(1000, &lines("pub mod b#;")),
+            ),
+            (
+                "uses in a long module",
+                long_module(1000, &lines("use a::b#;")),
+            ),
+            ("globs 64 modules deep", deep),
+            (
+                "globs under a long reach",
+                format!(
+                    "pub(in crate::{}) use a::{{{}}};\n",
+                    "a".repeat(140),
+                    "*,".repeat(20_000)
+                ),
+            ),
+        ] {
+            let layout = RustLayout::read(&text);
+            let row = ModuleRow::of(&text, &[]);
+            let bytes = row.encode().len();
+            let segs: usize = layout.uses.iter().map(|path| path.segs.len()).sum();
+            if bytes > KEPT_PER_BYTE * text.len() || segs > KEPT_PER_BYTE * text.len() {
+                past.push(format!(
+                    "{label}: {} bytes of text keep a {bytes}-byte row and {segs} segments",
+                    text.len()
+                ));
+            }
+            if layout.followable()
+                || row.balanced
+                || !layout.uses.is_empty()
+                || !row.uses.is_empty()
+                || !row.blocks.is_empty()
+                || row.pub_mods.len() > 1
+            {
+                past.push(format!(
+                    "{label}: told ({}, {}), {} uses, {} blocks, {} pub modules",
+                    layout.followable(),
+                    row.balanced,
+                    row.uses.len(),
+                    row.blocks.len(),
+                    row.pub_mods.len()
+                ));
+            }
+        }
+        assert!(past.is_empty(), "{}", past.join("\n"));
+    }
+
     /// [`RustLayout::block_at`] finds the block a scan of every block finds: the last
     /// in source order whose braces hold the offset. Every offset of texts
     /// whose braces close, don't close or close too often, with blocks

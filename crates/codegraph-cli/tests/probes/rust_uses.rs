@@ -2959,6 +2959,32 @@ fn a_wide_use_tree_in_inline_modules_25000_deep_indexes_and_syncs_as_a_fresh_ind
     assert_deep_file_indexes_and_syncs("nested wide", &nested_mods(25_000, &inner));
 }
 
+/// A module whose name is 1,024 bytes long holding one tree of 997,000
+/// globs `*` (998 KB, under the default 1 MiB file limit): the row wrote
+/// the module's path in every glob's entry, past what SQLite stores, and
+/// `codegraph init` failed with the index left building.
+#[test]
+fn a_million_globs_in_a_module_with_a_long_name_index_and_sync_as_a_fresh_index() {
+    let deep = format!(
+        "pub mod {} {{use a::{{{}}};}}\n",
+        "a".repeat(1024),
+        "*".repeat(997_000)
+    );
+    assert_deep_file_indexes_and_syncs("globs", &deep);
+}
+
+/// A module whose name is 1,000 bytes long holding 3,000 restricted
+/// functions (74 KB): the row wrote the module's path in each function's
+/// entries, one for the module it is in and one for its reach.
+#[test]
+fn many_items_in_a_module_with_a_long_name_index_and_sync_as_a_fresh_index() {
+    let items: String = (0..3_000)
+        .map(|i| format!("pub(crate) fn f{i}() {{}}\n"))
+        .collect();
+    let deep = format!("pub mod {} {{\n{items}}}\n", "a".repeat(1000));
+    assert_deep_file_indexes_and_syncs("items", &deep);
+}
+
 /// Inline modules 64 deep are told: a call path from another file walks
 /// into the 64th to the function it holds. At 65 deep the 65th can't be
 /// told, so the path links nothing, not even a namesake; a path written in
