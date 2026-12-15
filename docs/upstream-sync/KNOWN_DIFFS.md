@@ -818,6 +818,26 @@ to match.
   (`lang/rust_macro_calls.rs`).
 - **Untyped Python method values (#2218, OD-8).** `self.store.fetch` stays
   unresolved even when one project method bears the name (`member_value.rs`).
+- **Python calls through module-level instances (#2608, KEEP-RUST).** A call
+  through a module-level instance of its own file (`_svc.delete(obj)` after
+  `_svc = SceneService()`) reaches the class's method only when every binding
+  of the instance in its module is a whole constructor call and the bindings
+  and production writes construct one class (`python_globals.rs`). Colby also
+  types an instance by an annotation over another value (`_svc: Service =
+  make()`) or one bound to `None` and rebound under `global`, and one several
+  classes construct by the nearest declaration they share. Colby reads the
+  bases through the class file's imports and an attribute or property of the
+  member at each class it walks; the port walks the supertypes by name, as a
+  call through the class name does (#2180), reads an attribute of the member on
+  the instance's own class and a property on the method it finds. Where the
+  instance types nothing, colby goes on to name matching and the port to its
+  receiver words (above). The port reads each instance across its module once,
+  so a module holding more than 64 module-level variables built by a
+  constructor-like call types no call through any of them; colby has no such
+  bound. The commit's method-value half (a nested `def` or
+  `class` of the name shadowing the global, a class without the member leaving
+  the value unknown) is not taken: a method value through a module global keeps
+  its earlier reading (`member_value.rs`).
 - **C# extension methods (W3-05c, owner 2026-10-11, OD-8).** A call on an
   outside type reaches the one project extension method in scope that takes it
   as `this` (`csharp_extensions.rs`). colby resolved no extension method when
