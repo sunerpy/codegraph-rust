@@ -803,7 +803,8 @@ footprint of every step that reads the table, whichever step built it.
 A new or changed pass keeps to the same rules:
 
 - It reads the base graph and the files only through its `View` and the context
-  the view hands out. Both are `Send` and `Sync`, and a test keeps them so.
+  the view hands out. The view is `Send` and `Sync`, and a test keeps it so. The
+  context is `Send` but not `Sync`, so a pass uses it only on its own thread.
 - It keeps its working state in its own values and writes nothing another pass
   reads.
 - It reads no other pass's output.
