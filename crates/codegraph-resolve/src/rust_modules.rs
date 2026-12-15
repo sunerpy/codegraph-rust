@@ -5866,6 +5866,37 @@ fn reuse() {}
         assert!(walks <= 16 * 200, "{walks} glob walks for 200 globs");
     }
 
+    /// Resolving calls of 100 names through a module that globs one module
+    /// 2,000 times (`pub mod m { pub use crate::types::*; … }`) walks a
+    /// bounded number of globs: no more than 16 per glob. Each name's lookup
+    /// walked every glob, though all of them walk to the same module.
+    #[test]
+    fn resolving_through_many_globs_of_one_module_walks_each_glob_a_bounded_number_of_times() {
+        let types: String = (0..100).map(|i| format!("pub fn f{i}() {{}}\n")).collect();
+        let calls: String = (0..100)
+            .map(|i| format!("    crate::user::m::f{i}();\n"))
+            .collect();
+        let walks = glob_walks_resolving(
+            "same",
+            &[
+                (
+                    "src/lib.rs",
+                    "pub mod types;\npub mod user;\npub mod run;\n",
+                ),
+                ("src/types.rs", &types),
+                (
+                    "src/user.rs",
+                    &format!(
+                        "pub mod m {{\n{}}}\n",
+                        "    pub use crate::types::*;\n".repeat(2_000)
+                    ),
+                ),
+                ("src/run.rs", &format!("pub fn go() {{\n{calls}}}\n")),
+            ],
+        );
+        assert!(walks <= 16 * 2_000, "{walks} glob walks for 2,000 globs");
+    }
+
     /// [`RustLayout::block_at`] finds the block a scan of every block finds: the last
     /// in source order whose braces hold the offset. Every offset of texts
     /// whose braces close, don't close or close too often, with blocks
