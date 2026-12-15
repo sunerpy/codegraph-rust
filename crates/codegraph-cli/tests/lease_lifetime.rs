@@ -162,34 +162,99 @@ impl LeaseBarrier {
     }
 }
 
-struct ChildGuard(Option<Child>);
+/// A child whose stdout and stderr are read on threads from the moment it
+/// starts, so a child that writes more than a pipe holds before it reaches a
+/// lease barrier does not stop short of it. The stdio MCP `initialize`
+/// response alone is one line of over 8 KiB.
+struct ChildGuard {
+    child: Option<Child>,
+    stdout: mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    stderr: mpsc::Receiver<std::io::Result<Vec<u8>>>,
+}
 
 impl ChildGuard {
-    fn new(child: Child) -> Self {
-        Self(Some(child))
+    /// Spawns `command` with its stdout and stderr on pipes this guard reads.
+    fn spawn(mut command: Command, what: &str) -> Self {
+        let (stdout, stdout_writer) = output_pipe();
+        let (stderr, stderr_writer) = output_pipe();
+        command.stdout(stdout_writer).stderr(stderr_writer);
+        let child = command
+            .spawn()
+            .unwrap_or_else(|error| panic!("spawn {what}: {error}"));
+        // The command owns the parent's write ends; drop it so each reader
+        // sees end of file once the child exits.
+        drop(command);
+        Self {
+            child: Some(child),
+            stdout: read_all(stdout),
+            stderr: read_all(stderr),
+        }
     }
 
     fn child_mut(&mut self) -> &mut Child {
-        self.0.as_mut().expect("child still owned")
+        self.child.as_mut().expect("child still owned")
     }
 
     fn finish(mut self) -> Output {
-        wait_child(self.child_mut());
-        self.0
-            .take()
-            .expect("child still owned")
-            .wait_with_output()
-            .expect("collect child output")
+        let status = wait_child(self.child_mut());
+        // `wait_child` reaped the child; std keeps its status, so this does
+        // not block.
+        let _ = self.child.take().expect("child still owned").wait();
+        Output {
+            status,
+            stdout: collected(&self.stdout, "stdout"),
+            stderr: collected(&self.stderr, "stderr"),
+        }
     }
 }
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        if let Some(child) = self.0.as_mut() {
+        if let Some(child) = self.child.as_mut() {
             let _ = child.kill();
             let _ = child.wait();
         }
     }
+}
+
+/// A pipe for a child's stdout or stderr. On Linux it holds one page, the
+/// least the kernel allows, so a test that stops reading a child's output
+/// fails on every host, not only on one whose new pipes are small.
+fn output_pipe() -> (std::io::PipeReader, std::io::PipeWriter) {
+    let (reader, writer) = std::io::pipe().expect("create a child output pipe");
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd as _;
+        // SAFETY: F_SETPIPE_SZ on a pipe this function owns. The kernel
+        // rounds the requested size up to one page.
+        let size = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETPIPE_SZ, 1) };
+        assert!(
+            size > 0,
+            "shrink a child output pipe: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    (reader, writer)
+}
+
+/// Reads `pipe` to end of file on a thread and sends the bytes.
+fn read_all(mut pipe: std::io::PipeReader) -> mpsc::Receiver<std::io::Result<Vec<u8>>> {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = pipe.read_to_end(&mut bytes).map(|_| bytes);
+        // The receiver is gone when the guard was dropped without `finish`.
+        let _ = sender.send(result);
+    });
+    receiver
+}
+
+/// What a reader from [`read_all`] collected once the child has exited.
+fn collected(receiver: &mpsc::Receiver<std::io::Result<Vec<u8>>>, stream: &str) -> Vec<u8> {
+    receiver
+        .recv_timeout(WAIT)
+        .unwrap_or_else(|error| panic!("child {stream} did not close before its deadline: {error}"))
+        .unwrap_or_else(|error| panic!("read child {stream}: {error}"))
 }
 
 fn wait_child(child: &mut Child) -> std::process::ExitStatus {
@@ -257,17 +322,16 @@ fn spawn_stdio_reader(project: &Path, barrier: &LeaseBarrier) -> ChildGuard {
         .arg(project)
         .arg("--no-watch")
         .env("CODEGRAPH_NO_DAEMON", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command.spawn().expect("spawn stdio MCP reader");
-    child
+        .stdin(Stdio::piped());
+    let mut reader = ChildGuard::spawn(command, "stdio MCP reader");
+    reader
+        .child_mut()
         .stdin
         .take()
         .expect("stdio MCP stdin")
         .write_all(&mcp_frames(project))
         .expect("write stdio MCP frames");
-    ChildGuard::new(child)
+    reader
 }
 
 fn assert_successful_mcp_output(output: &Output, context: &str) {
@@ -748,10 +812,8 @@ fn reader_lease_spans_stamp_check_through_last_row() {
             .args(["query", "add", "--path"])
             .arg(project.path())
             .arg("--json")
-            .env("CODEGRAPH_NO_DAEMON", "1")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let reader = ChildGuard::new(command.spawn().expect("spawn CLI reader"));
+            .env("CODEGRAPH_NO_DAEMON", "1");
+        let reader = ChildGuard::spawn(command, "CLI reader");
         let mut release = barrier.wait(b'S');
         assert_writer_blocked(project.path(), "CLI query");
         release.write_all(b"R").expect("release CLI reader");
@@ -779,11 +841,9 @@ fn reader_lease_spans_stamp_check_through_last_row() {
             .arg("--no-watch")
             .env(codegraph_daemon::CODEGRAPH_DAEMON_INTERNAL, "1")
             .env("CODEGRAPH_NO_WATCH", "1")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
+            .stdin(Stdio::null());
         barrier.configure(&mut daemon_command, "shared");
-        let mut daemon = ChildGuard::new(daemon_command.spawn().expect("spawn daemon reader"));
+        let mut daemon = ChildGuard::spawn(daemon_command, "daemon reader");
         // The daemon's STARTUP shared lease (state/owner/tombstone validation held
         // across pid/socket publication) reaches the same barrier first. Release it
         // so the rendezvous can be published; the next arrival is the per-request
@@ -854,10 +914,8 @@ fn reader_lease_spans_stamp_check_through_last_row() {
             .arg(address.to_string())
             .env("CODEGRAPH_HTTP_REGISTRY_DIR", &registry_dir)
             .env("CODEGRAPH_NO_DAEMON", "1")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut reader = ChildGuard::new(command.spawn().expect("spawn HTTP MCP reader"));
+            .stdin(Stdio::null());
+        let mut reader = ChildGuard::spawn(command, "HTTP MCP reader");
         let mut stream = connect_http(address);
         send_http_tool_call(&mut stream, address, project.path());
         let mut release = barrier.wait(b'S');
@@ -883,12 +941,8 @@ fn reader_lease_spans_stamp_check_through_last_row() {
     {
         let barrier = LeaseBarrier::new();
         let mut command = barrier.child_command("shared");
-        command
-            .args(["status", "--json"])
-            .arg(project.path())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let reader = ChildGuard::new(command.spawn().expect("spawn status reader"));
+        command.args(["status", "--json"]).arg(project.path());
+        let reader = ChildGuard::spawn(command, "status reader");
         let mut release = barrier.wait(b'S');
         assert_writer_blocked(project.path(), "status");
         release.write_all(b"R").expect("release status reader");
