@@ -1383,6 +1383,31 @@ fun String.decorate(prefix: String): String = prefix + this
         assert_eq!(rewrite("  is A if é -> \"ü\"\n"), "  is A,   é -> \"ü\"\n");
     }
 
+    /// A `when` guard's condition ends at its line's end, at any terminator a
+    /// line starts after (`\n`, `\r`, U+2028, U+2029), so the guard search
+    /// reads each line of a text broken only by `\r` once, not on to the
+    /// text's end: many such lines, half of them no guard, come back at
+    /// once with each guard rewritten.
+    #[test]
+    fn a_when_guards_condition_ends_at_its_lines_end() {
+        for src in [
+            "  is A x\r y if b -> 1\n",
+            "  is A x\u{2028} y if b -> 1\n",
+            "  is A x\u{2029} y if b -> 1\n",
+        ] {
+            assert_eq!(rewrite_newer_kotlin_syntax(src), src, "{src:?}");
+        }
+        let lines = 100_000;
+        let src = format!(
+            "{}{}",
+            "  is A if b -> 1\r".repeat(lines),
+            "  is B x\r".repeat(lines)
+        );
+        let out = rewrite_newer_kotlin_syntax(&src);
+        assert_eq!(replaced_offsets(&src, &out).len(), 3 * lines);
+        assert!(out.starts_with("  is A,   b -> 1\r  is A,   b -> 1\r"));
+    }
+
     #[test]
     fn multi_dollar_prefixes_follow_upstreams_pattern() {
         let rewrite = |src: &str| rewrite_newer_kotlin_syntax(src);
