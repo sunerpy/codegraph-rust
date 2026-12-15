@@ -40,11 +40,12 @@
 //!   the instance's own module, are re-resolved at their sites, resolved or
 //!   not, however many there are.
 //!
-//! A call through such an instance also reads its class's body (the method,
-//! an attribute or property of the name) in a file no head change may move:
-//! the calls through the instances of every Python class a changed file
-//! declares, before or after the change, are re-resolved at their sites as
-//! well. The instances are found by the stored values of the modules'
+//! A call through such an instance also reads its class's body and its
+//! supertypes' bodies (the method, an attribute or property of the name) in
+//! files no head change may move: the calls through the instances of every
+//! Python class a changed file declares, before or after the change, and of
+//! the classes below one at most five levels down the rows' heads, are
+//! re-resolved at their sites as well, however many there are. The instances are found by the stored values of the modules'
 //! variables (`= SceneService(…)`, or `= Svc(…)` where a stored import binds
 //! the class as `Svc`), never by reading a file.
 //!
@@ -744,16 +745,20 @@ pub(crate) fn class_head_refresh(
     for (path, change) in &changes.changes {
         refresh.rows.insert(path.clone(), change.new_row.clone());
     }
-    // The Python classes the changed files declare, before or after: a call
-    // through an instance of one reads its body.
-    let mut instance_classes: BTreeSet<String> = changes
+    // The Python classes the changed files declare, before or after, and the
+    // classes below them: a call through an instance of one reads its body,
+    // and its supertypes' bodies.
+    let declared: BTreeSet<TypeKey> = changes
         .changes
         .values()
         .flat_map(|change| change.old_row.iter().chain(&change.new_row))
         .flat_map(|row| &row.entries)
         .filter(|entry| entry.language == Language::Python)
-        .map(|entry| entry.name.clone())
+        .map(entry_key)
         .collect();
+    let mut instance_classes: BTreeSet<String> =
+        declared.iter().map(|(_, name)| name.clone()).collect();
+    instance_classes.extend(python_subclasses(store, changes, &declared)?);
     let mut seeds = seeds(changes);
     let moved = moved_supertypes(store, changes, &seeds, resolver)?;
     seeds.extend(moved.keys().cloned());
@@ -775,6 +780,65 @@ pub(crate) fn class_head_refresh(
         stored_refs,
     )?);
     Ok(refresh)
+}
+
+/// The Python classes below one of `classes` in the rows, before or after
+/// the change, at most [`WALK_LEVELS`] levels down: a call through an
+/// instance of one reads the body of each supertype that many levels up (a
+/// method, an attribute or property of the name), which a change may move
+/// with no head changed.
+fn python_subclasses(
+    store: &Store,
+    changes: &ClassHeadChanges,
+    classes: &BTreeSet<TypeKey>,
+) -> Result<BTreeSet<String>> {
+    let mut out = BTreeSet::new();
+    if classes.is_empty() {
+        return Ok(out);
+    }
+    let stored = rows_outside(store, changes)?;
+    let (_, down_before) = links(
+        stored.iter().map(|(_, row)| row).chain(
+            changes
+                .changes
+                .values()
+                .filter_map(|change| change.old_row.as_ref()),
+        ),
+    );
+    let (_, down_after) = links(
+        stored.iter().map(|(_, row)| row).chain(
+            changes
+                .changes
+                .values()
+                .filter_map(|change| change.new_row.as_ref()),
+        ),
+    );
+    for class in classes {
+        for down in [&down_before, &down_after] {
+            out.extend(
+                reached(down, class, WALK_LEVELS)
+                    .into_iter()
+                    .filter(|(language, _)| *language == Language::Python.as_str())
+                    .map(|(_, name)| name),
+            );
+        }
+    }
+    Ok(out)
+}
+
+/// The stored rows of the files a sync did not change, by path.
+fn rows_outside(store: &Store, changes: &ClassHeadChanges) -> Result<Vec<(String, HeadsRow)>> {
+    Ok(store
+        .project_metadata_with_prefix(ROW_KEY_PREFIX)?
+        .into_iter()
+        .filter_map(|(key, value)| {
+            let path = key.strip_prefix(ROW_KEY_PREFIX)?;
+            if changes.changes.contains_key(path) {
+                return None;
+            }
+            Some((path.to_string(), HeadsRow::decode(&value)?))
+        })
+        .collect())
 }
 
 /// The calls through a Python module-level instance of one of `classes`
@@ -859,17 +923,7 @@ fn spread(
     unchanged: &dyn Fn(&str) -> bool,
 ) -> Result<ClassHeadSpread> {
     let mut refresh = ClassHeadSpread::default();
-    let stored: Vec<(String, HeadsRow)> = store
-        .project_metadata_with_prefix(ROW_KEY_PREFIX)?
-        .into_iter()
-        .filter_map(|(key, value)| {
-            let path = key.strip_prefix(ROW_KEY_PREFIX)?;
-            if changes.changes.contains_key(path) {
-                return None;
-            }
-            Some((path.to_string(), HeadsRow::decode(&value)?))
-        })
-        .collect();
+    let stored = rows_outside(store, changes)?;
     let before_rows = || {
         stored.iter().map(|(_, row)| row).chain(
             changes
