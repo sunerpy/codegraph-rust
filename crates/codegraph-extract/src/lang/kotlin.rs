@@ -1586,6 +1586,14 @@ fun String.decorate(prefix: String): String = prefix + this
                 "no {qualified_name} in {got:#?}"
             );
         }
+        // Text that is not an enum's entries keeps its bytes: a member before
+        // the enum's `;`, a brace where an entry's name should be.
+        for src in [
+            "enum class E { A, B\n    fun f() { g() }\n}\n",
+            "enum class E {\n    A, { g() }\n}\n",
+        ] {
+            assert_eq!(rewrite_newer_kotlin_syntax(src), src, "{src:?}");
+        }
     }
 
     /// Upstream `kotlin-backing-field.test.ts`'s source: an explicit backing
