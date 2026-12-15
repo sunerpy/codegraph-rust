@@ -776,6 +776,18 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
         self
     }
 
+    /// The text a callable's signature is sliced from: a Kotlin file's source
+    /// as written, whose pre-parse rewrites keep every offset, so none of
+    /// their blanks or `;` shows in a stored signature; the parsed text for
+    /// every other language.
+    fn signature_source(&self) -> &'a str {
+        if self.spec.language() == Language::Kotlin {
+            self.raw_source
+        } else {
+            self.source
+        }
+    }
+
     pub fn extract(mut self, duration_ms: i64) -> ExtractionResult {
         if ast_exceeds_safe_depth(self.root, self.spec.language()) {
             return self.depth_error_result(duration_ms);
@@ -3831,7 +3843,7 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             node,
             NodeExtra {
                 docstring: self.docstring_for(node),
-                signature: self.spec.get_signature(node, self.source),
+                signature: self.spec.get_signature(node, self.signature_source()),
                 visibility: self.spec.get_visibility(node),
                 is_exported: common_js_export || self.spec.is_exported(node, self.source),
                 is_async: self.spec.is_async(node),
@@ -4478,7 +4490,7 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             node,
             NodeExtra {
                 docstring: self.docstring_for(node),
-                signature: self.spec.get_signature(node, self.source),
+                signature: self.spec.get_signature(node, self.signature_source()),
                 visibility: self.spec.get_visibility(node),
                 is_async: self.spec.is_async(node),
                 is_static: self.spec.is_static(node, self.source),
@@ -4773,7 +4785,7 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                     &name,
                     method,
                     NodeExtra {
-                        signature: self.spec.get_signature(method, self.source),
+                        signature: self.spec.get_signature(method, self.signature_source()),
                         ..NodeExtra::default()
                     },
                 );
@@ -6230,7 +6242,7 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             node,
             NodeExtra {
                 docstring,
-                signature: self.spec.get_signature(node, self.source),
+                signature: self.spec.get_signature(node, self.signature_source()),
                 qualified_name,
                 is_exported: false,
                 ..NodeExtra::default()
