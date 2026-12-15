@@ -3521,6 +3521,100 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Steps that read a route table at once, each on a thread of its own,
+    /// build it once, and each step's footprint holds what the build read
+    /// and what the step read itself, and nothing another step read.
+    #[test]
+    fn steps_on_several_threads_build_a_route_table_once_and_each_hold_its_build() {
+        const STEPS: usize = 4;
+        let (mut store, dir) = temp_store("shared-table-threads");
+        let mut nodes = vec![function("routed", "src/routes.ts")];
+        nodes.extend((0..STEPS).map(|at| function(&format!("own{at}"), "src/own.ts")));
+        store.upsert_nodes(&nodes).unwrap();
+        test_stage!(stage, &mut store, &dir, 1 << 20);
+        let builds = std::sync::atomic::AtomicUsize::new(0);
+        let ready = std::sync::Barrier::new(STEPS);
+        let footprints: Vec<_> = std::thread::scope(|scope| {
+            let runs: Vec<_> = (0..STEPS)
+                .map(|at| {
+                    let (stage, builds, ready) = (&stage, &builds, &ready);
+                    scope.spawn(move || {
+                        let view = View::new(stage);
+                        view.recorder.begin_pass();
+                        ready.wait();
+                        let table = view.route_tables().get_or_build("router", || {
+                            builds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            std::thread::sleep(Duration::from_millis(20));
+                            view.node("routed").unwrap().is_some()
+                        });
+                        assert!(*table);
+                        assert!(view.node(&format!("own{at}")).unwrap().is_some());
+                        view.recorder.end_pass()
+                    })
+                })
+                .collect();
+            runs.into_iter().map(|run| run.join().unwrap()).collect()
+        });
+        assert_eq!(builds.load(std::sync::atomic::Ordering::Relaxed), 1);
+        for (at, footprint) in footprints.iter().enumerate() {
+            assert!(holds(footprint, keys::node("routed")), "step {at}");
+            for other in 0..STEPS {
+                let own = keys::node(&format!("own{other}"));
+                assert_eq!(holds(footprint, own), other == at, "step {at}, own{other}");
+            }
+        }
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Steps that take turns on one thread: each build and reuse of a route
+    /// table joins the footprint of the step that read the table, and a step
+    /// that read no table between them holds no build.
+    #[test]
+    fn steps_on_one_thread_each_hold_only_the_route_tables_they_read() {
+        let (mut store, dir) = temp_store("shared-table-turns");
+        store
+            .upsert_nodes(&[
+                function("routed", "src/routes.ts"),
+                function("linked", "src/links.ts"),
+                function("other", "src/other.ts"),
+            ])
+            .unwrap();
+        test_stage!(stage, &mut store, &dir, 1 << 20);
+        let builder = View::new(&stage);
+        let bystander = View::new(&stage);
+        let reader = View::new(&stage);
+        for view in [&builder, &bystander, &reader] {
+            view.recorder.begin_pass();
+        }
+        let routes = |view: &View<'_>| {
+            view.route_tables()
+                .get_or_build("router", || view.node("routed").unwrap().is_some())
+        };
+        let links = |view: &View<'_>| {
+            view.route_tables()
+                .get_or_build("links", || view.node("linked").unwrap().is_some())
+        };
+        assert!(*routes(&builder));
+        assert!(bystander.node("other").unwrap().is_some());
+        assert!(*links(&reader));
+        assert!(*routes(&reader));
+        assert!(bystander.node("other").unwrap().is_some());
+        assert!(*links(&builder));
+        let [builder, bystander, reader] =
+            [&builder, &bystander, &reader].map(|view| view.recorder.end_pass());
+        for footprint in [&builder, &reader] {
+            assert!(holds(footprint, keys::node("routed")));
+            assert!(holds(footprint, keys::node("linked")));
+            assert!(!holds(footprint, keys::node("other")));
+        }
+        assert!(holds(&bystander, keys::node("other")));
+        assert!(!holds(&bystander, keys::node("routed")));
+        assert!(!holds(&bystander, keys::node("linked")));
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A test pass that finds nothing.
     fn finds_nothing(_: &View<'_>) -> Result<Vec<Edge>> {
         Ok(Vec::new())
