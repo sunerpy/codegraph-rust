@@ -106,6 +106,46 @@ fn one_line_type_bodies_are_indexed_and_reached() {
     assert_eq!(run_calls, ["calls p::Host::tick"], "{}", graph.report());
 }
 
+/// An enum whose entries have bodies written on one line, two in a row, then
+/// a class.
+const ONE_LINE_ENTRIES: &str = "package p\nenum class Op {\n    PLUS { override fun apply(a: Int) = a },\n    MINUS { override fun apply(a: Int) = -a };\n    abstract fun apply(a: Int): Int\n}\nclass After { fun keep() {} }\n";
+
+/// An enum entry's one-line body is a class body too: the enum, its
+/// entries' members and the class after it are indexed, and a call in
+/// another file reaches that class's method.
+#[test]
+fn one_line_enum_entry_bodies_are_indexed_and_reached() {
+    let indexed = Project::named("kotlin-one-line-entries")
+        .file("src/p/Op.kt", ONE_LINE_ENTRIES)
+        .file(
+            "src/p/Use.kt",
+            "package p\n\nfun use(a: After) {\n    a.keep()\n}\n",
+        )
+        .index();
+    let graph = indexed.graph();
+    for selector in [
+        "enum p::Op @src/p/Op.kt:2",
+        "method p::Op::PLUS::apply @src/p/Op.kt:3",
+        "method p::Op::MINUS::apply @src/p/Op.kt:4",
+        "method p::Op::apply @src/p/Op.kt:5",
+        "class p::After @src/p/Op.kt:7",
+        "method p::After::keep @src/p/Op.kt:7",
+    ] {
+        assert_eq!(
+            graph.nodes_matching(selector).len(),
+            1,
+            "{selector}\n{}",
+            graph.report()
+        );
+    }
+    let calls = callees(graph, "function p::use");
+    assert!(
+        calls.iter().any(|got| got == "calls p::After::keep"),
+        "{calls:?}\n{}",
+        graph.report()
+    );
+}
+
 /// Upstream `kotlin-backing-field.test.ts`'s source, its calls followed into
 /// the index: an explicit backing field's initializer is the property's
 /// code.

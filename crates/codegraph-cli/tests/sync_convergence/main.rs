@@ -2315,6 +2315,7 @@ matrix! {
     kotlin_one_line_body_split,
     kotlin_one_line_body_joined,
     kotlin_one_line_body_split_and_joined,
+    kotlin_one_line_enum_entry_bodies_split_and_joined,
     kotlin_property_initializer_becomes_a_backing_field,
     kotlin_backing_field_becomes_a_property_initializer,
     kotlin_multi_dollar_literal_template_appears,

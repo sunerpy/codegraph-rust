@@ -5390,6 +5390,30 @@ pub fn kotlin_one_line_body_split_and_joined() -> Case {
         .edge_throughout("function p::use", "calls", "method p::Feed::refresh")
 }
 
+/// A Kotlin enum whose entries' bodies are written on one line, two in a
+/// row, then a class: tree-sitter-kotlin-ng 1.1.0 reads them only after the
+/// pre-parse ends each body's last member with `;`.
+const KOTLIN_ENTRIES_ONE_LINE: &str = "package p\n\nenum class Op {\n    PLUS { override fun apply(a: Int) = a },\n    MINUS { override fun apply(a: Int) = -a };\n    abstract fun apply(a: Int): Int\n}\nclass After { fun keep() {} }\n";
+
+/// [`KOTLIN_ENTRIES_ONE_LINE`]'s entry bodies over several lines.
+const KOTLIN_ENTRIES_SPLIT: &str = "package p\n\nenum class Op {\n    PLUS {\n        override fun apply(a: Int) = a\n    },\n    MINUS {\n        override fun apply(a: Int) = -a\n    };\n    abstract fun apply(a: Int): Int\n}\nclass After { fun keep() {} }\n";
+
+/// The unchanged file calling into the class after the enum.
+const KOTLIN_ENTRIES_USE: &str = "package p\n\nfun use(a: After) {\n    a.keep()\n}\n";
+
+/// One-line enum entry bodies split over several lines, then joined back,
+/// each step synced: the unchanged file's call reaches the class after the
+/// enum throughout, as on a fresh index.
+pub fn kotlin_one_line_enum_entry_bodies_split_and_joined() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Kotlin])
+        .file("src/p/Op.kt", KOTLIN_ENTRIES_ONE_LINE)
+        .file("src/p/Use.kt", KOTLIN_ENTRIES_USE)
+        .write("src/p/Op.kt", KOTLIN_ENTRIES_SPLIT)
+        .then()
+        .write("src/p/Op.kt", KOTLIN_ENTRIES_ONE_LINE)
+        .edge_throughout("function p::use", "calls", "method p::After::keep")
+}
+
 /// A Kotlin view model whose property is initialized as written.
 const KOTLIN_STATE_INITIALIZED: &str = "package p\n\nfun first(): Int = 1\n\nfun second(): Int = 2\n\nclass Vm {\n    val state: Number = first()\n}\n";
 

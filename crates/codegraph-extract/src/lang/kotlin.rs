@@ -1473,6 +1473,72 @@ fun String.decorate(prefix: String): String = prefix + this
         );
     }
 
+    /// An enum entry's own body, `PLUS { override fun apply(a: Int) = a }`, is
+    /// a class body too: before the enum's first `;`, a `{` after an entry's
+    /// name or arguments opens one, and one opened and closed on one line
+    /// ends its last member with `;`. Without it two such entries in a row
+    /// lose the enum and every declaration after it. Every offset intact; a
+    /// lambda in an entry's arguments and a function body after the enum's
+    /// `;` keep their bytes, and the text extracts what it does with every
+    /// `;` written.
+    #[test]
+    fn one_line_enum_entry_bodies_are_rewritten_with_every_offset_intact() {
+        let src = "package p\nenum class Op {\n    PLUS { override fun apply(a: Int) = a },\n    MINUS { override fun apply(a: Int) = -a };\n    abstract fun apply(a: Int): Int\n}\nenum class E { A { fun f() = 1 }, B { fun f() = 2 } }\nenum class F { C, D }\nenum class Sign(val s: String) {\n    @Deprecated(\"x\") PLUS(\"+\") { override fun show() = s }, MINUS(run { \"-\" }) { override fun show() = s };\n    open fun show() = s\n    fun twice() { show() }\n}\nclass After { fun keep() {} }\n";
+        let terminated = "package p\nenum class Op {\n    PLUS { override fun apply(a: Int) = a;},\n    MINUS { override fun apply(a: Int) = -a;};\n    abstract fun apply(a: Int): Int\n}\nenum class E { A { fun f() = 1;}, B { fun f() = 2;};}\nenum class F { C, D;}\nenum class Sign(val s: String) {\n    @Deprecated(\"x\") PLUS(\"+\") { override fun show() = s;}, MINUS(run { \"-\" }) { override fun show() = s;};\n    open fun show() = s\n    fun twice() { show() }\n}\nclass After { fun keep() {};}\n";
+        assert!(has_parse_error(src));
+        assert!(!has_parse_error(terminated));
+        let out = rewrite_newer_kotlin_syntax(src);
+        assert_eq!(out, terminated);
+        let offsets = replaced_offsets(src, &out);
+        assert_eq!(offsets.len(), 9, "{offsets:?}");
+        for at in offsets {
+            assert_eq!(src.as_bytes()[at], b' ', "{at}");
+            assert_eq!(src.as_bytes()[at + 1], b'}', "{at}");
+        }
+        let rows = |src: &str| {
+            let result = crate::extract_source("src/p/Op.kt", src, Some(Language::Kotlin));
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            let mut rows: Vec<String> = result
+                .nodes
+                .iter()
+                .map(|node| {
+                    format!(
+                        "{} {} {}:{}-{} {}",
+                        node.kind.as_str(),
+                        node.qualified_name,
+                        node.start_line,
+                        node.start_column,
+                        node.end_line,
+                        node.id
+                    )
+                })
+                .collect();
+            rows.sort();
+            rows
+        };
+        let got = rows(src);
+        assert_eq!(got, rows(terminated));
+        for qualified_name in [
+            "p::Op",
+            "p::Op::PLUS::apply",
+            "p::Op::MINUS::apply",
+            "p::Op::apply",
+            "p::E::A::f",
+            "p::E::B::f",
+            "p::F::D",
+            "p::Sign::PLUS::show",
+            "p::Sign::MINUS::show",
+            "p::Sign::twice",
+            "p::After::keep",
+        ] {
+            assert!(
+                got.iter()
+                    .any(|row| row.split(' ').nth(1) == Some(qualified_name)),
+                "no {qualified_name} in {got:#?}"
+            );
+        }
+    }
+
     /// Upstream `kotlin-backing-field.test.ts`'s source: an explicit backing
     /// field (Kotlin 2.x) under a property with no initializer.
     const KOTLIN_BACKING_FIELDS: &str = "package app\n\nclass StatsViewModel : ViewModel() {\n    val state: StateFlow<State>\n        field = MutableStateFlow(State())\n\n    val refreshing: StateFlow<Boolean>\n        field: MutableStateFlow<Boolean> = MutableStateFlow(loading())\n\n    fun loading(): Boolean = false\n}\n\nclass State\n";
