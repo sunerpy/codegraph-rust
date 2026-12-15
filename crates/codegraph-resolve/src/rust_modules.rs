@@ -107,6 +107,13 @@ pub(crate) struct ModBlock {
     /// The open brace of the inline module it is declared in; `None` for
     /// the file's own top level.
     pub(crate) parent: Option<usize>,
+    /// Whether it can be told: it and every inline module around it nest
+    /// no deeper than [`INLINE_MOD_MAX_DEPTH`], with a path of names no
+    /// longer than [`INLINE_MOD_MAX_PATH`] bytes. One that can't be is a
+    /// module whose lookups are [`Lookup::Untold`] (its file's braces read
+    /// as untrusted), a walk steps on from it to nothing, and a module row
+    /// records nothing written in it.
+    pub(crate) told: bool,
 }
 
 /// One binding a `use` item makes.
@@ -249,12 +256,13 @@ pub(crate) struct RustLayout {
     pub(crate) uses: Vec<UsePath>,
     /// The inline modules, in source order.
     pub(crate) blocks: Vec<ModBlock>,
-    /// Whether every brace closes, so `blocks` and the scopes can be
-    /// trusted.
+    /// Whether every brace closes and every inline module can be told
+    /// ([`ModBlock::told`]), so `blocks` and the scopes can be trusted.
     pub(crate) balanced: bool,
-    /// Whether every `use` reads to its `;` with its braces paired and its
-    /// groups nested no deeper than [`USE_TREE_MAX_DEPTH`], so `uses` holds
-    /// all the file binds.
+    /// Whether every `use` reads to its `;` with its braces paired, its
+    /// groups nested no deeper than [`USE_TREE_MAX_DEPTH`] and its paths
+    /// within [`USE_TREE_MAX_EXPANSION`], so `uses` holds all the file
+    /// binds.
     pub(crate) uses_read: bool,
     /// `mod name;` with no `#[path]` of its own.
     pub(crate) mods: BTreeSet<String>,
@@ -555,19 +563,45 @@ fn tail_before(text: &str, end: usize, back: usize) -> &str {
 /// groups: a scan of crates.io sources found none deeper than 8.
 pub(crate) const USE_TREE_MAX_DEPTH: usize = 64;
 
+/// How long a `use` tree's paths may grow, written out, against the tree:
+/// each binding holds its whole path (`a::{b, c}` binds `a::b` and
+/// `a::c`), so a long prefix before a wide group is held once per member.
+/// A tree whose bindings' paths, written as `a::b::c`, come to more than
+/// this many bytes per byte of the tree is not read, as one nested too
+/// deep. Real trees come to a few: a scan of 77,482 crates.io sources found
+/// none past 5.
+pub(crate) const USE_TREE_MAX_EXPANSION: usize = 16;
+
+/// How deep inline modules nest for their file to be told: `mod a { mod b
+/// { } }` nests two. A module row writes each inline module's path of names
+/// in every entry of the module, which grows with the square of the depth:
+/// a module nested deeper can't be told, nor what is written in it, and its
+/// file's braces read as untrusted, as braces that don't close. Real files
+/// nest a few: the same scan found none deeper than 6.
+pub(crate) const INLINE_MOD_MAX_DEPTH: usize = 64;
+
+/// How long an inline module's path of names (`a/b`, its names and the
+/// `/`s between them) may be for its file to be told, as for
+/// [`INLINE_MOD_MAX_DEPTH`]: long names write as many bytes as deep
+/// nesting. The same scan found none longer than 125.
+pub(crate) const INLINE_MOD_MAX_PATH: usize = 1024;
+
 /// What one `use` tree binds, by the path each binding names:
 /// `crate::sync::{watch::{self, Receiver as Rx}, *}` binds `watch` to
 /// `crate::sync::watch` and `Rx` to `crate::sync::watch::Receiver`, and
 /// globs `crate::sync` (local `None`). `None` when the reader would go more
-/// than [`USE_TREE_MAX_DEPTH`] groups deep: such a tree is not read.
+/// than [`USE_TREE_MAX_DEPTH`] groups deep, or the paths would come to more
+/// than [`USE_TREE_MAX_EXPANSION`] bytes per byte of `tree`: such a tree is
+/// not read.
 pub(crate) fn use_tree_bindings(tree: &str) -> Option<Vec<(Vec<String>, Option<String>)>> {
     let tokens = use_tokens(tree);
     let mut out = Vec::new();
     let mut segs = Vec::new();
+    let mut budget = tree.len().saturating_mul(USE_TREE_MAX_EXPANSION);
     let mut at = 0;
     while at < tokens.len() {
         let before = at;
-        read_use_tree(&tokens, &mut at, &mut segs, 0, &mut out).ok()?;
+        read_use_tree(&tokens, &mut at, &mut segs, 0, &mut budget, &mut out).ok()?;
         if at == before {
             at += 1;
         }
@@ -575,18 +609,31 @@ pub(crate) fn use_tree_bindings(tree: &str) -> Option<Vec<(Vec<String>, Option<S
     Some(out)
 }
 
-/// A `use` tree's group nested past [`USE_TREE_MAX_DEPTH`].
-struct TooDeep;
+/// A `use` tree its reader stops on: a group nested past
+/// [`USE_TREE_MAX_DEPTH`], or paths past the tree's budget
+/// ([`USE_TREE_MAX_EXPANSION`]).
+struct Unread;
+
+/// Takes the bytes of `segs` written out as `a::b::c` from `budget`, which
+/// is what a binding's path may still hold; [`Unread`] when it holds less.
+fn spend(segs: &[String], budget: &mut usize) -> Result<(), Unread> {
+    let written = segs.iter().map(|seg| seg.len() + 2).sum::<usize>();
+    let written = written.saturating_sub(2);
+    *budget = budget.checked_sub(written).ok_or(Unread)?;
+    Ok(())
+}
 
 /// Reads one tree from `tokens[*at]` on, `depth` groups in, under the path
-/// `segs` holds, which it leaves as it found it.
+/// `segs` holds, which it leaves as it found it; each binding's path is
+/// taken from `budget`.
 fn read_use_tree(
     tokens: &[&str],
     at: &mut usize,
     segs: &mut Vec<String>,
     depth: usize,
+    budget: &mut usize,
     out: &mut Vec<(Vec<String>, Option<String>)>,
-) -> Result<(), TooDeep> {
+) -> Result<(), Unread> {
     let prefix = segs.len();
     while *at < tokens.len() {
         let token = tokens[*at];
@@ -596,18 +643,19 @@ fn read_use_tree(
         }
         if token == "*" {
             *at += 1;
+            spend(segs, budget)?;
             out.push((segs.clone(), None));
             segs.truncate(prefix);
             return Ok(());
         }
         if token == "{" {
             if depth == USE_TREE_MAX_DEPTH {
-                return Err(TooDeep);
+                return Err(Unread);
             }
             *at += 1;
             while *at < tokens.len() && tokens[*at] != "}" {
                 let before = *at;
-                read_use_tree(tokens, at, segs, depth + 1, out)?;
+                read_use_tree(tokens, at, segs, depth + 1, budget, out)?;
                 if tokens.get(*at) == Some(&",") || *at == before {
                     *at += 1;
                 }
@@ -628,6 +676,7 @@ fn read_use_tree(
     if segs.len() == prefix {
         return Ok(());
     }
+    spend(segs, budget)?;
     let mut path = segs.clone();
     segs.truncate(prefix);
     let mut local: Option<String> = None;
@@ -688,18 +737,23 @@ fn is_macro_brace(code: &[u8], at: usize) -> bool {
 }
 
 /// The innermost inline module whose braces hold `offset`: its open
-/// brace, or `None` for the file's top level.
+/// brace, or `None` for the file's top level. The blocks are in source
+/// order, and every block still open where another opens is one it is
+/// declared in, in turn: so the innermost is the last block that opens at
+/// or before `offset`, or the nearest module around it that still holds
+/// `offset`.
 pub(crate) fn block_at(blocks: &[ModBlock], offset: usize) -> Option<usize> {
-    let mut found = None;
-    for block in blocks {
-        if block.open > offset {
-            break;
-        }
+    let mut index = blocks
+        .partition_point(|block| block.open <= offset)
+        .checked_sub(1)?;
+    loop {
+        let block = &blocks[index];
         if offset < block.close {
-            found = Some(block.open);
+            return Some(block.open);
         }
+        let parent = block.parent?;
+        index = blocks.partition_point(|block| block.open < parent);
     }
-    found
 }
 
 /// One entry of the scope stack [`RustLayout::read`] keeps.
@@ -739,14 +793,29 @@ impl RustLayout {
         let mut open: Vec<Option<usize>> = Vec::new();
         let mut inner: Option<usize> = None;
         let mut block_index: HashMap<usize, usize> = HashMap::new();
+        // Each block's depth and the length of its path of names.
+        let mut measures: Vec<(usize, usize)> = Vec::new();
         for &at in &braces {
             if bytes[at] == b'{' {
                 let block = heads.get(&at).map(|name| {
+                    let (depth, path, told) = match inner.map(|parent| block_index[&parent]) {
+                        Some(index) => {
+                            let (depth, path) = measures[index];
+                            (depth + 1, path + 1 + name.len(), layout.blocks[index].told)
+                        }
+                        None => (1, name.len(), true),
+                    };
+                    let told = told && depth <= INLINE_MOD_MAX_DEPTH && path <= INLINE_MOD_MAX_PATH;
+                    if !told {
+                        layout.balanced = false;
+                    }
+                    measures.push((depth, path));
                     layout.blocks.push(ModBlock {
                         name: name.clone(),
                         open: at,
                         close: bytes.len(),
                         parent: inner,
+                        told,
                     });
                     block_index.insert(at, layout.blocks.len() - 1);
                     inner = Some(at);
@@ -791,7 +860,8 @@ impl RustLayout {
         for (index, (at, _, tree, reach)) in items.into_iter().enumerate() {
             let scope = scopes.as_ref().and_then(|scopes| scopes[index]);
             let marked = marks[index];
-            // A tree nested too deep to read binds nothing, and can't be read.
+            // A tree nested too deep, or too wide for its length, binds
+            // nothing, and can't be read.
             let Some(bindings) = use_tree_bindings(&tree) else {
                 layout.uses_read = false;
                 continue;
@@ -916,8 +986,11 @@ impl RustLayout {
         self.balanced && self.uses_read
     }
 
+    /// The inline module whose open brace is at `open` (the blocks are in
+    /// source order).
     fn block(&self, open: usize) -> Option<&ModBlock> {
-        self.blocks.iter().find(|block| block.open == open)
+        let index = self.blocks.partition_point(|block| block.open < open);
+        self.blocks.get(index).filter(|block| block.open == open)
     }
 
     /// Whether `offset` lies in the body of an `impl` or `trait` block.
@@ -2132,7 +2205,9 @@ impl Modules<'_> {
     /// `<name>.rs` or `<name>/mod.rs` in its directory, else one it passes on
     /// under that name ([`Self::passed_on`]); seen as `view` gives.
     /// [`Stopped::Unfollowed`] for one a `#[path]` puts elsewhere, whose file
-    /// cannot be told from its name. From outside `m`, a module it declares
+    /// cannot be told from its name; [`Stopped::Nowhere`] for any in an
+    /// inline `m` that can't be told ([`ModBlock::told`]), whose lookups are
+    /// [`Lookup::Untold`]. From outside `m`, a module it declares
     /// without `pub` is none, and a file is its module only when it declares
     /// that module `pub`. In the root of a target other than the library
     /// ([`RustCrateGraph::is_other_root`]) a file is a module only when the
@@ -2150,6 +2225,15 @@ impl Modules<'_> {
         let Some(layout) = self.layout(&m.file) else {
             return Err(Stopped::Unfollowed);
         };
+        // What an inline module that can't be told declares and binds is
+        // not read: a step from it finds nothing, as one through a module
+        // that can't be told links nothing.
+        if m.block
+            .and_then(|open| layout.block(open))
+            .is_some_and(|block| !block.told)
+        {
+            return Err(Stopped::Nowhere);
+        }
         let declared = layout.mod_decls.get(&(m.block, name.to_string()));
         // Seen from outside, the declaration reaches the glob's module or
         // the module is none.
@@ -3645,8 +3729,11 @@ pub struct ModuleRow {
     /// module moves what a path through it finds, though `items` stays.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub nested: BTreeSet<String>,
-    /// Whether its braces close and every `use` reads to its `;` with its
-    /// braces paired and its groups nested no deeper than its readers go.
+    /// Whether its braces close, its inline modules nest no deeper and no
+    /// longer than its readers go, and every `use` reads to its `;` with
+    /// its braces paired, its groups nested no deeper and its paths no
+    /// longer than its readers go. Nothing written in an inline module past
+    /// those limits is recorded.
     pub balanced: bool,
 }
 
@@ -3660,10 +3747,12 @@ impl ModuleRow {
         // second and later inline modules of one name in one module (cfg
         // alternatives) are `name#2`, `name#3`, …: a path from another file
         // reads the first, so what the others hold is keyed apart from it.
-        // The blocks are in source order, each after the one it is in.
+        // The blocks are in source order, each after the one it is in. A
+        // block that can't be told ([`ModBlock::told`]) has no path, and
+        // nothing written in it is recorded: neither it nor what it holds.
         let mut paths: HashMap<usize, String> = HashMap::new();
         let mut seen: HashMap<(Option<usize>, &str), usize> = HashMap::new();
-        for block in &layout.blocks {
+        for block in layout.blocks.iter().filter(|block| block.told) {
             let nth = seen.entry((block.parent, block.name.as_str())).or_insert(0);
             *nth += 1;
             let name = if *nth == 1 {
@@ -3682,6 +3771,7 @@ impl ModuleRow {
                 .cloned()
                 .unwrap_or_default()
         };
+        let told = |open: Option<usize>| open.is_none_or(|open| paths.contains_key(&open));
         let mut row = Self {
             mods: layout.mods.clone(),
             path_mods: layout.path_mods.clone(),
@@ -3701,8 +3791,12 @@ impl ModuleRow {
             {
                 row.renames.insert((leaf.clone(), local.clone()));
             }
-            if path.scope.is_none() {
-                let block = block_path(block_at(&layout.blocks, path.at));
+            let open = path
+                .scope
+                .is_none()
+                .then(|| block_at(&layout.blocks, path.at));
+            if let Some(open) = open.filter(|open| told(*open)) {
+                let block = block_path(open);
                 let local = path.local.as_deref().unwrap_or("*");
                 let nth = nth_use.entry((block.clone(), local)).or_insert(0);
                 *nth += 1;
@@ -3718,17 +3812,15 @@ impl ModuleRow {
                 ));
             }
         }
-        for block in &layout.blocks {
-            row.blocks.insert(block_path(Some(block.open)));
-        }
+        row.blocks.extend(paths.values().cloned());
         let nested: BTreeSet<&str> = layout
             .mod_lines
             .iter()
-            .filter(|(open, _)| open.is_some())
+            .filter(|(open, _)| open.is_some() && told(*open))
             .map(|(_, name)| name.as_str())
             .collect();
         for (open, name) in &layout.mod_lines {
-            if nested.contains(name.as_str()) {
+            if nested.contains(name.as_str()) && told(*open) {
                 row.nested_mods
                     .insert(format!("{}|{name}", block_path(*open)));
             }
@@ -3736,16 +3828,16 @@ impl ModuleRow {
         let nested_paths: BTreeSet<&str> = layout
             .path_mod_lines
             .iter()
-            .filter(|(open, _)| open.is_some())
+            .filter(|(open, _)| open.is_some() && told(*open))
             .map(|(_, name)| name.as_str())
             .collect();
         for (open, name) in &layout.path_mod_lines {
-            if nested_paths.contains(name.as_str()) {
+            if nested_paths.contains(name.as_str()) && told(*open) {
                 row.nested_path_mods
                     .insert(format!("{}|{name}", block_path(*open)));
             }
         }
-        for ((open, name), reach) in &layout.mod_decls {
+        for ((open, name), reach) in layout.mod_decls.iter().filter(|((open, _), _)| told(*open)) {
             match reach {
                 Reach::Private => {}
                 Reach::Pub => {
@@ -3789,6 +3881,9 @@ impl ModuleRow {
         for (at, node) in items {
             row.items.insert(node.name.clone());
             let block = block_at(&layout.blocks, at);
+            if !told(block) {
+                continue;
+            }
             let nth = nth_item.entry((block, node.name.as_str())).or_insert(0);
             *nth += 1;
             if node.visibility.as_deref() != Some("private")
@@ -5003,10 +5098,12 @@ fn reuse() {}
 
     /// At most this many bytes of module row, and of path segments the
     /// layout's bindings hold (in number and in bytes), per byte of a text.
-    /// A real file's row holds fewer bytes than the file and its bindings
-    /// fewer segments; 16 leaves room for any shape that grows with the
-    /// text, while one that grows with the square of its nesting or of a
-    /// tree's width passes it long before a file's size limit.
+    /// Past the 88 bytes of an empty row, a real file's row holds under 3
+    /// bytes per byte of the file, and a real tree's bindings under 5 bytes
+    /// of path per byte of the tree (a scan of 77,482 crates.io sources);
+    /// 16 leaves room for any shape that grows with the text, while one
+    /// that grows with the square of its nesting or of a tree's width
+    /// passes it long before a file's size limit.
     const KEPT_PER_BYTE: usize = 16;
 
     /// What reading `text` keeps stays within [`KEPT_PER_BYTE`].
@@ -5130,5 +5227,42 @@ fn reuse() {}
         assert_eq!(use_tree_bindings(&tree(74)), None);
         let layout = RustLayout::read(&format!("use {};\n", tree(74)));
         assert!(layout.uses.is_empty() && !layout.uses_read);
+    }
+
+    /// [`block_at`] finds the block a scan of every block finds: the last
+    /// in source order whose braces hold the offset. Every offset of texts
+    /// whose braces close, don't close or close too often, with blocks
+    /// beside, inside and after others.
+    #[test]
+    fn block_at_finds_the_block_a_scan_of_every_block_finds() {
+        let scan = |blocks: &[ModBlock], offset: usize| {
+            let mut found = None;
+            for block in blocks {
+                if block.open > offset {
+                    break;
+                }
+                if offset < block.close {
+                    found = Some(block.open);
+                }
+            }
+            found
+        };
+        for text in [
+            "mod a { mod b { fn f() { } } mod c { } } fn g() { mod d { } }\n",
+            "mod a { fn f() { mod b { } } mod c { mod d { mod e { } } }\n",
+            "mod a { } } mod b { mod c { } } } mod d { {\n",
+            "fn f() { mod a { { mod b { } } } } mod c { mod d { } mod e { } }\n",
+            &nested_mods(70, "mod x { } fn f() { }"),
+        ] {
+            let layout = RustLayout::read(text);
+            assert!(!layout.blocks.is_empty(), "{text}");
+            for offset in 0..=text.len() {
+                assert_eq!(
+                    block_at(&layout.blocks, offset),
+                    scan(&layout.blocks, offset),
+                    "{text} at {offset}"
+                );
+            }
+        }
     }
 }

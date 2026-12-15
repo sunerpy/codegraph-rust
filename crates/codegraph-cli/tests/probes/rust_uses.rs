@@ -2888,9 +2888,9 @@ fn index_state(project: &Indexed) -> (Vec<String>, Vec<(String, String)>) {
 /// `deep`, a file whose inline modules or `use` tree go past the readers'
 /// limits, in a fresh index and through a sync each way: `codegraph init`
 /// finishes, the file's module row holds at most 16 bytes per byte of the
-/// file (a real file's row holds fewer bytes than the file; one that grows
-/// with the square of the nesting or of the tree is past it long before
-/// the default 1 MiB file limit), the crate's other names link as they do
+/// file (a real file's row holds under 3 past its 88-byte frame; one that
+/// grows with the square of the nesting or of the tree is past it long
+/// before the default 1 MiB file limit), the crate's other names link as they do
 /// beside a small file, and a sync into the file and out of it leaves what
 /// a fresh index leaves.
 fn assert_deep_file_indexes_and_syncs(label: &str, deep: &str) {

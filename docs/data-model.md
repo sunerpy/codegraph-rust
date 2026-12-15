@@ -650,8 +650,11 @@ declares `pub` of any reach but `pub(self)`, inline or not, as `block path|name`
 order and restricted or not, `name#2`, …, since a glob from outside sees each by its own reach), its inline modules by their path of names,
 the names of the items it declares at module level (never an `impl`'s or a
 function's), those an inline module declares as `block path/name`, and whether
-a walk can follow it (its braces close and every `use` reads to its `;` with
-its braces paired), every list sorted. In every block path the second and later
+a walk can follow it (its braces close, its inline modules nest at most 64 deep
+with paths of names of at most 1,024 bytes, and every `use` reads to its `;` with
+its braces paired, its groups nested at most 64 deep and its paths, written out,
+within 16 bytes per byte of the tree; nothing written in an inline module past
+those limits is recorded), every list sorted. In every block path the second and later
 inline modules of one name in one module (cfg alternatives) are `name#2`,
 `name#3`, …, since a path from another file reads the first. `held`, `nested_mods`, `nested_path_mods`, `pub_mods`,
 `reaches` and `nested` are left out when empty. A Rust file with none of these and balanced braces has no row. They are written, withdrawn and checked like the head rows under
