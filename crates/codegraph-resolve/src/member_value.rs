@@ -397,7 +397,7 @@ pub(crate) fn python_members(
     inherited.into_values().collect()
 }
 
-fn is_python_property(node: &Node, context: &dyn ResolutionContext) -> bool {
+pub(crate) fn is_python_property(node: &Node, context: &dyn ResolutionContext) -> bool {
     if node.language != Language::Python || node.kind != NodeKind::Method {
         return false;
     }

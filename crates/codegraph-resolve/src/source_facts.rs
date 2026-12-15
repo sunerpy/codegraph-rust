@@ -182,6 +182,8 @@ pub struct SourceFacts {
     python_file_scan: OnceLock<Arc<crate::python_globals::PythonFileScan>>,
     python_name_scans: Mutex<HashMap<String, Arc<crate::python_globals::NameScan>>>,
     python_globals: Mutex<HashMap<String, Arc<crate::python_globals::GlobalMemo>>>,
+    python_call_globals: OnceLock<Arc<crate::python_globals::CallGlobals>>,
+    python_module_aliases: OnceLock<Arc<crate::python_globals::ModuleAliases>>,
     python_plugged_modules: OnceLock<Vec<String>>,
     python_fixture_types: Mutex<HashMap<String, Option<String>>>,
     minified_script: OnceLock<bool>,
@@ -242,6 +244,8 @@ impl SourceFacts {
             python_file_scan: OnceLock::new(),
             python_name_scans: Mutex::new(HashMap::new()),
             python_globals: Mutex::new(HashMap::new()),
+            python_call_globals: OnceLock::new(),
+            python_module_aliases: OnceLock::new(),
             python_plugged_modules: OnceLock::new(),
             python_fixture_types: Mutex::new(HashMap::new()),
             minified_script: OnceLock::new(),
@@ -658,6 +662,24 @@ impl SourceFacts {
                 .entry(name.to_string())
                 .or_default(),
         )
+    }
+
+    /// The module globals of this Python file a call can go through, and its
+    /// declarations by position; `build` runs once.
+    pub(crate) fn python_call_globals(
+        &self,
+        build: impl FnOnce() -> crate::python_globals::CallGlobals,
+    ) -> Arc<crate::python_globals::CallGlobals> {
+        Arc::clone(self.python_call_globals.get_or_init(|| Arc::new(build())))
+    }
+
+    /// The spellings this Python file's imports bind each project module to;
+    /// `read` runs once.
+    pub(crate) fn python_module_aliases(
+        &self,
+        read: impl FnOnce() -> crate::python_globals::ModuleAliases,
+    ) -> Arc<crate::python_globals::ModuleAliases> {
+        Arc::clone(self.python_module_aliases.get_or_init(|| Arc::new(read())))
     }
 
     /// The memoised answers about the module global `id` this file declares.

@@ -2447,6 +2447,17 @@ fn inherited_class_method(
     }
 }
 
+/// [`inherited_class_method`] walked from the one declaration `class`: the
+/// method `name` its supertypes give, nearest first, at most five levels up.
+pub(crate) fn inherited_method_of_class(
+    class: &Arc<Node>,
+    name: &str,
+    context: &dyn ResolutionContext,
+) -> Option<Arc<Node>> {
+    let walk = Mutex::new(SupertypeWalk::new(vec![Arc::clone(class)]));
+    inherited_class_method(&walk, name, context)
+}
+
 /// The walk of upstream #2180 from the classes of one language and name,
 /// level by level up to five: each class's declared supertypes, each name's
 /// declarations of the class's language that own methods, every declaration
@@ -7329,6 +7340,29 @@ pub fn match_method_call(
                         .flatten()
                 })
         };
+        // A call through a module-level instance of this file, `_svc =
+        // SceneService()` at module scope, from a function: the method its
+        // class has or inherits (upstream #2608), as a method value through
+        // the same global reaches. Otherwise the call goes on to the
+        // strategies below, as before.
+        if inferred.is_none()
+            && reference.language == Language::Python
+            && reference.reference_kind == EdgeKind::Calls
+            && is_dot_call(&reference.reference_name)
+            && let Some(target) = crate::python_globals::global_receiver_call(
+                &object_or_class,
+                &method_name,
+                reference,
+                context,
+            )
+        {
+            return Some(ResolvedRef::new(
+                reference.clone(),
+                target.id.clone(),
+                0.9,
+                ResolvedBy::InstanceMethod,
+            ));
+        }
         // A Go parameter named like an import is declared through a package
         // as often as not (`logger logger.Interface`), which the patterns
         // above don't read; the scope reader kept its type. Not a field's: in

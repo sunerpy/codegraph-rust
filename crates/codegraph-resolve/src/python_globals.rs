@@ -72,7 +72,20 @@ pub(crate) struct NameScan {
 pub(crate) struct GlobalMemo {
     own_writes: OnceLock<Option<Vec<GlobalWrite>>>,
     external: OnceLock<ExternalWrites>,
+    /// [`external_writes`] without the test files ([`production_writes`]).
+    production: OnceLock<ExternalWrites>,
     classes: OnceLock<Option<Vec<Arc<Node>>>>,
+    /// The one class every binding of the global constructs, for a call
+    /// through it ([`constructed_class`]).
+    constructed: OnceLock<Option<Arc<Node>>>,
+    /// Where the functions of the global's file bind its name themselves
+    /// ([`CallScopes`]), by span of the file's [`CallGlobals`].
+    scopes: OnceLock<CallScopes>,
+    /// The names the constructed class assigns as attributes
+    /// ([`class_attributes`]).
+    attributes: OnceLock<BTreeSet<String>>,
+    /// What a call through the global reaches, per member name.
+    calls: std::sync::Mutex<HashMap<String, Option<Arc<Node>>>>,
 }
 
 /// A class a write assigns to a global, as spelled in the file that wrote it.
@@ -104,6 +117,10 @@ pub struct PythonWriteIndex {
     /// The files that write through `__dict__`, whose statements may spell
     /// a name anywhere: every word they hold.
     dict: Vec<(usize, Vec<String>)>,
+    /// Per module name (a file's stem, a package's folder), the files whose
+    /// code holds it as a word: a file can import a module only by spelling
+    /// its name ([`Self::importer_candidates`]).
+    mentions: HashMap<String, Vec<usize>>,
 }
 
 impl PythonWriteIndex {
@@ -123,10 +140,20 @@ impl PythonWriteIndex {
         files.sort();
         let mut spelled: HashMap<String, Vec<usize>> = HashMap::new();
         let mut dict = Vec::new();
+        let stems: HashSet<&str> = files.iter().filter_map(|file| module_name(file)).collect();
+        let mut mentions: HashMap<String, Vec<usize>> = HashMap::new();
         for (at, file) in files.iter().enumerate() {
             let source = context
                 .read_file_shared(file)
                 .unwrap_or_else(|| Arc::from(""));
+            let mentioned: BTreeSet<&str> = word_pattern
+                .find_iter(&source)
+                .map(|word| word.as_str())
+                .filter(|word| stems.contains(word))
+                .collect();
+            for stem in mentioned {
+                mentions.entry(stem.to_string()).or_default().push(at);
+            }
             let names: BTreeSet<&str> = spelled_pattern
                 .captures_iter(&source)
                 .filter_map(|captures| captures.get(1))
@@ -143,11 +170,54 @@ impl PythonWriteIndex {
                 spelled.entry(name.to_string()).or_default().push(at);
             }
         }
+        drop(stems);
         Self {
             files,
             spelled,
             dict,
+            mentions,
         }
+    }
+
+    /// The files that can write a module global named `name` of the module
+    /// `module_file` from production code, in path order: the
+    /// [`Self::candidates`] that also spell the module's name, since a
+    /// production write goes through an import of the module, and an import
+    /// spells the module's name. The smaller of the two lists is walked and
+    /// the other searched, so a global costs no more than the files that
+    /// spell both. A name or module name of other characters falls back to
+    /// every candidate.
+    fn importer_candidates(
+        &self,
+        name: &str,
+        module_file: &str,
+        context: &dyn ResolutionContext,
+    ) -> Vec<String> {
+        let Some(stem) = module_name(module_file).filter(|_| is_ascii_word(name)) else {
+            return self.candidates(name, context);
+        };
+        let spelled: &[usize] = self.spelled.get(name).map_or(&[], Vec::as_slice);
+        let mentions: &[usize] = self.mentions.get(stem).map_or(&[], Vec::as_slice);
+        let (walk, search) = if spelled.len() <= mentions.len() {
+            (spelled, mentions)
+        } else {
+            (mentions, spelled)
+        };
+        let mut hits: BTreeSet<usize> = walk
+            .iter()
+            .copied()
+            .filter(|at| search.binary_search(at).is_ok())
+            .collect();
+        for (at, words) in &self.dict {
+            if words.iter().any(|word| word.contains(name))
+                && words
+                    .binary_search_by(|word| word.as_str().cmp(stem))
+                    .is_ok()
+            {
+                hits.insert(*at);
+            }
+        }
+        hits.into_iter().map(|at| self.files[at].clone()).collect()
     }
 
     /// The files that can write a module global named `name`, in path
@@ -181,6 +251,24 @@ impl PythonWriteIndex {
         }
         hits.into_iter().map(|at| self.files[at].clone()).collect()
     }
+}
+
+/// The name a Python module file is imported by: its stem, or for a
+/// package's `__init__` its folder's name; `None` when that is no ASCII word.
+fn module_name(file: &str) -> Option<&str> {
+    let stem = file
+        .strip_suffix(".py")
+        .or_else(|| file.strip_suffix(".pyi"))?;
+    let (folder, base) = match stem.rsplit_once('/') {
+        Some((folder, base)) => (Some(folder), base),
+        None => (None, stem),
+    };
+    let name = if base == "__init__" {
+        folder?.rsplit('/').next()?
+    } else {
+        base
+    };
+    is_ascii_word(name).then_some(name)
 }
 
 fn is_ascii_word(text: &str) -> bool {
@@ -985,18 +1073,43 @@ fn imported_files(
 /// How `file` spells the module `module_file`: `aliases` import exactly that
 /// file, `ambiguous` could also name another file sharing its dotted tail.
 /// `import a.b` binds `a`, so that module is spelled `a.b`; `import a.b as
-/// c` binds `c`.
+/// c` binds `c`. Read from the file's aliases for every module, once a pass
+/// ([`file_module_aliases`]).
 fn module_aliases(
     file: &str,
     module_file: &str,
     context: &dyn ResolutionContext,
 ) -> (Vec<String>, Vec<String>) {
-    let mut aliases = BTreeSet::new();
-    let mut ambiguous = BTreeSet::new();
+    let read = || file_module_aliases(file, context);
+    let aliases = match context.source_facts(file) {
+        Some(facts) => facts.python_module_aliases(read),
+        None => Arc::new(read()),
+    };
+    aliases.get(module_file).map_or_else(
+        || (Vec::new(), Vec::new()),
+        |(alone, among)| {
+            (
+                alone.iter().cloned().collect(),
+                among.iter().cloned().collect(),
+            )
+        },
+    )
+}
+
+/// Per project module file, the spellings a file's imports bind it to: those
+/// of a mapping naming it alone, and those of one naming it among others.
+pub(crate) type ModuleAliases = HashMap<String, (BTreeSet<String>, BTreeSet<String>)>;
+
+/// For every project module `file`'s import mappings name, the spellings
+/// they bind it to: a mapping naming one file binds it alone, one naming
+/// several binds it among others. Each mapping is resolved once, so a
+/// file's aliases for every module cost one pass over its imports.
+fn file_module_aliases(file: &str, context: &dyn ResolutionContext) -> ModuleAliases {
+    let mut out = ModuleAliases::new();
     let facts = context.source_facts(file);
     for mapping in context.get_import_mappings(file, Language::Python) {
         let files = imported_files(&mapping, file, context);
-        if !files.iter().any(|found| found == module_file) {
+        if files.is_empty() {
             continue;
         }
         // The mapping cannot tell `import a.b` from `import a.b as b`; the
@@ -1019,16 +1132,16 @@ fn module_aliases(
         } else {
             mapping.local_name.clone()
         };
-        if files.len() == 1 {
-            aliases.insert(spelling);
-        } else {
-            ambiguous.insert(spelling);
+        for found in &files {
+            let entry = out.entry(found.clone()).or_default();
+            if files.len() == 1 {
+                entry.0.insert(spelling.clone());
+            } else {
+                entry.1.insert(spelling.clone());
+            }
         }
     }
-    (
-        aliases.into_iter().collect(),
-        ambiguous.into_iter().collect(),
-    )
+    out
 }
 
 /// Whether `line` imports exactly `source` as `alias` (upstream
@@ -1193,16 +1306,47 @@ fn external_writes<'m>(
     memo: &'m GlobalMemo,
     context: &dyn ResolutionContext,
 ) -> &'m ExternalWrites {
-    memo.external.get_or_init(|| {
+    memo.external
+        .get_or_init(|| scan_external_writes(global, true, context))
+}
+
+/// [`external_writes`] without the test files, which only install doubles
+/// that bind a reference in themselves: what a call through the global in
+/// its own module reads (upstream #2608), with no test file read.
+fn production_writes<'m>(
+    global: &Node,
+    memo: &'m GlobalMemo,
+    context: &dyn ResolutionContext,
+) -> &'m ExternalWrites {
+    memo.production
+        .get_or_init(|| scan_external_writes(global, false, context))
+}
+
+/// The writes [`external_writes`] reads, from the test files too when
+/// `tests`.
+fn scan_external_writes(
+    global: &Node,
+    tests: bool,
+    context: &dyn ResolutionContext,
+) -> ExternalWrites {
+    {
         let mut out = ExternalWrites::default();
         let name = &global.name;
         let n = regex::escape(name);
         let index = context.python_write_index();
-        for file in index.candidates(name, context) {
+        let candidates = if tests {
+            index.candidates(name, context)
+        } else {
+            index.importer_candidates(name, &global.file_path, context)
+        };
+        for file in candidates {
             if file == global.file_path {
                 continue;
             }
             let test = is_test_file(&file);
+            if test && !tests {
+                continue;
+            }
             let (aliases, ambiguous) = module_aliases(&file, &global.file_path, context);
             if !test && aliases.is_empty() && ambiguous.is_empty() {
                 continue;
@@ -1275,9 +1419,8 @@ fn external_writes<'m>(
                         && !assigned.augmented
                         && exact.is_match(assigned.targets[0].trim())
                 });
-                let value = single.map_or(String::new(), |assigned| {
-                    assigned.value.trim().to_string()
-                });
+                let value =
+                    single.map_or(String::new(), |assigned| assigned.value.trim().to_string());
                 if value == "None" {
                     continue;
                 }
@@ -1295,7 +1438,7 @@ fn external_writes<'m>(
             }
         }
         out
-    })
+    }
 }
 
 /// Whether an assignment target writes the global: the pattern matches and
@@ -1481,6 +1624,482 @@ pub(crate) fn own_file_global(
     });
     let global = globals.into_iter().next()?;
     (!binds_locally(receiver, reference, context, true)).then_some(global)
+}
+
+// ----- calls through a module-level instance (upstream #2608) -------------
+
+/// How many module-level variables of one file a call may be typed through:
+/// past this many whose value starts with a constructor-like call, the file's
+/// calls are typed through none of them (`CallGlobals::closed`). Each one is
+/// read across its whole module once per pass (its bindings, its namespace
+/// dict, the scopes that rebind it), so the bound keeps a file's reads
+/// proportional to its size.
+const CALL_GLOBALS_PER_FILE: usize = 64;
+
+/// What a call through a module-level instance of the reference's own file
+/// reaches (upstream #2608, `pythonGlobalReceiverTarget` for a call):
+/// `_svc.delete(obj)` in a function, after `_svc = SceneService()` at
+/// module scope, is the method `SceneService` declares, else the one its
+/// supertypes give, nearest first (upstream #2180's walk by name, which the
+/// class-head lane keeps current). A recursive call through the global
+/// keeps its edge.
+///
+/// `None` leaves the call to the strategies after this one: the receiver is
+/// no such global where the call is (the calling function or one around it
+/// binds the name, or declares a function or class of it directly in its
+/// body); a binding of the global is not a whole constructor call of a
+/// project class (a factory, `None` rebound later, an annotation over
+/// another value, a conditional, a tuple target) or the global's bindings
+/// and the production writes into it construct more than one class; the
+/// class sets the member as an attribute (`handler = None`, `self.handler
+/// = h`) or makes it a property; or neither the class nor its supertypes
+/// declare it. So does a file past [`CALL_GLOBALS_PER_FILE`] constructed
+/// globals.
+///
+/// Reads, once per pass: each file's declarations, sorted; each global's
+/// module (its bindings, its namespace dict, its scopes: every line once,
+/// the lines spelling its name parsed); of the production files that spell
+/// its name, a lookup in each one's imports (read once per file) and a scan
+/// of those that import the module; its class's lines; each member's walk.
+/// A call then costs a lookup, a search and a climb through the declarations
+/// around its line.
+pub(crate) fn global_receiver_call(
+    receiver: &str,
+    member: &str,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Option<Arc<Node>> {
+    if reference.language != Language::Python || !is_ascii_word(receiver) || member.is_empty() {
+        return None;
+    }
+    let facts = context.source_facts(&reference.file_path)?;
+    let table = facts.python_call_globals(|| CallGlobals::build(&reference.file_path, context));
+    if table.closed {
+        return None;
+    }
+    let global = Arc::clone(table.globals.get(receiver)?);
+    let memo = facts.python_global_memo(&global.id);
+    let class = constructed_class(&global, &memo, reference, context)?;
+    if memo
+        .scopes
+        .get_or_init(|| CallScopes::build(receiver, &table, &facts))
+        .shadows(&table, reference.line)
+    {
+        return None;
+    }
+    let known = memo
+        .calls
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(member)
+        .cloned();
+    if let Some(known) = known {
+        return known;
+    }
+    let target = call_target(&class, member, &memo, context);
+    memo.calls
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .entry(member.to_string())
+        .or_insert_with(|| target.clone());
+    target
+}
+
+/// A class, function or method of a Python file, by its lines.
+#[derive(Debug)]
+struct Span {
+    start: i64,
+    end: i64,
+    /// A function or method: a scope of its own for a name read in it.
+    function: bool,
+    /// The span around this one.
+    parent: Option<usize>,
+}
+
+/// A Python file's declarations and the module globals a call can go
+/// through, read once per pass ([`SourceFacts::python_call_globals`]).
+#[derive(Debug, Default)]
+pub(crate) struct CallGlobals {
+    /// The file's classes, functions and methods by start line, an outer one
+    /// before an inner one of the same start.
+    spans: Vec<Span>,
+    /// The nodes of `spans`, in their order.
+    nodes: Vec<Arc<Node>>,
+    /// Per name, the file's first module-level variable of it by position,
+    /// as [`own_file_global`] takes it.
+    globals: HashMap<String, Arc<Node>>,
+    /// More than [`CALL_GLOBALS_PER_FILE`] module-level variables start
+    /// their value with a constructor-like call: no call of the file is
+    /// typed through one.
+    closed: bool,
+}
+
+impl CallGlobals {
+    fn build(file: &str, context: &dyn ResolutionContext) -> Self {
+        let all = context.get_nodes_in_file_shared(file);
+        let mut nodes: Vec<Arc<Node>> = all
+            .iter()
+            .filter(|node| {
+                matches!(
+                    node.kind,
+                    NodeKind::Class | NodeKind::Function | NodeKind::Method
+                )
+            })
+            .cloned()
+            .collect();
+        nodes.sort_by(|a, b| {
+            a.start_line
+                .cmp(&b.start_line)
+                .then_with(|| b.end_line.cmp(&a.end_line))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let mut table = Self::default();
+        let mut open: Vec<usize> = Vec::new();
+        for node in &nodes {
+            while open
+                .last()
+                .is_some_and(|&top| table.spans[top].end < node.start_line)
+            {
+                open.pop();
+            }
+            table.spans.push(Span {
+                start: node.start_line,
+                end: node.end_line,
+                function: matches!(node.kind, NodeKind::Function | NodeKind::Method),
+                parent: open.last().copied(),
+            });
+            open.push(table.spans.len() - 1);
+        }
+        table.nodes = nodes;
+        let mut globals: Vec<&Arc<Node>> = all
+            .iter()
+            .filter(|node| {
+                node.language == Language::Python
+                    && matches!(node.kind, NodeKind::Variable | NodeKind::Constant)
+                    && table.owner(node.start_line).is_none()
+            })
+            .collect();
+        globals.sort_by(|a, b| {
+            (a.start_line, a.start_column, &a.id).cmp(&(b.start_line, b.start_column, &b.id))
+        });
+        let constructed = globals
+            .iter()
+            .filter(|node| {
+                node.signature
+                    .as_deref()
+                    .and_then(|signature| signature.strip_prefix("= "))
+                    .is_some_and(starts_constructor_like)
+            })
+            .count();
+        table.closed = constructed > CALL_GLOBALS_PER_FILE;
+        for node in globals {
+            table
+                .globals
+                .entry(node.name.clone())
+                .or_insert_with(|| Arc::clone(node));
+        }
+        table
+    }
+
+    /// The innermost span holding 1-based `line`.
+    fn owner(&self, line: i64) -> Option<usize> {
+        let mut at = self
+            .spans
+            .partition_point(|span| span.start <= line)
+            .checked_sub(1);
+        while let Some(index) = at {
+            if self.spans[index].end >= line {
+                return Some(index);
+            }
+            at = self.spans[index].parent;
+        }
+        None
+    }
+}
+
+/// Whether a value starts with a call of a capitalized dotted name
+/// (`SceneService(`, `models.Store (`), parentheses around it skipped: what
+/// [`constructor_call`] can read as a constructor, and more.
+fn starts_constructor_like(value: &str) -> bool {
+    let value = value.trim_start_matches(|c: char| c == '(' || c.is_whitespace());
+    let end = value
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
+        .unwrap_or(value.len());
+    let (callee, rest) = value.split_at(end);
+    rest.trim_start().starts_with('(')
+        && callee
+            .rsplit('.')
+            .next()
+            .is_some_and(|last| last.starts_with(|c: char| c.is_ascii_uppercase()))
+}
+
+/// The one project class every binding of `global` constructs: its module's
+/// bindings are all whole constructor calls (`_svc = SceneService()`, `_svc:
+/// SceneService = SceneService()`, in a function that declares it `global`
+/// too) of one class of the project, its namespace dict is not written, and
+/// no production module writes a value of unknown type or another class
+/// into it (a test file's double binds only a reference in that file, and
+/// the call is in the global's own module, so no test file is read). The
+/// module's own classes are resolved before any other file is read, so a
+/// global of a class from outside the project reads no other file.
+fn constructed_class(
+    global: &Node,
+    memo: &GlobalMemo,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Option<Arc<Node>> {
+    memo.constructed
+        .get_or_init(|| {
+            own_writes(global, context)?;
+            let bindings = global_bindings(&global.name, &global.file_path, context);
+            let mut at_module = reference.clone();
+            at_module.file_path = global.file_path.clone();
+            let mut own: Option<Node> = None;
+            for binding in &bindings {
+                let Binding::Assign { value, .. } = binding else {
+                    return None;
+                };
+                let class = python_ref_class(&constructor_call(value)?, &at_module, context)?;
+                if own.as_ref().is_some_and(|own| own.id != class.id) {
+                    return None;
+                }
+                own = Some(class);
+            }
+            let own = own?;
+            let outside = production_writes(global, memo, context);
+            if outside.unknown {
+                return None;
+            }
+            for write in &outside.writes {
+                let mut at_writer = reference.clone();
+                at_writer.file_path = write.file.clone();
+                if python_ref_class(&write.type_name, &at_writer, context)?.id != own.id {
+                    return None;
+                }
+            }
+            Some(Arc::new(own))
+        })
+        .clone()
+}
+
+/// What a call `member` through an instance of `class` reaches: `class`'s
+/// own method of the name, else the one its supertypes give (upstream
+/// #2180's walk), unless `class` assigns the name as an attribute, declares
+/// it more than once or as something other than a method, or the method is
+/// a property.
+fn call_target(
+    class: &Arc<Node>,
+    member: &str,
+    memo: &GlobalMemo,
+    context: &dyn ResolutionContext,
+) -> Option<Arc<Node>> {
+    if memo
+        .attributes
+        .get_or_init(|| class_attributes(class, context))
+        .contains(member)
+    {
+        return None;
+    }
+    let own: Vec<Arc<Node>> = context
+        .get_nodes_by_qualified_name_shared(&format!("{}::{member}", class.qualified_name))
+        .into_iter()
+        .filter(|node| node.file_path == class.file_path)
+        .collect();
+    let target = match own.as_slice() {
+        [] => crate::name_matcher::inherited_method_of_class(class, member, context)?,
+        [own] => Arc::clone(own),
+        _ => return None,
+    };
+    (matches!(target.kind, NodeKind::Method | NodeKind::Function)
+        && !crate::member_value::is_python_property(&target, context))
+    .then_some(target)
+}
+
+/// The names `class`'s body assigns as attributes on a statement of their
+/// own: `handler = None`, `handler: Callable`, `self.handler = h` in a
+/// method (upstream `pythonMembers`' shadowing assignment, read on statement
+/// lines only, so a keyword argument on a call's continuation line, `run=1,`,
+/// is none). One pass over the class's lines.
+fn class_attributes(class: &Node, context: &dyn ResolutionContext) -> BTreeSet<String> {
+    static ASSIGNED: OnceLock<Regex> = OnceLock::new();
+    let assigned = ASSIGNED.get_or_init(|| {
+        Regex::new(r"^\s*(?:(?:self|cls)\.)?(\w+)\s*[=:]").expect("attribute assignment")
+    });
+    let mut out = BTreeSet::new();
+    let Some(facts) = context.source_facts(&class.file_path) else {
+        return out;
+    };
+    let lines = Lines::of(&facts);
+    let scan = file_scan(&facts);
+    let start = usize::try_from(class.start_line.saturating_sub(1)).unwrap_or(0);
+    let end = usize::try_from(class.end_line)
+        .unwrap_or(0)
+        .min(lines.len());
+    for index in start..end {
+        if !scan.statements.get(index).copied().unwrap_or(false) {
+            continue;
+        }
+        if let Some(name) = assigned
+            .captures(lines.get(index))
+            .and_then(|found| found.get(1))
+        {
+            out.insert(name.as_str().to_string());
+        }
+    }
+    out
+}
+
+/// How a function or method of a global's file binds the global's name.
+#[derive(Debug, Default, Clone, Copy)]
+struct ScopeBinding {
+    /// Its own lines declare the name `global`.
+    global: bool,
+    /// It binds the name itself: a parameter, an assignment, a loop, `as`,
+    /// a lambda parameter, an import.
+    local: bool,
+    /// A function or class of the name is declared directly in it.
+    defines: bool,
+}
+
+/// Where the functions and methods of a global's file bind the global's
+/// name themselves, read once for the whole file: what [`binds_locally`]
+/// answers for a reference (imports binding), with upstream #2608's check
+/// for a `def` or `class` of the name written directly in a function around
+/// the call, per span of the file's [`CallGlobals`]. Building it reads each
+/// line once, parsing only the statements that spell the name (or import),
+/// and each function's `def` line; a question is a search and a climb
+/// through the spans around a line.
+#[derive(Debug, Default)]
+struct CallScopes {
+    bindings: Vec<ScopeBinding>,
+}
+
+impl CallScopes {
+    fn build(name: &str, table: &CallGlobals, facts: &SourceFacts) -> Self {
+        static DEF: OnceLock<Regex> = OnceLock::new();
+        let mut scopes = Self {
+            bindings: vec![ScopeBinding::default(); table.spans.len()],
+        };
+        // A `def` or `class` of the name, in the span that starts before it
+        // (upstream's `innermost`).
+        for (at, node) in table.nodes.iter().enumerate() {
+            if node.name != name || node.kind == NodeKind::Method {
+                continue;
+            }
+            let mut around = table.spans[at].parent;
+            while let Some(index) = around {
+                if table.spans[index].start < node.start_line {
+                    break;
+                }
+                around = table.spans[index].parent;
+            }
+            if let Some(index) = around
+                && table.spans[index].function
+            {
+                scopes.bindings[index].defines = true;
+            }
+        }
+        let Some(patterns) = NamePatterns::new(name) else {
+            return scopes;
+        };
+        let lines = Lines::of(facts);
+        let scan = file_scan(facts);
+        // Each line a function owns, bound as `binds_locally` reads it: a
+        // statement can bind the name only when one of its lines spells it,
+        // or it imports (`from x import *`).
+        let mut index = 0;
+        while index < lines.len() {
+            let statement = scan.statements.get(index).copied().unwrap_or(false);
+            let mut next = index + 1;
+            if statement {
+                while next < lines.len() && !scan.statements.get(next).copied().unwrap_or(true) {
+                    next += 1;
+                }
+            }
+            let spells = (index..next).any(|line| lines.get(line).contains(name))
+                || (statement && lines.get(index).contains("import"));
+            if spells {
+                for line in index..next {
+                    if line > index && !lines.get(line).contains(name) {
+                        continue;
+                    }
+                    let Some(owner) = table.owner(line as i64 + 1) else {
+                        continue;
+                    };
+                    if !table.spans[owner].function {
+                        continue;
+                    }
+                    for binding in line_bindings(&lines, &scan, line, &patterns) {
+                        match binding {
+                            Binding::Global => scopes.bindings[owner].global = true,
+                            _ => scopes.bindings[owner].local = true,
+                        }
+                    }
+                }
+            }
+            index = next;
+        }
+        // A parameter of the name, in the signature or the `def` line and
+        // its continuation lines (`binds_locally`'s header).
+        let Ok(param) = Regex::new(&format!(
+            r"[(,]\s*\*{{0,2}}{}\s*[:=,)]",
+            regex::escape(name)
+        )) else {
+            return scopes;
+        };
+        let def = DEF.get_or_init(|| Regex::new(r"^\s*(?:async\s+)?def(?-u:\b)").expect("def"));
+        for (at, node) in table.nodes.iter().enumerate() {
+            if !table.spans[at].function {
+                continue;
+            }
+            let mut header = node.signature.clone().unwrap_or_default();
+            let from = usize::try_from(node.start_line.max(1) - 1).unwrap_or(0);
+            let to = usize::try_from(node.end_line.max(0))
+                .unwrap_or(0)
+                .min(lines.len());
+            let def_line = (from..to)
+                .filter(|&line| table.owner(line as i64 + 1) == Some(at))
+                .find(|&line| def.is_match(lines.get(line)));
+            if let Some(def_line) = def_line {
+                let mut line = def_line;
+                while line < lines.len()
+                    && (line == def_line || !scan.statements.get(line).copied().unwrap_or(true))
+                {
+                    header.push_str(lines.get(line));
+                    line += 1;
+                }
+            }
+            if header.contains(name) && param.is_match(&header) {
+                scopes.bindings[at].local = true;
+            }
+        }
+        scopes
+    }
+
+    /// Whether a name read at 1-based `line` is not the module global: the
+    /// nearest function around it that binds or declares the name binds it
+    /// (a `global` declaration keeps the global), or a function around it
+    /// declares a `def` or `class` of the name directly in its body.
+    fn shadows(&self, table: &CallGlobals, line: i64) -> bool {
+        let mut at = table.owner(line);
+        let mut bound = None;
+        let mut defines = false;
+        while let Some(index) = at {
+            if table.spans[index].function {
+                let binding = self.bindings[index];
+                if bound.is_none() {
+                    if binding.global {
+                        bound = Some(false);
+                    } else if binding.local {
+                        bound = Some(true);
+                    }
+                }
+                defines |= binding.defines;
+            }
+            at = table.spans[index].parent;
+        }
+        bound.unwrap_or(false) || defines
+    }
 }
 
 /// The names of the module globals of `file` that a member value can type:
