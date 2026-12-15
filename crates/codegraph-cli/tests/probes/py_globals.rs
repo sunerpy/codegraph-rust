@@ -154,6 +154,33 @@ fn pr693_python_module_assignment_variants() {
     );
 }
 
+/// A module-level value whose comprehension or lambda binds a name the
+/// module also binds (`svc = A()`) reads its own: `[svc.run() for svc in
+/// items]`, the same over several lines, and `lambda svc: svc.run()` call
+/// no `A::run`, while a value reading the module's `svc` does.
+#[test]
+fn pr693_python_module_comprehension_and_lambda_read_their_own_names() {
+    let project = Project::new()
+        .file(
+            "svc.py",
+            "class A:\n    def run(self):\n        return 1\n\n\nsvc = A()\nitems = []\nRESULTS = [svc.run() for svc in items]\nLATER = [\n    svc.run()\n    for svc in items\n]\nhandler = lambda svc: svc.run()\nfirst = svc.run()\n",
+        )
+        .file("other.py", "class Z:\n    def run(self):\n        return 2\n")
+        .index();
+    let graph = project.graph();
+    for name in ["RESULTS", "LATER", "handler"] {
+        let out = outgoing(graph, &id_of(graph, "variable", name));
+        assert!(
+            !out.contains(&"A::run@svc.py".to_string()),
+            "{name}: {out:?}"
+        );
+    }
+    assert_eq!(
+        outgoing(graph, &id_of(graph, "variable", "first")),
+        ["A::run@svc.py"]
+    );
+}
+
 // ----- a call through a module-level instance (#2608) ----------------------
 
 /// Upstream "reaches an inherited method": the base's method, though another
