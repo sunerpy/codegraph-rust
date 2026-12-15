@@ -4034,6 +4034,15 @@ pub fn python_module_global_writer_is_deleted() -> Case {
 /// (`scene`) in a module of its own, and the module whose `_svc` holds an
 /// instance of it and calls through it.
 fn python_instance_files(case: Case, scene: &'static str) -> Case {
+    python_instance_files_with(
+        case,
+        scene,
+        "from scene import SceneService\n\n_svc = SceneService()\n\n\ndef remove(obj):\n    _svc.delete(obj)\n",
+    )
+}
+
+/// [`python_instance_files`] with the instance's module `svc`.
+fn python_instance_files_with(case: Case, scene: &'static str, svc: &'static str) -> Case {
     case.file(
         "base.py",
         "class Base:\n    def delete(self, obj):\n        return obj\n",
@@ -4044,11 +4053,11 @@ fn python_instance_files(case: Case, scene: &'static str) -> Case {
         "class Other:\n    def delete(self, obj):\n        return None\n",
     )
     .file("scene.py", scene)
-    .file(
-        "svc.py",
-        "from scene import SceneService\n\n_svc = SceneService()\n\n\ndef remove(obj):\n    _svc.delete(obj)\n",
-    )
+    .file("svc.py", svc)
 }
+
+/// The instance's module binding its class under another name.
+const ALIASED_SVC: &str = "from scene import SceneService as Svc\n\n_svc = Svc()\n\n\ndef remove(obj):\n    _svc.delete(obj)\n";
 
 /// Upstream #2608: the instance's class gains the method in its own module,
 /// and the unchanged module's call through the instance reaches it, as a
@@ -4126,6 +4135,23 @@ pub fn python_module_global_base_of_its_class_changes() -> Case {
     .edge_after("function remove", "calls", "method Base::delete")
 }
 
+/// [`python_module_global_base_changes`] with the instance built through
+/// an import alias (`from scene import SceneService as Svc`, `_svc =
+/// Svc()`): the call through it reaches the base's method, as a fresh index
+/// does.
+pub fn python_module_global_alias_base_changes() -> Case {
+    python_instance_files_with(
+        Case::new(Change::EditHeritage, &[Language::Python]),
+        "from plain import Plain\nfrom base import Base\n\n\nclass SceneService(Plain):\n    pass\n",
+        ALIASED_SVC,
+    )
+    .write(
+        "scene.py",
+        "from plain import Plain\nfrom base import Base\n\n\nclass SceneService(Base):\n    pass\n",
+    )
+    .edge_after("function remove", "calls", "method Base::delete")
+}
+
 /// The same edit the other way: the class comes to extend a base without
 /// the method, and the call through the instance loses its edge.
 pub fn python_module_global_base_changes_away() -> Case {
@@ -4148,6 +4174,23 @@ pub fn python_module_global_class_gains_a_shadowing_attribute() -> Case {
     python_instance_files(
         Case::new(Change::BodyEdit, &[Language::Python]),
         "from base import Base\n\n\nclass SceneService(Base):\n    pass\n",
+    )
+    .write(
+        "scene.py",
+        "from base import Base\n\n\nclass SceneService(Base):\n    delete = None\n",
+    )
+    .edge_before("function remove", "calls", "method Base::delete")
+    .no_edge_after("function remove", "calls", "method Base::delete")
+}
+
+/// [`python_module_global_class_gains_a_shadowing_attribute`] with the
+/// instance built through an import alias: the call through it loses the
+/// base's method, as a fresh index does.
+pub fn python_module_global_alias_class_gains_a_shadowing_attribute() -> Case {
+    python_instance_files_with(
+        Case::new(Change::BodyEdit, &[Language::Python]),
+        "from base import Base\n\n\nclass SceneService(Base):\n    pass\n",
+        ALIASED_SVC,
     )
     .write(
         "scene.py",

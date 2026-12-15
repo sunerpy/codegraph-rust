@@ -5937,8 +5937,11 @@ mod tests {
 
     /// The Python variables a constructed-global lookup returns: those whose
     /// stored value starts with a call of a named class by its last name,
-    /// parentheses around it skipped; never another language's, another kind
-    /// of node, a factory of another name or a value that calls nothing.
+    /// parentheses around it skipped, or by a name a Python import binds
+    /// the class to (`from scene import SceneService as Svc`), through a
+    /// package that re-exports it under another name too; never another
+    /// language's, another kind of node, a factory of another name, a value
+    /// that calls nothing or another class's alias.
     #[test]
     fn python_constructed_globals_read_the_callee_of_a_stored_value() {
         let mut store = store("python-constructed-globals");
@@ -5956,9 +5959,32 @@ mod tests {
             ("variable:e", "plain", "svc.py", "= SceneService"),
             ("variable:f", "other", "other.py", "= Other()"),
             ("variable:g", "spaced", "svc.py", "= SceneService (1)"),
+            ("variable:j", "aliased", "alias.py", "= Svc()"),
+            ("variable:k", "chained", "app.py", "= S(1)"),
+            ("variable:l", "unrelated", "alias.py", "= O()"),
         ] {
             let mut row = node(id, name, file);
             row.kind = NodeKind::Variable;
+            row.language = Language::Python;
+            row.signature = Some(signature.to_string());
+            nodes.push(row);
+        }
+        for (id, file, signature) in [
+            (
+                "import:a",
+                "alias.py",
+                "from scene import (\n    SceneService as Svc,  # the service\n    Other as O,\n)",
+            ),
+            (
+                "import:b",
+                "pkg/__init__.py",
+                "from .scene import SceneService as Scene",
+            ),
+            ("import:c", "app.py", "from pkg import Scene as S"),
+            ("import:d", "mod.py", "import scene as SceneService2"),
+        ] {
+            let mut row = node(id, "scene", file);
+            row.kind = NodeKind::Import;
             row.language = Language::Python;
             row.signature = Some(signature.to_string());
             nodes.push(row);
@@ -5975,6 +6001,14 @@ mod tests {
         let callees = BTreeSet::from(["SceneService".to_string()]);
         let found = store.python_constructed_globals(&callees).unwrap();
         let expected: BTreeMap<String, BTreeSet<String>> = BTreeMap::from([
+            (
+                "alias.py".to_string(),
+                BTreeSet::from(["aliased".to_string()]),
+            ),
+            (
+                "app.py".to_string(),
+                BTreeSet::from(["chained".to_string()]),
+            ),
             ("db.py".to_string(), BTreeSet::from(["conn".to_string()])),
             (
                 "svc.py".to_string(),
