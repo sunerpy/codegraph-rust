@@ -1314,6 +1314,8 @@ fn strip_js_comments(content: &str) -> String {
 /// Paths are returned verbatim so the caller decides locality — this function has
 /// no notion of in-repo.
 pub fn extract_rust_use_bindings(content: &str) -> Vec<(String, String)> {
+    #[cfg(test)]
+    crate::rust_modules::tests::GATE_READS.with(|reads| reads.set(reads.get() + 1));
     let mut out = Vec::new();
     for raw in content.lines() {
         let mut line = raw.trim();

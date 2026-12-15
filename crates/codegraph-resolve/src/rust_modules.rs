@@ -3352,6 +3352,8 @@ impl Modules<'_> {
             .map(|path| (path, false))
             .chain(layout.std_named(name).map(|path| (path, true)));
         for (path, std) in candidates {
+            #[cfg(test)]
+            tests::VISIBLE_SCANS.with(|scans| scans.set(scans.get() + 1));
             if let Some((open, close)) = path.scope
                 && (offset <= open || offset >= close)
             {
@@ -4409,7 +4411,7 @@ impl RustCrateGraph {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     std::thread_local! {
@@ -4420,6 +4422,14 @@ mod tests {
         /// The globs whose paths lookups and steps on this thread have
         /// walked.
         pub(crate) static GLOB_WALKS: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+        /// The texts the out-of-repo gate has read for their `use`
+        /// bindings on this thread.
+        pub(crate) static GATE_READS: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+        /// The bindings finding the `use`s visible at an offset has gone
+        /// through on this thread.
+        pub(crate) static VISIBLE_SCANS: std::cell::Cell<usize> =
             const { std::cell::Cell::new(0) };
     }
 
@@ -5863,6 +5873,13 @@ fn reuse() {}
     /// Indexes and resolves the crate `files` (with a 2021 manifest) in a
     /// fresh store on one thread: the globs its lookups and steps walk.
     fn glob_walks_resolving(label: &str, files: &[(&str, &str)]) -> usize {
+        resolving_counts(label, files).0
+    }
+
+    /// [`glob_walks_resolving`]'s resolution, counted: the globs walked,
+    /// the texts the out-of-repo gate read for their `use` bindings, and
+    /// the bindings finding the visible `use`s went through.
+    fn resolving_counts(label: &str, files: &[(&str, &str)]) -> (usize, usize, usize) {
         use codegraph_core::types::FileRecord;
         let root = std::env::temp_dir().join(format!(
             "codegraph-rust-glob-walks-{label}-{}",
@@ -5903,18 +5920,24 @@ fn reuse() {}
             .num_threads(1)
             .build()
             .expect("a one-thread pool");
-        let walks = pool.install(|| {
+        let counts = pool.install(|| {
             GLOB_WALKS.with(|walks| walks.set(0));
+            GATE_READS.with(|reads| reads.set(0));
+            VISIBLE_SCANS.with(|scans| scans.set(0));
             let mut resolver = crate::ReferenceResolver::new(root_text.clone());
             resolver.initialize(&crate::StoreResolutionContext::new(&store, &root_text));
             resolver
                 .resolve_and_persist(&mut store)
                 .expect("resolve fixture");
-            GLOB_WALKS.with(std::cell::Cell::get)
+            (
+                GLOB_WALKS.with(std::cell::Cell::get),
+                GATE_READS.with(std::cell::Cell::get),
+                VISIBLE_SCANS.with(std::cell::Cell::get),
+            )
         });
         drop(store);
         let _ = std::fs::remove_dir_all(&root);
-        walks
+        counts
     }
 
     /// Resolving a module of 200 globs whose paths start with a name only
@@ -5968,6 +5991,36 @@ fn reuse() {}
             ],
         );
         assert!(walks <= 16 * 2_000, "{walks} glob walks for 2,000 globs");
+    }
+
+    /// Resolving 200 calls of a name one `use` binds 200 times (`use
+    /// crate::types::{make, make, …};`) reads the file's `use` bindings for
+    /// the out-of-repo gate once, not once per call, and goes through no
+    /// more than 16 bindings per binding to find the ones visible at each
+    /// call: each call read every `use` line of its file again and went
+    /// through every binding of its name.
+    #[test]
+    fn resolving_many_calls_of_a_name_bound_many_times_reads_the_bindings_a_bounded_number_of_times()
+     {
+        let calls = "    make();\n".repeat(200);
+        let (_, reads, scans) = resolving_counts(
+            "bound",
+            &[
+                ("src/lib.rs", "pub mod types;\npub mod user;\n"),
+                ("src/types.rs", "pub fn make() {}\n"),
+                (
+                    "src/user.rs",
+                    &format!(
+                        "use crate::types::{{{}}};\npub fn g() {{\n{calls}}}\n",
+                        vec!["make"; 200].join(", ")
+                    ),
+                ),
+            ],
+        );
+        assert!(
+            reads <= 4 && scans <= 16 * 200,
+            "{reads} reads of the use bindings and {scans} bindings gone through for 200 calls"
+        );
     }
 
     /// [`RustLayout::block_at`] finds the block a scan of every block finds: the last
