@@ -4371,6 +4371,51 @@ mod tests {
         }
     }
 
+    /// A `use` line whose tree nests `depth` groups: `use a::{a::{…x}…};`.
+    fn nested_use_line(depth: usize) -> String {
+        format!("use {}x{};", "a::{".repeat(depth), "}".repeat(depth))
+    }
+
+    /// A `use` tree 30,000 groups deep, as deep as the extractor's own
+    /// deep-nesting contract (codegraph-extract/tests/deep_nesting.rs), is
+    /// read on a 1 MiB stack, in code and on a line of a string, which this
+    /// reader reads as written. It binds nothing; the file's other `use`
+    /// binds.
+    #[test]
+    fn rust_use_bindings_read_a_tree_30000_groups_deep_on_a_small_stack() {
+        let deep = nested_use_line(30_000);
+        let files = [
+            format!("use crate::m::b;\n{deep}\npub fn g() {{}}\n"),
+            format!("use crate::m::b;\npub const T: &str = r#\"\n{deep}\n\"#;\npub fn g() {{}}\n"),
+        ];
+        let read = std::thread::Builder::new()
+            .name("deep-use-tree".to_string())
+            .stack_size(1024 * 1024)
+            .spawn(move || files.map(|file| extract_rust_use_bindings(&file)))
+            .expect("spawn a 1 MiB thread")
+            .join()
+            .expect("a deep use tree is read without overflowing the stack");
+        for bindings in read {
+            assert_eq!(bindings, owned_bindings(&[("b", "crate::m::b")]));
+        }
+    }
+
+    /// A tree 64 groups deep binds; one 65 deep binds nothing, as one whose
+    /// braces don't pair, and nothing after it on its line is read.
+    #[test]
+    fn rust_use_bindings_read_a_tree_to_64_groups_deep() {
+        let path = format!("{}x", "a::".repeat(64));
+        assert_eq!(
+            extract_rust_use_bindings(&nested_use_line(64)),
+            owned_bindings(&[("x", &path)])
+        );
+        assert_eq!(extract_rust_use_bindings(&nested_use_line(65)), Vec::new());
+        assert_eq!(
+            extract_rust_use_bindings(&format!("{} use c::d;", nested_use_line(65))),
+            Vec::new()
+        );
+    }
+
     #[test]
     fn stdlib_rooted_use_is_out_of_repo_but_crate_rooted_is_not() {
         let mut ctx = TestContext {

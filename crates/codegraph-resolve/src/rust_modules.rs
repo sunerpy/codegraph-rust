@@ -4863,4 +4863,93 @@ fn reuse() {}
         );
         assert_eq!(strip_held_turbofish("|| {}"), "||{}");
     }
+
+    /// A `use` line whose tree nests `depth` groups: `use a::{a::{…x}…};`.
+    fn nested_use_line(depth: usize) -> String {
+        format!("use {}x{};", "a::{".repeat(depth), "}".repeat(depth))
+    }
+
+    /// `use` trees 30,000 groups deep, as deep as the extractor's own
+    /// deep-nesting contract (codegraph-extract/tests/deep_nesting.rs), are
+    /// read on a 1 MiB stack: one in code, one whose aliases each take a
+    /// `}`, so its braces pair while the reader nests as deep, and one on a
+    /// line of a string. Neither tree in code binds or can be read; the
+    /// string is blanked; the file's other `use` binds in all three.
+    #[test]
+    fn a_use_tree_30000_groups_deep_reads_on_a_small_stack() {
+        let deep = nested_use_line(30_000);
+        let swallowed = format!("use {};", "{x as }".repeat(30_000));
+        let files = [
+            (
+                format!("use crate::m::b;\n{deep}\npub fn g() {{}}\n"),
+                false,
+            ),
+            (
+                format!("use crate::m::b;\n{swallowed}\npub fn g() {{}}\n"),
+                false,
+            ),
+            (
+                format!(
+                    "use crate::m::b;\npub const T: &str = r#\"\n{deep}\n\"#;\npub fn g() {{}}\n"
+                ),
+                true,
+            ),
+        ];
+        let read = std::thread::Builder::new()
+            .name("deep-use-tree".to_string())
+            .stack_size(1024 * 1024)
+            .spawn(move || {
+                for line in [&deep, &swallowed] {
+                    let _ = use_tree_bindings(&line["use ".len()..line.len() - 1]);
+                }
+                files.map(|(text, readable)| {
+                    let layout = RustLayout::read(&text);
+                    let row = ModuleRow::of(&text, &[]);
+                    let uses: Vec<String> = layout
+                        .uses
+                        .iter()
+                        .map(|path| path.segs.join("::"))
+                        .collect();
+                    (
+                        uses,
+                        layout.uses_read,
+                        row.uses.len(),
+                        row.balanced,
+                        readable,
+                    )
+                })
+            })
+            .expect("spawn a 1 MiB thread")
+            .join()
+            .expect("a deep use tree is read without overflowing the stack");
+        for (uses, uses_read, row_uses, balanced, readable) in read {
+            assert_eq!(uses, ["crate::m::b"]);
+            assert_eq!((row_uses, uses_read, balanced), (1, readable, readable));
+        }
+    }
+
+    /// A tree 64 groups deep is read; one 65 deep binds nothing and can't be
+    /// read, as one whose braces don't pair.
+    #[test]
+    fn a_use_tree_is_read_to_64_groups_deep() {
+        let read = |depth: usize| {
+            let text = nested_use_line(depth);
+            let layout = RustLayout::read(&text);
+            let uses: Vec<String> = layout
+                .uses
+                .iter()
+                .map(|path| {
+                    format!(
+                        "{}={}",
+                        path.local.as_deref().unwrap_or("*"),
+                        path.segs.join("::")
+                    )
+                })
+                .collect();
+            (uses, layout.uses_read, ModuleRow::of(&text, &[]).balanced)
+        };
+        let path = format!("x={}x", "a::".repeat(64));
+        assert_eq!(read(64), (vec![path], true, true));
+        assert_eq!(read(65), (Vec::new(), false, false));
+    }
 }

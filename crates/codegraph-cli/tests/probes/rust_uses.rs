@@ -2743,6 +2743,76 @@ fn a_use_tree_whose_braces_dont_pair_leaves_a_name_bound_through_its_module_unli
     );
 }
 
+/// A `use` line whose tree nests `depth` groups: `use a::{a::{…x}…};`.
+fn nested_use_line(depth: usize) -> String {
+    format!("use {}x{};", "a::{".repeat(depth), "}".repeat(depth))
+}
+
+/// A `use` tree 64 groups deep is read; one 65 deep can't be, as one whose
+/// braces don't pair: its file's modules are left unread, and a name bound
+/// through them links nothing, not even the one `Widget` it re-exports.
+#[test]
+fn a_use_tree_past_64_groups_deep_leaves_a_name_bound_through_its_module_unlinked() {
+    for (depth, found) in [(64, strings(&["src/types.rs@1"])), (65, strings(&[]))] {
+        let prelude = format!(
+            "pub use crate::types::Widget;\n{}\n",
+            nested_use_line(depth)
+        );
+        let project = long_use_project(&prelude, "pub struct Widget;\n");
+        let graph = project.graph();
+        assert_eq!(
+            targets_of(graph, "src/run.rs", "Widget", &["references"]),
+            found,
+            "{depth}\n{}",
+            graph.report()
+        );
+    }
+}
+
+/// A `use` tree 30,000 groups deep, as deep as the extractor's own
+/// deep-nesting contract, in code and on a line of a string, leaves
+/// `codegraph init` to finish, and the crate's other names link.
+#[test]
+fn a_use_tree_30000_groups_deep_leaves_init_to_finish() {
+    let deep = nested_use_line(30_000);
+    let in_code =
+        format!("use crate::types::Shape;\npub struct Deep;\nimpl Shape for Deep {{}}\n{deep}\n");
+    let in_string = format!(
+        "use crate::types::Shape;\npub struct Quoted;\nimpl Shape for Quoted {{}}\n\
+         pub const TEXT: &str = r#\"\n{deep}\n\"#;\n"
+    );
+    let project = index(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        (
+            "src/lib.rs",
+            "pub mod types;\npub mod deep;\npub mod quoted;\npub mod run;\n",
+        ),
+        ("src/types.rs", "pub struct Widget;\npub trait Shape {}\n"),
+        ("src/deep.rs", &in_code),
+        ("src/quoted.rs", &in_string),
+        (
+            "src/run.rs",
+            "use crate::types::Widget;\n\npub fn make(widget: Widget) -> Widget {\n    widget\n}\n",
+        ),
+    ]);
+    let graph = project.graph();
+    assert_eq!(
+        targets_of(graph, "src/run.rs", "Widget", &["references"]),
+        strings(&["src/types.rs@1"]),
+        "{}",
+        graph.report()
+    );
+    assert_eq!(
+        targets_of(graph, "src/quoted.rs", "Shape", &["implements"]),
+        strings(&["src/types.rs@2"]),
+        "{}",
+        graph.report()
+    );
+}
+
 // ----- a module whose contents can't be told --------------------------------
 
 /// A path that walks to a module whose braces don't close names nothing:
