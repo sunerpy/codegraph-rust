@@ -986,10 +986,12 @@ impl Store {
 
     /// The Python variables whose stored value starts with a call of one of
     /// `callees` by its last name (`= SceneService(…)`, `= models.Store()`),
-    /// each file's names sorted: the module-level instances of a class whose
-    /// calls a sync re-resolves when the class changes (upstream #2608). One
-    /// read of the variables through `idx_nodes_kind`; a value is read only
-    /// up to the call's `(`.
+    /// or by a name a Python import binds one to ([`Self::python_import_aliases`]:
+    /// `= Svc()` after `from scene import SceneService as Svc`), each file's
+    /// names sorted: the module-level instances of a class whose calls a sync
+    /// re-resolves when the class changes (upstream #2608). One read of the
+    /// variables and one of the aliasing imports through `idx_nodes_kind`; a
+    /// value is read only up to the call's `(`.
     pub fn python_constructed_globals(
         &self,
         callees: &BTreeSet<String>,
@@ -998,6 +1000,7 @@ impl Store {
         if callees.is_empty() {
             return Ok(out);
         }
+        let callees = self.python_import_aliases(callees)?;
         let mut stmt = self.conn.prepare_cached(
             "SELECT file_path, name, signature FROM nodes \
              WHERE kind = 'variable' AND language = 'python' AND signature LIKE '= %(%'",
@@ -1009,6 +1012,42 @@ impl Store {
                 out.entry(text_column(row, 0)?.to_string())
                     .or_default()
                     .insert(text_column(row, 1)?.to_string());
+            }
+        }
+        Ok(out)
+    }
+
+    /// `names` and every name a Python import binds one of them to under
+    /// another (`from scene import SceneService as Svc` binds `Svc`), and so
+    /// on through imports of such a name (a package that re-exports the
+    /// class as `Scene`, imported elsewhere `as S`): the names a module's
+    /// value can call one of `names` by. Read from the stored statements
+    /// (`signature`) of the Python imports that write `as`, by name only,
+    /// whatever module each imports from: a superset.
+    pub fn python_import_aliases(
+        &self,
+        names: &BTreeSet<String>,
+    ) -> rusqlite::Result<BTreeSet<String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT signature FROM nodes \
+             WHERE kind = 'import' AND language = 'python' AND signature LIKE '% as %'",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut aliases: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        while let Some(row) = rows.next()? {
+            for (imported, local) in python_from_import_aliases(text_column(row, 0)?) {
+                if imported != local {
+                    aliases.entry(imported).or_default().insert(local);
+                }
+            }
+        }
+        let mut out = names.clone();
+        let mut queue: Vec<String> = names.iter().cloned().collect();
+        while let Some(name) = queue.pop() {
+            for local in aliases.get(&name).into_iter().flatten() {
+                if out.insert(local.clone()) {
+                    queue.push(local.clone());
+                }
             }
         }
         Ok(out)
@@ -4920,6 +4959,39 @@ fn constructed_callee(signature: &str) -> Option<&str> {
     }
     let last = callee.rsplit('.').next()?;
     (!last.is_empty() && !last.starts_with(|c: char| c.is_ascii_digit())).then_some(last)
+}
+
+/// The `(imported, local)` names a Python `from … import` statement binds
+/// under `as` (`from scene import (SceneService as Svc, Other)` binds
+/// `SceneService` as `Svc`), comments and line breaks read through; none
+/// for an `import` statement, which binds modules only.
+fn python_from_import_aliases(statement: &str) -> Vec<(String, String)> {
+    let code: String = statement
+        .lines()
+        .map(|line| line.split_once('#').map_or(line, |(code, _)| code))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let Some(rest) = code.trim_start().strip_prefix("from") else {
+        return Vec::new();
+    };
+    let Some((_, names)) = rest.split_once(" import ") else {
+        return Vec::new();
+    };
+    let is_name = |text: &str| {
+        !text.is_empty()
+            && !text.starts_with(|c: char| c.is_ascii_digit())
+            && text.chars().all(|c| c.is_alphanumeric() || c == '_')
+    };
+    names
+        .replace(['(', ')', '\\'], " ")
+        .split(',')
+        .filter_map(|piece| {
+            let mut words = piece.split_whitespace();
+            let (imported, keyword, local) = (words.next()?, words.next()?, words.next()?);
+            (keyword == "as" && words.next().is_none() && is_name(imported) && is_name(local))
+                .then(|| (imported.to_string(), local.to_string()))
+        })
+        .collect()
 }
 
 /// A text column of `row`, borrowed rather than copied.

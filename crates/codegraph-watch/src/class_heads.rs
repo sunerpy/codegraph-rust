@@ -45,7 +45,8 @@
 //! the calls through the instances of every Python class a changed file
 //! declares, before or after the change, are re-resolved at their sites as
 //! well. The instances are found by the stored values of the modules'
-//! variables (`= SceneService(…)`), never by reading a file.
+//! variables (`= SceneService(…)`, or `= Svc(…)` where a stored import binds
+//! the class as `Svc`), never by reading a file.
 //!
 //! The rows are written last, with the other rows. An index without the
 //! marker at [`VERSION`] re-resolves every file such a walk reads once and
@@ -781,7 +782,8 @@ pub(crate) fn class_head_refresh(
 /// each instance's own module, for the modules `unchanged` holds: what a
 /// sync re-resolves at their sites when such a class's head or body may
 /// read otherwise. The instances are the variables whose stored value calls
-/// one of `classes` first ([`Store::python_constructed_globals`]).
+/// one of `classes` first, by its name or a name an import binds it to
+/// ([`Store::python_constructed_globals`]).
 fn python_instance_call_sites(
     store: &Store,
     classes: &BTreeSet<String>,
