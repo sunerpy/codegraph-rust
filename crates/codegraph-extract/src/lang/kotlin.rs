@@ -730,4 +730,614 @@ fun String.decorate(prefix: String): String = prefix + this
         // Upstream blanks a run closing a plain string, too.
         assert_eq!(rewrite("\"cost $$\""), "\"cost   \"");
     }
+
+    /// `out` is `src` with ASCII bytes replaced by other ASCII bytes, never
+    /// a line break, so every byte offset, line and UTF-16 column of `src`
+    /// is `out`'s; the replaced offsets, in order.
+    fn replaced_offsets(src: &str, out: &str) -> Vec<usize> {
+        assert_eq!(out.len(), src.len(), "{src:?}\n{out:?}");
+        assert_eq!(
+            out.encode_utf16().count(),
+            src.encode_utf16().count(),
+            "{src:?}\n{out:?}"
+        );
+        let mut offsets = Vec::new();
+        for (at, (was, now)) in src.bytes().zip(out.bytes()).enumerate() {
+            if was != now {
+                assert!(
+                    was.is_ascii()
+                        && now.is_ascii()
+                        && !matches!(was, b'\n' | b'\r')
+                        && !matches!(now, b'\n' | b'\r'),
+                    "byte {at} of {src:?}: {was:#04x} became {now:#04x}"
+                );
+                offsets.push(at);
+            }
+        }
+        offsets
+    }
+
+    fn has_parse_error(src: &str) -> bool {
+        parse(src).root_node().has_error()
+    }
+
+    /// GAP-KT-ONELINE (G29): kotlin-ng 1.1.0 wants a separator after a type
+    /// body's last member, and a body written on one line has none; two
+    /// such bodies in a row lose both types. The blank before the body's
+    /// `}` becomes `;`, every offset intact: a class, interface, object,
+    /// enum class, companion object and object expression body, nested
+    /// ones, a tab and a body after non-ASCII text.
+    #[test]
+    fn one_line_type_bodies_are_rewritten_with_every_offset_intact() {
+        let src = "package p\n\nclass Ledger { fun post() {} }\ninterface Feed { fun refresh() }\nobject Registry { val all = 1 }\nenum class Mode { ON, OFF; fun next(): Mode = this }\nclass Host {\n    companion object { const val X = 1 }\n    val job = object : Runnable { override fun run() {} }\n    fun wire() = listen(object : Listener { override fun on() {} })\n}\nclass Outer { class Inner { fun f() {} } }\nclass Tabbed {\tfun t() {}\t}\nclass Text { val s = \"\u{fc}\" }\n";
+        assert!(has_parse_error(src));
+        let out = rewrite_newer_kotlin_syntax(src);
+        assert_eq!(
+            out,
+            "package p\n\nclass Ledger { fun post() {};}\ninterface Feed { fun refresh();}\nobject Registry { val all = 1;}\nenum class Mode { ON, OFF; fun next(): Mode = this;}\nclass Host {\n    companion object { const val X = 1;}\n    val job = object : Runnable { override fun run() {};}\n    fun wire() = listen(object : Listener { override fun on() {};})\n}\nclass Outer { class Inner { fun f() {};};}\nclass Tabbed {\tfun t() {};}\nclass Text { val s = \"\u{fc}\";}\n"
+        );
+        let offsets = replaced_offsets(src, &out);
+        assert_eq!(offsets.len(), 11, "{offsets:?}");
+        for at in offsets {
+            assert!(matches!(src.as_bytes()[at], b' ' | b'\t'), "{at}");
+            assert_eq!(out.as_bytes()[at], b';');
+            assert_eq!(src.as_bytes()[at + 1], b'}');
+        }
+        assert!(
+            !has_parse_error(&out),
+            "{}",
+            parse(&out).root_node().to_sexp()
+        );
+    }
+
+    /// The one-line rewrite reads a type body's own braces only: a lambda,
+    /// a block and a function body stay, as do a script's call after a
+    /// class with no body, a class literal's lambda, a body with no blank
+    /// before its `}`, an empty or comment-only body, one that already ends
+    /// in `;`, one over several lines, and text in strings and comments. A
+    /// `}` in a string, character, raw string, backticked name or nested
+    /// comment of the body does not close it.
+    #[test]
+    fn one_line_rewrite_reads_only_a_type_bodys_own_braces() {
+        for src in [
+            "fun f() { g() }\nval x = run { g() }\nfun h() = items.map { it.size }\nval w = when (x) { 1 -> a else -> b }\n",
+            "class A\nfoo { g() }\nclass B : C()\nbar { h() }\ninterface I : J<K>\nbaz { i() }\n",
+            "val k = foo(Bar::class) { g() }\nval j = Bar::class.java.let { it }\n",
+            "class A {fun a() {}}\nclass B {}\nclass C { }\nclass D { /* note */ }\nclass E { fun e() {}; }\nclass F { fun f() {} /* c */; }\n",
+            "class A {\n    fun a() {} }\nclass B { fun b() {}\n}\nclass C { fun c() {}\r\n}\n",
+            "val s = \"class A { fun a() {} }\"\nval r = \"\"\"class B { fun b() {} }\"\"\"\n// class C { fun c() {} }\n/* class D { fun d() {} } */\nval t = \"${\"class E { fun e() {} }\"}\"\nval u = '{'\n",
+        ] {
+            assert_eq!(rewrite_newer_kotlin_syntax(src), src, "{src:?}");
+        }
+        let src = "class A { val s = \"} \"; val c = '}'; val e = '\\''; val r = \"\"\" } \"\"\"; fun `x }`() {} /* /* } */ } */ }\n";
+        let out = rewrite_newer_kotlin_syntax(src);
+        assert_eq!(
+            out,
+            "class A { val s = \"} \"; val c = '}'; val e = '\\''; val r = \"\"\" } \"\"\"; fun `x }`() {} /* /* } */ } */;}\n"
+        );
+        assert_eq!(replaced_offsets(src, &out).len(), 1);
+        // A class header over several lines still opens its body.
+        let src = "class A(\n    val a: Int,\n) : B(),\n    C { fun a() {} }\nclass D<T>\n    where T : E { fun d() {} }\nclass F : G by g { fun f() {} }\n";
+        assert_eq!(
+            rewrite_newer_kotlin_syntax(src),
+            "class A(\n    val a: Int,\n) : B(),\n    C { fun a() {};}\nclass D<T>\n    where T : E { fun d() {};}\nclass F : G by g { fun f() {};}\n"
+        );
+    }
+
+    /// Upstream `kotlin-backing-field.test.ts`'s source: an explicit backing
+    /// field (Kotlin 2.x) under a property with no initializer.
+    const KOTLIN_BACKING_FIELDS: &str = "package app\n\nclass StatsViewModel : ViewModel() {\n    val state: StateFlow<State>\n        field = MutableStateFlow(State())\n\n    val refreshing: StateFlow<Boolean>\n        field: MutableStateFlow<Boolean> = MutableStateFlow(loading())\n\n    fun loading(): Boolean = false\n}\n\nclass State\n";
+
+    /// kotlin-ng 1.1.0 reads no explicit backing field and loses the class
+    /// around one. `field`, and a type written after it, become blanks, so
+    /// `= …` is the property's initializer; every offset intact.
+    #[test]
+    fn backing_fields_are_rewritten_with_every_offset_intact() {
+        let src = KOTLIN_BACKING_FIELDS;
+        assert!(has_parse_error(src));
+        let out = rewrite_newer_kotlin_syntax(src);
+        let expected = src
+            .replace(
+                "        field = MutableStateFlow(State())",
+                "              = MutableStateFlow(State())",
+            )
+            .replace(
+                "field: MutableStateFlow<Boolean> = ",
+                &format!("{}= ", " ".repeat(33)),
+            );
+        assert_eq!(out, expected);
+        assert_eq!(replaced_offsets(src, &out).len(), 5 + 31);
+        assert!(
+            !has_parse_error(&out),
+            "{}",
+            parse(&out).root_node().to_sexp()
+        );
+        // Only a line of a type body that starts with `field` and goes on
+        // with `=` or an ASCII type: not a setter's or function's
+        // assignment, a property named `field`, a getter reading it, a
+        // script's statement, a type that is not ASCII, a comparison or an
+        // enum entry.
+        for src in [
+            "class A {\n    var x: Int = 0\n        set(value) {\n            field = value\n        }\n    val field = 1\n    val y: Int\n        get() = field\n}\n",
+            "fun f() {\n    field = 2\n}\nfield = 3\n",
+            "class B {\n    val z: Any\n        field: Gr\u{f6}\u{df}e = Gr\u{f6}\u{df}e()\n}\nclass C {\n    val w: Int\n        field == 1\n}\nenum class E {\n    field,\n    other\n}\n",
+        ] {
+            assert_eq!(rewrite_newer_kotlin_syntax(src), src, "{src:?}");
+        }
+    }
+
+    /// In a multi-dollar string (Kotlin 2.1) a template starts with as many
+    /// `$` as its prefix; fewer are text. Upstream's prefix blanking alone
+    /// made a literal `${…}` a template again, which kotlin-ng 1.1.0 cannot
+    /// read, and the class around it was lost (upstream
+    /// `kotlin-newer-syntax.test.ts`'s Config). The `$` before a literal
+    /// `{` becomes a blank, every offset intact; real templates, plain
+    /// strings and comments stay.
+    #[test]
+    fn multi_dollar_literal_template_starts_are_neutralized_with_every_offset_intact() {
+        let src = "package app\n\nclass Config {\n    @Value($$\"${spring.exposed.show-sql:false}\")\n    var showSql: Boolean = false\n\n    fun after(): Int = 1\n}\n";
+        assert!(has_parse_error(src));
+        let out = rewrite_newer_kotlin_syntax(src);
+        assert_eq!(
+            out,
+            "package app\n\nclass Config {\n    @Value(  \" {spring.exposed.show-sql:false}\")\n    var showSql: Boolean = false\n\n    fun after(): Int = 1\n}\n"
+        );
+        assert_eq!(replaced_offsets(src, &out).len(), 3);
+        assert!(!has_parse_error(&out));
+        let rewrite = |src: &str| rewrite_newer_kotlin_syntax(src);
+        for (src, want) in [
+            (
+                "val a = $$\"a $${g(x)} ${lit} $x\"\n",
+                "val a =   \"a $${g(x)}  {lit} $x\"\n",
+            ),
+            (
+                "val b = $$$\"${a} $${b} $$${c()}\"\n",
+                "val b =    \" {a} $ {b} $$${c()}\"\n",
+            ),
+            (
+                "val r = $$\"\"\"${a}\n$${b()}\"\"\"\n",
+                "val r =   \"\"\" {a}\n$${b()}\"\"\"\n",
+            ),
+            ("val e = $$\"\\$${a}\"\n", "val e =   \"\\$ {a}\"\n"),
+            (
+                "val n = $$\"$${f(\"${x}\")}\"\n",
+                "val n =   \"$${f(\"${x}\")}\"\n",
+            ),
+            ("val p = \"${a} $b\"\n", "val p = \"${a} $b\"\n"),
+            ("// $$\"${x}\"\n", "//   \"${x}\"\n"),
+        ] {
+            let out = rewrite(src);
+            assert_eq!(out, want, "{src:?}");
+            replaced_offsets(src, &out);
+        }
+    }
+
+    /// A text the rewrite cannot read to its end, a string or comment left
+    /// open or a brace closing nothing, gets none of the three rewrites
+    /// (only upstream's): positions read past such a point are not trusted.
+    #[test]
+    fn a_text_that_does_not_read_to_its_end_keeps_its_bytes() {
+        for src in [
+            "class A { fun a() {} }\nval s = \"open\n",
+            "class A { fun a() {} }\n/* open\n",
+            "}\nclass A { fun a() {} }\n",
+            "class A { fun a() {} }\nclass B {\n",
+            "class A {\n    val s: S\n        field = s()\n}\nval t = \"${x\n",
+        ] {
+            assert_eq!(rewrite_newer_kotlin_syntax(src), src, "{src:?}");
+        }
+    }
+
+    /// The rewrites read each byte once and nest without recursion: deep
+    /// nesting, many one-line bodies, a long run of dollars and many
+    /// backing fields come back at once, every offset intact.
+    #[test]
+    fn the_rewrites_read_constructed_inputs_in_one_pass() {
+        let deep = format!(
+            "class A {{ {}{}}}\n",
+            "run { ".repeat(100_000),
+            "} ".repeat(100_000)
+        );
+        let wide = "class A { fun a() {} }\n".repeat(50_000);
+        let dollars = format!(
+            "val a = {}\"{}\"\n",
+            "$".repeat(100_000),
+            "${x} ".repeat(50_000)
+        );
+        let fields = format!(
+            "class A {{\n{}}}\n",
+            "    val s: S\n        field = s()\n".repeat(50_000)
+        );
+        for (src, edits) in [
+            (deep, 1),
+            (wide, 50_000),
+            (dollars, 100_000 + 50_000),
+            (fields, 5 * 50_000),
+        ] {
+            let out = rewrite_newer_kotlin_syntax(&src);
+            assert_eq!(replaced_offsets(&src, &out).len(), edits);
+        }
+    }
+
+    /// D's one-line shapes (`01e0ac3a` side probes x1–x8, y1–y8, w1–w8):
+    /// each extracts the nodes its text with `;` before every one-line
+    /// body's `}` extracts, which kotlin-ng reads whole, and keeps its types.
+    #[test]
+    fn one_line_type_bodies_keep_their_types_in_ds_shapes() {
+        let shapes: &[(&str, &str, &str, &[&str])] = &[
+            (
+                "x1",
+                "package p\nclass Ledger { fun post() {} }\nclass Feed { fun refresh() {} }\nabstract class BaseScreen(protected val source: Feed) : java.io.Serializable {\n    protected lateinit var model: Ledger\n}\nopen class MidScreen(origin: Feed) : BaseScreen(origin)\n",
+                "package p\nclass Ledger { fun post() {};}\nclass Feed { fun refresh() {};}\nabstract class BaseScreen(protected val source: Feed) : java.io.Serializable {\n    protected lateinit var model: Ledger\n}\nopen class MidScreen(origin: Feed) : BaseScreen(origin)\n",
+                &[
+                    "p::Ledger",
+                    "p::Ledger::post",
+                    "p::Feed",
+                    "p::Feed::refresh",
+                    "p::BaseScreen",
+                    "p::MidScreen",
+                ],
+            ),
+            (
+                "x2",
+                "package p\nclass Ledger { fun post() {} }\nclass Feed { fun refresh() {} }\nabstract class BaseScreen(protected val source: Feed) : Serializable {\n    protected lateinit var model: Ledger\n}\nopen class MidScreen(origin: Feed) : BaseScreen(origin)\n",
+                "package p\nclass Ledger { fun post() {};}\nclass Feed { fun refresh() {};}\nabstract class BaseScreen(protected val source: Feed) : Serializable {\n    protected lateinit var model: Ledger\n}\nopen class MidScreen(origin: Feed) : BaseScreen(origin)\n",
+                &["p::Ledger", "p::Feed", "p::BaseScreen", "p::MidScreen"],
+            ),
+            (
+                "x3",
+                "package p\nclass Ledger { fun post() {} }\nclass Feed { fun refresh() {} }\nabstract class BaseScreen(protected val source: Feed) : java.io.Serializable {\n    protected var model: Ledger? = null\n}\nopen class MidScreen(origin: Feed) : BaseScreen(origin)\n",
+                "package p\nclass Ledger { fun post() {};}\nclass Feed { fun refresh() {};}\nabstract class BaseScreen(protected val source: Feed) : java.io.Serializable {\n    protected var model: Ledger? = null\n}\nopen class MidScreen(origin: Feed) : BaseScreen(origin)\n",
+                &["p::Ledger", "p::Feed", "p::BaseScreen", "p::MidScreen"],
+            ),
+            (
+                "x4",
+                "package p\nclass Ledger { fun post() {} }\nclass Feed { fun refresh() {} }\n",
+                "package p\nclass Ledger { fun post() {};}\nclass Feed { fun refresh() {};}\n",
+                &[
+                    "p::Ledger",
+                    "p::Ledger::post",
+                    "p::Feed",
+                    "p::Feed::refresh",
+                ],
+            ),
+            (
+                "x5",
+                "package p\nenum class Mode { ON, OFF; fun next(): Mode = this }\nclass Wheel { fun next(): Int = 0 }\n",
+                "package p\nenum class Mode { ON, OFF; fun next(): Mode = this;}\nclass Wheel { fun next(): Int = 0;}\n",
+                &["p::Mode", "p::Mode::next", "p::Wheel", "p::Wheel::next"],
+            ),
+            (
+                "x6",
+                "package p\nclass Other { fun flush() {}; fun seal() {}; fun shift() {} }\nclass Owner { fun go() {} }\n",
+                "package p\nclass Other { fun flush() {}; fun seal() {}; fun shift() {};}\nclass Owner { fun go() {};}\n",
+                &[
+                    "p::Other",
+                    "p::Other::flush",
+                    "p::Other::seal",
+                    "p::Other::shift",
+                    "p::Owner",
+                    "p::Owner::go",
+                ],
+            ),
+            (
+                "x7",
+                "package p\nclass Ledger { fun post() {} }\n",
+                "package p\nclass Ledger { fun post() {};}\n",
+                &["p::Ledger", "p::Ledger::post"],
+            ),
+            (
+                "x8",
+                "package p\nclass Ledger {\n    fun post() {}\n}\nclass Feed {\n    fun refresh() {}\n}\n",
+                "package p\nclass Ledger {\n    fun post() {}\n}\nclass Feed {\n    fun refresh() {}\n}\n",
+                &[
+                    "p::Ledger",
+                    "p::Ledger::post",
+                    "p::Feed",
+                    "p::Feed::refresh",
+                ],
+            ),
+            (
+                "y1",
+                "package p\nclass Ledger { fun post() {} }\n\nclass Feed { fun refresh() {} }\n",
+                "package p\nclass Ledger { fun post() {};}\n\nclass Feed { fun refresh() {};}\n",
+                &[
+                    "p::Ledger",
+                    "p::Ledger::post",
+                    "p::Feed",
+                    "p::Feed::refresh",
+                ],
+            ),
+            (
+                "y2",
+                "package p\nclass Ledger { fun post() = 1 }\nclass Feed { fun refresh() = 2 }\n",
+                "package p\nclass Ledger { fun post() = 1;}\nclass Feed { fun refresh() = 2;}\n",
+                &[
+                    "p::Ledger",
+                    "p::Ledger::post",
+                    "p::Feed",
+                    "p::Feed::refresh",
+                ],
+            ),
+            (
+                "y3",
+                "class Ledger { fun post() {} }\nclass Feed { fun refresh() {} }\n",
+                "class Ledger { fun post() {};}\nclass Feed { fun refresh() {};}\n",
+                &["Ledger", "Ledger::post", "Feed", "Feed::refresh"],
+            ),
+            (
+                "y4",
+                "package p\nclass Ledger { fun post() {} }\nclass Feed {\n    fun refresh() {}\n}\n",
+                "package p\nclass Ledger { fun post() {};}\nclass Feed {\n    fun refresh() {}\n}\n",
+                &[
+                    "p::Ledger",
+                    "p::Ledger::post",
+                    "p::Feed",
+                    "p::Feed::refresh",
+                ],
+            ),
+            (
+                "y5",
+                "package p\nclass Ledger {\n    fun post() {}\n}\nclass Feed { fun refresh() {} }\n",
+                "package p\nclass Ledger {\n    fun post() {}\n}\nclass Feed { fun refresh() {};}\n",
+                &[
+                    "p::Ledger",
+                    "p::Ledger::post",
+                    "p::Feed",
+                    "p::Feed::refresh",
+                ],
+            ),
+            (
+                "y6",
+                "package p\nclass Cache { fun post() {}; fun refresh() {}; fun twist() {}; fun open() {} }\nclass Knob { fun twist() {} }\nclass Sink { fun drainAll() {} }\n",
+                "package p\nclass Cache { fun post() {}; fun refresh() {}; fun twist() {}; fun open() {};}\nclass Knob { fun twist() {};}\nclass Sink { fun drainAll() {};}\n",
+                &[
+                    "p::Cache",
+                    "p::Cache::open",
+                    "p::Knob",
+                    "p::Knob::twist",
+                    "p::Sink",
+                    "p::Sink::drainAll",
+                ],
+            ),
+            (
+                "y7",
+                "package p\nclass Ledger { fun post() { } }\nclass Feed { fun refresh() { } }\n",
+                "package p\nclass Ledger { fun post() { };}\nclass Feed { fun refresh() { };}\n",
+                &[
+                    "p::Ledger",
+                    "p::Ledger::post",
+                    "p::Feed",
+                    "p::Feed::refresh",
+                ],
+            ),
+            (
+                "y8",
+                "package p\nclass A { fun a() {} }\nclass B { fun b() {} }\nclass C { fun c() {} }\n",
+                "package p\nclass A { fun a() {};}\nclass B { fun b() {};}\nclass C { fun c() {};}\n",
+                &["p::A", "p::A::a", "p::B", "p::B::b", "p::C", "p::C::c"],
+            ),
+            (
+                "w1",
+                "package p\nclass A {}\nclass B {}\n",
+                "package p\nclass A {}\nclass B {}\n",
+                &["p::A", "p::B"],
+            ),
+            (
+                "w2",
+                "package p\nclass A { val x = 1 }\nclass B { val y = 2 }\n",
+                "package p\nclass A { val x = 1;}\nclass B { val y = 2;}\n",
+                &["p::A", "p::A::x", "p::B", "p::B::y"],
+            ),
+            (
+                "w3",
+                "package p\nclass A { fun a() = 1 }\nclass B { val y = 2 }\n",
+                "package p\nclass A { fun a() = 1;}\nclass B { val y = 2;}\n",
+                &["p::A", "p::A::a", "p::B", "p::B::y"],
+            ),
+            (
+                "w4",
+                "package p\nclass A { val x = 1 }\nclass B { fun b() = 2 }\n",
+                "package p\nclass A { val x = 1;}\nclass B { fun b() = 2;}\n",
+                &["p::A", "p::A::x", "p::B", "p::B::b"],
+            ),
+            (
+                "w5",
+                "package p\ninterface A { fun a() }\ninterface B { fun b() }\n",
+                "package p\ninterface A { fun a();}\ninterface B { fun b();}\n",
+                &["p::A", "p::A::a", "p::B", "p::B::b"],
+            ),
+            (
+                "w6",
+                "package p\nobject A { fun a() = 1 }\nobject B { fun b() = 2 }\n",
+                "package p\nobject A { fun a() = 1;}\nobject B { fun b() = 2;}\n",
+                &["p::A", "p::A::a", "p::B", "p::B::b"],
+            ),
+            (
+                "w7",
+                "package p\nclass A { fun a() = 1 }\nfun top() = 2\n",
+                "package p\nclass A { fun a() = 1;}\nfun top() = 2\n",
+                &["p::A", "p::A::a", "p::top"],
+            ),
+            (
+                "w8",
+                "package p\nclass A { fun a() = 1 }; class B { fun b() = 2 }\n",
+                "package p\nclass A { fun a() = 1;}; class B { fun b() = 2;}\n",
+                &["p::A", "p::A::a", "p::B", "p::B::b"],
+            ),
+        ];
+        let rows = |src: &str| {
+            let result = crate::extract_source("src/F.kt", src, Some(Language::Kotlin));
+            assert!(result.errors.is_empty(), "{src:?}: {:?}", result.errors);
+            let mut rows: Vec<String> = result
+                .nodes
+                .iter()
+                .map(|node| {
+                    format!(
+                        "{} {} {}:{}-{} {}",
+                        node.kind.as_str(),
+                        node.qualified_name,
+                        node.start_line,
+                        node.start_column,
+                        node.end_line,
+                        node.id
+                    )
+                })
+                .collect();
+            rows.sort();
+            rows
+        };
+        for (label, src, terminated, types) in shapes {
+            assert!(!has_parse_error(terminated), "{label}: {terminated:?}");
+            let got = rows(src);
+            assert_eq!(got, rows(terminated), "{label}");
+            for qualified_name in *types {
+                assert!(
+                    got.iter()
+                        .any(|row| row.split(' ').nth(1) == Some(*qualified_name)),
+                    "{label}: no {qualified_name} in {got:#?}"
+                );
+            }
+        }
+    }
+
+    /// The calls of `name`'s code: `kind name` of each unresolved reference
+    /// from the node named `name` (upstream `refsFrom`).
+    fn refs_from(result: &codegraph_core::types::ExtractionResult, name: &str) -> Vec<String> {
+        let Some(node) = result.nodes.iter().find(|node| node.name == name) else {
+            return Vec::new();
+        };
+        result
+            .unresolved_references
+            .iter()
+            .filter(|reference| reference.from_node_id == node.id)
+            .map(|reference| {
+                format!(
+                    "{} {}",
+                    reference.reference_kind.as_str(),
+                    reference.reference_name
+                )
+            })
+            .collect()
+    }
+
+    /// Upstream `kotlin-backing-field.test.ts` (its kernel case is N/A): an
+    /// explicit backing field's initializer is the property's code, and no
+    /// node is named `field`.
+    #[test]
+    fn upstream_kotlin_backing_field_initializer_calls_come_from_the_property() {
+        let result = crate::extract_source(
+            "src/StatsViewModel.kt",
+            KOTLIN_BACKING_FIELDS,
+            Some(Language::Kotlin),
+        );
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert!(!has_parse_error(&rewrite_newer_kotlin_syntax(
+            KOTLIN_BACKING_FIELDS
+        )));
+        assert!(result.nodes.iter().all(|node| node.name != "field"));
+        let state = refs_from(&result, "state");
+        for call in ["calls MutableStateFlow", "calls State"] {
+            assert!(state.iter().any(|got| got == call), "{call}: {state:?}");
+        }
+        let refreshing = refs_from(&result, "refreshing");
+        for call in ["calls MutableStateFlow", "calls loading"] {
+            assert!(
+                refreshing.iter().any(|got| got == call),
+                "{call}: {refreshing:?}"
+            );
+        }
+    }
+
+    /// Upstream `kotlin-modifier-named-calls.test.ts`'s Gradle script: calls
+    /// named after a modifier keyword in `allOpen { … }` and `noArg { … }`.
+    #[test]
+    fn upstream_kotlin_gradle_script_keeps_its_modifier_named_calls() {
+        let src = "plugins {\n    kotlin(\"plugin.jpa\") version \"2.1.0\"\n}\n\nallOpen {\n    annotation(\"jakarta.persistence.Entity\")\n    annotation(\"jakarta.persistence.MappedSuperclass\")\n}\n\nnoArg {\n    annotation(\"jakarta.persistence.Entity\")\n}\n";
+        assert!(!has_parse_error(&rewrite_newer_kotlin_syntax(src)));
+        let result = crate::extract_source("build.gradle.kts", src, Some(Language::Kotlin));
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        let calls: Vec<&str> = result
+            .unresolved_references
+            .iter()
+            .filter(|reference| reference.reference_kind.as_str() == "calls")
+            .map(|reference| reference.reference_name.as_str())
+            .collect();
+        assert_eq!(
+            calls.iter().filter(|name| **name == "annotation").count(),
+            3,
+            "{calls:?}"
+        );
+        for name in ["allOpen", "noArg", "plugins"] {
+            assert!(calls.contains(&name), "{name}: {calls:?}");
+        }
+    }
+
+    /// Upstream `kotlin-modifier-named-calls.test.ts`'s Door: a class's own
+    /// `open()` and `inline(…)` called at a statement's start. kotlin-ng
+    /// 1.1.0 lexes the name as a modifier, and no rewrite of the same length
+    /// makes it a call (KNOWN_DIFFS).
+    #[test]
+    #[ignore = "deferred: kotlin-ng 1.1.0 reads a statement-start open() or inline(…) as a modifier"]
+    fn upstream_kotlin_statement_start_open_and_inline_are_calls() {
+        let result = crate::extract_source("src/Door.kt", KOTLIN_DOOR, Some(Language::Kotlin));
+        assert!(!has_parse_error(&rewrite_newer_kotlin_syntax(KOTLIN_DOOR)));
+        let calls: Vec<&str> = result
+            .unresolved_references
+            .iter()
+            .filter(|reference| reference.reference_kind.as_str() == "calls")
+            .map(|reference| reference.reference_name.as_str())
+            .collect();
+        assert_eq!(
+            calls.iter().filter(|name| **name == "open").count(),
+            2,
+            "{calls:?}"
+        );
+        assert!(calls.contains(&"inline"), "{calls:?}");
+    }
+
+    /// Upstream `kotlin-modifier-named-calls.test.ts`'s Door source.
+    const KOTLIN_DOOR: &str = "package com.example\n\nimport com.example.support.Lock\n\nclass Door {\n    fun open() {}\n    fun close() {}\n    fun inline(x: Int): Int = x\n\n    fun reopen() {\n        open()\n    }\n\n    fun toggle(isOpen: Boolean) {\n        if (isOpen) close() else open()\n    }\n\n    fun widen(): Int {\n        inline(1)\n        return 0\n    }\n}\n";
+
+    /// Upstream `kotlin-modifier-named-calls.test.ts`: a run of modifiers
+    /// before a declaration stays modifiers.
+    #[test]
+    fn upstream_kotlin_modifier_runs_stay_modifiers() {
+        let src = "package com.example\n\nimport com.example.support.Lock\n\nactual open class Lockable {\n    internal val lock = Lock()\n}\n\ninternal sealed interface Argument {\n    fun render(): String\n}\n\nclass Holder(\n    @JvmField @Transient internal val coroutine: Any?,\n    private vararg val tables: String\n)\n";
+        assert!(!has_parse_error(&rewrite_newer_kotlin_syntax(src)));
+        let result = crate::extract_source("src/Lockable.kt", src, Some(Language::Kotlin));
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        let kind_of = |name: &str| {
+            result
+                .nodes
+                .iter()
+                .find(|node| node.name == name)
+                .map(|node| node.kind)
+        };
+        assert_eq!(kind_of("Lockable"), Some(NodeKind::Class));
+        assert_eq!(kind_of("lock"), Some(NodeKind::Field));
+        assert_eq!(kind_of("Argument"), Some(NodeKind::Interface));
+        assert_eq!(kind_of("render"), Some(NodeKind::Method));
+        assert_eq!(kind_of("Holder"), Some(NodeKind::Class));
+    }
+
+    /// Upstream `kotlin-newer-syntax.test.ts`'s Config: a multi-dollar
+    /// string whose `${…}` is text leaves the class around it whole. Here
+    /// the text is rewritten (kotlin-ng 1.1.0 reads no multi-dollar string),
+    /// not left as written.
+    #[test]
+    fn upstream_kotlin_multi_dollar_literal_template_keeps_the_class() {
+        let src = "package app\n\nclass Config {\n    @Value($$\"${spring.exposed.show-sql:false}\")\n    var showSql: Boolean = false\n\n    fun after(): Int = 1\n}\n";
+        assert!(!has_parse_error(&rewrite_newer_kotlin_syntax(src)));
+        let result = crate::extract_source("src/Config.kt", src, Some(Language::Kotlin));
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(
+            result
+                .nodes
+                .iter()
+                .find(|node| node.name == "after")
+                .map(|node| node.kind),
+            Some(NodeKind::Method)
+        );
+    }
 }

@@ -5338,6 +5338,117 @@ pub fn kotlin_file_ending_in_an_annotation_is_restored() -> Case {
         .edge_throughout("function app::report", "calls", "function app::size")
 }
 
+/// Two Kotlin type bodies each written on one line, which
+/// tree-sitter-kotlin-ng 1.1.0 reads only after the pre-parse ends their
+/// last member with `;`.
+const KOTLIN_LEDGER_ONE_LINE: &str =
+    "package p\n\nclass Ledger { fun post() {} }\nclass Feed { fun refresh() {} }\n";
+
+/// [`KOTLIN_LEDGER_ONE_LINE`]'s bodies over several lines.
+const KOTLIN_LEDGER_SPLIT: &str =
+    "package p\n\nclass Ledger {\n    fun post() {}\n}\nclass Feed {\n    fun refresh() {}\n}\n";
+
+/// The unchanged file calling into [`KOTLIN_LEDGER_ONE_LINE`]'s types.
+const KOTLIN_LEDGER_USE: &str =
+    "package p\n\nfun use(l: Ledger, f: Feed) {\n    l.post()\n    f.refresh()\n}\n";
+
+/// One-line type bodies split over several lines: the unchanged file's
+/// calls reach the same methods, as on a fresh index.
+pub fn kotlin_one_line_body_split() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Kotlin])
+        .file("src/p/Ledger.kt", KOTLIN_LEDGER_ONE_LINE)
+        .file("src/p/Use.kt", KOTLIN_LEDGER_USE)
+        .write("src/p/Ledger.kt", KOTLIN_LEDGER_SPLIT)
+        .edge_before("function p::use", "calls", "method p::Ledger::post")
+        .edge_before("function p::use", "calls", "method p::Feed::refresh")
+        .edge_after("function p::use", "calls", "method p::Ledger::post")
+        .edge_after("function p::use", "calls", "method p::Feed::refresh")
+}
+
+/// Type bodies over several lines joined onto one line each.
+pub fn kotlin_one_line_body_joined() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Kotlin])
+        .file("src/p/Ledger.kt", KOTLIN_LEDGER_SPLIT)
+        .file("src/p/Use.kt", KOTLIN_LEDGER_USE)
+        .write("src/p/Ledger.kt", KOTLIN_LEDGER_ONE_LINE)
+        .edge_before("function p::use", "calls", "method p::Ledger::post")
+        .edge_before("function p::use", "calls", "method p::Feed::refresh")
+        .edge_after("function p::use", "calls", "method p::Ledger::post")
+        .edge_after("function p::use", "calls", "method p::Feed::refresh")
+}
+
+/// One-line type bodies split over several lines, then joined back, each
+/// step synced.
+pub fn kotlin_one_line_body_split_and_joined() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Kotlin])
+        .file("src/p/Ledger.kt", KOTLIN_LEDGER_ONE_LINE)
+        .file("src/p/Use.kt", KOTLIN_LEDGER_USE)
+        .write("src/p/Ledger.kt", KOTLIN_LEDGER_SPLIT)
+        .then()
+        .write("src/p/Ledger.kt", KOTLIN_LEDGER_ONE_LINE)
+        .edge_throughout("function p::use", "calls", "method p::Ledger::post")
+        .edge_throughout("function p::use", "calls", "method p::Feed::refresh")
+}
+
+/// A Kotlin view model whose property is initialized as written.
+const KOTLIN_STATE_INITIALIZED: &str = "package p\n\nfun first(): Int = 1\n\nfun second(): Int = 2\n\nclass Vm {\n    val state: Number = first()\n}\n";
+
+/// [`KOTLIN_STATE_INITIALIZED`] with an explicit backing field calling the
+/// other function, which tree-sitter-kotlin-ng 1.1.0 reads only after the
+/// pre-parse blanks `field`.
+const KOTLIN_STATE_BACKING_FIELD: &str = "package p\n\nfun first(): Int = 1\n\nfun second(): Int = 2\n\nclass Vm {\n    val state: Number\n        field: Int = second()\n}\n";
+
+/// A property's initializer becomes an explicit backing field: its call
+/// moves to the backing field's.
+pub fn kotlin_property_initializer_becomes_a_backing_field() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Kotlin])
+        .file("src/p/Vm.kt", KOTLIN_STATE_INITIALIZED)
+        .write("src/p/Vm.kt", KOTLIN_STATE_BACKING_FIELD)
+        .edge_before("field p::Vm::state", "calls", "function p::first")
+        .edge_after("field p::Vm::state", "calls", "function p::second")
+        .no_edge_after("field p::Vm::state", "calls", "function p::first")
+}
+
+/// The reverse edit.
+pub fn kotlin_backing_field_becomes_a_property_initializer() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Kotlin])
+        .file("src/p/Vm.kt", KOTLIN_STATE_BACKING_FIELD)
+        .write("src/p/Vm.kt", KOTLIN_STATE_INITIALIZED)
+        .edge_before("field p::Vm::state", "calls", "function p::second")
+        .no_edge_before("field p::Vm::state", "calls", "function p::first")
+        .edge_after("field p::Vm::state", "calls", "function p::first")
+}
+
+/// A Kotlin class whose property's annotation takes a plain string.
+const KOTLIN_CONFIG_PLAIN: &str = "package app\n\nclass Config {\n    @Value(\"show-sql\")\n    var showSql: Boolean = false\n\n    fun after(): Int = 1\n}\n";
+
+/// [`KOTLIN_CONFIG_PLAIN`] with a multi-dollar string whose `${…}` is text,
+/// which tree-sitter-kotlin-ng 1.1.0 reads only once the pre-parse blanks the
+/// prefix and the literal template's `$`.
+const KOTLIN_CONFIG_MULTI_DOLLAR: &str = "package app\n\nclass Config {\n    @Value($$\"${spring.exposed.show-sql:false}\")\n    var showSql: Boolean = false\n\n    fun after(): Int = 1\n}\n";
+
+/// The unchanged file calling into the Config class.
+const KOTLIN_CONFIG_USE: &str = "package app\n\nfun use(config: Config): Int = config.after()\n";
+
+/// A plain string becomes a multi-dollar string with a literal `${…}`: the
+/// class stays, and the unchanged file's call reaches its method.
+pub fn kotlin_multi_dollar_literal_template_appears() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Kotlin])
+        .file("src/app/Config.kt", KOTLIN_CONFIG_PLAIN)
+        .file("src/app/Use.kt", KOTLIN_CONFIG_USE)
+        .write("src/app/Config.kt", KOTLIN_CONFIG_MULTI_DOLLAR)
+        .edge_throughout("function app::use", "calls", "method app::Config::after")
+}
+
+/// The reverse edit.
+pub fn kotlin_multi_dollar_literal_template_goes() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Kotlin])
+        .file("src/app/Config.kt", KOTLIN_CONFIG_MULTI_DOLLAR)
+        .file("src/app/Use.kt", KOTLIN_CONFIG_USE)
+        .write("src/app/Config.kt", KOTLIN_CONFIG_PLAIN)
+        .edge_throughout("function app::use", "calls", "method app::Config::after")
+}
+
 /// Upstream #2206: a lambda runs on the receiver its function's last
 /// parameter type names, so that function's declaration changing in another
 /// file moves the bare call inside an unchanged lambda, as on a fresh index.

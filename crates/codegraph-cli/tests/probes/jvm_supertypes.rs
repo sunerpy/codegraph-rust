@@ -582,9 +582,8 @@ fn a_dotted_supertype_names_its_nested_type() {
 /// The four checks of upstream `jvm-dotted-supertypes.test.ts` on the
 /// Kotlin types `KOuter` nests, on its fixture as written: `kotlin/k/Outer.kt`
 /// writes `KInner`'s and `KListener`'s bodies on one line each, which
-/// kotlin-ng 1.1.0 cannot read, so neither type is indexed.
+/// kotlin-ng 1.1.0 reads after the pre-parse rewrites them.
 #[test]
-#[ignore = "B-KT1: kotlin-ng 1.1.0 reads no one-line class body, and upstream's kotlin/k/Outer.kt writes two"]
 fn a_kotlin_dotted_supertype_names_its_nested_type_in_upstream_s_fixture() {
     let indexed = dotted_project().index();
     check_kotlin_dotted(indexed.graph());
