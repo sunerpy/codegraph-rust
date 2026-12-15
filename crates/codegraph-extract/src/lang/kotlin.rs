@@ -340,7 +340,11 @@ fn has_descendant_kind(node: Node<'_>, kind: &str) -> bool {
 /// - a type body opened and closed on one line, `class Ledger { fun post()
 ///   {} }`, ends its last member with `;`: the grammar wants a separator
 ///   after a body's last member, and without one two such bodies in a row
-///   lose both types ([`LayoutReader`]).
+///   lose both types ([`LayoutReader`]);
+/// - an explicit backing field (Kotlin 2.x) under a property, `field =
+///   MutableStateFlow(…)` or `field: T = …`, loses `field` and its type, so
+///   `= …` is the property's initializer, which kotlin-ng reads
+///   ([`LayoutReader::backing_field`]).
 ///
 /// The grammar parses an open-ended range (`1..<n`) and a nullable
 /// function-type receiver (`Op<Boolean>?.() -> …`) itself, so upstream's
@@ -774,10 +778,65 @@ impl<'a> LayoutReader<'a> {
             b"fun" | b"val" | b"var" | b"typealias" | b"init" | b"import" | b"package" => {
                 self.end_head()?;
             }
+            // The first word of a type body's line after a member.
+            b"field"
+                if depth.1 == 0
+                    && self.code()?.opens == Opens::TypeBody
+                    && last.is_some_and(|(_, last_breaks)| breaks > last_breaks) =>
+            {
+                self.backing_field(start, end);
+            }
             _ => {}
         }
         self.token(Token::Word { start, end });
         Some(())
+    }
+
+    /// An explicit backing field: `field` at `start..end`, the first word of
+    /// a type body's line after a member, followed by `=` (not `==`), or by
+    /// `:`, a type in ASCII on the same line and `=`. `field` and the type
+    /// become blanks, so the `=` gives the property above its initializer.
+    /// Anything else, a type outside ASCII included, keeps its bytes. The
+    /// type is read once here and once more as code.
+    fn backing_field(&mut self, start: usize, end: usize) {
+        let bytes = self.bytes;
+        let mut at = end;
+        while matches!(bytes.get(at), Some(b' ' | b'\t')) {
+            at += 1;
+        }
+        let blank_to = match bytes.get(at) {
+            Some(b'=') if bytes.get(at + 1) != Some(&b'=') => end,
+            Some(b':') if bytes.get(at + 1) != Some(&b':') => {
+                let mut equals = at + 1;
+                loop {
+                    match bytes.get(equals) {
+                        Some(b'=') => break,
+                        Some(&byte)
+                            if byte.is_ascii()
+                                && !matches!(
+                                    byte,
+                                    b'\n' | b'\r' | b'"' | b'\'' | b'`' | b'/' | b'{' | b'}' | b';'
+                                ) =>
+                        {
+                            equals += 1;
+                        }
+                        _ => return,
+                    }
+                }
+                if bytes.get(equals + 1) == Some(&b'=')
+                    || bytes[at + 1..equals].iter().all(u8::is_ascii_whitespace)
+                {
+                    return;
+                }
+                equals
+            }
+            _ => return,
+        };
+        self.fills.push(Fill {
+            start,
+            end: blank_to,
+            byte: b' ',
+        });
     }
 
     /// A string at `at`, its prefix of `dollars` `$` read.
