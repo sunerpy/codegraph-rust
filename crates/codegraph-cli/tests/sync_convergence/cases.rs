@@ -4027,6 +4027,207 @@ pub fn python_module_global_writer_is_deleted() -> Case {
     .edge_after("function cb", "references", "method Store::fetch")
 }
 
+// ----- Python module-level instances and assignments (#693, #2608) ---------
+
+/// The files a module-level instance case starts from: a base class with a
+/// `delete`, a class without one, a decoy with one, the instance's class
+/// (`scene`) in a module of its own, and the module whose `_svc` holds an
+/// instance of it and calls through it.
+fn python_instance_files(case: Case, scene: &'static str) -> Case {
+    case.file(
+        "base.py",
+        "class Base:\n    def delete(self, obj):\n        return obj\n",
+    )
+    .file("plain.py", "class Plain:\n    pass\n")
+    .file(
+        "other.py",
+        "class Other:\n    def delete(self, obj):\n        return None\n",
+    )
+    .file("scene.py", scene)
+    .file(
+        "svc.py",
+        "from scene import SceneService\n\n_svc = SceneService()\n\n\ndef remove(obj):\n    _svc.delete(obj)\n",
+    )
+}
+
+/// Upstream #2608: the instance's class gains the method in its own module,
+/// and the unchanged module's call through the instance reaches it, as a
+/// fresh index of the edit does.
+pub fn python_module_global_class_gains_method() -> Case {
+    python_instance_files(
+        Case::new(Change::BodyEdit, &[Language::Python]),
+        "class SceneService:\n    def purge(self):\n        return 1\n",
+    )
+    .write(
+        "scene.py",
+        "class SceneService:\n    def purge(self):\n        return 1\n\n    def delete(self, obj):\n        return obj\n",
+    )
+    .no_edge_before("function remove", "calls", "method Other::delete")
+    .edge_after("function remove", "calls", "method SceneService::delete")
+}
+
+/// Upstream #2608: the module comes to bind its instance to another class,
+/// and the call through it moves to that class's method.
+pub fn python_module_global_rebound_to_other_class() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Python])
+        .file(
+            "a.py",
+            "class A:\n    def delete(self, obj):\n        return obj\n",
+        )
+        .file(
+            "b.py",
+            "class B:\n    def delete(self, obj):\n        return None\n",
+        )
+        .file(
+            "svc.py",
+            "from a import A\nfrom b import B\n\n_svc = A()\n\n\ndef remove(obj):\n    _svc.delete(obj)\n",
+        )
+        .write(
+            "svc.py",
+            "from a import A\nfrom b import B\n\n_svc = B()\n\n\ndef remove(obj):\n    _svc.delete(obj)\n",
+        )
+        .edge_before("function remove", "calls", "method A::delete")
+        .edge_after("function remove", "calls", "method B::delete")
+        .no_edge_after("function remove", "calls", "method A::delete")
+}
+
+/// Upstream #2608: the instance's class, in another module, comes to extend
+/// a base with the method, and the unchanged module's call through the
+/// instance reaches the base's method, as a fresh index does.
+pub fn python_module_global_base_changes() -> Case {
+    python_instance_files(
+        Case::new(Change::EditHeritage, &[Language::Python]),
+        "from plain import Plain\nfrom base import Base\n\n\nclass SceneService(Plain):\n    pass\n",
+    )
+    .write(
+        "scene.py",
+        "from plain import Plain\nfrom base import Base\n\n\nclass SceneService(Base):\n    pass\n",
+    )
+    .edge_after("function remove", "calls", "method Base::delete")
+}
+
+/// The same edit the other way: the class comes to extend a base without
+/// the method, and the call through the instance loses its edge.
+pub fn python_module_global_base_changes_away() -> Case {
+    python_instance_files(
+        Case::new(Change::EditHeritage, &[Language::Python]),
+        "from plain import Plain\nfrom base import Base\n\n\nclass SceneService(Base):\n    pass\n",
+    )
+    .write(
+        "scene.py",
+        "from plain import Plain\nfrom base import Base\n\n\nclass SceneService(Plain):\n    pass\n",
+    )
+    .edge_before("function remove", "calls", "method Base::delete")
+    .no_edge_after("function remove", "calls", "method Base::delete")
+}
+
+/// Upstream #2608: the instance's class comes to set the inherited name as
+/// a class attribute, which no node records; the call through the instance
+/// is no longer the base's method's.
+pub fn python_module_global_class_gains_a_shadowing_attribute() -> Case {
+    python_instance_files(
+        Case::new(Change::BodyEdit, &[Language::Python]),
+        "from base import Base\n\n\nclass SceneService(Base):\n    pass\n",
+    )
+    .write(
+        "scene.py",
+        "from base import Base\n\n\nclass SceneService(Base):\n    delete = None\n",
+    )
+    .edge_before("function remove", "calls", "method Base::delete")
+    .no_edge_after("function remove", "calls", "method Base::delete")
+}
+
+/// Upstream #2608 with #2291 (a): another module comes to write an instance
+/// of a second class into the global, which then types no call through it;
+/// the module's own call loses its edge.
+pub fn python_module_global_gains_an_external_instance_write() -> Case {
+    python_instance_files(
+        Case::new(Change::BodyEdit, &[Language::Python]),
+        "class SceneService:\n    def delete(self, obj):\n        return obj\n",
+    )
+    .file(
+        "reset.py",
+        "import svc\nfrom other import Other\n\n\ndef reset():\n    return Other\n",
+    )
+    .write(
+        "reset.py",
+        "import svc\nfrom other import Other\n\n\ndef reset():\n    svc._svc = Other()\n",
+    )
+    .edge_before("function remove", "calls", "method SceneService::delete")
+    .no_edge_after("function remove", "calls", "method SceneService::delete")
+}
+
+/// The same edit the other way: the second class's write goes, and the
+/// module's own call through the global reaches its class's method again.
+pub fn python_module_global_loses_an_external_instance_write() -> Case {
+    python_instance_files(
+        Case::new(Change::BodyEdit, &[Language::Python]),
+        "class SceneService:\n    def delete(self, obj):\n        return obj\n",
+    )
+    .file(
+        "reset.py",
+        "import svc\nfrom other import Other\n\n\ndef reset():\n    svc._svc = Other()\n",
+    )
+    .write(
+        "reset.py",
+        "import svc\nfrom other import Other\n\n\ndef reset():\n    return Other\n",
+    )
+    .no_edge_before("function remove", "calls", "method SceneService::delete")
+    .edge_after("function remove", "calls", "method SceneService::delete")
+}
+
+/// Upstream #693: the function a module-level assignment calls is renamed in
+/// its module, and the variable's call goes with it.
+pub fn python_assignment_initializer_callee_renamed() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Python])
+        .file("factory.py", "def make_handler():\n    return 1\n")
+        .file(
+            "mod.py",
+            "from factory import make_handler\n\nhandler = make_handler()\n",
+        )
+        .write("factory.py", "def build_handler():\n    return 1\n")
+        .edge_before("variable handler", "calls", "function make_handler")
+        .no_edge_after("variable handler", "calls", "function build_handler")
+}
+
+/// The same edit the other way: the function comes to bear the name the
+/// assignment calls, and the variable's call links it.
+pub fn python_assignment_initializer_callee_appears() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Python])
+        .file("factory.py", "def build_handler():\n    return 1\n")
+        .file(
+            "mod.py",
+            "from factory import make_handler\n\nhandler = make_handler()\n",
+        )
+        .write("factory.py", "def make_handler():\n    return 1\n")
+        .edge_after("variable handler", "calls", "function make_handler")
+}
+
+/// More unresolved `….delete` calls than one tail retries in a sync, through
+/// receivers nothing types.
+static UNTYPED_DELETE_CALLS: LazyLock<String> = LazyLock::new(|| {
+    let mut text = String::from("def noise():\n");
+    for index in 0..501 {
+        text.push_str(&format!("    n{index}.delete({index})\n"));
+    }
+    text
+});
+
+/// Upstream #2608: the instance's class gains the method however many
+/// parked calls share its name's tail.
+pub fn python_module_global_method_added_past_tail_ceiling() -> Case {
+    python_instance_files(
+        Case::new(Change::BodyEdit, &[Language::Python]),
+        "class SceneService:\n    def purge(self):\n        return 1\n",
+    )
+    .file("noise.py", UNTYPED_DELETE_CALLS.as_str())
+    .write(
+        "scene.py",
+        "class SceneService:\n    def purge(self):\n        return 1\n\n    def delete(self, obj):\n        return obj\n",
+    )
+    .edge_after("function remove", "calls", "method SceneService::delete")
+}
+
 /// Upstream #2263: a CommonJS `require('./application')` imports that file once
 /// it appears, though the binding is only ever used as a value.
 pub fn javascript_require_imports_an_added_module() -> Case {

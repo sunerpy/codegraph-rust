@@ -12962,6 +12962,123 @@ NAME = "x"
         assert!(has_node(&nodes, NodeKind::Variable, "config"));
     }
 
+    /// The `name<-kind:owner` of every `calls` reference of `refs`, sorted
+    /// (upstream's `owners` in the #693 Python test).
+    fn call_owners(nodes: &[Node], refs: &[UnresolvedRef]) -> Vec<String> {
+        let mut owners: Vec<String> = refs
+            .iter()
+            .filter(|r| r.reference_kind == EdgeKind::Calls)
+            .map(|r| {
+                let owner = nodes.iter().find(|n| n.id == r.from_node_id).map_or_else(
+                    || "?".to_string(),
+                    |n| format!("{}:{}", n.kind.as_str(), n.name),
+                );
+                format!("{}<-{owner}", r.reference_name)
+            })
+            .collect();
+        owners.sort();
+        owners
+    }
+
+    /// Upstream `extraction.test.ts` "walks a module-level assignment
+    /// initializer scoped to the name (#693 for Python)" (`9181dd1e`): what
+    /// a module builds at import time, `APP = compute()`, a lambda's body, a
+    /// dict's values, is the assigned name's; a tuple target mints no node,
+    /// so its right-hand side is the file's; a class attribute's call stays
+    /// the class's.
+    #[test]
+    fn python_module_assignment_initializer_is_the_assigned_names() {
+        let src = r#"
+def target(): pass
+def compute(): return 1
+
+APP = compute()
+handler = lambda: target()
+MAPPING = {"a": compute()}
+first, second = compute(), target()
+
+class K:
+    ATTR = compute()
+"#;
+        let (nodes, refs) = run("app.py", src, Language::Python);
+        assert_eq!(
+            call_owners(&nodes, &refs),
+            [
+                "compute<-class:K",
+                "compute<-file:app.py",
+                "compute<-variable:APP",
+                "compute<-variable:MAPPING",
+                "target<-file:app.py",
+                "target<-variable:handler",
+            ]
+        );
+        assert!(!has_node(&nodes, NodeKind::Variable, "first"));
+        assert!(!has_node(&nodes, NodeKind::Variable, "second"));
+    }
+
+    /// An assignment in a function body stays that function's code, its
+    /// right-hand side included, and mints no node; at module level an
+    /// attribute or subscript target mints none either, so its right-hand
+    /// side is the file's, as a tuple target's is; an annotation with no
+    /// value walks nothing.
+    #[test]
+    fn python_assignment_targets_that_mint_no_node_leave_the_call_to_the_scope() {
+        let src = r#"
+def compute(): return 1
+
+def setup():
+    local = compute()
+    return local
+
+registry = {}
+registry["a"] = compute()
+setup.attr = compute()
+declared: int
+"#;
+        let (nodes, refs) = run("app.py", src, Language::Python);
+        assert_eq!(
+            call_owners(&nodes, &refs),
+            [
+                "compute<-file:app.py",
+                "compute<-file:app.py",
+                "compute<-function:setup"
+            ]
+        );
+        assert!(!has_node(&nodes, NodeKind::Variable, "local"));
+        assert!(has_node(&nodes, NodeKind::Variable, "registry"));
+    }
+
+    /// A function a module-level assignment's right-hand side passes as a
+    /// value is referenced once, by the assigned name (upstream #2743 for
+    /// Python, which walks the right-hand side under the name and leaves it
+    /// out of the declaration's scan): `urlpatterns = [path("", view)]`.
+    /// The declaration's own value, `alias = view`, is still read by the
+    /// declaration's scan, from the file, as before.
+    #[test]
+    fn python_module_assignment_function_value_is_referenced_once_by_the_name() {
+        let src = r#"
+def view(): pass
+def path(route, fn): pass
+
+urlpatterns = [path("", view)]
+alias = view
+"#;
+        let (nodes, refs) = run("urls.py", src, Language::Python);
+        let mut values: Vec<String> = refs
+            .iter()
+            .filter(|r| r.reference_kind == EdgeKind::References && r.reference_name == "view")
+            .map(|r| {
+                let owner = nodes.iter().find(|n| n.id == r.from_node_id).map_or_else(
+                    || "?".to_string(),
+                    |n| format!("{}:{}", n.kind.as_str(), n.name),
+                );
+                format!("{}:{}<-{owner}", r.line, r.col)
+            })
+            .collect();
+        values.sort();
+        assert_eq!(values, ["5:24<-variable:urlpatterns", "6:8<-file:urls.py"]);
+    }
+
     #[test]
     fn go_var_and_const_declarations() {
         let src = r#"

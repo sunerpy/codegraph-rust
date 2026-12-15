@@ -1,0 +1,421 @@
+//! Python module-level assignments and the calls made through module-level
+//! instances.
+//!
+//! What a module-level assignment's right-hand side calls, builds and passes
+//! is the assigned name's (upstream `extraction.test.ts` "walks a
+//! module-level assignment initializer scoped to the name (#693 for
+//! Python)", `9181dd1e`): `handler = make_handler()` calls `make_handler`
+//! from the variable `handler`, not from the file. A call through a
+//! module-level instance of the same file, `_svc.delete(obj)` after `_svc =
+//! SceneService()`, reaches the method its class has or inherits (upstream
+//! `python-module-global-receiver-call.test.ts`, `e4856506` #2608). Each
+//! upstream case is a project of its own here, as it is upstream: a class
+//! hierarchy is walked by name, so two cases' namesake classes in one tree
+//! would answer for each other.
+//!
+//! Where upstream falls back to name matching (the member is an attribute, a
+//! property, or one of two candidate classes lacks it), the port's receiver
+//! words decide instead (KNOWN_DIFFS "Receiver words", KEEP-RUST): those
+//! probes assert only that neither the class nor its getter is taken.
+
+use super::support::{Graph, Project};
+
+/// `<qualified name>@<file>` of every `calls` edge out of `node`, and
+/// `instantiates <qualified name>@<file>` of every `instantiates` one,
+/// sorted (upstream `calls`).
+fn outgoing(graph: &Graph, node: &str) -> Vec<String> {
+    let mut out: Vec<String> = graph
+        .edges
+        .iter()
+        .filter(|edge| {
+            edge.source == node && matches!(edge.kind.as_str(), "calls" | "instantiates")
+        })
+        .filter_map(|edge| {
+            let target = graph.node(&edge.target)?;
+            let prefix = if edge.kind == "calls" {
+                String::new()
+            } else {
+                format!("{} ", edge.kind)
+            };
+            Some(format!(
+                "{prefix}{}@{}",
+                target.qualified_name, target.file_path
+            ))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// The id of the one node of `kind` named `name`.
+#[track_caller]
+fn id_of(graph: &Graph, kind: &str, name: &str) -> String {
+    let found = graph.nodes_named(kind, name);
+    assert_eq!(found.len(), 1, "{kind} {name}\n{}", graph.report());
+    found[0].id.clone()
+}
+
+/// Index `files` and return what the function `from` calls and builds
+/// (upstream `calls`).
+#[track_caller]
+fn calls(files: &[(&str, &str)], from: &str) -> Vec<String> {
+    let mut project = Project::new();
+    for (path, source) in files {
+        project = project.file(path, source);
+    }
+    let project = project.index();
+    let graph = project.graph();
+    outgoing(graph, &id_of(graph, "function", from))
+}
+
+const BASE: &str = "class GenericCRUDService:\n    def delete(self, obj):\n        return obj\n";
+const OTHER: &str = "class Unrelated:\n    def delete(self, obj):\n        return None\n\n    def purge(self):\n        return None\n";
+
+fn svc(body: &str) -> String {
+    format!(
+        "from base import GenericCRUDService\n\n\nclass SceneService(GenericCRUDService):\n    def purge(self):\n        return 1\n\n\n_svc = SceneService()\n\n\n{body}\n"
+    )
+}
+
+// ----- the assigned name owns its initializer (#693) -----------------------
+
+/// The research probe `x09-module-assignment-call-owner`: a factory call a
+/// module makes at import time is the variable's.
+#[test]
+fn pr693_python_module_assignment_call_is_the_variables() {
+    let project = Project::new()
+        .file("factory.py", "def make_handler():\n    return 1\n")
+        .file(
+            "mod.py",
+            "from factory import make_handler\n\nhandler = make_handler()\n\n\ndef use():\n    return handler\n",
+        )
+        .index();
+    let graph = project.graph();
+    assert_eq!(
+        outgoing(graph, &id_of(graph, "variable", "handler")),
+        ["make_handler@factory.py"]
+    );
+    assert_eq!(outgoing(graph, "file:mod.py"), Vec::<String>::new());
+}
+
+/// The research probe `x09-variants`: a call, an annotated construction and
+/// a same-file call each belong to their variable; a bare call at module
+/// level stays the file's; and so does a call on the right of a target that
+/// mints no node (a tuple, an attribute, a subscript). A lambda's body is
+/// the variable's. A class attribute's call is the class's, and a function
+/// body's assignment is the function's.
+#[test]
+fn pr693_python_module_assignment_variants() {
+    let project = Project::new()
+        .file(
+            "factory.py",
+            "def make_handler():\n    return 1\n\n\nclass Registry:\n    pass\n",
+        )
+        .file(
+            "mod.py",
+            "from factory import make_handler, Registry\n\n\ndef local_make():\n    return 2\n\n\nhandler = make_handler()\nregistry: Registry = Registry()\nlocal = local_make()\nmake_handler()\nlazy = lambda: local_make()\nfirst, second = local_make(), make_handler()\nregistry.extra = local_make()\n\n\nclass Holder:\n    ATTR = local_make()\n\n\ndef use():\n    inner = local_make()\n    return inner\n",
+        )
+        .index();
+    let graph = project.graph();
+    assert_eq!(
+        outgoing(graph, &id_of(graph, "variable", "handler")),
+        ["make_handler@factory.py"]
+    );
+    assert_eq!(
+        outgoing(graph, &id_of(graph, "variable", "registry")),
+        ["instantiates Registry@factory.py"]
+    );
+    assert_eq!(
+        outgoing(graph, &id_of(graph, "variable", "local")),
+        ["local_make@mod.py"]
+    );
+    assert_eq!(
+        outgoing(graph, &id_of(graph, "variable", "lazy")),
+        ["local_make@mod.py"]
+    );
+    assert_eq!(
+        outgoing(graph, "file:mod.py"),
+        [
+            "local_make@mod.py",
+            "local_make@mod.py",
+            "make_handler@factory.py",
+            "make_handler@factory.py"
+        ]
+    );
+    assert!(graph.nodes_named("variable", "first").is_empty());
+    assert!(graph.nodes_named("variable", "inner").is_empty());
+    assert_eq!(
+        outgoing(graph, &id_of(graph, "class", "Holder")),
+        ["local_make@mod.py"]
+    );
+    assert_eq!(
+        outgoing(graph, &id_of(graph, "function", "use")),
+        ["local_make@mod.py"]
+    );
+}
+
+// ----- a call through a module-level instance (#2608) ----------------------
+
+/// Upstream "reaches an inherited method": the base's method, though another
+/// class has one of the name.
+#[test]
+fn pr2608_python_global_call_reaches_an_inherited_method() {
+    let svc = svc("def use(obj):\n    _svc.delete(obj)");
+    assert_eq!(
+        calls(
+            &[("base.py", BASE), ("other.py", OTHER), ("svc.py", &svc)],
+            "use"
+        ),
+        ["GenericCRUDService::delete@base.py"]
+    );
+}
+
+/// Upstream "reaches the class's own method".
+#[test]
+fn pr2608_python_global_call_reaches_the_classs_own_method() {
+    let svc = svc("def use():\n    _svc.purge()");
+    assert_eq!(
+        calls(
+            &[("base.py", BASE), ("other.py", OTHER), ("svc.py", &svc)],
+            "use"
+        ),
+        ["SceneService::purge@svc.py"]
+    );
+}
+
+/// Upstream "does not use the global where a local of the same name shadows
+/// it": a parameter named like the global.
+#[test]
+fn pr2608_python_global_call_is_shadowed_by_a_parameter() {
+    let svc = svc("def use(_svc):\n    _svc.purge()");
+    let out = calls(
+        &[("base.py", BASE), ("other.py", OTHER), ("svc.py", &svc)],
+        "use",
+    );
+    assert!(
+        !out.contains(&"SceneService::purge@svc.py".to_string()),
+        "{out:?}"
+    );
+}
+
+/// Upstream "falls back to name matching, never the class or its getter":
+/// where the global's class has the member as an instance attribute, a class
+/// attribute or a property, gets it from a base outside the project, or is
+/// one of two classes the global may hold, the global types nothing. Upstream
+/// then links the project's one other `handler` by name; the port's receiver
+/// words take none (KEEP-RUST). Either way neither the class nor its getter
+/// is the call's.
+#[test]
+fn pr2608_python_global_call_never_takes_the_class_or_its_getter() {
+    const OTHER_HANDLER: &str = "class Unrelated:\n    def handler(self):\n        return None\n";
+    for (label, code, own) in [
+        (
+            "an instance attribute",
+            "class SceneService:\n    def __init__(self, h):\n        self.handler = h\n\n\n_svc = SceneService(print)\n\n\ndef use():\n    _svc.handler()\n",
+            "SceneService",
+        ),
+        (
+            "a class attribute",
+            "class SceneService:\n    handler = None\n\n\n_svc = SceneService()\n\n\ndef use():\n    _svc.handler()\n",
+            "SceneService",
+        ),
+        (
+            "a property",
+            "class SceneService:\n    @property\n    def handler(self):\n        return len\n\n\n_svc = SceneService()\n\n\ndef use():\n    _svc.handler()\n",
+            "SceneService",
+        ),
+        (
+            "a base class from outside the project",
+            "from thirdparty import Session\n\n\nclass SceneService(Session):\n    pass\n\n\n_svc = SceneService()\n\n\ndef use():\n    _svc.handler()\n",
+            "SceneService",
+        ),
+        (
+            "one of two candidate classes lacking it",
+            "class A:\n    def handler(self):\n        return 1\n\n\nclass B:\n    pass\n\n\nif X:\n    _svc = A()\nelse:\n    _svc = B()\n\n\ndef use():\n    _svc.handler()\n",
+            "A",
+        ),
+    ] {
+        let out = calls(&[("other.py", OTHER_HANDLER), ("svc.py", code)], "use");
+        assert!(
+            out.iter()
+                .all(|target| !target.starts_with(&format!("{own}@"))
+                    && !target.starts_with(&format!("{own}::"))),
+            "{label}: {out:?}"
+        );
+    }
+}
+
+/// Upstream "lets a nested class shadow the global": a class the calling
+/// function declares under the global's name is what the call goes through.
+#[test]
+fn pr2608_python_global_call_is_shadowed_by_a_nested_class() {
+    let code = "class A:\n    def run(self):\n        return 1\n\n\n_svc = A()\n\n\ndef use():\n    class _svc:\n        def run(self):\n            return 2\n\n    _svc.run()\n";
+    assert_eq!(
+        calls(
+            &[
+                (
+                    "other.py",
+                    "class Z:\n    def run(self):\n        return 3\n"
+                ),
+                ("svc.py", code)
+            ],
+            "use"
+        ),
+        ["use::_svc::run@svc.py"]
+    );
+}
+
+/// Upstream "keeps the name-matched edge through" a multi-line base list, a
+/// subscripted base, and a member-like line in another method: the global's
+/// class gets `run` from its base, or has it itself though a keyword argument
+/// in another method's body spells `run=`.
+#[test]
+fn pr2608_python_global_call_reaches_a_method_through_a_multiline_base_list() {
+    let code = "class Base:\n    def run(self):\n        return 1\n\n\nclass A(\n    Base,\n):\n    pass\n\n\n_svc = A()\n\n\ndef use():\n    _svc.run()\n";
+    assert_eq!(calls(&[("svc.py", code)], "use"), ["Base::run@svc.py"]);
+}
+
+#[test]
+fn pr2608_python_global_call_reaches_a_method_through_a_subscripted_base() {
+    let code = "from typing import Generic, TypeVar\n\nT = TypeVar(\"T\")\n\n\nclass Base(Generic[T]):\n    def run(self):\n        return 1\n\n\nclass A(Base[int]):\n    pass\n\n\n_svc = A()\n\n\ndef use():\n    _svc.run()\n";
+    assert_eq!(calls(&[("svc.py", code)], "use"), ["Base::run@svc.py"]);
+}
+
+#[test]
+fn pr2608_python_global_call_reaches_a_method_past_a_member_like_line() {
+    let code = "class A:\n    def run(self):\n        return 1\n\n    def other(self):\n        return dict(\n            run=1,\n        )\n\n\n_svc = A()\n\n\ndef use():\n    _svc.run()\n";
+    assert_eq!(calls(&[("svc.py", code)], "use"), ["A::run@svc.py"]);
+}
+
+/// Upstream "keeps a recursive call through the global": a method calling
+/// itself through the module's instance of its class.
+#[test]
+fn pr2608_python_global_call_keeps_a_recursive_call() {
+    let project = Project::new()
+        .file(
+            "svc.py",
+            "class A:\n    def run(self, n):\n        if n:\n            _svc.run(n - 1)\n\n\n_svc = A()\n",
+        )
+        .file("other.py", "class Z:\n    def run(self, n):\n        return n\n")
+        .index();
+    let graph = project.graph();
+    let run = graph
+        .nodes
+        .iter()
+        .find(|node| node.kind == "method" && node.qualified_name == "A::run")
+        .expect("A::run");
+    assert_eq!(outgoing(graph, &run.id), ["A::run@svc.py"]);
+}
+
+/// Upstream "is not shadowed by a class nested in a helper function": a
+/// class declared in another function nested in the caller is that
+/// function's, not the caller's.
+#[test]
+fn pr2608_python_global_call_is_not_shadowed_by_a_helpers_nested_class() {
+    let code = "class A:\n    def run(self):\n        return 1\n\n\n_svc = A()\n\n\ndef use():\n    def helper():\n        class _svc:\n            def run(self):\n                return 2\n\n        return _svc\n\n    _svc.run()\n";
+    assert_eq!(
+        calls(
+            &[
+                (
+                    "other.py",
+                    "class Z:\n    def run(self):\n        return 3\n"
+                ),
+                ("svc.py", code)
+            ],
+            "use"
+        ),
+        ["A::run@svc.py"]
+    );
+}
+
+// ----- negatives -----------------------------------------------------------
+
+/// The research probe `b62-py-module-instance`, and the global's class
+/// imported from another module.
+#[test]
+fn pr2608_python_global_call_reaches_an_imported_classs_method() {
+    let project = Project::new()
+        .file(
+            "scene.py",
+            "class SceneService:\n    def delete(self, obj):\n        return obj\n",
+        )
+        .file(
+            "svc.py",
+            "from scene import SceneService\n\n_svc = SceneService()\n\n\ndef remove(obj):\n    _svc.delete(obj)\n",
+        )
+        .file(
+            "other.py",
+            "class Other:\n    def delete(self, obj):\n        return None\n",
+        )
+        .index();
+    let graph = project.graph();
+    assert_eq!(
+        outgoing(graph, &id_of(graph, "function", "remove")),
+        ["SceneService::delete@scene.py"]
+    );
+}
+
+/// A global bound to two classes that both have the method types nothing:
+/// neither class's method is the call's.
+#[test]
+fn pr2608_python_global_bound_to_two_classes_types_no_call() {
+    let code = "class A:\n    def run(self):\n        return 1\n\n\nclass B:\n    def run(self):\n        return 2\n\n\nif X:\n    _svc = A()\nelse:\n    _svc = B()\n\n\ndef use():\n    _svc.run()\n";
+    let out = calls(&[("svc.py", code)], "use");
+    assert!(
+        !out.contains(&"A::run@svc.py".to_string()) && !out.contains(&"B::run@svc.py".to_string()),
+        "{out:?}"
+    );
+}
+
+/// A global some binding gives a value other than a constructor call (a
+/// factory, `None` later rebound, an annotation over a factory) types no
+/// call through it.
+#[test]
+fn pr2608_python_global_that_is_not_only_constructed_types_no_call() {
+    for (label, binding) in [
+        ("a factory", "_svc = make()\n"),
+        (
+            "None, rebound in a function",
+            "_svc = None\n\n\ndef init():\n    global _svc\n    _svc = A()\n",
+        ),
+        ("an annotation over a factory", "_svc: A = make()\n"),
+    ] {
+        let code = format!(
+            "class A:\n    def run(self):\n        return 1\n\n\ndef make():\n    return A()\n\n\n{binding}\n\ndef use():\n    _svc.run()\n"
+        );
+        let out = calls(&[("svc.py", &code)], "use");
+        assert!(
+            !out.contains(&"A::run@svc.py".to_string()),
+            "{label}: {out:?}"
+        );
+    }
+}
+
+/// A local the caller assigns, a loop variable and a `with … as` target
+/// named like the global are the caller's own.
+#[test]
+fn pr2608_python_global_call_is_shadowed_by_a_local_binding() {
+    for (label, body) in [
+        (
+            "an assignment",
+            "def use():\n    _svc = make()\n    _svc.run()\n",
+        ),
+        (
+            "a loop",
+            "def use(items):\n    for _svc in items:\n        _svc.run()\n",
+        ),
+        (
+            "a with target",
+            "def use(ctx):\n    with ctx as _svc:\n        _svc.run()\n",
+        ),
+    ] {
+        let code = format!(
+            "class A:\n    def run(self):\n        return 1\n\n\ndef make():\n    return None\n\n\n_svc = A()\n\n\n{body}"
+        );
+        let out = calls(&[("svc.py", &code)], "use");
+        assert!(
+            !out.contains(&"A::run@svc.py".to_string()),
+            "{label}: {out:?}"
+        );
+    }
+}
