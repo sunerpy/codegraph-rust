@@ -236,6 +236,7 @@
 //! are written last, with the other rows; an index without the marker at
 //! [`VERSION`] re-resolves every Rust file once and rebuilds the rows.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
@@ -263,6 +264,34 @@ pub const VERSION: &str = "3";
 
 /// How deep the walk through globs' modules goes, as the resolver's does.
 const MAX_GLOB_DEPTH: usize = 8;
+
+/// How many row entries the lane's walks may read per entry of the rows
+/// they can read (every stored row, and a changed file's before and after
+/// its change), past [`LANE_READS_BASE`], each row they read counted
+/// whole. A sync whose walks would read more re-resolves every Rust file
+/// whole instead, as for a `#[path]` that moved: what a fresh index would
+/// give them, however its walks would have gone.
+const LANE_READS_PER_ENTRY: usize = 64;
+
+/// The row entries the lane's walks may read beside
+/// [`LANE_READS_PER_ENTRY`] per entry: room for a small project's walks.
+const LANE_READS_BASE: usize = 1 << 20;
+
+/// The entries of `row`, by its sets: what reading it costs the lane.
+fn row_size(row: &ModuleRow) -> usize {
+    1 + row.uses.len()
+        + row.renames.len()
+        + row.held.len()
+        + row.mods.len()
+        + row.nested_mods.len()
+        + row.path_mods.len()
+        + row.nested_path_mods.len()
+        + row.pub_mods.len()
+        + row.reaches.len()
+        + row.blocks.len()
+        + row.items.len()
+        + row.nested.len()
+}
 
 /// `source`'s module row, `None` when it records nothing: a file that is no
 /// Rust file, holds no module structure, or is not text.
@@ -713,6 +742,17 @@ struct Rows {
     exposed_memo: BTreeMap<(Target, String), bool>,
     held_uses: BTreeMap<Target, std::rc::Rc<Vec<HeldUse>>>,
     inner_viewers: BTreeMap<Target, std::rc::Rc<Vec<(Target, bool)>>>,
+    /// Whether every `use` written in a file's module of a name binds a
+    /// path [`Self::follows_path`] follows, by the file, the module's block
+    /// and the name, read once.
+    bound_heads: BTreeMap<(String, String, String), bool>,
+    /// [`Self::names_a_module`]'s answers, read once.
+    module_named: BTreeMap<String, bool>,
+    /// The row entries the walks have read, and how many they may read
+    /// ([`LANE_READS_PER_ENTRY`]): past it [`Self::of`] reads no row and the
+    /// sync re-resolves every Rust file whole.
+    read: Cell<usize>,
+    limit: usize,
 }
 
 /// An import written in a module or one inside it: the module it is written
@@ -722,7 +762,7 @@ type HeldUse = (Target, Vec<String>, Option<String>, bool);
 
 impl Rows {
     fn load(store: &Store, changes: &RustModuleChanges, project_root: &Path) -> Result<Self> {
-        let stored = store
+        let stored: BTreeMap<String, ModuleRow> = store
             .project_metadata_with_prefix(MODULE_ROW_KEY_PREFIX)?
             .into_iter()
             .filter_map(|(key, value)| {
@@ -732,7 +772,7 @@ impl Rows {
                 ))
             })
             .collect();
-        let changed = changes
+        let changed: BTreeMap<String, Vec<ModuleRow>> = changes
             .changes
             .iter()
             .map(|(path, change)| {
@@ -756,6 +796,14 @@ impl Rows {
             .collect::<Vec<_>>();
         let graph = RustCrateGraph::load(&project_root.to_string_lossy(), &files);
         let roots = Roots::of(&graph, &files);
+        let entries = stored.values().map(row_size).sum::<usize>()
+            + changed.values().flatten().map(row_size).sum::<usize>()
+            + files.len();
+        let limit = entries
+            .saturating_mul(LANE_READS_PER_ENTRY)
+            .saturating_add(LANE_READS_BASE);
+        #[cfg(test)]
+        let limit = tests::LANE_READ_LIMIT.with(Cell::get).unwrap_or(limit);
         Ok(Self {
             stored,
             changed,
@@ -772,7 +820,18 @@ impl Rows {
             exposed_memo: BTreeMap::new(),
             held_uses: BTreeMap::new(),
             inner_viewers: BTreeMap::new(),
+            bound_heads: BTreeMap::new(),
+            module_named: BTreeMap::new(),
+            read: Cell::new(0),
+            limit,
         })
+    }
+
+    /// Whether the walks have read more row entries than they may
+    /// ([`LANE_READS_PER_ENTRY`]): what they found since is not all there
+    /// is.
+    fn past_limit(&self) -> bool {
+        self.read.get() > self.limit
     }
 
     /// Whether the lane can tell which modules a `use` path `segs` written
@@ -787,22 +846,30 @@ impl Rows {
             return false;
         };
         if !matches!(head.as_str(), "crate" | "self" | "super") {
-            let mut bound = Vec::new();
-            for row in self.of(path) {
-                for (_, at, segs, local) in row.use_entries() {
-                    if at == block && local == Some(head.as_str()) {
-                        bound.push(
-                            segs.iter()
-                                .map(|seg| (*seg).to_string())
-                                .collect::<Vec<_>>(),
-                        );
+            let key = (path.to_string(), block.to_string(), head.clone());
+            let followed = match self.bound_heads.get(&key) {
+                Some(followed) => *followed,
+                None => {
+                    let mut bound = BTreeSet::new();
+                    for row in self.of(path) {
+                        for (_, at, segs, local) in row.use_entries() {
+                            if at == block && local == Some(head.as_str()) {
+                                bound.insert(
+                                    segs.iter()
+                                        .map(|seg| (*seg).to_string())
+                                        .collect::<Vec<_>>(),
+                                );
+                            }
+                        }
                     }
+                    let followed = bound
+                        .iter()
+                        .all(|segs| self.follows_path(segs, project_root));
+                    self.bound_heads.insert(key, followed);
+                    followed
                 }
-            }
-            if bound
-                .iter()
-                .any(|segs| !self.follows_path(segs, project_root))
-            {
+            };
+            if !followed {
                 return false;
             }
         }
@@ -858,13 +925,18 @@ impl Rows {
     /// [`named_module`]), an inline module of any file, a crate's library,
     /// or one a `use` renames to it.
     fn names_a_module(&mut self, name: &str, project_root: &Path) -> bool {
-        self.module_names(name).len() > 1
+        if let Some(named) = self.module_named.get(name) {
+            return *named;
+        }
+        let named = self.module_names(name).len() > 1
             || self
                 .files
                 .iter()
                 .any(|file| named_module(file) == Some(name))
             || !self.inline_named(name).is_empty()
-            || !self.graph(project_root).lib_roots_named(name).is_empty()
+            || !self.graph(project_root).lib_roots_named(name).is_empty();
+        self.module_named.insert(name.to_string(), named);
+        named
     }
 
     /// The names a glob over `segs` written in `path` (at `block`) moves
@@ -921,7 +993,10 @@ impl Rows {
                 readable = false;
                 continue;
             }
+            // The module's imports in order, each once: a repeat finds nothing
+            // the first did not.
             let mut next: Vec<(Vec<String>, Option<String>, bool)> = Vec::new();
+            let mut listed = HashSet::new();
             for row in rows {
                 for inline in &row.blocks {
                     let (outer, name) = inline.rsplit_once('/').unwrap_or(("", inline));
@@ -938,7 +1013,8 @@ impl Rows {
                 }
                 brought.extend(row.mods.iter().cloned());
                 for (is_pub, at, segs, local) in row.use_entries() {
-                    if at == target.block {
+                    if at == target.block && listed.insert((segs.clone(), local, is_pub || inside))
+                    {
                         next.push((
                             segs.iter().map(|seg| (*seg).to_string()).collect(),
                             local.map(str::to_string),
@@ -1568,10 +1644,13 @@ impl Rows {
             Some(rows) => rows.iter().collect(),
             None => self.stored.get(path).into_iter().collect(),
         };
+        let size = rows.iter().map(|row| row_size(row)).sum::<usize>();
         #[cfg(test)]
-        tests::LANE_READS.with(|reads| {
-            reads.set(reads.get() + rows.iter().map(|row| tests::row_size(row)).sum::<usize>());
-        });
+        tests::LANE_READS.with(|reads| reads.set(reads.get() + size));
+        self.read.set(self.read.get().saturating_add(size));
+        if self.past_limit() {
+            return Vec::new();
+        }
         rows
     }
 
@@ -2281,6 +2360,7 @@ fn seeds(
     // A module-level `use` that came or went: the name it binds, the item
     // its path ends in and, for one that binds a module, what that module
     // passes on; a glob, what it brings in.
+    let mut seeded = HashSet::new();
     for entry in old.uses.symmetric_difference(&new.uses) {
         let mut parts = entry.splitn(4, '|');
         let (Some(is_pub), Some(block), Some(segs), Some(local)) =
@@ -2288,10 +2368,14 @@ fn seeds(
         else {
             continue;
         };
-        let segs: Vec<String> = segs.split("::").map(str::to_string).collect();
         // The second and later of one name in one module (`x#2`, `*#2`)
-        // bind that name, as the first does.
+        // bind that name, as the first does: one walk reads what all of
+        // those of one path and reach move.
         let local = unnumbered(local);
+        if !seeded.insert((is_pub, block, segs, local)) {
+            continue;
+        }
+        let segs: Vec<String> = segs.split("::").map(str::to_string).collect();
         if local == "*" {
             rows.glob_names(path, block, &segs, project_root, names);
             // A path's head, here and in every module inside this one under
@@ -2713,6 +2797,38 @@ fn own_seeds(old: &ModuleRow, new: &ModuleRow, names: &mut BTreeSet<String>) {
     }
 }
 
+/// What the lane calls for when it can't tell what a change moves: every
+/// unchanged Rust file re-resolves whole, as after a manifest edit, and
+/// the changed files' rows are written.
+fn every_rust_file_whole(
+    store: &Store,
+    changes: &RustModuleChanges,
+    unchanged: impl Fn(&str) -> bool,
+) -> Result<RustModuleRefresh> {
+    let mut refresh = RustModuleRefresh::default();
+    for (path, change) in &changes.changes {
+        refresh.rows.insert(path.clone(), change.new_row.clone());
+    }
+    for file in store.all_files()? {
+        if file.language == Language::Rust && unchanged(&file.path) {
+            refresh.files.insert(file.path);
+        }
+    }
+    Ok(refresh)
+}
+
+/// [`every_rust_file_whole`], for walks that read past their limit
+/// ([`LANE_READS_PER_ENTRY`]).
+fn past_the_read_limit(
+    store: &Store,
+    changes: &RustModuleChanges,
+    unchanged: impl Fn(&str) -> bool,
+) -> Result<RustModuleRefresh> {
+    #[cfg(test)]
+    tests::WENT_WHOLE.with(|whole| whole.set(true));
+    every_rust_file_whole(store, changes, unchanged)
+}
+
 /// Read what the Rust module lane calls for, after every changed file is
 /// re-extracted (the store holds the new nodes; the rows are still the old
 /// ones). `touched` holds the names this sync touched so far. With
@@ -2774,15 +2890,7 @@ pub(crate) fn rust_module_refresh(
         );
         old.path_mods != new.path_mods || old.nested_path_mods != new.nested_path_mods
     }) {
-        for (path, change) in &changes.changes {
-            refresh.rows.insert(path.clone(), change.new_row.clone());
-        }
-        for file in store.all_files()? {
-            if file.language == Language::Rust && unchanged(&file.path) {
-                refresh.files.insert(file.path);
-            }
-        }
-        return Ok(refresh);
+        return every_rust_file_whole(store, changes, unchanged);
     }
     // The other rows are read only when a change takes them to tell what it
     // moves, or a moved name may have a rename waiting on it: a `mod` line
@@ -2871,6 +2979,10 @@ pub(crate) fn rust_module_refresh(
         }
         own_seeds(old, new, &mut names);
     }
+    // Walks that read past their limit found only some of what moved.
+    if rows.as_ref().is_some_and(Rows::past_limit) {
+        return past_the_read_limit(store, changes, unchanged);
+    }
     if let Some(rows) = rows.as_ref() {
         for dir in &whole {
             for below in rows.below(dir) {
@@ -2936,6 +3048,9 @@ pub(crate) fn rust_module_refresh(
                 }
             }
         }
+    }
+    if rows.as_ref().is_some_and(Rows::past_limit) {
+        return past_the_read_limit(store, changes, unchanged);
     }
     // What a private glob brings in that a path finds only where it reads
     // the glob's module: the references to those names in the files that
@@ -3018,6 +3133,9 @@ pub(crate) fn rust_module_refresh(
             }
         }
         names.extend(renamed);
+        if rows.past_limit() {
+            return past_the_read_limit(store, changes, unchanged);
+        }
         // A reference that reaches an item of its own file through another
         // module (`crate::helper()` in the file that holds `helper`, through
         // the root's glob) moves with the names this lane touches, though
@@ -3046,6 +3164,9 @@ pub(crate) fn rust_module_refresh(
             .collect();
         wanted.extend(touched.iter().map(String::as_str));
         let module_files = rows.module_file_nodes(wanted, project_root);
+        if rows.past_limit() {
+            return past_the_read_limit(store, changes, unchanged);
+        }
         if !module_files.is_empty() {
             for affected in store.reference_sites_of_edges_to_targets(&module_files)? {
                 if unchanged(&affected.file_path)
@@ -3085,22 +3206,12 @@ pub(crate) mod tests {
         /// row they read counted whole.
         pub(crate) static LANE_READS: std::cell::Cell<usize> =
             const { std::cell::Cell::new(0) };
-    }
-
-    /// The entries of `row`, by its sets.
-    pub(crate) fn row_size(row: &ModuleRow) -> usize {
-        1 + row.uses.len()
-            + row.renames.len()
-            + row.held.len()
-            + row.mods.len()
-            + row.nested_mods.len()
-            + row.path_mods.len()
-            + row.nested_path_mods.len()
-            + row.pub_mods.len()
-            + row.reaches.len()
-            + row.blocks.len()
-            + row.items.len()
-            + row.nested.len()
+        /// A limit on the row entries the walks may read in place of
+        /// [`LANE_READS_PER_ENTRY`]'s.
+        pub(crate) static LANE_READ_LIMIT: Cell<Option<usize>> = const { Cell::new(None) };
+        /// Whether a lane on this thread sent every Rust file whole for
+        /// walks past their limit.
+        pub(crate) static WENT_WHOLE: Cell<bool> = const { Cell::new(false) };
     }
 
     /// The row entries the lane reads in a sync of `src/user.rs` from a
@@ -3135,6 +3246,97 @@ pub(crate) mod tests {
         LANE_READS.with(|reads| reads.set(0));
         sync_changed_paths(dir.path(), &db, ["src/user.rs"]).unwrap();
         LANE_READS.with(std::cell::Cell::get)
+    }
+
+    /// The edges and unresolved references of the index at `db`, sorted.
+    fn index_state(db: &Path) -> Vec<String> {
+        let store = Store::open(db).unwrap();
+        let mut out = Vec::new();
+        for query in [
+            "SELECT 'edge ' || source || ' > ' || target || ' ' || kind || ' ' || \
+             IFNULL(line, '') || ':' || IFNULL(col, '') FROM edges",
+            "SELECT 'ref ' || IFNULL(from_node_id, '') || ' ' || reference_name || ' ' || \
+             IFNULL(line, '') || ':' || IFNULL(col, '') FROM unresolved_refs",
+        ] {
+            let mut stmt = store.connection().prepare(query).unwrap();
+            out.extend(
+                stmt.query_map([], |row| row.get::<_, String>(0))
+                    .unwrap()
+                    .map(Result::unwrap),
+            );
+        }
+        out.sort();
+        out
+    }
+
+    /// A crate whose `src/user.rs` is `user` and whose `src/run.rs` calls
+    /// `make` through `crate::user::a`, synced whole into a fresh index.
+    fn glob_crate(name: &str, user: &str) -> (TestDir, std::path::PathBuf) {
+        let dir = TestDir::new(name);
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        for (path, text) in [
+            (
+                "Cargo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub mod types;\npub mod user;\npub mod run;\n",
+            ),
+            ("src/types.rs", "pub fn make() {}\n"),
+            ("src/user.rs", user),
+            (
+                "src/run.rs",
+                "pub fn go() {\n    crate::user::a::make();\n}\n",
+            ),
+        ] {
+            fs::write(dir.path().join(path), text).unwrap();
+        }
+        let db = default_db_path(dir.path()).unwrap();
+        sync_changed_paths(
+            dir.path(),
+            &db,
+            [
+                "Cargo.toml",
+                "src/lib.rs",
+                "src/types.rs",
+                "src/user.rs",
+                "src/run.rs",
+            ],
+        )
+        .unwrap();
+        (dir, db)
+    }
+
+    /// A sync whose walks read past their limit re-resolves every Rust file
+    /// whole: a glob that comes in `crate::user::a` links `src/run.rs`'s
+    /// call through it, as a fresh index does, with the walks cut at once
+    /// and with the limit of the lane.
+    #[test]
+    fn a_sync_whose_walks_read_past_their_limit_resolves_every_rust_file_whole() {
+        const GLOB: &str = "pub mod a {\n    pub use crate::types::*;\n}\n";
+        let (_fresh_dir, fresh) = glob_crate("watch-rust-lane-limit-fresh", GLOB);
+        for limit in [Some(0), None] {
+            let (dir, db) = glob_crate("watch-rust-lane-limit", "pub mod a {}\n");
+            fs::write(dir.path().join("src/user.rs"), GLOB).unwrap();
+            LANE_READ_LIMIT.with(|cell| cell.set(limit));
+            WENT_WHOLE.with(|whole| whole.set(false));
+            sync_changed_paths(dir.path(), &db, ["src/user.rs"]).unwrap();
+            LANE_READ_LIMIT.with(|cell| cell.set(None));
+            assert_eq!(
+                WENT_WHOLE.with(Cell::get),
+                limit.is_some(),
+                "limit {limit:?}"
+            );
+            assert_eq!(index_state(&db), index_state(&fresh), "limit {limit:?}");
+        }
+        assert!(
+            index_state(&fresh)
+                .iter()
+                .any(|row| row.starts_with("edge function:") && row.contains(" calls ")),
+            "{:?}",
+            index_state(&fresh)
+        );
     }
 
     /// A sync into a module of 200 globs of itself (`pub mod a {use a::{*,
