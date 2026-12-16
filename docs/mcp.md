@@ -1335,8 +1335,11 @@ them by passing an explicit `projectPath`; for single-project setups, pinning
 With no default, a tool call that omits `projectPath` returns normal
 success-shaped text explaining the remedies. If the child scan found several
 indexes, that text and stderr list the sorted candidates. A caller-supplied
-absolute `projectPath` is authoritative and bypasses the ambiguity; an explicit
-path that does not resolve remains an `isError` tool result. The cheap upward
+absolute `projectPath` is authoritative and bypasses the ambiguity: any path
+inside an indexed project, a file included, is answered by that project
+([How an explicit `projectPath` resolves](#how-an-explicit-projectpath-resolves)),
+and an explicit path that resolves to no index remains an `isError` tool
+result. The cheap upward
 probe runs again on relevant requests, while the downward scan is throttled to
 once per five seconds so a project initialized after server startup can be
 adopted without walking the workspace on every call.
@@ -1405,6 +1408,89 @@ To disable the daemon entirely and run the MCP server in the foreground, set
 clients should leave daemon mode enabled and proxy to the shared process. For the
 full set of env-var knobs — timeouts, sweep intervals, watch settings — see
 [`docs/cli.md`](cli.md).
+
+### How an explicit `projectPath` resolves
+
+The server builds a call's candidates in one order: the path itself when it is
+absolute; otherwise the path joined to the server's working directory, then the
+path as given; then the default project when the path's last component is the
+default project's folder name. A candidate that names a regular file stands for
+the folder holding it, so a file gets the answer its folder gets. The first
+candidate that is an index root answers, as it always has. When none is, the
+nearest indexed folder above each candidate, taken in the same order, answers;
+a path that does not exist yet resolves the same way. The walk goes up the path
+as written, never from where a link leads, and it creates and writes nothing:
+[automatic initialization](#automatic-initialization-opt-in) still runs only
+for a `projectPath` that names the launch folder itself.
+
+Every candidate is checked against the [sensitive folders](#sensitive-folders)
+before anything else asks the file system about it, so on Windows a network
+path is refused untouched. A file's folder is checked again before it is
+probed, so `/etc/hosts` is refused as `/etc` is, and the folder the walk lands
+on is checked like a candidate. A refused path is never probed.
+
+The walk crosses git repository boundaries. When the folder the `projectPath`
+names is inside a git repository of its own below the index root that answers
+(an embedded clone, a submodule, a checkout of another repository) and that
+index holds none of the repository's files, typically because a `.gitignore`
+of the parent leaves it out, the call is an `isError` result that says the
+folder is inside its own git repository and that the nearest index holds none
+of its files, never an answer from the parent's code (upstream #2110). When the
+index does hold files of that repository, as for a submodule or embedded clone
+the parent indexes, the index answers. A linked worktree of the index root's
+own repository is not such a repository: the index answers it, with
+[the notice below](#an-index-from-another-git-worktree). This check applies to
+an explicit `projectPath` only; the default project and the CLI's read commands
+walk up as they did before it.
+
+Which repository a folder is in is read from fixed names, without running git:
+each folder from the named one up to, not including, the index root is asked,
+innermost first, about its `.git` entry with `lstat`. A `.git` directory, a link
+or anything else that is not a regular file is a repository of its own. A
+regular `.git` file of at most 4 KiB is read without following a link, and its
+`gitdir:` line is compared as a path, never opened: it names a linked worktree
+of the index root's repository when it is `<that repository's git
+directory>/worktrees/<name>`, and another repository otherwise. Both ends are
+compared by their real paths; on Windows a drive however it is written, both
+separators, and on Windows and macOS any case name one folder. Whether the
+index holds the repository's files is one probe of its file table per call, so
+an index that comes to hold them answers without a restart.
+
+### An index from another git worktree
+
+A linked worktree nested in the main checkout (some tools put worktrees under
+ignored folders such as `.claude/worktrees/<name>/`) has no index of its own,
+so a call about it walks up to the main checkout's index and is answered from
+that tree's code, often another branch. When the folder a call is about is in a
+linked worktree of the index root's repository and the index holds none of the
+worktree's files, the answer says so (upstream #155, #3067):
+
+- every read tool's successful answer starts with one line, followed by a blank
+  line:
+  `⚠ CodeGraph results below come from a different git worktree (<index root>), not where you're working (<worktree>) — they may reflect another branch, and symbols changed only here are missing. The user can run "codegraph init" in this worktree for a worktree-local index.`
+- `codegraph_status` shows the warning, quoted, after its heading:
+  `This CodeGraph index belongs to a different git working tree.`, the two
+  folders, and the same sentence about the user's option.
+
+Indexing stays the user's decision, so the agent is told the user can build a
+worktree-local index, never to build one. For a call with `projectPath` the
+folder is the one it names; for a call without one it is the folder the stdio
+session started in (its `--path`, or its working directory). A session a proxy
+attaches to the project's daemon tells the daemon that folder in its client
+hello ([`architecture.md`](architecture.md#daemon-and-watch-lifecycle)); a
+proxy that predates this, or a start folder too long for the hello, gives the
+session no notice. A streamable-HTTP server has no start folder, so only its
+calls with `projectPath` can carry the notice. The CLI's `explore` and `node`
+and the prompt hook's explore carry the same line, and `codegraph status`
+prints the warning for the user ([`cli.md`](cli.md#codegraph-status--an-index-from-another-git-worktree)).
+
+Nothing is said in the main checkout or a folder of it, in a submodule or an
+embedded clone, for a worktree whose files the index holds (a worktree the main
+checkout does not ignore is indexed with it), or once the worktree has an index
+of its own, which then answers. The folders are classified as in
+[How an explicit `projectPath` resolves](#how-an-explicit-projectpath-resolves),
+without git; a session remembers the classification for each pair of folder
+and index root, so a worktree that gains an index is classified again.
 
 ### Sensitive folders
 
