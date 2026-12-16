@@ -209,6 +209,29 @@ fn pr2608_python_class_body_comprehension_and_lambda_read_their_own_names() {
     );
 }
 
+/// An assignment expression in a comprehension (`if (svc := B())`) binds
+/// the name in the statement as its target does: the module's instance of
+/// the name above does not type the call, at module level or in a class
+/// body.
+#[test]
+fn pr693_python_comprehension_walrus_reads_its_own_name() {
+    let project = Project::new()
+        .file(
+            "svc.py",
+            "class A:\n    def run(self):\n        return 1\n\n\nclass B:\n    def run(self):\n        return 2\n\n\nsvc = A()\nR = [svc.run() for _ in [0] if (svc := B())]\n\n\nclass K:\n    R = [svc.run() for _ in [0] if (svc := B())]\n",
+        )
+        .file("other.py", "class Z:\n    def run(self):\n        return 3\n")
+        .index();
+    let graph = project.graph();
+    for (kind, name) in [("variable", "R"), ("class", "K")] {
+        let out = outgoing(graph, &id_of(graph, kind, name));
+        assert!(
+            !out.contains(&"A::run@svc.py".to_string()),
+            "{name}: {out:?}"
+        );
+    }
+}
+
 // ----- a call through a module-level instance (#2608) ----------------------
 
 /// Upstream "reaches an inherited method": the base's method, though another
