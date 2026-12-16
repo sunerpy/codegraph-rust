@@ -2954,6 +2954,10 @@ fn sync_paths_with_store(
             &cross_file,
         )?;
         scope_sites.extend(cross_file_applied.inserted_sites);
+        // The C# references parked on a member that came, went or changed
+        // are retried where they wait, each alone: they are parked, so
+        // nothing of their sites is replaced first.
+        scope_sites.extend(csharp.sites.iter().cloned());
         let mut scope_files = reindexed.clone();
         scope_files.extend(fallback_files);
         #[cfg(test)]

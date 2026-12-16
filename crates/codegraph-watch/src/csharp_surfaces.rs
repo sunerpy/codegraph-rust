@@ -23,8 +23,9 @@
 //! - a method that came, went or changed its return type: a call waiting
 //!   for a method of its name (through `this.`, `base.`, a typed receiver,
 //!   a method group or a call's result) is retried by that name however
-//!   many waiting calls share it, its unchanged file re-resolved whole (the
-//!   name lane retries a qualified name's tail only up to a ceiling).
+//!   many waiting calls share it, each at its site, its unchanged file
+//!   left as it is (the name lane retries a qualified name's tail only up
+//!   to a ceiling).
 //!
 //! The rows are written last, with the other rows. An index without the
 //! marker at [`VERSION`] re-resolves every C# file once and rebuilds the
@@ -43,6 +44,7 @@ use codegraph_resolve::csharp_types::{
     is_csharp_type_kind, surface_row_key,
 };
 use codegraph_store::Store;
+use codegraph_store::queries::ReferenceSite;
 
 /// Metadata key present when no sync left a C# dependent unrefreshed.
 pub const VERSION_KEY: &str = "csharp_surface_version";
@@ -189,6 +191,9 @@ impl CsharpChanges {
 pub(crate) struct CsharpRefresh {
     /// Unchanged files to re-resolve whole.
     pub(crate) files: BTreeSet<String>,
+    /// Sites of unchanged files whose parked references to retry, each
+    /// alone.
+    pub(crate) sites: BTreeSet<ReferenceSite>,
     /// Names to touch for the name lane.
     pub(crate) names: BTreeSet<String>,
     /// Rows to write once the sync's resolution is persisted (`None`
@@ -369,14 +374,19 @@ pub(crate) fn csharp_refresh(
     }
     // A C# call waiting for a method by its name (`this.Ping`,
     // `_maybe.Send`, `worker.Run`, `Make().Send`) is retried by the name
-    // lane only up to a per-tail ceiling: the unchanged files holding such
-    // calls to a method that came, went or changed what it returns
-    // re-resolve whole instead, however many there are.
+    // lane only up to a per-tail ceiling: the ones parked in unchanged files
+    // on a method that came, went or changed what it returns are retried at
+    // their sites instead, however many there are, and nothing else of
+    // their files.
     let methods: Vec<String> = method_seeds(changes).into_iter().collect();
     if !methods.is_empty() {
         for reference in store.unresolved_refs_by_name_tails(&methods, usize::MAX)? {
             if reference.language == Language::CSharp && unchanged(&reference.file_path) {
-                refresh.files.insert(reference.file_path);
+                refresh.sites.insert(ReferenceSite {
+                    from_node_id: reference.from_node_id,
+                    line: reference.line,
+                    col: reference.col,
+                });
             }
         }
     }
