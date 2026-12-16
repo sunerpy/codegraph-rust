@@ -200,6 +200,9 @@ pub struct CsharpTables {
     /// The events a file's types declare, each type by its node id, by
     /// file ([`csharp_type_declares_event`]).
     events: Mutex<HashMap<String, FileEvents>>,
+    /// What each member's declaration says before its name, by node id
+    /// ([`csharp_member_head`]).
+    member_heads: Mutex<HashMap<String, CsharpMemberHead>>,
 }
 
 /// The events one file's C# types declare: each as its type's node id and
@@ -1174,6 +1177,120 @@ pub fn csharp_declared_events(text: &str) -> Vec<(i64, String)> {
     out
 }
 
+/// What a C# member's declaration writes before its name.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CsharpMemberHead {
+    /// It is declared `override`: C# member lookup leaves it out (§12.5).
+    pub overrides: bool,
+    /// It implements an interface member explicitly (`void IFoo.Run()`,
+    /// `int IA.Level`): no member of its type by its name.
+    pub explicit: bool,
+}
+
+/// What `n`'s declaration writes before its name, read from `facts` at its
+/// start: its attributes skipped, at most eight lines, up to the first
+/// occurrence of its name followed by `(`, `<`, `{`, `=` or `;`. Nothing
+/// when no such occurrence is found.
+pub fn csharp_member_head_in(
+    facts: &crate::source_facts::SourceFacts,
+    n: &Node,
+) -> CsharpMemberHead {
+    let Some(first) = usize::try_from(n.start_line)
+        .ok()
+        .and_then(|line| line.checked_sub(1))
+    else {
+        return CsharpMemberHead::default();
+    };
+    let mut text = String::new();
+    for index in first..first + 8 {
+        let Some(line) = facts.raw_line(index) else {
+            break;
+        };
+        let line = line.trim_end_matches('\r');
+        let line = if index == first {
+            usize::try_from(n.start_column)
+                .ok()
+                .and_then(|col| line.get(col..))
+                .unwrap_or(line)
+        } else {
+            line
+        };
+        text.push_str(line);
+        text.push('\n');
+    }
+    let mut rest = text.as_str();
+    loop {
+        rest = rest.trim_start();
+        let Some(inner) = rest.strip_prefix('[') else {
+            break;
+        };
+        let mut depth = 1usize;
+        let mut end = None;
+        for (at, ch) in inner.char_indices() {
+            match ch {
+                '[' => depth += 1,
+                ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(at + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(end) = end else {
+            return CsharpMemberHead::default();
+        };
+        rest = &inner[end..];
+    }
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '@';
+    let mut from = 0;
+    while let Some(found) = rest[from..].find(n.name.as_str()) {
+        let at = from + found;
+        let end = at + n.name.len();
+        from = at + n.name.chars().next().map_or(1, char::len_utf8);
+        if rest[..at].chars().next_back().is_some_and(word)
+            || rest[end..].chars().next().is_some_and(word)
+        {
+            continue;
+        }
+        if !rest[end..]
+            .trim_start()
+            .starts_with(['(', '<', '{', '=', ';'])
+        {
+            continue;
+        }
+        let head = &rest[..at];
+        return CsharpMemberHead {
+            overrides: head.split(|c: char| !word(c)).any(|w| w == "override"),
+            explicit: head.trim_end().ends_with('.'),
+        };
+    }
+    CsharpMemberHead::default()
+}
+
+/// [`csharp_member_head_in`] of `n` in its file, read once per pass.
+pub(crate) fn csharp_member_head(n: &Node, context: &dyn ResolutionContext) -> CsharpMemberHead {
+    let tables = context.csharp_tables();
+    if let Some(hit) = tables
+        .member_heads
+        .lock()
+        .ok()
+        .and_then(|memo| memo.get(&n.id).copied())
+    {
+        return hit;
+    }
+    let head = context
+        .source_facts(&n.file_path)
+        .map(|facts| csharp_member_head_in(&facts, n))
+        .unwrap_or_default();
+    if let Ok(mut memo) = tables.member_heads.lock() {
+        memo.insert(n.id.clone(), head);
+    }
+    head
+}
+
 /// The innermost C# type of `nodes` whose lines hold `line`.
 fn innermost_type_at(nodes: &[Arc<Node>], line: i64) -> Option<&Arc<Node>> {
     nodes
@@ -1402,14 +1519,17 @@ pub struct CsharpHead {
     pub supers: Vec<String>,
 }
 
-/// A C# method as another file's call reads it: its name and the type it
-/// is declared to return (upstream #3388), `None` for `void`, a keyword or
-/// an array type.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+/// A C# method as another file's call reads it: its name, the type it is
+/// declared to return (upstream #3388), `None` for `void`, a keyword or an
+/// array type, and whether it is declared `override`, which C# member
+/// lookup leaves out (§12.5).
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct CsharpMethod {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub returns: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overrides: bool,
 }
 
 /// What other files' C# resolution reads of one C# file, by the readers
@@ -1476,6 +1596,7 @@ impl CsharpSurface {
                     .return_type
                     .clone()
                     .filter(|returns| !returns.is_empty()),
+                overrides: csharp_member_head_in(&facts, node).overrides,
             })
             .collect();
         methods.sort();
@@ -1584,6 +1705,48 @@ mod tests {
             ]
         );
         assert!(csharp_declared_events("class B { }\n").is_empty());
+    }
+
+    #[test]
+    fn a_member_head_says_override_and_explicit_implementation() {
+        let text = "class A : B, IA\n{\n    [Obsolete(\"x\")] [Pure]\n    public override List<M> M(int i) => null;\n    protected override\n        void Run<T>() { }\n    int IA.Level => 1;\n    void IFoo<int>.Value() { }\n    public virtual string Name { get; }\n    override public int @override() => 0;\n    public int Count;\n    [A(\"]\")]\n    public override string ToString() => \"\";\n}\n";
+        let facts = crate::source_facts::SourceFacts::new(Arc::from(text));
+        let member = |name: &str, line: i64, col: i64| Node {
+            id: format!("method:{name}"),
+            kind: NodeKind::Method,
+            name: name.to_string(),
+            qualified_name: format!("A::{name}"),
+            file_path: "A.cs".to_string(),
+            language: Language::CSharp,
+            start_line: line,
+            end_line: line,
+            start_column: col,
+            end_column: 0,
+            docstring: None,
+            signature: None,
+            visibility: None,
+            is_exported: false,
+            is_async: false,
+            is_static: false,
+            is_abstract: false,
+            decorators: Vec::new(),
+            type_parameters: Vec::new(),
+            return_type: None,
+            updated_at: 0,
+        };
+        let head = |name: &str, line: i64, col: i64| {
+            let head = csharp_member_head_in(&facts, &member(name, line, col));
+            (head.overrides, head.explicit)
+        };
+        assert_eq!(head("M", 3, 4), (true, false));
+        assert_eq!(head("Run", 5, 4), (true, false));
+        assert_eq!(head("Level", 7, 4), (false, true));
+        assert_eq!(head("Value", 8, 4), (false, true));
+        assert_eq!(head("Name", 9, 4), (false, false));
+        assert_eq!(head("@override", 10, 4), (true, false));
+        assert_eq!(head("Count", 11, 4), (false, false));
+        assert_eq!(head("ToString", 12, 4), (true, false));
+        assert_eq!(head("Missing", 9, 4), (false, false));
     }
 
     #[test]

@@ -6,11 +6,12 @@
 //! `this.Helper()` arrives as `this.Helper`. Its receiver is the object
 //! whose method is running, and C# looks the member up from a type outward,
 //! taking the nearest type declaring it: after `this.` from the innermost
-//! type around the call, after `base.` from the bases it lists, past the
-//! type's own override. An interface the type lists is no `base`, though in
-//! an interface's own default method `this.` is that interface, and an
-//! outer type's methods and a `using static` type's belong to no such
-//! object. The name is then matched as the bare name is
+//! type around the call, after `base.` from the bases it lists. A member
+//! declared `override` is no declaration there (§12.5), so a type that
+//! only overrides the method is passed. An interface the type lists is no
+//! `base`, though in an interface's own default method `this.` is that
+//! interface, and an outer type's methods and a `using static` type's
+//! belong to no such object. The name is then matched as the bare name is
 //! ([`match_by_exact_name_as`]) among that type's methods (its overloads),
 //! or not at all: a receiver word or a name guess never answers it.
 //!
@@ -44,8 +45,8 @@
 use std::collections::{BTreeSet, HashSet};
 
 use crate::csharp_types::{
-    csharp_supertypes_of, csharp_type_declares_event, innermost_csharp_type_around,
-    is_csharp_type_kind, is_csharp_value_member, member_owner,
+    csharp_member_head, csharp_supertypes_of, csharp_type_declares_event,
+    innermost_csharp_type_around, is_csharp_type_kind, is_csharp_value_member, member_owner,
 };
 use crate::name_matcher::{
     infer_local_receiver_declaration, match_by_exact_name_as, resolve_method_on_type,
@@ -97,9 +98,11 @@ fn is_interface_only(name: &str, context: &dyn ResolutionContext) -> bool {
 /// The nearest type declaring a method `member`, walked from the innermost
 /// type around `reference` (`this.`) or from the bases it lists (`base.`),
 /// level by level through every partial declaration's bases by name, at
-/// most 40 types. Interfaces declare no method a `this.` or `base.` call
-/// runs, so they are passed through, except the interface whose own
-/// default method holds a `this.` call.
+/// most 40 types. A method declared `override` declares nothing there (C#
+/// member lookup, §12.5): `base.M()` past a type that only overrides `M`
+/// calls the declaration it overrides. Interfaces declare no method a
+/// `this.` or `base.` call runs, so they are passed through, except the
+/// interface whose own default method holds a `this.` call.
 fn nearest_declaring_owners(
     reference: &RefView,
     member: &str,
@@ -109,10 +112,13 @@ fn nearest_declaring_owners(
     let Some(innermost) = innermost_csharp_type_around(reference, context) else {
         return SelfCallOwners { owners: None };
     };
+    // C# member lookup leaves out a member declared `override` (§12.5): a
+    // type that only overrides `M` declares no `M` of its own.
     let declaring: HashSet<String> = context
         .get_nodes_by_name_shared(member)
         .iter()
         .filter(|n| n.language == Language::CSharp && n.kind == NodeKind::Method)
+        .filter(|n| !csharp_member_head(n, context).overrides)
         .filter_map(|n| member_owner(n).map(str::to_string))
         .collect();
     let mut level: Vec<String> = match scope {
