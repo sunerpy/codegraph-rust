@@ -2093,7 +2093,10 @@ impl CallSupertypes {
 
 /// The classes `class`'s head names, as [`CallSupertypes`] reads them:
 /// `None` when its file binds a name to no class while the project
-/// declares several of it.
+/// declares several of it. A dotted name whose root an import of the file
+/// binds (`models.Model` after `from django.db import models`, `base.Base`
+/// after `import base`) is the class that import reaches, else a supertype
+/// from outside: never a namesake found by its last name.
 fn scoped_supertypes(
     class: &Node,
     reference: &RefView,
@@ -2103,8 +2106,23 @@ fn scoped_supertypes(
     at_class.file_path = class.file_path.clone();
     let imports = context.get_import_mappings(&class.file_path, Language::Python);
     let mut out = Vec::new();
-    for name in crate::class_heads::declared_supertypes(class, context) {
-        if let Some(base) = python_ref_class(&name, &at_class, context) {
+    for written in crate::class_heads::python_written_supertypes(class, context) {
+        let name = written.rsplit([':', '.', '\\']).next().unwrap_or(&written);
+        if let Some((root, _)) = written.split_once('.')
+            && imports.iter().any(|import| {
+                import.local_name == root
+                    || (import.is_namespace
+                        && written
+                            .strip_prefix(import.source.as_str())
+                            .is_some_and(|rest| rest.starts_with('.')))
+            })
+        {
+            if let Some(base) = python_ref_class(&written, &at_class, context) {
+                out.push(Arc::new(base));
+            }
+            continue;
+        }
+        if let Some(base) = python_ref_class(name, &at_class, context) {
             out.push(Arc::new(base));
             continue;
         }
@@ -2112,7 +2130,7 @@ fn scoped_supertypes(
             continue;
         }
         let namesakes: Vec<Arc<Node>> = context
-            .get_nodes_by_name_shared(&name)
+            .get_nodes_by_name_shared(name)
             .into_iter()
             .filter(|node| node.language == Language::Python && node.kind == NodeKind::Class)
             .collect();

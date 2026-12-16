@@ -237,8 +237,6 @@ fn ts_class_head(text: &str, name: &str) -> String {
 /// type declaration, `head`, name.
 fn three_line_supertypes(language: Language, head: &str) -> Vec<String> {
     static PASCAL: OnceLock<Regex> = OnceLock::new();
-    static PYTHON: OnceLock<Regex> = OnceLock::new();
-    static PYTHON_KEYWORD: OnceLock<Regex> = OnceLock::new();
     static RUBY: OnceLock<Regex> = OnceLock::new();
     static EXTENDS: OnceLock<Regex> = OnceLock::new();
     let clause = match language {
@@ -246,15 +244,7 @@ fn three_line_supertypes(language: Language, head: &str) -> Vec<String> {
             .get_or_init(|| Regex::new(r"(?i)=\s*class\s*\(([^)]*)\)").expect("pascal head"))
             .captures(head)
             .map(|c| c[1].to_string()),
-        Language::Python => PYTHON
-            .get_or_init(|| Regex::new(r"\bclass\s+\w+\s*\(([^)]*)\)").expect("python head"))
-            .captures(head)
-            .map(|c| {
-                PYTHON_KEYWORD
-                    .get_or_init(|| Regex::new(r"\w+\s*=\s*[\w.]+").expect("python keyword"))
-                    .replace_all(&c[1], "")
-                    .into_owned()
-            }),
+        Language::Python => python_head_clause(head),
         Language::Ruby => RUBY
             .get_or_init(|| Regex::new(r"\bclass\s+[\w:]+\s*<\s*([\w:]+)").expect("ruby head"))
             .captures(head)
@@ -266,6 +256,38 @@ fn three_line_supertypes(language: Language, head: &str) -> Vec<String> {
         _ => None,
     };
     clause.map(|clause| head_names(&clause)).unwrap_or_default()
+}
+
+/// A Python class head's base list, its keyword arguments (`metaclass=Meta`)
+/// left out: what [`three_line_supertypes`] reads names from.
+fn python_head_clause(head: &str) -> Option<String> {
+    static PYTHON: OnceLock<Regex> = OnceLock::new();
+    static PYTHON_KEYWORD: OnceLock<Regex> = OnceLock::new();
+    PYTHON
+        .get_or_init(|| Regex::new(r"\bclass\s+\w+\s*\(([^)]*)\)").expect("python head"))
+        .captures(head)
+        .map(|c| {
+            PYTHON_KEYWORD
+                .get_or_init(|| Regex::new(r"\w+\s*=\s*[\w.]+").expect("python keyword"))
+                .replace_all(&c[1], "")
+                .into_owned()
+        })
+}
+
+/// The supertypes a Python class's head names as written, a dotted name
+/// whole (`models.Model`): the names [`declared_supertypes`] reads, by their
+/// last segment, in its order. Read from the class's own file.
+pub(crate) fn python_written_supertypes(
+    class: &Node,
+    context: &dyn ResolutionContext,
+) -> Vec<String> {
+    python_head_clause(&head_lines(class, 3, " ", context))
+        .map(|clause| {
+            written_head_names(&clause)
+                .map(|(written, _)| written.to_string())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// A node an S1 walk starts from or steps to in the languages whose heads it
@@ -336,17 +358,25 @@ pub fn name_supertypes(language: Language, name: &str, written: bool) -> Vec<Str
 /// The simple names in a supertype clause: each `[A-Za-z_][\w.:\\]*` by its
 /// last `::` / `.` / `\` segment, without `metaclass` and `object`.
 fn head_names(text: &str) -> Vec<String> {
+    written_head_names(text)
+        .map(|(_, last)| last.to_string())
+        .collect()
+}
+
+/// Each name of a supertype clause as written, with its last `::` / `.` /
+/// `\` segment ([`head_names`]).
+fn written_head_names(text: &str) -> impl Iterator<Item = (&str, &str)> {
     static NAME: OnceLock<Regex> = OnceLock::new();
     NAME.get_or_init(|| Regex::new(r"[A-Za-z_][A-Za-z0-9_.:\\]*").expect("head name"))
         .find_iter(text)
         .filter_map(|m| {
-            m.as_str()
+            let written = m.as_str();
+            written
                 .rsplit([':', '.', '\\'])
                 .next()
                 .filter(|last| !last.is_empty() && *last != "metaclass" && *last != "object")
-                .map(str::to_string)
+                .map(|last| (written, last))
         })
-        .collect()
 }
 
 /// The simple names a Java / C# / Kotlin class declaration's head extends or
