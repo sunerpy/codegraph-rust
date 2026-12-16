@@ -19190,6 +19190,87 @@ pub fn csharp_hiding_event_appears() -> Case {
         )
 }
 
+const CSHARP_BASES_OF_HOLDER: &str = "namespace App;\n\npublic class Base\n{\n    public void Run() { }\n}\n\npublic class Base2\n{\n}\n";
+const CSHARP_HOLDER_ON_BASE2: &str = "namespace App;\n\npublic class Holder : Base2\n{\n}\n";
+const CSHARP_HOLDER_ON_BASE: &str = "namespace App;\n\npublic class Holder : Base\n{\n}\n";
+const CSHARP_HOLDER_USER: &str = "namespace App;\n\npublic class User\n{\n    public object Group(Holder h) { System.Action run = h.Run; return run; }\n\n    public void Call(Holder h) { h.Run(); }\n}\n";
+
+/// More parked C# `oN.Run` method-group values and `oN.Run()` calls than
+/// one tail retries in a sync, in one file.
+static CSHARP_RUN_VALUES_AND_CALLS: LazyLock<String> = LazyLock::new(|| {
+    let mut text =
+        String::from("namespace Noise;\n\npublic class Runs\n{\n    public void Read()\n    {\n");
+    for index in 0..520 {
+        text.push_str(&format!("        Use(o{index}.Run);\n"));
+        text.push_str(&format!("        o{index}.Run();\n"));
+    }
+    text.push_str("    }\n\n    private void Use(object value) { }\n}\n");
+    text
+});
+
+/// C# member lookup reads a type's bases: `Holder`'s base list coming to
+/// name a type that declares `Run` makes `h.Run` a method group of it and
+/// `h.Run()` a call to it, in a file the edit leaves as it is, past the
+/// ceiling too.
+pub fn csharp_base_list_comes_to_reach_a_method_past_the_tail_ceiling() -> Case {
+    Case::new(Change::EditHeritage, &[Language::CSharp])
+        .file("src/Bases.cs", CSHARP_BASES_OF_HOLDER)
+        .file("src/Holder.cs", CSHARP_HOLDER_ON_BASE2)
+        .file("src/User.cs", CSHARP_HOLDER_USER)
+        .file("noise/Runs.cs", CSHARP_RUN_VALUES_AND_CALLS.as_str())
+        .write("src/Holder.cs", CSHARP_HOLDER_ON_BASE)
+        .no_edge_before(
+            "method App::User::Group",
+            "references",
+            "method App::Base::Run",
+        )
+        .edge_after(
+            "method App::User::Group",
+            "references",
+            "method App::Base::Run",
+        )
+        .edge_after("method App::User::Call", "calls", "method App::Base::Run")
+}
+
+/// The base list coming to name another type leaves `h.Run` and `h.Run()`
+/// with no method.
+pub fn csharp_base_list_comes_to_leave_a_method_past_the_tail_ceiling() -> Case {
+    Case::new(Change::EditHeritage, &[Language::CSharp])
+        .file("src/Bases.cs", CSHARP_BASES_OF_HOLDER)
+        .file("src/Holder.cs", CSHARP_HOLDER_ON_BASE)
+        .file("src/User.cs", CSHARP_HOLDER_USER)
+        .file("noise/Runs.cs", CSHARP_RUN_VALUES_AND_CALLS.as_str())
+        .write("src/Holder.cs", CSHARP_HOLDER_ON_BASE2)
+        .edge_before(
+            "method App::User::Group",
+            "references",
+            "method App::Base::Run",
+        )
+        .edge_before("method App::User::Call", "calls", "method App::Base::Run")
+        .no_edge_after(
+            "method App::User::Group",
+            "references",
+            "method App::Base::Run",
+        )
+        .no_edge_after("method App::User::Call", "calls", "method App::Base::Run")
+}
+
+/// A new file declaring `Holder : Base` gives the parked `h.Run` and
+/// `h.Run()` of an unchanged file the type whose base declares `Run`.
+pub fn csharp_new_type_reaches_a_method_past_the_tail_ceiling() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::CSharp])
+        .file("src/Bases.cs", CSHARP_BASES_OF_HOLDER)
+        .file("src/User.cs", CSHARP_HOLDER_USER)
+        .file("noise/Runs.cs", CSHARP_RUN_VALUES_AND_CALLS.as_str())
+        .write("src/Holder.cs", CSHARP_HOLDER_ON_BASE)
+        .edge_after(
+            "method App::User::Group",
+            "references",
+            "method App::Base::Run",
+        )
+        .edge_after("method App::User::Call", "calls", "method App::Base::Run")
+}
+
 /// A root `Package.swift` that names `vapor`, which Vapor is detected by, and
 /// one that names no package.
 const VAPOR_PACKAGE: &str = "// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: \"App\", dependencies: [.package(url: \"https://github.com/vapor/vapor.git\", from: \"4.0.0\")])\n";
