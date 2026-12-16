@@ -1315,11 +1315,36 @@ to match.
   the assembly) and its default convention trims trailing digits from the
   other names; a convention attribute of the project's own may pass to
   subclasses (`frameworks/aspnet_routes.rs`).
-- **An ASP.NET static or generic method is no action (#3389).** ASP.NET Core's
-  `DefaultApplicationModelProvider.IsAction` (same file) takes no static or
-  generic method, so `[HttpGet] public static IActionResult X()` and
+- **An ASP.NET static, abstract or generic method is no action (#3389).**
+  ASP.NET Core's `DefaultApplicationModelProvider.IsAction` (same file) takes
+  no static, abstract or generic method, so
+  `[HttpGet] public static IActionResult X()`,
+  `[HttpGet] public abstract IActionResult X()` and
   `[HttpGet] public IActionResult X<T>()` give no route. colby takes any
   public method (`frameworks/aspnet_routes.rs`).
+- **An ASP.NET abstract or generic class is no controller (#3389).** ASP.NET
+  Core's `ControllerFeatureProvider.IsController` (dotnet/aspnetcore
+  `0c4e0217`, `src/Mvc/Mvc.Core/src/Controllers/ControllerFeatureProvider.cs`)
+  makes no controller of an abstract class or an open generic one: the
+  controllers deriving from it serve its actions, each under its own name.
+  So an action whose innermost class says `abstract` or writes type
+  parameters (`CrudController<T>`) gives no route whose template reads
+  `[controller]`, as under a `[ControllerName]` that is no literal (under a
+  template that comes from a base in another file, none but a route whose
+  action template stands alone), and keeps one that reads none
+  (`[HttpGet("~/crud/ping")]`, a class `[Route("api/fixed")]`). Not read, so
+  no route (fail closed): the routes each deriving controller serves for
+  the base class's actions under its own name (`GET /api/Items` for
+  `ItemsController : CrudController<Item>`), and the verb attributes an
+  override takes from the method it overrides (`HttpMethodAttribute` is
+  `Inherited = true`, and `DefaultApplicationModelProvider` reads a
+  method's attributes with `GetCustomAttributes(inherit: true)`), since a
+  route is read only from the attributes written on its action. An
+  `abstract` written only on another part of a partial class is not read
+  either, so the routes of the part that does not write it are named as a
+  controller's. colby names such a route by the abstract or generic class's
+  own name (`GET /api/Crud`), and the reading before #3389 kept
+  `[controller]` as written (`frameworks/aspnet_routes.rs`).
 - **An ASP.NET inherited route's parts are read back as written (#3389).** A
   route whose template comes from a base in another file keeps its
   controller name, action and verb in its qualified name; post-extraction
