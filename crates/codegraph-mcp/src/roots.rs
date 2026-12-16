@@ -2626,4 +2626,192 @@ mod tests {
         assert!(has_indexed_default_with(Some(project.path()), refuse_tree));
         assert!(!has_indexed_default_with(None, refuse_tree));
     }
+
+    /// A `projectPath` below an indexed project, existing or not, resolves to
+    /// that project by walking up its lexical parents; the folders are asked
+    /// in order, from the path itself up to the project.
+    #[test]
+    fn a_project_path_inside_an_indexed_project_walks_up_to_it() {
+        let project = PathBuf::from("/work/cg-walk/app");
+        let indexed = [project.clone()];
+        let probed = std::cell::RefCell::new(Vec::new());
+        let probe = recording_probe(&indexed, &probed);
+        for raw in [
+            "/work/cg-walk/app/src",
+            "/work/cg-walk/app/src/missing/x.ts",
+        ] {
+            probed.borrow_mut().clear();
+            let resolved =
+                resolve_project_arg_with(Some(raw), None, None, None, &probe, never_refused);
+            assert_eq!(resolved.resolved(), Some(project.as_path()), "{raw}");
+            assert_eq!(probed.borrow().last(), Some(&project), "{raw}");
+        }
+        // Relative to the cwd as well.
+        let resolved = resolve_project_arg_with(
+            Some("src/lib"),
+            Some(&project),
+            None,
+            None,
+            &probe,
+            never_refused,
+        );
+        assert_eq!(resolved.resolved(), Some(project.as_path()));
+        // Nothing indexed above: still the not-indexed answer.
+        assert!(matches!(
+            resolve_project_arg_with(
+                Some("/elsewhere/cg-walk/x"),
+                None,
+                None,
+                None,
+                &probe,
+                never_refused
+            ),
+            ProjectArg::NotIndexed
+        ));
+    }
+
+    /// A candidate that is a regular file stands for the folder holding it.
+    #[test]
+    fn a_project_path_naming_a_file_resolves_through_its_folder() {
+        let project = unindexed_dir("walk-file");
+        let src = project.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.ts"), "export const a = 1;\n").unwrap();
+        let indexed = [project.path().to_path_buf()];
+        let probed = std::cell::RefCell::new(Vec::new());
+        let probe = recording_probe(&indexed, &probed);
+        let raw = src.join("a.ts");
+        let resolved = resolve_project_arg_with(
+            Some(raw.to_str().unwrap()),
+            None,
+            None,
+            None,
+            &probe,
+            never_refused,
+        );
+        assert_eq!(resolved.resolved(), Some(project.path()));
+        // A file whose folder is itself the indexed project.
+        let at_root = project.path().join("README.md");
+        std::fs::write(&at_root, "# x\n").unwrap();
+        let resolved = resolve_project_arg_with(
+            Some(at_root.to_str().unwrap()),
+            None,
+            None,
+            None,
+            &probe,
+            never_refused,
+        );
+        assert_eq!(resolved.resolved(), Some(project.path()));
+    }
+
+    /// A file in a folder the guard refuses gets that folder's refusal, as
+    /// `/etc/hosts` gets `/etc`'s; the folder is checked before it is probed.
+    #[test]
+    fn a_file_in_a_refused_folder_is_refused_as_that_folder() {
+        let base = unindexed_dir("walk-refused-file");
+        let refused = base.path().join(SENSITIVE);
+        std::fs::create_dir_all(&refused).unwrap();
+        std::fs::write(refused.join("hosts"), "127.0.0.1 localhost\n").unwrap();
+        let indexed = [refused.clone()];
+        let probed = std::cell::RefCell::new(Vec::new());
+        let probe = recording_probe(&indexed, &probed);
+        let raw = refused.join("hosts");
+        match resolve_project_arg_with(
+            Some(raw.to_str().unwrap()),
+            None,
+            None,
+            None,
+            &probe,
+            refuse_exact,
+        ) {
+            ProjectArg::Refused(refusal) => assert_eq!(refusal.spelled, refused),
+            other => panic!("a file in a refused folder was not refused: {other:?}"),
+        }
+        assert!(!probed.borrow().contains(&refused), "{:?}", probed.borrow());
+    }
+
+    /// The root the walk lands on is checked like a candidate: `/x/sys/a`
+    /// walking up into an index of the refused `/x/sys` is refused.
+    #[test]
+    fn the_root_a_walk_lands_on_is_checked_too() {
+        let refused = PathBuf::from("/work/cg-walk").join(SENSITIVE);
+        let indexed = [refused.clone()];
+        let probed = std::cell::RefCell::new(Vec::new());
+        let probe = recording_probe(&indexed, &probed);
+        let raw = refused.join("missing/x");
+        match resolve_project_arg_with(
+            Some(raw.to_str().unwrap()),
+            None,
+            None,
+            None,
+            &probe,
+            refuse_exact,
+        ) {
+            ProjectArg::Refused(refusal) => assert_eq!(refusal.spelled, refused),
+            other => panic!("the root the walk landed on was not refused: {other:?}"),
+        }
+    }
+
+    /// An indexed candidate is used as it was before any walk: the default
+    /// project a bare name matches wins over a folder above the cwd.
+    #[test]
+    fn an_indexed_candidate_wins_over_a_walk_from_an_earlier_one() {
+        let above_cwd = PathBuf::from("/work/cg-walk/outer");
+        let default = PathBuf::from("/srv/cg-walk/app");
+        let indexed = [above_cwd.clone(), default.clone()];
+        let probed = std::cell::RefCell::new(Vec::new());
+        let probe = recording_probe(&indexed, &probed);
+        let resolved = resolve_project_arg_with(
+            Some("app"),
+            Some(&above_cwd.join("inner")),
+            Some(&default),
+            None,
+            &probe,
+            never_refused,
+        );
+        assert_eq!(resolved.resolved(), Some(default.as_path()));
+    }
+
+    /// An unsafe `CODEGRAPH_DIR` is still the configuration error, wherever
+    /// the walk goes.
+    #[test]
+    fn an_invalid_configuration_is_still_reported_by_a_walking_path() {
+        let probe = |_: &Path| RootStatus::Invalid("unsafe root".to_string());
+        match resolve_project_arg_with(
+            Some("/work/cg-walk/app/src/a.ts"),
+            None,
+            None,
+            None,
+            &probe,
+            never_refused,
+        ) {
+            ProjectArg::InvalidConfig(detail) => assert_eq!(detail, "unsafe root"),
+            other => panic!("expected InvalidConfig, got {other:?}"),
+        }
+    }
+
+    /// On Windows a network path is refused before anything asks the file
+    /// system about it: no probe, and no look at whether it names a file.
+    #[cfg(windows)]
+    #[test]
+    fn a_network_project_path_is_refused_before_any_probe() {
+        let probed = std::cell::RefCell::new(Vec::new());
+        let probe = recording_probe(&[], &probed);
+        for raw in [r"\\server\share\proj\a.ts", r"\\?\UNC\server\share\proj"] {
+            match resolve_project_arg_with(
+                Some(raw),
+                Some(Path::new(r"C:\cg-walk")),
+                None,
+                None,
+                &probe,
+                root_guard::sensitive_refusal,
+            ) {
+                ProjectArg::Refused(refusal) => {
+                    assert_eq!(refusal.kind, RootRefusal::NetworkPath, "{raw}");
+                }
+                other => panic!("{raw} was not refused as a network path: {other:?}"),
+            }
+        }
+        assert!(probed.borrow().is_empty(), "probed {:?}", probed.borrow());
+    }
 }

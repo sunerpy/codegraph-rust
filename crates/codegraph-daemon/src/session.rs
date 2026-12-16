@@ -820,6 +820,41 @@ mod tests {
         assert_eq!(parse_client_hello_line(&too_long), None);
     }
 
+    /// A hello that also says where the session started announces its host
+    /// pid as one without it does, whatever the extra field holds.
+    #[test]
+    fn a_hello_naming_where_the_session_started_still_announces_its_host() {
+        assert_eq!(
+            parse_client_hello_line("{\"hostPid\":7,\"startPath\":\"/work/app/wt\"}"),
+            Some(7)
+        );
+        assert_eq!(
+            parse_client_hello_line("{\"startPath\":\"/work/app\",\"hostPid\":8}"),
+            Some(8)
+        );
+        for odd in ["5", "null", "[\"/w\"]", "{\"a\":1}"] {
+            assert_eq!(
+                parse_client_hello_line(&format!("{{\"hostPid\":9,\"startPath\":{odd}}}")),
+                Some(9),
+                "startPath {odd}"
+            );
+        }
+    }
+
+    /// A daemon built before the proxy said where the session started (the
+    /// client hello as v0.57.0 declares it) reads the new hello as a hello.
+    #[test]
+    fn an_older_daemon_reads_a_hello_naming_where_the_session_started() {
+        #[derive(Debug, Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct OlderClientHello {
+            host_pid: u32,
+        }
+        let line = "{\"hostPid\":4242,\"startPath\":\"/work/app/wt\"}";
+        let hello: OlderClientHello = serde_json::from_str(line).unwrap();
+        assert_eq!(hello.host_pid, 4242);
+    }
+
     #[test]
     fn run_session_recv_with_run_mcp_false_fires_none_pid_and_returns_none() {
         let reader = std::io::Cursor::new(Vec::<u8>::new());
