@@ -1587,6 +1587,21 @@ mod tests {
     }
 
     #[test]
+    fn declared_events_start_after_another_member_or_a_brace_on_their_line() {
+        let text = "class A { public event Action X; } class B {\n    event Action Y; protected new event Action Z;\n    public new partial event Action W;\n    void F() { Raise(); } public event Action V;\n    x = y; Fire(event Action U);\n}\n";
+        assert_eq!(
+            csharp_declared_events(text),
+            [
+                (1, "X".to_string()),
+                (2, "Y".to_string()),
+                (2, "Z".to_string()),
+                (3, "W".to_string()),
+                (4, "V".to_string()),
+            ]
+        );
+    }
+
+    #[test]
     fn usings_skip_static_and_read_aliases() {
         let text = "using System;\nusing static System.Math;\nglobal using App.Support;\nusing Task = App.Tests.Schema.Task;\n  using staticky.Lib;\nusing static;\n";
         assert_eq!(

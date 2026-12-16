@@ -524,3 +524,93 @@ fn g28_an_override_is_no_declaration_of_its_name() {
     );
     checks.finish();
 }
+
+/// An event hides its bases' methods of its name from a method group
+/// wherever its declaration starts on its line: after another member
+/// (`B`), inside a type body written on one line (`P`), and as a C# 14
+/// `partial` event (`Run`).
+#[test]
+fn pr3391_an_event_after_another_member_on_its_line_hides_a_base_method() {
+    let project = Project::new()
+        .file("App.csproj", CSPROJ)
+        .file(
+            "src/Events.cs",
+            "namespace App;\n\npublic class Base\n{\n    public void A() { }\n    public void B() { }\n    public void P() { }\n    public void Run() { }\n}\n\npublic class Two : Base\n{\n    public new event System.Action A; public new event System.Action B;\n}\n\npublic class One : Base { public new event System.Action P; }\n\npublic partial class Part : Base\n{\n    public new partial event System.Action Run;\n}\n\npublic partial class Part\n{\n    public new partial event System.Action Run { add { } remove { } }\n}\n\npublic class Consumer\n{\n    public object First(Two t) { System.Action a = t.A; return a; }\n    public object Second(Two t) { System.Action a = t.B; return a; }\n    public object OneLine(One o) { System.Action a = o.P; return a; }\n    public object Partial(Part p) { System.Action a = p.Run; return a; }\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    let mut checks = Checks::new(graph);
+    checks.eq(
+        "method references",
+        method_references(graph, "App::Consumer"),
+        Vec::new(),
+    );
+    checks.finish();
+}
+
+/// C# member lookup on a class reads the class and its base classes: an
+/// explicit interface implementation (`int IA.Level`, `void IFoo.Value()`)
+/// is no member of the class by its name, and an interface the class
+/// lists is no base whose members hide (`IP`'s default property `Run`).
+/// Of namesake types in two namespaces, the one the file sees is the
+/// receiver's.
+#[test]
+fn pr3391_a_class_method_group_reads_the_class_and_its_base_classes() {
+    let project = Project::new()
+        .file("App.csproj", CSPROJ)
+        .file(
+            "src/Lookup.cs",
+            "namespace App;\n\npublic interface IA\n{\n    int Level { get; }\n}\n\npublic class Ex : IA\n{\n    int IA.Level => 1;\n    public int Level() => 2;\n}\n\npublic interface IFoo\n{\n    void Value();\n}\n\npublic class BB\n{\n    public int Value { get; set; }\n}\n\npublic class Cx : BB, IFoo\n{\n    void IFoo.Value() { }\n}\n\npublic interface IP\n{\n    int Run => 1;\n}\n\npublic class Base\n{\n    public void Run() { }\n}\n\npublic class Cl : Base, IP\n{\n}\n\npublic class Consumer\n{\n    public object Explicit(Ex ex) { System.Func<int> f = ex.Level; return f; }\n    public object Hidden(Cx c) { System.Action a = c.Value; return a; }\n    public object Interface(Cl cl) { System.Action a = cl.Run; return a; }\n}\n",
+        )
+        .file(
+            "src/Namesakes.cs",
+            "namespace N1\n{\n    public class Holder\n    {\n        public int Value { get; set; }\n    }\n}\n\nnamespace N2\n{\n    public class Holder\n    {\n        public void Value() { }\n    }\n}\n",
+        )
+        .file(
+            "src/Seen.cs",
+            "using N2;\n\nnamespace App;\n\npublic class Seen\n{\n    public object Group(Holder h) { System.Action a = h.Value; return a; }\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    let mut checks = Checks::new(graph);
+    checks.eq(
+        "method references",
+        method_references(graph, "App::Consumer"),
+        ["Explicit -> App::Ex::Level", "Interface -> App::Base::Run"]
+            .map(String::from)
+            .to_vec(),
+    );
+    checks.eq(
+        "the namesake the file sees",
+        method_references(graph, "App::Seen"),
+        vec!["Group -> N2::Holder::Value".to_string()],
+    );
+    checks.finish();
+}
+
+/// G28: in an interface's default method, `this.` is the interface, whose
+/// base interfaces' members it reaches too: `this.Shared()` calls
+/// `IBase`'s `Shared`, as the bare `Shared()` does.
+#[test]
+fn g28_this_in_an_interface_default_method_reaches_its_base_interfaces() {
+    let project = Project::new()
+        .file("App.csproj", CSPROJ)
+        .file(
+            "src/IThing.cs",
+            "namespace App;\n\npublic interface IBase\n{\n    void Shared();\n}\n\npublic interface IThing : IBase\n{\n    void Def() { this.Shared(); }\n\n    void Bare() { Shared(); }\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    let mut checks = Checks::new(graph);
+    checks.eq(
+        "this.Shared() in Def",
+        targets(graph, "App::IThing::Def", "calls"),
+        vec!["App::IBase::Shared".to_string()],
+    );
+    checks.eq(
+        "Shared() in Bare",
+        targets(graph, "App::IThing::Bare", "calls"),
+        vec!["App::IBase::Shared".to_string()],
+    );
+    checks.finish();
+}
