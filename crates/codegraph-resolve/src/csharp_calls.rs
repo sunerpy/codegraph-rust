@@ -196,16 +196,17 @@ pub(crate) fn match_csharp_self_call(
     )
 }
 
-/// The types that declare `member` as a method at the nearest level of the
-/// walk from `type_name` through its bases by name (at most 40 types) where
-/// any type declares it (C# member lookup): `None` when a type at that
-/// level declares it as a property, field, constant or event, which hides
-/// every method of the name below it, or when no type reached declares it.
-fn nearest_method_group_owners(
+/// Whether a property, field, constant or event hides every method named
+/// `member` from a method group on `type_name` (C# member lookup): walked
+/// from the type through its bases by name, level by level (at most 40
+/// types), the nearest level where a type declares the name has one
+/// declaring it as such a member. A method there stops the walk: it hides
+/// its bases' members of the name that are no methods.
+fn hidden_by_a_value_member(
     type_name: &str,
     member: &str,
     context: &dyn ResolutionContext,
-) -> Option<HashSet<String>> {
+) -> bool {
     let named = context.get_nodes_by_name_shared(member);
     let mut methods: HashSet<&str> = HashSet::new();
     let mut values: HashSet<&str> = HashSet::new();
@@ -225,8 +226,7 @@ fn nearest_method_group_owners(
     let mut level = vec![type_name.to_string()];
     let mut seen: HashSet<String> = HashSet::new();
     while !level.is_empty() && seen.len() < 40 {
-        let mut hits: HashSet<String> = HashSet::new();
-        let mut hidden = false;
+        let mut method = false;
         let mut next = Vec::new();
         for name in level {
             if seen.len() >= 40 {
@@ -237,21 +237,17 @@ fn nearest_method_group_owners(
             }
             if values.contains(name.as_str()) || csharp_type_declares_event(&name, member, context)
             {
-                hidden = true;
-            } else if methods.contains(name.as_str()) {
-                hits.insert(name.clone());
+                return true;
             }
+            method |= methods.contains(name.as_str());
             next.extend(csharp_supertypes_of(&name, context).iter().cloned());
         }
-        if hidden {
-            return None;
-        }
-        if !hits.is_empty() {
-            return Some(hits);
+        if method {
+            return false;
         }
         level = next;
     }
-    None
+    false
 }
 
 /// A C# method group through a receiver, `receiver.member` (upstream
@@ -259,12 +255,11 @@ fn nearest_method_group_owners(
 /// declared with, else of the type a capitalized receiver names, or `None`.
 /// No method of the name in the project leaves nothing to type (most such
 /// values are a property or an enum member); a keyword type, a receiver
-/// nothing types and a member that is no method link nothing. The method
-/// is one of the nearest type declaring the name, from the type through its
-/// bases ([`nearest_method_group_owners`]): a method a type declares hides
-/// a base's property of the name, and a property, field, constant or event
-/// hides a base's methods (`v.Value` on a type whose `Value` property hides
-/// its base's `Value(key)` method links nothing).
+/// nothing types and a member that is no method link nothing, nor does a
+/// value a property, field, constant or event nearer the type hides
+/// ([`hidden_by_a_value_member`]: `v.Value` on a type whose `Value`
+/// property hides its base's `Value(key)` method), while a method a type
+/// declares hides its base's property of the name.
 pub(crate) fn match_csharp_method_group(
     receiver: &str,
     member: &str,
@@ -307,7 +302,9 @@ pub(crate) fn match_csharp_method_group(
         .rsplit(['.', ':'])
         .next()
         .unwrap_or(generic_free);
-    let owners = nearest_method_group_owners(simple, member, context)?;
+    if hidden_by_a_value_member(simple, member, context) {
+        return None;
+    }
     let found = resolve_method_on_type(
         &type_name,
         member,
@@ -319,10 +316,7 @@ pub(crate) fn match_csharp_method_group(
         0,
     )?;
     let target = context.get_node_by_id_shared(&found.target_node_id)?;
-    if target.kind != NodeKind::Method
-        || target.id == reference.from_node_id
-        || !member_owner(&target).is_some_and(|owner| owners.contains(owner))
-    {
+    if target.kind != NodeKind::Method || target.id == reference.from_node_id {
         return None;
     }
     Some(found)
