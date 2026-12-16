@@ -3016,7 +3016,7 @@ mod tests {
     #[test]
     fn import_bindings_read_every_import_statement() {
         let facts = crate::source_facts::SourceFacts::new(std::sync::Arc::from(
-            "import os, logging.handlers\nimport a.b as c; from m import x as y, z\ntry:\n    import t.u\nexcept ImportError: from . import v\nif True: import w\nfrom p import (\n    q,\n    r as s,  # import nothing\n)\nfrom k import l, \\\n    n\nfrom star import *\ndef f():\n    import inner\nX = 'import quoted'\n\"\"\"\nimport doc\n\"\"\"\n# import comment\nimportlib = __import__('e')\nfrom g import(h)\nfrom .import rel\n",
+            "import os, logging.handlers\nimport a.b as c; from m import x as y, z\ntry:\n    import t.u\nexcept ImportError: from . import v\nif True: import w\nfrom p import (\n    q,\n    r as s,  # import nothing\n)\nfrom k import l, \\\n    n\nfrom star import *\ndef f():\n    import inner\nX = 'import quoted, also'\n\"\"\"\nimport doc\n\"\"\"\n# import comment\nimportlib = __import__('e')\nfrom g import(h)\nfrom .import rel\n",
         ));
         let mut names: Vec<String> = super::read_import_bindings(&facts).into_iter().collect();
         names.sort();
