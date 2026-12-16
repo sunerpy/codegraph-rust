@@ -1741,3 +1741,6 @@ abstract class Shape {
         result.nodes
     );
 }
+
+#[path = "batch_coverage_languages3/csharp_calls.rs"]
+mod csharp_calls;
