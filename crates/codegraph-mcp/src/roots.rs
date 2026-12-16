@@ -817,8 +817,9 @@ impl ProjectArg {
 /// probed: the first refused candidate before an indexed one is
 /// [`ProjectArg::Refused`], a refused default [`ProjectArg::DefaultRefused`].
 /// A file's folder is checked the same way before it is probed, so a file in
-/// a refused folder gets that folder's refusal, and so is the folder a walk
-/// lands on. Walking up builds and writes nothing.
+/// a refused folder gets that folder's refusal, and so is the folder holding
+/// the file's real path (a link to `/etc/hosts` gets `/etc`'s refusal) and
+/// the folder a walk lands on. Walking up builds and writes nothing.
 /// Before any candidate is built, a raw path that starts with two separators
 /// and names no share is [`ProjectArg::Refused`] as given
 /// ([`root_guard::unparsed_share_refusal`]; Windows only).
@@ -920,6 +921,12 @@ fn resolve_project_arg_with(
                 if let Some(refused) = guard(&folder) {
                     return ProjectArg::Refused(refused);
                 }
+                // A link names the file it leads to, and the folder holding
+                // that file is checked too: a link to `/etc/hosts` gets the
+                // answer `/etc` gets.
+                if let Some(refused) = real_folder_of(candidate).and_then(|real| guard(&real)) {
+                    return ProjectArg::Refused(refused);
+                }
                 folder
             }
             None => candidate.clone(),
@@ -979,6 +986,17 @@ fn folder_of_file(candidate: &Path) -> Option<PathBuf> {
     candidate
         .parent()
         .filter(|folder| !folder.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+}
+
+/// The folder holding the file `candidate` really is, links followed: for a
+/// link, the folder of the file it leads to. `None` when its real path cannot
+/// be read; the candidate's own check has then compared the real path of its
+/// nearest folder that resolves.
+fn real_folder_of(candidate: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(candidate)
+        .ok()?
+        .parent()
         .map(Path::to_path_buf)
 }
 
