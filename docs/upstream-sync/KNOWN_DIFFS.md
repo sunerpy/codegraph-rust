@@ -1275,6 +1275,42 @@ to match.
   `[HttpGet(Routes.List)]` gives none in both. colby reads a named argument
   that is no literal as its text written and names the route
   `GET /api/Users/Routes.List` (`frameworks/aspnet_routes.rs`).
+- **An ASP.NET `[controller]` reads the controller's own `[ControllerName]`
+  and drops its suffix in any case (#3389).** ASP.NET Core replaces
+  `[controller]` by `ControllerModel.ControllerName`, which
+  `DefaultApplicationModelProvider` sets from the class name less a
+  `Controller` suffix matched `OrdinalIgnoreCase` (dotnet/aspnetcore
+  `0c4e0217`, `src/Mvc/Mvc.Core/src/ApplicationModels/DefaultApplicationModelProvider.cs`),
+  and which only a convention or a model provider changes. ASP.NET Core
+  ships no `[ControllerName]`; Asp.Versioning's (dotnet/aspnet-api-versioning
+  `1a22bb42`, `ControllerNameAttribute.cs`, `ApiVersioningApplicationModelProvider.cs`)
+  sets the name from its value and is not inherited
+  (`AttributeUsage(Inherited = false)`). So a class's own
+  `[ControllerName("people")]` names `[controller]` `people`, a base's names
+  no subclass, one that is no literal gives no route whose template reads
+  `[controller]` (nor any route of a controller whose template comes from a
+  base in another file), and `Lowercontroller` reads `Lower`. colby reads
+  the class name less a case-sensitive `Controller` and no
+  `[ControllerName]`. Not read: Asp.Versioning applies the name only to the
+  controllers its filter selects (`[ApiController]`, possibly on a base or
+  the assembly) and its default convention trims trailing digits from the
+  other names; a convention attribute of the project's own may pass to
+  subclasses (`frameworks/aspnet_routes.rs`).
+- **An ASP.NET static or generic method is no action (#3389).** ASP.NET Core's
+  `DefaultApplicationModelProvider.IsAction` (same file) takes no static or
+  generic method, so `[HttpGet] public static IActionResult X()` and
+  `[HttpGet] public IActionResult X<T>()` give no route. colby takes any
+  public method (`frameworks/aspnet_routes.rs`).
+- **An ASP.NET inherited route's parts are read back as written (#3389).** A
+  route whose template comes from a base in another file keeps its
+  controller name, action and verb in its qualified name; post-extraction
+  reads each back as anything but a `:` or a line terminator, so
+  `[ActionName("get-items")]`, `[ControllerName("audio-files")]` and an
+  `M-SEARCH` verb are named by the base's template, and a part holding a
+  `:` or a line terminator gives no route. colby reads the controller and
+  action back only as identifiers and the verb only as capitals, and leaves
+  any other such route the name its own file gives it
+  (`frameworks/aspnet.rs`, `frameworks/aspnet_routes.rs`).
 - **SwiftUI's, UIKit's and Vapor's conventions stop at a pick that answers
   nothing (W7-19g).** Their convention rules (SwiftUI's `…View`, `…ViewModel`,
   `…Store` or `…Manager` and model; UIKit's `…ViewController`, `…View`,
