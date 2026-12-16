@@ -4553,6 +4553,112 @@ pub fn python_module_global_dotted_base_leaves_an_outside_root() -> Case {
         .edge_after("function go", "calls", "method Handler::handle")
 }
 
+/// Four classes whose bases an import outside the project binds, written
+/// where the import mapping does not read it: a comma list's later module,
+/// an import indented under `try:`, a from-import after another on the same
+/// line, a backslash continuation.
+const PYTHON_UNREAD_IMPORT_BASES: [(&str, &str); 4] = [
+    (
+        "applog.py",
+        "import os, logging.handlers\n\n\nclass AppHandler(logging.Handler):\n    pass\n",
+    ),
+    (
+        "apptry.py",
+        "try:\n    import logging.handlers\nexcept ImportError:\n    pass\n\n\nclass Tried(logging.Handler):\n    pass\n",
+    ),
+    (
+        "appjoined.py",
+        "from logging import Formatter; from logging import Handler\n\n\nclass Joined(Handler):\n    pass\n",
+    ),
+    (
+        "appcont.py",
+        "from logging import Formatter, \\\n    Handler\n\n\nclass Continued(Handler):\n    pass\n",
+    ),
+];
+
+/// The same classes extending the project's `Handler` through imports the
+/// mapping reads.
+const PYTHON_READ_IMPORT_BASES: [(&str, &str); 4] = [
+    (
+        "applog.py",
+        "from events.handler import Handler\n\n\nclass AppHandler(Handler):\n    pass\n",
+    ),
+    (
+        "apptry.py",
+        "import events.handler\n\n\nclass Tried(events.handler.Handler):\n    pass\n",
+    ),
+    (
+        "appjoined.py",
+        "from events.handler import Handler\n\n\nclass Joined(Handler):\n    pass\n",
+    ),
+    (
+        "appcont.py",
+        "from events.handler import (\n    Handler,\n)\n\n\nclass Continued(Handler):\n    pass\n",
+    ),
+];
+
+/// The project's `Handler` and the module whose calls go through instances
+/// of the four classes.
+fn python_unread_import_files(case: Case) -> Case {
+    case.file("events/__init__.py", "")
+        .file(
+            "events/handler.py",
+            "class Handler:\n    def handle(self, record):\n        return record\n",
+        )
+        .file(
+            "svc.py",
+            "from applog import AppHandler\nfrom apptry import Tried\nfrom appjoined import Joined\nfrom appcont import Continued\n\n_a = AppHandler()\n_t = Tried()\n_j = Joined()\n_c = Continued()\n\n\ndef emit(record):\n    _a.handle(record)\n\n\ndef tried(record):\n    _t.handle(record)\n\n\ndef joined(record):\n    _j.handle(record)\n\n\ndef continued(record):\n    _c.handle(record)\n",
+        )
+}
+
+const PYTHON_UNREAD_IMPORT_CALLERS: [&str; 4] = [
+    "function emit",
+    "function tried",
+    "function joined",
+    "function continued",
+];
+
+/// Upstream #2608: the instances' classes come to name bases that imports
+/// outside the project bind, written where the import mapping does not read
+/// them (`import os, logging.handlers`; `import logging.handlers` under
+/// `try:`; `from logging import Formatter; from logging import Handler`; a
+/// backslash continuation), and the calls through the instances in the
+/// unchanged module lose the project namesake's method, as a fresh index
+/// does.
+pub fn python_module_global_base_comes_under_an_unread_import() -> Case {
+    let mut case = python_unread_import_files(Case::new(Change::EditHeritage, &[Language::Python]));
+    for (path, source) in PYTHON_READ_IMPORT_BASES {
+        case = case.file(path, source);
+    }
+    for (path, source) in PYTHON_UNREAD_IMPORT_BASES {
+        case = case.write(path, source);
+    }
+    for caller in PYTHON_UNREAD_IMPORT_CALLERS {
+        case = case
+            .edge_before(caller, "calls", "method Handler::handle")
+            .no_edge_after(caller, "calls", "method Handler::handle");
+    }
+    case
+}
+
+/// The same edit the other way: the classes come to extend the project's
+/// `Handler`, and the calls through the instances reach its method.
+pub fn python_module_global_base_leaves_an_unread_import() -> Case {
+    let mut case = python_unread_import_files(Case::new(Change::EditHeritage, &[Language::Python]));
+    for (path, source) in PYTHON_UNREAD_IMPORT_BASES {
+        case = case.file(path, source);
+    }
+    for (path, source) in PYTHON_READ_IMPORT_BASES {
+        case = case.write(path, source);
+    }
+    for caller in PYTHON_UNREAD_IMPORT_CALLERS {
+        case = case
+            .no_edge_before(caller, "calls", "method Handler::handle")
+            .edge_after(caller, "calls", "method Handler::handle");
+    }
+    case
+}
+
 /// Upstream #2263: a CommonJS `require('./application')` imports that file once
 /// it appears, though the binding is only ever used as a value.
 pub fn javascript_require_imports_an_added_module() -> Case {

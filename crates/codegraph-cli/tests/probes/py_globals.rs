@@ -674,6 +674,123 @@ fn pr2608_python_global_call_reads_a_dotted_base_under_the_root_a_dotted_import_
     }
 }
 
+/// A base whose name (or dotted root) an import binds is read through that
+/// import however the import is written: a later module of a comma list, a
+/// statement after `;`, an import indented under `try:`, `if` or a `def`,
+/// one on a one-line compound statement, a backslash continuation, a
+/// from-import after another on the same line. The call through an instance
+/// takes nothing from the project's one class of the last name. Which module
+/// such an import reaches is not read, so a project class bound only that
+/// way gives nothing either (fail closed). An import read as before (a
+/// from-import under `try:` or `if`, a parenthesized list, the first module
+/// of a comma list) still reaches the project class, and a class of the same
+/// file (`Outer.Inner`) is still that class.
+#[test]
+fn pr2608_python_global_call_takes_no_namesake_for_a_base_any_import_binds() {
+    const HANDLE: &str = "Handler::handle@events/handler.py";
+    let outside: [(&str, &str); 14] = [
+        ("import os, logging.handlers", "logging.Handler"),
+        ("import os; import logging.handlers", "logging.Handler"),
+        (
+            "try:\n    import logging.handlers\nexcept ImportError:\n    pass",
+            "logging.Handler",
+        ),
+        (
+            "import sys\nif sys.version_info >= (3, 8):\n    import logging.handlers",
+            "logging.Handler",
+        ),
+        (
+            "def setup():\n    import logging.handlers\n    return logging",
+            "logging.Handler",
+        ),
+        ("if True: import logging.handlers", "logging.Handler"),
+        ("import os, \\\n    logging.handlers", "logging.Handler"),
+        ("import os, compat.log as logging", "logging.Handler"),
+        (
+            "from os import path; from compat import logging",
+            "logging.Handler",
+        ),
+        (
+            "from compat import path, \\\n    logging",
+            "logging.Handler",
+        ),
+        (
+            "from logging import Formatter; from logging import Handler",
+            "Handler",
+        ),
+        ("from logging import Formatter, \\\n    Handler", "Handler"),
+        ("import os, thirdparty.handler as Handler", "Handler"),
+        (
+            "if True:\n    import thirdparty.handler as Handler",
+            "Handler",
+        ),
+    ];
+    let unread_project: [(&str, &str); 3] = [
+        ("import os, events.handler", "events.handler.Handler"),
+        (
+            "try:\n    import events.handler\nexcept ImportError:\n    pass",
+            "events.handler.Handler",
+        ),
+        (
+            "from os import path; from events.handler import Handler",
+            "Handler",
+        ),
+    ];
+    let read_project: [(&str, &str); 3] = [
+        (
+            "try:\n    from events.handler import Handler\nexcept ImportError:\n    pass",
+            "Handler",
+        ),
+        (
+            "from events.handler import (\n    handle_all,\n    Handler,\n)",
+            "Handler",
+        ),
+        ("import events.handler, os", "events.handler.Handler"),
+    ];
+    let module = |head: &str, base: &str, at: usize| {
+        format!(
+            "{head}\n\n\nclass A{at}({base}):\n    pass\n\n\n_h = A{at}()\n\n\ndef go{at}(record):\n    _h.handle(record)\n"
+        )
+    };
+    let cases: Vec<(&str, &str)> = outside
+        .iter()
+        .chain(&unread_project)
+        .chain(&read_project)
+        .copied()
+        .collect();
+    let mut project = Project::new().file("events/__init__.py", "").file(
+        "events/handler.py",
+        "def handle_all():\n    return 0\n\n\nclass Handler:\n    def handle(self, record):\n        return record\n",
+    );
+    for (at, (head, base)) in cases.iter().enumerate() {
+        project = project.file(&format!("app/m{at}.py"), &module(head, base, at));
+    }
+    project = project.file(
+        "app/nested.py",
+        "import os, sys\n\n\nclass Outer:\n    class Inner:\n        def handle(self, record):\n            return record\n\n\nclass N(Outer.Inner):\n    pass\n\n\n_n = N()\n\n\ndef nested(record):\n    _n.handle(record)\n",
+    );
+    let project = project.index();
+    let graph = project.graph();
+    let calls_of = |function: &str| outgoing(graph, &id_of(graph, "function", function));
+    let read_from = outside.len() + unread_project.len();
+    for (at, (head, base)) in cases.iter().enumerate().skip(read_from) {
+        let out = calls_of(&format!("go{at}"));
+        assert!(
+            out.contains(&HANDLE.to_string()),
+            "{head:?} / {base}: {out:?}"
+        );
+    }
+    assert_eq!(calls_of("nested"), ["Outer::Inner::handle@app/nested.py"]);
+    let namesakes: Vec<String> = cases
+        .iter()
+        .enumerate()
+        .take(read_from)
+        .filter(|(at, _)| calls_of(&format!("go{at}")).contains(&HANDLE.to_string()))
+        .map(|(_, (head, base))| format!("{head:?} / {base}"))
+        .collect();
+    assert!(namesakes.is_empty(), "{namesakes:#?}");
+}
+
 // ----- negatives -----------------------------------------------------------
 
 /// The research probe `b62-py-module-instance`, and the global's class
