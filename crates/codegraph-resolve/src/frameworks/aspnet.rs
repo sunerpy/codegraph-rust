@@ -2889,6 +2889,54 @@ public class AudioController : VersionedController
         }
     }
 
+    /// An inherited route's controller name, action and verb are read
+    /// back as written, whatever they hold but `:`, which its qualified
+    /// name puts between them: a value holding one names no route.
+    #[test]
+    fn an_inherited_routes_parts_are_read_back_as_written() {
+        const FILES: &str = "Api/Controllers/FilesController.cs";
+        const FILES_SRC: &str = r#"[ControllerName("audio-files")]
+public class FilesController : VersionedController
+{
+    [HttpGet("[action]")]
+    [ActionName("get-items")]
+    public IActionResult Items() => Ok();
+
+    [AcceptVerbs("M-SEARCH", Route = "find")]
+    public IActionResult Find() => Ok();
+
+    [HttpGet("[action]")]
+    [ActionName("a:b")]
+    public IActionResult Colon() => Ok();
+
+    [AcceptVerbs("X:Y", Route = "odd")]
+    public IActionResult Odd() => Ok();
+}
+"#;
+        const ODD: &str = "Api/Controllers/OddController.cs";
+        const ODD_SRC: &str = "[ControllerName(\"x:y\")]\npublic class OddController : VersionedController\n{\n    [HttpGet]\n    public IActionResult Get() => Ok();\n}\n";
+        assert_eq!(
+            names(&aspnet(FILES, FILES_SRC)),
+            ["GET /get-items", "M-SEARCH /find"]
+        );
+        assert!(names(&aspnet(ODD, ODD_SRC)).is_empty());
+        let ctx = with_routes(RouteCtx::default(), FILES, FILES_SRC)
+            .file(BASE_FILE, BASE_SRC)
+            .routes(
+                BASE_FILE,
+                vec![
+                    csharp(NodeKind::Class, "BaseApiController", BASE_FILE, 7),
+                    csharp(NodeKind::Class, "VersionedController", BASE_FILE, 11),
+                ],
+            );
+        for ctx in [reversed(&ctx), ctx] {
+            assert_eq!(
+                sorted(renamed_to(&ctx)),
+                ["GET /audio-files/get-items", "M-SEARCH /audio-files/find"]
+            );
+        }
+    }
+
     /// KEEP-RUST: colby takes the first class of the name that gives a
     /// template.
     #[test]
