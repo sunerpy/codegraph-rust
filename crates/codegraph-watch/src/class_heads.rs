@@ -46,9 +46,9 @@
 //! class naming it imports it, which an import statement elsewhere may move
 //! (`lib.py` re-exporting another `Base`): the calls through the instances
 //! of every Python class a changed file declares, before or after the
-//! change, and of the classes below one, or below a name an import
-//! statement that came or went binds or re-exports, at most five levels
-//! down the rows' heads, each level read through the names stored imports
+//! change, of each name an import statement that came or went binds or
+//! re-exports (`pkg/__init__.py` re-exporting another `Service`), and of
+//! the classes below one of these at most five levels down the rows' heads, each level read through the names stored imports
 //! bind its classes to (`from base import Base as B`, `class Child(B)`),
 //! are re-resolved at their sites as well, however many there are. The
 //! instances are found by the stored values of the modules' variables (`=
@@ -766,6 +766,10 @@ pub(crate) fn class_head_refresh(
         .map(|entry| entry.name.clone())
         .collect();
     let mut instance_classes: BTreeSet<String> = declared.clone();
+    // A name such a statement binds or re-exports may now be another class
+    // for a module that builds its instance through it (`from pkg import
+    // Service`, `_svc = Service()`).
+    instance_classes.extend(python_imports.iter().cloned());
     let roots: BTreeSet<String> = declared.union(python_imports).cloned().collect();
     let mut aliases: Option<PythonImportAliases> = None;
     if !roots.is_empty() {
