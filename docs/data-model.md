@@ -577,12 +577,12 @@ names. A Vue, Svelte or Astro script's declarations carry the component's
 language and have no entry. A TypeScript or JavaScript head is read from its
 keyword to its body, past its type parameters, over at most eight lines. A
 Python head is read to the `)` that closes its base list, past a PEP 695 type
-parameter list, with its type arguments left out and a factory base as its
-class and arguments. A file with no such declaration has no row. They are
-written, withdrawn and checked like the head rows under `class_heads_version`
-(3); a sync that finds it missing
-or at another version re-resolves every file such a walk reads once and rebuilds
-the rows. Neither is a canonical surface.
+parameter list, with its type arguments left out, a factory base as its
+class and arguments and a plain function's call as its arguments. A file
+with no such declaration has no row. They are written, withdrawn and checked
+like the head rows under `class_heads_version` (3); a sync that finds it
+missing or at another version re-resolves every file such a walk reads once
+and rebuilds the rows. Neither is a canonical surface.
 
 Lua module rows record what a Lua call in another file reads of a Lua file:
 `lua_module:<path>` holds the JSON `{"locals", "reads", "globals", "surface"}`:

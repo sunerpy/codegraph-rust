@@ -876,13 +876,15 @@ to match.
   that closes it and past a PEP 695 type parameter list, with these
   differences (`python_base_list.rs`). Strings are blanked as well as
   comments, so a `#` or a bracket in a string neither ends nor opens
-  anything, and a backslash continuation before the list is read; a head over
-  16 KiB reads as having no bases. Each top-level item is read by its shape: a
-  subscript of a subscript (`Base[int][str]`), a call of a plain name
-  (`with_metaclass(Meta, Base)`) or any other computed base gives the walk no
-  supertype, where colby's word reading takes `Base`, `with_metaclass` and
-  `Meta`, and a factory base (`X.f(A, key=B)`) gives `X` and its positional
-  name arguments only. The bases a call through an instance or a method value
+  anything, and a backslash continuation, before the list or inside it, is
+  white space; a head over 16 KiB reads as having no bases. Each top-level
+  item is read by its shape, where colby's word reading takes every word of
+  the list: a subscript of a subscript (`Base[int][str]`) or any other
+  computed base gives the walk no supertype; a factory base (`X.f(A, key=B)`)
+  gives `X` and its positional name arguments only; a call of a plain name
+  gives its positional name arguments and not the function
+  (`with_metaclass(Meta, Base)` gives `Meta` and `Base`, colby's also
+  `with_metaclass`). The bases a call through an instance or a method value
   reads (`member_value::python_bases`) take a factory base's class and
   arguments too, as the class-name walk does; colby's `pythonBases` takes
   none.
