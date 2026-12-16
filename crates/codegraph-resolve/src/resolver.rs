@@ -3540,6 +3540,20 @@ impl ReferenceResolver {
 
     /// Create edges from resolved references (`createEdges`, `index.ts:1546-1614`).
     pub fn create_edges(&self, resolved: &[ResolvedRef], store: &Store) -> Vec<Edge> {
+        // The kind of each node a promotion below asks about, read once: the
+        // store does not change while the edges are made.
+        let mut kinds: HashMap<String, Option<NodeKind>> = HashMap::new();
+        let mut kind_of = |id: &str| -> Option<NodeKind> {
+            if let Some(kind) = kinds.get(id) {
+                return *kind;
+            }
+            let kind = match store.node_by_id(id) {
+                Ok(Some(node)) => Some(node.kind),
+                _ => None,
+            };
+            kinds.insert(id.to_string(), kind);
+            kind
+        };
         resolved
             .iter()
             .flat_map(|reference| {
@@ -3559,33 +3573,26 @@ impl ReferenceResolver {
                 };
 
                 // Promote extends → implements (index.ts:756-764).
-                if kind == EdgeKind::Extends {
-                    if let Ok(Some(target_node)) = store.node_by_id(&reference.target_node_id) {
-                        if matches!(target_node.kind, NodeKind::Interface | NodeKind::Protocol) {
-                            if let Ok(Some(source_node)) =
-                                store.node_by_id(&reference.original.from_node_id)
-                            {
-                                if !matches!(
-                                    source_node.kind,
-                                    NodeKind::Interface | NodeKind::Protocol
-                                ) {
-                                    kind = EdgeKind::Implements;
-                                }
-                            }
-                        }
-                    }
+                if kind == EdgeKind::Extends
+                    && matches!(
+                        kind_of(&reference.target_node_id),
+                        Some(NodeKind::Interface | NodeKind::Protocol)
+                    )
+                    && kind_of(&reference.original.from_node_id).is_some_and(|source| {
+                        !matches!(source, NodeKind::Interface | NodeKind::Protocol)
+                    })
+                {
+                    kind = EdgeKind::Implements;
                 }
 
                 // Promote calls → instantiates (index.ts:771-776).
-                if kind == EdgeKind::Calls {
-                    if let Ok(Some(target_node)) = store.node_by_id(&reference.target_node_id) {
-                        if matches!(
-                            target_node.kind,
-                            NodeKind::Class | NodeKind::Struct | NodeKind::Union
-                        ) {
-                            kind = EdgeKind::Instantiates;
-                        }
-                    }
+                if kind == EdgeKind::Calls
+                    && matches!(
+                        kind_of(&reference.target_node_id),
+                        Some(NodeKind::Class | NodeKind::Struct | NodeKind::Union)
+                    )
+                {
+                    kind = EdgeKind::Instantiates;
                 }
 
                 // One reference can name several targets — a navigation whose
