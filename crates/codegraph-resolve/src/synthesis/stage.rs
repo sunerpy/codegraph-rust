@@ -2,11 +2,10 @@
 //! order, the merge, and the replacement (upstream `synthesizeCallbackEdges`
 //! and `SynthesisStage`).
 
-use std::cell::{OnceCell, RefCell};
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::Result;
@@ -21,17 +20,18 @@ use rayon::prelude::*;
 
 use super::context::ViewContext;
 use super::footprint::{
-    GateInput, PASS_RECORD_VERSION, PassRecord, PassRecordHead, Predicate, Recorder,
-    STAGE_RECORD_SCHEME, Slice, StageRecord, TextGate, decode_output_row, keys,
+    Footprint, GateInput, PASS_RECORD_VERSION, PassRecord, PassRecordHead, Predicate, Recorder,
+    STAGE_RECORD_SCHEME, Slice, StageRecord, TableFootprints, TableReaders, TextGate,
+    decode_output_row, keys,
 };
 use super::inputs::{INPUTS_KEY, Inputs, UnindexedReader};
 use super::reuse::{Now, Probe, rerun_reason};
+use super::shared_store::{SharedStore, SharedStoreContext, StoreRef};
 use super::{
     EDGES_KEY_SUFFIX, PASS_KEY_PREFIX, STAGE_KEY, angular, arkui, c_fnptr, callback, dispatch,
     erlang, framework, go, go_dispatch, go_func_field, goframe, iface, is_synthesized, jsx, links,
     nix, react_native, registry, sveltekit, tier, vue,
 };
-use crate::context::StoreResolutionContext;
 use crate::frameworks::route_href::{RouteTableObserver, RouteTables};
 
 /// What one run of the stage did.
@@ -283,6 +283,200 @@ const PASSES: &[(&str, Gate, Pass)] = &[
     ("nixOptionEdges", nix::gate, nix::option_path_edges),
 ];
 
+/// The passes that take longest on large projects, by a rough relative
+/// cost (upstream `SYNTH_PASS_COST_HINT`, its weights measured again on
+/// this engine): passes that run at once start in this order, the heaviest
+/// first, so the longest ones do not wait behind short ones; a pass not
+/// listed starts after these, in registry order. A wrong weight costs wall
+/// time, never edges: the merge reads the passes' outputs in registry order.
+const PASS_COST_HINT: &[(&str, u32)] = &[
+    ("cFnPtrEdges", 100),
+    ("fieldEdges", 70),
+    ("tierEdges", 68),
+    ("registryEdges", 60),
+    ("goFuncFieldEdges", 40),
+    ("ginEdges", 30),
+    ("emitterEdges", 25),
+    ("ifaceEdges", 20),
+    ("jsxEdges", 15),
+    ("vueEdges", 12),
+    ("vuexEdges", 10),
+    ("piniaEdges", 5),
+];
+
+/// The relative cost [`PASS_COST_HINT`] gives `pass`; 0 when not listed.
+fn cost_hint(pass: &str) -> u32 {
+    PASS_COST_HINT
+        .iter()
+        .find(|(name, _)| *name == pass)
+        .map_or(0, |(_, cost)| *cost)
+}
+
+/// The fewest indexed files a stage runs its passes at once for: below it
+/// every pass is quick, most of its time is the store's queries, which the
+/// lock runs one at a time anyway, and waking the pool's threads is no gain.
+const PARALLEL_MIN_FILES: usize = 32;
+
+/// The most threads a stage runs passes on at once (upstream sizes its
+/// worker pool at six at most): the heaviest pass bounds the stage, and more
+/// threads than this only contend for the one store connection and the CPU.
+const MAX_PASS_LANES: usize = 6;
+
+/// How a stage run hands its passes to the pool: at once from
+/// [`PARALLEL_MIN_FILES`] indexed files on, the heaviest first. Only a test
+/// sets another bound, starts the passes the other way round or logs which
+/// ran at once.
+#[derive(Clone)]
+struct Dispatch {
+    /// The fewest indexed files the passes run at once for.
+    min_files: usize,
+    /// Tests: the passes start in the reverse of the cost order.
+    #[cfg(test)]
+    reversed: bool,
+    /// Tests: each pass that ran on a lane, as it ends.
+    #[cfg(test)]
+    ran_at_once: Option<Arc<Mutex<Vec<&'static str>>>>,
+}
+
+impl Default for Dispatch {
+    fn default() -> Self {
+        Self {
+            min_files: PARALLEL_MIN_FILES,
+            #[cfg(test)]
+            reversed: false,
+            #[cfg(test)]
+            ran_at_once: None,
+        }
+    }
+}
+
+/// What running one step made: its edges, what it read and how long it
+/// took.
+type StepRun = (Vec<Edge>, Footprint, Duration);
+
+/// `step` run over `stage` in a [`View`] of its own.
+fn run_step(stage: &Stage<'_>, step: Pass) -> Result<StepRun> {
+    let started = Instant::now();
+    let view = View::new(stage);
+    view.recorder.begin_pass();
+    let made = step(&view)?;
+    let footprint = view.recorder.end_pass();
+    Ok((made, footprint, started.elapsed()))
+}
+
+/// Each of `passes` run over `stage`, its result in `passes`' order, up to
+/// the first that fails: when the stage [`Stage::dispatches`] them, at once
+/// on up to [`MAX_PASS_LANES`] threads, the calling thread and threads of
+/// the pool the stage runs in, each thread taking the next pass from one
+/// queue, the heaviest first ([`PASS_COST_HINT`]); otherwise one after
+/// another. The calling thread takes the heaviest pass before the others
+/// start. With glibc, where each thread allocates from an arena of its own
+/// and one arena's free memory is not another's, that pass then reuses the
+/// memory the calling thread freed before the stage, as in a run one after
+/// another; with other allocators (mimalloc in the static Linux builds) the
+/// choice does no harm. A pass reads only the stage and its own view, so
+/// each makes and records what it would alone. The caller takes the results
+/// in order and stops at the error that ends them. A failure is what a run
+/// one after another meets first, the first in `passes`' order whichever
+/// failed first in time: an error ends the results, a panic goes on from
+/// here with its own payload. At once, a pass after a failure already seen
+/// is not started, and one that started runs to its end and is dropped.
+fn run_passes(stage: &Stage<'_>, passes: &[(&'static str, Pass)]) -> Result<Vec<Result<StepRun>>> {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    if !stage.dispatches(passes.len())? {
+        let mut runs = Vec::with_capacity(passes.len());
+        for &(_, pass) in passes {
+            let run = run_step(stage, pass);
+            let failed = run.is_err();
+            runs.push(run);
+            if failed {
+                break;
+            }
+        }
+        return Ok(runs);
+    }
+    // The passes as (cost, place) pairs, the heaviest first, no two alike.
+    // The pairs are sorted rather than the places: the release build
+    // inlines `<[usize]>::reverse` into code reference resolution runs, and
+    // a sort of `usize`s here would give it another caller.
+    let mut by_cost: Vec<(Reverse<u32>, usize)> = passes
+        .iter()
+        .enumerate()
+        .map(|(at, &(name, _))| (Reverse(cost_hint(name)), at))
+        .collect();
+    by_cost.sort_unstable();
+    #[cfg(test)]
+    if stage.dispatch.reversed {
+        by_cost.reverse();
+    }
+    let order: Vec<usize> = by_cost.into_iter().map(|(_, at)| at).collect();
+    // A slot per pass, written once by the lane that runs it (a panic's
+    // payload is `Send` but not `Sync`, so a lock rather than a cell).
+    let runs: Vec<Mutex<Option<std::thread::Result<Result<StepRun>>>>> =
+        passes.iter().map(|_| Mutex::new(None)).collect();
+    let next = AtomicUsize::new(0);
+    // The first pass in `passes`' order seen failing so far: a pass after it
+    // is never one a run one after another reaches.
+    let first_failed = AtomicUsize::new(usize::MAX);
+    let lanes = rayon::current_num_threads()
+        .min(MAX_PASS_LANES)
+        .min(passes.len());
+    // A pass after the first failure seen is not started. A pass's panic is
+    // kept as its result, so that the other lanes go on and the first
+    // failure in order is the one that goes on.
+    let run_at = |at: usize| {
+        if at > first_failed.load(Relaxed) {
+            return;
+        }
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_step(stage, passes[at].1)
+        }));
+        if !matches!(run, Ok(Ok(_))) {
+            first_failed.fetch_min(at, Relaxed);
+        }
+        #[cfg(test)]
+        if let Some(ran) = &stage.dispatch.ran_at_once {
+            ran.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(passes[at].0);
+        }
+        *runs[at].lock().unwrap_or_else(PoisonError::into_inner) = Some(run);
+    };
+    // Each lane takes the next pass in `order` until none is left. A thread
+    // that waits inside a pass's own rayon work may run another lane
+    // meanwhile; no pass holds a lock across such work.
+    let lane = || {
+        while let Some(&at) = order.get(next.fetch_add(1, Relaxed)) {
+            run_at(at);
+        }
+    };
+    // The calling thread is a lane, and takes the first pass in `order`
+    // before the other lanes start.
+    rayon::in_place_scope(|scope| {
+        let first = order[next.fetch_add(1, Relaxed)];
+        for _ in 1..lanes {
+            scope.spawn(|_| lane());
+        }
+        run_at(first);
+        lane();
+    });
+    let mut results = Vec::with_capacity(passes.len());
+    for run in runs {
+        // A pass is passed over only after one before it failed, which ends
+        // this loop first.
+        let run = run.into_inner().unwrap_or_else(PoisonError::into_inner);
+        match run.expect("each pass before a failure ran") {
+            Ok(Ok(run)) => results.push(Ok(run)),
+            Ok(Err(error)) => {
+                results.push(Err(error));
+                break;
+            }
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+    Ok(results)
+}
+
 /// Compute every synthesized edge over `store`'s base graph and replace the
 /// stored ones with them in one transaction, reading the files the index
 /// does not hold within `options`' scan scope. The same transaction records
@@ -302,10 +496,24 @@ pub fn run_stage_timed(
     project_root: &Path,
     options: &ExtractOptions,
 ) -> Result<(StageStats, StageTimings)> {
+    run_stage_dispatching(store, project_root, options, Dispatch::default())
+}
+
+/// [`run_stage_timed`], its passes handed to the pool as `dispatch` says.
+fn run_stage_dispatching(
+    store: &mut Store,
+    project_root: &Path,
+    options: &ExtractOptions,
+    dispatch: Dispatch,
+) -> Result<(StageStats, StageTimings)> {
     let mut timings = StageTimings::default();
-    let mut view = View::new(store, project_root, options.max_file_size);
-    view.unindexed = Some(UnindexedReader::new(project_root, options));
-    let output = synthesize_in(view, &mut timings)?;
+    let output = {
+        let shared = Mutex::new(&mut *store);
+        let mut stage = Stage::new(&shared, project_root, options.max_file_size);
+        stage.unindexed = Some(UnindexedReader::new(project_root, options));
+        stage.dispatch = dispatch;
+        synthesize_in(stage, &mut timings)?
+    };
     let started = Instant::now();
     let rows = output.rows(options)?;
     timings.inputs = started.elapsed();
@@ -349,13 +557,27 @@ pub fn run_stage_reusing(
     options: &ExtractOptions,
     changes: &ChangeSet,
 ) -> Result<Option<(StageStats, StageTimings)>> {
+    run_stage_reusing_dispatching(store, project_root, options, changes, Dispatch::default())
+}
+
+/// [`run_stage_reusing`], the passes it runs again handed to the pool as
+/// `dispatch` says.
+fn run_stage_reusing_dispatching(
+    store: &mut Store,
+    project_root: &Path,
+    options: &ExtractOptions,
+    changes: &ChangeSet,
+    dispatch: Dispatch,
+) -> Result<Option<(StageStats, StageTimings)>> {
     let mut timings = StageTimings::default();
     let output = {
-        let mut view = View::new(store, project_root, options.max_file_size);
-        view.unindexed = Some(UnindexedReader::new(project_root, options));
+        let shared = Mutex::new(&mut *store);
+        let mut stage = Stage::new(&shared, project_root, options.max_file_size);
+        stage.unindexed = Some(UnindexedReader::new(project_root, options));
+        stage.dispatch = dispatch;
         let Some(output) = synthesize_reusing(
-            &mut view,
-            store,
+            &mut stage,
+            StoreRef::Shared(&shared),
             project_root,
             options,
             changes,
@@ -444,25 +666,32 @@ fn edges_key(step: &str) -> String {
 /// A step's stored record head: `None` when it is missing, does not read
 /// as this layout, or is of another version, the single-row layout of
 /// version 1 among them, so a record is never read in part.
-fn record_head(store: &Store, step: &str) -> Result<Option<PassRecordHead>> {
+fn record_head(store: StoreRef<'_>, step: &str) -> Result<Option<PassRecordHead>> {
     Ok(store
-        .get_project_metadata(&head_key(step))?
+        .read(|store| store.get_project_metadata(&head_key(step)))?
         .and_then(|row| serde_json::from_str::<PassRecordHead>(&row).ok())
         .filter(|head| head.version == PASS_RECORD_VERSION))
 }
 
 /// Whether `step`'s output row is there with the length its head names,
 /// read from the row's header (`octet_length`), not its text.
-fn edges_row_present(store: &Store, step: &str, head: &PassRecordHead) -> Result<bool> {
-    Ok(store.project_metadata_bytes(&edges_key(step))? == Some(head.edges_bytes))
+fn edges_row_present(store: StoreRef<'_>, step: &str, head: &PassRecordHead) -> Result<bool> {
+    Ok(
+        store.read(|store| store.project_metadata_bytes(&edges_key(step)))?
+            == Some(head.edges_bytes),
+    )
 }
 
 /// A step's recorded raw output, read to be merged: `None` when its row is
 /// missing, is not the one its head names (length and SHA-256), or does not
 /// decode (base64, inflate, JSON).
-fn recorded_edges(store: &Store, step: &str, head: &PassRecordHead) -> Result<Option<Vec<Edge>>> {
+fn recorded_edges(
+    store: StoreRef<'_>,
+    step: &str,
+    head: &PassRecordHead,
+) -> Result<Option<Vec<Edge>>> {
     Ok(store
-        .get_project_metadata(&edges_key(step))?
+        .read(|store| store.get_project_metadata(&edges_key(step)))?
         .filter(|row| head.holds(row))
         .and_then(|row| output_edges(&row)))
 }
@@ -473,18 +702,18 @@ fn output_edges(row: &str) -> Option<Vec<Edge>> {
     serde_json::from_str::<Vec<Edge>>(&json).ok()
 }
 
-/// The stage over `view` keeping each step its record vouches for (see
+/// The stage over `stage` keeping each step its record vouches for (see
 /// [`run_stage_reusing`]); `None` when the records cannot vouch for it.
 fn synthesize_reusing(
-    view: &mut View<'_>,
-    store: &Store,
+    stage: &mut Stage<'_>,
+    store: StoreRef<'_>,
     project_root: &Path,
     options: &ExtractOptions,
     changes: &ChangeSet,
     timings: &mut StageTimings,
 ) -> Result<Option<ReusingOutput>> {
     let started = Instant::now();
-    let languages = view.file_languages()?;
+    let languages = stage.file_languages()?;
     let mut language_names: Vec<String> = languages
         .iter()
         .map(|language| language.as_str().to_string())
@@ -505,7 +734,7 @@ fn synthesize_reusing(
             .collect(),
     };
     let recorded = store
-        .get_project_metadata(STAGE_KEY)?
+        .read(|store| store.get_project_metadata(STAGE_KEY))?
         .and_then(|row| serde_json::from_str::<StageRecord>(&row).ok());
     if recorded.as_ref() != Some(&expected) {
         return Ok(None);
@@ -544,7 +773,7 @@ fn synthesize_reusing(
         }
         let started = Instant::now();
         let head = &heads[name];
-        if rerun_reason(head, &probe, &now, view)?.is_none() {
+        if rerun_reason(head, &probe, &now, &View::new(stage))?.is_none() {
             read.extend(head.unindexed.clone());
             prerequisites.push((*name, None));
             reused += 1;
@@ -560,16 +789,14 @@ fn synthesize_reusing(
         let Some(before) = recorded_edges(store, name, head)? else {
             return Ok(None);
         };
-        if !overlay_kept(view, store, &heads, &mut prerequisites, overlaid)? {
+        if !overlay_kept(stage, store, &heads, &mut prerequisites, overlaid)? {
             return Ok(None);
         }
-        view.recorder.begin_pass();
-        let made = step(view)?;
-        let footprint = view.recorder.end_pass();
+        let (made, footprint, _) = run_step(stage, *step)?;
         probe.moved_overlay(&before, &made);
         read.extend(footprint.unindexed.clone());
         records.push((*name, PassRecord::new(&made, &footprint)));
-        view.overlay.extend(made.iter().cloned());
+        stage.overlay.extend(made.iter().cloned());
         prerequisites.push((*name, Some(made)));
         overlaid = prerequisites.len();
         rerun |= 1 << at;
@@ -584,7 +811,7 @@ fn synthesize_reusing(
         }
         let started = Instant::now();
         let head = &heads[name];
-        let keep = rerun_reason(head, &probe, &now, view)?.is_none();
+        let keep = rerun_reason(head, &probe, &now, &View::new(stage))?.is_none();
         if keep {
             read.extend(head.unindexed.clone());
         }
@@ -614,7 +841,7 @@ fn synthesize_reusing(
     }
     // The outputs are merged: the kept steps' are read, a pass that runs
     // again and scans files has the texts read at once, as a whole run does.
-    if !overlay_kept(view, store, &heads, &mut prerequisites, overlaid)? {
+    if !overlay_kept(stage, store, &heads, &mut prerequisites, overlaid)? {
         return Ok(None);
     }
     if decided
@@ -622,11 +849,20 @@ fn synthesize_reusing(
         .any(|(_, _, _, keep, gated, _)| !keep && *gated)
     {
         let started = Instant::now();
-        view.read_texts()?;
+        stage.read_texts()?;
         timings.read = started.elapsed();
     }
+    // The passes that run again run first, at once when the stage
+    // dispatches them; then each pass in registry order takes its kept
+    // output or its run's, stopping where a run one after another would.
+    let again: Vec<(&'static str, Pass)> = decided
+        .iter()
+        .filter(|(_, _, _, keep, _, _)| !keep)
+        .map(|(_, name, pass, _, _, _)| (*name, *pass))
+        .collect();
+    let mut runs = run_passes(stage, &again)?.into_iter();
     let mut passes = Vec::with_capacity(decided.len());
-    for (at, name, pass, keep, _, decide) in decided {
+    for (at, name, _, keep, _, decide) in decided {
         if keep {
             let started = Instant::now();
             let Some(edges) = recorded_edges(store, name, &heads[name])? else {
@@ -637,22 +873,19 @@ fn synthesize_reusing(
             timings.kept.push((name, decide + started.elapsed()));
             continue;
         }
-        let started = Instant::now();
-        view.recorder.begin_pass();
-        let made = pass(view)?;
-        let footprint = view.recorder.end_pass();
+        let (made, footprint, took) = runs.next().expect("each pass that runs again ran")?;
         read.extend(footprint.unindexed.clone());
         records.push((name, PassRecord::new(&made, &footprint)));
         passes.push(made);
         rerun |= 1 << (PREREQUISITES.len() + at);
-        timings.passes.push((name, decide + started.elapsed()));
+        timings.passes.push((name, decide + took));
     }
     let edges: Vec<Edge> = prerequisites
         .into_iter()
         .flat_map(|(_, made)| made.unwrap_or_default())
         .collect();
     let started = Instant::now();
-    let edges = combine(edges, passes, &MockGuard::of(view.store)?)?;
+    let edges = combine(edges, passes, &MockGuard::of(store)?)?;
     timings.merge = started.elapsed();
     Ok(Some(ReusingOutput {
         edges: Some(edges),
@@ -668,8 +901,8 @@ fn synthesize_reusing(
 /// into `prerequisites` and the overlay in step order, before a later step
 /// reads them; `false` when an output row is not the one its head names.
 fn overlay_kept(
-    view: &mut View<'_>,
-    store: &Store,
+    stage: &mut Stage<'_>,
+    store: StoreRef<'_>,
     heads: &HashMap<&'static str, PassRecordHead>,
     prerequisites: &mut [(&'static str, Option<Vec<Edge>>)],
     from: usize,
@@ -679,7 +912,7 @@ fn overlay_kept(
             let Some(edges) = recorded_edges(store, step, &heads[step])? else {
                 return Ok(false);
             };
-            view.overlay.extend(edges.iter().cloned());
+            stage.overlay.extend(edges.iter().cloned());
             *made = Some(edges);
         }
     }
@@ -735,9 +968,10 @@ pub(super) fn gate_named(name: &str) -> Option<&'static TextGate> {
 /// Every synthesized edge over `store`'s base graph: each prerequisite
 /// step's, and each pass's merged in registry order, sorted. It reads the
 /// indexed files only, never a file the index does not hold.
-pub fn synthesize(store: &Store, project_root: &Path, max_file_size: u64) -> Result<Vec<Edge>> {
+pub fn synthesize(store: &mut Store, project_root: &Path, max_file_size: u64) -> Result<Vec<Edge>> {
+    let shared = Mutex::new(store);
     Ok(synthesize_in(
-        View::new(store, project_root, max_file_size),
+        Stage::new(&shared, project_root, max_file_size),
         &mut StageTimings::default(),
     )?
     .edges)
@@ -748,13 +982,14 @@ pub fn synthesize(store: &Store, project_root: &Path, max_file_size: u64) -> Res
 /// the record tests compare with.
 #[doc(hidden)]
 pub fn stage_rows(
-    store: &Store,
+    store: &mut Store,
     project_root: &Path,
     options: &ExtractOptions,
 ) -> Result<Vec<(String, String)>> {
-    let mut view = View::new(store, project_root, options.max_file_size);
-    view.unindexed = Some(UnindexedReader::new(project_root, options));
-    synthesize_in(view, &mut StageTimings::default())?.rows(options)
+    let shared = Mutex::new(store);
+    let mut stage = Stage::new(&shared, project_root, options.max_file_size);
+    stage.unindexed = Some(UnindexedReader::new(project_root, options));
+    synthesize_in(stage, &mut StageTimings::default())?.rows(options)
 }
 
 /// Each step whose gate opens over `store`, run alone in a view of its own
@@ -764,28 +999,28 @@ pub fn stage_rows(
 /// (W9-00 row 27's control of the footprints).
 #[doc(hidden)]
 pub fn records_alone(
-    store: &Store,
+    store: &mut Store,
     project_root: &Path,
     options: &ExtractOptions,
 ) -> Result<Vec<(String, String)>> {
     let languages: HashSet<Language> = store.file_languages()?.into_iter().collect();
     let steps: Vec<&(&str, Gate, Pass)> = PREREQUISITES.iter().chain(PASSES).collect();
+    let shared = Mutex::new(store);
     let mut rows = Vec::new();
     for (index, (name, gate, run)) in steps.iter().enumerate() {
         if !gate(&languages) {
             continue;
         }
-        let mut view = View::new(store, project_root, options.max_file_size);
-        view.unindexed = Some(UnindexedReader::new(project_root, options));
+        let mut stage = Stage::new(&shared, project_root, options.max_file_size);
+        stage.unindexed = Some(UnindexedReader::new(project_root, options));
         for (at, (_, gate, step)) in PREREQUISITES.iter().enumerate() {
             if at < index && gate(&languages) {
-                let made = step(&view)?;
-                view.overlay.extend(made);
+                let made = step(&View::new(&stage))?;
+                stage.overlay.extend(made);
             }
         }
-        view.recorder.begin_pass();
-        let made = run(&view)?;
-        let written = PassRecord::new(&made, &view.recorder.end_pass()).to_rows()?;
+        let (made, footprint, _) = run_step(&stage, *run)?;
+        let written = PassRecord::new(&made, &footprint).to_rows()?;
         rows.push((head_key(name), written.head_row));
         rows.push((edges_key(name), written.edges_row));
     }
@@ -847,47 +1082,53 @@ pub(super) fn options_digest(options: &ExtractOptions) -> String {
     ))
 }
 
-/// The stage over `view`, with what it read beside the index and each
-/// step's record, timing its parts into `timings`.
-fn synthesize_in(mut view: View<'_>, timings: &mut StageTimings) -> Result<StageOutput> {
+/// The stage over `stage`, with what it read beside the index and each
+/// step's record, timing its parts into `timings`: the prerequisite steps
+/// one after another, each adding its edges to the overlay the later steps
+/// read; then the passes, which read the overlay and not one another, at
+/// once when the stage dispatches them ([`run_passes`]), merged in registry
+/// order.
+fn synthesize_in(mut stage: Stage<'_>, timings: &mut StageTimings) -> Result<StageOutput> {
     let started = Instant::now();
-    view.read_texts()?;
-    let languages = view.file_languages()?;
+    stage.read_texts()?;
+    let languages = stage.file_languages()?;
     timings.read = started.elapsed();
     let mut edges = Vec::new();
     let mut records = Vec::new();
     let mut rerun = 0_u64;
     for (at, (name, gate, step)) in PREREQUISITES.iter().enumerate() {
         if gate(&languages) {
-            let started = Instant::now();
-            view.recorder.begin_pass();
-            let made = step(&view)?;
-            records.push((*name, PassRecord::new(&made, &view.recorder.end_pass())));
-            view.overlay.extend(made.iter().cloned());
+            let (made, footprint, took) = run_step(&stage, *step)?;
+            records.push((*name, PassRecord::new(&made, &footprint)));
+            stage.overlay.extend(made.iter().cloned());
             edges.extend(made);
             rerun |= 1 << at;
-            timings.passes.push((*name, started.elapsed()));
+            timings.passes.push((*name, took));
         }
     }
-    let mut passes = Vec::with_capacity(PASSES.len());
-    for (at, (name, gate, pass)) in PASSES.iter().enumerate() {
-        if gate(&languages) {
-            let started = Instant::now();
-            view.recorder.begin_pass();
-            let made = pass(&view)?;
-            records.push((*name, PassRecord::new(&made, &view.recorder.end_pass())));
-            passes.push(made);
-            rerun |= 1 << (PREREQUISITES.len() + at);
-            timings.passes.push((*name, started.elapsed()));
-        }
+    let gated: Vec<(usize, &'static str, Pass)> = PASSES
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, gate, _))| gate(&languages))
+        .map(|(at, (name, _, pass))| (at, *name, *pass))
+        .collect();
+    let to_run: Vec<(&'static str, Pass)> =
+        gated.iter().map(|&(_, name, pass)| (name, pass)).collect();
+    let mut passes = Vec::with_capacity(gated.len());
+    for ((at, name, _), run) in gated.into_iter().zip(run_passes(&stage, &to_run)?) {
+        let (made, footprint, took) = run?;
+        records.push((name, PassRecord::new(&made, &footprint)));
+        passes.push(made);
+        rerun |= 1 << (PREREQUISITES.len() + at);
+        timings.passes.push((name, took));
     }
-    let read = view
+    let read = stage
         .unindexed
         .take()
         .map(UnindexedReader::into_inputs)
         .unwrap_or_default();
     let started = Instant::now();
-    let edges = combine(edges, passes, &MockGuard::of(view.store)?)?;
+    let edges = combine(edges, passes, &MockGuard::of(stage.store())?)?;
     timings.merge = started.elapsed();
     let mut languages: Vec<String> = languages
         .iter()
@@ -942,7 +1183,7 @@ fn merge(passes: Vec<Vec<Edge>>, mocks: &MockGuard<'_>) -> Result<Vec<Edge>> {
 struct MockGuard<'a> {
     /// The store the edges' sources are read from; none when no mock is
     /// indexed.
-    store: Option<&'a Store>,
+    store: Option<StoreRef<'a>>,
     ids: HashSet<String>,
 }
 
@@ -951,12 +1192,12 @@ impl<'a> MockGuard<'a> {
     /// through the view, so no step's footprint records the file list; the
     /// store returns only the mocks' paths, so a project without one reads
     /// no path.
-    fn of(store: &'a Store) -> Result<Self> {
+    fn of(store: StoreRef<'a>) -> Result<Self> {
         let mut ids = HashSet::new();
-        for path in store.manual_mock_file_paths()? {
+        for path in store.read(Store::manual_mock_file_paths)? {
             ids.extend(
                 store
-                    .nodes_by_file_path(&path)?
+                    .read(|store| store.nodes_by_file_path(&path))?
                     .into_iter()
                     .map(|node| node.id),
             );
@@ -986,7 +1227,7 @@ impl<'a> MockGuard<'a> {
             return Ok(false);
         }
         Ok(store
-            .node_by_id(&edge.source)?
+            .read(|store| store.node_by_id(&edge.source))?
             .is_some_and(|source| !is_test_path(&source.file_path)))
     }
 }
@@ -1049,44 +1290,168 @@ const LAYOUT_AND_CALLABLE_KINDS: [&str; 4] = ["struct", "union", "function", "me
 /// The node kinds of [`Store::enclosing_candidates_by_file_path`].
 const ENCLOSING_KINDS: [&str; 3] = ["function", "method", "component"];
 
-/// What a pass reads: the base graph and the indexed files' text, each read
-/// recorded into the pass's footprint (W9-00 row 27, `footprint.rs`).
-pub(super) struct View<'a> {
-    store: &'a Store,
+/// `let $stage` (mutable) be a [`Stage`] over `$store`, a `&mut Store`, its
+/// lock beside it in the caller's scope (tests only).
+#[cfg(test)]
+macro_rules! test_stage {
+    ($stage:ident, $store:expr, $root:expr, $max:expr) => {
+        let shared = ::std::sync::Mutex::new($store);
+        #[allow(unused_mut)]
+        let mut $stage = $crate::synthesis::stage::Stage::new(&shared, $root, $max);
+    };
+}
+#[cfg(test)]
+pub(super) use test_stage;
+
+/// What the steps of one stage run share: the base graph's store behind one
+/// lock, the prerequisite steps' edges, the indexed files' rows and texts
+/// read once, the reader of the files the index does not hold, and the
+/// routers' route tables with what each one's build read. It is `Sync`: the
+/// passes read it at once from several threads, each through a [`View`] of
+/// its own.
+pub(super) struct Stage<'a> {
+    /// The store, one call at a time on any thread.
+    store: &'a (dyn SharedStore + 'a),
     project_root: PathBuf,
     max_file_size: u64,
     /// The edges of the stage's [`PREREQUISITES`], which the later steps
-    /// and the passes read beside the base graph's.
+    /// and the passes read beside the base graph's. Only the stage adds to
+    /// it, between steps.
     overlay: Overlay,
-    texts: RefCell<HashMap<String, Read>>,
-    /// Every indexed file's row, read the first time a pass walks them.
-    files: OnceCell<FileTable>,
+    /// Every indexed file's read, taken at once before the steps and the
+    /// passes ([`Self::read_texts`]) and read without a lock after.
+    texts_at_once: HashMap<String, Read>,
+    /// Every other read, the first time a step asks for it.
+    texts: Mutex<HashMap<String, Read>>,
+    /// Every indexed file's row, read the first time a step walks them.
+    files: OnceLock<FileTable>,
     /// The reader of the files the index does not hold, when the stage may
     /// read them ([`run_stage`]; never under [`synthesize`]).
     unindexed: Option<UnindexedReader>,
     /// The routers' route tables of this stage run, each built the first
-    /// time a pass asks for it through a [`ViewContext`] (W7-18a).
+    /// time a step asks for it through a [`ViewContext`] (W7-18a). Every
+    /// step reads these, through [`View::route_tables`], which names the
+    /// step's recorder to [`Self::table_readers`].
     route_tables: Arc<RouteTables>,
-    /// What each step reads.
-    recorder: Arc<Recorder>,
+    /// The observer of [`Self::route_tables`]: which step's recorder is told
+    /// of a build or reuse on each thread.
+    table_readers: Arc<TableReaders>,
+    /// What each route table's build read, which joins each reader's
+    /// footprint.
+    table_footprints: TableFootprints,
+    /// How the passes are handed to the pool.
+    dispatch: Dispatch,
 }
 
-impl<'a> View<'a> {
-    pub(super) fn new(store: &'a Store, project_root: &Path, max_file_size: u64) -> Self {
-        let recorder = Arc::new(Recorder::default());
+impl<'a> Stage<'a> {
+    pub(super) fn new(
+        store: &'a (dyn SharedStore + 'a),
+        project_root: &Path,
+        max_file_size: u64,
+    ) -> Self {
+        let table_readers = Arc::new(TableReaders::default());
         Self {
             store,
             project_root: project_root.to_path_buf(),
             max_file_size,
             overlay: Overlay::default(),
-            texts: RefCell::new(HashMap::new()),
-            files: OnceCell::new(),
+            texts_at_once: HashMap::new(),
+            texts: Mutex::new(HashMap::new()),
+            files: OnceLock::new(),
             unindexed: None,
             route_tables: Arc::new(RouteTables::observed(
-                Arc::clone(&recorder) as Arc<dyn RouteTableObserver>
+                Arc::clone(&table_readers) as Arc<dyn RouteTableObserver>
             )),
-            recorder,
+            table_readers,
+            table_footprints: TableFootprints::default(),
+            dispatch: Dispatch::default(),
         }
+    }
+
+    /// The store, as a context reaches it.
+    fn store(&self) -> StoreRef<'a> {
+        StoreRef::Shared(self.store)
+    }
+
+    /// The languages of the indexed files (upstream
+    /// `getDistinctFileLanguages`): the stage's, which open the passes'
+    /// gates, so no step's.
+    fn file_languages(&self) -> Result<HashSet<Language>> {
+        Ok(self
+            .store()
+            .read(|store| store.file_languages())?
+            .into_iter()
+            .collect())
+    }
+
+    fn file_table(&self) -> Result<&FileTable> {
+        if let Some(table) = self.files.get() {
+            return Ok(table);
+        }
+        let mut records = self.store().read(|store| store.all_files())?;
+        records.sort_by(|a, b| a.path.cmp(&b.path));
+        let by_path = records
+            .iter()
+            .enumerate()
+            .map(|(at, stored)| (stored.path.clone(), at))
+            .collect();
+        // Two steps that ask at once read the same rows; either table is
+        // the one kept.
+        let _ = self.files.set(FileTable { records, by_path });
+        Ok(self.files.get().expect("the files table was set above"))
+    }
+
+    /// Every indexed file's [`View::text`], read at once before the steps
+    /// and the passes (W7-15p): the file records in one query, the files in
+    /// parallel. The event-emitter pass reads every indexed file in each
+    /// stage, so this reads no file the passes would not; a path the files
+    /// table lacks is still read when asked for.
+    pub(super) fn read_texts(&mut self) -> Result<()> {
+        let root = &self.project_root;
+        let max_file_size = self.max_file_size;
+        let table = self.file_table()?;
+        let texts: Vec<(String, Read)> = table
+            .records
+            .par_iter()
+            .map(|stored| (stored.path.clone(), fresh_text(root, stored, max_file_size)))
+            .collect();
+        self.texts_at_once.extend(texts);
+        Ok(())
+    }
+
+    /// Whether `steps` passes run at once on the threads of the pool the
+    /// stage runs in: two of them or more, more than one thread, and no
+    /// small project ([`Dispatch::min_files`]), whose passes take less than
+    /// waking the threads.
+    fn dispatches(&self, steps: usize) -> Result<bool> {
+        if steps < 2 || rayon::current_num_threads() < 2 {
+            return Ok(false);
+        }
+        Ok(self.file_table()?.records.len() >= self.dispatch.min_files)
+    }
+}
+
+/// What a step reads: the stage run's shared [`Stage`], each read recorded
+/// into the step's own footprint (W9-00 row 27, `footprint.rs`). Each step
+/// has one of its own, with its own recorder, so steps that run at once
+/// record apart.
+pub(super) struct View<'a> {
+    stage: &'a Stage<'a>,
+    /// What this step reads.
+    recorder: Arc<Recorder>,
+}
+
+impl<'a> View<'a> {
+    pub(super) fn new(stage: &'a Stage<'a>) -> Self {
+        Self {
+            stage,
+            recorder: Arc::new(Recorder::sharing(&stage.table_footprints)),
+        }
+    }
+
+    /// The store, as a context reaches it.
+    fn store(&self) -> StoreRef<'a> {
+        self.stage.store()
     }
 
     /// The recorder of what the step running reads.
@@ -1098,24 +1463,27 @@ impl<'a> View<'a> {
     /// its href readers and import resolution read through (see
     /// [`ViewContext`]).
     pub(super) fn context(&self) -> ViewContext<'_, 'a> {
-        let store = StoreResolutionContext::new(
-            self.store,
-            self.project_root.to_string_lossy().into_owned(),
-        )
-        .with_max_file_size(self.max_file_size);
+        let store = SharedStoreContext::new(
+            self.stage.store,
+            self.stage.project_root.to_string_lossy().into_owned(),
+            self.stage.max_file_size,
+        );
         ViewContext::new(self, store)
     }
 
-    /// The route tables of this stage run ([`ViewContext`]'s).
+    /// The route tables of this stage run ([`ViewContext`]'s), whose next
+    /// build or reuse on this thread is told to this step's recorder
+    /// ([`TableReaders`]).
     pub(super) fn route_tables(&self) -> Arc<RouteTables> {
-        Arc::clone(&self.route_tables)
+        self.stage.table_readers.reading(&self.recorder);
+        Arc::clone(&self.stage.route_tables)
     }
 
     /// The text of `path`, a file the index does not hold, as
     /// [`UnindexedReader::text`] reads and records it; `None` when the
     /// stage reads no such file.
     pub(super) fn unindexed_text(&self, path: &str) -> Option<Arc<str>> {
-        let reader = self.unindexed.as_ref()?;
+        let reader = self.stage.unindexed.as_ref()?;
         let text = reader.text(path);
         if let Some(relative) = UnindexedReader::relative(path) {
             let hash = text.as_deref().map(hash_content);
@@ -1135,7 +1503,7 @@ impl<'a> View<'a> {
     /// sync that sees one change recomputes the stage whole for.
     pub(super) fn go_modules(&self, files: &[String]) -> Vec<crate::types::GoModule> {
         self.recorder.key(keys::files());
-        crate::context::load_go_modules_pub(&self.project_root.to_string_lossy(), files)
+        crate::context::load_go_modules_pub(&self.stage.project_root.to_string_lossy(), files)
     }
 
     /// Whether the files table flags `file` as generated (upstream
@@ -1152,12 +1520,12 @@ impl<'a> View<'a> {
     pub(super) fn edges_into(&self, target: &str, kind: EdgeKind) -> Result<Vec<Edge>> {
         self.recorder.key(keys::edges_into(target, kind.as_str()));
         let mut edges: Vec<Edge> = self
-            .store
-            .edges_by_target_kind(target, Some(kind))?
+            .store()
+            .read(|store| store.edges_by_target_kind(target, Some(kind)))?
             .into_iter()
             .filter(|edge| !is_synthesized(edge))
             .collect();
-        edges.extend(self.overlay.reaching(target, kind).cloned());
+        edges.extend(self.stage.overlay.reaching(target, kind).cloned());
         edges.sort_by(edge_end_order(|edge| &edge.source));
         Ok(edges)
     }
@@ -1167,12 +1535,12 @@ impl<'a> View<'a> {
     pub(super) fn edges_from(&self, source: &str, kind: EdgeKind) -> Result<Vec<Edge>> {
         self.recorder.key(keys::edges_from(source, kind.as_str()));
         let mut edges: Vec<Edge> = self
-            .store
-            .edges_by_source_kind(source, Some(kind))?
+            .store()
+            .read(|store| store.edges_by_source_kind(source, Some(kind)))?
             .into_iter()
             .filter(|edge| !is_synthesized(edge))
             .collect();
-        edges.extend(self.overlay.out_of(source, kind).cloned());
+        edges.extend(self.stage.overlay.out_of(source, kind).cloned());
         edges.sort_by(edge_end_order(|edge| &edge.target));
         Ok(edges)
     }
@@ -1192,13 +1560,16 @@ impl<'a> View<'a> {
             .collect();
         self.recorder.keys(&keys);
         let mut by_end: HashMap<String, Vec<Edge>> = HashMap::new();
-        for edge in self.store.edges_by_targets_kind(targets, kind)? {
+        for edge in self
+            .store()
+            .read(|store| store.edges_by_targets_kind(targets, kind))?
+        {
             if !is_synthesized(&edge) {
                 by_end.entry(edge.target.clone()).or_default().push(edge);
             }
         }
         for target in targets.iter().collect::<HashSet<_>>() {
-            let overlay: Vec<Edge> = self.overlay.reaching(target, kind).cloned().collect();
+            let overlay: Vec<Edge> = self.stage.overlay.reaching(target, kind).cloned().collect();
             if !overlay.is_empty() {
                 by_end.entry(target.clone()).or_default().extend(overlay);
             }
@@ -1228,14 +1599,15 @@ impl<'a> View<'a> {
         keys.push(keys::language_move());
         self.recorder.keys(&keys);
         let mut called: HashSet<String> = self
-            .store
-            .calls_into_from_languages(targets, languages)?
+            .store()
+            .read(|store| store.calls_into_from_languages(targets, languages))?
             .into_iter()
             .filter(|edge| !is_synthesized(edge))
             .map(|edge| edge.target)
             .collect();
         let wanted: HashSet<&str> = targets.iter().map(String::as_str).collect();
         let overlaid: Vec<&Edge> = self
+            .stage
             .overlay
             .of_kind(EdgeKind::Calls)
             .filter(|edge| wanted.contains(edge.target.as_str()) && !called.contains(&edge.target))
@@ -1244,7 +1616,7 @@ impl<'a> View<'a> {
             let callers: Vec<String> = overlaid.iter().map(|edge| edge.source.clone()).collect();
             let keys: Vec<u64> = callers.iter().map(|caller| keys::node(caller)).collect();
             self.recorder.keys(&keys);
-            let callers = self.store.nodes_by_ids(&callers)?;
+            let callers = self.store().read(|store| store.nodes_by_ids(&callers))?;
             for edge in overlaid {
                 if callers
                     .get(&edge.source)
@@ -1270,13 +1642,16 @@ impl<'a> View<'a> {
             .collect();
         self.recorder.keys(&keys);
         let mut by_end: HashMap<String, Vec<Edge>> = HashMap::new();
-        for edge in self.store.edges_by_sources_kind(sources, kind)? {
+        for edge in self
+            .store()
+            .read(|store| store.edges_by_sources_kind(sources, kind))?
+        {
             if !is_synthesized(&edge) {
                 by_end.entry(edge.source.clone()).or_default().push(edge);
             }
         }
         for source in sources.iter().collect::<HashSet<_>>() {
-            let overlay: Vec<Edge> = self.overlay.out_of(source, kind).cloned().collect();
+            let overlay: Vec<Edge> = self.stage.overlay.out_of(source, kind).cloned().collect();
             if !overlay.is_empty() {
                 by_end.entry(source.clone()).or_default().extend(overlay);
             }
@@ -1291,31 +1666,33 @@ impl<'a> View<'a> {
     pub(super) fn edges_of_kind(&self, kind: EdgeKind) -> Result<Vec<Edge>> {
         self.recorder.key(keys::edges_of_kind(kind.as_str()));
         let mut edges: Vec<Edge> = self
-            .store
-            .edges_by_kind(kind)?
+            .store()
+            .read(|store| store.edges_by_kind(kind))?
             .into_iter()
             .filter(|edge| !is_synthesized(edge))
             .collect();
-        edges.extend(self.overlay.of_kind(kind).cloned());
+        edges.extend(self.stage.overlay.of_kind(kind).cloned());
         Ok(edges)
     }
 
     pub(super) fn node(&self, id: &str) -> Result<Option<Node>> {
         self.recorder.key(keys::node(id));
-        Ok(self.store.node_by_id(id)?)
+        Ok(self.store().read(|store| store.node_by_id(id))?)
     }
 
     /// The nodes of `ids` that exist, by id, read with one query a chunk.
     pub(super) fn nodes(&self, ids: &[String]) -> Result<HashMap<String, Node>> {
         let keys: Vec<u64> = ids.iter().map(|id| keys::node(id)).collect();
         self.recorder.keys(&keys);
-        Ok(self.store.nodes_by_ids(ids)?)
+        Ok(self.store().read(|store| store.nodes_by_ids(ids))?)
     }
 
     /// The nodes whose qualified name is `qualified`, in [`node_order`].
     pub(super) fn nodes_qualified(&self, qualified: &str) -> Result<Vec<Node>> {
         self.recorder.key(keys::qualified(qualified));
-        let mut nodes = self.store.nodes_by_qualified_name(qualified)?;
+        let mut nodes = self
+            .store()
+            .read(|store| store.nodes_by_qualified_name(qualified))?;
         nodes.sort_by(node_order);
         Ok(nodes)
     }
@@ -1331,7 +1708,9 @@ impl<'a> View<'a> {
             language: language.as_str().to_string(),
             pattern: format!("%\"{decorator}\"%"),
         });
-        let mut nodes = self.store.nodes_with_decorator(language, decorator)?;
+        let mut nodes = self
+            .store()
+            .read(|store| store.nodes_with_decorator(language, decorator))?;
         nodes.sort_by(node_order);
         Ok(nodes)
     }
@@ -1339,7 +1718,7 @@ impl<'a> View<'a> {
     /// The nodes of `file`, by line and id (upstream `getNodesByFile`).
     pub(super) fn nodes_in_file(&self, file: &str) -> Result<Vec<Node>> {
         self.recorder.key(keys::file_nodes(file));
-        let mut nodes = self.store.nodes_by_file_path(file)?;
+        let mut nodes = self.store().read(|store| store.nodes_by_file_path(file))?;
         nodes.sort_by(|a, b| (a.start_line, &a.id).cmp(&(b.start_line, &b.id)));
         Ok(nodes)
     }
@@ -1361,7 +1740,10 @@ impl<'a> View<'a> {
     ) -> Result<HashMap<String, Vec<Node>>> {
         self.record_file_kinds(files.iter().map(String::as_str), &CLASS_AND_MEMBER_KINDS);
         let mut by_file: HashMap<String, Vec<Node>> = HashMap::new();
-        for node in self.store.classes_and_members_by_file_paths(files)? {
+        for node in self
+            .store()
+            .read(|store| store.classes_and_members_by_file_paths(files))?
+        {
             by_file
                 .entry(node.file_path.clone())
                 .or_default()
@@ -1377,7 +1759,9 @@ impl<'a> View<'a> {
     /// in the same order, read without the others (W7-17a).
     pub(super) fn layouts_and_callables_in_file(&self, file: &str) -> Result<Vec<Node>> {
         self.record_file_kinds([file], &LAYOUT_AND_CALLABLE_KINDS);
-        let mut nodes = self.store.layouts_and_callables_by_file_path(file)?;
+        let mut nodes = self
+            .store()
+            .read(|store| store.layouts_and_callables_by_file_path(file))?;
         nodes.sort_by(|a, b| (a.start_line, &a.id).cmp(&(b.start_line, &b.id)));
         Ok(nodes)
     }
@@ -1388,7 +1772,9 @@ impl<'a> View<'a> {
     /// node of the file.
     pub(super) fn callables_in_file(&self, file: &str) -> Result<Vec<Node>> {
         self.record_file_kinds([file], &ENCLOSING_KINDS);
-        let mut nodes = self.store.enclosing_candidates_by_file_path(file)?;
+        let mut nodes = self
+            .store()
+            .read(|store| store.enclosing_candidates_by_file_path(file))?;
         nodes.sort_by(|a, b| (a.start_line, &a.id).cmp(&(b.start_line, &b.id)));
         Ok(nodes)
     }
@@ -1414,7 +1800,16 @@ impl<'a> View<'a> {
     ) -> Result<Vec<Node>> {
         let names: Vec<&str> = kinds.iter().map(|kind| kind.as_str()).collect();
         self.record_kinds_in(&names, languages);
-        let mut nodes = self.store.nodes_of_kinds_in_languages(kinds, languages)?;
+        // Empty kinds never reach the store from here, as from no other
+        // caller: the release build then compiles the store's function
+        // without its empty-kinds test, as reference resolution runs it.
+        let mut nodes = self.store().read(|store| {
+            if kinds.is_empty() {
+                Ok(Vec::new())
+            } else {
+                store.nodes_of_kinds_in_languages(kinds, languages)
+            }
+        })?;
         nodes.sort_by(node_order);
         Ok(nodes)
     }
@@ -1429,8 +1824,8 @@ impl<'a> View<'a> {
         let names: Vec<&str> = kinds.iter().map(|kind| kind.as_str()).collect();
         self.record_kinds_in(&names, languages);
         let mut spans = self
-            .store
-            .node_spans_of_kinds_in_languages(kinds, languages)?;
+            .store()
+            .read(|store| store.node_spans_of_kinds_in_languages(kinds, languages))?;
         spans.sort_by(|a, b| {
             (&a.file_path, a.start_line, &a.id).cmp(&(&b.file_path, b.start_line, &b.id))
         });
@@ -1442,7 +1837,9 @@ impl<'a> View<'a> {
     /// each (W7-21's cost revision).
     pub(super) fn method_headers_in(&self, languages: &[Language]) -> Result<Vec<MethodHeader>> {
         self.record_kinds_in(&[NodeKind::Method.as_str()], languages);
-        let mut headers = self.store.method_headers_in_languages(languages)?;
+        let mut headers = self
+            .store()
+            .read(|store| store.method_headers_in_languages(languages))?;
         headers.sort_by(|a, b| {
             (&a.file_path, a.start_line, &a.id).cmp(&(&b.file_path, b.start_line, &b.id))
         });
@@ -1460,7 +1857,9 @@ impl<'a> View<'a> {
             node_kind: kind.as_str().to_string(),
             text: text.to_string(),
         });
-        let mut nodes = self.store.nodes_of_kind_whose_signature_holds(kind, text)?;
+        let mut nodes = self
+            .store()
+            .read(|store| store.nodes_of_kind_whose_signature_holds(kind, text))?;
         nodes.sort_by(node_order);
         Ok(nodes)
     }
@@ -1468,7 +1867,7 @@ impl<'a> View<'a> {
     /// The nodes of `kind`, in [`node_order`] (upstream `getNodesByKind`).
     pub(super) fn nodes_of_kind(&self, kind: NodeKind) -> Result<Vec<Node>> {
         self.recorder.key(keys::kind(kind.as_str()));
-        let mut nodes = self.store.nodes_by_kind(kind)?;
+        let mut nodes = self.store().read(|store| store.nodes_by_kind(kind))?;
         nodes.sort_by(node_order);
         Ok(nodes)
     }
@@ -1476,7 +1875,7 @@ impl<'a> View<'a> {
     /// The nodes named `name`, in [`node_order`].
     pub(super) fn nodes_named(&self, name: &str) -> Result<Vec<Node>> {
         self.recorder.key(keys::name(name));
-        let mut nodes = self.store.nodes_by_name(name)?;
+        let mut nodes = self.store().read(|store| store.nodes_by_name(name))?;
         nodes.sort_by(node_order);
         Ok(nodes)
     }
@@ -1495,7 +1894,9 @@ impl<'a> View<'a> {
             likes: owned(likes),
             names: owned(names),
         });
-        let mut nodes = self.store.callables_named_like(globs, likes, names)?;
+        let mut nodes = self
+            .store()
+            .read(|store| store.callables_named_like(globs, likes, names))?;
         nodes.sort_by(callable_order);
         Ok(nodes)
     }
@@ -1507,16 +1908,11 @@ impl<'a> View<'a> {
             &[NodeKind::Function.as_str(), NodeKind::Method.as_str()],
             languages,
         );
-        let mut nodes = self.store.callables_in_languages(languages)?;
+        let mut nodes = self
+            .store()
+            .read(|store| store.callables_in_languages(languages))?;
         nodes.sort_by(callable_order);
         Ok(nodes)
-    }
-
-    /// The languages of the indexed files (upstream
-    /// `getDistinctFileLanguages`): the stage's, which open the passes'
-    /// gates, so no step's.
-    fn file_languages(&self) -> Result<HashSet<Language>> {
-        Ok(self.store.file_languages()?.into_iter().collect())
     }
 
     /// The indexed files of `languages`, by path.
@@ -1528,7 +1924,10 @@ impl<'a> View<'a> {
         self.recorder.keys(&keys);
         let mut files = Vec::new();
         for language in languages {
-            files.extend(self.store.file_paths_of_language(*language)?);
+            files.extend(
+                self.store()
+                    .read(|store| store.file_paths_of_language(*language))?,
+            );
         }
         files.sort();
         files.dedup();
@@ -1538,7 +1937,7 @@ impl<'a> View<'a> {
     /// Every indexed file, by path (upstream `getAllFilePaths`).
     pub(super) fn files(&self) -> Result<Vec<String>> {
         self.recorder.key(keys::files());
-        let mut files = self.store.file_paths()?;
+        let mut files = self.store().read(|store| store.file_paths())?;
         files.sort();
         Ok(files)
     }
@@ -1547,7 +1946,9 @@ impl<'a> View<'a> {
     /// left of it.
     pub(super) fn unresolved_refs_of_kind(&self, kind: EdgeKind) -> Result<Vec<UnresolvedRef>> {
         self.recorder.key(keys::refs_of_kind(kind.as_str()));
-        Ok(self.store.unresolved_refs_of_kind(kind)?)
+        Ok(self
+            .store()
+            .read(|store| store.unresolved_refs_of_kind(kind))?)
     }
 
     /// The stored references (`unresolved_refs` and `resolved_refs`) at
@@ -1556,8 +1957,8 @@ impl<'a> View<'a> {
         self.recorder
             .key(keys::site(&site.from_node_id, site.line, site.col));
         Ok(self
-            .store
-            .stored_refs_at_sites(&[site].into_iter().collect())?)
+            .store()
+            .read(|store| store.stored_refs_at_sites(&[site].into_iter().collect()))?)
     }
 
     /// `file`'s text while it is what the index holds: its size and
@@ -1626,7 +2027,7 @@ impl<'a> View<'a> {
         flags: u32,
         keep: impl Fn(&str) -> bool,
     ) -> Result<Vec<(String, Arc<str>)>> {
-        let table = self.file_table()?;
+        let table = self.stage.file_table()?;
         let mut passed = Vec::new();
         for stored in &table.records {
             if !(gate.scope)(&stored.path, stored.language) || !keep(&stored.path) {
@@ -1650,57 +2051,42 @@ impl<'a> View<'a> {
 
     /// What the view reads of `file`, cached for the stage run.
     pub(super) fn read(&self, file: &str) -> Read {
-        if let Some(cached) = self.texts.borrow().get(file) {
+        if let Some(read) = self.stage.texts_at_once.get(file) {
+            return read.clone();
+        }
+        if let Some(cached) = self
+            .stage
+            .texts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(file)
+        {
             return cached.clone();
         }
         let read = match self.file_record(file) {
-            Some(stored) => fresh_text(&self.project_root, &stored, self.max_file_size),
+            Some(stored) => fresh_text(&self.stage.project_root, &stored, self.stage.max_file_size),
             None => Read::Absent,
         };
-        self.texts
-            .borrow_mut()
-            .insert(file.to_string(), read.clone());
-        read
+        // Two steps that read a file at once read the same; the first kept
+        // is the one every later read is given.
+        self.stage
+            .texts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(file.to_string())
+            .or_insert(read)
+            .clone()
     }
 
     /// `file`'s row of the files table, if it has one.
     pub(super) fn file_record(&self, file: &str) -> Option<FileRecord> {
-        if let Some(table) = self.files.get() {
+        if let Some(table) = self.stage.files.get() {
             return table.by_path.get(file).map(|&at| table.records[at].clone());
         }
-        self.store.file_by_path(file).ok().flatten()
-    }
-
-    fn file_table(&self) -> Result<&FileTable> {
-        if self.files.get().is_none() {
-            let mut records = self.store.all_files()?;
-            records.sort_by(|a, b| a.path.cmp(&b.path));
-            let by_path = records
-                .iter()
-                .enumerate()
-                .map(|(at, stored)| (stored.path.clone(), at))
-                .collect();
-            let _ = self.files.set(FileTable { records, by_path });
-        }
-        Ok(self.files.get().expect("the files table was read above"))
-    }
-
-    /// Every indexed file's [`Self::text`], read at once before the steps
-    /// and the passes (W7-15p): the file records in one query, the files in
-    /// parallel. The event-emitter pass reads every indexed file in each
-    /// stage, so this reads no file the passes would not; a path the files
-    /// table lacks is still read when asked for.
-    pub(super) fn read_texts(&self) -> Result<()> {
-        let root = &self.project_root;
-        let max_file_size = self.max_file_size;
-        let table = self.file_table()?;
-        let texts: Vec<(String, Read)> = table
-            .records
-            .par_iter()
-            .map(|stored| (stored.path.clone(), fresh_text(root, stored, max_file_size)))
-            .collect();
-        self.texts.borrow_mut().extend(texts);
-        Ok(())
+        self.store()
+            .read(|store| store.file_by_path(file))
+            .ok()
+            .flatten()
     }
 }
 
@@ -2082,7 +2468,8 @@ mod tests {
                 synthesized("a", "c", "callback"),
             ])
             .unwrap();
-        let view = View::new(&store, &dir, 1 << 20);
+        test_stage!(stage, &mut store, &dir, 1 << 20);
+        let view = View::new(&stage);
         let ends = |edges: Vec<Edge>| -> Vec<(String, String, Option<i64>)> {
             edges
                 .into_iter()
@@ -2126,7 +2513,8 @@ mod tests {
                 function("other", "src/b.go"),
             ])
             .unwrap();
-        let view = View::new(&store, &dir, 1 << 20);
+        test_stage!(stage, &mut store, &dir, 1 << 20);
+        let view = View::new(&stage);
         let expected: Vec<String> = view
             .nodes_in_file("src/a.go")
             .unwrap()
@@ -2177,7 +2565,8 @@ mod tests {
         }
         nodes.push(node("f", NodeKind::Function, "src/c.ts", 1));
         store.upsert_nodes(&nodes).unwrap();
-        let view = View::new(&store, &dir, 1 << 20);
+        test_stage!(stage, &mut store, &dir, 1 << 20);
+        let view = View::new(&stage);
         let files = ["src/a.ts", "src/b.ts", "src/c.ts", "src/absent.ts"].map(str::to_string);
         let read = view.classes_and_members_in_files(&files).unwrap();
         for file in ["src/a.ts", "src/b.ts"] {
@@ -2234,7 +2623,8 @@ mod tests {
         store
             .insert_edges(&[call("s2", "a", 1), call("s1", "b", 1), call("s1", "a", 9)])
             .unwrap();
-        let view = View::new(&store, &dir, 1 << 20);
+        test_stage!(stage, &mut store, &dir, 1 << 20);
+        let view = View::new(&stage);
         let ids =
             |nodes: Vec<Node>| -> Vec<String> { nodes.into_iter().map(|node| node.id).collect() };
         assert_eq!(ids(view.nodes_in_file("src/a.ts").unwrap()), ["a", "b"]);
@@ -2305,9 +2695,11 @@ mod tests {
                 },
             ])
             .unwrap();
-        let mut view = View::new(&store, &dir, 1 << 20);
-        view.overlay
+        test_stage!(stage, &mut store, &dir, 1 << 20);
+        stage
+            .overlay
             .extend([contains("u", "m2", Some(1)), contains("t", "m1", Some(1))]);
+        let view = View::new(&stage);
         let mut ids: Vec<String> = (0..1100).map(|n| format!("absent{n}")).collect();
         ids.extend(["t", "u", "m1", "m2", "f", "t", "m1"].map(String::from));
         let ends = |edges: &[Edge]| -> Vec<(String, String, Option<i64>)> {
@@ -2408,9 +2800,11 @@ mod tests {
                 },
             ])
             .unwrap();
-        let mut view = View::new(&store, &dir, 1 << 20);
-        view.overlay
+        test_stage!(stage, &mut store, &dir, 1 << 20);
+        stage
+            .overlay
             .extend([calls("tsx", "m5"), calls("java", "m4"), calls("ts", "m6")]);
+        let view = View::new(&stage);
         let targets: Vec<String> = ["m1", "m2", "m3", "m4", "m5"].map(String::from).to_vec();
         let scripts = [
             Language::TypeScript,
@@ -2472,7 +2866,8 @@ mod tests {
                 at("c1", "src/c.swift", 1, Language::Swift),
             ])
             .unwrap();
-        let view = View::new(&store, &dir, 1 << 20);
+        test_stage!(stage, &mut store, &dir, 1 << 20);
+        let view = View::new(&stage);
         let languages = [Language::ObjC, Language::Java];
         let headers: Vec<(String, String, Language, String, i64)> = view
             .method_headers_in(&languages)
@@ -2522,7 +2917,7 @@ mod tests {
     /// transport stream named `.ts`, and files the table lacks.
     #[test]
     fn the_texts_read_at_once_are_the_ones_read_one_at_a_time() {
-        let (store, dir) = temp_store("texts");
+        let (mut store, dir) = temp_store("texts");
         let same = "export const same = 1;\n";
         let touched = "export const touched = 2;\n";
         let big = "x".repeat(5000);
@@ -2573,11 +2968,14 @@ mod tests {
         ] {
             store.upsert_file(&file).unwrap();
         }
-        let at_once = View::new(&store, &dir, 4096);
+        let shared = Mutex::new(&mut store);
+        let mut at_once = Stage::new(&shared, &dir, 4096);
         at_once.read_texts().unwrap();
-        assert_eq!(at_once.texts.borrow().len(), 5);
-        let one_at_a_time = View::new(&store, &dir, 4096);
-        let read = |view: &View<'_>, name: &str| view.text(name).map(|text| text.to_string());
+        assert_eq!(at_once.texts_at_once.len(), 5);
+        let one_at_a_time = Stage::new(&shared, &dir, 4096);
+        let read = |stage: &Stage<'_>, name: &str| {
+            View::new(stage).text(name).map(|text| text.to_string())
+        };
         let names = [
             "same.ts",
             "touched.ts",
@@ -2722,7 +3120,8 @@ mod tests {
             .upsert_nodes(&[function("a", "src/a.ts"), function("b", "src/b.ts")])
             .unwrap();
         indexed(&store, &dir, "src/a.ts", "export function a() {}\n");
-        let view = View::new(&store, &dir, 1 << 20);
+        test_stage!(stage, &mut store, &dir, 1 << 20);
+        let view = View::new(&stage);
         view.recorder.begin_pass();
         view.node("a").unwrap();
         view.node("missing").unwrap();
@@ -2781,11 +3180,12 @@ mod tests {
     /// the file.
     #[test]
     fn a_gate_records_what_it_passes_and_lines_their_hash() {
-        let (store, dir) = temp_store("record-gates");
+        let (mut store, dir) = temp_store("record-gates");
         indexed(&store, &dir, "src/bus.ts", "bus.emit('saved');\n");
         indexed(&store, &dir, "src/plain.ts", "export const x = 1;\n");
         indexed(&store, &dir, "src/lines.ts", "one\ntwo\nthree\n");
-        let view = View::new(&store, &dir, 1 << 20);
+        test_stage!(stage, &mut store, &dir, 1 << 20);
+        let view = View::new(&stage);
         view.recorder.begin_pass();
         let passed = view
             .gated_texts(&callback::EMITTER_GATE, 0, |_| true)
@@ -2833,12 +3233,13 @@ mod tests {
     /// not, nor does a path the index does not hold.
     #[test]
     fn a_drifted_file_taints_its_reader() {
-        let (store, dir) = temp_store("record-drift");
+        let (mut store, dir) = temp_store("record-drift");
         indexed(&store, &dir, "src/drift.ts", "bus.emit('a');\n");
         indexed(&store, &dir, "src/big.ts", &"x".repeat(64));
         std::fs::write(dir.join("src/drift.ts"), "bus.emit('b'); // moved\n").unwrap();
-        let read = |reads: &dyn Fn(&View<'_>)| {
-            let view = View::new(&store, &dir, 32);
+        let mut read = |reads: &dyn Fn(&View<'_>)| {
+            test_stage!(stage, &mut store, &dir, 32);
+            let view = View::new(&stage);
             view.recorder.begin_pass();
             reads(&view);
             view.recorder.end_pass()
@@ -2867,9 +3268,10 @@ mod tests {
     #[test]
     fn an_untracked_read_keeps_no_step() {
         use crate::types::ResolutionContext;
-        let (store, dir) = temp_store("record-untracked");
+        let (mut store, dir) = temp_store("record-untracked");
         indexed(&store, &dir, "src/a.ts", "export const a = 1;\n");
-        let view = View::new(&store, &dir, 1 << 20);
+        test_stage!(stage, &mut store, &dir, 1 << 20);
+        let view = View::new(&stage);
         view.recorder.begin_pass();
         assert!(view.context().indexed_files_only().file_exists("src/a.ts"));
         let indexed_only = view.recorder.end_pass();
@@ -2916,15 +3318,15 @@ mod tests {
             "export const V = () => <Child />;\n",
         );
         let options = ExtractOptions::default();
-        let first = stage_rows(&store, &dir, &options).unwrap();
-        let second = stage_rows(&store, &dir, &options).unwrap();
+        let first = stage_rows(&mut store, &dir, &options).unwrap();
+        let second = stage_rows(&mut store, &dir, &options).unwrap();
         assert_eq!(first, second);
         let in_stage: Vec<(String, String)> = first
             .into_iter()
             .filter(|(key, _)| key.starts_with(PASS_KEY_PREFIX))
             .collect();
         assert!(in_stage.len() > 10, "{}", in_stage.len());
-        assert_eq!(records_alone(&store, &dir, &options).unwrap(), in_stage);
+        assert_eq!(records_alone(&mut store, &dir, &options).unwrap(), in_stage);
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -2968,5 +3370,1270 @@ mod tests {
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
         assert!(read.is_empty(), "read outside the root: {read:?}");
+    }
+
+    /// How many plain modules [`many_pass_store`] holds beside its channel
+    /// and its view: a project of this many files is no small one.
+    const PLAIN_MODULES: usize = 64;
+
+    /// An index whose stage opens many steps: an emitter channel, a JSX
+    /// view and [`PLAIN_MODULES`] plain modules, each file written as the
+    /// index holds it.
+    fn many_pass_store(name: &str) -> (Store, PathBuf) {
+        let (mut store, dir) = temp_store(name);
+        let mut save = function("save", "src/bus.ts");
+        save.end_line = 3;
+        let mut handle = function("handle", "src/bus.ts");
+        handle.start_line = 4;
+        handle.end_line = 4;
+        let mut nodes = vec![save, handle, function("V", "src/view.tsx")];
+        for at in 0..PLAIN_MODULES {
+            nodes.push(function(
+                &format!("plain{at}"),
+                &format!("src/plain{at}.ts"),
+            ));
+        }
+        store.upsert_nodes(&nodes).unwrap();
+        indexed(
+            &store,
+            &dir,
+            "src/bus.ts",
+            "function save() {\n  bus.emit('saved');\n}\nfunction handle() { bus.on('saved', handle); }\n",
+        );
+        indexed(
+            &store,
+            &dir,
+            "src/view.tsx",
+            "export const V = () => <Child />;\n",
+        );
+        for at in 0..PLAIN_MODULES {
+            indexed(
+                &store,
+                &dir,
+                &format!("src/plain{at}.ts"),
+                &format!("export function plain{at}() {{ bus.emit('plain{at}'); }}\n"),
+            );
+        }
+        (store, dir)
+    }
+
+    /// What one stage run left: its stats, the steps that ran and the ones
+    /// it kept in the order they are listed, every edge the index holds and
+    /// every row the stage keeps beside them.
+    type Left = (
+        StageStats,
+        Vec<&'static str>,
+        Vec<&'static str>,
+        Vec<String>,
+    );
+
+    /// The [`Left`] of a stage run over `store`.
+    fn left_by(store: &Store, stats: StageStats, timings: &StageTimings) -> Left {
+        let mut rows: Vec<String> = Vec::new();
+        let mut statement = store
+            .connection()
+            .prepare(
+                "SELECT source, target, kind, line, col, metadata FROM edges \
+                 ORDER BY source, target, kind, line, col, metadata",
+            )
+            .unwrap();
+        let edges = statement
+            .query_map([], |row| {
+                Ok(format!(
+                    "{}>{} {} {:?}:{:?} {:?}",
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                ))
+            })
+            .unwrap();
+        for edge in edges {
+            rows.push(edge.unwrap());
+        }
+        for (key, value) in store.project_metadata_with_prefix("synthesis").unwrap() {
+            rows.push(format!("{key}={value}"));
+        }
+        (
+            stats,
+            timings.passes.iter().map(|(name, _)| *name).collect(),
+            timings.kept.iter().map(|(name, _)| *name).collect(),
+            rows,
+        )
+    }
+
+    /// `run` in a pool of `threads` threads, as `RAYON_NUM_THREADS` sizes
+    /// the process's own.
+    fn in_pool<R: Send>(threads: usize, run: impl FnOnce() -> R + Send) -> R {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+            .install(run)
+    }
+
+    /// The stage leaves the same index on one thread as on many: the same
+    /// edges, the same record of what each step read and emitted, and the
+    /// same steps run and kept, for a whole run and for a sync's run that
+    /// keeps the steps its change leaves alone; each step run alone in a
+    /// view of its own records what it records among the others.
+    #[test]
+    fn the_stage_leaves_the_same_index_on_one_thread_and_many() {
+        let options = ExtractOptions::default();
+        let mut left = Vec::new();
+        for threads in [1, 32] {
+            let (mut store, dir) = many_pass_store(&format!("threads-{threads}"));
+            let whole = in_pool(threads, || {
+                let (stats, timings) = run_stage_timed(&mut store, &dir, &options).unwrap();
+                left_by(&store, stats, &timings)
+            });
+            assert!(whole.1.len() > 10, "{:?}", whole.1);
+            let mut alone = records_alone(&mut store, &dir, &options).unwrap();
+            alone.sort();
+            let mut in_stage = store.project_metadata_with_prefix(PASS_KEY_PREFIX).unwrap();
+            in_stage.sort();
+            assert_eq!(alone, in_stage, "{threads} threads");
+
+            // The channel's file gains an emit, so the steps that read it
+            // run again and the others keep their output.
+            store.begin_change_log(1000).unwrap();
+            indexed(
+                &store,
+                &dir,
+                "src/bus.ts",
+                "function save() {\n  bus.emit('saved');\n  bus.emit('again');\n}\nfunction handle() { bus.on('saved', handle); bus.on('again', handle); }\n",
+            );
+            let changes = store.take_change_log().unwrap().expect("the log holds it");
+            let synced = in_pool(threads, || {
+                let (stats, timings) = run_stage_reusing(&mut store, &dir, &options, &changes)
+                    .unwrap()
+                    .expect("the records vouch for the stage");
+                left_by(&store, stats, &timings)
+            });
+            assert!(synced.1.len() >= 2, "{:?}", synced.1);
+            assert!(!synced.2.is_empty(), "{:?}", synced.2);
+            left.push((threads, whole, synced));
+            drop(store);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+        let (_, one_whole, one_synced) = &left[0];
+        let (_, many_whole, many_synced) = &left[1];
+        assert_eq!(one_whole, many_whole);
+        assert_eq!(one_synced, many_synced);
+    }
+
+    /// Every pass the cost hints name is a registered pass: a misspelt name
+    /// would leave its pass at the back of the queue without a word.
+    #[test]
+    fn every_cost_hint_names_a_registered_pass() {
+        for (name, _) in PASS_COST_HINT {
+            assert!(
+                PASSES.iter().any(|(pass, _, _)| pass == name),
+                "{name} is no pass"
+            );
+        }
+    }
+
+    /// The stage and a step's view can be shared across threads: what a
+    /// pass is handed must stay so for the passes to run at once.
+    #[test]
+    fn the_stage_and_a_view_are_shared_across_threads() {
+        fn shared<T: Send + Sync>() {}
+        shared::<Stage<'_>>();
+        shared::<View<'_>>();
+        shared::<Pass>();
+    }
+
+    /// The passes run at once only with two of them or more, more than one
+    /// thread, and a project of [`PARALLEL_MIN_FILES`] indexed files or more.
+    #[test]
+    fn the_stage_dispatches_only_what_is_worth_it() {
+        let (mut store, dir) = temp_store("dispatch");
+        for at in 0..PARALLEL_MIN_FILES - 1 {
+            indexed(
+                &store,
+                &dir,
+                &format!("src/m{at}.ts"),
+                "export const m = 1;\n",
+            );
+        }
+        let dispatches = |store: &mut Store, threads: usize, passes: usize| {
+            in_pool(threads, || {
+                test_stage!(stage, store, &dir, 1 << 20);
+                stage.dispatches(passes).unwrap()
+            })
+        };
+        assert!(!dispatches(&mut store, 4, 2), "a small project");
+        indexed(&store, &dir, "src/last.ts", "export const last = 1;\n");
+        assert!(dispatches(&mut store, 4, 2));
+        assert!(!dispatches(&mut store, 1, 2), "one thread");
+        assert!(!dispatches(&mut store, 4, 1), "one pass");
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A route table one step builds is built once for the stage run, and
+    /// what its build read joins the footprint of the step that reads it
+    /// after, through a view of its own.
+    #[test]
+    fn a_route_table_and_what_its_build_read_are_the_stage_runs() {
+        let (mut store, dir) = temp_store("shared-table");
+        store
+            .upsert_nodes(&[function("routed", "src/routes.ts")])
+            .unwrap();
+        test_stage!(stage, &mut store, &dir, 1 << 20);
+        let builder = View::new(&stage);
+        let reader = View::new(&stage);
+        let builds = std::sync::atomic::AtomicUsize::new(0);
+        let build = |view: &View<'_>| {
+            builds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            view.node("routed").unwrap().is_some()
+        };
+        builder.recorder.begin_pass();
+        reader.recorder.begin_pass();
+        let built = builder
+            .route_tables()
+            .get_or_build("router", || build(&builder));
+        let read = reader
+            .route_tables()
+            .get_or_build("router", || build(&reader));
+        assert!(*built && *read);
+        assert_eq!(builds.load(std::sync::atomic::Ordering::Relaxed), 1);
+        let key = keys::node("routed");
+        assert!(holds(&builder.recorder.end_pass(), key));
+        assert!(holds(&reader.recorder.end_pass(), key));
+        drop((builder, reader));
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Steps that read a route table at once, each on a thread of its own,
+    /// build it once, and each step's footprint holds what the build read
+    /// and what the step read itself, and nothing another step read.
+    #[test]
+    fn steps_on_several_threads_build_a_route_table_once_and_each_hold_its_build() {
+        const STEPS: usize = 4;
+        let (mut store, dir) = temp_store("shared-table-threads");
+        let mut nodes = vec![function("routed", "src/routes.ts")];
+        nodes.extend((0..STEPS).map(|at| function(&format!("own{at}"), "src/own.ts")));
+        store.upsert_nodes(&nodes).unwrap();
+        test_stage!(stage, &mut store, &dir, 1 << 20);
+        let builds = std::sync::atomic::AtomicUsize::new(0);
+        let ready = std::sync::Barrier::new(STEPS);
+        let footprints: Vec<_> = std::thread::scope(|scope| {
+            let runs: Vec<_> = (0..STEPS)
+                .map(|at| {
+                    let (stage, builds, ready) = (&stage, &builds, &ready);
+                    scope.spawn(move || {
+                        let view = View::new(stage);
+                        view.recorder.begin_pass();
+                        ready.wait();
+                        let table = view.route_tables().get_or_build("router", || {
+                            builds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            std::thread::sleep(Duration::from_millis(20));
+                            view.node("routed").unwrap().is_some()
+                        });
+                        assert!(*table);
+                        assert!(view.node(&format!("own{at}")).unwrap().is_some());
+                        view.recorder.end_pass()
+                    })
+                })
+                .collect();
+            runs.into_iter().map(|run| run.join().unwrap()).collect()
+        });
+        assert_eq!(builds.load(std::sync::atomic::Ordering::Relaxed), 1);
+        for (at, footprint) in footprints.iter().enumerate() {
+            assert!(holds(footprint, keys::node("routed")), "step {at}");
+            for other in 0..STEPS {
+                let own = keys::node(&format!("own{other}"));
+                assert_eq!(holds(footprint, own), other == at, "step {at}, own{other}");
+            }
+        }
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Steps that take turns on one thread: each build and reuse of a route
+    /// table joins the footprint of the step that read the table, and a step
+    /// that read no table between them holds no build.
+    #[test]
+    fn steps_on_one_thread_each_hold_only_the_route_tables_they_read() {
+        let (mut store, dir) = temp_store("shared-table-turns");
+        store
+            .upsert_nodes(&[
+                function("routed", "src/routes.ts"),
+                function("linked", "src/links.ts"),
+                function("other", "src/other.ts"),
+            ])
+            .unwrap();
+        test_stage!(stage, &mut store, &dir, 1 << 20);
+        let builder = View::new(&stage);
+        let bystander = View::new(&stage);
+        let reader = View::new(&stage);
+        for view in [&builder, &bystander, &reader] {
+            view.recorder.begin_pass();
+        }
+        let routes = |view: &View<'_>| {
+            view.route_tables()
+                .get_or_build("router", || view.node("routed").unwrap().is_some())
+        };
+        let links = |view: &View<'_>| {
+            view.route_tables()
+                .get_or_build("links", || view.node("linked").unwrap().is_some())
+        };
+        assert!(*routes(&builder));
+        assert!(bystander.node("other").unwrap().is_some());
+        assert!(*links(&reader));
+        assert!(*routes(&reader));
+        assert!(bystander.node("other").unwrap().is_some());
+        assert!(*links(&builder));
+        let [builder, bystander, reader] =
+            [&builder, &bystander, &reader].map(|view| view.recorder.end_pass());
+        for footprint in [&builder, &reader] {
+            assert!(holds(footprint, keys::node("routed")));
+            assert!(holds(footprint, keys::node("linked")));
+            assert!(!holds(footprint, keys::node("other")));
+        }
+        assert!(holds(&bystander, keys::node("other")));
+        assert!(!holds(&bystander, keys::node("routed")));
+        assert!(!holds(&bystander, keys::node("linked")));
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A read of the stage run's route tables that no step's view named, as
+    /// a second read through tables a view handed out once, fails rather
+    /// than join no step's footprint, and the tables still serve after.
+    #[test]
+    fn a_route_table_read_no_step_named_fails() {
+        let (mut store, dir) = temp_store("unnamed-table");
+        test_stage!(stage, &mut store, &dir, 1 << 20);
+        let view = View::new(&stage);
+        view.recorder.begin_pass();
+        let tables = view.route_tables();
+        assert!(*tables.get_or_build("router", || true));
+        let again = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            tables.get_or_build("router", || true)
+        }));
+        assert!(again.is_err());
+        let served = view.route_tables().get_or_build("router", || false);
+        assert!(*served, "the table built first");
+        drop((tables, view));
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A test pass that finds nothing.
+    fn finds_nothing(_: &View<'_>) -> Result<Vec<Edge>> {
+        Ok(Vec::new())
+    }
+
+    /// On more than one thread, wait until a pass registered later has
+    /// failed (`failed` set), a few seconds at most, so that the earlier
+    /// pass fails last; one thread runs the passes in order and never
+    /// reaches the later one.
+    fn fail_after(failed: &std::sync::atomic::AtomicBool) {
+        if rayon::current_num_threads() < 2 {
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !failed.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// The thread [`records_its_thread`] last ran on.
+    static HEAVIEST_RAN_ON: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
+
+    /// A test pass that finds nothing and records the thread it ran on.
+    fn records_its_thread(_: &View<'_>) -> Result<Vec<Edge>> {
+        *HEAVIEST_RAN_ON.lock().unwrap() = Some(std::thread::current().id());
+        Ok(Vec::new())
+    }
+
+    /// Run at once, the heaviest pass runs on the thread that runs the
+    /// stage, as it does one after another, so that what it allocates comes
+    /// from the memory that thread freed before the stage (glibc gives each
+    /// thread an arena of its own). The test's thread is
+    /// outside the pool, as the CLI's index thread is.
+    #[test]
+    fn the_heaviest_pass_runs_on_the_thread_that_runs_the_stage() {
+        let (mut store, dir) = temp_store("heaviest");
+        for at in 0..PARALLEL_MIN_FILES {
+            indexed(
+                &store,
+                &dir,
+                &format!("src/m{at}.ts"),
+                "export const m = 1;\n",
+            );
+        }
+        let passes: [(&'static str, Pass); 4] = [
+            ("fieldEdges", finds_nothing),
+            ("tierEdges", finds_nothing),
+            ("cFnPtrEdges", records_its_thread),
+            ("registryEdges", finds_nothing),
+        ];
+        {
+            test_stage!(stage, &mut store, &dir, 1 << 20);
+            assert!(
+                stage.dispatches(passes.len()).unwrap() || rayon::current_num_threads() == 1,
+                "the stage runs its passes at once"
+            );
+            let runs = run_passes(&stage, &passes).unwrap();
+            assert_eq!(runs.len(), passes.len());
+            assert_eq!(
+                *HEAVIEST_RAN_ON.lock().unwrap(),
+                Some(std::thread::current().id())
+            );
+        }
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What running `passes` over a project the stage dispatches for, in a
+    /// pool of `threads` threads, comes to for a caller that takes their
+    /// results in order: the first failure, an error or a panic's message,
+    /// or `ok`.
+    fn passes_outcome(threads: usize, passes: &[(&'static str, Pass)]) -> String {
+        let (mut store, dir) = temp_store(&format!("failing-{threads}"));
+        for at in 0..PARALLEL_MIN_FILES {
+            indexed(
+                &store,
+                &dir,
+                &format!("src/m{at}.ts"),
+                "export const m = 1;\n",
+            );
+        }
+        let outcome = {
+            test_stage!(stage, &mut store, &dir, 1 << 20);
+            let stage = &stage;
+            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                in_pool(threads, || {
+                    assert!(stage.dispatches(passes.len()).unwrap() || threads == 1);
+                    run_passes(stage, passes)
+                })
+            }));
+            match run {
+                Err(payload) => format!(
+                    "panic: {}",
+                    payload
+                        .downcast_ref::<&str>()
+                        .map(|message| (*message).to_string())
+                        .or_else(|| payload.downcast_ref::<String>().cloned())
+                        .unwrap_or_default()
+                ),
+                Ok(Err(error)) => format!("stage: {error}"),
+                Ok(Ok(runs)) => runs
+                    .into_iter()
+                    .find_map(Result::err)
+                    .map_or_else(|| "ok".to_string(), |error| format!("error: {error}")),
+            }
+        };
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+        outcome
+    }
+
+    /// Set by [`panics_later`] before it panics.
+    static LATER_PANICKED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    fn errs_first(_: &View<'_>) -> Result<Vec<Edge>> {
+        fail_after(&LATER_PANICKED);
+        Err(anyhow::anyhow!("first fails"))
+    }
+
+    fn panics_later(_: &View<'_>) -> Result<Vec<Edge>> {
+        LATER_PANICKED.store(true, std::sync::atomic::Ordering::SeqCst);
+        panic!("later panics");
+    }
+
+    /// A pass that returns an error before a pass registered after it
+    /// panics: on any number of threads the stage fails with that error, as
+    /// one thread does by stopping at it, even when the later pass panics
+    /// first.
+    #[test]
+    fn an_earlier_passs_error_wins_over_a_later_passs_panic_on_any_thread_count() {
+        let passes: [(&'static str, Pass); 4] = [
+            ("findsNothing", finds_nothing),
+            ("errsFirst", errs_first),
+            ("findsNothingAgain", finds_nothing),
+            ("panicsLater", panics_later),
+        ];
+        for threads in [1, 2, 3, 32] {
+            LATER_PANICKED.store(false, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(
+                passes_outcome(threads, &passes),
+                "error: first fails",
+                "{threads} threads"
+            );
+        }
+    }
+
+    /// Set by [`panics_second`] before it panics.
+    static SECOND_PANICKED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    fn panics_first(_: &View<'_>) -> Result<Vec<Edge>> {
+        fail_after(&SECOND_PANICKED);
+        panic!("first panics");
+    }
+
+    fn panics_second(_: &View<'_>) -> Result<Vec<Edge>> {
+        SECOND_PANICKED.store(true, std::sync::atomic::Ordering::SeqCst);
+        panic!("second panics");
+    }
+
+    /// Two passes that panic: on any number of threads the panic that goes
+    /// on is the one registered first, as on one thread, even when the
+    /// other panics first.
+    #[test]
+    fn the_first_registered_panic_goes_on_on_any_thread_count() {
+        let passes: [(&'static str, Pass); 3] = [
+            ("findsNothing", finds_nothing),
+            ("panicsFirst", panics_first),
+            ("panicsSecond", panics_second),
+        ];
+        for threads in [1, 2, 3, 32] {
+            SECOND_PANICKED.store(false, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(
+                passes_outcome(threads, &passes),
+                "panic: first panics",
+                "{threads} threads"
+            );
+        }
+    }
+
+    /// Where a project of the per-pass guard comes from.
+    enum Source {
+        /// A golden corpus under `crates/codegraph-bench/fixtures`.
+        Corpus(&'static str),
+        /// Files written here, each `(path, text)`.
+        Files(&'static [(&'static str, &'static str)]),
+    }
+
+    /// A project the per-pass guard runs the stage over: its name, where it
+    /// comes from, and the passes that must draw an edge on it, so that the
+    /// guard compares their output and not only their empty runs.
+    type PassFixture = (&'static str, Source, &'static [&'static str]);
+
+    /// The projects the per-pass guard runs the stage over. Each registered
+    /// pass runs at once with others over one of them at least
+    /// ([`every_pass_runs_at_once_over_a_fixture`]): a new pass needs a
+    /// fixture here. The corpora give most passes; the files, written after
+    /// the CLI probes of the passes the corpora give no edge, give theirs.
+    const PASS_FIXTURES: &[PassFixture] = &[
+        ("synthesis", Source::Corpus("synthesis"), &[]),
+        ("vue", Source::Corpus("vue"), &["vueEdges"]),
+        ("mobile", Source::Corpus("mobile"), &["expoXPlatEdges"]),
+        ("routers", Source::Corpus("routers"), &[]),
+        (
+            "arkui",
+            Source::Files(&[
+                (
+                    "Page.ets",
+                    "@Entry\n@Component\nstruct Page {\n  @State todos: string[] = [];\n  @State count: number = 0;\n\n  addTodo(t: string): void {\n    this.todos.push(t);\n  }\n\n  reset(): void {\n    this.count = 0;\n  }\n\n  describeCount(): string {\n    return `count is ${this.count}`;\n  }\n\n  build() {\n    Column() {\n      Text(this.describeCount())\n    }\n  }\n}\n",
+                ),
+                (
+                    "Bus.ets",
+                    "import emitter from '@ohos.events.emitter';\n\nexport class EmitterConst {\n  static readonly ADD_EVENT_ID: number = 2;\n}\n\nclass EventsId {\n  eventId: number;\n  constructor(eventId: number) {\n    this.eventId = eventId;\n  }\n}\n\nexport class Bus {\n  subscribeCart(callback: Function): void {\n    let addGoodDataId: EventsId = new EventsId(EmitterConst.ADD_EVENT_ID);\n    emitter.on(addGoodDataId, (eventData) => {\n      callback(eventData);\n    });\n  }\n\n  publishAdd(goodId: number): void {\n    let addToCartId: EventsId = new EventsId(EmitterConst.ADD_EVENT_ID);\n    emitter.emit(addToCartId);\n  }\n}\n",
+                ),
+                (
+                    "entry/src/main/ets/pages/Detail.ets",
+                    "@Component\nstruct Header {\n  build() {\n    Row() {}\n  }\n}\n\n@Entry\n@Component\nstruct Detail {\n  build() {\n    Column() {\n      Text(\"detail\")\n    }\n  }\n}\n",
+                ),
+                (
+                    "entry/src/main/ets/pages/Home.ets",
+                    "import router from '@ohos.router';\n\n@Entry\n@Component\nstruct Home {\n  openDetail(id: string): void {\n    router.pushUrl({ url: 'pages/Detail', params: { id: id } });\n  }\n\n  build() {\n    Column() {\n      Button('go').onClick(this.openDetail)\n    }\n  }\n}\n",
+                ),
+            ]),
+            &["arkuiStateEdges", "arkuiEmitter", "arkuiRoutes"],
+        ),
+        (
+            "erlang",
+            Source::Files(&[
+                (
+                    "src/worker_behaviour.erl",
+                    "-module(worker_behaviour).\n\n-callback handle_thing(Arg :: term()) -> ok | {error, term()}.\n-callback init(list()) -> {ok, term()}.\n\n-export([dispatch/2]).\n\ndispatch(Mod, Arg) ->\n    Mod:handle_thing(Arg).\n",
+                ),
+                (
+                    "src/worker_a.erl",
+                    "-module(worker_a).\n-behaviour(worker_behaviour).\n-export([handle_thing/1, init/1]).\n\nhandle_thing(X) -> {ok, X}.\ninit(_) -> {ok, state}.\n",
+                ),
+                (
+                    "src/worker_b.erl",
+                    "-module(worker_b).\n-behaviour(worker_behaviour).\n-export([handle_thing/1, init/1]).\n\nhandle_thing(X) -> {done, X}.\ninit(_) -> {ok, state}.\n",
+                ),
+                (
+                    "src/runner.erl",
+                    "-module(runner).\n-export([run/2]).\n\nrun(Mod, Arg) ->\n    Mod:handle_thing(Arg).\n",
+                ),
+            ]),
+            &["erlangBehaviourEdges"],
+        ),
+        (
+            "flutter",
+            Source::Files(&[(
+                "lib/counter.dart",
+                "class CounterState extends State<Counter> {\n  int count = 0;\n  void increment() {\n    setState(() {\n      count++;\n    });\n  }\n  void log() {\n    print(count);\n  }\n  Widget build(BuildContext context) {\n    return Text('$count');\n  }\n}\n",
+            )]),
+            &["flutterEdges"],
+        ),
+        (
+            "nix",
+            Source::Files(&[
+                (
+                    "modules/launchd.nix",
+                    "{ config, lib, ... }:\n{\n  options.launchd.user.agents = lib.mkOption {\n    type = lib.types.attrsOf (lib.types.submodule {});\n    default = {};\n    description = \"launchd agents\";\n  };\n}\n",
+                ),
+                (
+                    "modules/yabai.nix",
+                    "{ config, lib, ... }:\n{\n  config = lib.mkIf config.services.yabai.enable {\n    launchd.user.agents.yabai = {\n      command = \"yabai\";\n      keepAlive = true;\n    };\n  };\n}\n",
+                ),
+                (
+                    "modules/skhd.nix",
+                    "{ ... }:\n{\n  config.launchd.user.agents.skhd = {\n    command = \"skhd\";\n  };\n}\n",
+                ),
+            ]),
+            &["nixOptionEdges"],
+        ),
+        (
+            "sveltekit",
+            Source::Files(SVELTEKIT_FILES),
+            &["svelteKitEdges", "svelteKitPageEdges", "svelteKitLinkEdges"],
+        ),
+        (
+            "dispatch",
+            Source::Files(DISPATCH_FILES),
+            &[
+                "fieldEdges",
+                "closureCollEdges",
+                "renderEdges",
+                "pascalEdges",
+                "cppEdges",
+                "registryEdges",
+            ],
+        ),
+        (
+            "tier",
+            Source::Files(&[
+                (
+                    "package.json",
+                    "{\"name\":\"app\",\"private\":true,\"dependencies\":{\"express\":\"^4.0.0\"}}\n",
+                ),
+                (
+                    "apps/api/app.ts",
+                    "import express from 'express';\nconst app = express();\napp.post('/api/users', createUser);\napp.get('/api/orders', listOrders);\nfunction createUser(req, res) {}\nfunction listOrders(req, res) {}\n",
+                ),
+                (
+                    "apps/web/form.ts",
+                    "export function submit() {\n  return fetch('/api/users', { method: 'POST' });\n}\n",
+                ),
+            ]),
+            &["tierEdges"],
+        ),
+        (
+            "laravel",
+            Source::Files(&[
+                ("artisan", "#!/usr/bin/env php\n<?php\n"),
+                (
+                    "routes/api.php",
+                    "<?php\n\nRoute::post('me', 'AuthController@login');\n",
+                ),
+                (
+                    "app/Http/Controllers/AuthController.php",
+                    "<?php\n\nclass AuthController\n{\n    public function login() { return 1; }\n}\n",
+                ),
+                (
+                    "tests/TestCase.php",
+                    "<?php\nabstract class TestCase {\n    protected function postAs(string $url, array $data) {\n        return $this->postJson($url, $data);\n    }\n}\n",
+                ),
+                (
+                    "tests/Feature/LoginTest.php",
+                    "<?php\nclass LoginTest extends TestCase {\n    public function testLoginViaHelper() { $this->postAs('api/me', []); }\n}\n",
+                ),
+            ]),
+            &["testRequestEdges"],
+        ),
+        (
+            "expo",
+            Source::Files(&[
+                (
+                    "package.json",
+                    "{\"name\":\"app\",\"dependencies\":{\"expo\":\"52\",\"expo-router\":\"4\",\"react\":\"18\"}}\n",
+                ),
+                (
+                    "src/app/_layout.tsx",
+                    "export default function Layout() { return null }\n",
+                ),
+                (
+                    "src/app/welcome.tsx",
+                    "export default function Welcome() { return null }\n",
+                ),
+                (
+                    "src/app/home.tsx",
+                    "export default function Home() { return null }\n",
+                ),
+                (
+                    "src/services/route.ts",
+                    "export function pick() {\n  return '/welcome'\n}\n",
+                ),
+                (
+                    "src/services/login.ts",
+                    "import { router } from 'expo-router'\nimport { pick } from './route'\nexport function finish() {\n  router.replace(pick())\n}\n",
+                ),
+            ]),
+            &["expoRouterReturnEdges"],
+        ),
+        (
+            "react-native",
+            Source::Files(&[
+                (
+                    "package.json",
+                    "{\"name\":\"x\",\"dependencies\":{\"react-native\":\"^0.76\"}}",
+                ),
+                (
+                    "CaptureEvents.swift",
+                    "import Foundation\nclass CaptureEvents: RCTEventEmitter {\n  func emitZipComplete() {\n    sendEvent(withName: \"onZipComplete\", body: [\"ok\": true])\n  }\n}\n",
+                ),
+                (
+                    "App.tsx",
+                    "import { useEffect } from 'react'\nexport default function ReviewScreen() {\n  useEffect(() => {\n    const zip = nativeEmitter.addListener('onZipComplete', (data) => {\n      upload(data)\n    })\n    return () => zip.remove()\n  }, [])\n  return null\n}\nfunction upload(d: unknown) {}\n",
+                ),
+                (
+                    "js/RNCSegmentedControlNativeComponent.js",
+                    "import { requireNativeComponent } from 'react-native';\nmodule.exports = requireNativeComponent('RNCSegmentedControl');\n",
+                ),
+                (
+                    "js/SegmentedControl.js",
+                    "import * as React from 'react';\nimport RNCSegmentedControlNativeComponent from './RNCSegmentedControlNativeComponent';\nexport default function SegmentedControl(props) {\n  return <RNCSegmentedControlNativeComponent {...props} />;\n}\n",
+                ),
+                (
+                    "ios/RNCSegmentedControl.m",
+                    "@implementation RNCSegmentedControl\n- (void)setValues:(NSArray *)values { }\n@end\n",
+                ),
+                (
+                    "ios/RNCSegmentedControlManager.m",
+                    "@implementation RNCSegmentedControlManager\nRCT_EXPORT_MODULE()\nRCT_EXPORT_VIEW_PROPERTY(values, NSArray)\n@end\n",
+                ),
+            ]),
+            &["rnEventEdgesList", "fabricNativeEdges"],
+        ),
+    ];
+
+    /// The passes no per-pass fixture draws an edge with, each with the
+    /// reason no fixture can give it one: over their fixtures they run at
+    /// once with other passes, so the guard compares what they read, never
+    /// what they draw. [`every_pass_runs_at_once_over_a_fixture`] fails when
+    /// one of them draws an edge (it then leaves this list) or when a pass
+    /// not listed draws none. Every registered pass draws over a fixture
+    /// today, so the list is empty.
+    const PASSES_WITHOUT_EDGES: &[(&str, &str)] = &[];
+
+    /// Small projects, after the sync matrix's cases (W9-00 row 27), on
+    /// which the passes the corpora give no edge draw theirs: a field
+    /// callback and a React re-render (TypeScript), a closure collection
+    /// (Swift), a Delphi form, a C++ override and an object registry.
+    const DISPATCH_FILES: &[(&str, &str)] = &[
+        (
+            "src/scene.ts",
+            "type Callback = () => void;\nexport class Scene {\n  private callbacks = new Set<Callback>();\n  onUpdate(cb: Callback) {\n    this.callbacks.add(cb);\n  }\n  triggerUpdate() {\n    for (const cb of this.callbacks) cb();\n  }\n}\n",
+        ),
+        (
+            "src/app.ts",
+            "import { Scene } from './scene';\nexport class App {\n  scene = new Scene();\n  constructor() {\n    this.scene.onUpdate(this.triggerRender);\n  }\n  triggerRender() {\n    return 1;\n  }\n  triggerPaint() {\n    return 2;\n  }\n}\n",
+        ),
+        (
+            "src/counter.ts",
+            "export class Counter extends Component {\n  increment() {\n    this.setState({ count: 1 });\n  }\n  render() {\n    return null;\n  }\n}\n",
+        ),
+        (
+            "src/save.ts",
+            "export function saveDoc(x: string) { return x; }\n",
+        ),
+        (
+            "src/load.ts",
+            "export function loadDoc(x: string) { return x; }\n",
+        ),
+        (
+            "src/route.ts",
+            "import { saveDoc } from './save';\nimport { loadDoc } from './load';\nconst handlers = { save: saveDoc, load: loadDoc };\nexport function route(action: string, x: string) {\n  return handlers[action](x);\n}\n",
+        ),
+        (
+            "Sources/A.swift",
+            "class Early {\n    var handlers: [() -> Void] = []\n\n    func runHandlers() {\n        handlers.forEach { $0() }\n    }\n}\n",
+        ),
+        (
+            "Sources/B.swift",
+            "class Late {\n    var validators: [() -> Void] = []\n    var handlers: [() -> Void] = []\n\n    func complete() {\n        validators.forEach { $0() }\n        handlers.forEach { $0() }\n    }\n}\n",
+        ),
+        (
+            "Sources/C.swift",
+            "class Feeder {\n    func feed(_ job: @escaping () -> Void) {\n        validators.append(job)\n        handlers.append(job)\n    }\n}\n",
+        ),
+        (
+            "include/iterator.h",
+            "class Iterator {\n public:\n  virtual void Next() = 0;\n};\n",
+        ),
+        (
+            "src/db_iter.cc",
+            "#include \"iterator.h\"\nclass DBIter : public Iterator {\n public:\n  void Next() override {}\n};\n",
+        ),
+        (
+            "src/UFRMAbout.pas",
+            "unit UFRMAbout;\n\ninterface\n\nimplementation\n\n{$R *.dfm}\n\nend.\n",
+        ),
+        (
+            "src/UFRMAbout.dfm",
+            "object FRMAbout: TFRMAbout\n  Caption = 'About'\nend\n",
+        ),
+    ];
+
+    /// A SvelteKit app: pages that link to one another, loaders beside two
+    /// of them, a `goto`. Its page and link passes share the router's route
+    /// table.
+    const SVELTEKIT_FILES: &[(&str, &str)] = &[
+        (
+            "package.json",
+            "{\"name\":\"conduit\",\"devDependencies\":{\"@sveltejs/kit\":\"2\",\"svelte\":\"5\"}}\n",
+        ),
+        (
+            "src/routes/+layout.svelte",
+            "<script>\n  export let data\n</script>\n<nav>\n  <a href=\"/\">Home</a>\n  <a href=\"/login\">Sign in</a>\n  <a href=\"/settings\">Settings</a>\n</nav>\n<slot />\n",
+        ),
+        (
+            "src/routes/+page.svelte",
+            "<script>\n  export let data\n</script>\n<h1>Conduit</h1>\n<a href=\"/register\">Sign up</a>\n",
+        ),
+        (
+            "src/routes/login/+page.svelte",
+            "<script>\n  export let form\n</script>\n<a href=\"/register\">Need an account?</a>\n",
+        ),
+        (
+            "src/routes/login/+page.server.js",
+            "import { redirect } from '@sveltejs/kit'\nexport function load({ locals }) {\n  if (locals.user) redirect(307, '/')\n}\nexport const actions = {\n  default: async ({ request, locals }) => {\n    const user = await signIn(request)\n    if (!user) return { errors: ['bad login'] }\n    redirect(307, '/')\n  }\n}\n",
+        ),
+        (
+            "src/routes/register/+page.svelte",
+            "<script>\n  export let form\n</script>\n<a href=\"/login\">Have an account?</a>\n",
+        ),
+        (
+            "src/routes/settings/+page.svelte",
+            "<script>\n  export let data\n</script>\n<h1>Settings</h1>\n",
+        ),
+        (
+            "src/routes/settings/+page.server.js",
+            "import { redirect } from '@sveltejs/kit'\nexport function load({ locals }) {\n  if (!locals.user) redirect(302, '/login')\n}\n",
+        ),
+        (
+            "src/routes/editor/+page.svelte",
+            "<script>\n  import { goto } from '$app/navigation'\n  async function publish() {\n    const article = await save()\n    goto(`/article/${article.slug}`)\n  }\n</script>\n<button on:click={publish}>Publish</button>\n",
+        ),
+        (
+            "src/routes/article/[slug]/+page.svelte",
+            "<script>\n  export let data\n</script>\n<a href=\"/editor\">Edit</a>\n",
+        ),
+    ];
+
+    /// The workspace's root.
+    fn workspace_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("the workspace root")
+            .to_path_buf()
+    }
+
+    /// `from`'s tree copied into `to`.
+    fn copy_tree(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_tree(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), &target).unwrap();
+            }
+        }
+    }
+
+    /// The row the index keeps of `relative` under `root` as it is on disk.
+    fn file_row(root: &Path, relative: &str, nodes: i64) -> FileRecord {
+        let full = root.join(relative);
+        let text = std::fs::read_to_string(&full).unwrap();
+        let metadata = std::fs::metadata(&full).unwrap();
+        FileRecord {
+            path: relative.to_string(),
+            content_hash: hash_content(&text),
+            language: codegraph_extract::detect_language_for_source(
+                relative,
+                &text,
+                &codegraph_extract::ExtensionOverrides::default(),
+            ),
+            size: metadata.len() as i64,
+            modified_at: metadata
+                .modified()
+                .unwrap()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64,
+            indexed_at: 0,
+            node_count: nodes,
+            errors: Vec::new(),
+            generated: false,
+        }
+    }
+
+    /// `root`'s files indexed into a store at `db` the way a full index has
+    /// them when its stage runs: each file's row, nodes, edges and
+    /// references, the frameworks' nodes, the cross-file nodes, then
+    /// resolution. (A full index also writes rows only `codegraph-watch`
+    /// knows; what matters here is that every run compared reads one base.)
+    fn index_tree(root: &Path, db: &Path) -> (Store, Vec<String>) {
+        let options = ExtractOptions::default();
+        let files = codegraph_extract::engine::scan_project(root, &options).unwrap();
+        let mut store = Store::open(db).unwrap();
+        let (mut edges, mut refs) = (Vec::new(), Vec::new());
+        for relative in &files {
+            let result = codegraph_extract::extract_file(root, relative).unwrap();
+            store
+                .upsert_file(&file_row(root, relative, result.nodes.len() as i64))
+                .unwrap();
+            store.upsert_nodes(&result.nodes).unwrap();
+            edges.extend(result.edges);
+            refs.extend(result.unresolved_references);
+        }
+        store.insert_edges(&edges).unwrap();
+        store.insert_unresolved_refs(&refs).unwrap();
+        let mut resolver = crate::ReferenceResolver::new(root.to_string_lossy());
+        {
+            let context = resolver.store_context(&store);
+            resolver.initialize(&context);
+        }
+        if resolver.has_framework_resolvers() {
+            resolver
+                .extract_and_persist_frameworks(&mut store, &files)
+                .unwrap();
+        }
+        resolver.run_post_extract(&mut store).unwrap();
+        resolver.run_cross_file_nodes(&mut store).unwrap();
+        resolver.resolve_and_persist(&mut store).unwrap();
+        (store, files)
+    }
+
+    /// A per-pass fixture on disk: its scratch directory, the project in it,
+    /// the indexed base graph and the files the index holds.
+    struct Prepared {
+        dir: PathBuf,
+        project: PathBuf,
+        base: Store,
+        files: Vec<String>,
+    }
+
+    impl Prepared {
+        fn new(fixture: &PassFixture) -> Self {
+            let (name, source, _) = fixture;
+            let dir = std::env::temp_dir().join(format!(
+                "cg-synthesis-fixture-{name}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let project = dir.join("project");
+            match source {
+                Source::Corpus(corpus) => copy_tree(
+                    &workspace_root()
+                        .join("crates/codegraph-bench/fixtures")
+                        .join(corpus),
+                    &project,
+                ),
+                Source::Files(files) => {
+                    for (path, text) in *files {
+                        let full = project.join(path);
+                        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+                        std::fs::write(full, text).unwrap();
+                    }
+                }
+            }
+            let (base, files) = index_tree(&project, &dir.join("base.db"));
+            Self {
+                dir,
+                project,
+                base,
+                files,
+            }
+        }
+
+        /// A store of its own holding the base graph.
+        fn copy(&self, name: &str) -> Store {
+            let path = self.dir.join(format!("{name}.db"));
+            self.base
+                .connection()
+                .execute(
+                    "VACUUM INTO ?1",
+                    [path.to_str().expect("a UTF-8 scratch path")],
+                )
+                .unwrap();
+            Store::open(&path).unwrap()
+        }
+
+        /// A line comment appended to each indexed file whose comment
+        /// syntax is known, and the rows the index then keeps of them:
+        /// every such file reads differently and keeps its nodes.
+        fn edit_every_file(&self) -> Vec<FileRecord> {
+            let mut rows = Vec::new();
+            for relative in &self.files {
+                let extension = Path::new(relative)
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .unwrap_or("");
+                let comment = match extension {
+                    "c" | "h" | "cc" | "cpp" | "hpp" | "cs" | "dart" | "ets" | "go" | "java"
+                    | "js" | "jsx" | "kt" | "m" | "php" | "rs" | "swift" | "ts" | "tsx" => {
+                        "// edited\n"
+                    }
+                    "nix" | "py" | "rb" | "yaml" | "yml" => "# edited\n",
+                    "erl" => "% edited\n",
+                    "svelte" | "vue" | "xml" => "<!-- edited -->\n",
+                    _ => continue,
+                };
+                let full = self.project.join(relative);
+                let mut text = std::fs::read_to_string(&full).unwrap();
+                if !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(comment);
+                std::fs::write(&full, text).unwrap();
+                let nodes = self
+                    .base
+                    .file_by_path(relative)
+                    .unwrap()
+                    .map_or(0, |row| row.node_count);
+                rows.push(file_row(&self.project, relative, nodes));
+            }
+            rows
+        }
+    }
+
+    impl Drop for Prepared {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// A test's [`Dispatch`]: a project of any size runs its passes at once,
+    /// in the cost order or its reverse, and each pass that ran on a lane is
+    /// logged into the returned list.
+    fn at_any_size(reversed: bool) -> (Dispatch, Arc<Mutex<Vec<&'static str>>>) {
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        (
+            Dispatch {
+                min_files: 0,
+                reversed,
+                ran_at_once: Some(Arc::clone(&ran)),
+            },
+            ran,
+        )
+    }
+
+    /// The passes of `ran` (the steps a stage run lists as run), sorted.
+    fn passes_of(ran: &[&'static str]) -> Vec<&'static str> {
+        let mut passes: Vec<&'static str> = ran
+            .iter()
+            .copied()
+            .filter(|step| !PREREQUISITES.iter().any(|(name, _, _)| name == step))
+            .collect();
+        passes.sort_unstable();
+        passes
+    }
+
+    /// What ran on a lane, as logged, sorted.
+    fn logged(ran: &Mutex<Vec<&'static str>>) -> Vec<&'static str> {
+        let mut logged = std::mem::take(&mut *ran.lock().unwrap());
+        logged.sort_unstable();
+        logged
+    }
+
+    /// The thread counts and dispatch orders the per-pass guard compares:
+    /// one thread first, the control.
+    const CONFIGS: [(usize, bool); 6] = [
+        (1, false),
+        (2, false),
+        (3, false),
+        (32, false),
+        (2, true),
+        (32, true),
+    ];
+
+    /// Over every per-pass fixture, with every project dispatching, the
+    /// stage leaves the same index on one thread as on 2, 3 and 32, the
+    /// passes started heaviest first or the other way round: the same edges,
+    /// the same record of what each step read and emitted, and the same
+    /// steps run and kept (the rerun mask), for a whole run and for a sync's
+    /// run after every file gained a comment. On more than one thread every
+    /// pass that ran did so on a lane; on 32 each step's record is what it
+    /// records alone; each fixture's own passes draw edges.
+    #[test]
+    fn every_pass_leaves_the_same_index_on_any_thread_count_over_its_fixture() {
+        let options = ExtractOptions::default();
+        for fixture in PASS_FIXTURES {
+            let prepared = Prepared::new(fixture);
+            let mut runs = Vec::new();
+            for (at, &(threads, reversed)) in CONFIGS.iter().enumerate() {
+                let mut store = prepared.copy(&format!("config-{at}"));
+                let (dispatch, ran) = at_any_size(reversed);
+                let whole = in_pool(threads, || {
+                    let (stats, timings) =
+                        run_stage_dispatching(&mut store, &prepared.project, &options, dispatch)
+                            .unwrap();
+                    left_by(&store, stats, &timings)
+                });
+                let passes = passes_of(&whole.1);
+                let expected = if threads > 1 && passes.len() > 1 {
+                    passes.clone()
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(logged(&ran), expected, "{} at {threads}", fixture.0);
+                if (threads, reversed) == (32, false) {
+                    let mut alone = records_alone(&mut store, &prepared.project, &options).unwrap();
+                    alone.sort();
+                    let mut in_stage = store.project_metadata_with_prefix(PASS_KEY_PREFIX).unwrap();
+                    in_stage.sort();
+                    assert_eq!(alone, in_stage, "{} at {threads}", fixture.0);
+                }
+                for pass in fixture.2 {
+                    let row = store.get_project_metadata(&edges_key(pass)).unwrap();
+                    let drawn = row.as_deref().and_then(output_edges).unwrap_or_default();
+                    assert!(!drawn.is_empty(), "{} draws no {pass} edge", fixture.0);
+                }
+                runs.push((store, whole));
+            }
+            let edited = prepared.edit_every_file();
+            let mut left = Vec::new();
+            for ((store, whole), &(threads, reversed)) in runs.iter_mut().zip(&CONFIGS) {
+                store.begin_change_log(1 << 20).unwrap();
+                for row in &edited {
+                    store.upsert_file(row).unwrap();
+                }
+                let changes = store.take_change_log().unwrap().expect("the log holds it");
+                let (dispatch, ran) = at_any_size(reversed);
+                let synced = in_pool(threads, || {
+                    run_stage_reusing_dispatching(
+                        store,
+                        &prepared.project,
+                        &options,
+                        &changes,
+                        dispatch,
+                    )
+                    .unwrap()
+                    .map(|(stats, timings)| left_by(store, stats, &timings))
+                });
+                let passes = synced.as_ref().map(|synced| passes_of(&synced.1));
+                let expected = match passes {
+                    Some(passes) if threads > 1 && passes.len() > 1 => passes,
+                    _ => Vec::new(),
+                };
+                assert_eq!(logged(&ran), expected, "{} sync at {threads}", fixture.0);
+                left.push((whole.clone(), synced));
+            }
+            let (control, others) = left.split_first().unwrap();
+            for (other, config) in others.iter().zip(&CONFIGS[1..]) {
+                assert_eq!(control.0, other.0, "{} whole run at {config:?}", fixture.0);
+                assert_eq!(control.1, other.1, "{} sync at {config:?}", fixture.0);
+            }
+        }
+    }
+
+    /// Every registered pass draws an edge while it runs at once with other
+    /// passes over one of the per-pass fixtures at least, so the guard
+    /// compares its output: a pass that no fixture opens, or that runs at
+    /// once only where it draws nothing, has no guard on what it draws, and
+    /// a new pass needs a fixture in [`PASS_FIXTURES`]. The passes of
+    /// [`PASSES_WITHOUT_EDGES`] only run at once over a fixture, and draw
+    /// nothing on any.
+    #[test]
+    fn every_pass_runs_at_once_over_a_fixture() {
+        let options = ExtractOptions::default();
+        let mut ran_at_once = std::collections::BTreeSet::new();
+        let mut drew_at_once = std::collections::BTreeSet::new();
+        for fixture in PASS_FIXTURES {
+            let prepared = Prepared::new(fixture);
+            let mut store = prepared.copy("at-once");
+            let (dispatch, ran) = at_any_size(false);
+            in_pool(2, || {
+                run_stage_dispatching(&mut store, &prepared.project, &options, dispatch).unwrap();
+            });
+            for pass in logged(&ran) {
+                let row = store.get_project_metadata(&edges_key(pass)).unwrap();
+                if !row
+                    .as_deref()
+                    .and_then(output_edges)
+                    .unwrap_or_default()
+                    .is_empty()
+                {
+                    drew_at_once.insert(pass);
+                }
+                ran_at_once.insert(pass);
+            }
+        }
+        let without_edges = |name: &str| PASSES_WITHOUT_EDGES.iter().any(|(pass, _)| *pass == name);
+        let undrawn: Vec<&str> = PASSES
+            .iter()
+            .map(|(name, _, _)| *name)
+            .filter(|name| !drew_at_once.contains(name) && !without_edges(name))
+            .collect();
+        assert!(
+            undrawn.is_empty(),
+            "no fixture draws an edge with these at once: {undrawn:?}"
+        );
+        for (pass, _) in PASSES_WITHOUT_EDGES {
+            assert!(ran_at_once.contains(pass), "no fixture runs {pass} at once");
+            assert!(
+                !drew_at_once.contains(pass),
+                "{pass} draws an edge now: take it off PASSES_WITHOUT_EDGES"
+            );
+        }
+    }
+
+    /// The SvelteKit page and link passes read one route table: whichever
+    /// of them builds it, each records the same edges and the same reads,
+    /// the build's reads joining the other's footprint.
+    #[test]
+    fn whichever_sveltekit_pass_builds_their_route_table_each_records_the_same() {
+        let fixture = PASS_FIXTURES
+            .iter()
+            .find(|(name, _, _)| *name == "sveltekit")
+            .expect("the SvelteKit fixture");
+        let prepared = Prepared::new(fixture);
+        let mut store = prepared.copy("route-table");
+        let pass = |wanted: &str| {
+            PASSES
+                .iter()
+                .find(|(name, _, _)| *name == wanted)
+                .map(|(name, _, pass)| (*name, *pass))
+                .expect("a registered pass")
+        };
+        let (page, link) = (pass("svelteKitPageEdges"), pass("svelteKitLinkEdges"));
+        let mut records = |order: [(&'static str, Pass); 2]| {
+            test_stage!(stage, &mut store, &prepared.project, 1 << 20);
+            stage.read_texts().unwrap();
+            let mut rows = std::collections::BTreeMap::new();
+            for (name, pass) in order {
+                let (made, footprint, _) = run_step(&stage, pass).unwrap();
+                assert!(!made.is_empty(), "{name} draws nothing");
+                let written = PassRecord::new(&made, &footprint).to_rows().unwrap();
+                rows.insert(name, (written.head_row, written.edges_row));
+            }
+            rows
+        };
+        let page_builds = records([page, link]);
+        let link_builds = records([link, page]);
+        assert_eq!(page_builds, link_builds);
     }
 }

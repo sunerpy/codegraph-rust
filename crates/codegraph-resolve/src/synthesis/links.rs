@@ -1012,7 +1012,7 @@ mod tests {
                     })
                     .unwrap();
             }
-            crate::synthesis::synthesize(&store, &self.dir, 1 << 20)
+            crate::synthesis::synthesize(&mut store, &self.dir, 1 << 20)
                 .unwrap()
                 .into_iter()
                 .filter(|edge| {

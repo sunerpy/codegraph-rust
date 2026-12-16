@@ -24,10 +24,11 @@ use codegraph_core::node_id::hash_content;
 use codegraph_core::types::Edge;
 use codegraph_extract::ExtractOptions;
 use codegraph_extract::engine::ScanScope;
-use codegraph_store::{ChangeSet, NodeImage, Store};
+use codegraph_store::{ChangeSet, NodeImage};
 
 use super::footprint::{GateInput, PassRecordHead, Predicate, encoded_holds, keys};
 use super::inputs;
+use super::shared_store::StoreRef;
 use super::stage::{Read, View, gate_named, read_lines};
 
 /// What a sync's changes move, as a step's record reads it: the keys of
@@ -169,7 +170,7 @@ impl Probe {
 /// files beside the index, each read once a sync (the scan scope built only
 /// when a record names one).
 pub(super) struct Now<'a> {
-    store: &'a Store,
+    store: StoreRef<'a>,
     root: PathBuf,
     options: &'a ExtractOptions,
     scope: OnceCell<ScanScope>,
@@ -177,9 +178,13 @@ pub(super) struct Now<'a> {
 }
 
 impl<'a> Now<'a> {
-    pub(super) fn new(store: &'a Store, root: &Path, options: &'a ExtractOptions) -> Self {
+    pub(super) fn new(
+        store: impl Into<StoreRef<'a>>,
+        root: &Path,
+        options: &'a ExtractOptions,
+    ) -> Self {
         Self {
-            store,
+            store: store.into(),
             root: root.to_path_buf(),
             options,
             scope: OnceCell::new(),
@@ -218,10 +223,10 @@ impl<'a> Now<'a> {
                 } else {
                     let mut found = false;
                     for glob in globs {
-                        found |= self.store.sql_glob(&node.name, glob)?;
+                        found |= self.store.read(|store| store.sql_glob(&node.name, glob))?;
                     }
                     for like in likes {
-                        found |= self.store.sql_like(&node.name, like)?;
+                        found |= self.store.read(|store| store.sql_like(&node.name, like))?;
                     }
                     found
                 }
@@ -236,7 +241,9 @@ impl<'a> Now<'a> {
             Predicate::Decorator { language, pattern } => {
                 node.language == *language
                     && match node.decorators.as_deref() {
-                        Some(decorators) => self.store.sql_like(decorators, pattern)?,
+                        Some(decorators) => self
+                            .store
+                            .read(|store| store.sql_like(decorators, pattern))?,
                         None => false,
                     }
             }
@@ -330,7 +337,8 @@ pub(super) fn rerun_reason(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use codegraph_store::{EdgeImage, FileImage, RowChanges};
+    use crate::synthesis::stage::test_stage;
+    use codegraph_store::{EdgeImage, FileImage, RowChanges, Store};
 
     fn node(id: &str, kind: &str, name: &str, file: &str, language: &str) -> NodeImage {
         NodeImage {
@@ -438,6 +446,9 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let store = Store::open(&dir.join("index.db")).unwrap();
+        // The views read through a connection of their own: a stage's lock
+        // takes its store's only borrow, and the writes below go on beside.
+        let mut reader = Store::open(&dir.join("index.db")).unwrap();
         let options = ExtractOptions::default();
         let names = [
             "save", "onUpdate", "emitAll", "watch", "Thing", "SAVE", "run",
@@ -834,7 +845,8 @@ mod tests {
         for round in 0..300 {
             let mut before = Vec::new();
             for (name, lookup) in &lookups {
-                let view = View::new(&store, &dir, options.max_file_size);
+                test_stage!(stage, &mut reader, &dir, options.max_file_size);
+                let view = View::new(&stage);
                 view.recorder().begin_pass();
                 let answer = lookup(&view);
                 let record = PassRecord::new(&[], &view.recorder().end_pass())
@@ -1002,7 +1014,8 @@ mod tests {
             let probe = Probe::new(&changes);
             let now = Now::new(&store, &dir, &options);
             for (name, lookup, answer, record) in &before {
-                let view = View::new(&store, &dir, options.max_file_size);
+                test_stage!(stage, &mut reader, &dir, options.max_file_size);
+                let view = View::new(&stage);
                 let after = lookup(&view);
                 if after != *answer {
                     moved += 1;
@@ -1016,6 +1029,7 @@ mod tests {
             }
         }
         assert!(moved > 200, "only {moved} lookups moved");
+        drop(reader);
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }

@@ -230,6 +230,7 @@ mod tests {
     use std::cell::RefCell;
 
     use super::*;
+    use crate::synthesis::stage::test_stage;
 
     thread_local! {
         /// The files whose nodes the pass read on this thread.
@@ -375,7 +376,8 @@ mod tests {
             provenance: None,
         };
         store.insert_edges(&[tag("A"), tag("B")]).unwrap();
-        let view = View::new(&store, &dir, 1 << 20);
+        test_stage!(stage, &mut store, &dir, 1 << 20);
+        let view = View::new(&stage);
         READ.with(|read| read.borrow_mut().clear());
         let edges = jsx_render_edges(&view).unwrap();
         let ends: Vec<(&str, &str)> = edges

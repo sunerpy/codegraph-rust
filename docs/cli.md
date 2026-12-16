@@ -3497,6 +3497,12 @@ Each phase name appears once per command:
   ([A sync that would extract most of the index again](#a-sync-that-would-extract-most-of-the-index-again)),
   prints only `sync`.
 
+When the stage runs its passes at once on several threads
+([architecture](architecture.md#synthesis)), each `synthesis.<pass>` line is
+that pass's own run, from its start to its end on its thread. The lines then
+overlap, and together they can add up to more than `synthesis` or
+`sync.synthesis`.
+
 The parts are printed only on stderr, never into the JSONL log, so its
 `phase_end` durations still add up to the command. Stdout and the index are
 the same with the variable as without it; unset, or set to anything but `1`,

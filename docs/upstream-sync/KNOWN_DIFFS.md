@@ -1799,6 +1799,12 @@ to match.
   another version. Since W9-00 row 27 it keeps each step whose recorded
   inputs it left alone and reruns the others, and the edges are a whole
   run's; that is a mechanism, not a difference in what is synthesized.
+  The passes that run do so at once on several threads in a sync as in a
+  full index. colby hands only its full index's passes to its worker pool
+  (`src/resolution/callback-synthesizer.ts:5425-5460` at `17395382`) and
+  runs a sync's on its main thread (`src/resolution/index.ts:3068-3077`);
+  both merge the passes' outputs in registry order, so that too is a
+  mechanism (`synthesis/stage.rs`).
   colby decides by what changed (`src/index.ts:985-1082,1378-1409`): a
   changed file that was a synthesis input, held a synthesized edge or
   matches `hasSynthesisPattern`, a new renderable definition, a moved route,

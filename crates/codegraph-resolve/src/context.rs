@@ -1705,6 +1705,108 @@ pub fn go_module_inputs(files: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// A [`StoreResolutionContext`] apart from its store: what it has read and
+/// built so far, kept between the calls of a reader that holds the store
+/// for one call at a time (a synthesis stage run's steps, which share the
+/// stage's store behind a lock). [`Self::attach`] gives the context back
+/// over the store for a call and [`StoreResolutionContext::detach`] takes it
+/// apart after, so such a reader runs the context's own code, the one
+/// reference resolution and every other caller run.
+pub(crate) struct DetachedContext {
+    project_root: String,
+    max_file_size: u64,
+    caches: RefCell<Caches>,
+    recorded_heads_stale: Option<Arc<std::collections::HashSet<String>>>,
+    recorded_bridge_stale: Option<Arc<std::collections::HashSet<String>>>,
+    bridge_rows: std::cell::OnceCell<Arc<BridgeRows>>,
+    lua_loaders: Arc<codegraph_extract::LuaLoaders>,
+    hides_mocks: bool,
+    /// The mockless twin, apart from the store as this context is.
+    twin: std::cell::OnceCell<Option<Box<DetachedContext>>>,
+    hides_class_expressions: bool,
+    /// The class-expression-free twin, apart from the store as this context
+    /// is.
+    class_expression_twin: std::cell::OnceCell<Box<DetachedContext>>,
+}
+
+impl StoreResolutionContext<'_> {
+    /// This context apart from its store, its twins with it.
+    pub(crate) fn detach(self) -> DetachedContext {
+        let Self {
+            store: _,
+            project_root,
+            max_file_size,
+            caches,
+            recorded_heads_stale,
+            recorded_bridge_stale,
+            bridge_rows,
+            lua_loaders,
+            hides_mocks,
+            twin,
+            hides_class_expressions,
+            class_expression_twin,
+        } = self;
+        DetachedContext {
+            project_root,
+            max_file_size,
+            caches,
+            recorded_heads_stale,
+            recorded_bridge_stale,
+            bridge_rows,
+            lua_loaders,
+            hides_mocks,
+            twin: twin
+                .into_inner()
+                .map(|twin| twin.map(|twin| Box::new(twin.detach())))
+                .map_or_else(std::cell::OnceCell::new, std::cell::OnceCell::from),
+            hides_class_expressions,
+            class_expression_twin: class_expression_twin
+                .into_inner()
+                .map(|twin| Box::new(twin.detach()))
+                .map_or_else(std::cell::OnceCell::new, std::cell::OnceCell::from),
+        }
+    }
+}
+
+impl DetachedContext {
+    /// The context again, over `store`, its twins with it.
+    pub(crate) fn attach(self, store: &Store) -> StoreResolutionContext<'_> {
+        let Self {
+            project_root,
+            max_file_size,
+            caches,
+            recorded_heads_stale,
+            recorded_bridge_stale,
+            bridge_rows,
+            lua_loaders,
+            hides_mocks,
+            twin,
+            hides_class_expressions,
+            class_expression_twin,
+        } = self;
+        StoreResolutionContext {
+            store,
+            project_root,
+            max_file_size,
+            caches,
+            recorded_heads_stale,
+            recorded_bridge_stale,
+            bridge_rows,
+            lua_loaders,
+            hides_mocks,
+            twin: twin
+                .into_inner()
+                .map(|twin| twin.map(|twin| Box::new(twin.attach(store))))
+                .map_or_else(std::cell::OnceCell::new, std::cell::OnceCell::from),
+            hides_class_expressions,
+            class_expression_twin: class_expression_twin
+                .into_inner()
+                .map(|twin| Box::new(twin.attach(store)))
+                .map_or_else(std::cell::OnceCell::new, std::cell::OnceCell::from),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

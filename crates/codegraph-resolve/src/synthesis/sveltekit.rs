@@ -210,26 +210,27 @@ mod tests {
                         format!("{} {}", node.file_path, node.name)
                     })
             };
-            let mut edges: Vec<String> = crate::synthesis::synthesize(&store, &self.dir, 1 << 20)
-                .unwrap()
-                .into_iter()
-                .filter(|edge: &Edge| {
-                    edge.metadata
-                        .as_ref()
-                        .is_some_and(|metadata| metadata["synthesizedBy"] == synthesized_by)
-                })
-                .map(|edge| {
-                    let mut metadata = edge.metadata.clone().unwrap();
-                    metadata.as_object_mut().unwrap().remove("synthesizedBy");
-                    format!(
-                        "{} -> {} {} line {}",
-                        label(&edge.source),
-                        label(&edge.target),
-                        metadata,
-                        edge.line.unwrap()
-                    )
-                })
-                .collect();
+            let mut edges: Vec<String> =
+                crate::synthesis::synthesize(&mut store, &self.dir, 1 << 20)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|edge: &Edge| {
+                        edge.metadata
+                            .as_ref()
+                            .is_some_and(|metadata| metadata["synthesizedBy"] == synthesized_by)
+                    })
+                    .map(|edge| {
+                        let mut metadata = edge.metadata.clone().unwrap();
+                        metadata.as_object_mut().unwrap().remove("synthesizedBy");
+                        format!(
+                            "{} -> {} {} line {}",
+                            label(&edge.source),
+                            label(&edge.target),
+                            metadata,
+                            edge.line.unwrap()
+                        )
+                    })
+                    .collect();
             edges.sort();
             edges
         }
