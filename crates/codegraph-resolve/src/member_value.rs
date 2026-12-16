@@ -302,7 +302,8 @@ pub(crate) fn python_ref_class(
     }
 }
 
-/// The classes named in a Python class's base list, resolved from its file.
+/// The classes named in a Python class's base list, read whole
+/// ([`crate::python_base_list`]), resolved from its file.
 pub(crate) fn python_bases(
     class: &Node,
     reference: &RefView,
@@ -311,22 +312,8 @@ pub(crate) fn python_bases(
     let Some(facts) = context.source_facts(&class.file_path) else {
         return Vec::new();
     };
-    let Some(index) = usize::try_from(class.start_line)
-        .ok()
-        .and_then(|line| line.checked_sub(1))
-    else {
-        return Vec::new();
-    };
-    if index >= facts.line_count() {
-        return Vec::new();
-    }
-    let header = facts.line(index);
-    let Some(bases) = Regex::new(r"^\s*class\s+\w+\s*\(([^)]*)\)")
-        .ok()
-        .and_then(|pattern| pattern.captures(header))
-        .and_then(|captures| captures.get(1))
-        .map(|bases| bases.as_str().to_string())
-    else {
+    let list = crate::python_base_list::base_list(&facts, class);
+    let Some(bases) = list.text.as_deref() else {
         return Vec::new();
     };
     let mut at_class = reference.clone();

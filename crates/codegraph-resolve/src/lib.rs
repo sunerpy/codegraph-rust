@@ -71,6 +71,7 @@ pub mod package_manifests;
 pub mod path_aliases;
 pub mod pathutil;
 pub mod php_scope;
+mod python_base_list;
 pub mod python_globals;
 mod python_values;
 pub mod r_scope;

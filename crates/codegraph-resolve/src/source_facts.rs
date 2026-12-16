@@ -186,6 +186,7 @@ pub struct SourceFacts {
     python_module_aliases: OnceLock<Arc<crate::python_globals::ModuleAliases>>,
     python_namespace_writes: OnceLock<Arc<crate::python_globals::NamespaceWrites>>,
     python_import_bindings: OnceLock<Arc<HashSet<String>>>,
+    python_base_lists: Mutex<HashMap<String, Arc<crate::python_base_list::BaseList>>>,
     python_plugged_modules: OnceLock<Vec<String>>,
     python_fixture_types: Mutex<HashMap<String, Option<String>>>,
     minified_script: OnceLock<bool>,
@@ -250,6 +251,7 @@ impl SourceFacts {
             python_module_aliases: OnceLock::new(),
             python_namespace_writes: OnceLock::new(),
             python_import_bindings: OnceLock::new(),
+            python_base_lists: Mutex::new(HashMap::new()),
             python_plugged_modules: OnceLock::new(),
             python_fixture_types: Mutex::new(HashMap::new()),
             minified_script: OnceLock::new(),
@@ -708,6 +710,16 @@ impl SourceFacts {
             self.python_import_bindings
                 .get_or_init(|| Arc::new(read(self))),
         )
+    }
+
+    /// The base list of the Python class whose lines are `key`
+    /// (`first:last`), read once ([`crate::python_base_list`]).
+    pub(crate) fn python_base_list(
+        &self,
+        key: &str,
+        read: impl FnOnce(&Self) -> crate::python_base_list::BaseList,
+    ) -> Arc<crate::python_base_list::BaseList> {
+        keyed_memo(&self.python_base_lists, key, || Arc::new(read(self)))
     }
 
     /// The memoised answers about the module global `id` this file declares.

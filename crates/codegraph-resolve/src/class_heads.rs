@@ -152,6 +152,12 @@ pub(crate) fn declared_supertypes(class: &Node, context: &dyn ResolutionContext)
         Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => {
             return ts_head_supertypes(&head_lines(class, TS_HEAD_LINES, " ", context), class);
         }
+        Language::Python => {
+            return context
+                .source_facts(&class.file_path)
+                .map(|facts| python_supertypes(&facts, class))
+                .unwrap_or_default();
+        }
         _ => {}
     }
     three_line_supertypes(class.language, &head_lines(class, 3, " ", context))
@@ -233,8 +239,8 @@ fn ts_class_head(text: &str, name: &str) -> String {
     head
 }
 
-/// The supertypes the first three lines of a Pascal, Python, Ruby or PHP
-/// type declaration, `head`, name.
+/// The supertypes the first three lines of a Pascal, Ruby or PHP type
+/// declaration, `head`, name.
 fn three_line_supertypes(language: Language, head: &str) -> Vec<String> {
     static PASCAL: OnceLock<Regex> = OnceLock::new();
     static RUBY: OnceLock<Regex> = OnceLock::new();
@@ -244,7 +250,6 @@ fn three_line_supertypes(language: Language, head: &str) -> Vec<String> {
             .get_or_init(|| Regex::new(r"(?i)=\s*class\s*\(([^)]*)\)").expect("pascal head"))
             .captures(head)
             .map(|c| c[1].to_string()),
-        Language::Python => python_head_clause(head),
         Language::Ruby => RUBY
             .get_or_init(|| Regex::new(r"\bclass\s+[\w:]+\s*<\s*([\w:]+)").expect("ruby head"))
             .captures(head)
@@ -258,20 +263,27 @@ fn three_line_supertypes(language: Language, head: &str) -> Vec<String> {
     clause.map(|clause| head_names(&clause)).unwrap_or_default()
 }
 
-/// A Python class head's base list, its keyword arguments (`metaclass=Meta`)
-/// left out: what [`three_line_supertypes`] reads names from.
-fn python_head_clause(head: &str) -> Option<String> {
-    static PYTHON: OnceLock<Regex> = OnceLock::new();
+/// A Python class's base list read whole ([`crate::python_base_list`]),
+/// its keyword arguments (`metaclass=Meta`) left out: what
+/// [`python_supertypes`] reads names from.
+fn python_head_clause(facts: &SourceFacts, class: &Node) -> Option<String> {
     static PYTHON_KEYWORD: OnceLock<Regex> = OnceLock::new();
-    PYTHON
-        .get_or_init(|| Regex::new(r"\bclass\s+\w+\s*\(([^)]*)\)").expect("python head"))
-        .captures(head)
-        .map(|c| {
+    crate::python_base_list::base_list(facts, class)
+        .text
+        .as_deref()
+        .map(|list| {
             PYTHON_KEYWORD
                 .get_or_init(|| Regex::new(r"\w+\s*=\s*[\w.]+").expect("python keyword"))
-                .replace_all(&c[1], "")
+                .replace_all(list, "")
                 .into_owned()
         })
+}
+
+/// The supertypes a Python class's head names, each by its last segment.
+fn python_supertypes(facts: &SourceFacts, class: &Node) -> Vec<String> {
+    python_head_clause(facts, class)
+        .map(|clause| head_names(&clause))
+        .unwrap_or_default()
 }
 
 /// The supertypes a Python class's head names as written, a dotted name
@@ -281,7 +293,9 @@ pub(crate) fn python_written_supertypes(
     class: &Node,
     context: &dyn ResolutionContext,
 ) -> Vec<String> {
-    python_head_clause(&head_lines(class, 3, " ", context))
+    context
+        .source_facts(&class.file_path)
+        .and_then(|facts| python_head_clause(&facts, class))
         .map(|clause| {
             written_head_names(&clause)
                 .map(|(written, _)| written.to_string())
@@ -325,10 +339,9 @@ pub fn declaration_heads(facts: &SourceFacts, decl: &Node) -> Option<Vec<String>
             is_method_owner_kind(decl)
                 .then(|| ts_head_supertypes(&facts_lines(facts, decl, TS_HEAD_LINES, " "), decl))
         }
-        Language::Pascal | Language::Python | Language::Ruby | Language::Php => {
-            is_method_owner_kind(decl)
-                .then(|| three_line_supertypes(decl.language, &facts_lines(facts, decl, 3, " ")))
-        }
+        Language::Python => is_method_owner_kind(decl).then(|| python_supertypes(facts, decl)),
+        Language::Pascal | Language::Ruby | Language::Php => is_method_owner_kind(decl)
+            .then(|| three_line_supertypes(decl.language, &facts_lines(facts, decl, 3, " "))),
         _ => None,
     }
 }
