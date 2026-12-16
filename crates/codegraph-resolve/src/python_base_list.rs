@@ -531,6 +531,33 @@ mod tests {
         );
     }
 
+    /// The scan steps over whole characters whatever a head holds: every
+    /// list of up to five pieces, quotes, a backslash, a comment, brackets,
+    /// a comma, a line end and a character of three bytes, is read without
+    /// a step into the middle of one.
+    #[test]
+    fn a_scan_steps_over_whole_characters() {
+        const PIECES: [&str; 11] = ["\"", "'", "\\", "#", "中", "(", ")", "[", "]", ",", "\n"];
+        let mut lists = vec![String::new()];
+        let mut scanned = 0usize;
+        for _ in 0..5 {
+            let mut longer = Vec::with_capacity(lists.len() * PIECES.len());
+            for list in &lists {
+                for piece in PIECES {
+                    longer.push(format!("{list}{piece}"));
+                }
+            }
+            for list in &longer {
+                let text = format!("class A(B, {list}\n");
+                let lines: Vec<&str> = text.lines().collect();
+                let _ = scan(|index| lines[index], 0, lines.len() - 1, HEAD_BUDGET);
+                scanned += 1;
+            }
+            lists = longer;
+        }
+        assert_eq!(scanned, 11 + 121 + 1331 + 14_641 + 161_051);
+    }
+
     /// A head is read over at most the budget: a list never closed, or one
     /// past the budget, reads as none, after looking at about the budget's
     /// bytes, whatever the class's length; a head within it is read over
