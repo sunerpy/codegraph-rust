@@ -156,8 +156,9 @@ patterns! {
     /// A class's first base after its name: `<T>`, a primary constructor's
     /// `(…)`, then `: Base`.
     base_type = r"^{S}*(?:<[^{};]*?>)?{S}*(?:\([^)]*\))?{S}*:{S}*((?:global::)?[A-Za-z_][{W}.]*)";
-    /// A method head: its modifiers, return type and name, then `(`.
-    method_head = r"^{S}*((?:(?:public|protected|internal|private|static|virtual|override|abstract|sealed|async|new|extern|unsafe|partial|required){S}+)*)[{W}<>,{S}\[\]?.():]+?{S}+([A-Za-z_][{W}]*){S}*(?:<[^<>(){};=]*(?:<[^<>(){};=]*>[^<>(){};=]*)*>{S}*)?\(";
+    /// A method head: its modifiers, return type, name and type
+    /// parameters, then `(`.
+    method_head = r"^{S}*((?:(?:public|protected|internal|private|static|virtual|override|abstract|sealed|async|new|extern|unsafe|partial|required){S}+)*)[{W}<>,{S}\[\]?.():]+?{S}+([A-Za-z_][{W}]*){S}*(<[^<>(){};=]*(?:<[^<>(){};=]*>[^<>(){};=]*)*>{S}*)?\(";
     /// One attribute of a list: its dotted name, type arguments and
     /// argument list.
     attribute_head = r"^((?:[A-Za-z_][{W}]*{S}*\.{S}*)*[A-Za-z_][{W}]*){S}*(?:<[^<>()]*>)?{S}*(\(((?s:.)*)\))?{S}*$";
@@ -606,6 +607,21 @@ fn read_class_head(
     Some((name, base, past))
 }
 
+/// Whether a method head ([`method_head`]) is an action's, as ASP.NET
+/// Core's `DefaultApplicationModelProvider.IsAction` reads a method: public,
+/// and neither static nor generic.
+fn is_action(method: &regex::Captures<'_>) -> bool {
+    let mut public = false;
+    for word in method[1].split(is_js_space) {
+        match word {
+            "public" => public = true,
+            "static" => return false,
+            _ => {}
+        }
+    }
+    public && method.get(3).is_none()
+}
+
 /// One pass over a C# source: every class with its attributes and first
 /// base, and every public method declared directly in a class body (or at
 /// the top level) with the attributes written on it (upstream
@@ -694,7 +710,7 @@ pub(crate) fn scan_declarations(text: &OffsetText<'_>) -> Scan {
             }
             let window = window_end(text, i, MEMBER_WINDOW);
             if let Some(method) = method_head().captures(&scan[i..window])
-                && method[1].split(is_js_space).any(|word| word == "public")
+                && is_action(&method)
             {
                 out.actions.push(Action {
                     method: method[2].to_string(),
@@ -989,8 +1005,8 @@ fn trim_slashes(text: &str) -> &str {
 
 /// The path an action template and a controller template make (upstream
 /// `aspnetRoutePath`): the action's alone when it starts with `/` or `~/`,
-/// else the two joined with one `/`, then the route tokens replaced;
-/// always one leading `/`, no trailing one.
+/// else the two joined with one `/` ([`route_template`]), then the route
+/// tokens replaced; always one leading `/`, no trailing one.
 pub(crate) fn route_path(
     controller_template: Option<&str>,
     action_template: Option<&str>,
@@ -998,8 +1014,20 @@ pub(crate) fn route_path(
     action: &str,
     area: Option<&str>,
 ) -> String {
+    replace_tokens(
+        &route_template(controller_template, action_template),
+        controller,
+        action,
+        area,
+    )
+}
+
+/// The template an action template and a controller template make, its
+/// tokens not yet replaced: the action's alone when it starts with `/` or
+/// `~/`, else the two joined with one `/`.
+fn route_template(controller_template: Option<&str>, action_template: Option<&str>) -> String {
     let absolute = action_template.is_some_and(|t| t.starts_with('/') || t.starts_with("~/"));
-    let template = if absolute {
+    if absolute {
         let t = action_template.unwrap_or_default();
         t.strip_prefix('~').unwrap_or(t).to_string()
     } else {
@@ -1013,24 +1041,58 @@ pub(crate) fn route_path(
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join("/")
-    };
-    let replaced =
-        route_token().replace_all(&template, |token: &regex::Captures<'_>| {
-            match token[1].to_ascii_lowercase().as_str() {
-                "controller" => controller.to_string(),
-                "action" => action.to_string(),
-                _ => area.map_or_else(|| token[0].to_string(), str::to_string),
-            }
-        });
+    }
+}
+
+/// Whether `template` holds a `[controller]` token, in any case.
+fn reads_controller(template: &str) -> bool {
+    route_token()
+        .captures_iter(template)
+        .any(|token| token[1].eq_ignore_ascii_case("controller"))
+}
+
+/// `template` with its route tokens replaced, one leading `/` and no
+/// trailing one.
+fn replace_tokens(template: &str, controller: &str, action: &str, area: Option<&str>) -> String {
+    let replaced = route_token().replace_all(template, |token: &regex::Captures<'_>| {
+        match token[1].to_ascii_lowercase().as_str() {
+            "controller" => controller.to_string(),
+            "action" => action.to_string(),
+            _ => area.map_or_else(|| token[0].to_string(), str::to_string),
+        }
+    });
     format!("/{}", trim_slashes(&replaced))
 }
 
-/// A controller's name as `[controller]` reads it: its class name without a
-/// `Controller` suffix.
+/// A controller's name as `[controller]` reads it from its class name:
+/// without a `Controller` suffix, which ASP.NET Core matches in any case
+/// (`OrdinalIgnoreCase`).
 fn controller_name(class: &str) -> &str {
-    match class.strip_suffix("Controller") {
-        Some(stem) if !stem.is_empty() => stem,
+    const SUFFIX: &str = "Controller";
+    match class.len().checked_sub(SUFFIX.len()) {
+        Some(at)
+            if at > 0 && class.is_char_boundary(at) && class[at..].eq_ignore_ascii_case(SUFFIX) =>
+        {
+            &class[..at]
+        }
         _ => class,
+    }
+}
+
+/// A controller's name as `[controller]` reads it: its own
+/// `[ControllerName]`'s literal (Asp.Versioning's attribute, which sets
+/// ASP.NET Core's `ControllerModel.ControllerName` and is not inherited:
+/// a base's does not name a subclass), else its class name
+/// ([`controller_name`]); `None` when its `[ControllerName]` names no
+/// literal.
+fn controller_of(class: &Class) -> Option<String> {
+    match class
+        .attributes
+        .iter()
+        .find(|attribute| attribute.name == "ControllerName")
+    {
+        Some(attribute) => attribute.positional.first().cloned().flatten(),
+        None => Some(controller_name(&class.name).to_string()),
     }
 }
 
@@ -1069,7 +1131,7 @@ pub(crate) fn attribute_routes(text: &OffsetText<'_>) -> Vec<AspnetRoute> {
             continue;
         }
         let class = action.class.map(|at| &scan.classes[at]);
-        let controller = class.map_or("", |class| controller_name(&class.name));
+        let controller = class.map_or(Some(String::new()), controller_of);
         let action_name = action
             .attributes
             .iter()
@@ -1079,6 +1141,11 @@ pub(crate) fn attribute_routes(text: &OffsetText<'_>) -> Vec<AspnetRoute> {
         let (templates, declared, inherit_from) = action
             .class
             .map_or((&[][..], false, None), |at| scan.templates_of(at));
+        // A base's template, read later, may read the name: a name that is
+        // no literal names none of its routes.
+        if inherit_from.is_some() && controller.is_none() {
+            continue;
+        }
         let area = if inherit_from.is_some() {
             None
         } else {
@@ -1107,13 +1174,15 @@ pub(crate) fn attribute_routes(text: &OffsetText<'_>) -> Vec<AspnetRoute> {
                 None => None,
             };
             for &controller_template in &controller_templates {
-                let path = route_path(
-                    controller_template,
-                    action_template.as_deref(),
-                    controller,
-                    &action_name,
-                    area.as_deref(),
-                );
+                let template = route_template(controller_template, action_template.as_deref());
+                // A name that is no literal names no route that reads it.
+                let Some(controller) = controller
+                    .as_deref()
+                    .or_else(|| (!reads_controller(&template)).then_some(""))
+                else {
+                    continue;
+                };
+                let path = replace_tokens(&template, controller, &action_name, area.as_deref());
                 for method in &selector.verbs {
                     routes.push(AspnetRoute {
                         method: method.clone(),
