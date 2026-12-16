@@ -10274,6 +10274,79 @@ pub(crate) mod tests {
         assert_eq!(edge_projection(&db), expected);
     }
 
+    /// A Python entry of a class-head row records the base list read whole
+    /// (`27c904b0`): an index whose marker is the version before, whose row
+    /// for a wrapped list holds no base (as the three-line reading wrote
+    /// it), rebuilds every row on its next sync, with an unrelated edit, so
+    /// a later sync that re-resolves the call through the class reads its
+    /// base, as a fresh index does.
+    #[test]
+    fn an_index_at_the_previous_class_head_version_rebuilds_its_python_rows() {
+        let base = (
+            "pkg/base.py",
+            "class Base:\n    @classmethod\n    def create(cls):\n        return cls()\n",
+        );
+        let base_edited = (
+            "pkg/base.py",
+            "class Base:\n    @classmethod\n    def create(cls):\n        return cls()\n\n    def extra(self):\n        return 1\n",
+        );
+        let child = (
+            "pkg/child.py",
+            "from pkg.base import Base\n\n\nclass Child(\n    Base,\n):\n    pass\n",
+        );
+        let service = (
+            "pkg/service.py",
+            "from pkg.child import Child\n\n\ndef make():\n    return Child.create()\n",
+        );
+        let dir = TestDir::new("class-heads-previous-version");
+        let db = default_db_path(dir.path()).unwrap();
+        let initial = [base, child, service, PY_SPARE];
+        write_files(dir.path(), &initial);
+        sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+        let rows = class_head_rows(&db);
+        {
+            let store = Store::open(&db).unwrap();
+            let stale = crate::class_heads::HeadsRow {
+                entries: vec![crate::class_heads::HeadEntry {
+                    language: codegraph_core::types::Language::Python,
+                    name: "Child".to_string(),
+                    heads: Vec::new(),
+                }],
+            };
+            store
+                .set_project_metadata(&crate::class_heads::row_key(child.0), &stale.encode())
+                .unwrap();
+            store
+                .set_project_metadata(crate::class_heads::VERSION_KEY, "2")
+                .unwrap();
+        }
+        write_files(dir.path(), &[PY_SPARE_EDITED]);
+        sync_changed_paths(dir.path(), &db, [PY_SPARE_EDITED.0]).unwrap();
+        assert_eq!(
+            class_heads_marker(&db),
+            Some(crate::class_heads::VERSION.to_string())
+        );
+        assert_eq!(class_head_rows(&db), rows);
+
+        write_files(dir.path(), &[base_edited]);
+        sync_changed_paths(dir.path(), &db, [base_edited.0]).unwrap();
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges(
+                "class-heads-previous-version-fresh",
+                &[base_edited, child, service, PY_SPARE_EDITED]
+            )
+        );
+        assert!(
+            edge_projection(&db)
+                .iter()
+                .any(|edge| edge
+                    .starts_with("pkg/service.py:make -[calls]-> pkg/base.py:Base::create")),
+            "{:#?}",
+            edge_projection(&db)
+        );
+    }
+
     /// Upstream #2608: under the marker a full index wrote, a sync that gives
     /// a class the method an unchanged module calls through its module-level
     /// instance re-resolves that module from its stored references, at the
