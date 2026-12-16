@@ -918,7 +918,8 @@ mod tests {
     /// `python-generic-bases`, `python-multiline-bases` and
     /// `python-pep695-bases`, and a few more: comments and strings holding
     /// parentheses and brackets, a backslash continuation, starred
-    /// arguments.
+    /// arguments, empty strings and characters of several bytes after
+    /// quotes.
     const PYTHON_HEADS: &str = r#"class Plain(Base):
     pass
 class Leaf(Base[str]):
@@ -1017,6 +1018,18 @@ class Starred(*bases, **options):
     pass
 class Old(object):
     pass
+class EmptyKw(Base, x=""):
+    pass
+class EmptySingle(Mixin, Base, sep=''):
+    pass
+class EmptyLiteral(Mixin, Base[Literal[""]]):
+    pass
+class EmptyTriple(Mixin, Base, x=''''''):
+    pass
+class Labelled(Base, label=""):  # 默认为""，表示不限制
+    note = ''  # 空字符串''，不是三引号
+class Documented(Base, doc="""说明""中文""", sep=''):
+    pass
 "#;
 
     /// The supertypes a Python class's head gives the walk from a class name
@@ -1067,8 +1080,8 @@ class Old(object):
                 with_bases += usize::from(!read.is_empty());
             }
         }
-        assert_eq!(compared, 38, "every class head compared");
-        assert_eq!(with_bases, 29, "the heads with bases");
+        assert_eq!(compared, 44, "every class head compared");
+        assert_eq!(with_bases, 35, "the heads with bases");
 
         let factory = "class Manager(BaseManager.from_queryset(QuerySet)):\n    pass\nclass Site(models.Manager.from_queryset(sets.QuerySet[int], name=\"x\")):\n    pass\nclass Made(make_base(Base)):\n    pass\n";
         let result = codegraph_extract::extract_source("m.py", factory, Some(Language::Python));

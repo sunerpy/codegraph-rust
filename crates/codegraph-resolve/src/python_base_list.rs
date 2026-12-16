@@ -473,7 +473,7 @@ mod tests {
 
     /// The list from the class line to its closing parenthesis, over lines,
     /// past a PEP 695 parameter list, with comments out and strings blank,
-    /// a string prefix with its string.
+    /// a string prefix with its string, an empty string no triple quote.
     #[test]
     fn a_base_list_is_read_to_its_closing_parenthesis() {
         assert_eq!(read("class A(B, C):\n    pass\n").as_deref(), Some("B, C"));
@@ -500,6 +500,35 @@ mod tests {
         assert_eq!(read("class A[T]:\n    x = (1)\n"), None);
         assert_eq!(read("    def f(self):\n"), None);
         assert_eq!(read("class A(B\n    pass\n"), None);
+        // An empty string, `""` or `''`, opens no triple-quoted one, and a
+        // character of several bytes after quotes is read whole, in a
+        // string or in a comment past one.
+        assert_eq!(read("class A(B, x=\"\"):\n").as_deref(), Some("B, x=\"\""));
+        assert_eq!(
+            read("class A(B, sep=''):\n").as_deref(),
+            Some("B, sep=\"\"")
+        );
+        assert_eq!(
+            read("class A(Base[Literal[\"\"]]):\n").as_deref(),
+            Some("Base[Literal[\"\"]]")
+        );
+        assert_eq!(
+            read("class A(B, x=''''''):\n").as_deref(),
+            Some("B, x=\"\"")
+        );
+        assert_eq!(
+            read("class A(B, label=\"\"):  # 默认为\"\"，表示不限制\n    note = ''  # 空''，\n")
+                .as_deref(),
+            Some("B, label=\"\"")
+        );
+        assert_eq!(
+            read("class A(B, doc=\"\"\"说明\"\"中文\"\"\", sep='', x=\"中\"):\n").as_deref(),
+            Some("B, doc=\"\", sep=\"\", x=\"\"")
+        );
+        assert_eq!(
+            read("class A(B, x=\"\",\n    # 注释\"\"，''，\n    C):\n").as_deref(),
+            Some("B, x=\"\", C")
+        );
     }
 
     /// A head is read over at most the budget: a list never closed, or one

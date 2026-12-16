@@ -1025,3 +1025,43 @@ fn python_wrapped_dotted_base_is_read_through_its_import() {
         ["app/models.py#Base::run"]
     );
 }
+
+// ----- strings in a head ----------------------------------------------------
+
+/// A head's empty string, `label=""` or `sep=''`, opens no triple-quoted
+/// one, and a character of several bytes after quotes in the class's
+/// comments (`# 默认为""，表示不限制`) is read whole: the file indexes and
+/// syncs, and the class-name walk reaches the base the tree extends.
+#[test]
+fn python_empty_strings_in_a_class_head_read_its_bases() {
+    let use_py = "from pkg.child import Child\n\n\ndef make():\n    return Child.create()\n";
+    let mut project = index(&[
+        ("pkg/__init__.py", ""),
+        (
+            "pkg/base.py",
+            "class Base:\n    @classmethod\n    def create(cls):\n        return cls()\n",
+        ),
+        (
+            "pkg/child.py",
+            "from pkg.base import Base\n\n\nclass Child(Base, label=\"\"):  # 默认为\"\"，表示不限制\n    note = \"\"  # 空字符串\"\"，不是三引号\n",
+        ),
+        ("pkg/use.py", use_py),
+    ]);
+    let graph = project.graph();
+    assert_eq!(bases(graph, "pkg/child.py", "Child"), ["Base"]);
+    assert_eq!(
+        callees_of(graph, "pkg/use.py", "make"),
+        ["pkg/base.py#Base::create"]
+    );
+
+    project.write(
+        "pkg/child.py",
+        "from pkg.base import Base\n\n\nclass Child(Base, sep=''):  # 默认为''，表示不限制\n    note = ''  # 空字符串''，不是三引号\n",
+    );
+    let graph = project.sync();
+    assert_eq!(bases(graph, "pkg/child.py", "Child"), ["Base"]);
+    assert_eq!(
+        callees_of(graph, "pkg/use.py", "make"),
+        ["pkg/base.py#Base::create"]
+    );
+}
