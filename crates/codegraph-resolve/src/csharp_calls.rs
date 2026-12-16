@@ -45,7 +45,7 @@
 use std::collections::{BTreeSet, HashSet};
 
 use crate::csharp_types::{
-    csharp_declared_supers, csharp_declares_event, csharp_member_head, csharp_owner_name,
+    csharp_declaration_supers, csharp_declares_event, csharp_member_head, csharp_owner_name,
     csharp_supertypes_of, innermost_csharp_type_around, is_csharp_type_kind,
     is_csharp_type_visible, is_csharp_value_member, member_owner,
 };
@@ -293,9 +293,7 @@ fn hidden_by_a_value_member(
                     return true;
                 }
                 method |= methods.contains(decl.qualified_name.as_str());
-                if let Some(facts) = context.source_facts(&decl.file_path) {
-                    next.extend(csharp_declared_supers(&facts, decl));
-                }
+                next.extend(csharp_declaration_supers(decl, context).iter().cloned());
             }
         }
         if method {

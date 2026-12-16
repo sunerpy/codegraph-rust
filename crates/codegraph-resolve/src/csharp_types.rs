@@ -203,6 +203,9 @@ pub struct CsharpTables {
     /// What each member's declaration says before its name, by node id
     /// ([`csharp_member_head`]).
     member_heads: Mutex<HashMap<String, CsharpMemberHead>>,
+    /// The bases one type declaration lists by #2151's reader, by node id
+    /// ([`csharp_declaration_supers`]).
+    declaration_supers: Mutex<HashMap<String, Arc<Vec<String>>>>,
 }
 
 /// The events one file's C# types declare: each as its type's node id and
@@ -1014,6 +1017,32 @@ pub fn csharp_declared_supers(
     name.find_iter(&bases)
         .map(|m| last_segment(m.as_str()).to_string())
         .collect()
+}
+
+/// [`csharp_declared_supers`] of `decl` in its file, read once per pass.
+pub(crate) fn csharp_declaration_supers(
+    decl: &Node,
+    context: &dyn ResolutionContext,
+) -> Arc<Vec<String>> {
+    let tables = context.csharp_tables();
+    if let Some(hit) = tables
+        .declaration_supers
+        .lock()
+        .ok()
+        .and_then(|memo| memo.get(&decl.id).cloned())
+    {
+        return hit;
+    }
+    let supers = Arc::new(
+        context
+            .source_facts(&decl.file_path)
+            .map(|facts| csharp_declared_supers(&facts, decl))
+            .unwrap_or_default(),
+    );
+    if let Ok(mut memo) = tables.declaration_supers.lock() {
+        memo.insert(decl.id.clone(), Arc::clone(&supers));
+    }
+    supers
 }
 
 /// The bases every C# declaration named `type_name` lists, by #2151's
