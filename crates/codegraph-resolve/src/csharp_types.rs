@@ -197,6 +197,9 @@ pub struct CsharpTables {
     project_static_usings: Mutex<HashMap<String, Arc<HashSet<String>>>>,
     /// The types a file's `using Name = …;` aliases name (#2171), by file.
     aliases: Mutex<HashMap<String, Arc<HashMap<String, String>>>>,
+    /// The events a file's types declare, each type by its node id, by
+    /// file ([`csharp_type_declares_event`]).
+    events: Mutex<HashMap<String, Arc<HashSet<(String, String)>>>>,
 }
 
 impl CsharpTables {
@@ -1079,6 +1082,175 @@ pub(crate) fn is_csharp_member_in_scope(
     csharp_types_around(reference, context, owner) != Some(false)
 }
 
+/// The events `text` declares (`public event Action Fired;`, `event
+/// EventHandler<T> A, B;`, `event Action Fire { add {} remove {} }`), each
+/// by the 1-based line of its keyword and its name. An event has no node,
+/// and a member named like it hides its bases' methods of the name (C#
+/// member lookup). `text` has its comments blanked, offsets kept; a
+/// declaration is one whose keyword follows only modifiers and attributes
+/// on its line.
+pub fn csharp_declared_events(text: &str) -> Vec<(i64, String)> {
+    const MODIFIERS: [&str; 14] = [
+        "public",
+        "private",
+        "protected",
+        "internal",
+        "static",
+        "virtual",
+        "override",
+        "abstract",
+        "sealed",
+        "new",
+        "extern",
+        "readonly",
+        "unsafe",
+        "required",
+    ];
+    let mut out = Vec::new();
+    if !text.contains("event") {
+        return out;
+    }
+    let bytes = text.as_bytes();
+    let mut line = 1i64;
+    let mut line_start = 0usize;
+    let mut at = 0usize;
+    while let Some(found) = text[at..].find("event") {
+        let start = at + found;
+        for (offset, byte) in bytes[at..start].iter().enumerate() {
+            if *byte == b'\n' {
+                line += 1;
+                line_start = at + offset + 1;
+            }
+        }
+        at = start + "event".len();
+        let before = bytes[..start].last().copied();
+        let after = bytes.get(at).copied();
+        if before.is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'@' | b'.'))
+            || !after.is_some_and(|b| b == b' ' || b == b'\t' || b == b'\r' || b == b'\n')
+        {
+            continue;
+        }
+        let mut prefix = text[line_start..start].trim();
+        while let Some(rest) = prefix.strip_prefix('[') {
+            let Some(close) = rest.find(']') else {
+                break;
+            };
+            prefix = rest[close + 1..].trim_start();
+        }
+        if !prefix
+            .split_whitespace()
+            .all(|word| MODIFIERS.contains(&word))
+        {
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut declarators = String::new();
+        for ch in text[at..].chars() {
+            match ch {
+                '<' | '(' | '[' => depth += 1,
+                '>' | ')' | ']' => depth = depth.saturating_sub(1),
+                ';' | '{' | '=' if depth == 0 => break,
+                _ if depth == 0 => declarators.push(ch),
+                _ => {}
+            }
+        }
+        for (index, chunk) in declarators.split(',').enumerate() {
+            let words: Vec<&str> = chunk.split_whitespace().collect();
+            let name = match (index, words.as_slice()) {
+                (0, [_, .., name]) => *name,
+                (0, _) => break,
+                (_, [name]) => *name,
+                _ => break,
+            };
+            if is_simple_identifier(name) {
+                out.push((line, name.to_string()));
+            }
+        }
+    }
+    out
+}
+
+/// The innermost C# type of `nodes` whose lines hold `line`.
+fn innermost_type_at(nodes: &[Arc<Node>], line: i64) -> Option<&Arc<Node>> {
+    nodes
+        .iter()
+        .filter(|t| {
+            t.language == Language::CSharp
+                && is_csharp_type_kind(t.kind)
+                && t.start_line <= line
+                && t.end_line >= line
+        })
+        .max_by(|a, b| {
+            (a.start_line, a.start_column, &a.id).cmp(&(b.start_line, b.start_column, &b.id))
+        })
+}
+
+/// The events `file`'s C# types declare, each as its type's node id and its
+/// name, read once per file and pass.
+fn csharp_file_events(
+    file: &str,
+    context: &dyn ResolutionContext,
+) -> Arc<HashSet<(String, String)>> {
+    let tables = context.csharp_tables();
+    if let Some(hit) = tables
+        .events
+        .lock()
+        .ok()
+        .and_then(|memo| memo.get(file).cloned())
+    {
+        return hit;
+    }
+    let mut events = HashSet::new();
+    if let Some(facts) = context.source_facts(file)
+        && facts.source().contains("event")
+    {
+        let text = crate::strip_comments::strip_java_comments_keeping_offsets(facts.source());
+        let declared = csharp_declared_events(&text);
+        if !declared.is_empty() {
+            let nodes = context.get_nodes_in_file_shared(file);
+            for (line, name) in declared {
+                if let Some(owner) = innermost_type_at(&nodes, line) {
+                    events.insert((owner.id.clone(), name));
+                }
+            }
+        }
+    }
+    let events = Arc::new(events);
+    if let Ok(mut memo) = tables.events.lock() {
+        memo.insert(file.to_string(), Arc::clone(&events));
+    }
+    events
+}
+
+/// Whether a C# type named `type_name` declares an event `member`, in any
+/// of its declarations (partial parts and namesakes alike).
+pub(crate) fn csharp_type_declares_event(
+    type_name: &str,
+    member: &str,
+    context: &dyn ResolutionContext,
+) -> bool {
+    context
+        .get_nodes_by_name_shared(type_name)
+        .iter()
+        .filter(|decl| decl.language == Language::CSharp && is_csharp_type_kind(decl.kind))
+        .any(|decl| {
+            csharp_file_events(&decl.file_path, context)
+                .iter()
+                .any(|(owner, name)| owner == &decl.id && name == member)
+        })
+}
+
+/// Whether `n` is a C# member that is no method a member lookup can stop
+/// at: a property, field or constant (an event has no node,
+/// [`csharp_declared_events`]).
+pub(crate) fn is_csharp_value_member(n: &Node) -> bool {
+    n.language == Language::CSharp
+        && matches!(
+            n.kind,
+            NodeKind::Property | NodeKind::Field | NodeKind::Constant
+        )
+}
+
 /// The simple name of the type a C# member `n` is declared in: the last
 /// segment of what comes before its last `::`.
 pub(crate) fn member_owner(n: &Node) -> Option<&str> {
@@ -1242,10 +1414,12 @@ pub struct CsharpMethod {
 /// What other files' C# resolution reads of one C# file, by the readers
 /// resolution uses: the namespaces its `global using`s import and the types
 /// its `global using static`s name (each sorted), the heads of its type
-/// declarations that list a base to either reader (node order), and its
+/// declarations that list a base to either reader (node order), its
 /// methods with their return types (sorted): a call through `this.`,
 /// `base.`, a typed receiver, a method group or a call's result waits for
-/// a method of its name, and reads what it returns.
+/// a method of its name, and reads what it returns; and the qualified names
+/// of its properties, fields, constants and events (sorted), which hide
+/// their bases' methods of the name from a method group.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CsharpSurface {
     pub globals: Vec<String>,
@@ -1253,6 +1427,8 @@ pub struct CsharpSurface {
     pub heads: Vec<CsharpHead>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub methods: Vec<CsharpMethod>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<String>,
 }
 
 impl CsharpSurface {
@@ -1302,11 +1478,34 @@ impl CsharpSurface {
             })
             .collect();
         methods.sort();
+        let mut values: BTreeSet<String> = nodes
+            .iter()
+            .filter(|node| is_csharp_value_member(node))
+            .map(|node| node.qualified_name.clone())
+            .collect();
+        if source.contains("event") {
+            let text = crate::strip_comments::strip_java_comments_keeping_offsets(source);
+            let declared = csharp_declared_events(&text);
+            if !declared.is_empty() {
+                let types: Vec<Arc<Node>> = nodes
+                    .iter()
+                    .filter(|node| is_csharp_type_kind(node.kind))
+                    .cloned()
+                    .map(Arc::new)
+                    .collect();
+                for (line, name) in declared {
+                    if let Some(owner) = innermost_type_at(&types, line) {
+                        values.insert(format!("{}::{name}", owner.qualified_name));
+                    }
+                }
+            }
+        }
         Self {
             globals: globals.into_iter().collect(),
             global_statics: global_statics.into_iter().collect(),
             heads,
             methods,
+            values: values.into_iter().collect(),
         }
     }
 
@@ -1316,6 +1515,7 @@ impl CsharpSurface {
             && self.global_statics.is_empty()
             && self.heads.is_empty()
             && self.methods.is_empty()
+            && self.values.is_empty()
     }
 
     pub fn encode(&self) -> String {
@@ -1367,6 +1567,22 @@ mod tests {
         );
         assert_eq!(project_files, ["App/App.CSPROJ", "Directory.Build.props"]);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn declared_events_follow_only_modifiers_and_attributes() {
+        let text = "class A\n{\n    public event Action Fired;\n    [field: NonSerialized] protected virtual event EventHandler<Args, int> Moved, Done;\n    event Action Custom { add { } remove { } }\n    public static event Action? Init = null;\n    var text = \"an event was raised;\";\n    void OnEvent() { }\n    @event.Fire();\n}\n";
+        assert_eq!(
+            csharp_declared_events(text),
+            [
+                (3, "Fired".to_string()),
+                (4, "Moved".to_string()),
+                (4, "Done".to_string()),
+                (5, "Custom".to_string()),
+                (6, "Init".to_string()),
+            ]
+        );
+        assert!(csharp_declared_events("class B { }\n").is_empty());
     }
 
     #[test]

@@ -19,7 +19,11 @@
 //! or a property), or of the type the receiver names (`Worker.Tick`), or of
 //! nothing: a keyword type's methods are .NET's, an untyped receiver names
 //! no type, and a property read (`w.Name`), captured the same way, is no
-//! method.
+//! method. C# looks the member up from that type through its bases and
+//! stops at the nearest type declaring the name: a method there is the
+//! group, and a property, field, constant or event there hides every method
+//! of the name its bases declare (C# specification §12.5 member lookup,
+//! §7.6.2.3 hiding through inheritance).
 //!
 //! A call on what a bare call returns, `GetMailer().Send()` (upstream
 //! #3388), arrives as `GetMailer().Send`: C# reads the bare call as one of
@@ -39,7 +43,8 @@
 use std::collections::{BTreeSet, HashSet};
 
 use crate::csharp_types::{
-    csharp_supertypes_of, innermost_csharp_type_around, is_csharp_type_kind, member_owner,
+    csharp_supertypes_of, csharp_type_declares_event, innermost_csharp_type_around,
+    is_csharp_type_kind, is_csharp_value_member, member_owner,
 };
 use crate::name_matcher::{
     infer_local_receiver_declaration, match_by_exact_name_as, resolve_method_on_type,
@@ -185,16 +190,75 @@ pub(crate) fn match_csharp_self_call(
     )
 }
 
+/// The types that declare `member` as a method at the nearest level of the
+/// walk from `type_name` through its bases by name (at most 40 types) where
+/// any type declares it (C# member lookup): `None` when a type at that
+/// level declares it as a property, field, constant or event, which hides
+/// every method of the name below it, or when no type reached declares it.
+fn nearest_method_group_owners(
+    type_name: &str,
+    member: &str,
+    context: &dyn ResolutionContext,
+) -> Option<HashSet<String>> {
+    let named = context.get_nodes_by_name_shared(member);
+    let mut methods: HashSet<&str> = HashSet::new();
+    let mut values: HashSet<&str> = HashSet::new();
+    for n in &named {
+        if n.language != Language::CSharp {
+            continue;
+        }
+        let Some(owner) = member_owner(n) else {
+            continue;
+        };
+        if n.kind == NodeKind::Method {
+            methods.insert(owner);
+        } else if is_csharp_value_member(n) {
+            values.insert(owner);
+        }
+    }
+    let mut level = vec![type_name.to_string()];
+    let mut seen: HashSet<String> = HashSet::new();
+    while !level.is_empty() && seen.len() < 40 {
+        let mut hits: HashSet<String> = HashSet::new();
+        let mut hidden = false;
+        let mut next = Vec::new();
+        for name in level {
+            if seen.len() >= 40 {
+                break;
+            }
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            if values.contains(name.as_str()) || csharp_type_declares_event(&name, member, context)
+            {
+                hidden = true;
+            } else if methods.contains(name.as_str()) {
+                hits.insert(name.clone());
+            }
+            next.extend(csharp_supertypes_of(&name, context).iter().cloned());
+        }
+        if hidden {
+            return None;
+        }
+        if !hits.is_empty() {
+            return Some(hits);
+        }
+        level = next;
+    }
+    None
+}
+
 /// A C# method group through a receiver, `receiver.member` (upstream
 /// #3391 `matchCsharpMethodGroup`): the method of the type the receiver is
 /// declared with, else of the type a capitalized receiver names, or `None`.
 /// No method of the name in the project leaves nothing to type (most such
 /// values are a property or an enum member); a keyword type, a receiver
-/// nothing types and a member that is no method link nothing, nor does a
-/// name the type or one of the bases its walk reaches (at most 40) declares
-/// as a property, field or constant, which C# reads before any method of
-/// that name a base declares (`v.Value` on a type whose `Value` property
-/// hides its base's `Value(key)` method).
+/// nothing types and a member that is no method link nothing. The method
+/// is one of the nearest type declaring the name, from the type through its
+/// bases ([`nearest_method_group_owners`]): a method a type declares hides
+/// a base's property of the name, and a property, field, constant or event
+/// hides a base's methods (`v.Value` on a type whose `Value` property hides
+/// its base's `Value(key)` method links nothing).
 pub(crate) fn match_csharp_method_group(
     receiver: &str,
     member: &str,
@@ -232,6 +296,12 @@ pub(crate) fn match_csharp_method_group(
         }
         None => return None,
     };
+    let generic_free = type_name.split('<').next().unwrap_or(&type_name);
+    let simple = generic_free
+        .rsplit(['.', ':'])
+        .next()
+        .unwrap_or(generic_free);
+    let owners = nearest_method_group_owners(simple, member, context)?;
     let found = resolve_method_on_type(
         &type_name,
         member,
@@ -243,27 +313,11 @@ pub(crate) fn match_csharp_method_group(
         0,
     )?;
     let target = context.get_node_by_id_shared(&found.target_node_id)?;
-    if target.kind != NodeKind::Method || target.id == reference.from_node_id {
+    if target.kind != NodeKind::Method
+        || target.id == reference.from_node_id
+        || !member_owner(&target).is_some_and(|owner| owners.contains(owner))
+    {
         return None;
-    }
-    let values: Vec<String> = context
-        .get_nodes_by_name_shared(member)
-        .iter()
-        .filter(|n| {
-            n.language == Language::CSharp
-                && matches!(
-                    n.kind,
-                    NodeKind::Property | NodeKind::Field | NodeKind::Constant
-                )
-        })
-        .filter_map(|n| member_owner(n).map(str::to_string))
-        .collect();
-    if !values.is_empty() {
-        let simple = type_name.rsplit(['.', ':']).next().unwrap_or(&type_name);
-        let reached = crate::csharp_types::reached_csharp_types([simple.to_string()], context);
-        if values.iter().any(|owner| reached.contains(owner)) {
-            return None;
-        }
     }
     Some(found)
 }

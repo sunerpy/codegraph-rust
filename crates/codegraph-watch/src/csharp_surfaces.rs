@@ -25,7 +25,12 @@
 //!   a method group or a call's result) is retried by that name however
 //!   many waiting calls share it, each at its site, its unchanged file
 //!   left as it is (the name lane retries a qualified name's tail only up
-//!   to a ceiling).
+//!   to a ceiling);
+//! - a property, field, constant or event that came, went or moved to
+//!   another type hides its bases' methods of its name from a method group
+//!   or stops hiding them: the method groups waiting for the name are
+//!   retried the same way, and the name is touched for the name lane, as
+//!   an event has no node whose change would touch it.
 //!
 //! The rows are written last, with the other rows. An index without the
 //! marker at [`VERSION`] re-resolves every C# file once and rebuilds the
@@ -297,6 +302,26 @@ fn method_seeds(changes: &CsharpChanges) -> BTreeSet<String> {
     seeds
 }
 
+/// The names of the properties, fields, constants and events a changed
+/// file's rows differ in: one of the name came, went or moved to another
+/// type.
+fn value_seeds(changes: &CsharpChanges) -> BTreeSet<String> {
+    let mut seeds = BTreeSet::new();
+    for change in changes.changes.values() {
+        let values = |row: Option<&CsharpSurface>| -> BTreeSet<String> {
+            row.map(|row| row.values.iter().cloned().collect())
+                .unwrap_or_default()
+        };
+        let old = values(change.old_row.as_ref());
+        let new = values(change.new_row.as_ref());
+        for qualified in old.symmetric_difference(&new) {
+            let name = qualified.rsplit("::").next().unwrap_or(qualified);
+            seeds.insert(name.to_string());
+        }
+    }
+    seeds
+}
+
 /// `seeds` and the name of every head (every unchanged file's row and each
 /// changed file's new one) listing a name already reached as a base to
 /// either reader, until none is added.
@@ -375,12 +400,17 @@ pub(crate) fn csharp_refresh(
     // A C# call waiting for a method by its name (`this.Ping`,
     // `_maybe.Send`, `worker.Run`, `Make().Send`) is retried by the name
     // lane only up to a per-tail ceiling: the ones parked in unchanged files
-    // on a method that came, went or changed what it returns are retried at
-    // their sites instead, however many there are, and nothing else of
-    // their files.
-    let methods: Vec<String> = method_seeds(changes).into_iter().collect();
-    if !methods.is_empty() {
-        for reference in store.unresolved_refs_by_name_tails(&methods, usize::MAX)? {
+    // on a method that came, went or changed what it returns, or on a name
+    // a property, field, constant or event came to hide or stopped hiding,
+    // are retried at their sites instead, however many there are, and
+    // nothing else of their files.
+    let values = value_seeds(changes);
+    refresh.names.extend(values.iter().cloned());
+    let mut members = method_seeds(changes);
+    members.extend(values);
+    let members: Vec<String> = members.into_iter().collect();
+    if !members.is_empty() {
+        for reference in store.unresolved_refs_by_name_tails(&members, usize::MAX)? {
             if reference.language == Language::CSharp && unchanged(&reference.file_path) {
                 refresh.sites.insert(ReferenceSite {
                     from_node_id: reference.from_node_id,
@@ -495,6 +525,55 @@ mod tests {
     }
 
     #[test]
+    fn a_value_member_that_comes_goes_or_moves_seeds_its_name() {
+        let with = |values: &[&str]| CsharpSurface {
+            values: values.iter().map(|s| s.to_string()).collect(),
+            ..CsharpSurface::default()
+        };
+        assert_eq!(
+            value_seeds(&change(
+                with(&["Lib::Holder::Value", "Lib::Holder::Stay"]),
+                with(&[
+                    "Lib::Other::Value",
+                    "Lib::Holder::Stay",
+                    "Lib::Holder::Fired"
+                ])
+            )),
+            BTreeSet::from(["Fired".to_string(), "Value".to_string()])
+        );
+    }
+
+    #[test]
+    fn a_files_values_are_its_properties_fields_constants_and_events() {
+        let nodes = vec![
+            node(NodeKind::Class, "Owner", "Owner", 1),
+            node(NodeKind::Property, "Name", "Owner::Name", 3),
+            node(NodeKind::Field, "_count", "Owner::_count", 4),
+            node(NodeKind::Constant, "Limit", "Owner::Limit", 5),
+            node(NodeKind::Method, "Run", "Owner::Run", 6),
+            node(NodeKind::Class, "Inner", "Owner::Inner", 8),
+        ];
+        let mut inner = nodes[5].clone();
+        inner.end_line = 10;
+        let mut owner = nodes[0].clone();
+        owner.end_line = 11;
+        let nodes = [vec![owner], nodes[1..5].to_vec(), vec![inner]].concat();
+        let source = "class Owner {\n    // an event Missed;\n    public string Name { get; set; }\n    int _count;\n    const int Limit = 1;\n    void Run() { }\n    public event System.Action Fired, Done;\n    class Inner {\n        event EventHandler<int> Moved = delegate { };\n    }\n}\n";
+        let row = CsharpSurface::of(source, &nodes);
+        assert_eq!(
+            row.values,
+            [
+                "Owner::Done",
+                "Owner::Fired",
+                "Owner::Inner::Moved",
+                "Owner::Limit",
+                "Owner::Name",
+                "Owner::_count"
+            ]
+        );
+    }
+
+    #[test]
     fn a_files_methods_are_read_with_their_return_types_in_order() {
         let mut make = node(NodeKind::Method, "Make", "Owner::Make", 3);
         make.return_type = Some("Mailer".to_string());
@@ -572,8 +651,10 @@ mod tests {
             global_statics: vec!["App.Execution.ExpressionBuilder".to_string()],
             heads: vec![head("Reader", &["Base"])],
             methods: vec![method("Read", Some("Reader"))],
+            values: vec!["Lib::Reader::Name".to_string()],
         };
-        assert!(seeds(&change(row.clone(), row)).is_empty());
+        assert!(seeds(&change(row.clone(), row.clone())).is_empty());
+        assert!(value_seeds(&change(row.clone(), row)).is_empty());
     }
 
     #[test]
@@ -667,6 +748,7 @@ mod tests {
             global_statics: vec!["Unit.Support.Some".to_string()],
             heads: vec![head("Reader", &["Base", "IDisposable"])],
             methods: vec![method("Close", None), method("Open", Some("Reader"))],
+            values: vec!["Unit::Reader::Fired".to_string()],
         };
         assert_eq!(CsharpSurface::decode(&row.encode()), Some(row));
         assert_eq!(CsharpSurface::decode("not json"), None);
