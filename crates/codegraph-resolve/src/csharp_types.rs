@@ -1094,10 +1094,12 @@ pub(crate) fn is_csharp_member_in_scope(
 /// by the 1-based line of its keyword and its name. An event has no node,
 /// and a member named like it hides its bases' methods of the name (C#
 /// member lookup). `text` has its comments blanked, offsets kept; a
-/// declaration is one whose keyword follows only modifiers and attributes
-/// on its line.
+/// declaration is one whose keyword follows only modifiers (C# 14's
+/// `partial` too) and attributes since the last `;`, `{` or `}` of its
+/// line, or its line's start: a second event on a line and an event in a
+/// type body written on one line are declarations.
 pub fn csharp_declared_events(text: &str) -> Vec<(i64, String)> {
-    const MODIFIERS: [&str; 14] = [
+    const MODIFIERS: [&str; 15] = [
         "public",
         "private",
         "protected",
@@ -1112,6 +1114,7 @@ pub fn csharp_declared_events(text: &str) -> Vec<(i64, String)> {
         "readonly",
         "unsafe",
         "required",
+        "partial",
     ];
     let mut out = Vec::new();
     if !text.contains("event") {
@@ -1137,7 +1140,8 @@ pub fn csharp_declared_events(text: &str) -> Vec<(i64, String)> {
         {
             continue;
         }
-        let mut prefix = text[line_start..start].trim();
+        let before = &text[line_start..start];
+        let mut prefix = before[before.rfind([';', '{', '}']).map_or(0, |at| at + 1)..].trim();
         while let Some(rest) = prefix.strip_prefix('[') {
             let Some(close) = rest.find(']') else {
                 break;
