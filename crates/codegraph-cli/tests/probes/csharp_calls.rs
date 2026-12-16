@@ -382,10 +382,11 @@ fn pr3388_a_bare_call_whose_methods_disagree_types_nothing() {
 
 /// C# looks a member up from the type it starts at outward and takes the
 /// nearest type declaring it, wherever the declarations sit in the file:
-/// `base.Append()` in `Leaf` calls `Middle`'s override, not `Root`'s
-/// virtual it overrides, declared nearer the call, and an interface the
-/// class also lists (`IAppend`) is no `base`; `this.Append()` in a type
-/// that does not declare it calls its nearest base's, and `this.` in an
+/// C# member lookup leaves out a member declared `override` (§12.5), so
+/// `base.Append()` in `Leaf` calls the `Append` `Root` declares, past
+/// `Middle`'s override of it, and an interface the class also lists
+/// (`IAppend`) is no `base`; `this.Append()` in a type that does not
+/// declare it calls its nearest base's declaration, and `this.` in an
 /// inner type never names an outer type's method.
 #[test]
 fn g28_this_and_base_calls_take_the_nearest_declaring_type() {
@@ -400,17 +401,17 @@ fn g28_this_and_base_calls_take_the_nearest_declaring_type() {
     checks.eq(
         "base.Append() in Leaf",
         targets(graph, "Tree::Leaf::Append", "calls"),
-        vec!["Tree::Middle::Append".to_string()],
+        vec!["Tree::Root::Append".to_string()],
     );
     checks.eq(
         "base.Append() in Doc",
         targets(graph, "Tree::Doc::Append", "calls"),
-        vec!["Tree::Middle::Append".to_string()],
+        vec!["Tree::Root::Append".to_string()],
     );
     checks.eq(
         "this.Append() in Walker",
         targets(graph, "Tree::Walker::Go", "calls"),
-        vec!["Tree::Middle::Append".to_string()],
+        vec!["Tree::Root::Append".to_string()],
     );
     checks.eq(
         "this.Help() in the inner Step",
@@ -492,6 +493,34 @@ fn g28_this_in_an_interface_default_method_calls_its_own_method() {
         "Thing() in Once",
         targets(graph, "App::IThing::Once", "calls"),
         vec!["App::IThing::Thing".to_string()],
+    );
+    checks.finish();
+}
+
+/// G28: C# member lookup leaves out a member declared `override` (§12.5),
+/// so a type that only overrides another overload of `M` declares no `M`
+/// for a `base.M(i)` or `this.M(i)` call: both call the `M` of `A`, which
+/// declares the overloads, not `B`'s override of `M(string)`.
+#[test]
+fn g28_an_override_is_no_declaration_of_its_name() {
+    let project = Project::new()
+        .file("App.csproj", CSPROJ)
+        .file(
+            "src/Writers.cs",
+            "namespace Ov;\n\npublic class A\n{\n    public virtual void M(string s) { }\n\n    public virtual void M(int i) { }\n}\n\npublic class B : A\n{\n    public override void M(string s) { }\n}\n\npublic class C : B\n{\n    public void ViaBase(int i) { base.M(i); }\n\n    public void ViaThis(int i) { this.M(i); }\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    let mut checks = Checks::new(graph);
+    checks.eq(
+        "base.M(i) in C",
+        targets(graph, "Ov::C::ViaBase", "calls"),
+        vec!["Ov::A::M".to_string()],
+    );
+    checks.eq(
+        "this.M(i) in C",
+        targets(graph, "Ov::C::ViaThis", "calls"),
+        vec!["Ov::A::M".to_string()],
     );
     checks.finish();
 }
