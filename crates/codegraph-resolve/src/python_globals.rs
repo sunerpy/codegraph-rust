@@ -2546,6 +2546,37 @@ mod tests {
         );
     }
 
+    /// The same 200 factory globals bound first in a `__main__` block, whose
+    /// bindings a global's own value is read past: the reads stay within the
+    /// bound on a module's globals all the same.
+    #[test]
+    fn calls_through_main_block_globals_read_their_module_a_bounded_number_of_times() {
+        let mut module = String::from(
+            "class A:\n    def run(self):\n        return 1\n\n\ndef make():\n    return A()\n",
+        );
+        for index in 0..200 {
+            module.push_str(&format!("\n\ndef h{index}():\n    g{index}.run()\n"));
+        }
+        module.push_str("\n\nif __name__ == \"__main__\":\n");
+        for index in 0..200 {
+            module.push_str(&format!("    g{index} = make()\n"));
+        }
+        let reads = own_write_reads(
+            "main-block",
+            &[
+                ("svc.py", module.as_str()),
+                (
+                    "other.py",
+                    "class Z:\n    def run(self):\n        return 2\n",
+                ),
+            ],
+        );
+        assert!(
+            reads <= super::CALL_GLOBALS_PER_FILE,
+            "{reads} globals read across their module for 200 calls"
+        );
+    }
+
     #[test]
     fn parameter_names_read_a_signature() {
         assert_eq!(
