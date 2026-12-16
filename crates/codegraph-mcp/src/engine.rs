@@ -8875,6 +8875,7 @@ mod tests {
                 symbol_memo: RefCell::new(HashMap::new()),
                 note_paths: RefCell::new(None),
                 explore_settings: process_explore_settings(),
+                worktree_mismatch: None,
             }),
             root: base,
         }
@@ -13078,6 +13079,92 @@ mod tests {
             &serde_json::json!({"query": "foo", "maxFiles": 0}),
         );
         assert!(text_of(&tr).contains("Exploration: foo"));
+    }
+
+    fn borrowed() -> codegraph_watch::WorktreeIndexMismatch {
+        codegraph_watch::WorktreeIndexMismatch {
+            worktree_root: PathBuf::from("/work/main/wt"),
+            index_root: PathBuf::from("/work/main"),
+        }
+    }
+
+    /// An engine answering for a borrowed worktree starts every successful
+    /// read answer with the one-line notice and a blank line, and says
+    /// nothing on an error or when it was told nothing.
+    #[test]
+    fn a_read_answer_for_a_borrowed_worktree_starts_with_the_notice() {
+        let mut engine = test_engine();
+        put_file(&engine, &file_rec("a.rs", Language::Rust, 1));
+        put_nodes(
+            &mut engine,
+            &[node_lang(
+                "f",
+                "mainOnly",
+                "a.rs",
+                1,
+                2,
+                NodeKind::Function,
+                Language::Rust,
+            )],
+        );
+        let plain = text_of(&engine.execute(
+            "codegraph_search",
+            &serde_json::json!({"query": "mainOnly"}),
+        ));
+        engine.noting_worktree(Some(borrowed()));
+        let notice = codegraph_watch::worktree_mismatch_notice(&borrowed());
+        for (tool, args) in [
+            ("codegraph_search", serde_json::json!({"query": "mainOnly"})),
+            ("codegraph_files", serde_json::json!({})),
+            ("codegraph_node", serde_json::json!({"symbol": "mainOnly"})),
+        ] {
+            let txt = text_of(&engine.execute(tool, &args));
+            assert!(txt.starts_with(&format!("{notice}\n\n")), "{tool}: {txt}");
+        }
+        assert_eq!(
+            text_of(&engine.execute(
+                "codegraph_search",
+                &serde_json::json!({"query": "mainOnly"})
+            )),
+            format!("{notice}\n\n{plain}")
+        );
+        let error = engine.execute("codegraph_search", &serde_json::json!({}));
+        assert_eq!(error.is_error, Some(true));
+        assert!(!text_of(&error).contains("different git worktree"));
+        engine.noting_worktree(None);
+        assert_eq!(
+            text_of(&engine.execute(
+                "codegraph_search",
+                &serde_json::json!({"query": "mainOnly"})
+            )),
+            plain
+        );
+    }
+
+    /// `codegraph_status` quotes the agent's warning after its heading,
+    /// instead of the one-line notice.
+    #[test]
+    fn status_for_a_borrowed_worktree_quotes_the_warning_after_its_heading() {
+        let mut engine = test_engine();
+        put_file(&engine, &file_rec("a.rs", Language::Rust, 1));
+        engine.noting_worktree(Some(borrowed()));
+        let txt = text_of(&engine.execute("codegraph_status", &serde_json::json!({})));
+        let warning =
+            codegraph_watch::worktree_mismatch_warning(&borrowed(), codegraph_watch::Reader::Agent);
+        let quoted = format!("> \u{26a0} {}", warning.replace('\n', "\n> "));
+        assert!(
+            txt.starts_with(&format!(
+                "## CodeGraph Status\n\n{quoted}\n\n**Files indexed:**"
+            )),
+            "{txt}"
+        );
+        assert!(!txt.contains("CodeGraph results below"), "{txt}");
+        engine.noting_worktree(None);
+        let txt = text_of(&engine.execute("codegraph_status", &serde_json::json!({})));
+        assert!(
+            txt.starts_with("## CodeGraph Status\n\n**Files indexed:**"),
+            "{txt}"
+        );
     }
 
     #[test]
