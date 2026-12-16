@@ -10324,10 +10324,13 @@ pub(crate) mod tests {
     /// Upstream `cd04b21a`: a Python base's type argument is no supertype,
     /// so a class-head row records `Repo(Base[User])` as `Base` alone. An
     /// edit of the type argument alone (`Base[User]` to `Base[Account]`)
-    /// changes no row and re-resolves no other file: the calls through the
-    /// class name in an unchanged module stay where a fresh index puts them.
+    /// changes no row, so the sync re-resolves the files with an edge into
+    /// the edited one (`class Child(Repo)`) and no file a walk through its
+    /// head reaches: the class-name call through the subclass, in a module
+    /// with no edge into the edited file, is not resolved again, and stays
+    /// where a fresh index puts it.
     #[test]
-    fn a_python_type_argument_edit_re_resolves_no_other_file() {
+    fn a_python_type_argument_edit_re_resolves_no_class_name_call_below_it() {
         let base = (
             "pkg/base.py",
             "class Base:\n    @classmethod\n    def load(cls):\n        return cls()\n",
@@ -10344,30 +10347,36 @@ pub(crate) mod tests {
             "pkg/repo.py",
             "from pkg.base import Base\nfrom pkg.models import Account, User\n\n\nclass Repo(Base[Account]):\n    pass\n",
         );
-        let service = (
-            "pkg/service.py",
-            "from pkg.repo import Repo\n\n\ndef load():\n    return Repo.load()\n\n\ndef save():\n    return Repo.save()\n",
+        let child = (
+            "pkg/child.py",
+            "from pkg.repo import Repo\n\n\nclass Child(Repo):\n    pass\n",
         );
-        let (dir, db) = fully_indexed("python-type-argument-edit", &[base, models, repo, service]);
+        let caller = (
+            "pkg/caller.py",
+            "from pkg.child import Child\n\n\ndef load():\n    return Child.load()\n\n\ndef save():\n    return Child.save()\n",
+        );
+        let files = [base, models, repo, child, caller];
+        let (dir, db) = fully_indexed("python-type-argument-edit", &files);
         let rows = class_head_rows(&db);
         take_dependent_refreshes();
         write_files(dir.path(), &[repo_edited]);
         sync_changed_paths(dir.path(), &db, [repo.0]).unwrap();
-        let refreshed = take_dependent_refreshes();
-        assert!(refreshed.is_empty(), "{refreshed:#?}");
+        assert_eq!(
+            take_dependent_refreshes(),
+            [refresh("pkg/child.py", true, false)]
+        );
         assert_eq!(class_head_rows(&db), rows);
         assert_eq!(
             edge_projection(&db),
             fresh_edges(
                 "python-type-argument-edit-fresh",
-                &[base, models, repo_edited, service]
+                &[base, models, repo_edited, child, caller]
             )
         );
         assert!(
-            edge_projection(&db)
-                .iter()
-                .any(|edge| edge
-                    .starts_with("pkg/service.py:load -[calls]-> pkg/base.py:Base::load")),
+            edge_projection(&db).iter().any(
+                |edge| edge.starts_with("pkg/caller.py:load -[calls]-> pkg/base.py:Base::load")
+            ),
             "{:#?}",
             edge_projection(&db)
         );
