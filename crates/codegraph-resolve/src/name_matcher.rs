@@ -5891,6 +5891,105 @@ fn java_line_may_match(index: usize, line: &str, receiver: &str) -> bool {
     }
 }
 
+/// How many receiver-type patterns C# has ([`local_receiver_type_patterns`]).
+const CSHARP_RECEIVER_PATTERNS: usize = 3;
+
+/// Whether [`csharp_receiver_capture`] answers for `receiver` as C#'s
+/// compiled patterns do: an ASCII identifier, which the patterns write
+/// literally and which starts and ends with a word character, short enough
+/// that its patterns compile.
+fn is_plain_csharp_receiver(receiver: &str) -> bool {
+    !receiver.is_empty()
+        && receiver.len() <= 128
+        && receiver
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// What C#'s receiver pattern `index` ([`local_receiver_type_patterns`])
+/// captures in `line` for the plain receiver `receiver`
+/// ([`is_plain_csharp_receiver`]), with no regex compiled for the receiver:
+/// a compile costs milliseconds, and a sync that wakes references on a few
+/// hundred receivers compiled one set per receiver. The receiver is matched
+/// where it occurs and the parts around it by regexes compiled once:
+///
+/// - `\b{r}\b\s*=\s*new\s+([A-Za-z_][\w.]*)` starts at the receiver, so its
+///   leftmost match is at the first occurrence with a word boundary before
+///   it and the rest matching right after it;
+/// - `\b([A-Z][\w.]*)\s*{TYPE_ARGS}\??\s+{r}\b\s*[=;,)]` and the `foreach`
+///   form start before the receiver: of the occurrences the rest matches
+///   right after, the leftmost match starts where the part before matches
+///   leftmost, ending at the occurrence. The type the part captures is the
+///   longest `[\w.]*` run from its start, as a shorter run leaves a word
+///   character or `.` where whitespace must follow, so it is the same
+///   whichever occurrence the start was found for.
+fn csharp_receiver_capture<'l>(index: usize, line: &'l str, receiver: &str) -> Option<&'l str> {
+    static BOUNDARY: OnceLock<Regex> = OnceLock::new();
+    static NEW_REST: OnceLock<Regex> = OnceLock::new();
+    static TYPED_HEAD: OnceLock<Regex> = OnceLock::new();
+    static TYPED_REST: OnceLock<Regex> = OnceLock::new();
+    static FOREACH_HEAD: OnceLock<Regex> = OnceLock::new();
+    static FOREACH_REST: OnceLock<Regex> = OnceLock::new();
+    let compiled = |cell: &'static OnceLock<Regex>, source: &dyn Fn() -> String| {
+        cell.get_or_init(|| Regex::new(&source()).expect("C# receiver pattern part"))
+    };
+    // Whether `re` has a match starting exactly at `at` (a leftmost search
+    // from `at` reports one there if there is one; look-behind reads the
+    // text before `at`).
+    let starts_at = |re: &Regex, at: usize| re.find_at(line, at).is_some_and(|m| m.start() == at);
+    let occurrences = || occurrences(line, receiver).map(|at| (at, at + receiver.len()));
+    // Of the occurrences whose rest matches right after them, the capture
+    // of the leftmost match of `head` (anchored to end at the occurrence)
+    // in the text before one.
+    let leftmost_before = |head: &Regex, rest: &Regex| {
+        let mut best: Option<(usize, &'l str)> = None;
+        for (at, end) in occurrences() {
+            if !starts_at(rest, end) {
+                continue;
+            }
+            let Some(caps) = head.captures(&line[..at]) else {
+                continue;
+            };
+            let (Some(whole), Some(m)) = (caps.get(0), caps.get(1)) else {
+                continue;
+            };
+            if best.is_none_or(|(start, _)| whole.start() < start) {
+                best = Some((whole.start(), m.as_str()));
+            }
+        }
+        best.map(|(_, m)| m)
+    };
+    match index {
+        0 => {
+            let boundary = compiled(&BOUNDARY, &|| r"\b".to_string());
+            let rest = compiled(&NEW_REST, &|| {
+                r"\b\s*=\s*new\s+([A-Za-z_][\w.]*)".to_string()
+            });
+            occurrences().find_map(|(at, end)| {
+                if !starts_at(boundary, at) {
+                    return None;
+                }
+                let caps = rest.captures_at(line, end)?;
+                (caps.get(0)?.start() == end)
+                    .then(|| caps.get(1).map(|m| m.as_str()))
+                    .flatten()
+            })
+        }
+        1 => leftmost_before(
+            compiled(&TYPED_HEAD, &|| {
+                format!(r"\b([A-Z][\w.]*)\s*{TYPE_ARGS}\??\s+\z")
+            }),
+            compiled(&TYPED_REST, &|| r"\b\s*[=;,)]".to_string()),
+        ),
+        _ => leftmost_before(
+            compiled(&FOREACH_HEAD, &|| {
+                format!(r"\bforeach\s*\(\s*([A-Z][\w.]*)\s*{TYPE_ARGS}\??\s+\z")
+            }),
+            compiled(&FOREACH_REST, &|| r"\s+in\b".to_string()),
+        ),
+    }
+}
+
 /// Per-language patterns recovering a local variable's (or typed parameter's)
 /// declared type from its declaration/initializer line. Each regex captures the
 /// type in group 1; `r` is the already-escaped receiver name. Ordered
@@ -6256,6 +6355,14 @@ pub(crate) fn infer_local_receiver_declaration(
             }
             normalize_inferred_type_name(m.as_str()).map(|ty| (ty, m.as_str().to_string()))
         };
+        // C#'s patterns, in their order, without compiling them for the
+        // receiver ([`csharp_receiver_capture`]).
+        if reference.language == Language::CSharp && is_plain_csharp_receiver(scan_receiver) {
+            return (0..CSHARP_RECEIVER_PATTERNS).find_map(|index| {
+                let m = csharp_receiver_capture(index, line, scan_receiver)?;
+                normalize_inferred_type_name(m).map(|ty| (ty, m.to_string()))
+            });
+        }
         if reference.language == Language::Java {
             return (0..JAVA_RECEIVER_PATTERNS)
                 .filter(|&index| java_line_may_match(index, line, scan_receiver))
@@ -11454,6 +11561,123 @@ mod tests {
             }
         }
         assert!(matched.iter().all(|&count| count > 0), "{matched:?}");
+    }
+
+    /// [`csharp_receiver_capture`] captures what each of C#'s compiled
+    /// receiver patterns captures, on written declarations and on lines
+    /// pieced together from the parts the patterns read (Unicode words and
+    /// whitespace, type arguments, arrays, overlapping receivers).
+    #[test]
+    fn csharp_receiver_capture_is_what_the_compiled_patterns_capture() {
+        let templates = [
+            "var {r} = new Foo();",
+            "{r}\u{3000}=\u{a0}new Bar.Baz<T>()",
+            "Foo {r} = new Bar();",
+            "List<string> {r};",
+            "Dictionary<string, List<int>>? {r} = null;",
+            "Dictionary<{r}, Foo> {r};",
+            "Abc<x Foo {r}, y> {r};",
+            "public void Go(JsonReader {r}, int depth)",
+            "Map<K, V>[] {r};",
+            "int[,] {r} = x; Foo {r})",
+            "Foo\t{r}\u{2003};",
+            "foreach (Item {r} in items)",
+            "foreach(var {r} in xs) foreach (JToken? {r}\u{a0}in t)",
+            "foreach (KeyValuePair<string, JToken> {r} in o)",
+            "{r}.Call(); x = {r}",
+            "{r} == new X",
+            "a{r} = new X(); Foo a{r};",
+            "\u{e9}{r} = new X(); \u{c9}t\u{e9} {r};",
+            "Foo.Bar {r}, Baz {r}= new Qux()",
+            "Abc<Def<G>> [] [ , ]  ? {r} ;",
+            "Foo<(a, b)> {r};",
+            "x = Foo {r} ; y = Bar {r} =",
+        ];
+        let receivers = ["reader", "r", "aa", "_items", "x1", "Value"];
+        let compiled = |receiver: &str| local_receiver_type_patterns(Language::CSharp, receiver);
+        let check = |line: &str, receiver: &str, patterns: &[(Regex, PatternCheck)]| {
+            assert_eq!(patterns.len(), CSHARP_RECEIVER_PATTERNS);
+            for (index, (re, _)) in patterns.iter().enumerate() {
+                let want = re
+                    .captures(line)
+                    .and_then(|caps| caps.get(1).map(|m| m.as_str()));
+                assert_eq!(
+                    csharp_receiver_capture(index, line, receiver),
+                    want,
+                    "pattern {index}, receiver {receiver}, line `{line}`"
+                );
+            }
+        };
+        let mut matched = [0usize; CSHARP_RECEIVER_PATTERNS];
+        for receiver in receivers {
+            assert!(is_plain_csharp_receiver(receiver));
+            let patterns = compiled(receiver);
+            for template in templates {
+                let line = template.replace("{r}", receiver);
+                check(&line, receiver, &patterns);
+                for (index, (re, _)) in patterns.iter().enumerate() {
+                    matched[index] += usize::from(re.is_match(&line));
+                }
+            }
+        }
+        assert!(matched.iter().all(|&count| count > 0), "{matched:?}");
+        // Lines pieced from the parts, by a fixed generator.
+        let pieces = [
+            "Foo",
+            "Bar.Baz",
+            "a",
+            "aa",
+            "aaa",
+            "r",
+            "_items",
+            "x1",
+            "Value",
+            "new",
+            "foreach",
+            "in",
+            "var",
+            " ",
+            "  ",
+            "\t",
+            "\u{a0}",
+            "\u{3000}",
+            "=",
+            ";",
+            ",",
+            ")",
+            "(",
+            "<",
+            ">",
+            "[",
+            "]",
+            "?",
+            ".",
+            "{",
+            "}",
+            "\u{e9}",
+            "\u{c9}t\u{e9}",
+            "List<int>",
+            "[,]",
+            "<string, List<int>>",
+            "Dictionary<",
+        ];
+        let mut seed: u64 = 0x2026_1217;
+        let mut next = |bound: usize| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((seed >> 33) as usize) % bound
+        };
+        let all: Vec<_> = receivers.iter().map(|r| (*r, compiled(r))).collect();
+        for _ in 0..4000 {
+            let length = 2 + next(12);
+            let line: String = (0..length).map(|_| pieces[next(pieces.len())]).collect();
+            let (receiver, patterns) = &all[next(all.len())];
+            check(&line, receiver, patterns);
+        }
+        for receiver in ["", "a.b", "x$y", "\u{e9}t\u{e9}", &"a".repeat(129)] {
+            assert!(!is_plain_csharp_receiver(receiver), "{receiver}");
+        }
     }
 
     fn refv(name: &str, kind: EdgeKind, path: &str, lang: Language, line: i64) -> RefView {
