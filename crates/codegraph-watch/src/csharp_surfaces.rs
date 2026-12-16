@@ -31,7 +31,11 @@
 //!   or stops hiding them: its name is touched for the name lane, as an
 //!   event has no node whose change would touch it, and when one went or
 //!   moved, the method groups waiting for the name are retried the same
-//!   way (one that only came can resolve none of them).
+//!   way (one that only came can resolve none of them);
+//! - heads that came, went or changed also give the closure's types other
+//!   members through their bases: a reference parked in another file on
+//!   a method a type of the closure newly reaches, or on a name a value
+//!   member of a type it no longer reaches hid, is retried the same way.
 //!
 //! The rows are written last, with the other rows. An index without the
 //! marker at [`VERSION`] re-resolves every C# file once and rebuilds the
@@ -42,7 +46,7 @@ use std::path::Path;
 
 use anyhow::Result;
 use codegraph_core::source_file::{SourceText, read_stored_source};
-use codegraph_core::types::{Language, Node};
+use codegraph_core::types::{Language, Node, NodeKind};
 #[cfg(test)]
 use codegraph_resolve::csharp_types::CsharpMethod;
 use codegraph_resolve::csharp_types::{
@@ -374,6 +378,114 @@ fn closure<'r>(
     reached
 }
 
+/// Each head's name with every base its declarations list to either
+/// reader, over `rows`.
+fn bases_by_name<'r>(
+    rows: impl IntoIterator<Item = &'r CsharpSurface>,
+) -> HashMap<&'r str, BTreeSet<&'r str>> {
+    let mut out: HashMap<&str, BTreeSet<&str>> = HashMap::new();
+    for row in rows {
+        for head in &row.heads {
+            out.entry(head.name.as_str())
+                .or_default()
+                .extend(head.bases.iter().chain(&head.supers).map(String::as_str));
+        }
+    }
+    out
+}
+
+/// `name` and every name its heads reach through their bases.
+fn reached<'r>(bases: &HashMap<&'r str, BTreeSet<&'r str>>, name: &'r str) -> BTreeSet<&'r str> {
+    let mut seen = BTreeSet::from([name]);
+    let mut queue = VecDeque::from([name]);
+    while let Some(next) = queue.pop_front() {
+        for base in bases.get(next).into_iter().flatten() {
+            if seen.insert(*base) {
+                queue.push_back(*base);
+            }
+        }
+    }
+    seen
+}
+
+/// The member names a parked C# reference through a type of `closure` can
+/// come to resolve to as the heads change: the methods of a type the
+/// closure's types newly reach through their bases, and the properties,
+/// fields, constants and events of a type they no longer reach, which can
+/// have hidden a method further up. `stored` are the unchanged files' rows.
+fn reach_seeds(
+    store: &Store,
+    stored: &[CsharpSurface],
+    changes: &CsharpChanges,
+    closure: &BTreeSet<String>,
+) -> Result<BTreeSet<String>> {
+    let old_rows: Vec<&CsharpSurface> = stored
+        .iter()
+        .chain(
+            changes
+                .changes
+                .values()
+                .filter_map(|change| change.old_row.as_ref()),
+        )
+        .collect();
+    let before = bases_by_name(old_rows.iter().copied());
+    let after = bases_by_name(
+        stored.iter().chain(
+            changes
+                .changes
+                .values()
+                .filter_map(|change| change.new_row.as_ref()),
+        ),
+    );
+    let mut came: BTreeSet<&str> = BTreeSet::new();
+    let mut left: BTreeSet<&str> = BTreeSet::new();
+    for name in closure {
+        let was = reached(&before, name.as_str());
+        let now = reached(&after, name.as_str());
+        came.extend(now.difference(&was));
+        left.extend(was.difference(&now));
+    }
+    let mut out = BTreeSet::new();
+    let mut files: HashMap<String, Vec<Node>> = HashMap::new();
+    for name in came {
+        for node in store.nodes_by_name(name)? {
+            if node.language != Language::CSharp || !is_csharp_type_kind(node.kind) {
+                continue;
+            }
+            if !files.contains_key(&node.file_path) {
+                let members = store.nodes_by_file_path(&node.file_path)?;
+                files.insert(node.file_path.clone(), members);
+            }
+            for member in &files[&node.file_path] {
+                if member.kind == NodeKind::Method
+                    && member.language == Language::CSharp
+                    && csharp_owner_name(&member.qualified_name)
+                        == Some(node.qualified_name.as_str())
+                {
+                    out.insert(member.name.clone());
+                }
+            }
+        }
+    }
+    for row in old_rows {
+        for qualified in &row.values {
+            let Some(owner) = csharp_owner_name(qualified) else {
+                continue;
+            };
+            if left.contains(owner.rsplit("::").next().unwrap_or(owner)) {
+                out.insert(
+                    qualified
+                        .rsplit("::")
+                        .next()
+                        .unwrap_or(qualified)
+                        .to_string(),
+                );
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Read what the C# lanes call for, after every changed file is
 /// re-extracted (the store holds the new nodes; the rows are still the old
 /// ones). With `bootstrap`, every row is rebuilt from disk instead and every
@@ -430,6 +542,37 @@ pub(crate) fn csharp_refresh(
     refresh.names.extend(value_seeds(changes));
     let mut members = method_seeds(changes);
     members.extend(left_value_seeds(changes));
+    // Heads that came, went or changed seed a closure over every head
+    // naming one, whose files re-resolve whole below; a reference parked
+    // in another file on one of its types waits for a member the new bases
+    // reach, retried the same way.
+    let seeds = if globals_changed {
+        BTreeSet::new()
+    } else {
+        seeds(changes)
+    };
+    let mut closure_types = BTreeSet::new();
+    if !seeds.is_empty() {
+        let stored: Vec<CsharpSurface> = store
+            .project_metadata_with_prefix(SURFACE_ROW_KEY_PREFIX)?
+            .into_iter()
+            .filter(|(key, _)| {
+                key.strip_prefix(SURFACE_ROW_KEY_PREFIX)
+                    .is_some_and(|path| !changes.changes.contains_key(path))
+            })
+            .filter_map(|(_, value)| CsharpSurface::decode(&value))
+            .collect();
+        closure_types = closure(
+            stored.iter().chain(
+                changes
+                    .changes
+                    .values()
+                    .filter_map(|change| change.new_row.as_ref()),
+            ),
+            seeds,
+        );
+        members.extend(reach_seeds(store, &stored, changes, &closure_types)?);
+    }
     let members: Vec<String> = members.into_iter().collect();
     if !members.is_empty() {
         for (language, reference) in store.unresolved_ref_sites_by_name_tails(&members)? {
@@ -446,29 +589,7 @@ pub(crate) fn csharp_refresh(
         }
         return Ok(refresh);
     }
-    let seeds = seeds(changes);
-    if seeds.is_empty() {
-        return Ok(refresh);
-    }
-    let stored: Vec<CsharpSurface> = store
-        .project_metadata_with_prefix(SURFACE_ROW_KEY_PREFIX)?
-        .into_iter()
-        .filter(|(key, _)| {
-            key.strip_prefix(SURFACE_ROW_KEY_PREFIX)
-                .is_some_and(|path| !changes.changes.contains_key(path))
-        })
-        .filter_map(|(_, value)| CsharpSurface::decode(&value))
-        .collect();
-    let closure = closure(
-        stored.iter().chain(
-            changes
-                .changes
-                .values()
-                .filter_map(|change| change.new_row.as_ref()),
-        ),
-        seeds,
-    );
-    for name in &closure {
+    for name in &closure_types {
         for node in store.nodes_by_name(name)? {
             if node.language == Language::CSharp
                 && is_csharp_type_kind(node.kind)
