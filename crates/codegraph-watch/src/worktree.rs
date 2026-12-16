@@ -209,15 +209,16 @@ fn git_entry(git: &Path) -> GitEntry {
 }
 
 /// The index root's git directory as a key: `<root>/.git` when that is a
-/// directory, or what its gitfile names (a `--separate-git-dir` checkout, or a
-/// root that is itself a linked worktree, whose `worktrees/<name>` tail is
-/// dropped). `None` when the root has no `.git` this reads.
+/// directory, or what its gitfile names: a `--separate-git-dir` checkout's
+/// git directory, or for a root that is itself a linked worktree
+/// ([`names_worktree_admin_dir`]) the common directory above its
+/// `worktrees/<name>`. `None` when the root has no `.git` this reads.
 fn git_dir_of_root(root: &Path, root_key: &[String]) -> Option<Vec<String>> {
     match git_entry(&root.join(".git")) {
         GitEntry::Missing => None,
         GitEntry::Gitfile(text) => {
             let mut git_dir = gitdir_key(&text, root_key)?;
-            if git_dir.len() >= 2 && git_dir[git_dir.len() - 2] == "worktrees" {
+            if names_worktree_admin_dir(&git_dir) {
                 git_dir.truncate(git_dir.len() - 2);
             }
             Some(git_dir)
@@ -233,6 +234,22 @@ fn git_dir_of_root(root: &Path, root_key: &[String]) -> Option<Vec<String>> {
             })
         }
     }
+}
+
+/// Whether the index root's gitfile target `git_dir` is a linked worktree's
+/// folder in its repository's common directory, `<common>/worktrees/<name>`,
+/// rather than a git directory of its own. Only a `<common>` named as a git
+/// directory is (`.git`, or ending in `.git` as a bare repository usually
+/// does): a separate git directory may itself sit in a folder named
+/// `worktrees`, and read as a worktree there, its own worktrees would count as
+/// other repositories and a repository whose git directory sits beside it as
+/// one of its worktrees. Telling the two apart for any other `<common>` would
+/// mean opening what the gitfile names, so the target is then the root's git
+/// directory, and a worktree of `<common>` nested in the root counts as a
+/// repository of its own (fail closed).
+fn names_worktree_admin_dir(git_dir: &[String]) -> bool {
+    let len = git_dir.len();
+    len >= 3 && git_dir[len - 2] == "worktrees" && git_dir[len - 3].ends_with(".git")
 }
 
 /// Whether the gitfile `text`, in the folder whose key is `dir_key`, names
