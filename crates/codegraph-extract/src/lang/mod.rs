@@ -59,7 +59,7 @@ pub(crate) use cpp::{
     recover_explicit_operator_call,
 };
 pub use csharp::CSHARP_SPEC;
-pub(crate) use csharp::csharp_base_type_name;
+pub(crate) use csharp::{csharp_base_type_name, csharp_plain_dots};
 pub use dart::DART_SPEC;
 pub(crate) use dart::{
     dart_arrow_tail, dart_member_wrappers, dart_misparsed_call_start, dart_prefix,

@@ -7310,6 +7310,14 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                 callee_name = node_text(func, self.source);
             }
         }
+        // #3387 — a C# call through a null-conditional or null-forgiving
+        // receiver (`_maybe?.Send()`, `_maybe!.Send()`) calls the member a
+        // plain `.` does: the chain is spelled with plain dots.
+        if self.spec.language() == Language::CSharp
+            && (callee_name.contains("?.") || callee_name.contains("!."))
+        {
+            callee_name = crate::lang::csharp_plain_dots(&callee_name);
+        }
         if let Some(converted) = normalize_parenthesized_go_conversion(&callee_name) {
             callee_name = converted;
         }
