@@ -73,6 +73,26 @@ const CHAR_LITERAL_BYTES: usize = 16;
 /// route's first base included (upstream's `depth < 4`).
 pub(crate) const BASE_FILES: usize = 5;
 
+#[cfg(test)]
+thread_local! {
+    /// The steps reading has taken on this thread ([`step!`]).
+    static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts `$n` steps of reading a source, in a test build only; other
+/// builds compile nothing. A loop whose length the text bounds counts what
+/// it reads (a byte, an attribute, a template, a verb copied, a route); a
+/// read within a fixed window ([`MEMBER_WINDOW`], [`CLASS_WINDOW`]) counts
+/// one. The tests bound a source's steps by its bytes and routes, so a
+/// reading that grows faster than they do fails them however loaded the
+/// machine is.
+macro_rules! step {
+    ($n:expr) => {
+        #[cfg(test)]
+        STEPS.with(|steps| steps.set(steps.get().saturating_add($n)));
+    };
+}
+
 /// A route an action serves.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AspnetRoute {
@@ -292,16 +312,19 @@ pub(crate) fn blank_directives(safe: &str) -> String {
     let mut line_start = true;
     let mut i = 0;
     while i < n {
+        step!(1);
         if line_start {
             let mut j = i;
             while j < n && matches!(bytes[j], b' ' | b'\t') {
                 j += 1;
             }
+            step!(j - i);
             if j < n && bytes[j] == b'#' {
                 let end = bytes[j..]
                     .iter()
                     .position(|&byte| byte == b'\n')
                     .map_or(n, |at| j + at);
+                step!(end - j);
                 out[i..end].fill(b' ');
                 i = end;
                 line_start = false;
@@ -334,9 +357,11 @@ fn literal_end(s: &[u8], i: usize) -> usize {
         }
         j += 1;
     }
+    step!(j - i);
     if j == i && s.get(i) == Some(&b'\'') {
         let mut k = i + 1;
         while k < n && s[k] != b'\'' && s[k] != b'\n' && k - i < CHAR_LITERAL_BYTES {
+            step!(1);
             k += if s[k] == b'\\' { 2 } else { 1 };
         }
         return if k < n && s[k] == b'\'' && k - i < CHAR_LITERAL_BYTES {
@@ -350,9 +375,11 @@ fn literal_end(s: &[u8], i: usize) -> usize {
     }
     if s[j..].starts_with(b"\"\"\"") {
         let quotes = s[j..].iter().take_while(|&&byte| byte == b'"').count();
+        step!(quotes);
         // The first run of as many quotes after the opening one.
         let mut run = 0;
         for (at, &byte) in s.iter().enumerate().skip(j + quotes) {
+            step!(1);
             if byte == b'"' {
                 run += 1;
                 if run == quotes {
@@ -366,6 +393,7 @@ fn literal_end(s: &[u8], i: usize) -> usize {
     }
     let mut k = j + 1;
     while k < n {
+        step!(1);
         let c = s[k];
         if verbatim {
             if c == b'"' {
@@ -398,10 +426,12 @@ fn skip_literal(s: &[u8], i: usize) -> usize {
     if end != i {
         return end;
     }
-    i + s[i..]
+    let run = s[i..]
         .iter()
         .take_while(|&&byte| byte == b'$' || byte == b'@')
-        .count()
+        .count();
+    step!(run);
+    i + run
 }
 
 /// `text` without JavaScript's leading and trailing white space (`trim`).
@@ -456,6 +486,7 @@ fn split_top_level(text: &str) -> Vec<(usize, usize)> {
         }
     };
     while i < bytes.len() {
+        step!(1);
         let end = skip_literal(bytes, i);
         if end != i {
             i = end;
@@ -533,6 +564,7 @@ fn parse_section(inside: &str, first_line: i64, length: i64) -> Vec<Attribute> {
     let mut line = first_line;
     for (start, end) in split_top_level(body) {
         let part = &body[start..end];
+        step!(part.len());
         let Some(head) = attribute_head().captures(part) else {
             continue;
         };
@@ -557,6 +589,7 @@ fn parse_section(inside: &str, first_line: i64, length: i64) -> Vec<Attribute> {
             }
         }
         let at = body_start + start;
+        step!(at - counted);
         line += inside.as_bytes()[counted..at]
             .iter()
             .filter(|&&byte| byte == b'\n')
@@ -592,6 +625,7 @@ fn read_class_head(
     at: usize,
     window: usize,
 ) -> Option<(String, Option<String>, usize)> {
+    step!(1);
     let scan = text.safe.as_str();
     let end = window_end(text, at, window);
     let head = class_head().captures(&scan[at..end])?;
@@ -647,6 +681,7 @@ pub(crate) fn scan_declarations(text: &OffsetText<'_>) -> Scan {
     };
     let mut i = 0;
     while i < n {
+        step!(1);
         let end = skip_literal(s, i);
         if end != i {
             prev = b'"';
@@ -667,6 +702,7 @@ pub(crate) fn scan_declarations(text: &OffsetText<'_>) -> Scan {
             let mut depth = 0i64;
             let mut j = i;
             while j < n {
+                step!(1);
                 let e = skip_literal(s, j);
                 if e != j {
                     j = e;
@@ -705,9 +741,11 @@ pub(crate) fn scan_declarations(text: &OffsetText<'_>) -> Scan {
                 continue;
             }
             let next = skip_space(scan, i);
+            step!(next - i);
             if s.get(next) == Some(&b'[') && text.units(i, next) < MEMBER_WINDOW as i64 {
                 continue;
             }
+            step!(1);
             let window = window_end(text, i, MEMBER_WINDOW);
             if let Some(method) = method_head().captures(&scan[i..window])
                 && is_action(&method)
@@ -817,6 +855,7 @@ impl Scan {
             let mut path = Vec::new();
             let mut current = start;
             let answer = loop {
+                step!(1);
                 if let Some(done) = memo[current] {
                     break done;
                 }
@@ -837,6 +876,7 @@ impl Scan {
                 }
             };
             for at in path {
+                step!(1);
                 on_path[at] = false;
                 memo[at] = Some(answer);
             }
@@ -862,6 +902,7 @@ impl Scan {
     /// of that name.
     pub(crate) fn declared_templates(&self, name: &str) -> Option<(Vec<String>, Option<String>)> {
         let (literal, _, elsewhere) = self.templates_of(*self.by_name.get(name)?);
+        step!(literal.len());
         Some((literal.to_vec(), elsewhere.cloned()))
     }
 }
@@ -869,6 +910,7 @@ impl Scan {
 /// The `[Route]` templates a class declares itself; a template that is no
 /// literal (or a `[Route]` with none) is declared but gives none.
 fn own_templates(class: &Class) -> OwnTemplates {
+    step!(class.attributes.len());
     let mut own = OwnTemplates::default();
     for attribute in class
         .attributes
@@ -904,6 +946,7 @@ fn selectors_of(attributes: &[Attribute]) -> Vec<Selector> {
     }
     let mut providers = Vec::new();
     for attribute in attributes {
+        step!(1);
         let silent_when = |template: &Option<Option<String>>| {
             template.is_none() && !attribute.has("Name") && !attribute.has("Order")
         };
@@ -920,6 +963,7 @@ fn selectors_of(attributes: &[Attribute]) -> Vec<Selector> {
                 attribute,
             });
         } else if attribute.name == "AcceptVerbs" {
+            step!(attribute.positional.len());
             let verbs = attribute
                 .positional
                 .iter()
@@ -949,6 +993,7 @@ fn selectors_of(attributes: &[Attribute]) -> Vec<Selector> {
     let mut seen = std::collections::HashSet::new();
     for provider in providers.iter().filter(|provider| provider.silent) {
         for verb in &provider.verbs {
+            step!(1);
             if seen.insert(verb.as_str()) {
                 silent_verbs.push(verb.clone());
             }
@@ -973,6 +1018,7 @@ fn selectors_of(attributes: &[Attribute]) -> Vec<Selector> {
         } else {
             silent_verbs.clone()
         };
+        step!(1 + verbs.len());
         selectors.push(Selector {
             verbs: any(verbs),
             template: provider.template.clone(),
@@ -1090,6 +1136,7 @@ fn controller_name(class: &str) -> &str {
 /// ([`controller_name`]); `None` when its `[ControllerName]` names no
 /// literal.
 fn controller_of(class: &Class) -> Option<String> {
+    step!(class.attributes.len());
     match class
         .attributes
         .iter()
@@ -1124,6 +1171,7 @@ pub(crate) fn fits_inherited_name(part: &str) -> bool {
 /// names it once that base is read, so the name its own file gives it is
 /// the one post-extraction gives back when the base goes.
 pub(crate) fn attribute_routes(text: &OffsetText<'_>) -> Vec<AspnetRoute> {
+    step!(text.safe.len());
     if !routing_attribute().is_match(&text.safe) {
         return Vec::new();
     }
@@ -1131,6 +1179,8 @@ pub(crate) fn attribute_routes(text: &OffsetText<'_>) -> Vec<AspnetRoute> {
     let scan = scan_declarations(&blanked);
     let mut routes = Vec::new();
     for action in &scan.actions {
+        // Its `[NonAction]` and `[ActionName]`.
+        step!(1 + action.attributes.len());
         if action
             .attributes
             .iter()
@@ -1166,6 +1216,7 @@ pub(crate) fn attribute_routes(text: &OffsetText<'_>) -> Vec<AspnetRoute> {
             None
         } else {
             class.and_then(|class| {
+                step!(class.attributes.len());
                 class
                     .attributes
                     .iter()
@@ -1183,6 +1234,7 @@ pub(crate) fn attribute_routes(text: &OffsetText<'_>) -> Vec<AspnetRoute> {
         } else {
             vec![None]
         };
+        step!(controller_templates.len());
         for selector in &selectors {
             let action_template = match &selector.template {
                 Some(None) => continue,
@@ -1190,6 +1242,7 @@ pub(crate) fn attribute_routes(text: &OffsetText<'_>) -> Vec<AspnetRoute> {
                 None => None,
             };
             for &controller_template in &controller_templates {
+                step!(1);
                 let template = route_template(controller_template, action_template.as_deref());
                 // A name that is no literal names no route that reads it,
                 // nor one a base's template, read later, may join.
@@ -1201,6 +1254,7 @@ pub(crate) fn attribute_routes(text: &OffsetText<'_>) -> Vec<AspnetRoute> {
                 };
                 let path = replace_tokens(&template, controller, &action_name, area.as_deref());
                 for method in &selector.verbs {
+                    step!(1);
                     if inherit_from.is_some() && !fits_inherited_name(method) {
                         continue;
                     }
@@ -1292,151 +1346,309 @@ mod tests {
         assert_eq!(end("@x"), 0);
     }
 
-    #[test]
-    fn a_line_of_unclosed_quotes_is_read_in_linear_time() {
-        // Quadratic, this line takes seconds; linear, milliseconds.
-        let line = "'\\".repeat(60_000);
-        let src = format!(
-            "public class AController\n{{\n{line};\n    [HttpGet(\"x\")]\n    public IActionResult X() => Ok();\n}}\n"
-        );
-        let text = OffsetText::csharp(&src);
-        let started = std::time::Instant::now();
-        let routes = attribute_routes(&text);
-        assert_eq!(routes.len(), 1);
+    /// The most steps ([`step!`]) reading a source may take for each of its
+    /// bytes and of the routes it gives.
+    const STEPS_PER_UNIT: usize = 16;
+
+    /// The steps reading `src` takes and the routes it gives.
+    fn steps_and_routes(src: &str) -> (usize, Vec<AspnetRoute>) {
+        STEPS.with(|steps| steps.set(0));
+        let routes = attribute_routes(&OffsetText::csharp(src));
+        (STEPS.with(std::cell::Cell::get), routes)
+    }
+
+    /// Asserts that reading `shape(n)` and `shape(2 * n)` takes at least
+    /// one step and at most [`STEPS_PER_UNIT`] for each byte and route, and
+    /// that the steps grow as the bytes and routes do (a quarter more for
+    /// what does not grow with `n`); quadratic, they grow about four times
+    /// over. `check` reads each size's routes.
+    fn assert_linear(
+        what: &str,
+        n: usize,
+        shape: impl Fn(usize) -> String,
+        check: impl Fn(usize, &[AspnetRoute]),
+    ) {
+        let measure = |size: usize| {
+            let src = shape(size);
+            let (steps, routes) = steps_and_routes(&src);
+            check(size, &routes);
+            let units = src.len() + routes.len();
+            assert!(
+                (units..=STEPS_PER_UNIT * units).contains(&steps),
+                "{what} at {size}: {steps} steps for {units} bytes and routes"
+            );
+            (steps as u128, units as u128)
+        };
+        let (small_steps, small_units) = measure(n);
+        let (big_steps, big_units) = measure(2 * n);
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(3),
-            "{:?}",
-            started.elapsed()
+            4 * big_steps * small_units <= 5 * small_steps * big_units,
+            "{what}: {small_steps} steps for {small_units} bytes and routes, {big_steps} for {big_units}"
         );
     }
 
-    /// One list of 30,000 attributes, the route its last: counting each
-    /// attribute's line from the list's start is quadratic in the list
-    /// (seconds); counting on from the attribute before, linear.
-    #[test]
-    fn a_list_of_many_attributes_is_read_in_linear_time() {
-        let many = "A, ".repeat(10_000);
-        let src = format!(
-            "[Route(\"api\")]\npublic class AController\n{{\n    [{many}\n{many}\n{many}HttpGet(\"x\")]\n    public IActionResult X() => Ok();\n}}\n"
-        );
-        let text = OffsetText::csharp(&src);
-        let started = std::time::Instant::now();
-        let routes = attribute_routes(&text);
-        let elapsed = started.elapsed();
-        let read: Vec<(i64, &str)> = routes
+    /// The paths of `routes`.
+    fn paths(routes: &[AspnetRoute]) -> Vec<&str> {
+        routes.iter().map(|route| route.path.as_str()).collect()
+    }
+
+    /// The paths of `routes`, with their lines.
+    fn lines_and_paths(routes: &[AspnetRoute]) -> Vec<(i64, &str)> {
+        routes
             .iter()
             .map(|route| (route.line, route.path.as_str()))
-            .collect();
-        // The route's line is its attribute's, two lines into the list.
-        assert_eq!(read, [(6, "/api/x")]);
-        assert!(elapsed < std::time::Duration::from_secs(3), "{elapsed:?}");
+            .collect()
     }
 
-    /// A run of 100,000 `$` or `@` opens no literal: reading the run again
-    /// from each of its bytes is quadratic in it (seconds); passing it once,
-    /// linear. The scan meets a run in a class body; an attribute list's
-    /// read to its `]` and both of its splits meet one in an argument.
+    /// A line of `'\` repeated: reading each quote to the line's end is
+    /// quadratic in the line.
+    #[test]
+    fn a_line_of_unclosed_quotes_is_read_in_linear_time() {
+        assert_linear(
+            "unclosed quotes",
+            2_000,
+            |n| {
+                format!(
+                    "public class AController\n{{\n{};\n    [HttpGet(\"x\")]\n    public IActionResult X() => Ok();\n}}\n",
+                    "'\\".repeat(n)
+                )
+            },
+            |_, routes| assert_eq!(routes.len(), 1),
+        );
+    }
+
+    /// One list of `3n` attributes, the route its last: counting each
+    /// attribute's line from the list's start is quadratic in the list;
+    /// counting on from the attribute before, linear.
+    #[test]
+    fn a_list_of_many_attributes_is_read_in_linear_time() {
+        assert_linear(
+            "attributes",
+            1_000,
+            |n| {
+                let many = "A, ".repeat(n);
+                format!(
+                    "[Route(\"api\")]\npublic class AController\n{{\n    [{many}\n{many}\n{many}HttpGet(\"x\")]\n    public IActionResult X() => Ok();\n}}\n"
+                )
+            },
+            // The route's line is its attribute's, two lines into the list.
+            |_, routes| assert_eq!(lines_and_paths(routes), [(6, "/api/x")]),
+        );
+    }
+
+    /// A run of `$` or `@` that opens no literal: reading the run again
+    /// from each of its bytes is quadratic in it; passing it once, linear.
+    /// The scan meets a run in a class body; an attribute list's read to
+    /// its `]` and both of its splits meet one in an argument.
     #[test]
     fn a_run_of_literal_prefixes_is_read_in_linear_time() {
         for prefix in ["$", "@"] {
-            let run = prefix.repeat(100_000);
-            for (src, line) in [
-                (
+            assert_linear(
+                &format!("{prefix} in a class body"),
+                4_000,
+                |n| {
                     format!(
-                        "[Route(\"api\")]\npublic class AController\n{{\n    int x = 1 {run};\n    [HttpGet(\"x\")]\n    public IActionResult X() => Ok();\n}}\n"
-                    ),
-                    5,
-                ),
-                (
+                        "[Route(\"api\")]\npublic class AController\n{{\n    int x = 1 {};\n    [HttpGet(\"x\")]\n    public IActionResult X() => Ok();\n}}\n",
+                        prefix.repeat(n)
+                    )
+                },
+                |_, routes| assert_eq!(lines_and_paths(routes), [(5, "/api/x")]),
+            );
+            assert_linear(
+                &format!("{prefix} in an argument"),
+                4_000,
+                |n| {
                     format!(
-                        "[Route(\"api\")]\npublic class AController\n{{\n    [HttpGet(\"x\"), A({run})]\n    public IActionResult X() => Ok();\n}}\n"
-                    ),
-                    4,
-                ),
-            ] {
-                let text = OffsetText::csharp(&src);
-                let started = std::time::Instant::now();
-                let routes = attribute_routes(&text);
-                let elapsed = started.elapsed();
-                let read: Vec<(i64, &str)> = routes
-                    .iter()
-                    .map(|route| (route.line, route.path.as_str()))
-                    .collect();
-                assert_eq!(read, [(line, "/api/x")], "{prefix} on line {line}");
-                assert!(
-                    elapsed < std::time::Duration::from_secs(3),
-                    "{prefix} on line {line}: {elapsed:?}"
-                );
-            }
+                        "[Route(\"api\")]\npublic class AController\n{{\n    [HttpGet(\"x\"), A({})]\n    public IActionResult X() => Ok();\n}}\n",
+                        prefix.repeat(n)
+                    )
+                },
+                |_, routes| assert_eq!(lines_and_paths(routes), [(4, "/api/x")]),
+            );
         }
     }
 
-    /// Asserts `src`'s routes are `expected` (their count and first one)
-    /// and are read within three seconds.
-    fn routes_in_linear_time(src: &str, expected: (usize, &str), what: &str) {
-        let text = OffsetText::csharp(src);
-        let started = std::time::Instant::now();
-        let routes = attribute_routes(&text);
-        let elapsed = started.elapsed();
-        let first = routes.first().map_or("", |route| route.path.as_str());
-        assert_eq!((routes.len(), first), expected, "{what}");
-        assert!(
-            elapsed < std::time::Duration::from_secs(3),
-            "{what}: {elapsed:?}"
-        );
-    }
-
-    /// 20,000 classes derive from one with 2,000 templates: each sharing
-    /// the base's templates is linear; each copying them, 40 million copies.
+    /// `n` classes derive from one with `n / 10` templates: each sharing
+    /// the base's templates is linear; each copying them, quadratic.
     #[test]
     fn classes_deriving_from_one_with_many_templates_are_read_in_linear_time() {
-        let templates: String = (0..2_000)
-            .map(|at| format!("[Route(\"r{at}\")]\n"))
-            .collect();
-        let classes: String = (0..20_000)
-            .map(|at| format!("public class D{at} : R {{ }}\n"))
-            .collect();
-        let src = format!(
-            "{templates}public class R : ControllerBase {{ }}\n{classes}[Route(\"own\")]\npublic class LastController : R\n{{\n    [HttpGet(\"x\")]\n    public IActionResult X() => Ok();\n}}\n"
+        assert_linear(
+            "fan-in",
+            10_000,
+            |n| {
+                let templates: String = (0..n / 10)
+                    .map(|at| format!("[Route(\"r{at}\")]\n"))
+                    .collect();
+                let classes: String = (0..n)
+                    .map(|at| format!("public class D{at} : R {{ }}\n"))
+                    .collect();
+                format!(
+                    "{templates}public class R : ControllerBase {{ }}\n{classes}[Route(\"own\")]\npublic class LastController : R\n{{\n    [HttpGet(\"x\")]\n    public IActionResult X() => Ok();\n}}\n"
+                )
+            },
+            |_, routes| assert_eq!(paths(routes), ["/own/x"]),
         );
-        routes_in_linear_time(&src, (1, "/own/x"), "fan-in");
     }
 
-    /// 50,000 verbs that name no template take the controller's: each
-    /// looked for among the ones before is quadratic in them.
+    /// `n` verbs that name no template take the controller's: each looked
+    /// for among the ones before is quadratic in them.
     #[test]
     fn many_verbs_with_no_template_are_read_in_linear_time() {
-        let verbs: Vec<String> = (0..50_000).map(|at| format!("\"V{at}\"")).collect();
-        let one = format!(
-            "[Route(\"api\")]\npublic class AController\n{{\n    [AcceptVerbs({})]\n    public IActionResult X() => Ok();\n}}\n",
-            verbs.join(", ")
+        let verbs = |n: usize| (0..n).map(|at| format!("\"V{at}\"")).collect::<Vec<_>>();
+        let check = |n: usize, routes: &[AspnetRoute]| {
+            assert_eq!(routes.len(), n);
+            assert!(paths(routes).iter().all(|path| *path == "/api"));
+        };
+        assert_linear(
+            "one attribute",
+            5_000,
+            |n| {
+                format!(
+                    "[Route(\"api\")]\npublic class AController\n{{\n    [AcceptVerbs({})]\n    public IActionResult X() => Ok();\n}}\n",
+                    verbs(n).join(", ")
+                )
+            },
+            check,
         );
-        routes_in_linear_time(&one, (50_000, "/api"), "one attribute");
-        let each: String = verbs
-            .iter()
-            .map(|verb| format!("[AcceptVerbs({verb})]"))
-            .collect();
-        let many = format!(
-            "[Route(\"api\")]\npublic class AController\n{{\n    {each}\n    public IActionResult X() => Ok();\n}}\n"
+        assert_linear(
+            "an attribute each",
+            5_000,
+            |n| {
+                let each: String = verbs(n)
+                    .iter()
+                    .map(|verb| format!("[AcceptVerbs({verb})]"))
+                    .collect();
+                format!(
+                    "[Route(\"api\")]\npublic class AController\n{{\n    {each}\n    public IActionResult X() => Ok();\n}}\n"
+                )
+            },
+            check,
         );
-        routes_in_linear_time(&many, (50_000, "/api"), "an attribute each");
     }
 
-    /// 15,000 actions of a controller with 10,000 templates that are no
-    /// literal and one that is: each action reading every template is 150
-    /// million steps for 15,000 routes.
+    /// `n` actions of a controller with `2n / 3` templates that are no
+    /// literal and one that is: each action reading every template is
+    /// quadratic for `n` routes.
     #[test]
     fn templates_that_are_no_literal_are_passed_over_in_linear_time() {
-        let templates: String = (0..10_000)
-            .map(|at| format!("[Route(R.T{at})]\n"))
-            .collect();
-        let actions: String = (0..15_000)
-            .map(|at| format!("    [HttpGet]\n    public IActionResult A{at}() => Ok();\n"))
-            .collect();
-        let src = format!(
-            "{templates}[Route(\"api\")]\npublic class AController : ControllerBase\n{{\n{actions}}}\n"
+        assert_linear(
+            "templates",
+            3_000,
+            |n| {
+                let templates: String = (0..2 * n / 3)
+                    .map(|at| format!("[Route(R.T{at})]\n"))
+                    .collect();
+                let actions: String = (0..n)
+                    .map(|at| format!("    [HttpGet]\n    public IActionResult A{at}() => Ok();\n"))
+                    .collect();
+                format!(
+                    "{templates}[Route(\"api\")]\npublic class AController : ControllerBase\n{{\n{actions}}}\n"
+                )
+            },
+            |n, routes| {
+                assert_eq!(routes.len(), n);
+                assert!(paths(routes).iter().all(|path| *path == "/api"));
+            },
         );
-        routes_in_linear_time(&src, (15_000, "/api"), "templates");
+    }
+
+    /// `n` actions of a controller with `n` attributes: each action reading
+    /// them for its controller's name and `[Area]` is quadratic.
+    #[test]
+    fn a_controllers_attributes_are_read_once_for_all_its_actions() {
+        assert_linear(
+            "class attributes",
+            3_000,
+            |n| {
+                let attributes = "[Obsolete]\n".repeat(n);
+                let actions: String = (0..n)
+                    .map(|at| format!("    [HttpGet]\n    public IActionResult A{at}() => Ok();\n"))
+                    .collect();
+                format!(
+                    "{attributes}[Area(\"Admin\")]\n[Route(\"[area]/[controller]\")]\npublic class AController : ControllerBase\n{{\n{actions}}}\n"
+                )
+            },
+            |n, routes| {
+                assert_eq!(routes.len(), n);
+                assert!(paths(routes).iter().all(|path| *path == "/Admin/A"));
+            },
+        );
+    }
+
+    /// A controller name that is no literal with `n / 2` templates reading
+    /// `[controller]` and one that reads none: each of `n` actions passing
+    /// over the ones reading it is quadratic for `n` routes.
+    #[test]
+    fn templates_reading_a_controller_name_that_is_no_literal_are_passed_over_in_linear_time() {
+        assert_linear(
+            "templates reading the name",
+            3_000,
+            |n| {
+                let templates: String = (0..n / 2)
+                    .map(|at| format!("[Route(\"[controller]/r{at}\")]\n"))
+                    .collect();
+                let actions: String = (0..n)
+                    .map(|at| format!("    [HttpGet]\n    public IActionResult A{at}() => Ok();\n"))
+                    .collect();
+                format!(
+                    "[ControllerName(Names.A)]\n{templates}[Route(\"api\")]\npublic class AController : ControllerBase\n{{\n{actions}}}\n"
+                )
+            },
+            |n, routes| {
+                assert_eq!(routes.len(), n);
+                assert!(paths(routes).iter().all(|path| *path == "/api"));
+            },
+        );
+    }
+
+    /// `n` actions whose templates stand alone, of a controller with `n / 2`
+    /// templates: each route is the action's alone, so it is made once
+    /// rather than once for each of the controller's templates.
+    #[test]
+    fn a_template_standing_alone_gives_its_route_once() {
+        assert_linear(
+            "standing alone",
+            3_000,
+            |n| {
+                let templates: String = (0..n / 2)
+                    .map(|at| format!("[Route(\"c{at}\")]\n"))
+                    .collect();
+                let actions: String = (0..n)
+                    .map(|at| {
+                        format!(
+                            "    [HttpGet(\"/a{at}\")]\n    public IActionResult A{at}() => Ok();\n"
+                        )
+                    })
+                    .collect();
+                format!("{templates}public class AController : ControllerBase\n{{\n{actions}}}\n")
+            },
+            |n, routes| {
+                assert_eq!(routes.len(), n);
+                let expected: Vec<String> = (0..n).map(|at| format!("/a{at}")).collect();
+                assert_eq!(paths(routes), expected);
+            },
+        );
+    }
+
+    /// `n` `[Route]`s and `n` template-less verbs on an action of a
+    /// controller whose only template is no literal: no route, and each
+    /// `[Route]` copying the verbs is quadratic.
+    #[test]
+    fn routes_and_verbs_that_give_no_route_are_read_in_linear_time() {
+        assert_linear(
+            "routes and verbs",
+            2_000,
+            |n| {
+                let routes: String = (0..n).map(|at| format!("[Route(\"r{at}\")]")).collect();
+                let verbs: String = (0..n)
+                    .map(|at| format!("[AcceptVerbs(\"V{at}\")]"))
+                    .collect();
+                format!(
+                    "[Route(R.T)]\npublic class AController : ControllerBase\n{{\n    {routes}{verbs}\n    public IActionResult X() => Ok();\n}}\n"
+                )
+            },
+            |_, routes| assert_eq!(routes.len(), 0),
+        );
     }
 
     /// A template that is no literal makes no selector: an action's
