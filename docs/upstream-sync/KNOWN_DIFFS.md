@@ -1255,6 +1255,26 @@ to match.
   class name that declares the field gives the same value; several values
   leave it the name its file gives it. colby takes the first such class in
   its store's order (`frameworks/aspnet.rs`).
+- **An ASP.NET route takes a base's template only from the one class of its
+  name (#3389).** A controller with no `[Route]` of its own takes the
+  templates of the nearest base class that declares any; one declared in
+  another file is followed from file to file, five files at most, and each
+  base on the way is read only when exactly one C# class has its name
+  (partial declarations count as several). A name several classes share, or
+  a chain that reaches no template, leaves the route the name its own file
+  gives it, and a sync gives that name back when the base goes. colby takes
+  the first class of the name that gives a template, in its store's order,
+  and its sync keeps the last name. Such a route is named without the
+  controller's `[Area]` until its base is read, as colby names it once the
+  base is read; colby's extraction keeps the area, so only an action
+  template that itself writes `[area]` under a base colby never finds reads
+  differently (`frameworks/aspnet.rs`, `frameworks/aspnet_routes.rs`).
+- **An ASP.NET named template is read only as a string literal (#3389).**
+  `[HttpGet(template: Routes.List)]` and
+  `[AcceptVerbs("GET", Route = Routes.List)]` give no route, as
+  `[HttpGet(Routes.List)]` gives none in both. colby reads a named argument
+  that is no literal as its text written and names the route
+  `GET /api/Users/Routes.List` (`frameworks/aspnet_routes.rs`).
 - **SwiftUI's, UIKit's and Vapor's conventions stop at a pick that answers
   nothing (W7-19g).** Their convention rules (SwiftUI's `…View`, `…ViewModel`,
   `…Store` or `…Manager` and model; UIKit's `…ViewController`, `…View`,
@@ -2481,9 +2501,11 @@ Terraform file.
 Laravel's route names need no lane: every sync recomputes them from their
 qualified names, as colby's does, so a mount that goes away is undone in
 both. ASP.NET's route names (W7-19f) need none either: every sync recomputes
-a constant route's and an endpoint group's names from their qualified
-names, and a route whose constant or group head went away gets its file's
-name back (`frameworks/aspnet.rs`), where colby's sync keeps the old name.
+a constant route's, an endpoint group's and an inherited attribute route's
+(#3389) names from their qualified names, reading the base classes'
+files again, and a route whose constant, group head or base template went
+away gets its file's name back (`frameworks/aspnet.rs`), where colby's sync
+keeps the old name.
 
 A framework that arrives or goes needs no lane either: a sync whose detection
 finds another framework set than the index's re-extracts and re-resolves every
