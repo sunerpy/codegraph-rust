@@ -18960,6 +18960,99 @@ pub fn csharp_method_group_target_appears_past_the_tail_ceiling() -> Case {
         )
 }
 
+/// The method going leaves the value unlinked, past the ceiling too.
+pub fn csharp_method_group_target_goes_past_the_tail_ceiling() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::CSharp])
+        .file("src/Worker.cs", CSHARP_WORKER_RUNS)
+        .file("src/Consumer.cs", CSHARP_METHOD_GROUP)
+        .file("noise/Noise.cs", CSHARP_UNTYPED_RUN_CALLS.as_str())
+        .write("src/Worker.cs", CSHARP_WORKER_EMPTY)
+        .edge_before(
+            "method App::Consumer::Start",
+            "references",
+            "method App::Worker::Run",
+        )
+}
+
+/// More unresolved C# `….Make` calls than one tail retries in a sync.
+static CSHARP_UNTYPED_MAKE_CALLS: LazyLock<String> = LazyLock::new(|| csharp_untyped_calls("Make"));
+
+/// Upstream #3388 with more parked calls of the inner method's name than
+/// one tail retries: the method changing its return type moves the call
+/// on its result as a fresh index places it.
+pub fn csharp_callee_return_type_changes_past_the_tail_ceiling() -> Case {
+    Case::new(Change::BodyEdit, &[Language::CSharp])
+        .file("src/Mail.cs", CSHARP_MAIL)
+        .file("src/Base.cs", CSHARP_BASE_MAKES_MAILER)
+        .file("src/Consumer.cs", CSHARP_CHAIN_INHERITED)
+        .file("noise/Noise.cs", CSHARP_UNTYPED_MAKE_CALLS.as_str())
+        .write("src/Base.cs", CSHARP_BASE_MAKES_QUEUE)
+        .edge_before(
+            "method App::Consumer::Inherited",
+            "calls",
+            "method App::Mailer::Send",
+        )
+        .edge_after(
+            "method App::Consumer::Inherited",
+            "calls",
+            "method App::Queue::Send",
+        )
+}
+
+/// The same edit the other way.
+pub fn csharp_callee_return_type_changes_back_past_the_tail_ceiling() -> Case {
+    Case::new(Change::BodyEdit, &[Language::CSharp])
+        .file("src/Mail.cs", CSHARP_MAIL)
+        .file("src/Base.cs", CSHARP_BASE_MAKES_QUEUE)
+        .file("src/Consumer.cs", CSHARP_CHAIN_INHERITED)
+        .file("noise/Noise.cs", CSHARP_UNTYPED_MAKE_CALLS.as_str())
+        .write("src/Base.cs", CSHARP_BASE_MAKES_MAILER)
+        .edge_before(
+            "method App::Consumer::Inherited",
+            "calls",
+            "method App::Queue::Send",
+        )
+        .edge_after(
+            "method App::Consumer::Inherited",
+            "calls",
+            "method App::Mailer::Send",
+        )
+}
+
+/// More C# method-group values through receivers nothing types (`oN.Name`,
+/// property reads) than one tail retries in a sync, in one file.
+fn csharp_member_values(member: &str) -> String {
+    let mut text =
+        String::from("namespace Noise;\n\npublic class Values\n{\n    public void Read()\n    {\n");
+    for index in 0..520 {
+        text.push_str(&format!("        Use(o{index}.{member});\n"));
+    }
+    text.push_str("    }\n\n    private void Use(object value) { }\n}\n");
+    text
+}
+
+static CSHARP_COUNT_VALUES: LazyLock<String> = LazyLock::new(|| csharp_member_values("Count"));
+
+/// A Go call parked on a method its receiver's type gains in another file
+/// is retried by its tail, though more C# method-group values share that
+/// tail than one tail retries: they count against the ceiling apart from
+/// the calls.
+pub fn go_receiver_call_reaches_a_method_past_csharp_values_of_its_tail() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Go, Language::CSharp])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("app/w.go", "package app\n\ntype W struct{}\n")
+        .file(
+            "app/use.go",
+            "package app\n\nfunc use(w *W) int {\n\treturn w.Count()\n}\n",
+        )
+        .file("noise/Values.cs", CSHARP_COUNT_VALUES.as_str())
+        .write(
+            "app/count.go",
+            "package app\n\nfunc (w *W) Count() int { return 0 }\n",
+        )
+        .edge_after("function use", "calls", "method W::Count")
+}
+
 /// A root `Package.swift` that names `vapor`, which Vapor is detected by, and
 /// one that names no package.
 const VAPOR_PACKAGE: &str = "// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: \"App\", dependencies: [.package(url: \"https://github.com/vapor/vapor.git\", from: \"4.0.0\")])\n";

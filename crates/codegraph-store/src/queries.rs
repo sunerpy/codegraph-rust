@@ -9480,6 +9480,84 @@ mod tests {
         assert_eq!(one(&names(&["FirstName"]), 500), ["F\\FirstName.make"]);
     }
 
+    /// C# method-group values through a receiver (`oN.Count`, C#
+    /// `function_ref` rows, mostly property reads) are counted against the
+    /// tail ceiling apart from every other row: past it they wake none of
+    /// themselves, and they never push the calls of the tail, in C# or in
+    /// another language, past it.
+    #[test]
+    fn csharp_method_group_values_count_against_the_tail_ceiling_apart() {
+        let mut store = store("csharp-value-tail");
+        let mut go = node("function:go", "go", "w.go");
+        go.language = Language::Go;
+        let mut cs = node("function:cs", "cs", "n.cs");
+        cs.language = Language::CSharp;
+        store.upsert_nodes(&[go, cs]).unwrap();
+        let mk =
+            |from: &str, name: String, language: Language, is_function_ref: bool| UnresolvedRef {
+                id: None,
+                from_node_id: from.to_string(),
+                reference_name: name,
+                reference_kind: if is_function_ref {
+                    EdgeKind::References
+                } else {
+                    EdgeKind::Calls
+                },
+                line: 1,
+                col: 0,
+                candidates: None,
+                file_path: String::new(),
+                language,
+                is_function_ref,
+                reference_subkind: None,
+            };
+        let mut rows = vec![
+            mk("function:go", "w.Count".to_string(), Language::Go, false),
+            mk(
+                "function:cs",
+                "x.Count".to_string(),
+                Language::CSharp,
+                false,
+            ),
+        ];
+        for index in 0..501 {
+            rows.push(mk(
+                "function:cs",
+                format!("o{index}.Count"),
+                Language::CSharp,
+                true,
+            ));
+        }
+        store.insert_unresolved_refs(&rows).unwrap();
+        let names = vec!["Count".to_string()];
+        let retried = |ceiling: usize| -> Vec<String> {
+            store
+                .unresolved_refs_retried_by_names(&names, ceiling, &[])
+                .unwrap()
+                .into_iter()
+                .map(|reference| reference.reference_name)
+                .collect()
+        };
+        let by_tails = |ceiling: usize| -> Vec<String> {
+            store
+                .unresolved_refs_by_name_tails(&names, ceiling)
+                .unwrap()
+                .into_iter()
+                .map(|reference| reference.reference_name)
+                .collect()
+        };
+        // The two calls share one tail, Go's and C#'s alike, as before; the
+        // 501 values are past the ceiling on their own.
+        assert_eq!(retried(500), ["w.Count", "x.Count"]);
+        assert_eq!(by_tails(500), ["w.Count", "x.Count"]);
+        assert!(retried(1).is_empty());
+        assert!(by_tails(1).is_empty());
+        assert_eq!(retried(2), ["w.Count", "x.Count"]);
+        // At 501 the values wake too.
+        assert_eq!(retried(501).len(), 503);
+        assert_eq!(by_tails(501).len(), 503);
+    }
+
     /// The path retry reads the language and the site of each row of the
     /// tail lookup with no ceiling whose name is a `::` path its filter
     /// keeps, in id order, whatever the kind or a `/`, an arity or a leading

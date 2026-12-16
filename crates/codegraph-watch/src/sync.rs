@@ -9088,6 +9088,56 @@ pub(crate) mod tests {
         assert_eq!(edge_projection(&db), expected);
     }
 
+    const CSHARP_WORKER_EMPTY: (&str, &str) = (
+        "src/App/Worker.cs",
+        "namespace App\n{\n    public class Worker\n    {\n    }\n}\n",
+    );
+    const CSHARP_WORKER_RUNS: (&str, &str) = (
+        "src/App/Worker.cs",
+        "namespace App\n{\n    public class Worker\n    {\n        public void Run() { }\n    }\n}\n",
+    );
+    const CSHARP_WORKER_USES: (&str, &str) = (
+        "src/App/Consumer.cs",
+        "using System.Threading.Tasks;\n\nnamespace App\n{\n    public class Consumer\n    {\n        public Task Start(Worker worker) => Task.Run(worker.Run);\n\n        public void Go(Worker worker) { worker.Run(); }\n    }\n}\n",
+    );
+
+    /// A C# method that comes wakes the references parked on its name in
+    /// unchanged files (a method group `worker.Run`, a call `worker.Run()`)
+    /// one by one, however many share the name: none of those files is
+    /// re-resolved whole, and the graph is a fresh index's.
+    #[test]
+    fn a_csharp_method_that_comes_retries_the_parked_references_alone() {
+        let (dir, db) = fully_indexed(
+            "csharp-method-rows",
+            &[CSHARP_WORKER_EMPTY, CSHARP_WORKER_USES],
+        );
+        take_dependent_refreshes();
+
+        write_files(dir.path(), &[CSHARP_WORKER_RUNS]);
+        sync_changed_paths(dir.path(), &db, ["src/App/Worker.cs"]).unwrap();
+        let whole: Vec<DependentRefresh> = take_dependent_refreshes()
+            .into_iter()
+            .filter(|refresh| refresh.whole)
+            .collect();
+        assert_eq!(whole, [], "no file is re-resolved whole");
+        let edges = edge_projection(&db);
+        assert_eq!(
+            edges,
+            fresh_edges(
+                "csharp-method-rows-fresh",
+                &[CSHARP_WORKER_RUNS, CSHARP_WORKER_USES]
+            )
+        );
+        for from in ["Consumer::Start", "Consumer::Go"] {
+            assert!(
+                edges
+                    .iter()
+                    .any(|edge| edge.contains(from) && edge.contains("App::Worker::Run")),
+                "{from}: {edges:#?}"
+            );
+        }
+    }
+
     fn member_marker(db: &Path) -> Option<String> {
         Store::open(db)
             .unwrap()
