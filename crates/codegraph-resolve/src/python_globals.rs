@@ -698,10 +698,26 @@ fn lambda_parameters() -> &'static Regex {
     LAMBDA.get_or_init(|| Regex::new(r"(?-u:\b)lambda(?-u:\b)([^:]*):").expect("lambda"))
 }
 
+/// Whether `text` assigns `name` by an assignment expression (`(svc :=
+/// B())`): the name as a word, then `:=` after spaces or tabs.
+fn assigns_by_expression(text: &str, name: &str) -> bool {
+    let bytes = text.as_bytes();
+    text.match_indices(name).any(|(at, _)| {
+        let end = at + name.len();
+        at.checked_sub(1)
+            .is_none_or(|before| !is_word_byte(bytes[before]) && bytes[before] != b'.')
+            && bytes.get(end).is_none_or(|&after| !is_word_byte(after))
+            && text[end..]
+                .trim_start_matches([' ', '\t'])
+                .starts_with(":=")
+    })
+}
+
 /// Whether the statement holding `reference`, outside every function (at
 /// module level or in a class body), binds `name` itself as a loop's or
-/// comprehension's target or a lambda's parameter (`RESULTS = [svc.run()
-/// for svc in items]`, `handler = lambda svc: svc.run()`): the name read
+/// comprehension's target, a lambda's parameter or by an assignment
+/// expression (`RESULTS = [svc.run() for svc in items]`, `handler = lambda
+/// svc: svc.run()`, `[svc.run() for _ in xs if (svc := B())]`): the name read
 /// there need not be the one the module binds above the statement, which
 /// the scan for a receiver's declaration and a call through a module
 /// instance ([`global_receiver_call`]) read. Upstream #693 walks such a
@@ -730,7 +746,7 @@ pub(crate) fn module_statement_binds_its_own(
         start -= 1;
     }
     let statement = statement_at(&lines, &scan, start);
-    if !statement.contains("for") && !statement.contains("lambda") {
+    if !statement.contains("for") && !statement.contains("lambda") && !statement.contains(":=") {
         return false;
     }
     let binds = [for_target(), lambda_parameters()]
@@ -739,7 +755,8 @@ pub(crate) fn module_statement_binds_its_own(
             pattern
                 .captures_iter(&statement)
                 .any(|found| has_word(&found[1], name))
-        });
+        })
+        || assigns_by_expression(&statement, name);
     binds
         && !context
             .get_node_by_id_shared(&reference.from_node_id)
