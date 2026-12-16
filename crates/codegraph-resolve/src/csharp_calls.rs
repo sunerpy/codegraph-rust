@@ -7,7 +7,8 @@
 //! whose method is running, and C# looks the member up from a type outward,
 //! taking the nearest type declaring it: after `this.` from the innermost
 //! type around the call, after `base.` from the bases it lists, past the
-//! type's own override. An interface the type lists is no `base`, and an
+//! type's own override. An interface the type lists is no `base`, though in
+//! an interface's own default method `this.` is that interface, and an
 //! outer type's methods and a `using static` type's belong to no such
 //! object. The name is then matched as the bare name is
 //! ([`match_by_exact_name_as`]) among that type's methods (its overloads),
@@ -97,7 +98,8 @@ fn is_interface_only(name: &str, context: &dyn ResolutionContext) -> bool {
 /// type around `reference` (`this.`) or from the bases it lists (`base.`),
 /// level by level through every partial declaration's bases by name, at
 /// most 40 types. Interfaces declare no method a `this.` or `base.` call
-/// runs, so they are passed through.
+/// runs, so they are passed through, except the interface whose own
+/// default method holds a `this.` call.
 fn nearest_declaring_owners(
     reference: &RefView,
     member: &str,
@@ -117,6 +119,9 @@ fn nearest_declaring_owners(
         MemberScope::This => vec![innermost.name.clone()],
         MemberScope::Base => csharp_supertypes_of(&innermost.name, context).to_vec(),
     };
+    // `this.` in an interface's default method is the interface itself.
+    let own_interface = (scope == MemberScope::This && innermost.kind == NodeKind::Interface)
+        .then(|| innermost.name.clone());
     let mut seen: HashSet<String> = HashSet::new();
     while !level.is_empty() && seen.len() < 40 {
         let mut hits: BTreeSet<String> = BTreeSet::new();
@@ -128,7 +133,8 @@ fn nearest_declaring_owners(
             if !seen.insert(name.clone()) {
                 continue;
             }
-            if declaring.contains(&name) && !is_interface_only(&name, context) {
+            let own = seen.len() == 1 && own_interface.as_ref() == Some(&name);
+            if declaring.contains(&name) && (own || !is_interface_only(&name, context)) {
                 hits.insert(name.clone());
             }
             next.extend(csharp_supertypes_of(&name, context).iter().cloned());
