@@ -1251,6 +1251,74 @@ mod tests {
         }
     }
 
+    /// Asserts `src`'s routes are `expected` (their count and first one)
+    /// and are read within three seconds.
+    fn routes_in_linear_time(src: &str, expected: (usize, &str), what: &str) {
+        let text = OffsetText::csharp(src);
+        let started = std::time::Instant::now();
+        let routes = attribute_routes(&text);
+        let elapsed = started.elapsed();
+        let first = routes.first().map_or("", |route| route.path.as_str());
+        assert_eq!((routes.len(), first), expected, "{what}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "{what}: {elapsed:?}"
+        );
+    }
+
+    /// 20,000 classes derive from one with 2,000 templates: each sharing
+    /// the base's templates is linear; each copying them, 40 million copies.
+    #[test]
+    fn classes_deriving_from_one_with_many_templates_are_read_in_linear_time() {
+        let templates: String = (0..2_000)
+            .map(|at| format!("[Route(\"r{at}\")]\n"))
+            .collect();
+        let classes: String = (0..20_000)
+            .map(|at| format!("public class D{at} : R {{ }}\n"))
+            .collect();
+        let src = format!(
+            "{templates}public class R : ControllerBase {{ }}\n{classes}[Route(\"own\")]\npublic class LastController : R\n{{\n    [HttpGet(\"x\")]\n    public IActionResult X() => Ok();\n}}\n"
+        );
+        routes_in_linear_time(&src, (1, "/own/x"), "fan-in");
+    }
+
+    /// 50,000 verbs that name no template take the controller's: each
+    /// looked for among the ones before is quadratic in them.
+    #[test]
+    fn many_verbs_with_no_template_are_read_in_linear_time() {
+        let verbs: Vec<String> = (0..50_000).map(|at| format!("\"V{at}\"")).collect();
+        let one = format!(
+            "[Route(\"api\")]\npublic class AController\n{{\n    [AcceptVerbs({})]\n    public IActionResult X() => Ok();\n}}\n",
+            verbs.join(", ")
+        );
+        routes_in_linear_time(&one, (50_000, "/api"), "one attribute");
+        let each: String = verbs
+            .iter()
+            .map(|verb| format!("[AcceptVerbs({verb})]"))
+            .collect();
+        let many = format!(
+            "[Route(\"api\")]\npublic class AController\n{{\n    {each}\n    public IActionResult X() => Ok();\n}}\n"
+        );
+        routes_in_linear_time(&many, (50_000, "/api"), "an attribute each");
+    }
+
+    /// 15,000 actions of a controller with 10,000 templates that are no
+    /// literal and one that is: each action reading every template is 150
+    /// million steps for 15,000 routes.
+    #[test]
+    fn templates_that_are_no_literal_are_passed_over_in_linear_time() {
+        let templates: String = (0..10_000)
+            .map(|at| format!("[Route(R.T{at})]\n"))
+            .collect();
+        let actions: String = (0..15_000)
+            .map(|at| format!("    [HttpGet]\n    public IActionResult A{at}() => Ok();\n"))
+            .collect();
+        let src = format!(
+            "{templates}[Route(\"api\")]\npublic class AController : ControllerBase\n{{\n{actions}}}\n"
+        );
+        routes_in_linear_time(&src, (15_000, "/api"), "templates");
+    }
+
     #[test]
     fn preprocessor_lines_are_blanked_after_every_line_terminator() {
         let blanked = blank_directives("a\n  #if X\nb\r#region\u{2028}c\n\u{2029}\t#endif\n#");
