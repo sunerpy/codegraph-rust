@@ -18702,6 +18702,245 @@ pub fn razor_aspnet_page_model_beside_the_page_is_deleted() -> Case {
     )
 }
 
+// ----- C# calls through `this.`/`base.`, `?.`, method groups and call
+// results (upstream #3387, #3388, #3391; G28) --------------------------------
+
+const CSHARP_MAIL: &str = "namespace App;\n\npublic class Mailer\n{\n    public void Send(string to) { }\n}\n\npublic class Queue\n{\n    public void Send(string to) { }\n}\n";
+const CSHARP_BASE_MAKES_MAILER: &str = "namespace App;\n\npublic class BaseConsumer\n{\n    protected Mailer Make() => new Mailer();\n}\n";
+const CSHARP_BASE_MAKES_QUEUE: &str = "namespace App;\n\npublic class BaseConsumer\n{\n    protected Queue Make() => new Queue();\n}\n";
+const CSHARP_CHAIN_INHERITED: &str = "namespace App;\n\npublic class Consumer : BaseConsumer\n{\n    public void Inherited() { Make().Send(\"e\"); }\n}\n";
+const CSHARP_CHAIN_HIDDEN: &str = "namespace App;\n\npublic class Consumer : BaseConsumer\n{\n    private new Mailer Make() => new Mailer();\n\n    public void Chained() { this.Make().Send(\"c\"); }\n}\n";
+
+/// Upstream #3388: a call on what a bare call returns is a method of the
+/// type the bare call's method is declared to return, so the method in
+/// another file changing its return type moves the call.
+pub fn csharp_callee_return_type_changes() -> Case {
+    Case::new(Change::BodyEdit, &[Language::CSharp])
+        .file("src/Mail.cs", CSHARP_MAIL)
+        .file("src/Base.cs", CSHARP_BASE_MAKES_MAILER)
+        .file("src/Consumer.cs", CSHARP_CHAIN_INHERITED)
+        .write("src/Base.cs", CSHARP_BASE_MAKES_QUEUE)
+        .edge_before(
+            "method App::Consumer::Inherited",
+            "calls",
+            "method App::Mailer::Send",
+        )
+        .edge_after(
+            "method App::Consumer::Inherited",
+            "calls",
+            "method App::Queue::Send",
+        )
+}
+
+/// The same edit the other way.
+pub fn csharp_callee_return_type_changes_back() -> Case {
+    Case::new(Change::BodyEdit, &[Language::CSharp])
+        .file("src/Mail.cs", CSHARP_MAIL)
+        .file("src/Base.cs", CSHARP_BASE_MAKES_QUEUE)
+        .file("src/Consumer.cs", CSHARP_CHAIN_INHERITED)
+        .write("src/Base.cs", CSHARP_BASE_MAKES_MAILER)
+        .edge_before(
+            "method App::Consumer::Inherited",
+            "calls",
+            "method App::Queue::Send",
+        )
+        .edge_after(
+            "method App::Consumer::Inherited",
+            "calls",
+            "method App::Mailer::Send",
+        )
+}
+
+/// Upstream #3388: the methods a bare call can mean must all declare one
+/// return type. The caller's own `Make` stays what `this.Make()` links;
+/// its base's, in another file, coming to return another type leaves the
+/// call on its result unlinked.
+pub fn csharp_callee_return_types_come_to_differ() -> Case {
+    Case::new(Change::BodyEdit, &[Language::CSharp])
+        .file("src/Mail.cs", CSHARP_MAIL)
+        .file("src/Base.cs", CSHARP_BASE_MAKES_MAILER)
+        .file("src/Consumer.cs", CSHARP_CHAIN_HIDDEN)
+        .write("src/Base.cs", CSHARP_BASE_MAKES_QUEUE)
+        .edge_before(
+            "method App::Consumer::Chained",
+            "calls",
+            "method App::Mailer::Send",
+        )
+        .no_edge_after(
+            "method App::Consumer::Chained",
+            "calls",
+            "method App::Mailer::Send",
+        )
+        .no_edge_after(
+            "method App::Consumer::Chained",
+            "calls",
+            "method App::Queue::Send",
+        )
+}
+
+/// The same edit the other way: the two come to agree.
+pub fn csharp_callee_return_types_come_to_agree() -> Case {
+    Case::new(Change::BodyEdit, &[Language::CSharp])
+        .file("src/Mail.cs", CSHARP_MAIL)
+        .file("src/Base.cs", CSHARP_BASE_MAKES_QUEUE)
+        .file("src/Consumer.cs", CSHARP_CHAIN_HIDDEN)
+        .write("src/Base.cs", CSHARP_BASE_MAKES_MAILER)
+        .no_edge_before(
+            "method App::Consumer::Chained",
+            "calls",
+            "method App::Mailer::Send",
+        )
+        .edge_after(
+            "method App::Consumer::Chained",
+            "calls",
+            "method App::Mailer::Send",
+        )
+}
+
+const CSHARP_MAILER_POSTS: &str =
+    "namespace App;\n\npublic class Mailer\n{\n    public void Post(string to) { }\n}\n";
+const CSHARP_MAILER_SENDS: &str =
+    "namespace App;\n\npublic class Mailer\n{\n    public void Send(string to) { }\n}\n";
+const CSHARP_NULL_CONDITIONAL: &str = "namespace App;\n\npublic class Consumer\n{\n    private Mailer? _maybe;\n\n    public void Go() { _maybe?.Send(\"b\"); }\n}\n";
+
+/// Upstream #3387: `_maybe?.Send(…)` waits under the name `_maybe.Send`;
+/// the method it calls appearing by a rename in another file links it.
+pub fn csharp_null_conditional_rename() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::CSharp])
+        .file("src/Mailer.cs", CSHARP_MAILER_POSTS)
+        .file("src/Consumer.cs", CSHARP_NULL_CONDITIONAL)
+        .write("src/Mailer.cs", CSHARP_MAILER_SENDS)
+        .edge_after(
+            "method App::Consumer::Go",
+            "calls",
+            "method App::Mailer::Send",
+        )
+}
+
+/// The same rename the other way.
+pub fn csharp_null_conditional_rename_back() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::CSharp])
+        .file("src/Mailer.cs", CSHARP_MAILER_SENDS)
+        .file("src/Consumer.cs", CSHARP_NULL_CONDITIONAL)
+        .write("src/Mailer.cs", CSHARP_MAILER_POSTS)
+        .edge_before(
+            "method App::Consumer::Go",
+            "calls",
+            "method App::Mailer::Send",
+        )
+}
+
+const CSHARP_WORKER_EMPTY: &str = "namespace App;\n\npublic class Worker\n{\n}\n";
+const CSHARP_WORKER_RUNS: &str =
+    "namespace App;\n\npublic class Worker\n{\n    public void Run() { }\n}\n";
+const CSHARP_METHOD_GROUP: &str = "using System.Threading.Tasks;\n\nnamespace App;\n\npublic class Consumer\n{\n    public Task Start()\n    {\n        var worker = new Worker();\n        return Task.Run(worker.Run);\n    }\n}\n";
+
+/// Upstream #3391: a method group through a receiver waits under its
+/// receiver and name; the method appearing on the receiver's type, in
+/// another file, links it.
+pub fn csharp_method_group_target_appears() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::CSharp])
+        .file("src/Worker.cs", CSHARP_WORKER_EMPTY)
+        .file("src/Consumer.cs", CSHARP_METHOD_GROUP)
+        .write("src/Worker.cs", CSHARP_WORKER_RUNS)
+        .edge_after(
+            "method App::Consumer::Start",
+            "references",
+            "method App::Worker::Run",
+        )
+}
+
+/// The method going leaves the value unlinked.
+pub fn csharp_method_group_target_goes() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::CSharp])
+        .file("src/Worker.cs", CSHARP_WORKER_RUNS)
+        .file("src/Consumer.cs", CSHARP_METHOD_GROUP)
+        .write("src/Worker.cs", CSHARP_WORKER_EMPTY)
+        .edge_before(
+            "method App::Consumer::Start",
+            "references",
+            "method App::Worker::Run",
+        )
+}
+
+const CSHARP_BASKET_EMPTY: &str = "namespace Shop;\n\npublic class Basket\n{\n}\n";
+const CSHARP_BASKET_PINGS: &str =
+    "namespace Shop;\n\npublic class Basket\n{\n    public void Ping() { }\n}\n";
+const CSHARP_CART_PINGS_THIS: &str =
+    "namespace Shop;\n\npublic class Cart : Basket\n{\n    public void Go() { this.Ping(); }\n}\n";
+
+/// G28: `this.Ping()` is a member of the caller's type or its bases; the
+/// base in another file gaining it links the call.
+pub fn csharp_this_call_target_appears_in_a_base() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::CSharp])
+        .file("src/Basket.cs", CSHARP_BASKET_EMPTY)
+        .file("src/Cart.cs", CSHARP_CART_PINGS_THIS)
+        .write("src/Basket.cs", CSHARP_BASKET_PINGS)
+        .edge_after(
+            "method Shop::Cart::Go",
+            "calls",
+            "method Shop::Basket::Ping",
+        )
+}
+
+/// The base losing it leaves the call unlinked.
+pub fn csharp_this_call_target_leaves_a_base() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::CSharp])
+        .file("src/Basket.cs", CSHARP_BASKET_PINGS)
+        .file("src/Cart.cs", CSHARP_CART_PINGS_THIS)
+        .write("src/Basket.cs", CSHARP_BASKET_EMPTY)
+        .edge_before(
+            "method Shop::Cart::Go",
+            "calls",
+            "method Shop::Basket::Ping",
+        )
+}
+
+/// More unresolved C# `….Ping` and `….Run` calls than one tail retries in
+/// a sync, on receivers nothing declares.
+static CSHARP_UNTYPED_PING_CALLS: LazyLock<String> = LazyLock::new(|| csharp_untyped_calls("Ping"));
+static CSHARP_UNTYPED_RUN_CALLS: LazyLock<String> = LazyLock::new(|| csharp_untyped_calls("Run"));
+
+fn csharp_untyped_calls(method: &str) -> String {
+    let mut text =
+        String::from("namespace Noise;\n\npublic class Noise\n{\n    public void Calls()\n    {\n");
+    for index in 0..501 {
+        text.push_str(&format!("        n{index}.{method}({index});\n"));
+    }
+    text.push_str("    }\n}\n");
+    text
+}
+
+/// G28 past the tail ceiling: the parked `this.Ping` is found though more
+/// parked calls share its tail than one tail retries.
+pub fn csharp_this_call_target_appears_in_a_base_past_the_tail_ceiling() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::CSharp])
+        .file("src/Basket.cs", CSHARP_BASKET_EMPTY)
+        .file("src/Cart.cs", CSHARP_CART_PINGS_THIS)
+        .file("noise/Noise.cs", CSHARP_UNTYPED_PING_CALLS.as_str())
+        .write("src/Basket.cs", CSHARP_BASKET_PINGS)
+        .edge_after(
+            "method Shop::Cart::Go",
+            "calls",
+            "method Shop::Basket::Ping",
+        )
+}
+
+/// Upstream #3391 past the tail ceiling: the parked method group
+/// `worker.Run` is found the same way.
+pub fn csharp_method_group_target_appears_past_the_tail_ceiling() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::CSharp])
+        .file("src/Worker.cs", CSHARP_WORKER_EMPTY)
+        .file("src/Consumer.cs", CSHARP_METHOD_GROUP)
+        .file("noise/Noise.cs", CSHARP_UNTYPED_RUN_CALLS.as_str())
+        .write("src/Worker.cs", CSHARP_WORKER_RUNS)
+        .edge_after(
+            "method App::Consumer::Start",
+            "references",
+            "method App::Worker::Run",
+        )
+}
+
 /// A root `Package.swift` that names `vapor`, which Vapor is detected by, and
 /// one that names no package.
 const VAPOR_PACKAGE: &str = "// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: \"App\", dependencies: [.package(url: \"https://github.com/vapor/vapor.git\", from: \"4.0.0\")])\n";

@@ -1,0 +1,391 @@
+//! C# calls through `this.` and `base.`, through `?.` and `!.`, method
+//! groups through a receiver, and calls on what a bare call returns
+//! (upstream `csharp-null-conditional-calls.test.ts`, `da7089da` #3387;
+//! `csharp-method-groups.test.ts`, `9253fea5` #3391;
+//! `csharp-call-result-receiver.test.ts`, `d509d2f5` #3388):
+//!
+//! - `this.Helper()` calls what the bare `Helper()` calls, a member of the
+//!   types around the call or of their bases, never a type a `using static`
+//!   brings in; `base.X()` one of the bases', past the caller's own type;
+//! - `_maybe?.Send(…)` and `_maybe!.Send(…)` call what `_maybe.Send(…)`
+//!   calls, the method of the type `_maybe` is declared with;
+//! - a method group through a receiver (`Task.Run(worker.Run)`, `Action
+//!   later = worker.Run;`, `Worker.Tick`) is a use of the method of the
+//!   receiver's declared type, or of the type it names, and of nothing else:
+//!   no keyword type's, no untyped receiver's, no property's;
+//! - a call on what a bare call returns (`GetMailer().Send(…)`, with
+//!   `this.`, `base.`, through a base or a `using static`) calls the method
+//!   of the type the bare call's methods are all declared to return, never
+//!   when they declare different ones, a type parameter or a keyword type.
+//!
+//! Each upstream test file is one indexed project here, its `it`s labelled
+//! checks of one probe, all run and reported together.
+
+use super::support::{EdgeRow, Graph, NodeRow, Project};
+
+/// Labelled checks of one indexed graph, all run before any failure is
+/// reported.
+struct Checks<'g> {
+    graph: &'g Graph,
+    failed: Vec<String>,
+}
+
+impl<'g> Checks<'g> {
+    fn new(graph: &'g Graph) -> Self {
+        Self {
+            graph,
+            failed: Vec::new(),
+        }
+    }
+
+    fn eq<T: PartialEq + std::fmt::Debug>(&mut self, label: &str, got: T, want: T) {
+        if got != want {
+            self.failed
+                .push(format!("{label}: got {got:?}, want {want:?}"));
+        }
+    }
+
+    #[track_caller]
+    fn finish(self) {
+        assert!(
+            self.failed.is_empty(),
+            "{} check(s) failed:\n{}\n{}",
+            self.failed.len(),
+            self.failed.join("\n"),
+            self.graph.report()
+        );
+    }
+}
+
+/// `<caller name> -> <target qualified name>` for every `kind` edge into a
+/// node of `file` named `name`, from a node of `from_file`, sorted.
+fn edges_into(graph: &Graph, kind: &str, file: &str, name: &str, from_file: &str) -> Vec<String> {
+    let mut out: Vec<String> = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.kind == kind)
+        .filter_map(|edge| {
+            let target = graph.node(&edge.target)?;
+            let source = graph.node(&edge.source)?;
+            (target.file_path == file && target.name == name && source.file_path == from_file)
+                .then(|| format!("{} -> {}", source.name, target.qualified_name))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// The one node whose qualified name is `qualified_name`, not a file.
+fn node<'g>(graph: &'g Graph, qualified_name: &str) -> &'g NodeRow {
+    let found: Vec<&NodeRow> = graph
+        .nodes
+        .iter()
+        .filter(|node| node.qualified_name == qualified_name && node.kind != "file")
+        .collect();
+    assert_eq!(
+        found.len(),
+        1,
+        "one node {qualified_name}:\n{}",
+        graph.report()
+    );
+    found[0]
+}
+
+/// What the node `qualified_name` links to by `kind` edges, each as `target
+/// qualified name (resolvedBy confidence)`, sorted.
+fn links(graph: &Graph, qualified_name: &str, kind: &str) -> Vec<String> {
+    let from = node(graph, qualified_name);
+    let mut out: Vec<String> = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.source == from.id && edge.kind == kind)
+        .filter_map(|edge: &EdgeRow| {
+            graph.node(&edge.target).map(|target| {
+                format!(
+                    "{} ({} {})",
+                    target.qualified_name,
+                    edge.resolved_by().unwrap_or("-"),
+                    edge.confidence()
+                        .map_or_else(|| "-".to_string(), |c| c.to_string())
+                )
+            })
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// The targets alone of [`links`].
+fn targets(graph: &Graph, qualified_name: &str, kind: &str) -> Vec<String> {
+    let from = node(graph, qualified_name);
+    let mut out: Vec<String> = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.source == from.id && edge.kind == kind)
+        .filter_map(|edge| graph.node(&edge.target).map(|t| t.qualified_name.clone()))
+        .collect();
+    out.sort();
+    out
+}
+
+const NULLABLE_CSPROJ: &str = "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net8.0</TargetFramework><Nullable>enable</Nullable></PropertyGroup></Project>\n";
+const CSPROJ: &str = "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>\n";
+
+/// G28: `this.M()` calls what the bare `M()` calls, the same target with
+/// the same evidence; `base.M()` too when the caller's type does not
+/// declare `M` itself, and the base's `M` when it does. A type that has no
+/// such member around a `this.` call names nothing, though another type
+/// declares one, and a `using static` type's method is no `this.` member.
+#[test]
+fn g28_this_and_base_calls_link_what_the_bare_call_links() {
+    let project = Project::new()
+        .file(
+            "src/Cart.cs",
+            "namespace Shop\n{\n    public class Basket\n    {\n        public virtual void X() {}\n        public void Y() {}\n    }\n\n    public class Cart : Basket\n    {\n        public void Add(int item) {}\n        public void Helper() {}\n\n        public void ThisHelper() { this.Helper(); }\n        public void BareHelper() { Helper(); }\n        public void ThisAdd() { this.Add(1); }\n        public void BareAdd() { Add(1); }\n        public void BaseY() { base.Y(); }\n        public void ThisY() { this.Y(); }\n        public void BareY() { Y(); }\n        public override void X() { base.X(); }\n    }\n\n    public class Lonely\n    {\n        public void Go() { this.Helper(); }\n    }\n\n    public class Elsewhere\n    {\n        public void Helper() {}\n    }\n}\n",
+        )
+        .file(
+            "src/Tools.cs",
+            "namespace Shop;\n\npublic static class Tools\n{\n    public static void Ping() {}\n}\n",
+        )
+        .file(
+            "src/Pinger.cs",
+            "using static Shop.Tools;\n\nnamespace Shop;\n\npublic class Pinger\n{\n    public void Bare() { Ping(); }\n    public void ThisPing() { this.Ping(); }\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    let mut checks = Checks::new(graph);
+    for (written, bare, want) in [
+        ("ThisHelper", "BareHelper", "Shop::Cart::Helper"),
+        ("ThisAdd", "BareAdd", "Shop::Cart::Add"),
+        ("BaseY", "BareY", "Shop::Basket::Y"),
+        ("ThisY", "BareY", "Shop::Basket::Y"),
+    ] {
+        let qualified = |name: &str| format!("Shop::Cart::{name}");
+        checks.eq(
+            &format!("{written} links what {bare} links"),
+            links(graph, &qualified(written), "calls"),
+            links(graph, &qualified(bare), "calls"),
+        );
+        checks.eq(
+            &format!("{written} calls {want}"),
+            targets(graph, &qualified(written), "calls"),
+            vec![want.to_string()],
+        );
+    }
+    checks.eq(
+        "base.X() in the override calls the base's X",
+        targets(graph, "Shop::Cart::X", "calls"),
+        vec!["Shop::Basket::X".to_string()],
+    );
+    checks.eq(
+        "this.Helper() in a type with no Helper calls nothing",
+        targets(graph, "Shop::Lonely::Go", "calls"),
+        Vec::new(),
+    );
+    checks.eq(
+        "the bare Ping() is the using static type's",
+        targets(graph, "Shop::Pinger::Bare", "calls"),
+        vec!["Shop::Tools::Ping".to_string()],
+    );
+    checks.eq(
+        "this.Ping() is no using static type's",
+        targets(graph, "Shop::Pinger::ThisPing", "calls"),
+        Vec::new(),
+    );
+    checks.finish();
+}
+
+const NULL_CONDITIONAL: &str = "public class Mailer\n{\n    public void Send(string to) { }\n}\n\npublic class Queue\n{\n    public void Send(string to) { }\n}\n\npublic class Consumer\n{\n    private readonly Mailer _mailer = new Mailer();\n    private Mailer? _maybe;\n    private Mailer? Maybe { get; set; }\n\n    public void Plain() { _mailer.Send(\"a\"); }\n    public void NullConditional() { _maybe?.Send(\"b\"); }\n    public void NullForgiving() { _maybe!.Send(\"c\"); }\n    public void ThisNullConditional() { this._maybe?.Send(\"d\"); }\n    public void Property() { Maybe?.Send(\"e\"); }\n    public void Parameter(Mailer? m) { m?.Send(\"f\"); }\n    public void Wrapped()\n    {\n        _maybe\n            ?.Send(\"g\");\n    }\n}\n";
+
+/// Upstream #3387: `_maybe?.Send(…)` and its kin link Mailer's `Send`, never
+/// Queue's. (Wrapped's receiver sits alone on the line above `?.Send(…)`. It
+/// links no better than the same call written with a plain `.`: the chain
+/// keeps its line break.)
+#[test]
+fn pr3387_null_conditional_calls_link_the_receiver_types_method() {
+    let project = Project::new()
+        .file("App.csproj", NULLABLE_CSPROJ)
+        .file("Consumer.cs", NULL_CONDITIONAL)
+        .index();
+    let graph = project.graph();
+    let mut checks = Checks::new(graph);
+    checks.eq(
+        "calls into Send",
+        edges_into(graph, "calls", "Consumer.cs", "Send", "Consumer.cs"),
+        [
+            "NullConditional -> Mailer::Send",
+            "NullForgiving -> Mailer::Send",
+            "Parameter -> Mailer::Send",
+            "Plain -> Mailer::Send",
+            "Property -> Mailer::Send",
+            "ThisNullConditional -> Mailer::Send",
+        ]
+        .map(String::from)
+        .to_vec(),
+    );
+    checks.finish();
+}
+
+const METHOD_GROUPS: &str = "using System;\nusing System.Threading.Tasks;\n\nnamespace App;\n\npublic class Worker\n{\n    public string Name { get; set; } = \"\";\n    public void Run() { }\n    public static void Tick() { }\n}\n\npublic class Runner\n{\n    public void Run() { }\n}\n\npublic class Consumer\n{\n    private readonly Worker _worker = new Worker();\n\n    public Task MethodGroupArgument()\n    {\n        var worker = new Worker();\n        return Task.Run(worker.Run);\n    }\n\n    public Action MethodGroupAssignment()\n    {\n        var worker = new Worker();\n        Action later = worker.Run;\n        return later;\n    }\n\n    public void Field() { Task.Run(this._worker.Run); }\n\n    public void Static() { Task.Run(Worker.Tick); }\n\n    public string Property(Worker w) { var name = w.Name; return name; }\n\n    public void Keyword(string s) { Func<string> f = s.Trim; }\n}\n";
+
+/// `<method> -> <target>` for every `references` edge out of a method of
+/// `App::Consumer` into a method, sorted (upstream `references`).
+fn method_references(graph: &Graph, owner: &str) -> Vec<String> {
+    let prefix = format!("{owner}::");
+    let mut out: Vec<String> = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.kind == "references")
+        .filter_map(|edge| {
+            let source = graph.node(&edge.source)?;
+            let target = graph.node(&edge.target)?;
+            (source.kind == "method"
+                && source.qualified_name.starts_with(&prefix)
+                && target.kind == "method")
+                .then(|| format!("{} -> {}", source.name, target.qualified_name))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// Upstream #3391: `worker.Run` links Worker's `Run`, never Runner's, and a
+/// property read or a string's method links nothing.
+#[test]
+fn pr3391_method_groups_link_the_method_of_the_receivers_type() {
+    let project = Project::new()
+        .file("App.csproj", CSPROJ)
+        .file("Consumer.cs", METHOD_GROUPS)
+        .index();
+    let graph = project.graph();
+    let mut checks = Checks::new(graph);
+    checks.eq(
+        "method references",
+        method_references(graph, "App::Consumer"),
+        [
+            "Field -> App::Worker::Run",
+            "MethodGroupArgument -> App::Worker::Run",
+            "MethodGroupAssignment -> App::Worker::Run",
+            "Static -> App::Worker::Tick",
+        ]
+        .map(String::from)
+        .to_vec(),
+    );
+    checks.finish();
+}
+
+/// A method group is a method of the type its receiver is declared with or
+/// names, or nothing, though the project declares a method of its name: a
+/// keyword-typed receiver's (`s.Trim` beside a project `Trim`), an untyped
+/// receiver's (`runner.Run`, which names the `Runner` it is no declaration
+/// of), a property read's (`w.Name` beside a project method `Name`), and a
+/// type the file cannot tell apart from a namesake (`Clock.Tick` with two
+/// `Clock`s in other namespaces).
+#[test]
+fn pr3391_a_method_group_links_only_through_its_receivers_type() {
+    let project = Project::new()
+        .file("App.csproj", CSPROJ)
+        .file(
+            "src/Types.cs",
+            "namespace App;\n\npublic class Worker\n{\n    public string Name { get; set; } = \"\";\n    public void Run() { }\n}\n\npublic class Runner\n{\n    public void Run() { }\n    public string Trim() => \"\";\n    public string Name() => \"\";\n}\n",
+        )
+        .file(
+            "src/A/Clock.cs",
+            "namespace App.A;\n\npublic static class Clock\n{\n    public static void Tick() { }\n}\n",
+        )
+        .file(
+            "src/B/Clock.cs",
+            "namespace App.B;\n\npublic static class Clock\n{\n    public static void Tick() { }\n}\n",
+        )
+        .file(
+            "src/Consumer.cs",
+            "using System;\nusing System.Threading.Tasks;\n\nnamespace App.C;\n\npublic class Consumer\n{\n    public void Keyword(string s) { Func<string> f = s.Trim; }\n    public void Untyped() { Action a = runner.Run; }\n    public string Property(App.Worker w) { var name = w.Name; return name; }\n    public void Namesakes() { Task.Run(Clock.Tick); }\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    let mut checks = Checks::new(graph);
+    checks.eq(
+        "method references",
+        method_references(graph, "App.C::Consumer"),
+        Vec::new(),
+    );
+    checks.finish();
+}
+
+const CALL_RESULT_MAIL: &str = "namespace App;\n\npublic interface IMailer\n{\n    void Send(string to);\n}\n\npublic class Mailer : IMailer\n{\n    public void Send(string to) { }\n}\n\npublic class Queue\n{\n    public void Send(string to) { }\n}\n\npublic static class Factory\n{\n    public static Mailer Create() => new Mailer();\n}\n\npublic class Other\n{\n    public Queue GetMailer() => new Queue();\n}\n";
+const CALL_RESULT_CONSUMER: &str = "using static App.Factory;\n\nnamespace App;\n\npublic class BaseConsumer\n{\n    protected Mailer Make() => new Mailer();\n}\n\npublic class Consumer : BaseConsumer\n{\n    private readonly Mailer _mailer = new Mailer();\n\n    private Mailer GetMailer() => _mailer;\n\n    private IMailer Pick() => _mailer;\n\n    private T Get<T>() where T : new() => new T();\n\n    public void Chained() { GetMailer().Send(\"c\"); }\n\n    public void ThisChained() { this.GetMailer().Send(\"d\"); }\n\n    public void Inherited() { Make().Send(\"e\"); }\n\n    public void BaseChained() { base.Make().Send(\"f\"); }\n\n    public void StaticUsing() { Create().Send(\"g\"); }\n\n    public void Interface() { Pick().Send(\"h\"); }\n\n    public void Generic() { Get<Mailer>().Send(\"j\"); }\n}\n\npublic class Unrelated\n{\n    public void Elsewhere() { GetMailer().Send(\"k\"); }\n}\n";
+
+/// Upstream #3388: `GetMailer().Send(…)` and its kin link the returned
+/// type's `Send`; a generic method's type parameter, or a method of a type
+/// the call is not in, links nothing.
+#[test]
+fn pr3388_calls_on_a_bare_call_link_the_declared_return_types_method() {
+    let project = Project::new()
+        .file("App.csproj", NULLABLE_CSPROJ)
+        .file("Mail.cs", CALL_RESULT_MAIL)
+        .file("Consumer.cs", CALL_RESULT_CONSUMER)
+        .index();
+    let graph = project.graph();
+    let mut checks = Checks::new(graph);
+    let sends = edges_into(graph, "calls", "Mail.cs", "Send", "Consumer.cs");
+    checks.eq(
+        "calls into Send",
+        sends.clone(),
+        [
+            "BaseChained -> App::Mailer::Send",
+            "Chained -> App::Mailer::Send",
+            "Inherited -> App::Mailer::Send",
+            "Interface -> App::IMailer::Send",
+            "StaticUsing -> App::Mailer::Send",
+            "ThisChained -> App::Mailer::Send",
+        ]
+        .map(String::from)
+        .to_vec(),
+    );
+    checks.eq(
+        "nothing for Generic or Elsewhere",
+        sends
+            .iter()
+            .filter(|edge| edge.starts_with("Generic ") || edge.starts_with("Elsewhere "))
+            .cloned()
+            .collect::<Vec<_>>(),
+        Vec::new(),
+    );
+    checks.finish();
+}
+
+/// A bare call whose methods in reach declare different return types (the
+/// caller's own `GetMailer` hides its base's, which returns a `Queue`), or
+/// a keyword type (`string Label()`), types nothing: no `Send` and no
+/// project `Trim` is called on it.
+#[test]
+fn pr3388_a_bare_call_whose_methods_disagree_types_nothing() {
+    let project = Project::new()
+        .file("App.csproj", NULLABLE_CSPROJ)
+        .file(
+            "Mail.cs",
+            "namespace App;\n\npublic class Mailer\n{\n    public void Send(string to) { }\n}\n\npublic class Queue\n{\n    public void Send(string to) { }\n}\n\npublic class Text\n{\n    public void Trim() { }\n}\n",
+        )
+        .file(
+            "Base.cs",
+            "namespace App;\n\npublic class BaseConsumer\n{\n    protected Queue GetMailer() => new Queue();\n}\n",
+        )
+        .file(
+            "Mixed.cs",
+            "namespace App;\n\npublic class Mixed : BaseConsumer\n{\n    private new Mailer GetMailer() => new Mailer();\n\n    private string Label() => \"\";\n\n    public void Differing() { GetMailer().Send(\"a\"); }\n\n    public void ThisDiffering() { this.GetMailer().Send(\"b\"); }\n\n    public void Keyword() { Label().Trim(); }\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    let mut checks = Checks::new(graph);
+    checks.eq(
+        "calls into Send",
+        edges_into(graph, "calls", "Mail.cs", "Send", "Mixed.cs"),
+        Vec::new(),
+    );
+    checks.eq(
+        "calls into Trim",
+        edges_into(graph, "calls", "Mail.cs", "Trim", "Mixed.cs"),
+        Vec::new(),
+    );
+    checks.finish();
+}

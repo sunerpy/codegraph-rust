@@ -9,6 +9,7 @@
 //! harness and its selector notation are documented in [`support`].
 
 mod aspnet_routes;
+mod csharp_calls;
 mod exact_name_confidence;
 mod grammar_upgrades;
 mod java_records;
