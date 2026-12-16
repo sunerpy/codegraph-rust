@@ -545,19 +545,18 @@ mod tests {
 
     #[test]
     fn a_files_values_are_its_properties_fields_constants_and_events() {
-        let nodes = vec![
-            node(NodeKind::Class, "Owner", "Owner", 1),
+        let spanning = |kind, name, qualified_name, line, end_line| Node {
+            end_line,
+            ..node(kind, name, qualified_name, line)
+        };
+        let nodes = [
+            spanning(NodeKind::Class, "Owner", "Owner", 1, 11),
             node(NodeKind::Property, "Name", "Owner::Name", 3),
             node(NodeKind::Field, "_count", "Owner::_count", 4),
             node(NodeKind::Constant, "Limit", "Owner::Limit", 5),
             node(NodeKind::Method, "Run", "Owner::Run", 6),
-            node(NodeKind::Class, "Inner", "Owner::Inner", 8),
+            spanning(NodeKind::Class, "Inner", "Owner::Inner", 8, 10),
         ];
-        let mut inner = nodes[5].clone();
-        inner.end_line = 10;
-        let mut owner = nodes[0].clone();
-        owner.end_line = 11;
-        let nodes = [vec![owner], nodes[1..5].to_vec(), vec![inner]].concat();
         let source = "class Owner {\n    // an event Missed;\n    public string Name { get; set; }\n    int _count;\n    const int Limit = 1;\n    void Run() { }\n    public event System.Action Fired, Done;\n    class Inner {\n        event EventHandler<int> Moved = delegate { };\n    }\n}\n";
         let row = CsharpSurface::of(source, &nodes);
         assert_eq!(

@@ -199,8 +199,12 @@ pub struct CsharpTables {
     aliases: Mutex<HashMap<String, Arc<HashMap<String, String>>>>,
     /// The events a file's types declare, each type by its node id, by
     /// file ([`csharp_type_declares_event`]).
-    events: Mutex<HashMap<String, Arc<HashSet<(String, String)>>>>,
+    events: Mutex<HashMap<String, FileEvents>>,
 }
+
+/// The events one file's C# types declare: each as its type's node id and
+/// its name.
+type FileEvents = Arc<HashSet<(String, String)>>;
 
 impl CsharpTables {
     pub fn new() -> Self {
@@ -1187,10 +1191,7 @@ fn innermost_type_at(nodes: &[Arc<Node>], line: i64) -> Option<&Arc<Node>> {
 
 /// The events `file`'s C# types declare, each as its type's node id and its
 /// name, read once per file and pass.
-fn csharp_file_events(
-    file: &str,
-    context: &dyn ResolutionContext,
-) -> Arc<HashSet<(String, String)>> {
+fn csharp_file_events(file: &str, context: &dyn ResolutionContext) -> FileEvents {
     let tables = context.csharp_tables();
     if let Some(hit) = tables
         .events
