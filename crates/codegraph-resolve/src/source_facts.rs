@@ -184,6 +184,7 @@ pub struct SourceFacts {
     python_globals: Mutex<HashMap<String, Arc<crate::python_globals::GlobalMemo>>>,
     python_call_globals: OnceLock<Arc<crate::python_globals::CallGlobals>>,
     python_module_aliases: OnceLock<Arc<crate::python_globals::ModuleAliases>>,
+    python_namespace_writes: OnceLock<Arc<crate::python_globals::NamespaceWrites>>,
     python_plugged_modules: OnceLock<Vec<String>>,
     python_fixture_types: Mutex<HashMap<String, Option<String>>>,
     minified_script: OnceLock<bool>,
@@ -246,6 +247,7 @@ impl SourceFacts {
             python_globals: Mutex::new(HashMap::new()),
             python_call_globals: OnceLock::new(),
             python_module_aliases: OnceLock::new(),
+            python_namespace_writes: OnceLock::new(),
             python_plugged_modules: OnceLock::new(),
             python_fixture_types: Mutex::new(HashMap::new()),
             minified_script: OnceLock::new(),
@@ -680,6 +682,18 @@ impl SourceFacts {
         read: impl FnOnce() -> crate::python_globals::ModuleAliases,
     ) -> Arc<crate::python_globals::ModuleAliases> {
         Arc::clone(self.python_module_aliases.get_or_init(|| Arc::new(read())))
+    }
+
+    /// What this Python file writes through its module's namespace dict;
+    /// `read` runs once.
+    pub(crate) fn python_namespace_writes(
+        &self,
+        read: impl FnOnce() -> crate::python_globals::NamespaceWrites,
+    ) -> Arc<crate::python_globals::NamespaceWrites> {
+        Arc::clone(
+            self.python_namespace_writes
+                .get_or_init(|| Arc::new(read())),
+        )
     }
 
     /// The memoised answers about the module global `id` this file declares.

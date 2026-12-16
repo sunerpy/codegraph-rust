@@ -112,28 +112,42 @@ struct ExternalWrites {
 
 /// Python files by the words they spell after `.`, `'` or `"` (upstream
 /// #2332 `pythonWriteCandidates`), so that a global's write scan reads only
-/// the files that can write it.
+/// the files that can write it. Read lazily: while a pass asks about at most
+/// [`MENTION_SCANS`] modules' writers, each module's name is looked for in
+/// the files' text and only the files holding it are read further; past
+/// that, or once a question needs every file's words, they are indexed once
+/// ([`SpelledWords`]). Both give the same files.
 #[derive(Debug, Default)]
 pub struct PythonWriteIndex {
     files: Vec<String>,
+    words: OnceLock<SpelledWords>,
+    /// Per module name, the files whose code holds it as a word, found by
+    /// a search of each file's text.
+    mentioning: std::sync::Mutex<HashMap<String, Arc<Vec<usize>>>>,
+}
+
+/// How many module names a pass looks for in the files' text before it
+/// indexes their words instead ([`PythonWriteIndex`]).
+const MENTION_SCANS: usize = 8;
+
+/// Every Python file's words: those spelled after `.`, `'` or `"`, and those
+/// naming a module.
+#[derive(Debug, Default)]
+struct SpelledWords {
     spelled: HashMap<String, Vec<usize>>,
     /// The files that write through `__dict__`, whose statements may spell
     /// a name anywhere: every word they hold.
     dict: Vec<(usize, Vec<String>)>,
     /// Per module name (a file's stem, a package's folder), the files whose
     /// code holds it as a word: a file can import a module only by spelling
-    /// its name ([`Self::importer_candidates`]).
+    /// its name ([`PythonWriteIndex::importer_candidates`]).
     mentions: HashMap<String, Vec<usize>>,
 }
 
 impl PythonWriteIndex {
-    /// Index every Python file of the project once.
+    /// The project's Python files, in path order; their text is read when
+    /// a question needs it.
     pub fn build<C: ResolutionContext + ?Sized>(context: &C) -> Self {
-        static SPELLED: OnceLock<Regex> = OnceLock::new();
-        static WORD: OnceLock<Regex> = OnceLock::new();
-        let spelled_pattern =
-            SPELLED.get_or_init(|| Regex::new(r#"[.'"]([0-9A-Za-z_]+)"#).expect("spelled word"));
-        let word_pattern = WORD.get_or_init(|| Regex::new(r"[0-9A-Za-z_]+").expect("word"));
         let mut files: Vec<String> = context
             .get_all_files_shared()
             .iter()
@@ -141,55 +155,131 @@ impl PythonWriteIndex {
             .cloned()
             .collect();
         files.sort();
-        let mut spelled: HashMap<String, Vec<usize>> = HashMap::new();
-        let mut dict = Vec::new();
-        let stems: HashSet<&str> = files.iter().filter_map(|file| module_name(file)).collect();
-        let mut mentions: HashMap<String, Vec<usize>> = HashMap::new();
-        for (at, file) in files.iter().enumerate() {
-            let source = context
-                .read_file_shared(file)
-                .unwrap_or_else(|| Arc::from(""));
-            let mentioned: BTreeSet<&str> = word_pattern
-                .find_iter(&source)
-                .map(|word| word.as_str())
-                .filter(|word| stems.contains(word))
-                .collect();
-            for stem in mentioned {
-                mentions.entry(stem.to_string()).or_default().push(at);
-            }
-            let names: BTreeSet<&str> = spelled_pattern
-                .captures_iter(&source)
-                .filter_map(|captures| captures.get(1))
-                .map(|word| word.as_str())
-                .collect();
-            if names.contains("__dict__") {
-                let words: BTreeSet<&str> = word_pattern
-                    .find_iter(&source)
-                    .map(|word| word.as_str())
-                    .collect();
-                dict.push((at, words.into_iter().map(str::to_string).collect()));
-            }
-            for name in names {
-                spelled.entry(name.to_string()).or_default().push(at);
-            }
-        }
-        drop(stems);
         Self {
             files,
-            spelled,
-            dict,
-            mentions,
+            ..Self::default()
         }
+    }
+
+    /// Every file's words, indexed once, in one pass over each file's
+    /// bytes: its words (runs of `[0-9A-Za-z_]`), those right after `.`,
+    /// `'` or `"` spelled, and those naming a module mentioned. A word is
+    /// looked up among the module names only when its length and first
+    /// byte are a module name's.
+    fn words(&self, context: &dyn ResolutionContext) -> &SpelledWords {
+        self.words.get_or_init(|| {
+            let files = &self.files;
+            let mut spelled: HashMap<String, Vec<usize>> = HashMap::new();
+            let mut dict = Vec::new();
+            let mut stems: Vec<&str> = files.iter().filter_map(|file| module_name(file)).collect();
+            stems.sort_unstable();
+            stems.dedup();
+            let mut stem_lengths = [false; 256];
+            let mut stem_starts = [false; 256];
+            for stem in &stems {
+                stem_lengths[stem.len().min(255)] = true;
+                stem_starts[usize::from(stem.as_bytes()[0])] = true;
+            }
+            let mut mentions: HashMap<String, Vec<usize>> = HashMap::new();
+            for (at, file) in files.iter().enumerate() {
+                let source = context
+                    .read_file_shared(file)
+                    .unwrap_or_else(|| Arc::from(""));
+                let mut names: Vec<&str> = Vec::new();
+                let mut mentioned: Vec<&str> = Vec::new();
+                let bytes = source.as_bytes();
+                let mut index = 0;
+                while index < bytes.len() {
+                    if !is_word_byte(bytes[index]) {
+                        index += 1;
+                        continue;
+                    }
+                    let start = index;
+                    while index < bytes.len() && is_word_byte(bytes[index]) {
+                        index += 1;
+                    }
+                    // Word bytes are ASCII, so the run is a `str` of its own.
+                    let word = &source[start..index];
+                    if start > 0 && matches!(bytes[start - 1], b'.' | b'\'' | b'"') {
+                        names.push(word);
+                    }
+                    if stem_lengths[word.len().min(255)]
+                        && stem_starts[usize::from(bytes[start])]
+                        && stems.binary_search(&word).is_ok()
+                    {
+                        mentioned.push(word);
+                    }
+                }
+                names.sort_unstable();
+                names.dedup();
+                mentioned.sort_unstable();
+                mentioned.dedup();
+                for stem in mentioned {
+                    mentions.entry(stem.to_string()).or_default().push(at);
+                }
+                if names.binary_search(&"__dict__").is_ok() {
+                    let words: BTreeSet<&str> = source
+                        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .filter(|word| !word.is_empty())
+                        .collect();
+                    dict.push((at, words.into_iter().map(str::to_string).collect()));
+                }
+                for name in names {
+                    spelled.entry(name.to_string()).or_default().push(at);
+                }
+            }
+            drop(stems);
+            SpelledWords {
+                spelled,
+                dict,
+                mentions,
+            }
+        })
+    }
+
+    /// The files whose code holds the module name `stem` as a word, in path
+    /// order: found by a search of each file's text while at most
+    /// [`MENTION_SCANS`] names have been, else `None`.
+    fn mentioning(&self, stem: &str, context: &dyn ResolutionContext) -> Option<Arc<Vec<usize>>> {
+        {
+            let memo = self
+                .mentioning
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(found) = memo.get(stem) {
+                return Some(Arc::clone(found));
+            }
+            if memo.len() >= MENTION_SCANS {
+                return None;
+            }
+        }
+        let found: Arc<Vec<usize>> = Arc::new(
+            (0..self.files.len())
+                .filter(|&at| {
+                    context
+                        .read_file_shared(&self.files[at])
+                        .is_some_and(|text| holds_word(&text, stem))
+                })
+                .collect(),
+        );
+        self.mentioning
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(stem.to_string())
+            .or_insert_with(|| Arc::clone(&found));
+        Some(found)
     }
 
     /// The files that can write a module global named `name` of the module
     /// `module_file` from production code, in path order: the
     /// [`Self::candidates`] that also spell the module's name, since a
     /// production write goes through an import of the module, and an import
-    /// spells the module's name. The smaller of the two lists is walked and
-    /// the other searched, so a global costs no more than the files that
-    /// spell both. A name or module name of other characters falls back to
-    /// every candidate.
+    /// spells the module's name. While few modules are asked about, the
+    /// files spelling the module's name are found first and only they are
+    /// read for `name`; otherwise the smaller of the two indexed lists is
+    /// walked and the other searched, so a global costs no more than the
+    /// files that spell both. A name or module name of other characters
+    /// falls back to every candidate.
     fn importer_candidates(
         &self,
         name: &str,
@@ -199,8 +289,34 @@ impl PythonWriteIndex {
         let Some(stem) = module_name(module_file).filter(|_| is_ascii_word(name)) else {
             return self.candidates(name, context);
         };
-        let spelled: &[usize] = self.spelled.get(name).map_or(&[], Vec::as_slice);
-        let mentions: &[usize] = self.mentions.get(stem).map_or(&[], Vec::as_slice);
+        // The module is one of the files, so its name is one the index
+        // records mentions of.
+        if self.words.get().is_none()
+            && self
+                .files
+                .binary_search_by(|file| file.as_str().cmp(module_file))
+                .is_ok()
+            && let Some(mentioning) = self.mentioning(stem, context)
+        {
+            // A file the index lists: it spells `name` after `.`, `'` or
+            // `"`, or writes through `__dict__` and holds `name` in a word.
+            return mentioning
+                .iter()
+                .filter(|&&at| {
+                    context
+                        .read_file_shared(&self.files[at])
+                        .is_some_and(|text| {
+                            spells_after_quote_or_dot(&text, name)
+                                || (spells_after_quote_or_dot(&text, "__dict__")
+                                    && text.contains(name))
+                        })
+                })
+                .map(|&at| self.files[at].clone())
+                .collect();
+        }
+        let words = self.words(context);
+        let spelled: &[usize] = words.spelled.get(name).map_or(&[], Vec::as_slice);
+        let mentions: &[usize] = words.mentions.get(stem).map_or(&[], Vec::as_slice);
         let (walk, search) = if spelled.len() <= mentions.len() {
             (spelled, mentions)
         } else {
@@ -211,7 +327,7 @@ impl PythonWriteIndex {
             .copied()
             .filter(|at| search.binary_search(at).is_ok())
             .collect();
-        for (at, words) in &self.dict {
+        for (at, words) in &words.dict {
             if words.iter().any(|word| word.contains(name))
                 && words
                     .binary_search_by(|word| word.as_str().cmp(stem))
@@ -238,7 +354,8 @@ impl PythonWriteIndex {
                 .cloned()
                 .collect();
         }
-        let mut hits: BTreeSet<usize> = self
+        let words = self.words(context);
+        let mut hits: BTreeSet<usize> = words
             .spelled
             .get(name)
             .into_iter()
@@ -247,13 +364,39 @@ impl PythonWriteIndex {
             .collect();
         // A word-only name is in the text exactly when it is in one of its
         // words.
-        for (at, words) in &self.dict {
+        for (at, words) in &words.dict {
             if words.iter().any(|word| word.contains(name)) {
                 hits.insert(*at);
             }
         }
         hits.into_iter().map(|at| self.files[at].clone()).collect()
     }
+}
+
+/// Whether `text` holds the ASCII word `word` as a whole word: no word byte
+/// (`[0-9A-Za-z_]`) on either side.
+fn holds_word(text: &str, word: &str) -> bool {
+    let bytes = text.as_bytes();
+    text.match_indices(word).any(|(at, _)| {
+        at.checked_sub(1)
+            .is_none_or(|before| !is_word_byte(bytes[before]))
+            && bytes
+                .get(at + word.len())
+                .is_none_or(|&after| !is_word_byte(after))
+    })
+}
+
+/// Whether `text` spells the ASCII word `word` right after `.`, `'` or `"`,
+/// as a whole word.
+fn spells_after_quote_or_dot(text: &str, word: &str) -> bool {
+    let bytes = text.as_bytes();
+    text.match_indices(word).any(|(at, _)| {
+        at.checked_sub(1)
+            .is_some_and(|before| matches!(bytes[before], b'.' | b'\'' | b'"'))
+            && bytes
+                .get(at + word.len())
+                .is_none_or(|&after| !is_word_byte(after))
+    })
 }
 
 /// The name a Python module file is imported by: its stem, or for a
@@ -528,26 +671,104 @@ fn has_word(text: &str, name: &str) -> bool {
     })
 }
 
-/// The patterns that read how a statement binds one name.
+/// The patterns that read how a statement binds one name. Each is compiled
+/// the first time a text it can match is asked about (compiling one costs
+/// far more than most scans that ask), and a text that lacks what the
+/// pattern needs (`:` for an annotation, `:=` or `as` and a blank for a
+/// walrus or an `as`) is answered without it.
 struct NamePatterns<'n> {
     name: &'n str,
-    annotated_target: Regex,
-    annotated_line: Regex,
-    walrus_or_as: Regex,
+    escaped: String,
+    annotated_target: OnceLock<Option<Regex>>,
+    annotated_line: OnceLock<Option<Regex>>,
+    walrus_or_as: OnceLock<Option<Regex>>,
 }
 
 impl<'n> NamePatterns<'n> {
-    fn new(name: &'n str) -> Option<Self> {
-        let n = regex::escape(name);
-        Some(Self {
+    fn new(name: &'n str) -> Self {
+        Self {
             name,
-            annotated_target: Regex::new(&format!(r#"^{n}\s*:\s*["']?([0-9A-Za-z_.]+)["']?$"#))
-                .ok()?,
-            annotated_line: Regex::new(&format!(r#"^\s*{n}\s*:\s*["']?([0-9A-Za-z_.]+)["']?\s*$"#))
-                .ok()?,
-            walrus_or_as: Regex::new(&format!(r"(?-u:\b){n}[ \t]*:=|(?-u:\b)as[ \t]+{n}(?-u:\b)"))
-                .ok()?,
-        })
+            escaped: regex::escape(name),
+            annotated_target: OnceLock::new(),
+            annotated_line: OnceLock::new(),
+            walrus_or_as: OnceLock::new(),
+        }
+    }
+
+    /// `name: Type` as a whole assignment target, its type.
+    fn annotated_target<'t>(&self, target: &'t str) -> Option<regex::Captures<'t>> {
+        if !target.starts_with(self.name) || !target.contains(':') {
+            return None;
+        }
+        self.annotated_target
+            .get_or_init(|| {
+                let n = &self.escaped;
+                Regex::new(&format!(r#"^{n}\s*:\s*["']?([0-9A-Za-z_.]+)["']?$"#)).ok()
+            })
+            .as_ref()?
+            .captures(target)
+    }
+
+    /// `name: Type` as a whole line, its type.
+    fn annotated_line<'t>(&self, line: &'t str) -> Option<regex::Captures<'t>> {
+        if !line.contains(self.name) || !line.contains(':') {
+            return None;
+        }
+        self.annotated_line
+            .get_or_init(|| {
+                let n = &self.escaped;
+                Regex::new(&format!(r#"^\s*{n}\s*:\s*["']?([0-9A-Za-z_.]+)["']?\s*$"#)).ok()
+            })
+            .as_ref()?
+            .captures(line)
+    }
+
+    /// `name :=` or `as name` in `line`.
+    fn walrus_or_as(&self, line: &str) -> bool {
+        if !line.contains(self.name)
+            || !(line.contains(":=") || line.contains("as ") || line.contains("as\t"))
+        {
+            return false;
+        }
+        self.walrus_or_as
+            .get_or_init(|| {
+                let n = &self.escaped;
+                Regex::new(&format!(r"(?-u:\b){n}[ \t]*:=|(?-u:\b)as[ \t]+{n}(?-u:\b)")).ok()
+            })
+            .as_ref()
+            .is_some_and(|pattern| pattern.is_match(line))
+    }
+}
+
+/// A parameter of one name in a function's header (`(self, name: T = 1)`,
+/// `*name`, `**name`), compiled the first time a header spelling the name
+/// is asked about.
+struct ParameterPattern<'n> {
+    name: &'n str,
+    compiled: OnceLock<Option<Regex>>,
+}
+
+impl<'n> ParameterPattern<'n> {
+    fn new(name: &'n str) -> Self {
+        Self {
+            name,
+            compiled: OnceLock::new(),
+        }
+    }
+
+    fn matches(&self, header: &str) -> bool {
+        header.contains(self.name)
+            && self
+                .compiled
+                .get_or_init(|| {
+                    Regex::new(&format!(
+                        r"[(,]\s*\*{{0,2}}{}\s*[:=,)]",
+                        regex::escape(self.name)
+                    ))
+                    .ok()
+                })
+                .as_ref()
+                .is_some_and(|pattern| pattern.is_match(header))
     }
 }
 
@@ -646,7 +867,7 @@ fn line_bindings(
             } else {
                 ""
             };
-            let annotated = patterns.annotated_target.captures(target);
+            let annotated = patterns.annotated_target(target);
             if target == name || annotated.is_some() {
                 out.push(Binding::Assign {
                     annotation: annotated
@@ -658,8 +879,7 @@ fn line_bindings(
                 out.push(Binding::Other);
             }
         } else if let Some(annotation) = patterns
-            .annotated_line
-            .captures(&line)
+            .annotated_line(&line)
             .and_then(|found| found.get(1))
         {
             out.push(Binding::Assign {
@@ -673,7 +893,7 @@ fn line_bindings(
             out.push(Binding::Other);
         }
     }
-    if patterns.walrus_or_as.is_match(&line) {
+    if patterns.walrus_or_as(&line) {
         out.push(Binding::Other);
     }
     for pattern in [for_target(), lambda_parameters()] {
@@ -734,6 +954,15 @@ pub(crate) fn module_statement_binds_its_own(
     let Some(facts) = context.source_facts(&reference.file_path) else {
         return false;
     };
+    // A reference in a function (its from node, a node of its own file) is
+    // answered before the file's text is read.
+    if facts
+        .python_call_globals(|| CallGlobals::build(&reference.file_path, &facts, context))
+        .functions
+        .contains(&reference.from_node_id)
+    {
+        return false;
+    }
     let lines = Lines::of(&facts);
     let scan = file_scan(&facts);
     let Some(mut start) = usize::try_from(reference.line - 1)
@@ -749,18 +978,14 @@ pub(crate) fn module_statement_binds_its_own(
     if !statement.contains("for") && !statement.contains("lambda") && !statement.contains(":=") {
         return false;
     }
-    let binds = [for_target(), lambda_parameters()]
+    [for_target(), lambda_parameters()]
         .into_iter()
         .any(|pattern| {
             pattern
                 .captures_iter(&statement)
                 .any(|found| has_word(&found[1], name))
         })
-        || assigns_by_expression(&statement, name);
-    binds
-        && !context
-            .get_node_by_id_shared(&reference.from_node_id)
-            .is_some_and(|from| matches!(from.kind, NodeKind::Function | NodeKind::Method))
+        || assigns_by_expression(&statement, name)
 }
 
 /// Whether `name`, read at the reference, is bound by the calling function
@@ -778,15 +1003,8 @@ pub(crate) fn binds_locally(
     let Some(facts) = context.source_facts(&reference.file_path) else {
         return false;
     };
-    let (Some(patterns), Ok(param)) = (
-        NamePatterns::new(name),
-        Regex::new(&format!(
-            r"[(,]\s*\*{{0,2}}{}\s*[:=,)]",
-            regex::escape(name)
-        )),
-    ) else {
-        return false;
-    };
+    let patterns = NamePatterns::new(name);
+    let param = ParameterPattern::new(name);
     let def = DEF.get_or_init(|| Regex::new(r"^\s*(?:async\s+)?def(?-u:\b)").expect("def"));
     let lines = Lines::of(&facts);
     let scan = file_scan(&facts);
@@ -832,7 +1050,7 @@ pub(crate) fn binds_locally(
                 index += 1;
             }
         }
-        if param.is_match(&header) {
+        if param.matches(&header) {
             return true;
         }
         if bindings.iter().any(|binding| {
@@ -856,9 +1074,7 @@ fn import_keys(name: &str, file: &str, context: &dyn ResolutionContext) -> BTree
         .python_name_scan(name)
         .import_keys
         .get_or_init(|| {
-            let Some(patterns) = NamePatterns::new(name) else {
-                return BTreeSet::new();
-            };
+            let patterns = NamePatterns::new(name);
             let import_word = IMPORT_WORD
                 .get_or_init(|| Regex::new(r"(?-u:\b)import(?-u:\b)").expect("import word"));
             let lines = Lines::of(&facts);
@@ -890,9 +1106,7 @@ fn global_bindings(name: &str, file: &str, context: &dyn ResolutionContext) -> V
         .python_name_scan(name)
         .global_bindings
         .get_or_init(|| {
-            let Some(patterns) = NamePatterns::new(name) else {
-                return Vec::new();
-            };
+            let patterns = NamePatterns::new(name);
             let global_line =
                 GLOBAL_LINE.get_or_init(|| Regex::new(r"^\s*global(?-u:\b)").expect("global line"));
             let lines = Lines::of(&facts);
@@ -1301,14 +1515,36 @@ fn own_writes(global: &Node, context: &dyn ResolutionContext) -> Option<Vec<Glob
 /// `globals()` / `vars()` / `sys.modules[__name__]` used as anything but a
 /// literal-key read or `.get`, or a literal-key write of this name.
 fn dynamic_global_write(name: &str, file: &str, context: &dyn ResolutionContext) -> bool {
-    static MODULE_SCOPE: OnceLock<Regex> = OnceLock::new();
-    static FUNCTION_SCOPE: OnceLock<Regex> = OnceLock::new();
-    static SAFE: OnceLock<Regex> = OnceLock::new();
     let Some(facts) = context.source_facts(file) else {
         return false;
     };
-    let lines = Lines::of(&facts);
-    let scan = file_scan(&facts);
+    let writes = facts.python_namespace_writes(|| namespace_writes(file, &facts, context));
+    writes.any || writes.keys.contains(name)
+}
+
+/// What `file`'s statements outside a `__main__` block write through its
+/// module's namespace dict, read once per pass for every global of the
+/// file ([`dynamic_global_write`]): `any`, a use other than a quoted key's
+/// read or write (`globals().update(…)`, `vars()` at module scope,
+/// `sys.modules[__name__]`); `keys`, the names a statement assigns as
+/// `globals()['name'] = …`.
+#[derive(Debug, Default)]
+pub(crate) struct NamespaceWrites {
+    any: bool,
+    keys: HashSet<String>,
+}
+
+fn namespace_writes(
+    file: &str,
+    facts: &SourceFacts,
+    context: &dyn ResolutionContext,
+) -> NamespaceWrites {
+    static MODULE_SCOPE: OnceLock<Regex> = OnceLock::new();
+    static FUNCTION_SCOPE: OnceLock<Regex> = OnceLock::new();
+    static SAFE: OnceLock<Regex> = OnceLock::new();
+    let mut out = NamespaceWrites::default();
+    let lines = Lines::of(facts);
+    let scan = file_scan(facts);
     // `vars()` is the module dict only at module scope; inside a function it
     // is the locals.
     let module_lines: HashSet<usize> = own_lines(None, file, lines.len(), context)
@@ -1335,6 +1571,13 @@ fn dynamic_global_write(name: &str, file: &str, context: &dyn ResolutionContext)
             continue;
         }
         let statement = statement_at(&lines, &scan, index);
+        // Each pattern below spells one of these, strings blanked or not.
+        if !statement.contains("globals")
+            && !statement.contains("vars")
+            && !statement.contains("sys.modules")
+        {
+            continue;
+        }
         let code = blank_strings(&statement);
         let namespace = if module_lines.contains(&index) {
             module_scope
@@ -1356,16 +1599,17 @@ fn dynamic_global_write(name: &str, file: &str, context: &dyn ResolutionContext)
                 .or_else(|| found.get(2))
                 .map(|key| key.as_str());
             let written = key.is_some() && targets.iter().any(|target| target.contains(whole));
-            if written && key == Some(name) {
-                return true;
+            if written && let Some(key) = key {
+                out.keys.insert(key.to_string());
             }
             safe_uses += 1;
         }
         if uses > safe_uses {
-            return true;
+            out.any = true;
+            return out;
         }
     }
-    false
+    out
 }
 
 /// Writes to module global `global` from OTHER files. A production write
@@ -1820,6 +2064,8 @@ pub(crate) struct CallGlobals {
     /// the first binding of a global in a `__main__` block: no call of the
     /// file is typed through one.
     closed: bool,
+    /// The ids of the file's functions and methods.
+    functions: HashSet<String>,
 }
 
 impl CallGlobals {
@@ -1884,19 +2130,31 @@ impl CallGlobals {
                 .or_insert_with(|| Arc::clone(node));
         }
         // The globals [`may_be_constructed`] lets through for their first
-        // binding's place, not its value.
-        let script = &file_scan(facts).script;
-        let in_main_block = table
+        // binding's place, not its value: read from the file's text only
+        // when they could reach the bound.
+        let others: Vec<&Arc<Node>> = table
             .globals
             .values()
-            .filter(|node| {
-                !constructor_like(node)
-                    && usize::try_from(node.start_line - 1)
+            .filter(|node| !constructor_like(node))
+            .collect();
+        table.closed = constructed + others.len() > CALL_GLOBALS_PER_FILE && {
+            let script = &file_scan(facts).script;
+            let in_main_block = others
+                .iter()
+                .filter(|node| {
+                    usize::try_from(node.start_line - 1)
                         .ok()
                         .is_some_and(|line| script.get(line).copied().unwrap_or(false))
-            })
-            .count();
-        table.closed = constructed + in_main_block > CALL_GLOBALS_PER_FILE;
+                })
+                .count();
+            constructed + in_main_block > CALL_GLOBALS_PER_FILE
+        };
+        table.functions = table
+            .nodes
+            .iter()
+            .filter(|node| matches!(node.kind, NodeKind::Function | NodeKind::Method))
+            .map(|node| node.id.clone())
+            .collect();
         table
     }
 
@@ -2269,9 +2527,7 @@ impl CallScopes {
                 scopes.bindings[index].defines = true;
             }
         }
-        let Some(patterns) = NamePatterns::new(name) else {
-            return scopes;
-        };
+        let patterns = NamePatterns::new(name);
         let lines = Lines::of(facts);
         let scan = file_scan(facts);
         // Each line a function owns, bound as `binds_locally` reads it: a
@@ -2311,12 +2567,7 @@ impl CallScopes {
         }
         // A parameter of the name, in the signature or the `def` line and
         // its continuation lines (`binds_locally`'s header).
-        let Ok(param) = Regex::new(&format!(
-            r"[(,]\s*\*{{0,2}}{}\s*[:=,)]",
-            regex::escape(name)
-        )) else {
-            return scopes;
-        };
+        let param = ParameterPattern::new(name);
         let def = DEF.get_or_init(|| Regex::new(r"^\s*(?:async\s+)?def(?-u:\b)").expect("def"));
         for (at, node) in table.nodes.iter().enumerate() {
             if !table.spans[at].function {
@@ -2339,7 +2590,7 @@ impl CallScopes {
                     line += 1;
                 }
             }
-            if header.contains(name) && param.is_match(&header) {
+            if param.matches(&header) {
                 scopes.bindings[at].local = true;
             }
         }
