@@ -698,13 +698,15 @@ fn lambda_parameters() -> &'static Regex {
     LAMBDA.get_or_init(|| Regex::new(r"(?-u:\b)lambda(?-u:\b)([^:]*):").expect("lambda"))
 }
 
-/// Whether the statement holding `reference`, outside every function,
-/// binds `name` itself as a loop's or comprehension's target or a lambda's
-/// parameter (`RESULTS = [svc.run() for svc in items]`, `handler = lambda
-/// svc: svc.run()`): the name read there need not be the one the module
-/// binds above the statement, which the scan for a receiver's declaration
-/// reads. Upstream #693 walks such a value under its variable. Read from
-/// the statement's own lines; a reference in a function goes on as before.
+/// Whether the statement holding `reference`, outside every function (at
+/// module level or in a class body), binds `name` itself as a loop's or
+/// comprehension's target or a lambda's parameter (`RESULTS = [svc.run()
+/// for svc in items]`, `handler = lambda svc: svc.run()`): the name read
+/// there need not be the one the module binds above the statement, which
+/// the scan for a receiver's declaration and a call through a module
+/// instance ([`global_receiver_call`]) read. Upstream #693 walks such a
+/// value under its variable. Read from the statement's own lines; a
+/// reference in a function goes on as before.
 pub(crate) fn module_statement_binds_its_own(
     name: &str,
     reference: &RefView,
@@ -1737,6 +1739,13 @@ pub(crate) fn global_receiver_call(
     }
     let global = Arc::clone(table.globals.get(receiver)?);
     if !may_be_constructed(&global, &facts) {
+        return None;
+    }
+    // A class body's statement that binds the name itself, as a
+    // comprehension's target or a lambda's parameter (`R = [svc.run() for
+    // svc in items]`), reads a name of its own: the scopes below see
+    // functions only.
+    if module_statement_binds_its_own(receiver, reference, context) {
         return None;
     }
     let memo = facts.python_global_memo(&global.id);
