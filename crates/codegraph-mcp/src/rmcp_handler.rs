@@ -2541,16 +2541,20 @@ mod handler_tests {
         );
     }
 
+    /// A name that matches nothing is not answered by the default project.
+    /// Read against this process's current folder, as upstream's
+    /// `path.resolve` reads it, it is answered only by an index above that
+    /// folder when there is one (a checkout indexed locally), else by none.
     #[test]
     fn resolve_project_arg_bogus_is_none() {
         let project = placeholder_indexed("resolve-bogus");
         let handler = CodeGraphHandler::new_with_cwd(Some(project.path.clone()), None);
-        assert_eq!(
-            handler
-                .resolve_project_arg(Some("no-such-project-xyz"))
-                .resolved(),
-            None
-        );
+        let resolved = handler.resolve_project_arg(Some("no-such-project-xyz"));
+        if let Some(root) = resolved.resolved() {
+            let here = std::env::current_dir().unwrap();
+            assert_ne!(root, project.path.as_path());
+            assert!(here.starts_with(root), "{root:?} is not above {here:?}");
+        }
     }
 
     #[test]

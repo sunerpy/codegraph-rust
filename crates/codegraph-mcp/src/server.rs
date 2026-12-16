@@ -1371,18 +1371,21 @@ mod tests {
 
     /// Case 4: a bogus name matching NOTHING and != default_project's basename
     /// resolves to None (→ the caller emits the actionable error, NOT a silent
-    /// default_project fallback).
+    /// default_project fallback). The path as given is read against this
+    /// process's current folder, as upstream's `path.resolve` reads it, so an
+    /// index above that folder (a checkout indexed locally) may answer it;
+    /// the default project never does.
     #[test]
     fn resolve_bogus_name_does_not_fall_back_to_default() {
         let project = indexed_project("honest-default");
         let cwd = std::env::temp_dir().join("cg-mcp-bogus-cwd-elsewhere");
         let server = McpServer::new_with_cwd(Some(project.path().to_path_buf()), Some(cwd));
-        assert_eq!(
-            server
-                .resolve_project_arg(Some("definitely-not-a-real-project-xyz"))
-                .resolved(),
-            None,
-        );
+        let resolved = server.resolve_project_arg(Some("definitely-not-a-real-project-xyz"));
+        if let Some(root) = resolved.resolved() {
+            let here = std::env::current_dir().unwrap();
+            assert_ne!(root, project.path());
+            assert!(here.starts_with(root), "{root:?} is not above {here:?}");
+        }
     }
 
     /// Case 5: no projectPath + an indexed default_project resolves to the

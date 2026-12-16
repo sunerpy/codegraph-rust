@@ -390,3 +390,152 @@ fn a_folder_below_the_launch_folder_starts_no_build() {
     let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
     assert_eq!(status["initialized"], json!(false), "{status}");
 }
+
+/// A relative `projectPath` is read against the folder the session started
+/// in, as upstream's `path.resolve` reads it, before it is folded: from a
+/// session in `proj/src` or `proj/src/deep`, `../../other` and the other
+/// spellings of the unindexed sibling get the not-indexed error from every
+/// tool, never an answer from `proj`'s index; `..` still names `proj`.
+#[test]
+fn a_relative_dot_dot_from_a_folder_inside_the_project_names_the_folder_it_folds_to() {
+    let scratch = Scratch::new("dot-dot-below");
+    let project = indexed_project(&scratch);
+    let other = scratch.dir("other");
+    fs::create_dir_all(other.join("src")).unwrap();
+    fs::write(
+        other.join("src/b.ts"),
+        "export function otherOnly() { return 2; }\n",
+    )
+    .unwrap();
+    let deep = project.join("src/deep");
+    fs::create_dir_all(&deep).unwrap();
+    let not_indexed = |what: &str, result: &serde_json::Value| {
+        let body = text(result);
+        assert!(is_error(result), "{what}: {result}");
+        assert!(body.contains("No indexed project found"), "{what}: {body}");
+        assert!(!body.contains("src/a.ts"), "{what}: {body}");
+        assert!(!body.contains("Files indexed"), "{what}: {body}");
+    };
+    for (n, (start, up)) in [(project.join("src"), "../.."), (deep, "../../..")]
+        .into_iter()
+        .enumerate()
+    {
+        let label = format!("from {}", start.display());
+        let mut session = Session::direct(&scratch, &start, &format!("dot-dot-below-{n}"));
+        for raw in [
+            format!("{up}/other"),
+            format!("{up}/other/src/b.ts"),
+            format!("{up}/other/src/missing/x.ts"),
+            format!("x/../{up}/other"),
+        ] {
+            let what = format!("{label} {raw}");
+            let search = session.call(
+                "codegraph_search",
+                json!({ "query": SYMBOL, "projectPath": raw }),
+            );
+            not_indexed(&format!("codegraph_search {what}"), &search);
+            let status = session.call("codegraph_status", json!({ "projectPath": raw }));
+            not_indexed(&format!("codegraph_status {what}"), &status);
+            let node = session.call(
+                "codegraph_node",
+                json!({ "symbol": SYMBOL, "projectPath": raw }),
+            );
+            not_indexed(&format!("codegraph_node {what}"), &node);
+        }
+        // Folded into the project, a relative path is inside it.
+        let inside = session.call(
+            "codegraph_search",
+            json!({ "query": SYMBOL, "projectPath": format!("{up}/proj/src") }),
+        );
+        assert!(!is_error(&inside), "{label}: {inside}");
+        assert!(text(&inside).contains("src/a.ts"), "{label}: {inside}");
+        session.finish();
+    }
+}
+
+/// A session with automatic initialization on, started in `launch`.
+#[cfg(unix)]
+fn auto_init_session(scratch: &Scratch, launch: &Path, label: &str) -> Session {
+    let mut command = super::walk_support::command(scratch);
+    command
+        .args(["serve", "--mcp"])
+        .current_dir(launch)
+        .env("CODEGRAPH_MCP_AUTO_INIT", "1")
+        .env("CODEGRAPH_MCP_AUTO_INIT_WAIT_MS", "30000");
+    Session::start(command, scratch, label)
+}
+
+/// A git repository `name` with `src/a.ts` defining `launchOnly`.
+#[cfg(unix)]
+fn launch_repo(scratch: &Scratch, name: &str) -> std::path::PathBuf {
+    let launch = scratch.path().join(name);
+    repo(
+        scratch,
+        &launch,
+        &[("src/a.ts", "export function launchOnly() { return 1; }\n")],
+    );
+    launch
+}
+
+/// Automatic initialization reads a `projectPath` as resolution does, `..`
+/// folded: `x/lnk/..` names `x` even when `x/lnk` leads to a folder of the
+/// launch folder, so it builds nothing.
+#[cfg(unix)]
+#[test]
+fn automatic_initialization_builds_nothing_for_a_path_folded_below_the_launch_folder() {
+    if !git_runs(
+        "automatic_initialization_builds_nothing_for_a_path_folded_below_the_launch_folder",
+    ) {
+        return;
+    }
+    let scratch = Scratch::new("auto-init-folded-below");
+    let launch = launch_repo(&scratch, "repo");
+    fs::create_dir_all(launch.join("x")).unwrap();
+    std::os::unix::fs::symlink(launch.join("src"), launch.join("x/lnk")).unwrap();
+    let mut session = auto_init_session(&scratch, &launch, "auto-init-folded-below");
+    let result = session.call(
+        "codegraph_search",
+        json!({ "query": "launchOnly", "projectPath": "x/lnk/.." }),
+    );
+    assert!(is_error(&result), "{result}");
+    assert!(
+        text(&result).contains("it runs only for the folder this session started in"),
+        "{result}"
+    );
+    session.finish();
+    assert!(
+        !launch.join(".codegraph").exists(),
+        "x/lnk/.. built an index of the launch folder"
+    );
+}
+
+/// Automatic initialization reads a `projectPath` as resolution does, `..`
+/// folded: `<launch>/olink/..` names the launch folder even when `olink`
+/// leads elsewhere, so it builds the launch folder's index and the call is
+/// answered by it.
+#[cfg(unix)]
+#[test]
+fn automatic_initialization_builds_the_launch_folder_a_path_folds_to() {
+    if !git_runs("automatic_initialization_builds_the_launch_folder_a_path_folds_to") {
+        return;
+    }
+    let scratch = Scratch::new("auto-init-folded-launch");
+    let launch = launch_repo(&scratch, "repo");
+    let elsewhere = scratch.dir("elsewhere");
+    fs::create_dir_all(elsewhere.join("deep")).unwrap();
+    std::os::unix::fs::symlink(elsewhere.join("deep"), launch.join("olink")).unwrap();
+    let mut session = auto_init_session(&scratch, &launch, "auto-init-folded-launch");
+    let raw = format!("{}/olink/..", path_arg(&launch));
+    let result = session.call(
+        "codegraph_search",
+        json!({ "query": "launchOnly", "projectPath": raw }),
+    );
+    assert!(!is_error(&result), "{raw}: {result}");
+    assert!(text(&result).contains("src/a.ts"), "{raw}: {result}");
+    session.finish();
+    assert!(
+        launch.join(".codegraph").exists(),
+        "{raw} built no index of the launch folder"
+    );
+    assert!(!elsewhere.join(".codegraph").exists());
+}

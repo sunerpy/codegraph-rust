@@ -2027,8 +2027,9 @@ mod tests {
     #[test]
     fn resolve_project_arg_indexed_candidate_wins_over_earlier_invalid() {
         let cwd = PathBuf::from("/tmp/cg-stub-cwd");
-        let bare = PathBuf::from("proj");
-        let joined = cwd.join(&bare);
+        // The path as given, read against this process's current folder.
+        let bare = std::env::current_dir().unwrap().join("proj");
+        let joined = cwd.join("proj");
         let probe = stub_probe(vec![
             (joined, RootStatus::Invalid("bad".to_string())),
             (bare.clone(), RootStatus::Indexed),
@@ -2047,8 +2048,9 @@ mod tests {
     #[test]
     fn resolve_project_arg_reports_first_invalid_in_candidate_order() {
         let cwd = PathBuf::from("/tmp/cg-stub-cwd2");
-        let bare = PathBuf::from("proj");
-        let joined = cwd.join(&bare);
+        // The path as given, read against this process's current folder.
+        let bare = std::env::current_dir().unwrap().join("proj");
+        let joined = cwd.join("proj");
         let probe = stub_probe(vec![
             (joined, RootStatus::Invalid("first-invalid".to_string())),
             (bare, RootStatus::Invalid("second-invalid".to_string())),
@@ -2949,6 +2951,100 @@ mod tests {
                 other => panic!("{raw} did not walk up to the project: {other:?}"),
             }
         }
+    }
+
+    /// A probe that reads a relative path against this process's current
+    /// folder, as the file system does, and finds an index only at `indexed`.
+    /// It records every path it is asked about, as given.
+    fn current_folder_probe<'a>(
+        indexed: &'a Path,
+        probed: &'a std::cell::RefCell<Vec<PathBuf>>,
+    ) -> impl Fn(&Path) -> RootStatus + 'a {
+        let here = std::env::current_dir().unwrap();
+        move |candidate: &Path| {
+            probed.borrow_mut().push(candidate.to_path_buf());
+            if root_guard::fold_dots(&here.join(candidate)) == indexed {
+                RootStatus::Indexed
+            } else {
+                RootStatus::Absent
+            }
+        }
+    }
+
+    /// The path as given is read against this process's current folder, as
+    /// upstream's `path.resolve` reads it, and made absolute before it is
+    /// folded: from a session in a folder inside a project, `../../other`
+    /// names the project's sibling, and the walk asks only absolute folders,
+    /// so `..` is never read as a folder above `../..`.
+    #[test]
+    fn a_relative_project_path_is_read_against_the_current_folder() {
+        let here = std::env::current_dir().unwrap();
+        let project = here.parent().unwrap().to_path_buf();
+        let probed = std::cell::RefCell::new(Vec::new());
+        let probe = current_folder_probe(&project, &probed);
+        for cwd in [Some(here.as_path()), None] {
+            for raw in [
+                "../../cg-r2-missing-other",
+                "../../cg-r2-missing-other/src/b.ts",
+                "../../cg-r2-missing-other/src/missing/x.ts",
+                "x/../../../cg-r2-missing-other",
+            ] {
+                probed.borrow_mut().clear();
+                let resolved =
+                    resolve_project_arg_with(Some(raw), cwd, None, None, &probe, never_refused);
+                assert!(
+                    matches!(resolved, ProjectArg::NotIndexed),
+                    "{raw} from {cwd:?}: {resolved:?}"
+                );
+                assert!(
+                    probed.borrow().iter().all(|path| path.is_absolute()),
+                    "{raw} from {cwd:?}: probed {:?}",
+                    probed.borrow()
+                );
+            }
+        }
+        // A name of an index in the current folder resolves to its absolute
+        // path.
+        let named = here.join("cg-r2-missing-sub");
+        let probed = std::cell::RefCell::new(Vec::new());
+        let probe = current_folder_probe(&named, &probed);
+        let resolved = resolve_project_arg_with(
+            Some("cg-r2-missing-sub"),
+            None,
+            None,
+            None,
+            &probe,
+            never_refused,
+        );
+        assert_eq!(resolved.resolved(), Some(named.as_path()), "{resolved:?}");
+    }
+
+    /// The walk goes up absolute folders only. Were a path spelled with `.`
+    /// or `..` to reach it, the walk stops there: `..` above `../..` is a
+    /// folder below it, read against the current folder.
+    #[test]
+    fn the_walk_stops_at_a_folder_spelled_with_dots() {
+        let probe = |candidate: &Path| {
+            if candidate == Path::new("..") || candidate == Path::new(".") {
+                RootStatus::Indexed
+            } else {
+                RootStatus::Absent
+            }
+        };
+        for start in ["../../other", "../other/src", "./x"] {
+            assert_eq!(
+                find_nearest_indexed_root_with(Path::new(start), &probe),
+                None,
+                "{start}"
+            );
+        }
+        let indexed = [PathBuf::from("/work/cg-dots/proj")];
+        let probed = std::cell::RefCell::new(Vec::new());
+        let probe = recording_probe(&indexed, &probed);
+        assert_eq!(
+            find_nearest_indexed_root_with(Path::new("/work/cg-dots/proj/src/x"), &probe),
+            Some(indexed[0].clone())
+        );
     }
 
     /// The folded candidate is the one checked: `<refused>/x/..` is the
