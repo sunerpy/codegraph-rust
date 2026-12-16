@@ -390,7 +390,10 @@ impl ClassHeadRefresh {
         let seeds: BTreeSet<TypeKey> = moved.keys().cloned().collect();
         self.seeded.extend(seeds.iter().cloned());
         let unchanged = |path: &str| !reindexed.contains(path) && !removed.contains(path);
-        Ok(Some(spread(store, changes, &seeds, &moved, &unchanged)?))
+        let stored = rows_outside(store, changes)?;
+        Ok(Some(spread(
+            store, &stored, changes, &seeds, &moved, &unchanged,
+        )?))
     }
 
     /// Whether every file of `dependents` had its supertype edges compared,
@@ -771,22 +774,29 @@ pub(crate) fn class_head_refresh(
     // Service`, `_svc = Service()`).
     instance_classes.extend(python_imports.iter().cloned());
     let roots: BTreeSet<String> = declared.union(python_imports).cloned().collect();
-    let mut aliases: Option<PythonImportAliases> = None;
-    if !roots.is_empty() {
-        let read = store.python_import_alias_map()?;
-        instance_classes.extend(python_subclasses(store, changes, &roots, &read)?);
-        aliases = Some(read);
-    }
     let mut seeds = seeds(changes);
     let moved = moved_supertypes(store, changes, &seeds, resolver)?;
     seeds.extend(moved.keys().cloned());
     refresh.seeded.clone_from(&seeds);
+    // The stored rows of the files the sync did not change, read once for
+    // both walks below.
+    let stored = if roots.is_empty() && seeds.is_empty() {
+        Vec::new()
+    } else {
+        rows_outside(store, changes)?
+    };
+    let mut aliases: Option<PythonImportAliases> = None;
+    if !roots.is_empty() {
+        let read = store.python_import_alias_map()?;
+        instance_classes.extend(python_subclasses(&stored, changes, &roots, &read));
+        aliases = Some(read);
+    }
     if !seeds.is_empty() {
         let ClassHeadSpread {
             names,
             sites,
             python_receivers,
-        } = spread(store, changes, &seeds, &moved, &unchanged)?;
+        } = spread(store, &stored, changes, &seeds, &moved, &unchanged)?;
         refresh.names = names;
         refresh.sites = sites;
         instance_classes.extend(python_receivers);
@@ -816,16 +826,15 @@ pub(crate) fn class_head_refresh(
 /// statement may move (`roots` holds the names such statements bind or
 /// re-export). By name, a superset.
 fn python_subclasses(
-    store: &Store,
+    stored: &[(String, HeadsRow)],
     changes: &ClassHeadChanges,
     roots: &BTreeSet<String>,
     aliases: &PythonImportAliases,
-) -> Result<BTreeSet<String>> {
+) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     if roots.is_empty() {
-        return Ok(out);
+        return out;
     }
-    let stored = rows_outside(store, changes)?;
     for after in [false, true] {
         let mut below: HashMap<&str, Vec<&str>> = HashMap::new();
         let rows = stored
@@ -869,7 +878,7 @@ fn python_subclasses(
             }
         }
     }
-    Ok(out)
+    out
 }
 
 /// The stored rows of the files a sync did not change, by path.
@@ -933,27 +942,14 @@ pub(crate) fn python_global_call_sites(
             site: None,
         }]);
     }
-    let mut out = Vec::new();
-    for reference in store.stored_refs_of_file(file)? {
-        if reference.language != Language::Python || reference.reference_kind != EdgeKind::Calls {
-            continue;
-        }
-        let through = reference
-            .reference_name
-            .split_once('.')
-            .is_some_and(|(receiver, _)| globals.contains(receiver));
-        if through {
-            out.push(FileReferenceSite {
-                file_path: file.to_string(),
-                site: Some(ReferenceSite {
-                    from_node_id: reference.from_node_id,
-                    line: reference.line,
-                    col: reference.col,
-                }),
-            });
-        }
-    }
-    Ok(out)
+    Ok(store
+        .python_call_sites_through(file, globals)?
+        .into_iter()
+        .map(|site| FileReferenceSite {
+            file_path: file.to_string(),
+            site: Some(site),
+        })
+        .collect())
 }
 
 /// What the `seeds` call for (`moved`: the types a moved type's edges led
@@ -963,13 +959,13 @@ pub(crate) fn python_global_call_sites(
 /// `unchanged` holds.
 fn spread(
     store: &Store,
+    stored: &[(String, HeadsRow)],
     changes: &ClassHeadChanges,
     seeds: &BTreeSet<TypeKey>,
     moved: &BTreeMap<TypeKey, BTreeSet<TypeKey>>,
     unchanged: &dyn Fn(&str) -> bool,
 ) -> Result<ClassHeadSpread> {
     let mut refresh = ClassHeadSpread::default();
-    let stored = rows_outside(store, changes)?;
     let before_rows = || {
         stored.iter().map(|(_, row)| row).chain(
             changes
