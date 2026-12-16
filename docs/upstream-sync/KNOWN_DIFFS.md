@@ -830,7 +830,8 @@ to match.
   member at each class it walks. The port reads each base as the file of the
   class naming it binds the name (an import of it, else the one class of the
   name the file declares; a dotted base whose root an import binds, as that
-  import reaches it, nothing when it leaves the project) and an attribute of the member at each class it
+  import reaches it, nothing when it leaves the project; `import a.b` binds
+  `a`) and an attribute of the member at each class it
   walks, as colby does; it also takes the one project class of a name nothing
   in that file binds, leaves the call untyped where several modules declare
   such a name or two bases give different methods (colby follows its walk's

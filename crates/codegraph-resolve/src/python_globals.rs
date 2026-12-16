@@ -1397,22 +1397,7 @@ fn file_module_aliases(file: &str, context: &dyn ResolutionContext) -> ModuleAli
         if files.is_empty() {
             continue;
         }
-        // The mapping cannot tell `import a.b` from `import a.b as b`; the
-        // source line can, for exactly this module, outside strings.
-        let plain_dotted = mapping.is_namespace
-            && mapping.source.contains('.')
-            && mapping.source.rsplit('.').next() == Some(mapping.local_name.as_str())
-            && !facts.as_ref().is_some_and(|facts| {
-                let lines = Lines::of(facts);
-                (0..lines.len()).any(|index| {
-                    imports_explicitly_as(
-                        &blank_strings(lines.get(index)),
-                        &mapping.source,
-                        &mapping.local_name,
-                    )
-                })
-            });
-        let spelling = if plain_dotted {
+        let spelling = if is_plain_dotted_import(&mapping, facts.as_deref()) {
             mapping.source.clone()
         } else {
             mapping.local_name.clone()
@@ -1427,6 +1412,26 @@ fn file_module_aliases(file: &str, context: &dyn ResolutionContext) -> ModuleAli
         }
     }
     out
+}
+
+/// Whether `mapping` is `import a.b` without `as`, which binds `a` (and
+/// spells the module `a.b`). The mapping cannot tell it from `import a.b as
+/// b`; the source lines of its file (`facts`) can, for exactly this module,
+/// outside strings.
+fn is_plain_dotted_import(mapping: &ImportMapping, facts: Option<&SourceFacts>) -> bool {
+    mapping.is_namespace
+        && mapping.source.contains('.')
+        && mapping.source.rsplit('.').next() == Some(mapping.local_name.as_str())
+        && !facts.is_some_and(|facts| {
+            let lines = Lines::of(facts);
+            (0..lines.len()).any(|index| {
+                imports_explicitly_as(
+                    &blank_strings(lines.get(index)),
+                    &mapping.source,
+                    &mapping.local_name,
+                )
+            })
+        })
 }
 
 /// Whether `line` imports exactly `source` as `alias` (upstream
@@ -2395,8 +2400,9 @@ impl CallSupertypes {
 /// `None` when its file binds a name to no class while the project
 /// declares several of it. A dotted name whose root an import of the file
 /// binds (`models.Model` after `from django.db import models`, `base.Base`
-/// after `import base`) is the class that import reaches, else a supertype
-/// from outside: never a namesake found by its last name.
+/// after `import base`, `logging.Handler` after `import logging.handlers`,
+/// which binds `logging`) is the class that import reaches, else a
+/// supertype from outside: never a namesake found by its last name.
 fn scoped_supertypes(
     class: &Node,
     reference: &RefView,
@@ -2415,6 +2421,11 @@ fn scoped_supertypes(
                         && written
                             .strip_prefix(import.source.as_str())
                             .is_some_and(|rest| rest.starts_with('.')))
+                    || (import.source.split('.').next() == Some(root)
+                        && is_plain_dotted_import(
+                            import,
+                            context.source_facts(&class.file_path).as_deref(),
+                        ))
             })
         {
             if let Some(base) = python_ref_class(&written, &at_class, context) {
