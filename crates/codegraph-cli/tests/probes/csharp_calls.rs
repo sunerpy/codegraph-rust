@@ -379,3 +379,65 @@ fn pr3388_a_bare_call_whose_methods_disagree_types_nothing() {
     );
     checks.finish();
 }
+
+/// C# looks a member up from the type it starts at outward and takes the
+/// nearest type declaring it, wherever the declarations sit in the file:
+/// `base.Append()` in `Leaf` calls `Middle`'s override, not `Root`'s
+/// virtual it overrides, declared nearer the call, and an interface the
+/// class also lists (`IAppend`) is no `base`; `this.Append()` in a type
+/// that does not declare it calls its nearest base's, and `this.` in an
+/// inner type never names an outer type's method.
+#[test]
+fn g28_this_and_base_calls_take_the_nearest_declaring_type() {
+    let project = Project::new()
+        .file(
+            "src/Nodes.cs",
+            "namespace Tree\n{\n    public class Middle : Root\n    {\n        public override void Append() {}\n    }\n\n    public class Root\n    {\n        public virtual void Append() {}\n    }\n\n    public class Leaf : Middle\n    {\n        public override void Append() { base.Append(); }\n    }\n\n    public interface IAppend\n    {\n        void Append();\n    }\n\n    public class Doc : Middle, IAppend\n    {\n        public override void Append() { base.Append(); }\n    }\n\n    public class Walker : Middle\n    {\n        public void Go() { this.Append(); }\n\n        public void Help() {}\n\n        public class Step\n        {\n            public void Run() { this.Help(); }\n        }\n    }\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    let mut checks = Checks::new(graph);
+    checks.eq(
+        "base.Append() in Leaf",
+        targets(graph, "Tree::Leaf::Append", "calls"),
+        vec!["Tree::Middle::Append".to_string()],
+    );
+    checks.eq(
+        "base.Append() in Doc",
+        targets(graph, "Tree::Doc::Append", "calls"),
+        vec!["Tree::Middle::Append".to_string()],
+    );
+    checks.eq(
+        "this.Append() in Walker",
+        targets(graph, "Tree::Walker::Go", "calls"),
+        vec!["Tree::Middle::Append".to_string()],
+    );
+    checks.eq(
+        "this.Help() in the inner Step",
+        targets(graph, "Tree::Walker::Step::Run", "calls"),
+        Vec::new(),
+    );
+    checks.finish();
+}
+
+/// A member a type declares as a property or field hides the methods of
+/// that name its bases declare, so reading it (`v.Value`, `Item` hiding
+/// `Token`'s `Value(key)` method) is no method group of theirs.
+#[test]
+fn pr3391_a_property_hiding_a_base_method_is_no_method_group() {
+    let project = Project::new()
+        .file("App.csproj", CSPROJ)
+        .file(
+            "src/Consumer.cs",
+            "namespace App;\n\npublic class Token\n{\n    public string Value(object key) => \"\";\n    public void Run() { }\n}\n\npublic class Item : Token\n{\n    public new object Value { get; set; } = 1;\n    public object Runner { get; set; } = 1;\n}\n\npublic class Consumer\n{\n    public object Read(Item v) { var value = v.Value; return value; }\n    public object Group(Item v) { System.Action run = v.Run; return run; }\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    let mut checks = Checks::new(graph);
+    checks.eq(
+        "method references",
+        method_references(graph, "App::Consumer"),
+        vec!["Group -> App::Token::Run".to_string()],
+    );
+    checks.finish();
+}
