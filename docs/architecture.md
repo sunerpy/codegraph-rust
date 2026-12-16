@@ -1217,7 +1217,11 @@ listing a reached name as a base to either reader), since a nested type is
 reached from a type deriving from its owner, and a bare member from the types
 around it and their bases, through heads read by name; and a C# type
 that keeps its node while its owner turns from a type into a namespace of the
-same name, or back, has its name touched for the name lane; the
+same name, or back, has its name touched for the name lane; a C# method that
+came, went or changed the type it is declared to return sends the unchanged
+files holding C# references parked under its name as their tail (`this.Ping`,
+`_maybe.Send`, `worker.Run`, `Make().Send`) down the whole-file lane,
+however many there are; the
 `csharp_surface_version` marker is withdrawn and restored with the others; a
 C#, Java, Kotlin, Swift or Dart file whose member surface row moved (a class's head, type
 parameters or member-level lines changed, by a digest, or a class came or went)

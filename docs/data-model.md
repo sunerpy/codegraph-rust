@@ -429,15 +429,17 @@ rows. Neither is a canonical surface.
 
 C# surface rows record what C# resolution reads of a C# file by the readers it
 uses: `csharp_surface:<path>` holds the JSON `{"globals", "global_statics",
-"heads"}`: sorted, the namespaces its `global using`s import and the types its
-`global using static`s name, and each class, interface, struct and enum head's
-name, qualified name and the bases each of the two readers reads from it
+"heads", "methods"}`: sorted, the namespaces its `global using`s import and the
+types its `global using static`s name; each class, interface, struct and enum
+head's name, qualified name and the bases each of the two readers reads from it
 (`bases`, seven lines; `supers`, nine lines with `<…>` and `(…)` dropped; in
-node order; a head listing no base to either has no entry). A file with none of
-these has no row. They are written, withdrawn and checked like the head rows
-under `csharp_surface_version` (2); a sync that finds it missing or at another
-version re-resolves every C# file and rebuilds the rows. Neither is a canonical
-surface.
+node order; a head listing no base to either has no entry); and, sorted, each
+method's `name` with the type it is declared to return (`returns`, left out for
+`void`, a keyword or an array type; `methods` is left out when the file
+declares none). A file with none of these has no row. They are written,
+withdrawn and checked like the head rows under `csharp_surface_version` (3); a
+sync that finds it missing or at another version re-resolves every C# file and
+rebuilds the rows. Neither is a canonical surface.
 
 Member surface rows record what a C#, Java, Kotlin or Swift call through a declared
 member, or a Dart member read, reads of a file's classes: `member_surface:<path>`
