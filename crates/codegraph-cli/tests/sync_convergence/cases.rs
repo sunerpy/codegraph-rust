@@ -4436,6 +4436,32 @@ pub fn python_module_global_reexported_base_gains_method_past_tail_ceiling() -> 
         .edge_after("function remove", "calls", "method RealBase::delete")
 }
 
+/// Upstream #2608: the package the instance's module imports its class from
+/// comes to re-export a namesake class from another of its modules (`from
+/// .scene import Service` becomes `from .other import Service`); no class
+/// changes, and the call through the instance moves to the new class's
+/// method, as a fresh index does.
+pub fn python_module_global_class_reexport_switches() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Python])
+        .file("pkg/__init__.py", "from .scene import Service\n")
+        .file(
+            "pkg/scene.py",
+            "class Service:\n    def delete(self, obj):\n        return obj\n",
+        )
+        .file(
+            "pkg/other.py",
+            "class Service:\n    def delete(self, obj):\n        return None\n",
+        )
+        .file(
+            "app.py",
+            "from pkg import Service\n\n_svc = Service()\n\n\ndef remove(obj):\n    _svc.delete(obj)\n",
+        )
+        .write("pkg/__init__.py", "from .other import Service\n")
+        .edge_before("function remove", "calls", "method Service::delete @pkg/scene.py")
+        .edge_after("function remove", "calls", "method Service::delete @pkg/other.py")
+        .no_edge_after("function remove", "calls", "method Service::delete @pkg/scene.py")
+}
+
 /// Upstream #2263: a CommonJS `require('./application')` imports that file once
 /// it appears, though the binding is only ever used as a value.
 pub fn javascript_require_imports_an_added_module() -> Case {

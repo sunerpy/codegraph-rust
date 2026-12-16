@@ -1855,6 +1855,7 @@ matrix! {
     python_module_global_package_base_reexport_switches,
     python_module_global_aliased_base_gains_method_past_tail_ceiling,
     python_module_global_reexported_base_gains_method_past_tail_ceiling,
+    python_module_global_class_reexport_switches,
     javascript_require_imports_an_added_module,
     javascript_require_member_reaches_an_added_module,
     typescript_require_default_of_an_added_es_module,
