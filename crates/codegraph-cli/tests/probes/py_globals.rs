@@ -490,6 +490,75 @@ fn pr2608_python_global_call_takes_the_nearest_override_and_no_rival_base() {
     );
 }
 
+/// A base written `module.Name` whose module an import binds outside the
+/// project (`from django.db import models`, `class Child(models.Model)`) is
+/// a supertype from outside: the call through an instance takes nothing
+/// from the project's one class of the name. Where the import binds a
+/// project module (`from pkg import models`, `import base`), the dotted base
+/// is that module's class, namesakes elsewhere or not.
+#[test]
+fn pr2608_python_global_call_reads_a_dotted_base_through_its_import() {
+    const SVC: &str = "from child import Child\n\nsvc = Child()\n\n\ndef f():\n    svc.save()\n";
+    let out = calls(
+        &[
+            (
+                "base.py",
+                "class Model:\n    def save(self):\n        return 1\n",
+            ),
+            (
+                "child.py",
+                "from django.db import models\n\n\nclass Child(models.Model):\n    pass\n",
+            ),
+            ("svc.py", SVC),
+        ],
+        "f",
+    );
+    assert!(!out.contains(&"Model::save@base.py".to_string()), "{out:?}");
+    for others in [
+        &[][..],
+        &[(
+            "zother.py",
+            "class Model:\n    def save(self):\n        return 3\n",
+        )][..],
+    ] {
+        let mut files = vec![
+            ("pkg/__init__.py", ""),
+            (
+                "pkg/models.py",
+                "class Model:\n    def save(self):\n        return 2\n",
+            ),
+            (
+                "child.py",
+                "from pkg import models\n\n\nclass Child(models.Model):\n    pass\n",
+            ),
+            ("svc.py", SVC),
+        ];
+        files.extend_from_slice(others);
+        assert_eq!(
+            calls(&files, "f"),
+            ["Model::save@pkg/models.py"],
+            "{others:?}"
+        );
+    }
+    assert_eq!(
+        calls(
+            &[
+                (
+                    "base.py",
+                    "class Model:\n    def save(self):\n        return 1\n"
+                ),
+                (
+                    "child.py",
+                    "import base\n\n\nclass Child(base.Model):\n    pass\n"
+                ),
+                ("svc.py", SVC),
+            ],
+            "f"
+        ),
+        ["Model::save@base.py"]
+    );
+}
+
 // ----- negatives -----------------------------------------------------------
 
 /// The research probe `b62-py-module-instance`, and the global's class
