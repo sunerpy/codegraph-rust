@@ -2917,10 +2917,12 @@ impl ReferenceResolver {
                 let (resolved, deferred) = self.resolve_this_member_fn_ref_pure(reference, context);
                 return (self.gate_language(resolved, reference, context), deferred);
             }
-            // Python/Go member values are scoped by their receiver; import
-            // lookups happen inside that scoping (#1820).
-            if matches!(reference.language, Language::Python | Language::Go)
-                && reference.reference_name.contains('.')
+            // Python, Go and C# member values are scoped by their receiver;
+            // import lookups happen inside that scoping (#1820, #3391).
+            if matches!(
+                reference.language,
+                Language::Python | Language::Go | Language::CSharp
+            ) && reference.reference_name.contains('.')
             {
                 return (
                     self.gate_language(match_function_ref(reference, context), reference, context),

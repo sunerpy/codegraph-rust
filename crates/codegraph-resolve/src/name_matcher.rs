@@ -10481,10 +10481,13 @@ pub fn match_function_ref(
         return None;
     }
 
-    // Python and Go member values retain their receiver path and resolve
-    // through the receiver's scope before a unique name (upstream #1820).
-    if matches!(reference.language, Language::Python | Language::Go)
-        && reference.reference_name.contains('.')
+    // Python, Go and C# member values retain their receiver path and resolve
+    // through the receiver's scope before a unique name (upstream #1820,
+    // #3391).
+    if matches!(
+        reference.language,
+        Language::Python | Language::Go | Language::CSharp
+    ) && reference.reference_name.contains('.')
     {
         return crate::member_value::match_member_function_ref(reference, context);
     }

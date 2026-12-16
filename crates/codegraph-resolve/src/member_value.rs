@@ -59,6 +59,14 @@ pub(crate) fn match_member_function_ref(
             .collect();
         return unique_callable(same_name, reference, context, 0.9);
     }
+    // A C# method group through a receiver (`Task.Run(worker.Run)`, upstream
+    // #3391) is a method of the receiver's declared type, or of the type it
+    // names (`Worker.Tick`), or nothing: never one found by its name alone.
+    if reference.language == Language::CSharp {
+        return crate::csharp_calls::match_csharp_method_group(
+            receiver, member, reference, context,
+        );
+    }
     if reference.language == Language::Go {
         if let Some((base, field)) = receiver.split_once('.') {
             if base.is_empty() || field.is_empty() || field.contains('.') {

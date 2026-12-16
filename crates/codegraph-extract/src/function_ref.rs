@@ -585,7 +585,7 @@ impl<'tree> NormalizedRef<'tree> {
         }
     }
 
-    /// A Python/Go member value: it retains its receiver for scoped
+    /// A Python, Go or C# member value: it retains its receiver for scoped
     /// resolution, so the same-file/import name gate does not apply.
     fn ungated(name: String, node: SyntaxNode<'tree>) -> Self {
         Self {
@@ -921,7 +921,21 @@ fn normalize_special<'tree>(
                 None => node_text(node, source).starts_with("this."),
             };
             if is_this_receiver {
-                vec![NormalizedRef::new(node_text(name, source), name)]
+                return vec![NormalizedRef::new(node_text(name, source), name)];
+            }
+            // #3391 — a method group through a receiver, `Task.Run(worker.Run)`
+            // or `Action later = worker.Run;`, keeps the receiver, as Go's
+            // and Python's member values do, a `this.` before a field
+            // dropped: resolution types it. It is no file's own name, so it
+            // skips the name gate. A receiver that is no dotted name of words
+            // (a call's result, an element) names no method.
+            let value: String = node_text(node, source)
+                .chars()
+                .filter(|&c| !codegraph_core::generated_header::is_js_whitespace(c))
+                .collect();
+            let value = value.strip_prefix("this.").unwrap_or(&value);
+            if is_dotted_member_value(value) {
+                vec![NormalizedRef::ungated(value.to_string(), name)]
             } else {
                 Vec::new()
             }
