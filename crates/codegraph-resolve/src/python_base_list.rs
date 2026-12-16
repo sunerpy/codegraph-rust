@@ -526,6 +526,14 @@ mod tests {
         assert_eq!(scanned.text, None);
         assert!(scanned.visited <= HEAD_BUDGET + 16, "{}", scanned.visited);
 
+        // Lines with nothing on them count toward the budget too.
+        let mut blank = String::from("class A(B,\n");
+        blank.push_str(&"\n".repeat(100_000));
+        blank.push_str("):\n");
+        let scanned = read(&blank);
+        assert_eq!(scanned.text, None);
+        assert!(scanned.visited <= HEAD_BUDGET + 16, "{}", scanned.visited);
+
         let head = "class A(\n    Base,\n    Mixin,\n):\n";
         let mut file = String::from(head);
         for index in 0..1000 {
