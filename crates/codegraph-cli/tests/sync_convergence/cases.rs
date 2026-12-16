@@ -19053,6 +19053,143 @@ pub fn go_receiver_call_reaches_a_method_past_csharp_values_of_its_tail() -> Cas
         .edge_after("function use", "calls", "method W::Count")
 }
 
+static CSHARP_VALUE_VALUES: LazyLock<String> = LazyLock::new(|| csharp_member_values("Value"));
+static CSHARP_RUN2_VALUES: LazyLock<String> = LazyLock::new(|| csharp_member_values("Run2"));
+static CSHARP_FIRE_VALUES: LazyLock<String> = LazyLock::new(|| csharp_member_values("Fire"));
+
+const CSHARP_BASE_VALUE_METHOD: &str =
+    "namespace App;\n\npublic class Base\n{\n    public string Value(object key) => \"\";\n}\n";
+const CSHARP_HOLDER_HIDES_VALUE: &str = "namespace App;\n\npublic class Holder : Base\n{\n    public new string Value { get; set; } = \"\";\n}\n";
+const CSHARP_HOLDER_PLAIN: &str = "namespace App;\n\npublic class Holder : Base\n{\n}\n";
+const CSHARP_HOLDER_READER: &str = "namespace App;\n\npublic class Reader\n{\n    private Holder _h = new Holder();\n\n    public object Read() { System.Func<object, string> f = _h.Value; return f; }\n}\n";
+
+/// C# member lookup: `_h.Value` is a method group of `Base`'s `Value(key)`
+/// once the property of the name `Holder` declared, hiding it, goes, though
+/// more method-group values share the tail than one tail retries.
+pub fn csharp_hiding_property_leaves_past_the_tail_ceiling() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::CSharp])
+        .file("src/Base.cs", CSHARP_BASE_VALUE_METHOD)
+        .file("src/Holder.cs", CSHARP_HOLDER_HIDES_VALUE)
+        .file("src/Reader.cs", CSHARP_HOLDER_READER)
+        .file("noise/Values.cs", CSHARP_VALUE_VALUES.as_str())
+        .write("src/Holder.cs", CSHARP_HOLDER_PLAIN)
+        .no_edge_before(
+            "method App::Reader::Read",
+            "references",
+            "method App::Base::Value",
+        )
+        .edge_after(
+            "method App::Reader::Read",
+            "references",
+            "method App::Base::Value",
+        )
+}
+
+/// The property appearing hides the method again.
+pub fn csharp_hiding_property_appears_past_the_tail_ceiling() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::CSharp])
+        .file("src/Base.cs", CSHARP_BASE_VALUE_METHOD)
+        .file("src/Holder.cs", CSHARP_HOLDER_PLAIN)
+        .file("src/Reader.cs", CSHARP_HOLDER_READER)
+        .file("noise/Values.cs", CSHARP_VALUE_VALUES.as_str())
+        .write("src/Holder.cs", CSHARP_HOLDER_HIDES_VALUE)
+        .edge_before(
+            "method App::Reader::Read",
+            "references",
+            "method App::Base::Value",
+        )
+        .no_edge_after(
+            "method App::Reader::Read",
+            "references",
+            "method App::Base::Value",
+        )
+}
+
+const CSHARP_NAMED_RUN2: &str =
+    "namespace App;\n\npublic class Named\n{\n    public string Run2 { get; set; } = \"\";\n}\n";
+const CSHARP_WORKER_RUNS2: &str =
+    "namespace App;\n\npublic class Worker : Named\n{\n    public new void Run2() { }\n}\n";
+const CSHARP_WORKER_NAMED: &str = "namespace App;\n\npublic class Worker : Named\n{\n}\n";
+const CSHARP_RUN2_GROUP: &str = "namespace App;\n\npublic class Consumer\n{\n    public object Start(Worker w) { System.Action a = w.Run2; return a; }\n}\n";
+
+/// C# member lookup: a method `Worker` gains hides the property of its
+/// name `Worker`'s base declares, so `w.Run2` becomes a method group of
+/// it, past the ceiling too.
+pub fn csharp_derived_method_hides_a_base_property_past_the_tail_ceiling() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::CSharp])
+        .file("src/Named.cs", CSHARP_NAMED_RUN2)
+        .file("src/Worker.cs", CSHARP_WORKER_NAMED)
+        .file("src/Consumer.cs", CSHARP_RUN2_GROUP)
+        .file("noise/Values.cs", CSHARP_RUN2_VALUES.as_str())
+        .write("src/Worker.cs", CSHARP_WORKER_RUNS2)
+        .edge_after(
+            "method App::Consumer::Start",
+            "references",
+            "method App::Worker::Run2",
+        )
+}
+
+/// The method going leaves the base's property, which is no method.
+pub fn csharp_derived_method_leaves_a_base_property_past_the_tail_ceiling() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::CSharp])
+        .file("src/Named.cs", CSHARP_NAMED_RUN2)
+        .file("src/Worker.cs", CSHARP_WORKER_RUNS2)
+        .file("src/Consumer.cs", CSHARP_RUN2_GROUP)
+        .file("noise/Values.cs", CSHARP_RUN2_VALUES.as_str())
+        .write("src/Worker.cs", CSHARP_WORKER_NAMED)
+        .edge_before(
+            "method App::Consumer::Start",
+            "references",
+            "method App::Worker::Run2",
+        )
+}
+
+const CSHARP_BASE_FIRES: &str =
+    "namespace App;\n\npublic class Base\n{\n    public void Fire() { }\n}\n";
+const CSHARP_HOLDER_HIDES_FIRE: &str = "namespace App;\n\npublic class Holder : Base\n{\n    public new event System.Action Fire;\n}\n";
+const CSHARP_HOLDER_FIRE_READER: &str = "namespace App;\n\npublic class Reader\n{\n    private Holder _h = new Holder();\n\n    public object Read() { System.Action f = _h.Fire; return f; }\n}\n";
+
+/// C# member lookup: an event, which has no node, hides its bases'
+/// methods of its name as a property does: the event going makes `_h.Fire`
+/// a method group of `Base`'s `Fire`, past the ceiling too.
+pub fn csharp_hiding_event_leaves_past_the_tail_ceiling() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::CSharp])
+        .file("src/Base.cs", CSHARP_BASE_FIRES)
+        .file("src/Holder.cs", CSHARP_HOLDER_HIDES_FIRE)
+        .file("src/Reader.cs", CSHARP_HOLDER_FIRE_READER)
+        .file("noise/Values.cs", CSHARP_FIRE_VALUES.as_str())
+        .write("src/Holder.cs", CSHARP_HOLDER_PLAIN)
+        .no_edge_before(
+            "method App::Reader::Read",
+            "references",
+            "method App::Base::Fire",
+        )
+        .edge_after(
+            "method App::Reader::Read",
+            "references",
+            "method App::Base::Fire",
+        )
+}
+
+/// The event appearing hides the method again.
+pub fn csharp_hiding_event_appears() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::CSharp])
+        .file("src/Base.cs", CSHARP_BASE_FIRES)
+        .file("src/Holder.cs", CSHARP_HOLDER_PLAIN)
+        .file("src/Reader.cs", CSHARP_HOLDER_FIRE_READER)
+        .write("src/Holder.cs", CSHARP_HOLDER_HIDES_FIRE)
+        .edge_before(
+            "method App::Reader::Read",
+            "references",
+            "method App::Base::Fire",
+        )
+        .no_edge_after(
+            "method App::Reader::Read",
+            "references",
+            "method App::Base::Fire",
+        )
+}
+
 /// A root `Package.swift` that names `vapor`, which Vapor is detected by, and
 /// one that names no package.
 const VAPOR_PACKAGE: &str = "// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: \"App\", dependencies: [.package(url: \"https://github.com/vapor/vapor.git\", from: \"4.0.0\")])\n";

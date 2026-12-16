@@ -441,3 +441,30 @@ fn pr3391_a_property_hiding_a_base_method_is_no_method_group() {
     );
     checks.finish();
 }
+
+/// C# member lookup takes the nearest type declaring the name, whatever it
+/// declares it as: a method a type declares hides the property of that
+/// name its base declares (`w.Run2` is `Worker`'s own method group), and a
+/// field, a constant or an event nearer the receiver hides its bases'
+/// methods of the name (`l.Ping`, `l.Note`, `l.Fire`), though a base below
+/// the receiver's type hides nothing (`m.Fire` on `Middle`).
+#[test]
+fn pr3391_the_nearest_declaring_type_decides_a_method_group() {
+    let project = Project::new()
+        .file("App.csproj", CSPROJ)
+        .file(
+            "src/Lookup.cs",
+            "namespace App;\n\npublic class Root\n{\n    public void Ping() { }\n    public void Fire() { }\n    public void Note() { }\n}\n\npublic class Middle : Root\n{\n    public new int Ping = 1;\n    public new const int Note = 2;\n}\n\npublic class Leaf : Middle\n{\n    public new event System.Action Fire;\n}\n\npublic class Named\n{\n    public string Run2 { get; set; } = \"\";\n}\n\npublic class Worker : Named\n{\n    public new void Run2() { }\n}\n\npublic class Consumer\n{\n    public object Own(Worker w) { System.Action a = w.Run2; return a; }\n    public object Field(Leaf l) { System.Action a = l.Ping; return a; }\n    public object Event(Leaf l) { System.Action a = l.Fire; return a; }\n    public object Constant(Leaf l) { System.Action a = l.Note; return a; }\n    public object Below(Middle m) { System.Action a = m.Fire; return a; }\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    let mut checks = Checks::new(graph);
+    checks.eq(
+        "method references",
+        method_references(graph, "App::Consumer"),
+        ["Below -> App::Root::Fire", "Own -> App::Worker::Run2"]
+            .map(String::from)
+            .to_vec(),
+    );
+    checks.finish();
+}
