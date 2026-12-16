@@ -397,6 +397,9 @@ fn scan<'t>(line: impl Fn(usize) -> &'t str, first: usize, last: usize, budget: 
             text.push(' ');
         }
         visited += 1;
+        if visited > budget {
+            return none(visited);
+        }
     }
     none(visited)
 }
