@@ -394,6 +394,10 @@ fn scan<'t>(line: impl Fn(usize) -> &'t str, first: usize, last: usize, budget: 
                         visited,
                     };
                 }
+            } else if ch == '\\' && at == rest.len() {
+                // A backslash that ends the line joins it to the next: white
+                // space, as the line's end below.
+                continue;
             }
             text.push(ch);
         }
