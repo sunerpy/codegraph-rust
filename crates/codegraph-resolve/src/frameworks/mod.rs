@@ -25,6 +25,7 @@
 
 pub mod angular_router;
 pub mod aspnet;
+pub(crate) mod aspnet_routes;
 pub mod astro;
 pub mod cargo_workspace;
 pub(crate) mod component_folder;

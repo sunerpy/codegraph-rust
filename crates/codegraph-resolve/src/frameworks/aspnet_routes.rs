@@ -1,0 +1,1217 @@
+//! ASP.NET attribute routing: the routes a controller's actions serve, read
+//! the way ASP.NET Core builds them (upstream
+//! `resolution/frameworks/aspnet-routes.ts` at `461a5d87`, #3389).
+//!
+//! - A controller's templates are its own `[Route]` attributes, each one a
+//!   template of its own, or else those of the nearest base class in its
+//!   file that declares any. A base declared in another file is read by
+//!   [`super::aspnet::AspnetResolver::post_extract`], from the route's
+//!   qualified name ([`Inherit`]).
+//! - An action's routes come from its `[HttpGet]` … `[HttpOptions]`,
+//!   `[AcceptVerbs]` and `[Route]` attributes, in one attribute list or
+//!   several: a verb attribute with a template is a route of its own; a
+//!   `[Route]` takes the verbs of the attributes that name no template (any
+//!   verb, `ANY`, when none does); verb attributes alone take the
+//!   controller's template.
+//! - An action template starting with `/` or `~/` stands alone; any other is
+//!   joined to each of the controller's templates, and `[controller]`,
+//!   `[action]` and `[area]` are replaced by the controller's name without
+//!   its `Controller` suffix, the action's name (`[ActionName]`, or the
+//!   method's without an `Async` suffix) and the controller's `[Area]`.
+//! - Only a public method is an action; a `[NonAction]` one serves nothing;
+//!   a template that is no string literal (`[HttpGet(Routes.List)]`, a
+//!   named `template: Routes.List` too) gives no route.
+//!
+//! Read from the comment-stripped text with preprocessor lines blanked, byte
+//! for byte, so an offset indexes the source; upstream measures in UTF-16
+//! code units, and so do the windows and lengths here ([`OffsetText`]).
+//!
+//! Every step is linear in the text: one pass reads it, each attribute list
+//! looks at most [`MEMBER_WINDOW`] code units past its `]`, each class head
+//! at most [`CLASS_WINDOW`] and its base list [`MEMBER_WINDOW`], a char
+//! literal ends within [`CHAR_LITERAL_BYTES`] (C#'s longest is `'\U0001F600'`;
+//! upstream reads to the line's end, which is quadratic on a line of
+//! unclosed quotes), a raw literal's closing run is found in one scan, and
+//! the class around an action and the templates a class inherits come from
+//! the pass's own stack and a memo, not a search per action.
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+use regex::Regex;
+
+use super::js_scan::{JS_SPACE, is_js_space};
+use super::offset_text::OffsetText;
+
+/// How far past an attribute list's `]` what it decorates is read, and how
+/// far past a class's name its base list, in UTF-16 code units (upstream's
+/// `slice(i, i + 600)`).
+pub(crate) const MEMBER_WINDOW: usize = 600;
+
+/// How far from the word `class` its head is read, in UTF-16 code units
+/// (upstream's `slice(i, i + 200)`).
+const CLASS_WINDOW: usize = 200;
+
+/// How far a word is read, in code units (upstream's `slice(i, i + 64)`).
+const WORD_WINDOW: usize = 64;
+
+/// The most bytes a char literal spans, quotes included: `'\U0001F600'` is
+/// 12. A quote not closed within them opens no literal.
+const CHAR_LITERAL_BYTES: usize = 16;
+
+/// How many files a base class's template is looked for across, the
+/// route's first base included (upstream's `depth < 4`).
+pub(crate) const BASE_FILES: usize = 5;
+
+/// A route an action serves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AspnetRoute {
+    /// Its verb, `ANY` for every verb.
+    pub(crate) method: String,
+    pub(crate) path: String,
+    /// The 1-based line of the attribute that declares it.
+    pub(crate) line: i64,
+    /// The UTF-16 length of the `[…]` list that declares it.
+    pub(crate) length: i64,
+    /// The action's method name, which the route references.
+    pub(crate) handler: String,
+    /// Set when the controller declares no template of its own and derives
+    /// from a class its file does not declare.
+    pub(crate) inherit: Option<Inherit>,
+}
+
+/// What a route of a controller that takes its template from a base in
+/// another file is made of: enough to name it again once that base's
+/// template is read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Inherit {
+    pub(crate) base: String,
+    pub(crate) controller: String,
+    pub(crate) action: String,
+    pub(crate) template: Option<String>,
+}
+
+const VERB_ATTRIBUTES: [(&str, &str); 7] = [
+    ("HttpGet", "GET"),
+    ("HttpPost", "POST"),
+    ("HttpPut", "PUT"),
+    ("HttpPatch", "PATCH"),
+    ("HttpDelete", "DELETE"),
+    ("HttpHead", "HEAD"),
+    ("HttpOptions", "OPTIONS"),
+];
+
+/// Words `class` is followed by in a generic constraint
+/// (`where T : class where U : struct`), never a class's name.
+const NOT_A_CLASS_NAME: [&str; 7] = [
+    "where",
+    "new",
+    "struct",
+    "class",
+    "unmanaged",
+    "notnull",
+    "default",
+];
+
+/// A pattern ported from upstream: `{S}` is JavaScript's `\s`, `{W}` the
+/// body of its `\w` (ASCII), `{D}` its `.`.
+fn routes_regex(pattern: &str) -> Regex {
+    Regex::new(
+        &pattern
+            .replace("{S}", JS_SPACE)
+            .replace("{W}", "A-Za-z0-9_")
+            .replace("{D}", r"[^\n\r\x{2028}\x{2029}]"),
+    )
+    .expect("aspnet route pattern")
+}
+
+macro_rules! patterns {
+    ($($(#[$doc:meta])* $name:ident = $pattern:expr;)*) => {
+        $(
+            $(#[$doc])*
+            fn $name() -> &'static Regex {
+                static PATTERN: OnceLock<Regex> = OnceLock::new();
+                PATTERN.get_or_init(|| routes_regex($pattern))
+            }
+        )*
+    };
+}
+
+patterns! {
+    /// Whether a file can hold an attribute route at all: a cheap gate
+    /// before the scan.
+    routing_attribute = r"\[{S}*(?:[A-Za-z_][{W}.]*\.)?(?:Http(?:Get|Post|Put|Patch|Delete|Head|Options)|Route|AcceptVerbs)(?-u:\b)";
+    /// A class head after its attributes, or from the word `class`.
+    class_head = r"^{S}*(?:(?:public|internal|private|protected|static|sealed|abstract|partial|unsafe|new|file|readonly){S}+)*(?:record{S}+)?class{S}+([A-Za-z_][{W}]*)";
+    /// A class's first base after its name: `<T>`, a primary constructor's
+    /// `(…)`, then `: Base`.
+    base_type = r"^{S}*(?:<[^{};]*?>)?{S}*(?:\([^)]*\))?{S}*:{S}*((?:global::)?[A-Za-z_][{W}.]*)";
+    /// A method head: its modifiers, return type and name, then `(`.
+    method_head = r"^{S}*((?:(?:public|protected|internal|private|static|virtual|override|abstract|sealed|async|new|extern|unsafe|partial|required){S}+)*)[{W}<>,{S}\[\]?.():]+?{S}+([A-Za-z_][{W}]*){S}*(?:<[^<>(){};=]*(?:<[^<>(){};=]*>[^<>(){};=]*)*>{S}*)?\(";
+    /// One attribute of a list: its dotted name, type arguments and
+    /// argument list.
+    attribute_head = r"^((?:[A-Za-z_][{W}]*{S}*\.{S}*)*[A-Za-z_][{W}]*){S}*(?:<[^<>()]*>)?{S}*(\(((?s:.)*)\))?{S}*$";
+    /// A route token, its name in any case.
+    route_token = r"(?i-u:\[(controller|action|area)\])";
+}
+
+/// One attribute of a `[…]` list.
+#[derive(Debug, Clone)]
+struct Attribute {
+    /// Its last name segment without an `Attribute` suffix: `HttpGet`,
+    /// `Route`.
+    name: String,
+    /// Positional arguments: a string literal's value, `None` for any other.
+    positional: Vec<Option<String>>,
+    /// Named arguments (`Name = …`, `template: …`) in order, a string
+    /// literal's value or `None`; a later one of a name wins.
+    named: Vec<(String, Option<String>)>,
+    line: i64,
+    /// The UTF-16 length of the list it is written in.
+    length: i64,
+}
+
+impl Attribute {
+    fn named(&self, key: &str) -> Option<&Option<String>> {
+        self.named
+            .iter()
+            .rev()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value)
+    }
+
+    fn has(&self, key: &str) -> bool {
+        self.named(key).is_some()
+    }
+
+    /// The template it gives: `Some(Some(t))` for a literal, `Some(None)`
+    /// for one that is none, `None` when it names no template.
+    fn template(&self) -> Option<Option<String>> {
+        if let Some(value) = self.named("template") {
+            return Some(value.clone());
+        }
+        self.positional.first().cloned()
+    }
+}
+
+/// A class with its attributes and first base.
+#[derive(Debug)]
+struct Class {
+    name: String,
+    /// The last segment of the first type its base list names; `None` when
+    /// it names none (or an empty one).
+    base: Option<String>,
+    attributes: Vec<Attribute>,
+}
+
+/// An attributed public method declared directly in a class body (or at
+/// the top level).
+#[derive(Debug)]
+struct Action {
+    method: String,
+    attributes: Vec<Attribute>,
+    /// The innermost class around it.
+    class: Option<usize>,
+}
+
+/// What a source declares that attribute routing reads.
+#[derive(Debug, Default)]
+pub(crate) struct Scan {
+    classes: Vec<Class>,
+    actions: Vec<Action>,
+    /// Each class name's first class.
+    by_name: HashMap<String, usize>,
+    /// Each class's templates ([`Scan::class_templates`]).
+    templates: Vec<Templates>,
+}
+
+/// The templates a class's routes start from: its own, or the nearest
+/// base's in its file (`None` entries are templates that are no literal),
+/// and the base declared elsewhere it would take them from.
+#[derive(Debug, Clone, Default)]
+struct Templates {
+    templates: Vec<Option<String>>,
+    inherit_from: Option<String>,
+}
+
+/// An open `{` on the scan's stack.
+#[derive(Clone, Copy)]
+enum Frame {
+    /// A class body.
+    Class,
+    /// A namespace's, whose members are declarations as a class body's are.
+    Namespace,
+    /// Any other block.
+    Block,
+}
+
+/// A class head read, waiting for its body's `{`.
+struct Head {
+    name: String,
+    base: Option<String>,
+    attributes: Vec<Attribute>,
+}
+
+/// `safe` with every preprocessor line blanked byte for byte (upstream's
+/// `/^[ \t]*#[^\n]*/gm`): a line start is the text's or one after `\n`,
+/// `\r`, U+2028 or U+2029, and the blank runs to the next `\n`.
+pub(crate) fn blank_directives(safe: &str) -> String {
+    let bytes = safe.as_bytes();
+    let n = bytes.len();
+    let mut out = bytes.to_vec();
+    let mut line_start = true;
+    let mut i = 0;
+    while i < n {
+        if line_start {
+            let mut j = i;
+            while j < n && matches!(bytes[j], b' ' | b'\t') {
+                j += 1;
+            }
+            if j < n && bytes[j] == b'#' {
+                let end = bytes[j..]
+                    .iter()
+                    .position(|&byte| byte == b'\n')
+                    .map_or(n, |at| j + at);
+                out[i..end].fill(b' ');
+                i = end;
+                line_start = false;
+                continue;
+            }
+        }
+        let byte = bytes[i];
+        line_start = byte == b'\n'
+            || byte == b'\r'
+            || (byte == 0xA9 || byte == 0xA8)
+                && i >= 2
+                && bytes[i - 2] == 0xE2
+                && bytes[i - 1] == 0x80;
+        i += 1;
+    }
+    // Only whole lines' bytes became spaces: still UTF-8.
+    String::from_utf8(out).expect("blanked whole characters")
+}
+
+/// The offset just past the string or char literal that starts at `i` —
+/// `"…"`, `@"…"`, `$"…"`, `$@"…"`, a raw `"""…"""`, `'x'` — or `i` when none
+/// does (upstream `literalEnd`).
+fn literal_end(s: &[u8], i: usize) -> usize {
+    let n = s.len();
+    let mut j = i;
+    let mut verbatim = false;
+    while j < n && (s[j] == b'$' || s[j] == b'@') {
+        if s[j] == b'@' {
+            verbatim = true;
+        }
+        j += 1;
+    }
+    if j == i && s.get(i) == Some(&b'\'') {
+        let mut k = i + 1;
+        while k < n && s[k] != b'\'' && s[k] != b'\n' && k - i < CHAR_LITERAL_BYTES {
+            k += if s[k] == b'\\' { 2 } else { 1 };
+        }
+        return if k < n && s[k] == b'\'' && k - i < CHAR_LITERAL_BYTES {
+            k + 1
+        } else {
+            i + 1
+        };
+    }
+    if s.get(j) != Some(&b'"') {
+        return i;
+    }
+    if s[j..].starts_with(b"\"\"\"") {
+        let quotes = s[j..].iter().take_while(|&&byte| byte == b'"').count();
+        // The first run of as many quotes after the opening one.
+        let mut run = 0;
+        for (at, &byte) in s.iter().enumerate().skip(j + quotes) {
+            if byte == b'"' {
+                run += 1;
+                if run == quotes {
+                    return at + 1;
+                }
+            } else {
+                run = 0;
+            }
+        }
+        return n;
+    }
+    let mut k = j + 1;
+    while k < n {
+        let c = s[k];
+        if verbatim {
+            if c == b'"' {
+                if s.get(k + 1) == Some(&b'"') {
+                    k += 1;
+                } else {
+                    return k + 1;
+                }
+            }
+        } else if c == b'\\' {
+            k += 1;
+        } else if c == b'"' {
+            return k + 1;
+        } else if c == b'\n' {
+            return k;
+        }
+        k += 1;
+    }
+    n
+}
+
+/// `text` without JavaScript's leading and trailing white space (`trim`).
+fn js_trim(text: &str) -> &str {
+    text.trim_matches(is_js_space)
+}
+
+/// The value of a C# string literal written as `raw`, or `None` when `raw`
+/// is no plain or verbatim literal (upstream `stringValue`).
+fn string_value(raw: &str) -> Option<String> {
+    let t = js_trim(raw);
+    if let Some(inner) = t
+        .strip_prefix("@\"")
+        .and_then(|rest| rest.strip_suffix('"'))
+    {
+        return Some(inner.replace("\"\"", "\""));
+    }
+    let inner = t.strip_prefix('"')?.strip_suffix('"')?;
+    let mut value = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' | '\n' => return None,
+            '\\' => match chars.next() {
+                // JavaScript's `.` is no line terminator.
+                Some(next) if !matches!(next, '\n' | '\r' | '\u{2028}' | '\u{2029}') => {
+                    value.push(next);
+                }
+                _ => return None,
+            },
+            _ => value.push(ch),
+        }
+    }
+    Some(value)
+}
+
+/// The byte ranges of `text`'s top-level parts, each trimmed and none
+/// empty: split at commas inside no bracket, parenthesis, brace or literal
+/// (upstream `splitTopLevel`).
+fn split_top_level(text: &str) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut parts = Vec::new();
+    let mut depth = 0i64;
+    let mut start = 0;
+    let mut i = 0;
+    let push = |from: usize, to: usize, parts: &mut Vec<(usize, usize)>| {
+        let piece = &text[from..to];
+        let trimmed = js_trim(piece);
+        if !trimmed.is_empty() {
+            let lead = piece.len() - piece.trim_start_matches(is_js_space).len();
+            parts.push((from + lead, from + lead + trimmed.len()));
+        }
+    };
+    while i < bytes.len() {
+        let end = literal_end(bytes, i);
+        if end != i {
+            i = end;
+            continue;
+        }
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b',' if depth == 0 => {
+                push(start, i, &mut parts);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    push(start, bytes.len(), &mut parts);
+    parts
+}
+
+/// The identifier `text` starts with (ASCII, as JavaScript's `\w`) and the
+/// offset past it.
+fn identifier_at(text: &str, at: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let first = *bytes.get(at)?;
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return None;
+    }
+    let len = bytes[at..]
+        .iter()
+        .take_while(|byte| byte.is_ascii_alphanumeric() || **byte == b'_')
+        .count();
+    Some(at + len)
+}
+
+/// The offset past JavaScript white space from `at`.
+fn skip_space(text: &str, at: usize) -> usize {
+    at + (text.len() - at - text[at..].trim_start_matches(is_js_space).len())
+}
+
+/// A named argument's name and the offset of its value: `Name = …`
+/// (`=` before no `=` or `>`) or `template: …` (`:` before no `:`).
+fn named_argument(arg: &str) -> Option<(&str, usize)> {
+    let end = identifier_at(arg, 0)?;
+    let at = skip_space(arg, end);
+    let bytes = arg.as_bytes();
+    let next = bytes.get(at + 1).copied();
+    let assigned = match bytes.get(at) {
+        Some(b'=') => !matches!(next, Some(b'=' | b'>')),
+        Some(b':') => next != Some(b':'),
+        _ => false,
+    };
+    assigned.then(|| (&arg[..end], skip_space(arg, at + 1)))
+}
+
+/// The attributes of one `[…]` list, `inside` its text between the
+/// brackets as upstream's stripped text holds it, `first_line` the line of
+/// its `[` and `length` its UTF-16 length (upstream `parseSection`).
+fn parse_section(inside: &str, first_line: i64, length: i64) -> Vec<Attribute> {
+    // An attribute target (`[return: Foo]`, `[method: Foo]`) is no
+    // attribute.
+    let lead = skip_space(inside, 0);
+    let body_start = identifier_at(inside, lead)
+        .map(|end| skip_space(inside, end))
+        .filter(|&at| {
+            inside.as_bytes().get(at) == Some(&b':') && inside.as_bytes().get(at + 1) != Some(&b':')
+        })
+        .map_or(0, |at| at + 1);
+    let body = &inside[body_start..];
+    let mut out = Vec::new();
+    for (start, end) in split_top_level(body) {
+        let part = &body[start..end];
+        let Some(head) = attribute_head().captures(part) else {
+            continue;
+        };
+        let written: String = head[1].chars().filter(|&ch| !is_js_space(ch)).collect();
+        let last = written.rsplit('.').next().unwrap_or(&written);
+        let name = match last.strip_suffix("Attribute") {
+            Some(stem) if !stem.is_empty() => stem.to_string(),
+            _ => last.to_string(),
+        };
+        let mut positional = Vec::new();
+        let mut named = Vec::new();
+        if let Some(args) = head.get(3) {
+            let args = args.as_str();
+            for (from, to) in split_top_level(args) {
+                let arg = &args[from..to];
+                match named_argument(arg) {
+                    Some((key, value)) => {
+                        named.push((key.to_string(), string_value(&arg[value..])))
+                    }
+                    None => positional.push(string_value(arg)),
+                }
+            }
+        }
+        let line = first_line
+            + inside[..body_start + start]
+                .bytes()
+                .filter(|&byte| byte == b'\n')
+                .count() as i64;
+        out.push(Attribute {
+            name,
+            positional,
+            named,
+            line,
+            length,
+        });
+    }
+    out
+}
+
+/// The offset `units` UTF-16 code units of the source past `at`, or the
+/// text's end ([`OffsetText::offset_after_units`]); an ASCII stretch is
+/// one unit a byte, which a word-at-a-time check finds without counting.
+fn window_end(text: &OffsetText<'_>, at: usize, units: usize) -> usize {
+    let bound = (at + units).min(text.content.len());
+    if text.content.as_bytes()[at..bound].is_ascii() {
+        bound
+    } else {
+        text.offset_after_units(at, units)
+    }
+}
+
+/// A class head at `at` in the scan text: its name, first base and the
+/// offset past its name.
+fn read_class_head(
+    text: &OffsetText<'_>,
+    at: usize,
+    window: usize,
+) -> Option<(String, Option<String>, usize)> {
+    let scan = text.safe.as_str();
+    let end = window_end(text, at, window);
+    let head = class_head().captures(&scan[at..end])?;
+    let name = head[1].to_string();
+    let past = at + head.get(0).expect("whole match").end();
+    let rest_end = window_end(text, past, MEMBER_WINDOW);
+    let rest = &scan[past..rest_end];
+    let list = rest.find(['{', ';']).map_or(rest, |brace| &rest[..brace]);
+    let base = base_type()
+        .captures(list)
+        .and_then(|found| found[1].rsplit(['.', ':']).next().map(str::to_string))
+        .filter(|base| !base.is_empty());
+    Some((name, base, past))
+}
+
+/// One pass over a C# source: every class with its attributes and first
+/// base, and every public method declared directly in a class body (or at
+/// the top level) with the attributes written on it (upstream
+/// `scanDeclarations`). `text` is the source with comments stripped and
+/// preprocessor lines blanked ([`blank_directives`]).
+pub(crate) fn scan_declarations(text: &OffsetText<'_>) -> Scan {
+    let scan = text.safe.as_str();
+    let s = scan.as_bytes();
+    let n = s.len();
+    let mut out = Scan::default();
+    let mut stack: Vec<(Frame, Option<usize>)> = Vec::new();
+    let mut namespace_head = false;
+    let mut pending: Vec<Attribute> = Vec::new();
+    let mut head: Option<Head> = None;
+    // The last non-space byte before the current one; 0 for none.
+    let mut prev: u8 = 0;
+    let innermost = |stack: &[(Frame, Option<usize>)]| stack.last().and_then(|(_, class)| *class);
+    let in_class_body = |stack: &[(Frame, Option<usize>)]| {
+        matches!(
+            stack.last(),
+            None | Some((Frame::Class | Frame::Namespace, _))
+        )
+    };
+    let mut i = 0;
+    while i < n {
+        let end = literal_end(s, i);
+        if end != i {
+            prev = b'"';
+            i = end;
+            continue;
+        }
+        let c = s[i];
+        if matches!(c, b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+            continue;
+        }
+        if c == b'['
+            && matches!(prev, 0 | b';' | b'{' | b'}' | b']')
+            && in_class_body(&stack)
+            && head.is_none()
+        {
+            // An attribute list: read to its `]`.
+            let mut depth = 0i64;
+            let mut j = i;
+            while j < n {
+                let e = literal_end(s, j);
+                if e != j {
+                    j = e;
+                    continue;
+                }
+                if s[j] == b'[' {
+                    depth += 1;
+                } else if s[j] == b']' {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            if j >= n {
+                break;
+            }
+            pending.extend(parse_section(
+                &text.upstream(i + 1, j),
+                text.line_at(i),
+                text.units(i, j + 1),
+            ));
+            prev = b']';
+            i = j + 1;
+            // What the attributes are on: a class, a method, or something
+            // else.
+            if let Some((name, base, past)) = read_class_head(text, i, MEMBER_WINDOW) {
+                head = Some(Head {
+                    name,
+                    base,
+                    attributes: std::mem::take(&mut pending),
+                });
+                i = past;
+                prev = b'w';
+                continue;
+            }
+            let next = skip_space(scan, i);
+            if s.get(next) == Some(&b'[') && text.units(i, next) < MEMBER_WINDOW as i64 {
+                continue;
+            }
+            let window = window_end(text, i, MEMBER_WINDOW);
+            if let Some(method) = method_head().captures(&scan[i..window])
+                && method[1].split(is_js_space).any(|word| word == "public")
+            {
+                out.actions.push(Action {
+                    method: method[2].to_string(),
+                    attributes: std::mem::take(&mut pending),
+                    class: innermost(&stack),
+                });
+            }
+            pending.clear();
+            continue;
+        }
+        if (c.is_ascii_alphabetic() || c == b'_')
+            && !(i > 0
+                && (s[i - 1].is_ascii_alphanumeric() || s[i - 1] == b'_' || s[i - 1] == b'$'))
+        {
+            let len = s[i..]
+                .iter()
+                .take(WORD_WINDOW)
+                .take_while(|byte| byte.is_ascii_alphanumeric() || **byte == b'_')
+                .count();
+            let word = &scan[i..i + len];
+            if word == "namespace" {
+                namespace_head = true;
+            }
+            if word == "class"
+                && head.is_none()
+                && let Some((name, base, past)) = read_class_head(text, i, CLASS_WINDOW)
+                && !NOT_A_CLASS_NAME.contains(&name.as_str())
+            {
+                head = Some(Head {
+                    name,
+                    base,
+                    attributes: Vec::new(),
+                });
+                i = past;
+                prev = b'w';
+                continue;
+            }
+            pending.clear();
+            prev = b'w';
+            i += len;
+            continue;
+        }
+        match c {
+            b'{' => {
+                if let Some(Head {
+                    name,
+                    base,
+                    attributes,
+                }) = head.take()
+                {
+                    let index = out.classes.len();
+                    out.by_name.entry(name.clone()).or_insert(index);
+                    out.classes.push(Class {
+                        name,
+                        base,
+                        attributes,
+                    });
+                    stack.push((Frame::Class, Some(index)));
+                } else {
+                    let frame = if namespace_head {
+                        Frame::Namespace
+                    } else {
+                        Frame::Block
+                    };
+                    stack.push((frame, innermost(&stack)));
+                }
+                namespace_head = false;
+            }
+            b'}' => {
+                stack.pop();
+            }
+            b';' => {
+                // `record class X(int A);`: no body. `namespace X;`: the
+                // file is its body.
+                head = None;
+                namespace_head = false;
+            }
+            _ => {}
+        }
+        if c != b']' {
+            pending.clear();
+        }
+        prev = c;
+        i += 1;
+    }
+    out.templates = out.class_templates();
+    out
+}
+
+impl Scan {
+    /// The templates every class's routes start from (upstream
+    /// `classTemplates`), each class's answer computed once: a walk along
+    /// its file's bases ends at a class with templates, one with no base, a
+    /// base the file does not declare, or a cycle, and every class on the
+    /// walk shares its end.
+    fn class_templates(&self) -> Vec<Templates> {
+        let mut memo: Vec<Option<Templates>> = vec![None; self.classes.len()];
+        let mut on_path = vec![false; self.classes.len()];
+        for start in 0..self.classes.len() {
+            if memo[start].is_some() {
+                continue;
+            }
+            let mut path = Vec::new();
+            let mut current = start;
+            let answer = loop {
+                if let Some(done) = &memo[current] {
+                    break done.clone();
+                }
+                if on_path[current] {
+                    break Templates::default();
+                }
+                on_path[current] = true;
+                path.push(current);
+                let class = &self.classes[current];
+                let own = own_templates(class);
+                if !own.is_empty() {
+                    break Templates {
+                        templates: own,
+                        inherit_from: None,
+                    };
+                }
+                let Some(base) = &class.base else {
+                    break Templates::default();
+                };
+                match self.by_name.get(base) {
+                    Some(&next) => current = next,
+                    None => {
+                        break Templates {
+                            templates: Vec::new(),
+                            inherit_from: Some(base.clone()),
+                        };
+                    }
+                }
+            };
+            for at in path {
+                on_path[at] = false;
+                memo[at] = Some(answer.clone());
+            }
+        }
+        memo.into_iter().map(Option::unwrap_or_default).collect()
+    }
+
+    /// The `[Route]` templates the class `name` passes to its subclasses —
+    /// its own, or its nearest base's in this file, literals only — and the
+    /// base declared elsewhere it would take them from (upstream
+    /// `aspnetDeclaredTemplates`); `None` when the file declares no class
+    /// of that name.
+    pub(crate) fn declared_templates(&self, name: &str) -> Option<(Vec<String>, Option<String>)> {
+        let templates = &self.templates[*self.by_name.get(name)?];
+        Some((
+            templates.templates.iter().flatten().cloned().collect(),
+            templates.inherit_from.clone(),
+        ))
+    }
+}
+
+/// The `[Route]` templates a class declares itself; `None` entries are
+/// templates that are no literal (or a `[Route]` with none).
+fn own_templates(class: &Class) -> Vec<Option<String>> {
+    class
+        .attributes
+        .iter()
+        .filter(|attribute| attribute.name == "Route")
+        .map(|attribute| attribute.template().flatten())
+        .collect()
+}
+
+/// A selector ASP.NET Core makes of an action's attributes: its verbs and
+/// template (`None`: the controller's; `Some(None)`: one that is no
+/// literal, which gives no route), and the line and length of the
+/// attribute it comes from.
+struct Selector {
+    verbs: Vec<String>,
+    template: Option<Option<String>>,
+    line: i64,
+    length: i64,
+}
+
+/// The selectors of an action's attributes (upstream `selectorsOf`, after
+/// ASP.NET Core's `DefaultApplicationModelProvider.CreateSelectors`).
+fn selectors_of(attributes: &[Attribute]) -> Vec<Selector> {
+    struct Provider<'a> {
+        http: bool,
+        verbs: Vec<String>,
+        template: Option<Option<String>>,
+        silent: bool,
+        attribute: &'a Attribute,
+    }
+    let mut providers = Vec::new();
+    for attribute in attributes {
+        let silent_when = |template: &Option<Option<String>>| {
+            template.is_none() && !attribute.has("Name") && !attribute.has("Order")
+        };
+        if let Some((_, verb)) = VERB_ATTRIBUTES
+            .iter()
+            .find(|(name, _)| *name == attribute.name)
+        {
+            let template = attribute.template();
+            providers.push(Provider {
+                http: true,
+                verbs: vec![verb.to_string()],
+                silent: silent_when(&template),
+                template,
+                attribute,
+            });
+        } else if attribute.name == "AcceptVerbs" {
+            let verbs = attribute
+                .positional
+                .iter()
+                .flatten()
+                .filter(|verb| !verb.is_empty())
+                .map(|verb| verb.to_uppercase())
+                .collect();
+            let template = attribute.named("Route").cloned();
+            providers.push(Provider {
+                http: true,
+                verbs,
+                silent: silent_when(&template),
+                template,
+                attribute,
+            });
+        } else if attribute.name == "Route" {
+            providers.push(Provider {
+                http: false,
+                verbs: Vec::new(),
+                template: attribute.template(),
+                silent: false,
+                attribute,
+            });
+        }
+    }
+    let mut silent_verbs: Vec<String> = Vec::new();
+    for provider in providers.iter().filter(|provider| provider.silent) {
+        for verb in &provider.verbs {
+            if !silent_verbs.contains(verb) {
+                silent_verbs.push(verb.clone());
+            }
+        }
+    }
+    let any = |verbs: Vec<String>| {
+        if verbs.is_empty() {
+            vec!["ANY".to_string()]
+        } else {
+            verbs
+        }
+    };
+    let mut selectors = Vec::new();
+    for provider in providers.iter().filter(|provider| !provider.silent) {
+        let verbs = if provider.http {
+            provider.verbs.clone()
+        } else {
+            silent_verbs.clone()
+        };
+        selectors.push(Selector {
+            verbs: any(verbs),
+            template: provider.template.clone(),
+            line: provider.attribute.line,
+            length: provider.attribute.length,
+        });
+    }
+    // Verb attributes with no template take the controller's, unless a
+    // `[Route]` took them.
+    if let Some(first) = providers.iter().find(|provider| provider.silent)
+        && providers
+            .iter()
+            .filter(|provider| !provider.silent)
+            .all(|provider| provider.http)
+    {
+        selectors.push(Selector {
+            verbs: any(silent_verbs),
+            template: None,
+            line: first.attribute.line,
+            length: first.attribute.length,
+        });
+    }
+    selectors
+}
+
+/// `text` without its leading and trailing `/`s.
+fn trim_slashes(text: &str) -> &str {
+    text.trim_matches('/')
+}
+
+/// The path an action template and a controller template make (upstream
+/// `aspnetRoutePath`): the action's alone when it starts with `/` or `~/`,
+/// else the two joined with one `/`, then the route tokens replaced;
+/// always one leading `/`, no trailing one.
+pub(crate) fn route_path(
+    controller_template: Option<&str>,
+    action_template: Option<&str>,
+    controller: &str,
+    action: &str,
+    area: Option<&str>,
+) -> String {
+    let absolute = action_template.is_some_and(|t| t.starts_with('/') || t.starts_with("~/"));
+    let template = if absolute {
+        let t = action_template.unwrap_or_default();
+        t.strip_prefix('~').unwrap_or(t).to_string()
+    } else {
+        let prefix = controller_template.unwrap_or_default();
+        let prefix = prefix.strip_prefix('~').unwrap_or(prefix);
+        [
+            trim_slashes(prefix),
+            trim_slashes(action_template.unwrap_or_default()),
+        ]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("/")
+    };
+    let replaced =
+        route_token().replace_all(&template, |token: &regex::Captures<'_>| {
+            match token[1].to_ascii_lowercase().as_str() {
+                "controller" => controller.to_string(),
+                "action" => action.to_string(),
+                _ => area.map_or_else(|| token[0].to_string(), str::to_string),
+            }
+        });
+    format!("/{}", trim_slashes(&replaced))
+}
+
+/// A controller's name as `[controller]` reads it: its class name without a
+/// `Controller` suffix.
+fn controller_name(class: &str) -> &str {
+    match class.strip_suffix("Controller") {
+        Some(stem) if !stem.is_empty() => stem,
+        _ => class,
+    }
+}
+
+/// An action's name as `[action]` reads it from its method: without an
+/// `Async` suffix.
+fn action_name(method: &str) -> &str {
+    match method.strip_suffix("Async") {
+        Some(stem) if !stem.is_empty() => stem,
+        _ => method,
+    }
+}
+
+/// The routes ASP.NET attribute routing gives the actions of a C# source
+/// (upstream `aspnetAttributeRoutes`), `text` the source and its
+/// comment-stripped text. A route of a controller that takes its template
+/// from a base in another file is named with no area, as post-extraction
+/// names it once that base is read, so the name its own file gives it is
+/// the one post-extraction gives back when the base goes.
+pub(crate) fn attribute_routes(text: &OffsetText<'_>) -> Vec<AspnetRoute> {
+    if !routing_attribute().is_match(&text.safe) {
+        return Vec::new();
+    }
+    let blanked = OffsetText::new(text.content, blank_directives(&text.safe));
+    let scan = scan_declarations(&blanked);
+    let mut routes = Vec::new();
+    for action in &scan.actions {
+        if action
+            .attributes
+            .iter()
+            .any(|attribute| attribute.name == "NonAction")
+        {
+            continue;
+        }
+        let selectors = selectors_of(&action.attributes);
+        if selectors.is_empty() {
+            continue;
+        }
+        let class = action.class.map(|at| &scan.classes[at]);
+        let controller = class.map_or("", |class| controller_name(&class.name));
+        let action_name = action
+            .attributes
+            .iter()
+            .find(|attribute| attribute.name == "ActionName")
+            .and_then(|attribute| attribute.positional.first().cloned().flatten())
+            .unwrap_or_else(|| action_name(&action.method).to_string());
+        let templates = action
+            .class
+            .map(|at| scan.templates[at].clone())
+            .unwrap_or_default();
+        let inherit_from = templates
+            .inherit_from
+            .as_ref()
+            .filter(|_| templates.templates.is_empty());
+        let area = if inherit_from.is_some() {
+            None
+        } else {
+            class.and_then(|class| {
+                class
+                    .attributes
+                    .iter()
+                    .find(|attribute| attribute.name == "Area")
+                    .and_then(|attribute| attribute.positional.first().cloned().flatten())
+            })
+        };
+        let controller_templates: Vec<Option<Option<String>>> = if templates.templates.is_empty() {
+            vec![None]
+        } else {
+            templates.templates.iter().cloned().map(Some).collect()
+        };
+        for selector in &selectors {
+            let action_template = match &selector.template {
+                // A template that is no literal gives no route.
+                Some(None) => continue,
+                Some(Some(template)) => Some(template.clone()),
+                None => None,
+            };
+            for controller_template in &controller_templates {
+                // A controller template that is no literal gives no route.
+                let controller_template = match controller_template {
+                    None => None,
+                    Some(None) => continue,
+                    Some(Some(template)) => Some(template.as_str()),
+                };
+                let path = route_path(
+                    controller_template,
+                    action_template.as_deref(),
+                    controller,
+                    &action_name,
+                    area.as_deref(),
+                );
+                for method in &selector.verbs {
+                    routes.push(AspnetRoute {
+                        method: method.clone(),
+                        path: path.clone(),
+                        line: selector.line,
+                        length: selector.length,
+                        handler: action.method.clone(),
+                        inherit: inherit_from.map(|base| Inherit {
+                            base: base.clone(),
+                            controller: controller.to_string(),
+                            action: action_name.clone(),
+                            template: action_template.clone(),
+                        }),
+                    });
+                }
+            }
+        }
+    }
+    routes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_paths_join_trim_and_replace_tokens() {
+        let path =
+            |ct: Option<&str>, at: Option<&str>| route_path(ct, at, "Users", "List", Some("Admin"));
+        assert_eq!(path(None, None), "/");
+        assert_eq!(path(Some("/api//"), Some("x//")), "/api/x");
+        assert_eq!(path(Some("api"), Some("//x/")), "/x");
+        assert_eq!(path(Some("~/api"), Some("x")), "/api/x");
+        assert_eq!(path(Some("api"), Some("/x")), "/x");
+        assert_eq!(path(Some("api"), Some("~/x")), "/x");
+        // `~` without a slash is part of the template.
+        assert_eq!(path(Some("api"), Some("~x")), "/api/~x");
+        assert_eq!(
+            path(Some("[Area]/[CONTROLLER]"), Some("[action]/[other]")),
+            "/Admin/Users/List/[other]"
+        );
+        assert_eq!(
+            route_path(Some("[area]/[controller]"), None, "Users", "List", None),
+            "/[area]/Users"
+        );
+    }
+
+    /// The method's `(` is the window's last code unit at 599 past the
+    /// `]`, out of it at 600.
+    #[test]
+    fn a_method_head_ends_within_600_code_units_of_its_attributes() {
+        let routes_at = |spaces: usize| {
+            let src = format!(
+                "[HttpGet]\n{}public IActionResult X() => Ok();\n",
+                " ".repeat(spaces)
+            );
+            attribute_routes(&OffsetText::csharp(&src)).len()
+        };
+        assert_eq!(routes_at(576), 1);
+        assert_eq!(routes_at(577), 0);
+    }
+
+    #[test]
+    fn names_drop_their_suffixes_only_after_a_stem() {
+        assert_eq!(controller_name("UsersController"), "Users");
+        assert_eq!(controller_name("Controller"), "Controller");
+        assert_eq!(action_name("ListAsync"), "List");
+        assert_eq!(action_name("Async"), "Async");
+    }
+
+    #[test]
+    fn literals_end_where_csharp_ends_them() {
+        let end = |s: &str| literal_end(s.as_bytes(), 0);
+        assert_eq!(end("\"a\\\"b\" x"), 6);
+        assert_eq!(end("@\"a\"\"b\" x"), 7);
+        assert_eq!(end("$@\"a\" x"), 5);
+        assert_eq!(end("\"\"\"a\"\"b\"\"\" x"), 10);
+        assert_eq!(end("\"\"\"\"a\"\"\" x\"\"\"\" y"), 14);
+        assert_eq!(end("\"open\nnext"), 5);
+        assert_eq!(end("'x' y"), 3);
+        assert_eq!(end("'\\'' y"), 4);
+        assert_eq!(end("'\\U0001F600' y"), 12);
+        // A quote closed past C#'s longest char literal opens none.
+        assert_eq!(end("'abcdefghijklmnopq' y"), 1);
+        assert_eq!(end("'open\n'"), 1);
+        assert_eq!(end("x"), 0);
+        assert_eq!(end("@x"), 0);
+    }
+
+    #[test]
+    fn a_line_of_unclosed_quotes_is_read_in_linear_time() {
+        // Quadratic, this line takes seconds; linear, milliseconds.
+        let line = "'\\".repeat(60_000);
+        let src = format!(
+            "public class AController\n{{\n{line};\n    [HttpGet(\"x\")]\n    public IActionResult X() => Ok();\n}}\n"
+        );
+        let text = OffsetText::csharp(&src);
+        let started = std::time::Instant::now();
+        let routes = attribute_routes(&text);
+        assert_eq!(routes.len(), 1);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn preprocessor_lines_are_blanked_after_every_line_terminator() {
+        let blanked = blank_directives("a\n  #if X\nb\r#region\u{2028}c\n\u{2029}\t#endif\n#");
+        let spaces = |count: usize| " ".repeat(count);
+        assert_eq!(
+            blanked,
+            format!(
+                "a\n{}\nb\r{}\n\u{2029}{}\n ",
+                spaces(7),
+                spaces(11),
+                spaces(7)
+            )
+        );
+        assert_eq!(blank_directives("a # b\n"), "a # b\n");
+    }
+
+    #[test]
+    fn string_values_are_plain_or_verbatim_literals() {
+        assert_eq!(string_value(" \"a\\/b\" "), Some("a/b".to_string()));
+        assert_eq!(string_value("@\"a\"\"b\""), Some("a\"b".to_string()));
+        assert_eq!(string_value("\u{feff}\"x\""), Some("x".to_string()));
+        assert_eq!(string_value("\u{85}\"x\""), None);
+        assert_eq!(string_value("$\"x\""), None);
+        assert_eq!(string_value("Routes.List"), None);
+        assert_eq!(string_value("\"a\"b\""), None);
+    }
+
+    #[test]
+    fn a_section_reads_targets_qualified_names_and_named_arguments() {
+        let attributes = parse_section(
+            "method: Microsoft.AspNetCore.Mvc.HttpGetAttribute(template: \"a\", Name = \"n\"),\n Route(\"b\", Order = 1), Obsolete",
+            3,
+            9,
+        );
+        let read: Vec<String> = attributes
+            .into_iter()
+            .map(|a| format!("{} {} {:?} {:?}", a.name, a.line, a.positional, a.named))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                r#"HttpGet 3 [] [("template", Some("a")), ("Name", Some("n"))]"#,
+                r#"Route 4 [Some("b")] [("Order", None)]"#,
+                "Obsolete 4 [] []",
+            ]
+        );
+    }
+}

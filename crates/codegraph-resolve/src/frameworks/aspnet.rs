@@ -9,17 +9,19 @@
 //! ASP.NET in its source.
 //!
 //! A `.cs` file's comment-stripped text gives four kinds of routes, each
-//! with a reference to its handler by name: an action's verb attribute
-//! (`[HttpGet("{id}")]`) under the class's `[Route]` prefix, referencing the
-//! method it decorates; a minimal API (`app.MapGet("api/todos", GetTodos)`);
+//! with a reference to its handler by name: an action's attribute routes,
+//! named the way ASP.NET Core builds them ([`super::aspnet_routes`], #3389),
+//! referencing the method they decorate; a minimal API
+//! (`app.MapGet("api/todos", GetTodos)`);
 //! an endpoint group's route (`group.MapPost(CreateTodoItem)` in a class,
 //! the class naming the group); and a FastEndpoints endpoint's
 //! (`Get("/Contributors")` in an endpoint class's `Configure()`),
 //! referencing the class's `HandleAsync` or `ExecuteAsync`.
 //! [`AspnetResolver::post_extract`] names a FastEndpoints route whose path
-//! is a constant (`Post(Request.Route)`) by the constant's value, and an
+//! is a constant (`Post(Request.Route)`) by the constant's value, an
 //! endpoint group's routes under the app's `MapGroup($"/api/{groupName}")`
-//! head.
+//! head, and the attribute routes of a controller with no `[Route]` of its
+//! own from the template of the base class it derives from in another file.
 //!
 //! Resolution guesses the class or interface a C# or Razor name
 //! conventionally names, in upstream's order: `…Controller`, `…Service` or
@@ -29,9 +31,10 @@
 //! Rust's own (KNOWN_DIFFS, KEEP-RUST): a rule whose tier declines (two
 //! candidates, or one in another code family) ends the chain, as Spring's;
 //! a constant renames its routes only when every class or struct of its name
-//! that declares it gives the same value; and a route whose constant or
-//! group head is gone gets back the name its own file gives it, so a sync
-//! converges with a full index.
+//! that declares it gives the same value; a base class names an inherited
+//! route's template only when one C# class has its name, at every step; and
+//! a route whose constant, group head or base template is gone gets back
+//! the name its own file gives it, so a sync converges with a full index.
 //!
 //! Offsets are byte offsets. Comments are blanked byte for byte
 //! ([`crate::strip_comments::strip_java_comments_keeping_offsets`]: upstream
@@ -46,6 +49,7 @@ use std::sync::{Arc, OnceLock};
 use codegraph_core::types::{EdgeKind, Language, Node, NodeKind};
 use regex::Regex;
 
+use super::aspnet_routes::{self, BASE_FILES, Inherit, Scan};
 use super::js_scan::{JS_SPACE, is_js_space};
 use super::name_heuristic::{NamePick, PickOptions, pick_by_name_outcome};
 use super::offset_text::OffsetText;
@@ -103,19 +107,17 @@ const ATTRIBUTE_NEEDLES: [&str; 7] = [
 ];
 
 /// What a file's source holds when any of its four readings finds a route:
-/// a verb attribute's `[Http`, a minimal API's or a group's `.Map`, an
-/// endpoint's `Configure`. The comment stripper only ever blanks text, so
-/// the stripped text holds none of them when the source does not.
-const ROUTE_NEEDLES: [&str; 3] = ["[Http", ".Map", "Configure"];
+/// a routing attribute's `Http…`, `Route` or `AcceptVerbs` (spaces and a
+/// namespace may come between its `[` and its name), a minimal API's or a
+/// group's `.Map`, an endpoint's `Configure`. The comment stripper only ever
+/// blanks text, so the stripped text holds none of them when the source
+/// does not.
+const ROUTE_NEEDLES: [&str; 5] = ["Http", "Route", "AcceptVerbs", ".Map", "Configure"];
 
 /// The files detection and the group head's search read at once: a batch
 /// that decides ends the scan, as upstream's one-by-one read ends at that
 /// file.
 const READ_BATCH: usize = 256;
-
-/// How far after a verb attribute the method it decorates is looked for, in
-/// UTF-16 code units (upstream's `slice(…, … + 600)`).
-const ACTION_WINDOW: usize = 600;
 
 /// How far after an endpoint's `Configure()` a verb call starts, in UTF-16
 /// code units (upstream's `configure.index + 3000`).
@@ -175,14 +177,6 @@ patterns! {
     source_attribute = r"\[(?:ApiController|Route|Http(?:Get|Post|Put|Patch|Delete))(?-u:\b)";
     /// A model's name (upstream's Pattern 4).
     model_name = r"^[A-Z][a-zA-Z]+$";
-    /// The class's `[Route("prefix")]`: one whose attributes and modifiers
-    /// lead to `class`.
-    class_route = r#"\[Route{S}*\({S}*"([^"]+)"[^)]*\)\]{S}*(?:\[[^\]]*\]{S}*)*(?:public{S}+|sealed{S}+|abstract{S}+|partial{S}+)*class(?-u:\b)"#;
-    /// An action's verb attribute, bare or with a path.
-    verb_attribute = r#"\[(HttpGet|HttpPost|HttpPut|HttpPatch|HttpDelete)(?:{S}*\({S}*"([^"]+)"[^)]*\))?{S}*\]"#;
-    /// The method a verb attribute decorates: its access, return type and
-    /// name.
-    action_method = r"(?:public|private|protected|internal){S}+[{W}<>,{S}\[\]?.]+?{S}+([{W}]+){S}*\(";
     /// A minimal API, path first: `.MapGet("path", handler`.
     minimal_api = r#"\.Map(Get|Post|Put|Patch|Delete){S}*\({S}*"([^"]+)"{S}*,{S}*([^,)]+)"#;
     /// A handler expression's last identifier, once its spaces are gone
@@ -222,6 +216,10 @@ patterns! {
     group_head_name = r#"\$"([^"{]*)\{{S}*(?:groupName|type\.Name|name|prefix){S}*\}""#;
     /// The app's group head before any hole: `MapGroup($"/api/{`.
     group_head_map = r#"MapGroup\({S}*\$"([^"{]*)\{"#;
+    /// An inherited attribute route's qualified name: the base it takes
+    /// its template from, its controller, action, verb and the action's
+    /// template as JSON (upstream `INHERITED_ROUTE`).
+    inherited_route_name = r"::aspnet-base:([A-Za-z_][{W}]*):([A-Za-z_][{W}]*):([A-Za-z_][{W}]*):([A-Z]+):({D}*)$";
 }
 
 pub struct AspnetResolver;
@@ -380,9 +378,10 @@ impl FrameworkResolver for AspnetResolver {
 
     /// Route names only the whole repository can give (upstream
     /// `postExtract`): a FastEndpoints route's constant path, an endpoint
-    /// group's head. Every pass recomputes both from the routes' qualified
-    /// names; a route whose constant or head is gone gets back its own
-    /// file's name (KEEP-RUST: upstream keeps the last one it gave).
+    /// group's head, an inherited controller template. Every pass recomputes
+    /// them from the routes' qualified names; a route whose constant, head or
+    /// base template is gone gets back its own file's name (KEEP-RUST:
+    /// upstream keeps the last one it gave).
     fn post_extract(&self, context: &dyn ResolutionContext) -> Option<Vec<Node>> {
         let routes: Vec<Arc<Node>> = context
             .get_nodes_by_kind_shared(NodeKind::Route)
@@ -395,6 +394,7 @@ impl FrameworkResolver for AspnetResolver {
         }
         constant_route_names(&routes, context, &mut updates);
         group_route_names(&routes, context, &mut updates);
+        inherited_route_names(&routes, context, &mut updates);
         Some(updates)
     }
 }
@@ -489,37 +489,36 @@ impl Source<'_> {
         }
     }
 
-    /// `[HttpGet]`, `[HttpGet("path")]`, `[HttpPost("path", Name="x")]`,
-    /// bare or with a path, under the class's first `[Route]` prefix, each
-    /// referencing the next method declared within the window.
+    /// The attribute routes of the file's actions, as ASP.NET Core builds
+    /// them ([`aspnet_routes::attribute_routes`]), each referencing its
+    /// action's method; a route of the same line, verb and path once. A
+    /// controller that takes its template from a base in another file names
+    /// its routes with none until [`inherited_route_names`] reads the base:
+    /// the qualified name keeps what the route is made of.
     fn attribute_routes(&self, result: &mut FrameworkResolverExtractionResult) {
-        let text = self.text;
-        let prefix = class_route()
-            .captures(&text.safe)
-            .map_or_else(String::new, |found| self.capture(found.get(1)));
-        for found in verb_attribute().captures_iter(&text.safe) {
-            let whole = found.get(0).expect("whole match");
-            let method = found[1]
-                .strip_prefix("Http")
-                .unwrap_or(&found[1])
-                .to_ascii_uppercase();
-            let route_path = join_cs_path(&prefix, &self.capture(found.get(2)));
-            let line = text.line_at(whole.start());
-            let id = format!("route:{}:{line}:{method}:{route_path}", self.file_path);
+        let mut seen = std::collections::HashSet::new();
+        for route in aspnet_routes::attribute_routes(self.text) {
+            let id = format!(
+                "route:{}:{}:{}:{}",
+                self.file_path, route.line, route.method, route.path
+            );
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            let qualified_name = match &route.inherit {
+                Some(inherit) => inherited_qualified_name(self.file_path, &route.method, inherit),
+                None => format!("{}::route:{}", self.file_path, route.path),
+            };
             result.nodes.push(self.route(
                 id.clone(),
-                format!("{method} {route_path}"),
-                format!("{}::route:{route_path}", self.file_path),
-                line,
-                text.units(whole.start(), whole.end()),
+                format!("{} {}", route.method, route.path),
+                qualified_name,
+                route.line,
+                route.length,
             ));
-            // The match ends at its `]`, a whole character.
-            let tail = text.units_after(whole.end(), ACTION_WINDOW);
-            if let Some(handler) = action_method().captures(&tail) {
-                result
-                    .references
-                    .push(self.reference(&id, handler[1].to_string(), line));
-            }
+            result
+                .references
+                .push(self.reference(&id, route.handler, route.line));
         }
     }
 
@@ -766,6 +765,128 @@ fn group_route_names(
     }
 }
 
+/// An inherited attribute route's qualified name (upstream's
+/// `${filePath}::aspnet-base:${base}:${controller}:${action}:${method}:${JSON.stringify(template)}`).
+fn inherited_qualified_name(file_path: &str, method: &str, inherit: &Inherit) -> String {
+    format!(
+        "{file_path}::aspnet-base:{}:{}:{}:{method}:{}",
+        inherit.base,
+        inherit.controller,
+        inherit.action,
+        serde_json::to_string(&inherit.template).expect("a string or null")
+    )
+}
+
+/// The attribute routes of a controller with no `[Route]` of its own,
+/// named from the nearest base class that declares one, wherever it is
+/// (upstream `inheritedControllerRoutes`; jellyfin's controllers derive
+/// from `BaseJellyfinApiController`, whose `[Route("[controller]")]` names
+/// `/Audio/{itemId}/stream`). Only the first such template names a route,
+/// and with no area, as upstream. Rust's own (KEEP-RUST): each base on the
+/// way is read only when one C# class has its name; with none, or several,
+/// or no template within [`BASE_FILES`] files, the route gets back the name
+/// its own file gives it.
+///
+/// Linear in the routes and the base files' sizes: a pass reads and scans
+/// each base file once and answers each base name once per step.
+fn inherited_route_names(
+    routes: &[Arc<Node>],
+    context: &dyn ResolutionContext,
+    updates: &mut Vec<Node>,
+) {
+    let mut bases = BaseTemplates {
+        context,
+        scans: HashMap::new(),
+        answers: HashMap::new(),
+    };
+    for route in routes {
+        let Some(found) = inherited_route_name().captures(&route.qualified_name) else {
+            continue;
+        };
+        let (base, controller, action, method) = (&found[1], &found[2], &found[3], &found[4]);
+        let Ok(action_template) = serde_json::from_str::<Option<String>>(&found[5]) else {
+            continue;
+        };
+        let template = bases.template(base, 0, &mut Vec::new());
+        let path = aspnet_routes::route_path(
+            template.as_deref(),
+            action_template.as_deref(),
+            controller,
+            action,
+            None,
+        );
+        let name = format!("{method} {path}");
+        if name != route.name {
+            let mut updated = Node::clone(route);
+            updated.name = name;
+            updates.push(updated);
+        }
+    }
+}
+
+/// One post-extraction pass's base class lookups.
+struct BaseTemplates<'c> {
+    context: &'c dyn ResolutionContext,
+    /// Each base file's scan, `None` when it cannot be read.
+    scans: HashMap<String, Option<Scan>>,
+    /// Each base name's answer at each step.
+    answers: HashMap<(String, usize), Option<String>>,
+}
+
+impl BaseTemplates<'_> {
+    /// The first `[Route]` template the C# class `name` passes to its
+    /// subclasses, `depth` files from the route's controller (upstream
+    /// `inheritedTemplate`); `visiting` holds the names this lookup is
+    /// under, so a cycle finds nothing.
+    fn template(&mut self, name: &str, depth: usize, visiting: &mut Vec<String>) -> Option<String> {
+        let key = (name.to_string(), depth);
+        if let Some(answer) = self.answers.get(&key) {
+            return answer.clone();
+        }
+        if visiting.iter().any(|seen| seen == name) {
+            return None;
+        }
+        visiting.push(name.to_string());
+        let answer = self.lookup(name, depth, visiting);
+        visiting.pop();
+        self.answers.insert(key, answer.clone());
+        answer
+    }
+
+    fn lookup(&mut self, name: &str, depth: usize, visiting: &mut Vec<String>) -> Option<String> {
+        let declaration = sole(
+            self.context
+                .get_nodes_by_name_shared(name)
+                .into_iter()
+                .filter(|node| node.language == Language::CSharp && node.kind == NodeKind::Class),
+        )?;
+        let context = self.context;
+        let scan = self
+            .scans
+            .entry(declaration.file_path.clone())
+            .or_insert_with(|| {
+                context
+                    .read_file_shared(&declaration.file_path)
+                    .map(|content| {
+                        let text = OffsetText::csharp(&content);
+                        aspnet_routes::scan_declarations(&OffsetText::new(
+                            &content,
+                            aspnet_routes::blank_directives(&text.safe),
+                        ))
+                    })
+            })
+            .as_ref()?;
+        let (templates, next) = scan.declared_templates(name)?;
+        if let Some(first) = templates.into_iter().next() {
+            return Some(first);
+        }
+        let next = next?;
+        (depth + 1 < BASE_FILES)
+            .then(|| self.template(&next, depth + 1, visiting))
+            .flatten()
+    }
+}
+
 /// The app's group head (`/api/` in `MapGroup($"/api/{groupName}")`): the
 /// first of the `.cs` files holding `MapGroup`, in path order and at most
 /// [`HEAD_FILES`] of them, that writes one decides; `None` when none does
@@ -999,8 +1120,10 @@ public IActionResult ListUsers() { return Ok(); }
 
     // -- Extraction: attribute routes -----------------------------------------
 
+    /// Only a public method is an action; a template starting with `/`
+    /// stands alone.
     #[test]
-    fn the_class_route_prefixes_bare_and_pathed_attributes() {
+    fn the_class_route_prefixes_bare_and_pathed_attributes_of_public_actions() {
         let src = "
 [ApiController]
 [Route(\"api/[controller]\")]
@@ -1027,37 +1150,22 @@ public sealed class UsersController : ControllerBase
         assert_eq!(
             routes_and_handlers(&result),
             [
-                (
-                    "GET /api/[controller]".to_string(),
-                    Some("List".to_string())
-                ),
-                (
-                    "GET /api/[controller]/{id}".to_string(),
-                    Some("Get".to_string())
-                ),
-                (
-                    "POST /api/[controller]/absolute".to_string(),
-                    Some("Create".to_string())
-                ),
-                (
-                    "PATCH /api/[controller]/{id}/name".to_string(),
-                    Some("Rename".to_string())
-                ),
-                (
-                    "DELETE /api/[controller]".to_string(),
-                    Some("Remove".to_string())
-                ),
+                ("GET /api/Users".to_string(), Some("List".to_string())),
+                ("GET /api/Users/{id}".to_string(), Some("Get".to_string())),
+                ("POST /absolute".to_string(), Some("Create".to_string())),
             ]
         );
         assert_eq!(
             result.nodes[0].qualified_name,
-            "Controllers/UsersController.cs::route:/api/[controller]"
+            "Controllers/UsersController.cs::route:/api/Users"
         );
         assert_eq!(result.nodes[0].end_column, "[HttpGet]".len() as i64);
     }
 
+    /// An action's `[Route]` is a route of its own, serving every verb, not
+    /// a prefix of its verb attribute's.
     #[test]
-    fn only_a_route_on_a_class_is_its_prefix() {
+    fn an_actions_route_is_no_prefix_of_its_verb_attribute() {
         let src = "
 public class ReportsController : Controller
 {
@@ -1068,12 +1176,12 @@ public class ReportsController : Controller
 ";
         assert_eq!(
             names(&aspnet("ReportsController.cs", src)),
-            ["GET /summary"]
+            ["ANY /reports", "GET /summary"]
         );
     }
 
     #[test]
-    fn the_first_class_route_prefixes_every_class_of_the_file() {
+    fn each_class_route_prefixes_its_own_classs_actions() {
         let src = "
 [Route(\"a\")]
 public class A : Controller { [HttpGet(\"x\")] public IActionResult X() => View(); }
@@ -1082,7 +1190,7 @@ public class B : Controller { [HttpGet(\"y\")] public IActionResult Y() => View(
 ";
         assert_eq!(
             names(&aspnet("Controllers.cs", src)),
-            ["GET /a/x", "GET /a/y"]
+            ["GET /a/x", "GET /b/y"]
         );
     }
 
@@ -1101,7 +1209,7 @@ public abstract partial class AdminController : Controller
     }
 
     #[test]
-    fn every_access_modifier_leads_to_an_action() {
+    fn only_a_public_method_is_an_action() {
         let src = "
 public class ItemsController : ControllerBase
 {
@@ -1110,9 +1218,12 @@ public class ItemsController : ControllerBase
 
     [HttpGet(\"b\")]
     protected IActionResult B() => Ok();
+
+    [HttpGet(\"c\")]
+    public static IActionResult C() => Ok();
 }
 ";
-        assert_eq!(targets(&aspnet("ItemsController.cs", src)), ["A", "B"]);
+        assert_eq!(targets(&aspnet("ItemsController.cs", src)), ["C"]);
     }
 
     #[test]
@@ -1146,38 +1257,39 @@ public class ItemsController : ControllerBase
     }
 
     #[test]
-    fn an_action_method_is_looked_for_within_600_utf16_units() {
+    fn what_an_attribute_list_decorates_is_read_within_600_utf16_units() {
         let source = |filler: String, method: &str| {
             format!("[HttpGet]\n{filler}\npublic IActionResult {method}() {{}}\n")
         };
         let emoji = |count: usize| "\u{1F600}".repeat(count);
-        // An emoji is two code units, blanked in a comment and kept in a
-        // string literal: the far method's `(` is past the window in code
-        // units (611 and 627 of them), not in characters.
-        for (near, far) in [
-            (format!("/*{}*/", emoji(280)), format!("/*{}*/", emoji(290))),
-            (
-                format!("const string S = \"{}\";", emoji(270)),
-                format!("const string S = \"{}\";", emoji(290)),
-            ),
-        ] {
-            assert_eq!(
-                targets(&aspnet("NearController.cs", &source(near, "Near"))),
-                ["Near"]
-            );
-            let result = aspnet("FarController.cs", &source(far, "Far"));
-            assert_eq!(names(&result), ["GET /"]);
-            assert!(result.references.is_empty(), "{:?}", targets(&result));
-        }
+        // An emoji is two code units, blanked in a comment: the far method's
+        // `(` is past the window in code units (611 of them), not in
+        // characters, and a method out of reach is no action.
+        let near = aspnet(
+            "NearController.cs",
+            &source(format!("/*{}*/", emoji(280)), "Near"),
+        );
+        assert_eq!(names(&near), ["GET /"]);
+        assert_eq!(targets(&near), ["Near"]);
+        let far = aspnet(
+            "FarController.cs",
+            &source(format!("/*{}*/", emoji(290)), "Far"),
+        );
+        assert!(far.nodes.is_empty(), "{:?}", names(&far));
+        // The attributes decorate the field in between, which is no action.
+        let field = aspnet(
+            "FieldController.cs",
+            &source(format!("const string S = \"{}\";", emoji(10)), "Field"),
+        );
+        assert!(field.nodes.is_empty(), "{:?}", names(&field));
     }
 
     #[test]
-    fn a_non_ascii_method_name_is_no_handler() {
-        // JavaScript's `\w` is ASCII: `Listé` is no `(\w+)\s*\(`.
+    fn a_non_ascii_method_name_is_no_action() {
+        // JavaScript's `\w` is ASCII: `Listé` is no `([A-Za-z_]\w*)\s*\(`.
         let src = "[HttpGet]\npublic IActionResult List\u{e9}() => Ok();\n";
         let result = aspnet("UsersController.cs", src);
-        assert_eq!(names(&result), ["GET /"]);
-        assert!(result.references.is_empty(), "{:?}", targets(&result));
+        assert!(result.nodes.is_empty(), "{:?}", names(&result));
     }
 
     #[test]
@@ -2541,8 +2653,8 @@ public class ItemsController : ControllerBase
     fn an_attribute_in_a_string_or_on_a_non_action_names_no_route() {
         let src = r#"public class FakesController : Controller
 {
-    public string Text = "[HttpDelete] public IActionResult Fake() => Ok();";
-    public string Verbatim = @"[HttpPut] public IActionResult Raw() => Ok();";
+    public string Text = "x; [HttpDelete] public IActionResult Fake() => Ok();";
+    public string Verbatim = @"x; [HttpPut] public IActionResult Raw() => Ok();";
 
     [NonAction]
     [HttpGet("x")]
@@ -2555,6 +2667,29 @@ public class ItemsController : ControllerBase
         assert_eq!(
             routes("Controllers/FakesController.cs", src),
             ["10 GET /real -> Real"]
+        );
+    }
+
+    /// A controller with no `[Route]` takes its nearest base's in its own
+    /// file, at extraction already.
+    #[test]
+    fn a_controller_takes_its_bases_template_from_its_own_file() {
+        let src = r#"[Route("api/[controller]")]
+public abstract class ApiController : ControllerBase
+{
+}
+
+public class ItemsController : ApiController
+{
+    [HttpGet("{id}")]
+    public IActionResult Get(int id) => Ok();
+}
+"#;
+        let result = aspnet("Controllers/ItemsController.cs", src);
+        assert_eq!(names(&result), ["GET /api/Items/{id}"]);
+        assert_eq!(
+            result.nodes[0].qualified_name,
+            "Controllers/ItemsController.cs::route:/api/Items/{id}"
         );
     }
 
