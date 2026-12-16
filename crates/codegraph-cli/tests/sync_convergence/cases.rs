@@ -10935,6 +10935,212 @@ pub fn python_inherited_classmethod_follows_a_base_two_levels_above_the_changed_
         .edge_after("function make", "calls", "method Other::create")
 }
 
+// ----- a Python base list read whole ------------------------------------------
+//
+// A Python class's bases are read from its `class` line to the `)` closing
+// the list, past a PEP 695 type parameter list, without their type arguments
+// (upstream `27c904b0`, `bea5e205`, `cd04b21a`), and a base a class's factory
+// builds gives the factory's class and argument (`e043efbc`). The
+// `class_heads` rows record what that reading gives, so a change of either
+// kind, in the subclass's own head or in its base's, moves a class-name call
+// in an unchanged file as a fresh index does.
+
+const PY_ROOTS: &str = "class Mixin:\n    pass\n\n\nclass Base:\n    @classmethod\n    def create(cls):\n        return cls()\n\n\nclass Other:\n    @classmethod\n    def create(cls):\n        return cls()\n";
+const PY_CHILD_SERVICE: &str =
+    "from pkg.child import Child\n\n\ndef make():\n    return Child.create()\n";
+const PY_CHILD_OF_MID: &str = "from pkg.mid import Mid\n\n\nclass Child(Mid):\n    pass\n";
+
+/// The second line of a wrapped base list changes in the subclass's head.
+pub fn python_multiline_base_second_line_changes() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Python])
+        .file("pkg/roots.py", PY_ROOTS)
+        .file(
+            "pkg/child.py",
+            "from pkg.roots import Base, Mixin, Other\n\n\nclass Child(\n    Mixin,\n    Base,\n):\n    pass\n",
+        )
+        .file("pkg/service.py", PY_CHILD_SERVICE)
+        .write(
+            "pkg/child.py",
+            "from pkg.roots import Base, Mixin, Other\n\n\nclass Child(\n    Mixin,\n    Other,\n):\n    pass\n",
+        )
+        .edge_before("function make", "calls", "method Base::create")
+        .edge_after("function make", "calls", "method Other::create")
+}
+
+/// The same in a base's head: the subclass and the call are unchanged.
+pub fn python_multiline_base_of_a_base_second_line_changes() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Python])
+        .file("pkg/roots.py", PY_ROOTS)
+        .file(
+            "pkg/mid.py",
+            "from pkg.roots import Base, Mixin, Other\n\n\nclass Mid(\n    Mixin,\n    Base,\n):\n    pass\n",
+        )
+        .file("pkg/child.py", PY_CHILD_OF_MID)
+        .file("pkg/service.py", PY_CHILD_SERVICE)
+        .write(
+            "pkg/mid.py",
+            "from pkg.roots import Base, Mixin, Other\n\n\nclass Mid(\n    Mixin,\n    Other,\n):\n    pass\n",
+        )
+        .edge_before("function make", "calls", "method Base::create")
+        .edge_after("function make", "calls", "method Other::create")
+}
+
+/// A PEP 695 type parameter list changes, a constraint tuple naming the old
+/// base, while the base list after it moves to another base: the
+/// constraint is no base.
+pub fn python_pep695_params_change() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Python])
+        .file("pkg/roots.py", PY_ROOTS)
+        .file(
+            "pkg/child.py",
+            "from pkg.roots import Base, Mixin, Other\n\n\nclass Child[T](Mixin, Base):\n    pass\n",
+        )
+        .file("pkg/service.py", PY_CHILD_SERVICE)
+        .write(
+            "pkg/child.py",
+            "from pkg.roots import Base, Mixin, Other\n\n\nclass Child[K, V: (Base, int)](\n    Mixin,\n    Other,\n):\n    pass\n",
+        )
+        .edge_before("function make", "calls", "method Base::create")
+        .edge_after("function make", "calls", "method Other::create")
+        .no_edge_after("function make", "calls", "method Base::create")
+}
+
+/// The same in a base's head.
+pub fn python_pep695_params_of_a_base_change() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Python])
+        .file("pkg/roots.py", PY_ROOTS)
+        .file(
+            "pkg/mid.py",
+            "from pkg.roots import Base, Mixin, Other\n\n\nclass Mid[T](Mixin, Base):\n    pass\n",
+        )
+        .file("pkg/child.py", PY_CHILD_OF_MID)
+        .file("pkg/service.py", PY_CHILD_SERVICE)
+        .write(
+            "pkg/mid.py",
+            "from pkg.roots import Base, Mixin, Other\n\n\nclass Mid[K, V: (Base, int)](Mixin, Other):\n    pass\n",
+        )
+        .edge_before("function make", "calls", "method Base::create")
+        .edge_after("function make", "calls", "method Other::create")
+        .no_edge_after("function make", "calls", "method Base::create")
+}
+
+const PY_MODELS: &str = "class User:\n    @classmethod\n    def save(cls):\n        return 1\n\n\nclass Account:\n    @classmethod\n    def save(cls):\n        return 2\n";
+const PY_CHILD_SAVE_SERVICE: &str = "from pkg.child import Child\n\n\ndef make():\n    return Child.create()\n\n\ndef keep():\n    return Child.save()\n";
+
+/// Only a base's type argument changes in the subclass's head: the class's
+/// supertypes are the same, and neither type argument's method is the
+/// class's.
+pub fn python_type_argument_only_changes() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Python])
+        .file("pkg/roots.py", PY_ROOTS)
+        .file("pkg/models.py", PY_MODELS)
+        .file(
+            "pkg/child.py",
+            "from pkg.roots import Base\nfrom pkg.models import Account, User\n\n\nclass Child(Base[User]):\n    pass\n",
+        )
+        .file("pkg/service.py", PY_CHILD_SAVE_SERVICE)
+        .write(
+            "pkg/child.py",
+            "from pkg.roots import Base\nfrom pkg.models import Account, User\n\n\nclass Child(Base[Account]):\n    pass\n",
+        )
+        .edge_throughout("function make", "calls", "method Base::create")
+        .no_edge_before("function keep", "calls", "method User::save")
+        .no_edge_after("function keep", "calls", "method Account::save")
+}
+
+/// The same in a base's head.
+pub fn python_type_argument_of_a_base_only_changes() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Python])
+        .file("pkg/roots.py", PY_ROOTS)
+        .file("pkg/models.py", PY_MODELS)
+        .file(
+            "pkg/mid.py",
+            "from pkg.roots import Base\nfrom pkg.models import Account, User\n\n\nclass Mid(Base[User]):\n    pass\n",
+        )
+        .file("pkg/child.py", PY_CHILD_OF_MID)
+        .file("pkg/service.py", PY_CHILD_SAVE_SERVICE)
+        .write(
+            "pkg/mid.py",
+            "from pkg.roots import Base\nfrom pkg.models import Account, User\n\n\nclass Mid(Base[Account]):\n    pass\n",
+        )
+        .edge_throughout("function make", "calls", "method Base::create")
+        .no_edge_before("function keep", "calls", "method User::save")
+        .no_edge_after("function keep", "calls", "method Account::save")
+}
+
+const PY_MANAGERS: &str = "class QuerySet:\n    @classmethod\n    def filter(cls):\n        return 1\n\n\nclass OtherQuerySet:\n    @classmethod\n    def filter(cls):\n        return 2\n\n\nclass BaseManager:\n    @classmethod\n    def from_queryset(cls, queryset_class):\n        return cls\n\n    @classmethod\n    def get_queryset(cls):\n        return 1\n\n\nclass OtherManager:\n    @classmethod\n    def from_queryset(cls, queryset_class):\n        return cls\n\n    @classmethod\n    def get_queryset(cls):\n        return 2\n";
+const PY_MANAGER_BASE: &str = "from pkg.managers import BaseManager, OtherManager, OtherQuerySet, QuerySet\n\n\nclass Manager(BaseManager.from_queryset(QuerySet)):\n    pass\n";
+const PY_MANAGER_OTHER: &str = "from pkg.managers import BaseManager, OtherManager, OtherQuerySet, QuerySet\n\n\nclass Manager(OtherManager.from_queryset(OtherQuerySet)):\n    pass\n";
+
+/// A base a class's factory builds changes its class and argument in the
+/// subclass's head.
+pub fn python_factory_base_changes() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Python])
+        .file("pkg/managers.py", PY_MANAGERS)
+        .file("pkg/manager.py", PY_MANAGER_BASE)
+        .file(
+            "pkg/service.py",
+            "from pkg.manager import Manager\n\n\ndef queryset():\n    return Manager.get_queryset()\n\n\ndef filtered():\n    return Manager.filter()\n",
+        )
+        .write("pkg/manager.py", PY_MANAGER_OTHER)
+        .edge_before("function queryset", "calls", "method BaseManager::get_queryset")
+        .edge_before("function filtered", "calls", "method QuerySet::filter")
+        .edge_after("function queryset", "calls", "method OtherManager::get_queryset")
+        .edge_after("function filtered", "calls", "method OtherQuerySet::filter")
+}
+
+/// The same in a base's head.
+pub fn python_factory_base_of_a_base_changes() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Python])
+        .file("pkg/managers.py", PY_MANAGERS)
+        .file("pkg/manager.py", PY_MANAGER_BASE)
+        .file(
+            "pkg/site.py",
+            "from pkg.manager import Manager\n\n\nclass SiteManager(Manager):\n    pass\n",
+        )
+        .file(
+            "pkg/service.py",
+            "from pkg.site import SiteManager\n\n\ndef queryset():\n    return SiteManager.get_queryset()\n\n\ndef filtered():\n    return SiteManager.filter()\n",
+        )
+        .write("pkg/manager.py", PY_MANAGER_OTHER)
+        .edge_before("function queryset", "calls", "method BaseManager::get_queryset")
+        .edge_before("function filtered", "calls", "method QuerySet::filter")
+        .edge_after("function queryset", "calls", "method OtherManager::get_queryset")
+        .edge_after("function filtered", "calls", "method OtherQuerySet::filter")
+}
+
+/// More unresolved `….create` calls than one tail retries in a sync, through
+/// receivers nothing types.
+static UNTYPED_CREATE_CALLS: LazyLock<String> = LazyLock::new(|| {
+    let mut text = String::from("def noise():\n");
+    for index in 0..501 {
+        text.push_str(&format!("    n{index}.create({index})\n"));
+    }
+    text
+});
+
+/// A wrapped base list gains, on its second line, the base whose method a
+/// parked class-name call names, however many parked calls share its
+/// name's tail.
+pub fn python_multiline_base_gains_a_base_past_tail_ceiling() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Python])
+        .file("pkg/roots.py", PY_ROOTS)
+        .file("pkg/blank.py", "class Blank:\n    pass\n")
+        .file(
+            "pkg/child.py",
+            "from pkg.roots import Base, Mixin, Other\nfrom pkg.blank import Blank\n\n\nclass Child(\n    Mixin,\n    Blank,\n):\n    pass\n",
+        )
+        .file("pkg/service.py", PY_CHILD_SERVICE)
+        .file("noise.py", UNTYPED_CREATE_CALLS.as_str())
+        .write(
+            "pkg/child.py",
+            "from pkg.roots import Base, Mixin, Other\nfrom pkg.blank import Blank\n\n\nclass Child(\n    Mixin,\n    Base,\n):\n    pass\n",
+        )
+        .no_edge_before("function make", "calls", "method Base::create")
+        .no_edge_before("function make", "calls", "method Other::create")
+        .edge_after("function make", "calls", "method Base::create")
+}
+
 /// Five levels up the base is in reach; the fourth class's head changed to
 /// one more level puts it at the sixth, past the walk.
 pub fn python_inherited_classmethod_leaves_a_base_pushed_past_five_levels() -> Case {

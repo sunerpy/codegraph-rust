@@ -10321,6 +10321,58 @@ pub(crate) mod tests {
         assert_eq!(take_dependent_refreshes(), [refresh("svc.py", false, true)]);
     }
 
+    /// Upstream `cd04b21a`: a Python base's type argument is no supertype,
+    /// so a class-head row records `Repo(Base[User])` as `Base` alone. An
+    /// edit of the type argument alone (`Base[User]` to `Base[Account]`)
+    /// changes no row and re-resolves no other file: the calls through the
+    /// class name in an unchanged module stay where a fresh index puts them.
+    #[test]
+    fn a_python_type_argument_edit_re_resolves_no_other_file() {
+        let base = (
+            "pkg/base.py",
+            "class Base:\n    @classmethod\n    def load(cls):\n        return cls()\n",
+        );
+        let models = (
+            "pkg/models.py",
+            "class User:\n    @classmethod\n    def save(cls):\n        return 1\n\n\nclass Account:\n    @classmethod\n    def save(cls):\n        return 2\n",
+        );
+        let repo = (
+            "pkg/repo.py",
+            "from pkg.base import Base\nfrom pkg.models import Account, User\n\n\nclass Repo(Base[User]):\n    pass\n",
+        );
+        let repo_edited = (
+            "pkg/repo.py",
+            "from pkg.base import Base\nfrom pkg.models import Account, User\n\n\nclass Repo(Base[Account]):\n    pass\n",
+        );
+        let service = (
+            "pkg/service.py",
+            "from pkg.repo import Repo\n\n\ndef load():\n    return Repo.load()\n\n\ndef save():\n    return Repo.save()\n",
+        );
+        let (dir, db) = fully_indexed("python-type-argument-edit", &[base, models, repo, service]);
+        let rows = class_head_rows(&db);
+        take_dependent_refreshes();
+        write_files(dir.path(), &[repo_edited]);
+        sync_changed_paths(dir.path(), &db, [repo.0]).unwrap();
+        let refreshed = take_dependent_refreshes();
+        assert!(refreshed.is_empty(), "{refreshed:#?}");
+        assert_eq!(class_head_rows(&db), rows);
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges(
+                "python-type-argument-edit-fresh",
+                &[base, models, repo_edited, service]
+            )
+        );
+        assert!(
+            edge_projection(&db)
+                .iter()
+                .any(|edge| edge
+                    .starts_with("pkg/service.py:load -[calls]-> pkg/base.py:Base::load")),
+            "{:#?}",
+            edge_projection(&db)
+        );
+    }
+
     fn metadata(db: &Path, key: &str) -> Option<String> {
         Store::open(db).unwrap().get_project_metadata(key).unwrap()
     }

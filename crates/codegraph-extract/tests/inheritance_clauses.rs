@@ -108,6 +108,88 @@ fn python_class_bases_are_supertypes() {
     );
 }
 
+/// Upstream `3fca009e` (#2998): a parameterized base, `Base[str]`, is an
+/// `extends` of the subscript's value, a dotted one by its full path, one
+/// line or wrapped, nested type arguments and all, beside a keyword
+/// argument, after a PEP 695 type parameter list (`bea5e205`); a subscript
+/// of a subscript, a computed base and a base a class's factory builds
+/// (`BaseManager.from_queryset(QuerySet)`) name none.
+#[test]
+fn python_parameterized_bases_extend_their_value() {
+    let source = r#"class Plain(Base):
+    pass
+
+
+class Leaf(Base[str]):
+    pass
+
+
+class Nested(Base[list[int]]):
+    pass
+
+
+class Two(Pair[str, dict[str, int]]):
+    pass
+
+
+class Multi(
+    Base[
+        str
+    ]
+):
+    pass
+
+
+class Chained(Base[int][str]):
+    pass
+
+
+class Both(Mixin, Base[str]):
+    pass
+
+
+class Dotted(models.Base[int]):
+    pass
+
+
+class Keyword(Base[str], metaclass=Meta):
+    pass
+
+
+class Computed(make()[0]):
+    pass
+
+
+class Repo[T](Base[T]):
+    pass
+
+
+class Bounded[T: dict[str, int], *Ts, **P](Mixin, Base[T]):
+    pass
+
+
+class Manager(BaseManager.from_queryset(QuerySet)):
+    pass
+"#;
+    assert_eq!(
+        supertypes("app.py", source, Language::Python),
+        vec![
+            extends("Both", "Base"),
+            extends("Both", "Mixin"),
+            extends("Bounded", "Base"),
+            extends("Bounded", "Mixin"),
+            extends("Dotted", "models.Base"),
+            extends("Keyword", "Base"),
+            extends("Leaf", "Base"),
+            extends("Multi", "Base"),
+            extends("Nested", "Base"),
+            extends("Plain", "Base"),
+            extends("Repo", "Base"),
+            extends("Two", "Pair"),
+        ]
+    );
+}
+
 /// G7: a PHP class extends its `base_clause` parent and implements each
 /// interface of its `class_interface_clause`; an interface extends every
 /// parent it lists. A qualified name binds by its last segment, the name a

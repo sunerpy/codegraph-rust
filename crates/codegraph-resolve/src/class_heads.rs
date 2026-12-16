@@ -912,6 +912,186 @@ mod tests {
         );
     }
 
+    /// The Python class heads of upstream `python-supertype-type-arguments`,
+    /// `python-generic-bases`, `python-multiline-bases` and
+    /// `python-pep695-bases`, and a few more: comments and strings holding
+    /// parentheses and brackets, a backslash continuation, starred
+    /// arguments.
+    const PYTHON_HEADS: &str = r#"class Plain(Base):
+    pass
+class Leaf(Base[str]):
+    pass
+class Nested(Base[list[int]]):
+    pass
+class Two(Pair[str, dict[str, int]]):
+    pass
+class Multi(
+    Base[
+        str
+    ]
+):
+    pass
+class Chained(Base[int][str]):
+    pass
+class Both(Mixin, Base[str]):
+    pass
+class Dotted(models.Base[int]):
+    pass
+class DottedPlain(models.Base):
+    pass
+class Keyword(Base[str], metaclass=Meta):
+    pass
+class Computed(make()[0]):
+    pass
+class Repo(Base[User]):
+    pass
+class Store(Pair[str, dict[str, User]]):
+    pass
+class Keyed(Base[User], metaclass=type):
+    pass
+class Forward(Base["Pair[str, User]"]):
+    pass
+class Mixed(Base[Optional[User]], Mixin):
+    pass
+class OneLine(Mixin, Base):
+    pass
+class Wrapped(
+    Mixin,
+    Base,
+):
+    pass
+class Commented(
+    Mixin,  # no run here :)
+    # the base that declares run:
+    Base,
+):
+    pass
+class WrappedGeneric(
+    Mixin,
+    Base[
+        dict[str, int]
+    ],
+):
+    pass
+@keep
+class DecoratedWrapped(
+    Mixin,
+    Base,
+):
+    pass
+class Generic695[T]:
+    pass
+class Repo695[T](Base[T]):
+    pass
+class Bounded[T: dict[str, int], *Ts, **P](Mixin, Base[T]):
+    pass
+class Constrained[T: (int, str)](Mixin, Base[T]):
+    pass
+class WrappedParams[
+    K,
+    V: (int, str),
+](
+    Mixin,
+    Base[V],
+):
+    pass
+class NoBases[T]:
+    pass
+class Bare:
+    pass
+class Quoted(  # a ( and ) in a comment
+    Base["Other)("],
+):
+    pass
+class Strung(
+    Base['''a ) and
+    a ( over lines'''],
+):
+    pass
+class Continued \
+        (Mixin, Base):
+    pass
+class Starred(*bases, **options):
+    pass
+class Old(object):
+    pass
+"#;
+
+    /// The supertypes a Python class's head gives the walk from a class name
+    /// are the names its `extends` references give, read by the tree: a
+    /// base list read whole to its closing parenthesis, past a PEP 695 type
+    /// parameter list, without type arguments, keyword or starred
+    /// arguments, comments and strings. A base a class's factory builds is
+    /// no `extends`, but gives the walk the factory's class and argument.
+    #[test]
+    fn python_heads_name_the_bases_the_tree_extends() {
+        use codegraph_core::types::EdgeKind;
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../codegraph-bench/fixtures/python_bases");
+        let mut files = vec![("heads.py".to_string(), PYTHON_HEADS.to_string())];
+        for path in [
+            "pkg/models/base.py",
+            "pkg/models/user.py",
+            "pkg/service.py",
+            "tests/test_service.py",
+        ] {
+            let text = std::fs::read_to_string(fixtures.join(path)).expect("python_bases fixture");
+            files.push((path.to_string(), text));
+        }
+        let mut compared = 0;
+        let mut with_bases = 0;
+        for (path, text) in &files {
+            let result = codegraph_extract::extract_source(path, text, Some(Language::Python));
+            let facts = SourceFacts::new(text.as_str().into());
+            for class in result.nodes.iter().filter(|n| n.kind == NodeKind::Class) {
+                let mut tree: Vec<String> = result
+                    .unresolved_references
+                    .iter()
+                    .filter(|r| r.from_node_id == class.id && r.reference_kind == EdgeKind::Extends)
+                    .map(|r| {
+                        r.reference_name
+                            .rsplit('.')
+                            .next()
+                            .unwrap_or_default()
+                            .to_string()
+                    })
+                    .filter(|name| name != "object")
+                    .collect();
+                tree.sort();
+                let mut read = declaration_heads(&facts, class).expect("a class's head");
+                read.sort();
+                assert_eq!(tree, read, "{path}: class {}", class.name);
+                compared += 1;
+                with_bases += usize::from(!read.is_empty());
+            }
+        }
+        assert_eq!(compared, 38, "every class head compared");
+        assert_eq!(with_bases, 29, "the heads with bases");
+
+        let factory = "class Manager(BaseManager.from_queryset(QuerySet)):\n    pass\nclass Site(models.Manager.from_queryset(sets.QuerySet[int], name=\"x\")):\n    pass\nclass Made(make_base(Base)):\n    pass\n";
+        let result = codegraph_extract::extract_source("m.py", factory, Some(Language::Python));
+        assert!(
+            !result
+                .unresolved_references
+                .iter()
+                .any(|r| r.reference_kind == EdgeKind::Extends),
+            "a factory's base is computed: {:?}",
+            result.unresolved_references
+        );
+        let facts = SourceFacts::new(factory.into());
+        let read = |name: &str| {
+            let class = result
+                .nodes
+                .iter()
+                .find(|n| n.kind == NodeKind::Class && n.name == name)
+                .expect("class");
+            declaration_heads(&facts, class).expect("a class's head")
+        };
+        assert_eq!(read("Manager"), ["BaseManager", "QuerySet"]);
+        assert_eq!(read("Site"), ["Manager", "QuerySet"]);
+        assert!(read("Made").is_empty(), "{:?}", read("Made"));
+    }
+
     #[test]
     fn a_clause_names_each_type_before_a_comma_the_end_or_implements() {
         assert_eq!(
