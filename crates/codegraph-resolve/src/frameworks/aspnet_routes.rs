@@ -38,12 +38,18 @@
 //! [`MEMBER_WINDOW`] code units (a class head, then its base list within as
 //! many again), and past each word `class` within [`CLASS_WINDOW`] and
 //! [`MEMBER_WINDOW`]. The class around an action comes from the pass's own
-//! stack, and the templates a class takes from the class that declares
-//! them, shared rather than copied. An action reads only its controller's
-//! literal templates and keeps its template-less verbs in a set, so each
-//! template and selector it reads gives a route. The routes can outnumber
-//! the text: each of a controller's templates combines with each of an
-//! action's, as ASP.NET Core serves every combination.
+//! stack, the templates a class takes from the class that declares them,
+//! shared rather than copied, and a class's controller name and `[Area]`
+//! are read once for all its actions. An action keeps its template-less
+//! verbs in a set its `[Route]`s share rather than copy, and each of its
+//! selectors joins only the controller templates that give it a route: the
+//! literal ones, one of them when the action's template stands alone (each
+//! gives the same route), and under a controller name that is no literal
+//! those reading no `[controller]`. So each template and selector it reads
+//! gives a route. The routes can outnumber the text: each of a
+//! controller's templates combines with each of an action's, as ASP.NET
+//! Core serves every combination. The tests count the steps reading takes
+//! (`step!`) rather than time it.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -264,6 +270,9 @@ pub(crate) struct Scan {
 struct OwnTemplates {
     /// The ones that are string literals, in order.
     literal: Vec<String>,
+    /// Those of them that read no `[controller]`, in order: the ones a
+    /// route can join under a controller name that is no literal.
+    without_controller: Vec<String>,
     /// Whether it declares any, literal or not.
     declared: bool,
 }
@@ -884,14 +893,13 @@ impl Scan {
         memo.into_iter().map(Option::unwrap_or_default).collect()
     }
 
-    /// The literal templates a class's routes start from, whether any
-    /// template applies, and the base declared elsewhere they would come
-    /// from.
-    fn templates_of(&self, class: usize) -> (&[String], bool, Option<&String>) {
+    /// The templates a class's routes start from (`None` when none
+    /// applies) and the base declared elsewhere they would come from.
+    fn templates_of(&self, class: usize) -> (Option<&OwnTemplates>, Option<&String>) {
         match self.sources[class] {
-            TemplateSource::Nowhere => (&[], false, None),
-            TemplateSource::Declared(at) => (&self.own[at].literal, true, None),
-            TemplateSource::Elsewhere(at) => (&[], false, self.classes[at].base.as_ref()),
+            TemplateSource::Nowhere => (None, None),
+            TemplateSource::Declared(at) => (Some(&self.own[at]), None),
+            TemplateSource::Elsewhere(at) => (None, self.classes[at].base.as_ref()),
         }
     }
 
@@ -901,7 +909,8 @@ impl Scan {
     /// `aspnetDeclaredTemplates`); `None` when the file declares no class
     /// of that name.
     pub(crate) fn declared_templates(&self, name: &str) -> Option<(Vec<String>, Option<String>)> {
-        let (literal, _, elsewhere) = self.templates_of(*self.by_name.get(name)?);
+        let (own, elsewhere) = self.templates_of(*self.by_name.get(name)?);
+        let literal = own.map_or(&[][..], |own| &own.literal);
         step!(literal.len());
         Some((literal.to_vec(), elsewhere.cloned()))
     }
@@ -918,7 +927,12 @@ fn own_templates(class: &Class) -> OwnTemplates {
         .filter(|attribute| attribute.name == "Route")
     {
         own.declared = true;
-        own.literal.extend(attribute.template().flatten());
+        if let Some(template) = attribute.template().flatten() {
+            if !reads_controller(&template) {
+                own.without_controller.push(template.clone());
+            }
+            own.literal.push(template);
+        }
     }
     own
 }
@@ -928,15 +942,31 @@ fn own_templates(class: &Class) -> OwnTemplates {
 /// literal, which gives no route), and the line and length of the
 /// attribute it comes from.
 struct Selector {
-    verbs: Vec<String>,
+    /// Its own verbs, or `None` for the action's template-less ones
+    /// ([`Selectors::silent`]), which its `[Route]`s share rather than copy.
+    verbs: Option<Vec<String>>,
     template: Option<Option<String>>,
     line: i64,
     length: i64,
 }
 
+/// An action's selectors and the verbs of its attributes that name no
+/// template (`ANY` when none does).
+struct Selectors {
+    silent: Vec<String>,
+    list: Vec<Selector>,
+}
+
+impl Selectors {
+    /// The verbs `selector` serves.
+    fn verbs<'a>(&'a self, selector: &'a Selector) -> &'a [String] {
+        selector.verbs.as_deref().unwrap_or(&self.silent)
+    }
+}
+
 /// The selectors of an action's attributes (upstream `selectorsOf`, after
 /// ASP.NET Core's `DefaultApplicationModelProvider.CreateSelectors`).
-fn selectors_of(attributes: &[Attribute]) -> Vec<Selector> {
+fn selectors_of(attributes: &[Attribute]) -> Selectors {
     struct Provider<'a> {
         http: bool,
         verbs: Vec<String>,
@@ -1006,21 +1036,18 @@ fn selectors_of(attributes: &[Attribute]) -> Vec<Selector> {
             verbs
         }
     };
-    let mut selectors = Vec::new();
+    let mut list = Vec::new();
     // A template that is no literal gives no route: no selector (it still
     // keeps the template-less verbs from the controller's template below).
+    // A `[Route]`'s selector serves the template-less verbs, shared.
     for provider in providers
         .iter()
         .filter(|provider| !provider.silent && !matches!(provider.template, Some(None)))
     {
-        let verbs = if provider.http {
-            provider.verbs.clone()
-        } else {
-            silent_verbs.clone()
-        };
-        step!(1 + verbs.len());
-        selectors.push(Selector {
-            verbs: any(verbs),
+        let verbs = provider.http.then(|| any(provider.verbs.clone()));
+        step!(1 + verbs.as_ref().map_or(0, Vec::len));
+        list.push(Selector {
+            verbs,
             template: provider.template.clone(),
             line: provider.attribute.line,
             length: provider.attribute.length,
@@ -1034,14 +1061,17 @@ fn selectors_of(attributes: &[Attribute]) -> Vec<Selector> {
             .filter(|provider| !provider.silent)
             .all(|provider| provider.http)
     {
-        selectors.push(Selector {
-            verbs: any(silent_verbs),
+        list.push(Selector {
+            verbs: None,
             template: None,
             line: first.attribute.line,
             length: first.attribute.length,
         });
     }
-    selectors
+    Selectors {
+        silent: any(silent_verbs),
+        list,
+    }
 }
 
 /// `text` without its leading and trailing `/`s.
@@ -1147,6 +1177,16 @@ fn controller_of(class: &Class) -> Option<String> {
     }
 }
 
+/// A controller's `[Area]`: its literal, `None` when it names none.
+fn area_of(class: &Class) -> Option<String> {
+    step!(class.attributes.len());
+    class
+        .attributes
+        .iter()
+        .find(|attribute| attribute.name == "Area")
+        .and_then(|attribute| attribute.positional.first().cloned().flatten())
+}
+
 /// An action's name as `[action]` reads it from its method: without an
 /// `Async` suffix.
 fn action_name(method: &str) -> &str {
@@ -1177,6 +1217,13 @@ pub(crate) fn attribute_routes(text: &OffsetText<'_>) -> Vec<AspnetRoute> {
     }
     let blanked = OffsetText::new(text.content, blank_directives(&text.safe));
     let scan = scan_declarations(&blanked);
+    // Each class's controller name and `[Area]`, read once for all its
+    // actions.
+    let controllers: Vec<(Option<String>, Option<String>)> = scan
+        .classes
+        .iter()
+        .map(|class| (controller_of(class), area_of(class)))
+        .collect();
     let mut routes = Vec::new();
     for action in &scan.actions {
         // Its `[NonAction]` and `[ActionName]`.
@@ -1189,71 +1236,72 @@ pub(crate) fn attribute_routes(text: &OffsetText<'_>) -> Vec<AspnetRoute> {
             continue;
         }
         let selectors = selectors_of(&action.attributes);
-        if selectors.is_empty() {
+        if selectors.list.is_empty() {
             continue;
         }
-        let class = action.class.map(|at| &scan.classes[at]);
-        let controller = class.map_or(Some(String::new()), controller_of);
+        let (controller, class_area) = action.class.map_or((Some(""), None), |at| {
+            (controllers[at].0.as_deref(), controllers[at].1.as_deref())
+        });
         let action_name = action
             .attributes
             .iter()
             .find(|attribute| attribute.name == "ActionName")
             .and_then(|attribute| attribute.positional.first().cloned().flatten())
             .unwrap_or_else(|| action_name(&action.method).to_string());
-        let (templates, declared, inherit_from) = action
+        let (own, inherit_from) = action
             .class
-            .map_or((&[][..], false, None), |at| scan.templates_of(at));
+            .map_or((None, None), |at| scan.templates_of(at));
         // A name its qualified name cannot hold names no route.
         if inherit_from.is_some()
             && (!fits_inherited_name(&action_name)
-                || controller
-                    .as_deref()
-                    .is_some_and(|name| !fits_inherited_name(name)))
+                || controller.is_some_and(|name| !fits_inherited_name(name)))
         {
             continue;
         }
         let area = if inherit_from.is_some() {
             None
         } else {
-            class.and_then(|class| {
-                step!(class.attributes.len());
-                class
-                    .attributes
-                    .iter()
-                    .find(|attribute| attribute.name == "Area")
-                    .and_then(|attribute| attribute.positional.first().cloned().flatten())
-            })
+            class_area
         };
-        // A controller template that is no literal gives no route: only the
-        // literal ones are read, each giving one.
-        let controller_templates: Vec<Option<&str>> = if declared {
-            templates
-                .iter()
-                .map(|template| Some(template.as_str()))
-                .collect()
-        } else {
-            vec![None]
-        };
-        step!(controller_templates.len());
-        for selector in &selectors {
+        for selector in &selectors.list {
+            step!(1);
             let action_template = match &selector.template {
                 Some(None) => continue,
                 Some(Some(template)) => Some(template.clone()),
                 None => None,
             };
-            for &controller_template in &controller_templates {
+            let absolute = is_absolute(action_template.as_deref());
+            // A name that is no literal names no route that reads it, nor
+            // one a base's template, read later, may join.
+            if controller.is_none()
+                && (action_template.as_deref().is_some_and(reads_controller)
+                    || (inherit_from.is_some() && !absolute))
+            {
+                continue;
+            }
+            // The controller templates this selector joins, literals only
+            // (one that is no literal gives no route): one when the
+            // action's stands alone, as each gives the same route; under a
+            // name that is no literal, those reading no `[controller]`;
+            // `None` once when none applies.
+            let joined: &[String] = match own {
+                None => &[],
+                Some(own) if absolute => &own.literal[..own.literal.len().min(1)],
+                Some(own) if controller.is_none() => &own.without_controller,
+                Some(own) => &own.literal,
+            };
+            let none = own.is_none().then_some(None);
+            for controller_template in joined.iter().map(|t| Some(t.as_str())).chain(none) {
                 step!(1);
                 let template = route_template(controller_template, action_template.as_deref());
-                // A name that is no literal names no route that reads it,
-                // nor one a base's template, read later, may join.
-                let may_read = reads_controller(&template)
-                    || (inherit_from.is_some() && !is_absolute(action_template.as_deref()));
-                let Some(controller) = controller.as_deref().or_else(|| (!may_read).then_some(""))
-                else {
+                // The rule the selector and templates above already pass
+                // over: a name that is no literal names no route reading it.
+                let may_read = reads_controller(&template) || (inherit_from.is_some() && !absolute);
+                let Some(controller) = controller.or_else(|| (!may_read).then_some("")) else {
                     continue;
                 };
-                let path = replace_tokens(&template, controller, &action_name, area.as_deref());
-                for method in &selector.verbs {
+                let path = replace_tokens(&template, controller, &action_name, area);
+                for method in selectors.verbs(selector) {
                     step!(1);
                     if inherit_from.is_some() && !fits_inherited_name(method) {
                         continue;
@@ -1652,7 +1700,7 @@ mod tests {
     }
 
     /// A template that is no literal makes no selector: an action's
-    /// selectors, each holding its template-less verbs, are only the ones
+    /// selectors, each serving its template-less verbs, are only the ones
     /// that give routes, however many `[Route]`s name no literal.
     #[test]
     fn a_template_that_is_no_literal_makes_no_selector() {
@@ -1667,8 +1715,9 @@ mod tests {
         );
         let selectors = selectors_of(&parse_section(&list, 1, 1));
         let read: Vec<(usize, Option<Option<String>>)> = selectors
+            .list
             .iter()
-            .map(|selector| (selector.verbs.len(), selector.template.clone()))
+            .map(|selector| (selectors.verbs(selector).len(), selector.template.clone()))
             .collect();
         assert_eq!(read, [(100, Some(Some("x".to_string())))]);
     }
