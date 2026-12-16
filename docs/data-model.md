@@ -575,9 +575,12 @@ C#, Kotlin, Dart, Swift, Objective-C, Scala, Pascal, Python, Ruby, PHP,
 TypeScript and JavaScript families, sorted, with the supertypes its own head
 names. A Vue, Svelte or Astro script's declarations carry the component's
 language and have no entry. A TypeScript or JavaScript head is read from its
-keyword to its body, past its type parameters, over at most eight lines. A file
-with no such declaration has no row. They are written, withdrawn and checked
-like the head rows under `class_heads_version` (2); a sync that finds it missing
+keyword to its body, past its type parameters, over at most eight lines. A
+Python head is read to the `)` that closes its base list, past a PEP 695 type
+parameter list, with its type arguments left out and a factory base as its
+class and arguments. A file with no such declaration has no row. They are
+written, withdrawn and checked like the head rows under `class_heads_version`
+(3); a sync that finds it missing
 or at another version re-resolves every file such a walk reads once and rebuilds
 the rows. Neither is a canonical surface.
 

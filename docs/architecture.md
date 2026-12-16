@@ -1727,7 +1727,10 @@ such a type, with what each declaration's own head writes, and a sync seeds the
 types whose entries came, went or changed, re-resolves at their sites the edges
 to methods named like those of a seed's old or new supertypes (five levels up),
 and retries the calls parked through a seed or a type up to four levels below
-it, however many there are. A TS/JS head is read from its keyword to its body,
+it, however many there are. A Python head is read to the `)` that closes its
+base list, past a PEP 695 type parameter list and without type arguments, so a
+change on a wrapped list's second line seeds the class and a change of a type
+argument alone does not. A TS/JS head is read from its keyword to its body,
 past its type parameters, and a TS/JS call typed by a declaration below a seed
 climbs that declaration's own `extends` and `implements` edges, so the calls
 parked under the name of a TS/JS supertype's method, through any receiver, are
