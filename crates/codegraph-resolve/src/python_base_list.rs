@@ -30,13 +30,26 @@ use crate::source_facts::SourceFacts;
 /// or a `(` never closed) reads as none.
 pub(crate) const HEAD_BUDGET: usize = 16 * 1024;
 
-/// A class's base list as read from its file.
+/// One base a class's list names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PythonBase {
+    /// The name as written, a dotted one whole (`models.Base`), without
+    /// white space.
+    pub(crate) written: String,
+}
+
+impl PythonBase {
+    /// The name's last segment (`Base` of `models.Base`).
+    pub(crate) fn last(&self) -> &str {
+        self.written.rsplit('.').next().unwrap_or(&self.written)
+    }
+}
+
+/// A class's base list as read from its file: the bases it names, in its
+/// order.
 #[derive(Debug, Default)]
 pub(crate) struct BaseList {
-    /// What the head writes between the list's parentheses, comments left
-    /// out, each string a bare `""`, its lines joined by a space; `None`
-    /// for a class without a list.
-    pub(crate) text: Option<String>,
+    pub(crate) bases: Vec<PythonBase>,
 }
 
 /// The base list of `class`, read from its own file's `facts` once.
@@ -56,8 +69,151 @@ pub(crate) fn base_list(facts: &SourceFacts, class: &Node) -> Arc<BaseList> {
         .saturating_sub(1)
         .min(count - 1);
     facts.python_base_list(&format!("{first}:{last}"), |facts| BaseList {
-        text: scan(|index| facts.line(index), first, last, HEAD_BUDGET).text,
+        bases: scan(|index| facts.line(index), first, last, HEAD_BUDGET)
+            .text
+            .map(|list| bases_in(&list))
+            .unwrap_or_default(),
     })
+}
+
+/// The bases a list's text (as [`scan`] gives it) names: each item at its
+/// top level that is a name, dotted or not (`Base`, `models.Base`), or one
+/// subscripted once (`Base[User]`, `Pair[str, dict[str, int]]`: a type
+/// argument is no base, upstream `cd04b21a`). A keyword (`metaclass=Meta`)
+/// or starred argument, a subscript of a subscript (`Base[int][str]`), a
+/// call or any other expression names none, and nor does `object`.
+fn bases_in(list: &str) -> Vec<PythonBase> {
+    top_level_items(list)
+        .into_iter()
+        .filter_map(base_of)
+        .filter(|base| base.last() != "object")
+        .collect()
+}
+
+/// `list` split at its top-level commas.
+fn top_level_items(list: &str) -> Vec<&str> {
+    let mut items = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (at, ch) in list.char_indices() {
+        match ch {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                items.push(&list[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    items.push(&list[start..]);
+    items
+}
+
+/// The base one item of a list names, if it is a name, dotted or not,
+/// subscripted at most once.
+fn base_of(item: &str) -> Option<PythonBase> {
+    let (written, rest) = dotted_name(item)?;
+    let rest = match rest.strip_prefix('[') {
+        Some(inner) => after_group(inner)?,
+        None => rest,
+    };
+    rest.trim().is_empty().then_some(PythonBase { written })
+}
+
+/// The dotted name `text` starts with (white space around its dots left
+/// out), and the text after it; `None` when it starts with no identifier
+/// or with a keyword (`None`, `lambda`, `not`, …).
+fn dotted_name(text: &str) -> Option<(String, &str)> {
+    let mut written = String::new();
+    let mut rest = text.trim_start();
+    loop {
+        let len = identifier_len(rest);
+        if len == 0 || (written.is_empty() && is_keyword(&rest[..len])) {
+            return None;
+        }
+        written.push_str(&rest[..len]);
+        rest = rest[len..].trim_start();
+        match rest.strip_prefix('.') {
+            Some(after) => {
+                written.push('.');
+                rest = after.trim_start();
+            }
+            None => return Some((written, rest)),
+        }
+    }
+}
+
+/// The length of the identifier `text` starts with, 0 for none.
+fn identifier_len(text: &str) -> usize {
+    let mut chars = text.char_indices();
+    match chars.next() {
+        Some((_, first)) if first.is_alphabetic() || first == '_' => chars
+            .find(|&(_, ch)| !is_word(ch))
+            .map_or(text.len(), |(at, _)| at),
+        _ => 0,
+    }
+}
+
+/// Whether `word` is a Python keyword, which names no class.
+fn is_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "False"
+            | "None"
+            | "True"
+            | "and"
+            | "as"
+            | "assert"
+            | "async"
+            | "await"
+            | "break"
+            | "class"
+            | "continue"
+            | "def"
+            | "del"
+            | "elif"
+            | "else"
+            | "except"
+            | "finally"
+            | "for"
+            | "from"
+            | "global"
+            | "if"
+            | "import"
+            | "in"
+            | "is"
+            | "lambda"
+            | "nonlocal"
+            | "not"
+            | "or"
+            | "pass"
+            | "raise"
+            | "return"
+            | "try"
+            | "while"
+            | "with"
+            | "yield"
+    )
+}
+
+/// The text after the bracket that closes a group whose opening bracket
+/// came just before `inner`; `None` when it never closes.
+fn after_group(inner: &str) -> Option<&str> {
+    let mut depth = 1usize;
+    for (at, ch) in inner.char_indices() {
+        match ch {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&inner[at + 1..]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// What [`scan`] read: the list, and how many bytes it looked at.
@@ -219,7 +375,33 @@ fn scan<'t>(line: impl Fn(usize) -> &'t str, first: usize, last: usize, budget: 
 
 #[cfg(test)]
 mod tests {
-    use super::{HEAD_BUDGET, scan};
+    use super::{HEAD_BUDGET, bases_in, scan};
+
+    fn written(list: &str) -> Vec<String> {
+        bases_in(list)
+            .into_iter()
+            .map(|base| base.written)
+            .collect()
+    }
+
+    /// Each top-level item that is a name, dotted or not, subscripted at
+    /// most once, names a base; its type arguments, a keyword or starred
+    /// argument, a subscript of a subscript, a call, a keyword and
+    /// `object` name none.
+    #[test]
+    fn a_list_names_each_base_without_its_type_arguments() {
+        assert_eq!(written("Base, Mixin"), ["Base", "Mixin"]);
+        assert_eq!(written("Base[User], Mixin"), ["Base", "Mixin"]);
+        assert_eq!(written("Pair[str, dict[str, User]]"), ["Pair"]);
+        assert_eq!(written(" models . Base [int] "), ["models.Base"]);
+        assert_eq!(written("Base[\"\"]"), ["Base"]);
+        assert_eq!(written("Base, metaclass=Meta"), ["Base"]);
+        assert_eq!(written("*bases, **options"), Vec::<String>::new());
+        assert_eq!(written("Base[int][str]"), Vec::<String>::new());
+        assert_eq!(written("make()[0], make(), Base.x()"), Vec::<String>::new());
+        assert_eq!(written("object, None, (Base), 1"), Vec::<String>::new());
+        assert_eq!(written("Bäse, _Private"), ["Bäse", "_Private"]);
+    }
 
     /// The list `scan` reads from `text`'s first line, its white space
     /// collapsed.

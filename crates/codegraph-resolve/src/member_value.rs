@@ -302,8 +302,9 @@ pub(crate) fn python_ref_class(
     }
 }
 
-/// The classes named in a Python class's base list, read whole
-/// ([`crate::python_base_list`]), resolved from its file.
+/// The classes named in a Python class's base list, read whole and
+/// without type arguments ([`crate::python_base_list`]), resolved from its
+/// file.
 pub(crate) fn python_bases(
     class: &Node,
     reference: &RefView,
@@ -313,14 +314,11 @@ pub(crate) fn python_bases(
         return Vec::new();
     };
     let list = crate::python_base_list::base_list(&facts, class);
-    let Some(bases) = list.text.as_deref() else {
-        return Vec::new();
-    };
     let mut at_class = reference.clone();
     at_class.file_path = class.file_path.clone();
-    bases
-        .split(',')
-        .filter_map(|base| python_ref_class(base.trim(), &at_class, context))
+    list.bases
+        .iter()
+        .filter_map(|base| python_ref_class(&base.written, &at_class, context))
         .collect()
 }
 

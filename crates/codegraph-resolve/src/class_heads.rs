@@ -263,27 +263,15 @@ fn three_line_supertypes(language: Language, head: &str) -> Vec<String> {
     clause.map(|clause| head_names(&clause)).unwrap_or_default()
 }
 
-/// A Python class's base list read whole ([`crate::python_base_list`]),
-/// its keyword arguments (`metaclass=Meta`) left out: what
-/// [`python_supertypes`] reads names from.
-fn python_head_clause(facts: &SourceFacts, class: &Node) -> Option<String> {
-    static PYTHON_KEYWORD: OnceLock<Regex> = OnceLock::new();
-    crate::python_base_list::base_list(facts, class)
-        .text
-        .as_deref()
-        .map(|list| {
-            PYTHON_KEYWORD
-                .get_or_init(|| Regex::new(r"\w+\s*=\s*[\w.]+").expect("python keyword"))
-                .replace_all(list, "")
-                .into_owned()
-        })
-}
-
-/// The supertypes a Python class's head names, each by its last segment.
+/// The supertypes a Python class's head names ([`crate::python_base_list`]:
+/// its base list read whole, without type arguments), each by its last
+/// segment.
 fn python_supertypes(facts: &SourceFacts, class: &Node) -> Vec<String> {
-    python_head_clause(facts, class)
-        .map(|clause| head_names(&clause))
-        .unwrap_or_default()
+    crate::python_base_list::base_list(facts, class)
+        .bases
+        .iter()
+        .map(|base| base.last().to_string())
+        .collect()
 }
 
 /// The supertypes a Python class's head names as written, a dotted name
@@ -295,10 +283,11 @@ pub(crate) fn python_written_supertypes(
 ) -> Vec<String> {
     context
         .source_facts(&class.file_path)
-        .and_then(|facts| python_head_clause(&facts, class))
-        .map(|clause| {
-            written_head_names(&clause)
-                .map(|(written, _)| written.to_string())
+        .map(|facts| {
+            crate::python_base_list::base_list(&facts, class)
+                .bases
+                .iter()
+                .map(|base| base.written.clone())
                 .collect()
         })
         .unwrap_or_default()
