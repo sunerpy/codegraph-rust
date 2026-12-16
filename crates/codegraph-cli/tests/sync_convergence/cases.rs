@@ -19271,6 +19271,31 @@ pub fn csharp_new_type_reaches_a_method_past_the_tail_ceiling() -> Case {
         .edge_after("method App::User::Call", "calls", "method App::Base::Run")
 }
 
+const CSHARP_MIDDLE_HIDES_RUN: &str = "namespace App;\n\npublic class Base\n{\n    public void Run() { }\n}\n\npublic class Base2\n{\n}\n\npublic class Middle : Base\n{\n    public new int Run { get; set; }\n}\n";
+const CSHARP_HOLDER_ON_MIDDLE: &str = "namespace App;\n\npublic class Holder : Middle\n{\n}\n";
+
+/// `Holder`'s base list coming to skip `Middle`, whose property hides
+/// `Base`'s `Run`, makes `h.Run` a method group of `Base`'s method, which
+/// `Holder` reached before too, past the ceiling.
+pub fn csharp_base_list_comes_to_skip_a_hiding_property_past_the_tail_ceiling() -> Case {
+    Case::new(Change::EditHeritage, &[Language::CSharp])
+        .file("src/Bases.cs", CSHARP_MIDDLE_HIDES_RUN)
+        .file("src/Holder.cs", CSHARP_HOLDER_ON_MIDDLE)
+        .file("src/User.cs", CSHARP_HOLDER_USER)
+        .file("noise/Runs.cs", CSHARP_RUN_VALUES_AND_CALLS.as_str())
+        .write("src/Holder.cs", CSHARP_HOLDER_ON_BASE)
+        .no_edge_before(
+            "method App::User::Group",
+            "references",
+            "method App::Base::Run",
+        )
+        .edge_after(
+            "method App::User::Group",
+            "references",
+            "method App::Base::Run",
+        )
+}
+
 const CSHARP_VIRTUAL_M: &str =
     "namespace App;\n\npublic class A\n{\n    public virtual void M() { }\n}\n";
 const CSHARP_B_OVERRIDES_M: &str =

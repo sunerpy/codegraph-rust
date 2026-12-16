@@ -2737,6 +2737,7 @@ matrix! {
     csharp_base_list_comes_to_reach_a_method_past_the_tail_ceiling,
     csharp_base_list_comes_to_leave_a_method_past_the_tail_ceiling,
     csharp_new_type_reaches_a_method_past_the_tail_ceiling,
+    csharp_base_list_comes_to_skip_a_hiding_property_past_the_tail_ceiling,
     csharp_override_becomes_a_declaration,
     csharp_declaration_becomes_an_override,
     csharp_override_becomes_a_declaration_past_the_tail_ceiling,
