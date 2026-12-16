@@ -42,6 +42,7 @@ use crate::auto_init::{
     stepped_aside_message,
 };
 use crate::engine::CodeGraphEngine;
+use crate::git_boundary::{BoundaryCache, CallOrigin};
 use crate::host_output::BrokenPipeAwareWriter;
 use crate::instructions::{instructions_for_client, server_instructions};
 use crate::opencode::tools_for_client;
@@ -170,6 +171,9 @@ pub struct CodeGraphHandler {
     /// holds ([`open_engine`]). Only a daemon session sets it
     /// ([`Self::folding_own_index`]).
     own_index: Option<PathBuf>,
+    /// What this session found between the folders its calls named and the
+    /// index roots that answered them ([`crate::git_boundary`]).
+    boundaries: Arc<BoundaryCache>,
     roots_exchange: watch::Sender<RootsExchange>,
     /// What a test holds each tool call with after the call resolved its
     /// project ([`Self::hold_calls_after_resolution`]).
@@ -197,6 +201,7 @@ impl CodeGraphHandler {
             project_services,
             auto_init: None,
             own_index: None,
+            boundaries: Arc::default(),
             roots_exchange: watch::Sender::new(RootsExchange::Pending),
             #[cfg(test)]
             resolution_gate: None,
@@ -354,6 +359,7 @@ impl CodeGraphHandler {
             project_services,
             auto_init: None,
             own_index: None,
+            boundaries: Arc::default(),
             roots_exchange: watch::Sender::new(RootsExchange::Pending),
             #[cfg(test)]
             resolution_gate: None,
@@ -413,6 +419,7 @@ impl CodeGraphHandler {
             project_services,
             auto_init: None,
             own_index: None,
+            boundaries: Arc::default(),
             roots_exchange: watch::Sender::new(RootsExchange::Pending),
             #[cfg(test)]
             resolution_gate: None,
@@ -842,16 +849,31 @@ fn tool_result_to_call_result(result: &ToolResult) -> CallToolResult {
     }
 }
 
-/// Open a request-scoped engine + execute + render inside a `spawn_blocking`
-/// closure. The engine (and therefore SQLite handle + shared lease) drops only
-/// after the owned result has been fully produced. `own_index` is the project
-/// a daemon session owns ([`CodeGraphHandler::folding_own_index`]), `None` in
-/// every other session.
+/// [`execute_owned_from`] for a call with no origin to check.
+#[cfg(test)]
 fn execute_owned(
     project_path: &Path,
     tool_name: &str,
     args: &Value,
     own_index: Option<&Path>,
+) -> ToolResult {
+    execute_owned_from(project_path, tool_name, args, own_index, None)
+}
+
+/// Open a request-scoped engine + execute + render inside a `spawn_blocking`
+/// closure. The engine (and therefore SQLite handle + shared lease) drops only
+/// after the owned result has been fully produced. `own_index` is the project
+/// a daemon session owns ([`CodeGraphHandler::folding_own_index`]), `None` in
+/// every other session. Once the index is open, a call from `origin` that
+/// walked up from a folder in a git repository of its own that the index
+/// leaves out gets the not-indexed error instead
+/// ([`CallOrigin::answer_instead`]).
+fn execute_owned_from(
+    project_path: &Path,
+    tool_name: &str,
+    args: &Value,
+    own_index: Option<&Path>,
+    origin: Option<&CallOrigin>,
 ) -> ToolResult {
     #[cfg(feature = "test-hooks")]
     if tool_name == PANIC_TOOL {
@@ -871,6 +893,9 @@ fn execute_owned(
             return ToolResult::error(crate::roots::open_failure_message(project_path, &e));
         }
     };
+    if let Some(answer) = origin.and_then(|origin| origin.answer_instead(&engine, project_path)) {
+        return answer;
+    }
     engine.execute(tool_name, args)
 }
 
@@ -1159,8 +1184,9 @@ impl ServerHandler for CodeGraphHandler {
             }
             auto_init_spent = asked.elapsed();
         }
-        let project_path = match resolved {
-            crate::roots::ProjectArg::Resolved(p) => p,
+        let (project_path, walked_from) = match resolved {
+            crate::roots::ProjectArg::Resolved(p) => (p, None),
+            crate::roots::ProjectArg::Walked { root, start } => (root, Some(start)),
             crate::roots::ProjectArg::InvalidConfig(detail) => {
                 return Ok(tool_result_to_call_result(&ToolResult::error(
                     crate::roots::invalid_config_message(&detail),
@@ -1216,6 +1242,11 @@ impl ServerHandler for CodeGraphHandler {
         let project_services = self.project_services.clone();
         let auto_init = self.auto_init.clone();
         let own_index = self.own_index.clone();
+        let origin = CallOrigin {
+            raw_project: raw_project.map(str::to_owned),
+            walked_from,
+            boundaries: Arc::clone(&self.boundaries),
+        };
         // What a not-indexed answer lists, for a call about an index a failed
         // build of this session left.
         let discovery = auto_init.as_ref().map(|_| self.discovery_snapshot());
@@ -1254,7 +1285,13 @@ impl ServerHandler for CodeGraphHandler {
                     {
                         session.report_services_failure(&project, &error);
                     }
-                    return execute_owned(&project_path, &tool_name, &args, own_index.as_deref());
+                    return execute_owned_from(
+                        &project_path,
+                        &tool_name,
+                        &args,
+                        own_index.as_deref(),
+                        Some(&origin),
+                    );
                 }
             }
             // Default-project reads keep the established startup lifecycle. An
@@ -1271,7 +1308,13 @@ impl ServerHandler for CodeGraphHandler {
                     &error,
                 ));
             }
-            execute_owned(&project_path, &tool_name, &args, own_index.as_deref())
+            execute_owned_from(
+                &project_path,
+                &tool_name,
+                &args,
+                own_index.as_deref(),
+                Some(&origin),
+            )
         });
 
         let timed_out;

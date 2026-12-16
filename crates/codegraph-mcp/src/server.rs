@@ -235,6 +235,9 @@ pub struct McpServer {
     /// How the engines this loop opens explore, when not the process's
     /// ([`Self::with_explore_settings`]).
     explore_settings: Option<crate::ExploreSettings>,
+    /// What this session found between the folders its calls named and the
+    /// index roots that answered them ([`crate::git_boundary`]).
+    boundaries: std::sync::Arc<crate::git_boundary::BoundaryCache>,
 }
 
 impl McpServer {
@@ -313,6 +316,7 @@ impl McpServer {
             handshake: AnsweredHandshake::default(),
             client_name: None,
             explore_settings: None,
+            boundaries: std::sync::Arc::default(),
         }
     }
 
@@ -644,8 +648,9 @@ impl McpServer {
                 self.default_project.as_deref(),
             )
         );
-        let project_path = match resolved {
-            crate::roots::ProjectArg::Resolved(p) => p,
+        let (project_path, walked_from) = match resolved {
+            crate::roots::ProjectArg::Resolved(p) => (p, None),
+            crate::roots::ProjectArg::Walked { root, start } => (root, Some(start)),
             crate::roots::ProjectArg::InvalidConfig(detail) => {
                 return Dispatch::Reply(
                     serde_json::to_value(ToolResult::error(crate::roots::invalid_config_message(
@@ -709,6 +714,15 @@ impl McpServer {
             }
         };
 
+        let origin = crate::git_boundary::CallOrigin {
+            raw_project: raw_project.map(str::to_owned),
+            walked_from,
+            boundaries: std::sync::Arc::clone(&self.boundaries),
+        };
+        if let Some(answer) = origin.answer_instead(&engine, &project_path) {
+            return Dispatch::Reply(serde_json::to_value(answer).expect("ToolResult serializes"));
+        }
+
         // A tool that panics answers this call with an error and the session
         // goes on, as on the rmcp paths. Each call opens its own engine, so
         // nothing the panic left half-updated serves a later call.
@@ -736,11 +750,16 @@ impl McpServer {
     ///   NAME of the known indexed project).
     /// - `raw = None`: the `default_project` (existing behavior).
     ///
-    /// Honesty rule: when `raw` is given but resolves to nothing AND its basename
-    /// does not match `default_project`, this yields `NotIndexed` rather than
-    /// silently falling back to `default_project` — a genuinely wrong path must
-    /// surface an error, not mask itself behind the default. An unsafe configured
-    /// root yields `InvalidConfig` (the Failure-B fix), not a generic miss.
+    /// A candidate that is a file stands for its folder, and when no candidate
+    /// is indexed, the nearest indexed folder above one answers: a path inside
+    /// a project is that project.
+    ///
+    /// Honesty rule: when `raw` is given but resolves to nothing, neither by
+    /// itself, by its basename matching `default_project`, nor by an indexed
+    /// folder above it, this yields `NotIndexed` rather than silently falling
+    /// back to `default_project` — a genuinely wrong path must surface an
+    /// error, not mask itself behind the default. An unsafe configured root
+    /// yields `InvalidConfig` (the Failure-B fix), not a generic miss.
     /// Delegates to the shared [`crate::roots::resolve_project_arg`] so this
     /// front-end and the rmcp handler stay byte-identical.
     fn resolve_project_arg(&self, raw: Option<&str>) -> crate::roots::ProjectArg {

@@ -465,15 +465,21 @@ fn absolute_search_path(path: &Path) -> PathBuf {
 }
 
 fn find_nearest_indexed_root(start: &Path) -> Option<PathBuf> {
-    let mut current = start.to_path_buf();
-    loop {
-        if db_exists_for(&current) {
-            return Some(current);
-        }
-        if !current.pop() {
-            return None;
-        }
-    }
+    find_nearest_indexed_root_with(start, &probe_root)
+}
+
+/// The nearest of `start` and its lexical ancestors that `probe` finds
+/// indexed. The walk goes up the path as spelled: it never resolves a link
+/// to carry on from where the link leads.
+fn find_nearest_indexed_root_with(
+    start: &Path,
+    probe: &dyn Fn(&Path) -> RootStatus,
+) -> Option<PathBuf> {
+    start
+        .ancestors()
+        .filter(|ancestor| !ancestor.as_os_str().is_empty())
+        .find(|ancestor| matches!(probe(ancestor), RootStatus::Indexed))
+        .map(Path::to_path_buf)
 }
 
 fn eligible_for_subproject_scan(base: &Path) -> bool {
@@ -757,6 +763,17 @@ fn classify_resolve(
 pub enum ProjectArg {
     /// Resolved to an indexed project directory.
     Resolved(PathBuf),
+    /// Resolved to the indexed project at `root` by walking up from `start`,
+    /// the folder the `projectPath` names (a file's folder), which is below
+    /// `root`. Once the index is open, the caller asks whether `start` is in
+    /// a git repository of its own that the index leaves out
+    /// ([`codegraph_watch::git_boundary_below`]).
+    Walked {
+        /// The indexed project that answers.
+        root: PathBuf,
+        /// The folder the walk started from.
+        start: PathBuf,
+    },
     /// A candidate's configured `CODEGRAPH_DIR` is unsafe/aliased/overlapping;
     /// carries the stable `IndexPaths` diagnostic. Fail closed with this rather
     /// than masking it as a generic miss.
@@ -777,7 +794,7 @@ impl ProjectArg {
     /// resolution unit tests (which only assert the resolved/none outcome).
     pub fn resolved(&self) -> Option<&Path> {
         match self {
-            ProjectArg::Resolved(p) => Some(p.as_path()),
+            ProjectArg::Resolved(p) | ProjectArg::Walked { root: p, .. } => Some(p.as_path()),
             _ => None,
         }
     }
@@ -785,15 +802,21 @@ impl ProjectArg {
 
 /// Resolve a caller's `projectPath` to an INDEXED project dir, in the SAME
 /// candidate order both server front-ends use: absolute raw → cwd-join → bare
-/// raw → default-by-basename; `None` raw → the default project. An INDEXED
+/// raw → default-by-basename; `None` raw → the default project. A candidate
+/// that is a regular file stands for the folder holding it. An INDEXED
 /// candidate wins immediately (a valid configured root is honored even if an
-/// earlier candidate carried a bad config); otherwise the FIRST invalid-config
-/// diagnostic is surfaced (fail closed); otherwise [`ProjectArg::NotIndexed`].
+/// earlier candidate carried a bad config). When none is indexed, each one,
+/// in the same order, is walked up from to the nearest indexed folder above
+/// it ([`ProjectArg::Walked`]); otherwise the FIRST invalid-config diagnostic
+/// is surfaced (fail closed); otherwise [`ProjectArg::NotIndexed`].
 ///
 /// Each candidate, and the default project, is first checked against the
 /// folders CodeGraph never opens as a project, and a refused one is never
 /// probed: the first refused candidate before an indexed one is
 /// [`ProjectArg::Refused`], a refused default [`ProjectArg::DefaultRefused`].
+/// A file's folder is checked the same way before it is probed, so a file in
+/// a refused folder gets that folder's refusal, and so is the folder a walk
+/// lands on. Walking up builds and writes nothing.
 /// Before any candidate is built, a raw path that starts with two separators
 /// and names no share is [`ProjectArg::Refused`] as given
 /// ([`root_guard::unparsed_share_refusal`]; Windows only).
@@ -874,25 +897,82 @@ fn resolve_project_arg_with(
     }
 
     let mut first_invalid: Option<String> = None;
+    let mut starts: Vec<PathBuf> = Vec::with_capacity(candidates.len());
     for candidate in &candidates {
         // The candidate is the root that would be served, so this also covers
         // the root it resolves to: the check reads the spelling as Win32 does
-        // and compares its real path too.
+        // and compares its real path too. It comes before anything asks the
+        // file system about the candidate, so a network path is not touched.
         if let Some(refused) = guard(candidate) {
             return ProjectArg::Refused(refused);
         }
-        match probe(candidate) {
-            RootStatus::Indexed => return ProjectArg::Resolved(candidate.clone()),
+        // A file names the folder holding it, which is checked in turn:
+        // `/etc/hosts` gets the answer `/etc` gets.
+        let start = match folder_of_file(candidate) {
+            Some(folder) => {
+                if let Some(refused) = guard(&folder) {
+                    return ProjectArg::Refused(refused);
+                }
+                folder
+            }
+            None => candidate.clone(),
+        };
+        match probe(&start) {
+            RootStatus::Indexed => return ProjectArg::Resolved(start),
             RootStatus::Invalid(detail) if first_invalid.is_none() => {
                 first_invalid = Some(detail);
             }
             _ => {}
+        }
+        starts.push(start);
+    }
+    // No candidate is an index root: the first one inside one is answered by
+    // it. Only the folders above each start, as spelled, are asked, and the
+    // root the walk lands on is checked as a candidate is (`/etc/x` walks up
+    // into an index of `/etc`).
+    for start in &starts {
+        let Some(above) = start.parent() else {
+            continue;
+        };
+        if let Some(root) = find_nearest_indexed_root_with(above, probe) {
+            if let Some(refused) = guard(&root) {
+                return ProjectArg::Refused(refused);
+            }
+            return ProjectArg::Walked {
+                root,
+                start: start.clone(),
+            };
         }
     }
     match first_invalid {
         Some(detail) => ProjectArg::InvalidConfig(detail),
         None => ProjectArg::NotIndexed,
     }
+}
+
+/// The folder holding `candidate` when it is a regular file, links followed:
+/// a `projectPath` naming a file is answered as the folder holding it. `None`
+/// for anything else, and for a file named with no folder.
+fn folder_of_file(candidate: &Path) -> Option<PathBuf> {
+    std::fs::metadata(candidate)
+        .ok()
+        .filter(std::fs::Metadata::is_file)?;
+    candidate
+        .parent()
+        .filter(|folder| !folder.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+}
+
+/// The tool error for an explicit `projectPath` whose folder is in
+/// `repository`, a git repository of its own below `index_root`, the nearest
+/// index above it, which holds none of that repository's files (upstream
+/// #2110): answering from that index would answer about the parent's code.
+pub(crate) fn nested_repository_message(raw: &str, repository: &Path, index_root: &Path) -> String {
+    format!(
+        "No indexed project found for projectPath {raw:?}: it is inside its own git repository, {}, and the nearest index, at {}, holds none of that repository's files (a .gitignore may leave the repository out of it). {ASK_BEFORE_INIT}",
+        crate::auto_init::shown(repository),
+        crate::auto_init::shown(index_root),
+    )
 }
 
 /// The actionable tool-error text for an unsafe/aliased configured root, shared
