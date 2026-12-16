@@ -1157,7 +1157,7 @@ pub(crate) fn csharp_types_around_reached(
 /// Every name [`reaches_csharp_owner`] would pop from `starts`: the first 40
 /// distinct names of the walk, in which an owner is reached exactly when it
 /// is among them.
-fn reached_csharp_types(
+pub(crate) fn reached_csharp_types(
     starts: impl IntoIterator<Item = String>,
     context: &dyn ResolutionContext,
 ) -> HashSet<String> {

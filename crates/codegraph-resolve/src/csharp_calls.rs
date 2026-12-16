@@ -190,7 +190,11 @@ pub(crate) fn match_csharp_self_call(
 /// declared with, else of the type a capitalized receiver names, or `None`.
 /// No method of the name in the project leaves nothing to type (most such
 /// values are a property or an enum member); a keyword type, a receiver
-/// nothing types and a member that is no method link nothing.
+/// nothing types and a member that is no method link nothing, nor does a
+/// name the type or one of the bases its walk reaches (at most 40) declares
+/// as a property, field or constant, which C# reads before any method of
+/// that name a base declares (`v.Value` on a type whose `Value` property
+/// hides its base's `Value(key)` method).
 pub(crate) fn match_csharp_method_group(
     receiver: &str,
     member: &str,
@@ -239,7 +243,29 @@ pub(crate) fn match_csharp_method_group(
         0,
     )?;
     let target = context.get_node_by_id_shared(&found.target_node_id)?;
-    (target.kind == NodeKind::Method && target.id != reference.from_node_id).then_some(found)
+    if target.kind != NodeKind::Method || target.id == reference.from_node_id {
+        return None;
+    }
+    let values: Vec<String> = context
+        .get_nodes_by_name_shared(member)
+        .iter()
+        .filter(|n| {
+            n.language == Language::CSharp
+                && matches!(
+                    n.kind,
+                    NodeKind::Property | NodeKind::Field | NodeKind::Constant
+                )
+        })
+        .filter_map(|n| member_owner(n).map(str::to_string))
+        .collect();
+    if !values.is_empty() {
+        let simple = type_name.rsplit(['.', ':']).next().unwrap_or(&type_name);
+        let reached = crate::csharp_types::reached_csharp_types([simple.to_string()], context);
+        if values.iter().any(|owner| reached.contains(owner)) {
+            return None;
+        }
+    }
+    Some(found)
 }
 
 /// The method name a C# call result's inner call is written with, and
