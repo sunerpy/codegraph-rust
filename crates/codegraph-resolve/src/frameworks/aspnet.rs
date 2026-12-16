@@ -1208,6 +1208,8 @@ public abstract partial class AdminController : Controller
         assert_eq!(names(&aspnet("AdminController.cs", src)), ["GET /admin/x"]);
     }
 
+    /// An action is a public method that is neither static nor generic
+    /// (ASP.NET Core's `DefaultApplicationModelProvider.IsAction`).
     #[test]
     fn only_a_public_method_is_an_action() {
         let src = "
@@ -1221,9 +1223,15 @@ public class ItemsController : ControllerBase
 
     [HttpGet(\"c\")]
     public static IActionResult C() => Ok();
+
+    [HttpGet(\"d\")]
+    public IActionResult D<T>() => Ok();
+
+    [HttpGet(\"e\")]
+    public IActionResult E() => Ok();
 }
 ";
-        assert_eq!(targets(&aspnet("ItemsController.cs", src)), ["C"]);
+        assert_eq!(targets(&aspnet("ItemsController.cs", src)), ["E"]);
     }
 
     #[test]
@@ -2710,6 +2718,64 @@ public class XController : Controller
         assert_eq!(
             routes("XController.cs", src),
             ["4 ANY /x/any -> Anything", "7 PUT /x/put -> Put"]
+        );
+    }
+
+    /// `[controller]` is the controller's name as ASP.NET Core's model
+    /// holds it: the class's own `[ControllerName]` (Asp.Versioning's, which
+    /// does not pass to subclasses), else its class name without a
+    /// `Controller` suffix in any case. A name that is no literal names no
+    /// route that reads it.
+    #[test]
+    fn the_controller_token_reads_the_controllers_own_name() {
+        let src = r#"[ControllerName("people")]
+[Route("api/[controller]")]
+public class PersonController : ControllerBase
+{
+    [HttpGet("{id}")]
+    public IActionResult Get(int id) => Ok();
+}
+
+[Route("api/[controller]")]
+public class Lowercontroller : ControllerBase
+{
+    [HttpGet]
+    public IActionResult List() => Ok();
+}
+
+[Asp.Versioning.ControllerNameAttribute(Names.Things)]
+[Route("api/[controller]")]
+public class ThingsController : ControllerBase
+{
+    [HttpGet]
+    public IActionResult List() => Ok();
+
+    [HttpGet("~/things/all")]
+    public IActionResult All() => Ok();
+}
+
+[ControllerName("staff")]
+public class StaffController : PersonController
+{
+    [HttpGet("x")]
+    public IActionResult X() => Ok();
+}
+
+public class ClerkController : PersonController
+{
+    [HttpGet("y")]
+    public IActionResult Y() => Ok();
+}
+"#;
+        assert_eq!(
+            routes("Controllers/PeopleControllers.cs", src),
+            [
+                "5 GET /api/people/{id} -> Get",
+                "12 GET /api/Lower -> List",
+                "23 GET /things/all -> All",
+                "30 GET /api/staff/x -> X",
+                "36 GET /api/Clerk/y -> Y",
+            ]
         );
     }
 
