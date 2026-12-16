@@ -42,12 +42,18 @@
 //!
 //! A call through such an instance also reads its class's body and its
 //! supertypes' bodies (the method, an attribute or property of the name) in
-//! files no head change may move: the calls through the instances of every
-//! Python class a changed file declares, before or after the change, and of
-//! the classes below one at most five levels down the rows' heads, are
-//! re-resolved at their sites as well, however many there are. The instances are found by the stored values of the modules'
-//! variables (`= SceneService(…)`, or `= Svc(…)` where a stored import binds
-//! the class as `Svc`), never by reading a file.
+//! files no head change may move, and each supertype as the file of the
+//! class naming it imports it, which an import statement elsewhere may move
+//! (`lib.py` re-exporting another `Base`): the calls through the instances
+//! of every Python class a changed file declares, before or after the
+//! change, and of the classes below one, or below a name an import
+//! statement that came or went binds or re-exports, at most five levels
+//! down the rows' heads, each level read through the names stored imports
+//! bind its classes to (`from base import Base as B`, `class Child(B)`),
+//! are re-resolved at their sites as well, however many there are. The
+//! instances are found by the stored values of the modules' variables (`=
+//! SceneService(…)`, or `= Svc(…)` where a stored import binds the class as
+//! `Svc`), never by reading a file.
 //!
 //! The rows are written last, with the other rows. An index without the
 //! marker at [`VERSION`] re-resolves every file such a walk reads once and
@@ -65,7 +71,7 @@ pub use codegraph_resolve::class_heads::{HeadEntry, HeadsRow, ROW_KEY_PREFIX, ro
 use codegraph_resolve::class_heads::{declaration_heads, name_supertypes};
 use codegraph_resolve::source_facts::SourceFacts;
 use codegraph_store::Store;
-use codegraph_store::queries::{FileReferenceSite, ReferenceSite};
+use codegraph_store::queries::{FileReferenceSite, PythonImportAliases, ReferenceSite};
 
 /// Metadata key present when no sync left a class-name call unrefreshed.
 pub const VERSION_KEY: &str = "class_heads_version";
@@ -716,6 +722,7 @@ pub(crate) fn class_head_refresh(
     removed: &BTreeSet<String>,
     bootstrap: bool,
     stored_refs: bool,
+    python_imports: &BTreeSet<String>,
     resolver: &ReferenceResolver,
 ) -> Result<ClassHeadRefresh> {
     let mut refresh = ClassHeadRefresh::default();
@@ -746,19 +753,26 @@ pub(crate) fn class_head_refresh(
         refresh.rows.insert(path.clone(), change.new_row.clone());
     }
     // The Python classes the changed files declare, before or after, and the
-    // classes below them: a call through an instance of one reads its body,
-    // and its supertypes' bodies.
-    let declared: BTreeSet<TypeKey> = changes
+    // classes below them and below the names the changed import statements
+    // bind or re-export: a call through an instance of one reads its body,
+    // and its supertypes' bodies, each supertype as the file of the class
+    // naming it binds it.
+    let declared: BTreeSet<String> = changes
         .changes
         .values()
         .flat_map(|change| change.old_row.iter().chain(&change.new_row))
         .flat_map(|row| &row.entries)
         .filter(|entry| entry.language == Language::Python)
-        .map(entry_key)
+        .map(|entry| entry.name.clone())
         .collect();
-    let mut instance_classes: BTreeSet<String> =
-        declared.iter().map(|(_, name)| name.clone()).collect();
-    instance_classes.extend(python_subclasses(store, changes, &declared)?);
+    let mut instance_classes: BTreeSet<String> = declared.clone();
+    let roots: BTreeSet<String> = declared.union(python_imports).cloned().collect();
+    let mut aliases: Option<PythonImportAliases> = None;
+    if !roots.is_empty() {
+        let read = store.python_import_alias_map()?;
+        instance_classes.extend(python_subclasses(store, changes, &roots, &read)?);
+        aliases = Some(read);
+    }
     let mut seeds = seeds(changes);
     let moved = moved_supertypes(store, changes, &seeds, resolver)?;
     seeds.extend(moved.keys().cloned());
@@ -773,54 +787,82 @@ pub(crate) fn class_head_refresh(
         refresh.sites = sites;
         instance_classes.extend(python_receivers);
     }
-    refresh.sites.extend(python_instance_call_sites(
-        store,
-        &instance_classes,
-        &unchanged,
-        stored_refs,
-    )?);
+    if !instance_classes.is_empty() {
+        let aliases = match aliases {
+            Some(aliases) => aliases,
+            None => store.python_import_alias_map()?,
+        };
+        refresh.sites.extend(python_instance_call_sites(
+            store,
+            &aliases.closure(&instance_classes),
+            &unchanged,
+            stored_refs,
+        )?);
+    }
     Ok(refresh)
 }
 
-/// The Python classes below one of `classes` in the rows, before or after
-/// the change, at most [`WALK_LEVELS`] levels down: a call through an
-/// instance of one reads the body of each supertype that many levels up (a
-/// method, an attribute or property of the name), which a change may move
-/// with no head changed.
+/// The Python classes below one of `roots` in the rows, before or after the
+/// change, at most [`WALK_LEVELS`] levels down, each level read through the
+/// names imports bind its classes to (`from base import Base as B`, `class
+/// Child(B)`; `aliases`): a call through an instance of one reads the body
+/// of each supertype that many levels up (a method, an attribute or property
+/// of the name), which a change may move with no head changed, and binds
+/// each supertype as its class's file imports it, which a changed import
+/// statement may move (`roots` holds the names such statements bind or
+/// re-export). By name, a superset.
 fn python_subclasses(
     store: &Store,
     changes: &ClassHeadChanges,
-    classes: &BTreeSet<TypeKey>,
+    roots: &BTreeSet<String>,
+    aliases: &PythonImportAliases,
 ) -> Result<BTreeSet<String>> {
     let mut out = BTreeSet::new();
-    if classes.is_empty() {
+    if roots.is_empty() {
         return Ok(out);
     }
     let stored = rows_outside(store, changes)?;
-    let (_, down_before) = links(
-        stored.iter().map(|(_, row)| row).chain(
-            changes
-                .changes
-                .values()
-                .filter_map(|change| change.old_row.as_ref()),
-        ),
-    );
-    let (_, down_after) = links(
-        stored.iter().map(|(_, row)| row).chain(
-            changes
-                .changes
-                .values()
-                .filter_map(|change| change.new_row.as_ref()),
-        ),
-    );
-    for class in classes {
-        for down in [&down_before, &down_after] {
-            out.extend(
-                reached(down, class, WALK_LEVELS)
-                    .into_iter()
-                    .filter(|(language, _)| *language == Language::Python.as_str())
-                    .map(|(_, name)| name),
-            );
+    for after in [false, true] {
+        let mut below: HashMap<&str, Vec<&str>> = HashMap::new();
+        let rows = stored
+            .iter()
+            .map(|(_, row)| row)
+            .chain(changes.changes.values().filter_map(|change| {
+                if after {
+                    change.new_row.as_ref()
+                } else {
+                    change.old_row.as_ref()
+                }
+            }));
+        for entry in rows.flat_map(|row| &row.entries) {
+            if entry.language != Language::Python {
+                continue;
+            }
+            for head in &entry.heads {
+                below
+                    .entry(head.as_str())
+                    .or_default()
+                    .push(entry.name.as_str());
+            }
+        }
+        let mut seen: BTreeSet<String> = aliases.closure(roots);
+        let mut level = seen.clone();
+        for _ in 0..WALK_LEVELS {
+            let mut next = BTreeSet::new();
+            for name in &level {
+                for class in below.get(name.as_str()).into_iter().flatten() {
+                    out.insert((*class).to_string());
+                    next.insert((*class).to_string());
+                }
+            }
+            level = aliases
+                .closure(&next)
+                .into_iter()
+                .filter(|name| seen.insert(name.clone()))
+                .collect();
+            if level.is_empty() {
+                break;
+            }
         }
     }
     Ok(out)
@@ -846,8 +888,8 @@ fn rows_outside(store: &Store, changes: &ClassHeadChanges) -> Result<Vec<(String
 /// each instance's own module, for the modules `unchanged` holds: what a
 /// sync re-resolves at their sites when such a class's head or body may
 /// read otherwise. The instances are the variables whose stored value calls
-/// one of `classes` first, by its name or a name an import binds it to
-/// ([`Store::python_constructed_globals`]).
+/// one of `classes` first ([`Store::python_variables_constructing`]);
+/// `classes` holds the names imports bind the classes to as well.
 fn python_instance_call_sites(
     store: &Store,
     classes: &BTreeSet<String>,
@@ -855,7 +897,7 @@ fn python_instance_call_sites(
     stored_refs: bool,
 ) -> Result<Vec<FileReferenceSite>> {
     let mut out = Vec::new();
-    for (file, globals) in store.python_constructed_globals(classes)? {
+    for (file, globals) in store.python_variables_constructing(classes)? {
         if unchanged(&file) {
             out.extend(python_global_call_sites(
                 store,

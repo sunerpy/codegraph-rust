@@ -996,11 +996,25 @@ impl Store {
         &self,
         callees: &BTreeSet<String>,
     ) -> rusqlite::Result<BTreeMap<String, BTreeSet<String>>> {
+        if callees.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let callees = self.python_import_aliases(callees)?;
+        self.python_variables_constructing(&callees)
+    }
+
+    /// The Python variables whose stored value starts with a call of one of
+    /// `callees` by its last name, as [`Self::python_constructed_globals`]
+    /// reads them, with no import alias added: `callees` already holds every
+    /// name the caller means.
+    pub fn python_variables_constructing(
+        &self,
+        callees: &BTreeSet<String>,
+    ) -> rusqlite::Result<BTreeMap<String, BTreeSet<String>>> {
         let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         if callees.is_empty() {
             return Ok(out);
         }
-        let callees = self.python_import_aliases(callees)?;
         let mut stmt = self.conn.prepare_cached(
             "SELECT file_path, name, signature FROM nodes \
              WHERE kind = 'variable' AND language = 'python' AND signature LIKE '= %(%'",
@@ -1028,29 +1042,27 @@ impl Store {
         &self,
         names: &BTreeSet<String>,
     ) -> rusqlite::Result<BTreeSet<String>> {
+        Ok(self.python_import_alias_map()?.closure(names))
+    }
+
+    /// Every name the stored Python imports bind another name to under `as`
+    /// ([`PythonImportAliases`]), read once from the import statements that
+    /// write `as`.
+    pub fn python_import_alias_map(&self) -> rusqlite::Result<PythonImportAliases> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT signature FROM nodes \
              WHERE kind = 'import' AND language = 'python' AND signature LIKE '% as %'",
         )?;
         let mut rows = stmt.query([])?;
-        let mut aliases: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut aliases = PythonImportAliases::default();
         while let Some(row) = rows.next()? {
             for (imported, local) in python_from_import_aliases(text_column(row, 0)?) {
                 if imported != local {
-                    aliases.entry(imported).or_default().insert(local);
+                    aliases.by_name.entry(imported).or_default().insert(local);
                 }
             }
         }
-        let mut out = names.clone();
-        let mut queue: Vec<String> = names.iter().cloned().collect();
-        while let Some(name) = queue.pop() {
-            for local in aliases.get(&name).into_iter().flatten() {
-                if out.insert(local.clone()) {
-                    queue.push(local.clone());
-                }
-            }
-        }
-        Ok(out)
+        Ok(aliases)
     }
 
     /// Whether a function or method has the qualified name `qualified`
@@ -4941,6 +4953,32 @@ pub fn route_module_stem(module_path: &str) -> Option<&str> {
         .map_or(trimmed, |slash| &trimmed[slash + 1..]);
     let stem = file_name_stem(segment);
     (!stem.chars().all(|c| c == '.')).then_some(stem)
+}
+
+/// The names stored Python imports bind other names to under `as` (`from
+/// scene import SceneService as Svc` binds `SceneService` as `Svc`), by the
+/// imported name, whatever module each import reads it from
+/// ([`Store::python_import_alias_map`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PythonImportAliases {
+    by_name: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl PythonImportAliases {
+    /// `names` and every name an import binds one of them to, and so on
+    /// through imports of such a name.
+    pub fn closure(&self, names: &BTreeSet<String>) -> BTreeSet<String> {
+        let mut out = names.clone();
+        let mut queue: Vec<String> = names.iter().cloned().collect();
+        while let Some(name) = queue.pop() {
+            for local in self.by_name.get(&name).into_iter().flatten() {
+                if out.insert(local.clone()) {
+                    queue.push(local.clone());
+                }
+            }
+        }
+        out
+    }
 }
 
 /// The last name of the callee a stored value signature `= a.b.Cls(…)` calls

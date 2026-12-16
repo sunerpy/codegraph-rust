@@ -2140,6 +2140,26 @@ fn sync_paths_with_store(
             }
         }
         changed_names.note_all(php.names.iter().cloned());
+        // The names the Python import statements that came or went bind or
+        // re-export, read over the store holding the new files: the
+        // importers' names they move (touched below), and the classes a
+        // call through a module instance reads through them (the class-head
+        // lane).
+        let mut python_reexported = BTreeSet::new();
+        if !changed_names.python_imports.is_empty() {
+            let context = codegraph_resolve::StoreResolutionContext::new(
+                store,
+                project_root.to_string_lossy(),
+            )
+            .with_max_file_size(scope.options.max_file_size);
+            for (file, statement) in &changed_names.python_imports {
+                python_reexported.extend(
+                    codegraph_resolve::import_resolver::python_reexported_names(
+                        file, statement, &context,
+                    ),
+                );
+            }
+        }
         // What a call through a class name reads of the heads its walk climbs
         // (upstream #2180, W5-07): the edges to the methods the walk through a
         // changed head can reach re-resolve at their sites, in either file, and
@@ -2155,6 +2175,7 @@ fn sync_paths_with_store(
             &changed_names.removed_files,
             class_heads_bootstrap,
             stored_refs_marker.is_some(),
+            &python_reexported,
             &resolver,
         )?;
         merge_class_head_sites(
@@ -2422,20 +2443,7 @@ fn sync_paths_with_store(
         }
         // What a changed Python import statement re-exports moves for its
         // module's importers without any node of those names changing.
-        if !changed_names.python_imports.is_empty() {
-            let context = codegraph_resolve::StoreResolutionContext::new(
-                store,
-                project_root.to_string_lossy(),
-            )
-            .with_max_file_size(scope.options.max_file_size);
-            let mut reexported = Vec::new();
-            for (file, statement) in &changed_names.python_imports {
-                reexported.extend(codegraph_resolve::import_resolver::python_reexported_names(
-                    file, statement, &context,
-                ));
-            }
-            changed_names.note_any(reexported);
-        }
+        changed_names.note_any(python_reexported.iter().cloned());
         // What a Rust name reaches through other files' `use`s, `mod`s and
         // inline modules moved: the names whose reach moved are touched, a
         // rename's with its item's, and the module-path references parked on
