@@ -1,60 +1,91 @@
+//! Which git repository a folder a call names lies in, below the index root
+//! that answers the call, and what an answer says when that index belongs to
+//! another git worktree (upstream `sync/worktree.ts`, #155, #1031, #2110,
+//! #3067).
+//!
+//! The classification reads fixed `.git` names only and runs no git: `PATH`
+//! and a repository's own configuration decide what git does, and git need
+//! not be installed.
+
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
+/// An index that belongs to another git working tree answers a call whose
+/// folder is in a linked worktree of that tree's repository, and the index
+/// holds none of the worktree's files: the answer reflects the other tree's
+/// code, often another branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorktreeIndexMismatch {
+    /// The linked worktree the call's folder is in, as its real path.
     pub worktree_root: PathBuf,
+    /// The index root that answers, as its real path.
     pub index_root: PathBuf,
 }
 
-pub fn git_worktree_root(dir: impl AsRef<Path>) -> Option<PathBuf> {
-    let out = crate::git::git_command(dir.as_ref())
-        .args(["rev-parse", "--show-toplevel"])
-        .output()
-        .ok()?
-        .stdout;
-    let root = String::from_utf8_lossy(&out).trim().to_string();
-    if root.is_empty() {
-        return None;
-    }
-    Some(realpath(root))
+/// Who reads a worktree warning: a person at the CLI is told to build a
+/// worktree-local index; an agent is told the user can, because indexing is
+/// the user's decision and the server instructions tell the agent not to run
+/// `codegraph init` itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reader {
+    User,
+    Agent,
 }
 
-pub fn detect_worktree_index_mismatch(
-    start_path: impl AsRef<Path>,
-    index_root: impl AsRef<Path>,
-) -> Option<WorktreeIndexMismatch> {
-    // Mirrors `upstream sync/worktree.ts:64-80`: only warn when the
-    // active path and index root are distinct real git worktree roots.
-    let worktree_root = git_worktree_root(start_path)?;
-    let index_root = realpath(index_root);
-    if worktree_root == index_root {
-        return None;
+fn worktree_index_advice(reader: Reader) -> &'static str {
+    match reader {
+        Reader::Agent => {
+            "The user can run \"codegraph init\" in this worktree for a worktree-local index."
+        }
+        Reader::User => "Run \"codegraph init\" in this worktree for a worktree-local index.",
     }
-    if git_worktree_root(&index_root)? != index_root {
-        return None;
-    }
-    Some(WorktreeIndexMismatch {
-        worktree_root,
-        index_root,
-    })
 }
 
-pub fn worktree_mismatch_warning(mismatch: &WorktreeIndexMismatch) -> String {
+/// The warning `codegraph status` prints for the user and
+/// `codegraph_status` shows in the agent's words.
+#[must_use]
+pub fn worktree_mismatch_warning(mismatch: &WorktreeIndexMismatch, reader: Reader) -> String {
     format!(
-        "This CodeGraph index belongs to a different git working tree.\n  Running in: {}\n  Index from: {}\nResults reflect that tree's code (often a different branch), not this worktree - symbols changed only here are missing. Run \"codegraph init .\" in this worktree for a worktree-local index.",
+        "This CodeGraph index belongs to a different git working tree.\n  Running in: {}\n  Index from: {}\nResults reflect that tree's code (often a different branch), not this worktree \u{2014} symbols changed only here are missing. {}",
         mismatch.worktree_root.display(),
-        mismatch.index_root.display()
+        mismatch.index_root.display(),
+        worktree_index_advice(reader)
     )
 }
 
+/// The one line a read tool's answer starts with. Its reader is an agent,
+/// through MCP, the prompt hook or the CLI's `explore` and `node`.
+#[must_use]
 pub fn worktree_mismatch_notice(mismatch: &WorktreeIndexMismatch) -> String {
     format!(
-        "CodeGraph results below come from a different git worktree ({}), not where you're working ({}) - they may reflect another branch, and symbols changed only here are missing. Run \"codegraph init .\" here for a worktree-local index.",
+        "\u{26a0} CodeGraph results below come from a different git worktree ({}), not where you're working ({}) \u{2014} they may reflect another branch, and symbols changed only here are missing. {}",
         mismatch.index_root.display(),
-        mismatch.worktree_root.display()
+        mismatch.worktree_root.display(),
+        worktree_index_advice(Reader::Agent)
     )
+}
+
+/// The mismatch a call reports when its folder is in a linked worktree below
+/// `index_root` whose files the index does not hold: `holds` answers that for
+/// the worktree's prefix. `None` for any other boundary, and when the index
+/// holds the worktree's files (a worktree the main checkout does not ignore is
+/// indexed with it) or cannot say.
+pub fn borrowed_worktree<E>(
+    boundary: &GitBoundary,
+    index_root: &Path,
+    holds: impl FnOnce(&str) -> Result<bool, E>,
+) -> Option<WorktreeIndexMismatch> {
+    let GitBoundary::LinkedWorktree { root, prefix } = boundary else {
+        return None;
+    };
+    match holds(prefix) {
+        Ok(false) => Some(WorktreeIndexMismatch {
+            worktree_root: root.clone(),
+            index_root: fs::canonicalize(index_root).unwrap_or_else(|_| index_root.to_path_buf()),
+        }),
+        Ok(true) | Err(_) => None,
+    }
 }
 
 /// The most of a `.git` file the classification reads: a gitfile holds one
@@ -266,125 +297,9 @@ fn relative_prefix(dir: &Path, root: &Path) -> String {
         .join("/")
 }
 
-fn realpath(path: impl AsRef<Path>) -> PathBuf {
-    let path = path.as_ref();
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sync::tests::TestDir;
-
-    fn git_init(dir: &Path) -> bool {
-        crate::git::git_command(dir)
-            .args(["init"])
-            .output()
-            .map(|out| out.status.success())
-            .unwrap_or(false)
-    }
-
-    #[test]
-    fn git_worktree_root_returns_repo_root_inside_repo() {
-        let repo = TestDir::new("worktree-root");
-        if !git_init(repo.path()) {
-            eprintln!("skipping: git init unavailable");
-            return;
-        }
-        let sub = repo.path().join("src/inner");
-        fs::create_dir_all(&sub).unwrap();
-
-        let from_root = git_worktree_root(repo.path());
-        let from_sub = git_worktree_root(&sub);
-        assert!(from_root.is_some(), "root resolves to a worktree root");
-        assert_eq!(
-            from_root, from_sub,
-            "a nested dir resolves to the same worktree root"
-        );
-        assert_eq!(from_root.unwrap(), realpath(repo.path()));
-    }
-
-    #[test]
-    fn git_worktree_root_is_none_outside_repo() {
-        let plain = TestDir::new("worktree-nonrepo");
-        assert!(
-            git_worktree_root(plain.path()).is_none(),
-            "a non-git dir has no worktree root"
-        );
-    }
-
-    #[test]
-    fn detect_mismatch_is_none_when_paths_match() {
-        let repo = TestDir::new("worktree-match");
-        if !git_init(repo.path()) {
-            eprintln!("skipping: git init unavailable");
-            return;
-        }
-        assert!(
-            detect_worktree_index_mismatch(repo.path(), repo.path()).is_none(),
-            "same worktree and index root is not a mismatch"
-        );
-    }
-
-    #[test]
-    fn detect_mismatch_is_none_when_index_root_is_not_a_repo() {
-        let repo = TestDir::new("worktree-idx-nonrepo-work");
-        if !git_init(repo.path()) {
-            eprintln!("skipping: git init unavailable");
-            return;
-        }
-        let non_repo_index = TestDir::new("worktree-idx-nonrepo-index");
-        assert!(
-            detect_worktree_index_mismatch(repo.path(), non_repo_index.path()).is_none(),
-            "an index root that is not its own worktree root does not warn"
-        );
-    }
-
-    #[test]
-    fn detect_mismatch_is_some_for_two_distinct_worktrees() {
-        let work = TestDir::new("worktree-distinct-work");
-        let index = TestDir::new("worktree-distinct-index");
-        if !git_init(work.path()) || !git_init(index.path()) {
-            eprintln!("skipping: git init unavailable");
-            return;
-        }
-        let mismatch = detect_worktree_index_mismatch(work.path(), index.path());
-        assert!(
-            mismatch.is_some(),
-            "two distinct git worktree roots are a mismatch"
-        );
-        let mismatch = mismatch.unwrap();
-        assert_eq!(mismatch.worktree_root, realpath(work.path()));
-        assert_eq!(mismatch.index_root, realpath(index.path()));
-    }
-
-    #[test]
-    fn detect_mismatch_is_none_when_start_path_is_not_a_repo() {
-        let plain = TestDir::new("worktree-start-nonrepo");
-        let index = TestDir::new("worktree-start-index");
-        assert!(
-            detect_worktree_index_mismatch(plain.path(), index.path()).is_none(),
-            "a non-repo start path yields no worktree root, so no mismatch"
-        );
-    }
-
-    #[test]
-    fn detect_mismatch_is_none_when_index_root_is_a_repo_subdir() {
-        // A repo SUBDIR resolves via git to the repo root (!= itself), so line 37
-        // suppresses the warning: a subdir index is not a distinct worktree.
-        let work = TestDir::new("worktree-idx-subdir-work");
-        let index_repo = TestDir::new("worktree-idx-subdir-index");
-        if !git_init(work.path()) || !git_init(index_repo.path()) {
-            eprintln!("skipping: git init unavailable");
-            return;
-        }
-        let index_subdir = index_repo.path().join("nested/pkg");
-        fs::create_dir_all(&index_subdir).unwrap();
-        assert!(
-            detect_worktree_index_mismatch(work.path(), &index_subdir).is_none(),
-            "an index root that is a repo subdir (not the repo root) does not warn"
-        );
-    }
 
     /// A scratch folder for the `.git` layouts below, by its real path.
     struct Layout(PathBuf);
@@ -679,22 +594,89 @@ mod tests {
         );
     }
 
-    #[test]
-    fn warning_and_notice_render_both_roots() {
-        let mismatch = WorktreeIndexMismatch {
+    fn mismatch() -> WorktreeIndexMismatch {
+        WorktreeIndexMismatch {
             worktree_root: PathBuf::from("/work/tree"),
             index_root: PathBuf::from("/index/tree"),
-        };
-        let warning = worktree_mismatch_warning(&mismatch);
-        assert!(warning.contains("/work/tree"));
-        assert!(warning.contains("/index/tree"));
-        assert!(warning.contains("codegraph init ."));
-        assert!(!warning.contains("codegraph init -i"));
+        }
+    }
 
-        let notice = worktree_mismatch_notice(&mismatch);
-        assert!(notice.contains("/work/tree"));
-        assert!(notice.contains("/index/tree"));
-        assert!(notice.contains("codegraph init ."));
-        assert!(!notice.contains("codegraph init -i"));
+    /// What an agent reads: the user's option, never an instruction, and no
+    /// `-i` flag, which does nothing now (#3067).
+    fn assert_agent_advice(text: &str) {
+        assert!(
+            text.contains("The user can run \"codegraph init\" in this worktree"),
+            "{text}"
+        );
+        assert!(!text.contains("Run \"codegraph init"), "{text}");
+        assert!(!text.contains("init -i"), "{text}");
+    }
+
+    #[test]
+    fn the_warning_names_both_trees_and_the_fix_for_its_reader() {
+        let user = worktree_mismatch_warning(&mismatch(), Reader::User);
+        assert!(user.contains("different git working tree"), "{user}");
+        assert!(
+            user.contains("/work/tree") && user.contains("/index/tree"),
+            "{user}"
+        );
+        assert!(
+            user.contains("Run \"codegraph init\" in this worktree"),
+            "{user}"
+        );
+        assert!(!user.contains("codegraph init ."), "{user}");
+        assert!(!user.contains("init -i"), "{user}");
+        let agent = worktree_mismatch_warning(&mismatch(), Reader::Agent);
+        assert!(agent.contains("different git working tree"), "{agent}");
+        assert_agent_advice(&agent);
+    }
+
+    #[test]
+    fn the_notice_is_one_line_in_the_agents_words() {
+        let notice = worktree_mismatch_notice(&mismatch());
+        assert!(!notice.contains('\n'), "{notice}");
+        assert!(
+            notice.contains("different git worktree (/index/tree)"),
+            "{notice}"
+        );
+        assert!(notice.contains("(/work/tree)"), "{notice}");
+        assert_agent_advice(&notice);
+    }
+
+    #[test]
+    fn only_a_linked_worktree_the_index_does_not_hold_is_borrowed() {
+        let layout = Layout::new("borrowed");
+        let root = layout.git_dir("main");
+        let wt = layout.gitfile(
+            "main/wt",
+            &format!("gitdir: {}\n", root.join(".git/worktrees/wt").display()),
+        );
+        let boundary = git_boundary_below(&wt, &root);
+        let asked = std::cell::RefCell::new(Vec::new());
+        let holds = |held: bool| {
+            let asked = &asked;
+            move |prefix: &str| -> Result<bool, ()> {
+                asked.borrow_mut().push(prefix.to_string());
+                Ok(held)
+            }
+        };
+        assert_eq!(
+            borrowed_worktree(&boundary, &root, holds(false)),
+            Some(WorktreeIndexMismatch {
+                worktree_root: wt.clone(),
+                index_root: root.clone(),
+            })
+        );
+        assert_eq!(asked.borrow().as_slice(), ["wt"]);
+        assert_eq!(borrowed_worktree(&boundary, &root, holds(true)), None);
+        assert_eq!(borrowed_worktree(&boundary, &root, |_| Err(())), None);
+        let embedded = layout.git_dir("main/embedded");
+        let nested = git_boundary_below(&embedded, &root);
+        assert_eq!(borrowed_worktree(&nested, &root, holds(false)), None);
+        assert_eq!(
+            borrowed_worktree(&GitBoundary::None, &root, holds(false)),
+            None
+        );
+        assert_eq!(asked.borrow().len(), 2, "only the worktree is asked about");
     }
 }

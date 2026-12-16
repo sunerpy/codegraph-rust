@@ -75,8 +75,8 @@ pub use watcher::{
 #[cfg(feature = "test-hooks")]
 pub use watcher::{WatchHealthGuard, register_watch_health_for_tests};
 pub use worktree::{
-    GitBoundary, WorktreeIndexMismatch, detect_worktree_index_mismatch, git_boundary_below,
-    git_worktree_root, worktree_mismatch_notice, worktree_mismatch_warning,
+    GitBoundary, Reader, WorktreeIndexMismatch, borrowed_worktree, git_boundary_below,
+    worktree_mismatch_notice, worktree_mismatch_warning,
 };
 
 /// Test-only: the ONE process-wide environment lock for this crate.

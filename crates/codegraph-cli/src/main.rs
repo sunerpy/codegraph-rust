@@ -1767,10 +1767,14 @@ fn cmd_prompt_hook(path: Option<PathBuf>, query: Option<String>) -> Result<()> {
     // lease only as long as `status` does and then stays out, injecting
     // nothing, instead of holding the prompt as long as a read command waits
     // (#2936).
-    let engine = match codegraph_mcp::CodeGraphEngine::open_within(&project, STATUS_LEASE_TIMEOUT) {
-        Ok(engine) => engine,
-        Err(_) => return Ok(()),
-    };
+    let mut engine =
+        match codegraph_mcp::CodeGraphEngine::open_within(&project, STATUS_LEASE_TIMEOUT) {
+            Ok(engine) => engine,
+            Err(_) => return Ok(()),
+        };
+    // An explore answered from another git worktree's index says so first.
+    let mismatch = worktree_mismatch(&start, &project, engine.store());
+    engine.noting_worktree(mismatch);
 
     // HIGH: structural keyword, or a code token verified as a real symbol here.
     let token_verified = !keyworded
@@ -3234,6 +3238,9 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<Vec<String>> {
     let reindex_recommended = build.reindex_recommended(last_indexed.is_some());
     let resolution_incomplete = store.is_resolution_incomplete()?;
     let pending = codegraph_watch::pending_project_changes(&project, &store)?;
+    // The folder status was asked about is in a linked worktree whose files
+    // this index, another working tree's, does not hold.
+    let worktree_mismatch = worktree_mismatch(&start, &project, &store);
     // Files whose content is current but whose symbols are missing: the content
     // hash behind "up to date" cannot see them (upstream #2336). So are files
     // the index could not read: nothing lists them pending while that lasts.
@@ -3324,7 +3331,10 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<Vec<String>> {
                 "modifiedPaths": pending.modified,
                 "removedPaths": pending.removed,
             },
-            "worktreeMismatch": null,
+            "worktreeMismatch": worktree_mismatch.as_ref().map(|mismatch| json!({
+                "worktreeRoot": path_json(&mismatch.worktree_root),
+                "indexRoot": path_json(&mismatch.index_root),
+            })),
             "index": index_obj,
                 "dbPath": path_json(&db),
                 "dbExists": db_exists,
@@ -3346,6 +3356,12 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<Vec<String>> {
 
     println!("\nCodeGraph Status\n");
     println!("Project: {}\n", project.display());
+    if let Some(mismatch) = &worktree_mismatch {
+        println!(
+            "\u{26a0} {}\n",
+            codegraph_watch::worktree_mismatch_warning(mismatch, codegraph_watch::Reader::User)
+        );
+    }
     println!("Index Statistics:");
     println!("  Files:     {}", format_number(counts.file_count));
     println!("  Nodes:     {}", format_number(counts.node_count));
@@ -3973,7 +3989,7 @@ fn cmd_serve(
             // visible to `codegraph mcp list` too — this is exactly the
             // IDE-launched `CWD=$HOME` case that command exists to surface.
             let _registry = register_stdio_mcp_process(project.as_deref(), explicit_path);
-            return serve_direct_no_services(project, &project_root, no_watch);
+            return serve_direct_no_services(project, &project_root, no_watch, &search_from);
         }
         let has_codegraph = codegraph_dir(&project_root)
             .map(|d| d.is_dir())
@@ -3993,6 +4009,7 @@ fn cmd_serve(
                     no_watch,
                     explicit_path,
                     stdio_auto_init(),
+                    &search_from,
                 );
             }
             ServeMode::BeDaemon => {
@@ -4019,6 +4036,7 @@ fn cmd_serve(
                     no_watch,
                     explicit_path,
                     stdio_auto_init(),
+                    &search_from,
                 );
             }
         }
@@ -5088,6 +5106,7 @@ fn serve_direct(
     no_watch: bool,
     explicit_path: bool,
     auto_init: codegraph_mcp::AutoInit,
+    start: &Path,
 ) -> Result<()> {
     let run_services = should_run_serve_services(explicit_path, project_root);
     // The watcher and the catch-up run with the writer slot (see
@@ -5116,7 +5135,12 @@ fn serve_direct(
     // (`watch_disabled_reason`) refuses, saying why.
     let _watcher = (run_services && writer.is_none())
         .then(|| start_direct_watcher(project_root, no_watch, None));
-    serve_direct_stdio(project, explicit_project_services(no_watch), auto_init)
+    serve_direct_stdio(
+        project,
+        explicit_project_services(no_watch),
+        auto_init,
+        start,
+    )
 }
 
 /// What a direct writer runs while it holds the project's writer slot: the
@@ -5215,9 +5239,15 @@ fn serve_direct_stdio(
     project: Option<PathBuf>,
     project_services: Option<codegraph_mcp::ProjectServiceBroker>,
     auto_init: codegraph_mcp::AutoInit,
+    start: &Path,
 ) -> Result<()> {
-    codegraph_mcp::serve_stdio_rmcp_with_auto_init(project, project_services, auto_init)
-        .context("running rmcp MCP stdio server")
+    codegraph_mcp::serve_stdio_rmcp_with_auto_init(
+        project,
+        project_services,
+        auto_init,
+        Some(start.to_path_buf()),
+    )
+    .context("running rmcp MCP stdio server")
 }
 
 /// Lazy services for repositories selected by an explicit per-call
@@ -5237,6 +5267,7 @@ fn serve_direct_no_services(
     project: Option<PathBuf>,
     _project_root: &Path,
     no_watch: bool,
+    start: &Path,
 ) -> Result<()> {
     // Owned `Stdin`/`Stdout` (both `Send + 'static`) so the reader handed back
     // on adoption can move into the rmcp session's tokio runtime, which the
@@ -5244,7 +5275,8 @@ fn serve_direct_no_services(
     let reader = BufReader::new(io::stdin());
     let stdout = io::stdout();
     let mut server =
-        McpServer::new_with_project_services(project, explicit_project_services(no_watch));
+        McpServer::new_with_project_services(project, explicit_project_services(no_watch))
+            .started_in(Some(start.to_path_buf()));
     match server
         .run_until_adoption(reader, &stdout)
         .context("running MCP stdio server until workspace adoption")?
@@ -5609,6 +5641,7 @@ fn serve_spawn_or_proxy(
     no_watch: bool,
     explicit_path: bool,
     auto_init: codegraph_mcp::AutoInit,
+    start: &Path,
 ) -> Result<()> {
     tracing::debug!(
         rendezvous = %describe_rendezvous(project_root),
@@ -5634,6 +5667,7 @@ fn serve_spawn_or_proxy(
                             no_watch,
                             explicit_path,
                             auto_init,
+                            start,
                         );
                     }
                     DaemonReplacement::Kept(reason) => {
@@ -5643,7 +5677,13 @@ fn serve_spawn_or_proxy(
                     }
                 },
                 WarmAttach::Unproven => {
-                    return serve_unproven_rendezvous(project, project_root, no_watch, auto_init);
+                    return serve_unproven_rendezvous(
+                        project,
+                        project_root,
+                        no_watch,
+                        auto_init,
+                        start,
+                    );
                 }
                 WarmAttach::Unavailable => {
                     // A record no daemon answers for, naming a process that may
@@ -5659,11 +5699,21 @@ fn serve_spawn_or_proxy(
             // A failed transport attach does not grant a second watcher. Keep the
             // request path available as a read-only direct session while the live
             // daemon retains the sole background-writer capability.
-            serve_direct_stdio(project, explicit_project_services(no_watch), auto_init)
+            serve_direct_stdio(
+                project,
+                explicit_project_services(no_watch),
+                auto_init,
+                start,
+            )
         }
-        ColdStartAction::SpawnDaemonAndServeDirect => {
-            serve_cold_start(project, project_root, no_watch, explicit_path, auto_init)
-        }
+        ColdStartAction::SpawnDaemonAndServeDirect => serve_cold_start(
+            project,
+            project_root,
+            no_watch,
+            explicit_path,
+            auto_init,
+            start,
+        ),
     }
 }
 
@@ -5678,6 +5728,7 @@ fn serve_unproven_rendezvous(
     project_root: &Path,
     no_watch: bool,
     auto_init: codegraph_mcp::AutoInit,
+    start: &Path,
 ) -> Result<()> {
     // stdout carries JSON-RPC only; MCP hosts log stderr.
     eprintln!("[CodeGraph MCP] {UNPROVEN_RENDEZVOUS_NOTICE}");
@@ -5688,7 +5739,12 @@ fn serve_unproven_rendezvous(
             None
         }
     };
-    serve_direct_stdio(project, explicit_project_services(no_watch), auto_init)
+    serve_direct_stdio(
+        project,
+        explicit_project_services(no_watch),
+        auto_init,
+        start,
+    )
 }
 
 /// Take the project's writer slot for this process and start what a direct
@@ -5735,6 +5791,7 @@ fn serve_cold_start(
     no_watch: bool,
     explicit_path: bool,
     auto_init: codegraph_mcp::AutoInit,
+    start: &Path,
 ) -> Result<()> {
     if spawn_shared_daemon_best_effort(project_root, no_watch) {
         // The detached daemon is the sole writer. This foreground process exists
@@ -5753,12 +5810,24 @@ fn serve_cold_start(
             no_watch,
             in_process_writer(project_root, no_watch),
         );
-        serve_direct_stdio(project, explicit_project_services(no_watch), auto_init)
+        serve_direct_stdio(
+            project,
+            explicit_project_services(no_watch),
+            auto_init,
+            start,
+        )
     } else {
         // If the child could not even be spawned, preserve the established
         // in-process fallback. It takes writer.pid itself, so two fallback
         // processes still cannot run competing watchers.
-        serve_direct(project, project_root, no_watch, explicit_path, auto_init)
+        serve_direct(
+            project,
+            project_root,
+            no_watch,
+            explicit_path,
+            auto_init,
+            start,
+        )
     }
 }
 
@@ -5771,9 +5840,17 @@ fn serve_after_replacement(
     no_watch: bool,
     explicit_path: bool,
     auto_init: codegraph_mcp::AutoInit,
+    start: &Path,
 ) -> Result<()> {
     if !spawn_shared_daemon_best_effort(project_root, no_watch) {
-        return serve_direct(project, project_root, no_watch, explicit_path, auto_init);
+        return serve_direct(
+            project,
+            project_root,
+            no_watch,
+            explicit_path,
+            auto_init,
+            start,
+        );
     }
     poll_for_daemon_socket(project_root);
     if let WarmAttach::Proxied(result) = proxy_to_running_daemon(project_root, None) {
@@ -5784,7 +5861,12 @@ fn serve_after_replacement(
         no_watch,
         in_process_writer(project_root, no_watch),
     );
-    serve_direct_stdio(project, explicit_project_services(no_watch), auto_init)
+    serve_direct_stdio(
+        project,
+        explicit_project_services(no_watch),
+        auto_init,
+        start,
+    )
 }
 
 /// What attaching to a running daemon came to.
@@ -7515,8 +7597,11 @@ fn cmd_explore(
     max_files: Option<usize>,
     json_output: bool,
 ) -> Result<()> {
+    let start = given_path(path.clone().unwrap_or_else(|| PathBuf::from(".")))?;
     let project = resolve_required_project(path)?;
-    let engine = open_engine(&project)?;
+    let mut engine = open_engine(&project)?;
+    let mismatch = worktree_mismatch(&start, &project, engine.store());
+    engine.noting_worktree(mismatch);
     let mut args = json!({ "query": query });
     if let Some(max_files) = max_files {
         args["maxFiles"] = json!(max_files);
@@ -7533,8 +7618,11 @@ fn cmd_node(
     json_output: bool,
     strict: bool,
 ) -> Result<()> {
+    let start = given_path(path.clone().unwrap_or_else(|| PathBuf::from(".")))?;
     let project = resolve_required_project(path)?;
-    let engine = open_engine(&project)?;
+    let mut engine = open_engine(&project)?;
+    let mismatch = worktree_mismatch(&start, &project, engine.store());
+    engine.noting_worktree(mismatch);
     // #1314: `-f/--file` PINS an overloaded symbol to one file and must still
     // carry `includeCode`, exactly like the bare-symbol branch below — the
     // pinned definition's source body is the whole point of the pin.
@@ -11290,6 +11378,19 @@ fn resolve_project_path_optional(start: &Path) -> PathBuf {
         current = parent;
     }
     start.to_path_buf()
+}
+
+/// The other git worktree whose index answers a command run for `start`,
+/// which resolved to `project`: `start` is in a linked worktree of
+/// `project`'s repository whose files `store`, the open index, does not hold
+/// (upstream #155). Only fixed `.git` names are read; no git runs.
+fn worktree_mismatch(
+    start: &Path,
+    project: &Path,
+    store: &Store,
+) -> Option<codegraph_watch::WorktreeIndexMismatch> {
+    let boundary = codegraph_watch::git_boundary_below(start, project);
+    codegraph_watch::borrowed_worktree(&boundary, project, |prefix| store.has_files_under(prefix))
 }
 
 /// [`absolute_path`] for a project path the user gave a command (a positional

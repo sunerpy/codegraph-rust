@@ -174,6 +174,10 @@ pub struct CodeGraphHandler {
     /// What this session found between the folders its calls named and the
     /// index roots that answered them ([`crate::git_boundary`]).
     boundaries: Arc<BoundaryCache>,
+    /// The folder the session started in, which its default project was
+    /// resolved from ([`Self::started_in`]): a call without `projectPath`
+    /// whose answer comes from another git worktree's index says so.
+    start_path: Option<PathBuf>,
     roots_exchange: watch::Sender<RootsExchange>,
     /// What a test holds each tool call with after the call resolved its
     /// project ([`Self::hold_calls_after_resolution`]).
@@ -202,6 +206,7 @@ impl CodeGraphHandler {
             auto_init: None,
             own_index: None,
             boundaries: Arc::default(),
+            start_path: None,
             roots_exchange: watch::Sender::new(RootsExchange::Pending),
             #[cfg(test)]
             resolution_gate: None,
@@ -216,6 +221,18 @@ impl CodeGraphHandler {
     /// read-only.
     pub(crate) fn folding_own_index(mut self, project_root: PathBuf) -> Self {
         self.own_index = Some(project_root);
+        self
+    }
+
+    /// This handler, for a session that started in `start`, the folder its
+    /// default project was resolved from: a call without `projectPath` whose
+    /// answer comes from the index of another git worktree than the one
+    /// `start` is in says so ([`crate::git_boundary`]). A folder CodeGraph
+    /// never opens as a project is not used, and nothing is asked about it.
+    #[must_use]
+    pub fn started_in(mut self, start: Option<PathBuf>) -> Self {
+        self.start_path =
+            start.filter(|start| codegraph_core::root_guard::sensitive_refusal(start).is_none());
         self
     }
 
@@ -360,6 +377,7 @@ impl CodeGraphHandler {
             auto_init: None,
             own_index: None,
             boundaries: Arc::default(),
+            start_path: None,
             roots_exchange: watch::Sender::new(RootsExchange::Pending),
             #[cfg(test)]
             resolution_gate: None,
@@ -420,6 +438,7 @@ impl CodeGraphHandler {
             auto_init: None,
             own_index: None,
             boundaries: Arc::default(),
+            start_path: None,
             roots_exchange: watch::Sender::new(RootsExchange::Pending),
             #[cfg(test)]
             resolution_gate: None,
@@ -887,14 +906,18 @@ fn execute_owned_from(
         return ToolResult::text(format!("slept {secs}s"));
     }
 
-    let engine = match open_engine(project_path, own_index) {
+    let mut engine = match open_engine(project_path, own_index) {
         Ok(engine) => engine,
         Err(e) => {
             return ToolResult::error(crate::roots::open_failure_message(project_path, &e));
         }
     };
-    if let Some(answer) = origin.and_then(|origin| origin.answer_instead(&engine, project_path)) {
-        return answer;
+    if let Some(origin) = origin {
+        if let Some(answer) = origin.answer_instead(&engine, project_path) {
+            return answer;
+        }
+        let mismatch = origin.worktree_mismatch(&engine, project_path);
+        engine.noting_worktree(mismatch);
     }
     engine.execute(tool_name, args)
 }
@@ -1245,6 +1268,7 @@ impl ServerHandler for CodeGraphHandler {
         let origin = CallOrigin {
             raw_project: raw_project.map(str::to_owned),
             walked_from,
+            session_start: self.start_path.clone(),
             boundaries: Arc::clone(&self.boundaries),
         };
         // What a not-indexed answer lists, for a call about an index a failed
@@ -1476,24 +1500,27 @@ pub fn serve_stdio_rmcp_with_project_services(
     project: Option<PathBuf>,
     project_services: Option<ProjectServiceBroker>,
 ) -> anyhow::Result<()> {
-    serve_stdio(project, project_services, None)
+    serve_stdio(project, project_services, None, None)
 }
 
 /// [`serve_stdio_rmcp_with_project_services`] for a session that builds an
 /// index for the folder it started in when `auto_init.policy` turns that on
-/// ([`crate::auto_init`]).
+/// ([`crate::auto_init`]). `start` is the folder the session started in, which
+/// `project` was resolved from ([`CodeGraphHandler::started_in`]).
 pub fn serve_stdio_rmcp_with_auto_init(
     project: Option<PathBuf>,
     project_services: Option<ProjectServiceBroker>,
     auto_init: AutoInit,
+    start: Option<PathBuf>,
 ) -> anyhow::Result<()> {
-    serve_stdio(project, project_services, Some(auto_init))
+    serve_stdio(project, project_services, Some(auto_init), start)
 }
 
 fn serve_stdio(
     project: Option<PathBuf>,
     project_services: Option<ProjectServiceBroker>,
     auto_init: Option<AutoInit>,
+    start: Option<PathBuf>,
 ) -> anyhow::Result<()> {
     use rmcp::ServiceExt;
 
@@ -1516,7 +1543,8 @@ fn serve_stdio(
                 cwd,
                 project_services,
             ),
-        };
+        }
+        .started_in(start);
         let (stdin, stdout) = rmcp::transport::stdio();
         let stdout = BrokenPipeAwareWriter::new(stdout, reader_gone.clone());
         // A child token: the running service cancels its own token when it

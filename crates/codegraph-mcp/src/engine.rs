@@ -235,6 +235,9 @@ pub struct CodeGraphEngine {
     /// How explore answers: the process's settings, which its entry read
     /// once, unless [`Self::with_explore_settings`] gave this engine its own.
     explore_settings: ExploreSettings,
+    /// The other git worktree this engine's index belongs to, from the point
+    /// of view of the call it answers ([`Self::noting_worktree`]).
+    worktree_mismatch: Option<codegraph_watch::WorktreeIndexMismatch>,
 }
 
 /// `refusal`, the read gate's answer for the index at `paths`, with the
@@ -299,7 +302,18 @@ impl CodeGraphEngine {
             symbol_memo: RefCell::new(HashMap::new()),
             note_paths: RefCell::new(None),
             explore_settings: process_explore_settings(),
+            worktree_mismatch: None,
         })
+    }
+
+    /// Answer the next calls for a caller whose folder is in a linked
+    /// worktree whose files this index does not hold (`mismatch`, from
+    /// [`codegraph_watch::borrowed_worktree`]): a read tool's answer then
+    /// starts with a one-line notice, and `codegraph_status` shows the
+    /// warning, both worded for an agent (upstream #155, #3067). `None` says
+    /// nothing.
+    pub fn noting_worktree(&mut self, mismatch: Option<codegraph_watch::WorktreeIndexMismatch>) {
+        self.worktree_mismatch = mismatch;
     }
 
     /// This engine with `settings` in place of the process's
@@ -476,6 +490,25 @@ impl CodeGraphEngine {
         }
     }
 
+    /// A successful answer, with the worktree notice in front of it when this
+    /// index belongs to another git worktree ([`Self::noting_worktree`]).
+    fn with_worktree_notice(&self, mut result: ToolResult) -> ToolResult {
+        if result.is_error == Some(true) {
+            return result;
+        }
+        let Some(mismatch) = &self.worktree_mismatch else {
+            return result;
+        };
+        if let Some(first) = result.content.first_mut() {
+            first.text = format!(
+                "{}\n\n{}",
+                codegraph_watch::worktree_mismatch_notice(mismatch),
+                first.text
+            );
+        }
+        result
+    }
+
     fn with_staleness_banner(&self, mut result: ToolResult) -> ToolResult {
         if result.is_error == Some(true) {
             return result;
@@ -582,6 +615,12 @@ impl CodeGraphEngine {
                         self.refuse_drifted_answer(tr)
                     }
                     _ => tr,
+                };
+                // `codegraph_status` shows the warning itself.
+                let tr = if tool_name == "codegraph_status" {
+                    tr
+                } else {
+                    self.with_worktree_notice(tr)
                 };
                 with_health_banner(self.with_staleness_banner(tr), health.as_ref())
             }
@@ -4058,6 +4097,16 @@ impl CodeGraphEngine {
             .map(|m| m.len())
             .unwrap_or(0);
         let mut lines = vec!["## CodeGraph Status".to_string(), String::new()];
+        // The index belongs to another git working tree: the warning in the
+        // agent's words, quoted, before the figures (upstream `tools.ts`).
+        if let Some(mismatch) = &self.worktree_mismatch {
+            let warning = codegraph_watch::worktree_mismatch_warning(
+                mismatch,
+                codegraph_watch::Reader::Agent,
+            );
+            lines.push(format!("> \u{26a0} {}", warning.replace('\n', "\n> ")));
+            lines.push(String::new());
+        }
         lines.push(format!("**Files indexed:** {}", counts.file_count));
         lines.push(format!("**Total nodes:** {}", counts.node_count));
         lines.push(format!("**Total edges:** {}", counts.edge_count));

@@ -238,6 +238,8 @@ pub struct McpServer {
     /// What this session found between the folders its calls named and the
     /// index roots that answered them ([`crate::git_boundary`]).
     boundaries: std::sync::Arc<crate::git_boundary::BoundaryCache>,
+    /// The folder the session started in ([`Self::started_in`]).
+    start_path: Option<PathBuf>,
 }
 
 impl McpServer {
@@ -317,6 +319,7 @@ impl McpServer {
             client_name: None,
             explore_settings: None,
             boundaries: std::sync::Arc::default(),
+            start_path: None,
         }
     }
 
@@ -717,11 +720,15 @@ impl McpServer {
         let origin = crate::git_boundary::CallOrigin {
             raw_project: raw_project.map(str::to_owned),
             walked_from,
+            session_start: self.start_path.clone(),
             boundaries: std::sync::Arc::clone(&self.boundaries),
         };
         if let Some(answer) = origin.answer_instead(&engine, &project_path) {
             return Dispatch::Reply(serde_json::to_value(answer).expect("ToolResult serializes"));
         }
+        let mut engine = engine;
+        let mismatch = origin.worktree_mismatch(&engine, &project_path);
+        engine.noting_worktree(mismatch);
 
         // A tool that panics answers this call with an error and the session
         // goes on, as on the rmcp paths. Each call opens its own engine, so
@@ -769,6 +776,17 @@ impl McpServer {
             self.default_project.as_deref(),
             self.root_discovery.default_refusal(),
         )
+    }
+
+    /// This server, for a session that started in `start`, the folder its
+    /// default project was resolved from, as
+    /// [`crate::rmcp_handler::CodeGraphHandler::started_in`]; a session this
+    /// loop hands to the rmcp handler keeps it.
+    #[must_use]
+    pub fn started_in(mut self, start: Option<PathBuf>) -> Self {
+        self.start_path =
+            start.filter(|start| codegraph_core::root_guard::sensitive_refusal(start).is_none());
+        self
     }
 
     /// This server with every engine its own loop opens exploring by
@@ -841,7 +859,8 @@ impl McpServer {
             self.no_roots,
             self.root_discovery,
             self.project_services,
-        );
+        )
+        .started_in(self.start_path);
         let reader = std::io::BufReader::new(std::io::Read::chain(
             std::io::Cursor::new(first_line.into_bytes()),
             reader,

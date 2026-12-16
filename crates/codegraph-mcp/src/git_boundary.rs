@@ -10,6 +10,13 @@
 //! ([`codegraph_watch::git_boundary_below`]); the index half is one primary-key
 //! probe on the open index, made on every call, so an index that comes to hold
 //! the repository is honored without a restart.
+//!
+//! The same classification tells when the answer comes from another git
+//! worktree's index (upstream #155): the folder is in a linked worktree of the
+//! index root's repository whose files the index does not hold. For an
+//! explicit `projectPath` the folder is the one it names; for a call without
+//! one it is the folder the session started in, when the session knows it.
+//! The answer then says so ([`CodeGraphEngine::noting_worktree`]).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -60,6 +67,8 @@ impl BoundaryCache {
 pub(crate) struct CallOrigin {
     pub(crate) raw_project: Option<String>,
     pub(crate) walked_from: Option<PathBuf>,
+    /// The folder the session started in, for a call without `projectPath`.
+    pub(crate) session_start: Option<PathBuf>,
     pub(crate) boundaries: Arc<BoundaryCache>,
 }
 
@@ -93,5 +102,23 @@ impl CallOrigin {
             ))),
             Err(error) => Some(ToolResult::error(format!("Tool execution failed: {error}"))),
         }
+    }
+
+    /// The other git worktree `root`'s index belongs to for this call, when
+    /// the call's folder is in a linked worktree of `root`'s repository whose
+    /// files the open index (`engine`) does not hold.
+    pub(crate) fn worktree_mismatch(
+        &self,
+        engine: &CodeGraphEngine,
+        root: &Path,
+    ) -> Option<codegraph_watch::WorktreeIndexMismatch> {
+        let start = match self.raw_project {
+            Some(_) => self.walked_from.as_deref()?,
+            None => self.session_start.as_deref()?,
+        };
+        let boundary = self.boundaries.boundary(start, root);
+        codegraph_watch::borrowed_worktree(&boundary, root, |prefix| {
+            engine.store().has_files_under(prefix)
+        })
     }
 }
