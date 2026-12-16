@@ -8,6 +8,7 @@
 //! `cargo test --test probes -- pr2392` finds every probe of one family. The
 //! harness and its selector notation are documented in [`support`].
 
+mod aspnet_routes;
 mod exact_name_confidence;
 mod grammar_upgrades;
 mod java_records;

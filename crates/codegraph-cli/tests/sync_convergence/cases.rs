@@ -17605,6 +17605,82 @@ pub fn csharp_aspnet_group_loses_its_route_prefix() -> Case {
         .named_after("route", "POST /api/TodoItems")
 }
 
+/// A controller with no `[Route]` of its own, two levels below the base
+/// that declares one, in another file (upstream #3389): the route is named
+/// from the base's template, which only post-extraction reads.
+const ASPNET_BASES_FILE: &str = "src/Web/Api/BaseApiController.cs";
+const ASPNET_BASES: &str = "[Route(\"[controller]\")]\npublic class BaseApiController : ControllerBase\n{\n}\n\npublic class VersionedController : BaseApiController\n{\n}\n\n[Route(\"legacy/[controller]\")]\npublic class LegacyApiController : ControllerBase\n{\n}\n";
+const ASPNET_BASES_V2: &str = "[Route(\"v2/[controller]\")]\npublic class BaseApiController : ControllerBase\n{\n}\n\npublic class VersionedController : BaseApiController\n{\n}\n\n[Route(\"legacy/[controller]\")]\npublic class LegacyApiController : ControllerBase\n{\n}\n";
+const ASPNET_AUDIO_FILE: &str = "src/Web/Controllers/AudioController.cs";
+const ASPNET_AUDIO: &str = "public class AudioController : VersionedController\n{\n    [HttpGet(\"{itemId}/stream\")]\n    public IActionResult Stream(string itemId) => Ok();\n}\n";
+const ASPNET_AUDIO_LEGACY: &str = "public class AudioController : LegacyApiController\n{\n    [HttpGet(\"{itemId}/stream\")]\n    public IActionResult Stream(string itemId) => Ok();\n}\n";
+const ASPNET_AUDIO_ROUTE: &str = "route src/Web/Controllers/AudioController.cs::aspnet-base:VersionedController:Audio:Stream:GET:\"{itemId}/stream\"";
+const ASPNET_AUDIO_STREAM: &str = "method AudioController::Stream";
+
+/// #3389: the base's `[Route]` changes: the route, in a file the sync does
+/// not read, is named from the new template and still reaches its action.
+pub fn csharp_aspnet_base_route_template_changes() -> Case {
+    Case::new(Change::BodyEdit, &[Language::CSharp])
+        .file(ASPNET_BASES_FILE, ASPNET_BASES)
+        .file(ASPNET_AUDIO_FILE, ASPNET_AUDIO)
+        .write(ASPNET_BASES_FILE, ASPNET_BASES_V2)
+        .named_before("route", "GET /Audio/{itemId}/stream")
+        .named_after("route", "GET /v2/Audio/{itemId}/stream")
+        .edge_throughout(ASPNET_AUDIO_ROUTE, "references", ASPNET_AUDIO_STREAM)
+}
+
+/// #3389: the base's `[Route]` changes back.
+pub fn csharp_aspnet_base_route_template_changes_back() -> Case {
+    Case::new(Change::BodyEdit, &[Language::CSharp])
+        .file(ASPNET_BASES_FILE, ASPNET_BASES_V2)
+        .file(ASPNET_AUDIO_FILE, ASPNET_AUDIO)
+        .write(ASPNET_BASES_FILE, ASPNET_BASES)
+        .named_before("route", "GET /v2/Audio/{itemId}/stream")
+        .named_after("route", "GET /Audio/{itemId}/stream")
+        .edge_throughout(ASPNET_AUDIO_ROUTE, "references", ASPNET_AUDIO_STREAM)
+}
+
+/// #3389: the base controllers' file is deleted: the route gets back the
+/// name its own file gives it (KEEP-RUST: colby's sync keeps the last one).
+pub fn csharp_aspnet_base_controller_is_deleted() -> Case {
+    Case::new(Change::DeleteImportedModule, &[Language::CSharp])
+        .file(ASPNET_BASES_FILE, ASPNET_BASES)
+        .file(ASPNET_AUDIO_FILE, ASPNET_AUDIO)
+        .remove(ASPNET_BASES_FILE)
+        .named_before("route", "GET /Audio/{itemId}/stream")
+        .named_after("route", "GET /{itemId}/stream")
+}
+
+/// #3389: the base controllers' file comes back.
+pub fn csharp_aspnet_base_controller_comes_back() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::CSharp])
+        .file(ASPNET_AUDIO_FILE, ASPNET_AUDIO)
+        .write(ASPNET_BASES_FILE, ASPNET_BASES)
+        .named_before("route", "GET /{itemId}/stream")
+        .named_after("route", "GET /Audio/{itemId}/stream")
+}
+
+/// #3389: the controller comes to derive from another base: its route is
+/// named from that base's template.
+pub fn csharp_aspnet_controller_changes_base() -> Case {
+    Case::new(Change::EditHeritage, &[Language::CSharp])
+        .file(ASPNET_BASES_FILE, ASPNET_BASES)
+        .file(ASPNET_AUDIO_FILE, ASPNET_AUDIO)
+        .write(ASPNET_AUDIO_FILE, ASPNET_AUDIO_LEGACY)
+        .named_before("route", "GET /Audio/{itemId}/stream")
+        .named_after("route", "GET /legacy/Audio/{itemId}/stream")
+}
+
+/// #3389: the controller derives from its first base again.
+pub fn csharp_aspnet_controller_changes_base_back() -> Case {
+    Case::new(Change::EditHeritage, &[Language::CSharp])
+        .file(ASPNET_BASES_FILE, ASPNET_BASES)
+        .file(ASPNET_AUDIO_FILE, ASPNET_AUDIO_LEGACY)
+        .write(ASPNET_AUDIO_FILE, ASPNET_AUDIO)
+        .named_before("route", "GET /legacy/Audio/{itemId}/stream")
+        .named_after("route", "GET /Audio/{itemId}/stream")
+}
+
 /// Two classes named `OrderService`, one in a `/Services/` folder Pattern 2
 /// prefers; a parameter of that type, in a controller that shows ASP.NET.
 const ASPNET_SERVICE: &str = "public class OrderService\n{\n}\n";

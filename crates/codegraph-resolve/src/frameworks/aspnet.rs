@@ -2310,4 +2310,457 @@ public class B : Endpoint<R>
             ctx.reads()
         );
     }
+
+    // -- Attribute routes as ASP.NET Core builds them (upstream
+    // aspnet-attribute-routes.test.ts, 1a161dc9 #3389, at 461a5d87) --------
+
+    /// `<line> <route name> -> <handler>` for every route `extract` gives a
+    /// file (upstream `routes`).
+    fn routes(file: &str, src: &str) -> Vec<String> {
+        let result = aspnet(file, src);
+        result
+            .nodes
+            .iter()
+            .map(|node| {
+                let handler = result
+                    .references
+                    .iter()
+                    .find(|reference| reference.from_node_id == node.id)
+                    .map_or("?", |reference| reference.reference_name.as_str());
+                format!("{} {} -> {handler}", node.start_line, node.name)
+            })
+            .collect()
+    }
+
+    /// The issue's two files.
+    const ORDERS: &str = r#"using Microsoft.AspNetCore.Mvc;
+
+[ApiController]
+[Route("api/[controller]")]
+public class OrdersController : ControllerBase
+{
+    [HttpGet]
+    public IActionResult List() => Ok();
+
+    [HttpGet("{id}")]
+    public IActionResult Get(int id) => Ok();
+
+    [HttpPost]
+    [Route("import")]
+    public IActionResult Import() => Ok();
+
+    [HttpGet()]
+    public IActionResult Count() => Ok();
+
+    [HttpPut("{id}"), Produces("application/json")]
+    public IActionResult Update(int id) => Ok();
+
+    [AcceptVerbs("GET", "HEAD")]
+    [Route("ping")]
+    public IActionResult Ping() => Ok();
+
+    [HttpGet("~/health")]
+    public IActionResult Health() => Ok();
+
+    [HttpGet("[action]")]
+    public IActionResult Stats() => Ok();
+}
+"#;
+
+    const CATALOG: &str = r#"using Microsoft.AspNetCore.Mvc;
+
+[Route("api/v{version:apiVersion}/products")]
+[Route("api/products")]
+public class ProductsController : Controller
+{
+    [HttpGet("{id}")]
+    public IActionResult Get(int id) => Ok();
+}
+
+[Route("api/brands")]
+public class BrandsController : Controller
+{
+    [HttpGet("{id}")]
+    public IActionResult Get(int id) => Ok();
+
+    [HttpHead("{id}")]
+    public IActionResult Exists(int id) => Ok();
+}
+"#;
+
+    #[test]
+    fn names_the_issues_routes_as_aspnet_core_serves_them() {
+        assert_eq!(
+            routes("Controllers/OrdersController.cs", ORDERS),
+            [
+                "7 GET /api/Orders -> List",
+                "10 GET /api/Orders/{id} -> Get",
+                "14 POST /api/Orders/import -> Import",
+                "17 GET /api/Orders -> Count",
+                "20 PUT /api/Orders/{id} -> Update",
+                "24 GET /api/Orders/ping -> Ping",
+                "24 HEAD /api/Orders/ping -> Ping",
+                "27 GET /health -> Health",
+                "30 GET /api/Orders/Stats -> Stats",
+            ]
+        );
+    }
+
+    #[test]
+    fn gives_each_class_its_own_templates_all_of_them() {
+        assert_eq!(
+            routes("Controllers/CatalogControllers.cs", CATALOG),
+            [
+                "7 GET /api/v{version:apiVersion}/products/{id} -> Get",
+                "7 GET /api/products/{id} -> Get",
+                "14 GET /api/brands/{id} -> Get",
+                "17 HEAD /api/brands/{id} -> Exists",
+            ]
+        );
+    }
+
+    #[test]
+    fn reads_verbs_names_and_templates_as_aspnet_core_combines_them() {
+        let src = r#"namespace App.Controllers
+{
+    [Area("Admin")]
+    [Route("[area]/[controller]")]
+    public sealed class UsersController : Controller
+    {
+        [HttpGet("a")]
+        [HttpPost]
+        public IActionResult Both() => Ok();
+
+        [HttpGet(Name = "List")]
+        public async Task<ActionResult<IEnumerable<User>>> ListAsync() => Ok();
+
+        [HttpOptions("[action]")]
+        [ActionName("Opts")]
+        public IActionResult Options() => Ok();
+
+        [HttpGet("[action]")]
+        public Task<IActionResult> ExportAsync() => Ok();
+
+        [Microsoft.AspNetCore.Mvc.HttpDeleteAttribute(template: "{id:int}")]
+        public IActionResult Remove(int id) => Ok();
+
+        [Route("any")]
+        public IActionResult Anything() => Ok();
+
+        [HttpGet(Routes.Report)]
+        public IActionResult Report() => Ok();
+
+        [NonAction]
+        [HttpGet("helper")]
+        public IActionResult Helper() => Ok();
+
+        [JsonIgnore]
+        public string Name { get; set; }
+
+        public IActionResult Create([FromBody] User user, [FromQuery(Name = "x")] string x) => Ok();
+
+        public class Nested
+        {
+            [HttpGet("inner")]
+            public void Inner() { }
+        }
+    }
+}
+"#;
+        assert_eq!(
+            routes("Controllers/UsersController.cs", src),
+            [
+                "7 GET /Admin/Users/a -> Both",
+                "8 POST /Admin/Users -> Both",
+                // `ListAsync` is the action `List`; `Name` makes a route of
+                // the controller's template.
+                "11 GET /Admin/Users -> ListAsync",
+                // `[action]` is the `[ActionName]`, or the method's name
+                // without `Async`.
+                "14 OPTIONS /Admin/Users/Opts -> Options",
+                "18 GET /Admin/Users/Export -> ExportAsync",
+                "21 DELETE /Admin/Users/{id:int} -> Remove",
+                // A `[Route]` with no verb attribute serves every verb.
+                "24 ANY /Admin/Users/any -> Anything",
+                // A nested class is a class of its own, with no template.
+                "41 GET /inner -> Inner",
+            ]
+        );
+    }
+
+    #[test]
+    fn keeps_an_action_outside_any_class_and_skips_commented_attributes() {
+        let src = r#"
+// [HttpGet("/fake")]
+/* [Route("api/[controller]")] */
+[HttpGet("/users")]
+public IActionResult ListUsers() { return Ok(); }
+"#;
+        assert_eq!(
+            routes("UserController.cs", src),
+            ["4 GET /users -> ListUsers"]
+        );
+    }
+
+    #[test]
+    fn reads_past_preprocessor_lines_around_attributes() {
+        let src = r#"[Route("api/[controller]")]
+public class ItemsController : ControllerBase
+{
+    #region Queries
+
+    [HttpGet]
+    public IActionResult List() => Ok();
+
+#if DEBUG
+    [HttpGet("debug")]
+#endif
+    public IActionResult Debug() => Ok();
+
+    [HttpDelete("{id}")]
+    #pragma warning disable CS1998
+    public async Task<IActionResult> Remove(int id) => Ok();
+    #pragma warning restore CS1998
+
+    #endregion
+}
+"#;
+        assert_eq!(
+            routes("Controllers/ItemsController.cs", src),
+            [
+                "6 GET /api/Items -> List",
+                "10 GET /api/Items/debug -> Debug",
+                "14 DELETE /api/Items/{id} -> Remove",
+            ]
+        );
+    }
+
+    /// An attribute in a string literal is no attribute, and a
+    /// `[NonAction]` method serves no route.
+    #[test]
+    fn an_attribute_in_a_string_or_on_a_non_action_names_no_route() {
+        let src = r#"public class FakesController : Controller
+{
+    public string Text = "[HttpDelete] public IActionResult Fake() => Ok();";
+    public string Verbatim = @"[HttpPut] public IActionResult Raw() => Ok();";
+
+    [NonAction]
+    [HttpGet("x")]
+    public IActionResult Hidden() => Ok();
+
+    [HttpGet("real")]
+    public IActionResult Real() => Ok();
+}
+"#;
+        assert_eq!(
+            routes("Controllers/FakesController.cs", src),
+            ["10 GET /real -> Real"]
+        );
+    }
+
+    /// A file whose actions carry only `[Route]` and `[AcceptVerbs]`, no
+    /// verb attribute, routes them.
+    #[test]
+    fn a_file_with_no_verb_attribute_routes_its_route_and_accept_verbs() {
+        let src = r#"[Route("x")]
+public class XController : Controller
+{
+    [Route("any")]
+    public IActionResult Anything() => Ok();
+
+    [AcceptVerbs("PUT", Route = "put")]
+    public IActionResult Put() => Ok();
+}
+"#;
+        assert_eq!(
+            routes("XController.cs", src),
+            ["4 ANY /x/any -> Anything", "7 PUT /x/put -> Put"]
+        );
+    }
+
+    // -- Inherited templates, read across files in post_extract ------------
+
+    const BASE_FILE: &str = "Api/BaseApiController.cs";
+    const BASE_SRC: &str = r#"using Microsoft.AspNetCore.Mvc;
+
+namespace App.Api;
+
+[ApiController]
+[Route("[controller]")]
+public class BaseApiController : ControllerBase
+{
+}
+
+public class VersionedController : BaseApiController
+{
+}
+"#;
+    const AUDIO_FILE: &str = "Api/Controllers/AudioController.cs";
+    const AUDIO_SRC: &str = r#"using Microsoft.AspNetCore.Mvc;
+
+namespace App.Api.Controllers;
+
+public class AudioController : VersionedController
+{
+    [HttpGet("{itemId}/stream", Name = "GetAudioStream")]
+    [HttpHead("{itemId}/stream", Name = "HeadAudioStream")]
+    public IActionResult GetAudioStream(string itemId) => Ok();
+
+    [HttpGet]
+    public IActionResult Root() => Ok();
+
+    [HttpGet("~/ping")]
+    public IActionResult Ping() => Ok();
+}
+"#;
+    const LEGACY_FILE: &str = "Legacy/VersionedController.cs";
+    const LEGACY_SRC: &str = "[Route(\"legacy/[controller]\")]\npublic class VersionedController : ControllerBase\n{\n}\n";
+
+    /// The audio controller's routes and the base file with its two classes.
+    fn inherited() -> RouteCtx {
+        with_routes(RouteCtx::default(), AUDIO_FILE, AUDIO_SRC)
+            .file(BASE_FILE, BASE_SRC)
+            .routes(
+                BASE_FILE,
+                vec![
+                    csharp(NodeKind::Class, "BaseApiController", BASE_FILE, 7),
+                    csharp(NodeKind::Class, "VersionedController", BASE_FILE, 11),
+                ],
+            )
+    }
+
+    fn sorted(mut names: Vec<String>) -> Vec<String> {
+        names.sort();
+        names
+    }
+
+    /// `ctx` with its nodes in the other order: the answer must not hang on
+    /// the store's order.
+    fn reversed(ctx: &RouteCtx) -> RouteCtx {
+        let mut rebuilt = RouteCtx::default();
+        for (path, content) in files_of(ctx) {
+            rebuilt = rebuilt.file(&path, &content);
+        }
+        for node in ctx.nodes().iter().rev() {
+            let file = node.file_path.clone();
+            rebuilt = rebuilt.routes(&file, vec![node.clone()]);
+        }
+        rebuilt
+    }
+
+    #[test]
+    fn an_inherited_routes_qualified_name_keeps_what_it_is_made_of() {
+        let result = aspnet(AUDIO_FILE, AUDIO_SRC);
+        let made_of: Vec<(String, String)> = result
+            .nodes
+            .iter()
+            .map(|node| (node.name.clone(), node.qualified_name.clone()))
+            .collect();
+        let q = |rest: &str| format!("{AUDIO_FILE}::aspnet-base:VersionedController:Audio:{rest}");
+        assert_eq!(
+            made_of,
+            [
+                (
+                    "GET /{itemId}/stream".to_string(),
+                    q("GetAudioStream:GET:\"{itemId}/stream\"")
+                ),
+                (
+                    "HEAD /{itemId}/stream".to_string(),
+                    q("GetAudioStream:HEAD:\"{itemId}/stream\"")
+                ),
+                ("GET /".to_string(), q("Root:GET:null")),
+                ("GET /ping".to_string(), q("Ping:GET:\"~/ping\"")),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_route_is_named_by_its_nearest_bases_template_in_another_file() {
+        for ctx in [inherited(), reversed(&inherited())] {
+            assert_eq!(
+                sorted(renamed_to(&ctx)),
+                [
+                    "GET /Audio",
+                    "GET /Audio/{itemId}/stream",
+                    "HEAD /Audio/{itemId}/stream"
+                ]
+            );
+        }
+    }
+
+    /// KEEP-RUST: colby takes the first class of the name that gives a
+    /// template.
+    #[test]
+    fn a_base_two_classes_declare_leaves_the_route_its_files_name() {
+        let two = inherited().file(LEGACY_FILE, LEGACY_SRC).routes(
+            LEGACY_FILE,
+            vec![csharp(
+                NodeKind::Class,
+                "VersionedController",
+                LEGACY_FILE,
+                2,
+            )],
+        );
+        for ctx in [reversed(&two), two] {
+            assert!(renamed_to(&ctx).is_empty(), "{:?}", renamed(&ctx));
+        }
+    }
+
+    /// The base is gone: a route an earlier pass named by it gets back the
+    /// name its own file gives it, so a sync converges with a full index.
+    #[test]
+    fn a_route_whose_base_is_gone_gets_back_its_files_name() {
+        let gone = renaming(
+            &with_routes(RouteCtx::default(), AUDIO_FILE, AUDIO_SRC),
+            "GET /{itemId}/stream",
+            "GET /Audio/{itemId}/stream",
+        );
+        assert_eq!(renamed_to(&gone), ["GET /{itemId}/stream"]);
+        // A pass over names it already gives renames nothing.
+        assert!(renamed_to(&with_routes(RouteCtx::default(), AUDIO_FILE, AUDIO_SRC)).is_empty());
+    }
+
+    /// Upstream looks a base up a file at a time, five files at most, and a
+    /// cycle finds nothing.
+    #[test]
+    fn a_base_template_is_looked_for_five_files_up() {
+        let chain = |depth: usize| {
+            let mut ctx = with_routes(
+                RouteCtx::default(),
+                "Api/LeafController.cs",
+                "public class LeafController : B0\n{\n    [HttpGet(\"x\")]\n    public IActionResult X() => Ok();\n}\n",
+            );
+            for at in 0..depth {
+                let file = format!("Api/B{at}.cs");
+                let src = if at + 1 == depth {
+                    format!("[Route(\"top\")]\npublic class B{at} : ControllerBase\n{{\n}}\n")
+                } else {
+                    format!("public class B{at} : B{}\n{{\n}}\n", at + 1)
+                };
+                let name = format!("B{at}");
+                ctx = ctx
+                    .file(&file, &src)
+                    .routes(&file, vec![csharp(NodeKind::Class, &name, &file, 1)]);
+            }
+            ctx
+        };
+        assert_eq!(renamed_to(&chain(5)), ["GET /top/x"]);
+        assert!(renamed_to(&chain(6)).is_empty());
+        let cycle = with_routes(
+            RouteCtx::default(),
+            "Api/LeafController.cs",
+            "public class LeafController : B0\n{\n    [HttpGet(\"x\")]\n    public IActionResult X() => Ok();\n}\n",
+        )
+        .file("Api/B0.cs", "public class B0 : B1\n{\n}\n")
+        .file("Api/B1.cs", "public class B1 : B0\n{\n}\n")
+        .routes(
+            "Api/B0.cs",
+            vec![csharp(NodeKind::Class, "B0", "Api/B0.cs", 1)],
+        )
+        .routes(
+            "Api/B1.cs",
+            vec![csharp(NodeKind::Class, "B1", "Api/B1.cs", 1)],
+        );
+        assert!(renamed_to(&cycle).is_empty());
+    }
 }
