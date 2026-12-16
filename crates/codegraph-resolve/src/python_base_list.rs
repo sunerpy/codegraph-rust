@@ -83,10 +83,12 @@ pub(crate) fn base_list(facts: &SourceFacts, class: &Node) -> Arc<BaseList> {
 /// builds, `BaseManager.from_queryset(QuerySet)` (a call of a dotted name),
 /// names the factory's class, `BaseManager`, and each positional argument
 /// that is a name of that kind, `QuerySet`: Django's factory subclasses
-/// the one and copies the other's methods on (upstream `e043efbc`). A
-/// keyword (`metaclass=Meta`) or starred argument, a subscript of a
-/// subscript (`Base[int][str]`), any other call or expression names none,
-/// and nor does `object`.
+/// the one and copies the other's methods on (upstream `e043efbc`). A base
+/// a plain function's call builds, `with_metaclass(Meta, Base)`, names its
+/// positional name arguments the same way, and not the function. A keyword
+/// (`metaclass=Meta`) or starred argument, a subscript of a subscript
+/// (`Base[int][str]`), a call's result subscripted, called or read further,
+/// any other expression names none, and nor does `object`.
 fn bases_in(list: &str) -> Vec<PythonBase> {
     let mut bases = Vec::new();
     for item in top_level_items(list) {
@@ -101,19 +103,24 @@ fn bases_in(list: &str) -> Vec<PythonBase> {
 }
 
 /// The class and the arguments of the factory call `item` is, if it is a
-/// call of a dotted name (`X.f(A, …)`) and nothing more.
+/// call of a name and nothing more: a dotted name's receiver (`X` of
+/// `X.f(A, …)`), and each positional argument that is a name (`A`, also of
+/// a plain `f(A, …)`, whose function names no class).
 fn factory_bases(item: &str) -> Option<Vec<PythonBase>> {
     let (written, rest) = dotted_name(item)?;
-    let (receiver, _) = written.rsplit_once('.')?;
     let inner = rest.strip_prefix('(')?;
     let after = after_group(inner)?;
     if !after.trim().is_empty() {
         return None;
     }
     let arguments = &inner[..inner.len() - after.len() - 1];
-    let mut bases = vec![PythonBase {
-        written: receiver.to_string(),
-    }];
+    let mut bases: Vec<PythonBase> = written
+        .rsplit_once('.')
+        .map(|(receiver, _)| PythonBase {
+            written: receiver.to_string(),
+        })
+        .into_iter()
+        .collect();
     bases.extend(top_level_items(arguments).into_iter().filter_map(base_of));
     Some(bases)
 }

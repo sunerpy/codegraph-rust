@@ -81,7 +81,7 @@ use codegraph_store::queries::{FileReferenceSite, PythonImportAliases, Reference
 pub const VERSION_KEY: &str = "class_heads_version";
 /// Value of [`VERSION_KEY`]: 3 since a Python entry records its base list
 /// read whole, without type arguments, a factory base by its class and
-/// argument.
+/// arguments, a plain function's call by its arguments.
 pub const VERSION: &str = "3";
 
 /// How many levels up a walk from a class name goes (`inheritedClassMethod`).
