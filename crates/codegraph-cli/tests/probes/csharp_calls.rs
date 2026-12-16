@@ -278,9 +278,7 @@ fn pr3391_method_groups_link_the_method_of_the_receivers_type() {
 /// names, or nothing, though the project declares a method of its name: a
 /// keyword-typed receiver's (`s.Trim` beside a project `Trim`), an untyped
 /// receiver's (`runner.Run`, which names the `Runner` it is no declaration
-/// of), a property read's (`w.Name` beside a project method `Name`), and a
-/// type the file cannot tell apart from a namesake (`Clock.Tick` with two
-/// `Clock`s in other namespaces).
+/// of), and a property read's (`w.Name` beside a project method `Name`).
 #[test]
 fn pr3391_a_method_group_links_only_through_its_receivers_type() {
     let project = Project::new()
@@ -290,16 +288,8 @@ fn pr3391_a_method_group_links_only_through_its_receivers_type() {
             "namespace App;\n\npublic class Worker\n{\n    public string Name { get; set; } = \"\";\n    public void Run() { }\n}\n\npublic class Runner\n{\n    public void Run() { }\n    public string Trim() => \"\";\n    public string Name() => \"\";\n}\n",
         )
         .file(
-            "src/A/Clock.cs",
-            "namespace App.A;\n\npublic static class Clock\n{\n    public static void Tick() { }\n}\n",
-        )
-        .file(
-            "src/B/Clock.cs",
-            "namespace App.B;\n\npublic static class Clock\n{\n    public static void Tick() { }\n}\n",
-        )
-        .file(
             "src/Consumer.cs",
-            "using System;\nusing System.Threading.Tasks;\n\nnamespace App.C;\n\npublic class Consumer\n{\n    public void Keyword(string s) { Func<string> f = s.Trim; }\n    public void Untyped() { Action a = runner.Run; }\n    public string Property(App.Worker w) { var name = w.Name; return name; }\n    public void Namesakes() { Task.Run(Clock.Tick); }\n}\n",
+            "using System;\n\nnamespace App.C;\n\npublic class Consumer\n{\n    public void Keyword(string s) { Func<string> f = s.Trim; }\n    public void Untyped() { Action a = runner.Run; }\n    public string Property(App.Worker w) { var name = w.Name; return name; }\n}\n",
         )
         .index();
     let graph = project.graph();

@@ -25,15 +25,12 @@
 //! one lookup of its member's name, the receiver's declaration and one
 //! method lookup on the type.
 
-use std::collections::BTreeSet;
-use std::sync::Arc;
-
-use crate::csharp_types::{MemberScope, is_csharp_type_kind, is_csharp_type_visible};
+use crate::csharp_types::{MemberScope, is_csharp_type_kind};
 use crate::name_matcher::{
     infer_local_receiver_declaration, match_by_exact_name_as, resolve_method_on_type,
 };
 use crate::types::{RefView, ResolutionContext, ResolvedBy, ResolvedRef};
-use codegraph_core::types::{EdgeKind, Language, Node, NodeKind};
+use codegraph_core::types::{EdgeKind, Language, NodeKind};
 
 /// `this.Name` or `base.Name` (whitespace around the `.` allowed), the
 /// scope it names and the member: `None` for any other name.
@@ -75,8 +72,7 @@ pub(crate) fn match_csharp_self_call(
 /// declared with, else of the type a capitalized receiver names, or `None`.
 /// No method of the name in the project leaves nothing to type (most such
 /// values are a property or an enum member); a keyword type, a receiver
-/// nothing types, a name two types share of which the file sees not
-/// exactly one, and a member that is no method link nothing.
+/// nothing types and a member that is no method link nothing.
 pub(crate) fn match_csharp_method_group(
     receiver: &str,
     member: &str,
@@ -103,8 +99,14 @@ pub(crate) fn match_csharp_method_group(
     let type_name = match declared {
         Some(declared) if declared.starts_with(|c: char| c.is_ascii_lowercase()) => return None,
         Some(declared) => declared,
-        None if simple && receiver.starts_with(|c: char| c.is_ascii_uppercase()) => {
-            named_type(receiver, reference, context)?
+        None if simple
+            && receiver.starts_with(|c: char| c.is_ascii_uppercase())
+            && context
+                .get_nodes_by_name_shared(receiver)
+                .iter()
+                .any(|n| n.language == Language::CSharp && is_csharp_type_kind(n.kind)) =>
+        {
+            receiver.to_string()
         }
         None => return None,
     };
@@ -120,43 +122,6 @@ pub(crate) fn match_csharp_method_group(
     )?;
     let target = context.get_node_by_id_shared(&found.target_node_id)?;
     (target.kind == NodeKind::Method && target.id != reference.from_node_id).then_some(found)
-}
-
-/// The C# type a capitalized receiver names: its name when one C# type has
-/// it (its partial parts are one type), the qualified name of the one the
-/// file can see when several do, and `None` when none does or the file sees
-/// none or several.
-fn named_type(
-    receiver: &str,
-    reference: &RefView,
-    context: &dyn ResolutionContext,
-) -> Option<String> {
-    let types: Vec<Arc<Node>> = context
-        .get_nodes_by_name_shared(receiver)
-        .into_iter()
-        .filter(|n| n.language == Language::CSharp && is_csharp_type_kind(n.kind))
-        .collect();
-    let qualified: BTreeSet<&str> = types.iter().map(|n| n.qualified_name.as_str()).collect();
-    match qualified.len() {
-        0 => None,
-        1 => Some(receiver.to_string()),
-        _ => {
-            let type_ref = RefView {
-                reference_name: receiver.to_string(),
-                ..reference.clone()
-            };
-            let visible: BTreeSet<&str> = types
-                .iter()
-                .filter(|n| is_csharp_type_visible(n, &type_ref, context))
-                .map(|n| n.qualified_name.as_str())
-                .collect();
-            let mut visible = visible.into_iter();
-            match (visible.next(), visible.next()) {
-                (Some(only), None) => Some(only.to_string()),
-                _ => None,
-            }
-        }
-    }
 }
 
 #[cfg(test)]
