@@ -9771,6 +9771,77 @@ mod tests {
         );
     }
 
+    /// The rows at sites are read site by site in site order, each site's
+    /// in id order, though several sites share a source and rows of other
+    /// sites and sources are written between theirs.
+    #[test]
+    fn rows_at_sites_sharing_a_source_come_in_site_then_id_order() {
+        let mut store = store("sites-by-source");
+        store
+            .upsert_nodes(&[
+                node("function:a", "a", "src/a.rs"),
+                node("function:b", "b", "src/b.rs"),
+            ])
+            .unwrap();
+        let row = |name: &str, source: &str, line: i64, col: i64| UnresolvedRef {
+            id: None,
+            from_node_id: source.to_string(),
+            reference_name: name.to_string(),
+            reference_kind: EdgeKind::Calls,
+            line,
+            col,
+            candidates: None,
+            file_path: format!("src/{}.rs", &source["function:".len()..]),
+            language: Language::Rust,
+            is_function_ref: false,
+            reference_subkind: None,
+        };
+        store
+            .insert_unresolved_refs(&[
+                row("a1", "function:a", 5, 1),
+                row("b1", "function:b", 2, 2),
+                row("a2", "function:a", 3, 2),
+                row("a3", "function:a", 5, 1),
+                row("b2", "function:b", 1, 1),
+                row("a4", "function:a", 3, 2),
+                row("b3", "function:b", 2, 2),
+                row("a5", "function:a", 7, 0),
+                row("a6", "function:a", 3, 9),
+            ])
+            .unwrap();
+        let site = |source: &str, line: i64, col: i64| ReferenceSite {
+            from_node_id: source.to_string(),
+            line,
+            col,
+        };
+        let read = store
+            .unresolved_refs_by_sites(&[
+                site("function:a", 5, 1),
+                site("function:a", 3, 2),
+                site("function:b", 2, 2),
+                site("function:b", 1, 1),
+                site("function:a", 9, 9),
+                site("function:a", 3, 2),
+            ])
+            .unwrap();
+        assert_eq!(
+            read.iter()
+                .map(|reference| reference.reference_name.as_str())
+                .collect::<Vec<_>>(),
+            ["a2", "a4", "a1", "a3", "b2", "b1", "b3"]
+        );
+        let ids: Vec<i64> = read.iter().map(|reference| reference.id.unwrap()).collect();
+        assert!(
+            ids[0] < ids[1] && ids[2] < ids[3] && ids[5] < ids[6],
+            "{ids:?}"
+        );
+        assert_eq!(read[4], {
+            let mut b2 = row("b2", "function:b", 1, 1);
+            b2.id = Some(ids[4]);
+            b2
+        });
+    }
+
     /// The site lookup by tails reads the language and the site of each row
     /// the tail lookup with no ceiling reads, in id order, whatever the
     /// kind, a `/`, an arity or a `::` makes of the tail.
