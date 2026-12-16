@@ -1195,6 +1195,45 @@ mod tests {
         assert!(elapsed < std::time::Duration::from_secs(3), "{elapsed:?}");
     }
 
+    /// A run of 100,000 `$` or `@` opens no literal: reading the run again
+    /// from each of its bytes is quadratic in it (seconds); passing it once,
+    /// linear. The scan meets a run in a class body; an attribute list's
+    /// read to its `]` and both of its splits meet one in an argument.
+    #[test]
+    fn a_run_of_literal_prefixes_is_read_in_linear_time() {
+        for prefix in ["$", "@"] {
+            let run = prefix.repeat(100_000);
+            for (src, line) in [
+                (
+                    format!(
+                        "[Route(\"api\")]\npublic class AController\n{{\n    int x = 1 {run};\n    [HttpGet(\"x\")]\n    public IActionResult X() => Ok();\n}}\n"
+                    ),
+                    5,
+                ),
+                (
+                    format!(
+                        "[Route(\"api\")]\npublic class AController\n{{\n    [HttpGet(\"x\"), A({run})]\n    public IActionResult X() => Ok();\n}}\n"
+                    ),
+                    4,
+                ),
+            ] {
+                let text = OffsetText::csharp(&src);
+                let started = std::time::Instant::now();
+                let routes = attribute_routes(&text);
+                let elapsed = started.elapsed();
+                let read: Vec<(i64, &str)> = routes
+                    .iter()
+                    .map(|route| (route.line, route.path.as_str()))
+                    .collect();
+                assert_eq!(read, [(line, "/api/x")], "{prefix} on line {line}");
+                assert!(
+                    elapsed < std::time::Duration::from_secs(3),
+                    "{prefix} on line {line}: {elapsed:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn preprocessor_lines_are_blanked_after_every_line_terminator() {
         let blanked = blank_directives("a\n  #if X\nb\r#region\u{2028}c\n\u{2029}\t#endif\n#");
