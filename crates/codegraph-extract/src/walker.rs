@@ -8596,10 +8596,21 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             }
             // G6 (upstream v1.0.1) — Python `class Flask(Scaffold, mixins.Mixin)`:
             // each identifier or dotted base in the argument list is a
-            // supertype; `metaclass=M` (a keyword argument) and `Generic[T]`
-            // (a subscript) are not.
+            // supertype; `metaclass=M` (a keyword argument) is not. A
+            // parameterized base, `class Leaf(Base[str])`, is a `subscript`
+            // whose value names the class (upstream `3fca009e`); a
+            // subscript of a subscript (`Base[int][str]`) and any other
+            // computed base name none.
             if child.kind() == "argument_list" && node.kind() == "class_definition" {
                 for base in child.named_children(&mut child.walk()) {
+                    let base = if base.kind() == "subscript" {
+                        match child_by_field(base, "value") {
+                            Some(value) => value,
+                            None => continue,
+                        }
+                    } else {
+                        base
+                    };
                     if matches!(base.kind(), "identifier" | "attribute") {
                         let name = node_text(base, self.source);
                         self.push_ref(class_id, &name, EdgeKind::Extends, base);

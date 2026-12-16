@@ -93,8 +93,10 @@ fn objc_interfaces_name_their_superclass_and_protocols() {
 }
 
 /// G6 (upstream v1.0.1): a Python class's bases are `extends` refs, a dotted
-/// base by its full path; a `metaclass=` keyword or a subscripted generic
-/// (`Generic[T]`) is no base the resolver can bind.
+/// base by its full path; a `metaclass=` keyword is no base. A subscripted
+/// generic (`Generic[T]`) is an `extends` of its value (upstream
+/// `3fca009e`), which the resolver leaves unbound when no project class
+/// bears the name.
 #[test]
 fn python_class_bases_are_supertypes() {
     let source = "class Flask(Scaffold, mixins.Mixin, metaclass=Meta):\n    pass\n\n\nclass Box(Generic[T], Base):\n    pass\n\n\nclass Plain:\n    pass\n";
@@ -102,6 +104,7 @@ fn python_class_bases_are_supertypes() {
         supertypes("app.py", source, Language::Python),
         vec![
             extends("Box", "Base"),
+            extends("Box", "Generic"),
             extends("Flask", "Scaffold"),
             extends("Flask", "mixins.Mixin"),
         ]
