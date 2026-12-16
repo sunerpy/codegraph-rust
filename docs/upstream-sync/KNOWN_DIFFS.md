@@ -904,7 +904,14 @@ to match.
   to 40 types, to the nearest level where a type declares the member's name:
   a method there is the group; a property, field, constant or event there
   hides every method of the name its bases declare, and the value links
-  nothing. This is C#'s member lookup and hiding through inheritance
+  nothing. Past the receiver's own type a class or struct walks its base
+  classes only, as a class's members are its own and its base classes', and
+  an interface its base interfaces; an explicit interface implementation
+  (`int IA.Level`) is no member by its name. Of namesake receiver types in
+  different namespaces the one the file sees is walked when it sees exactly
+  one; otherwise each is, and a value member any of them declares at a level
+  hides (fail closed), as namesake bases at deeper levels also are. This is
+  C#'s member lookup and hiding through inheritance
   ([§12.5](https://learn.microsoft.com/dotnet/csharp/language-reference/language-specification/expressions#125-member-lookup),
   [§7.6.2.3](https://learn.microsoft.com/dotnet/csharp/language-reference/language-specification/basic-concepts#7623-hiding-through-inheritance)).
   colby's `matchCsharpMethodGroup` hands the type to `resolveMethodOnType`,
@@ -923,8 +930,14 @@ to match.
   `csharp_hiding_property_appears_past_the_tail_ceiling`,
   `csharp_derived_method_hides_a_base_property_past_the_tail_ceiling`,
   `csharp_derived_method_leaves_a_base_property_past_the_tail_ceiling`,
-  `csharp_hiding_event_leaves_past_the_tail_ceiling` and
-  `csharp_hiding_event_appears`).
+  `csharp_hiding_event_leaves_past_the_tail_ceiling`,
+  `csharp_hiding_event_appears`, and for the class-only walk, explicit
+  implementations and namesakes the probe
+  `pr3391_a_class_method_group_reads_the_class_and_its_base_classes` and the
+  sync cases
+  `csharp_hiding_property_becomes_an_explicit_implementation_past_the_tail_ceiling`
+  and
+  `csharp_explicit_implementation_becomes_a_hiding_property_past_the_tail_ceiling`).
 - **A test's NestJS bootstrap (W7-02b).** A `NestFactory.create` in a test
   file (an e2e spec) with no `src/` segment above it belongs to the directory
   above its test folder, else the one holding it, and within one app the
