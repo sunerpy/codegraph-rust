@@ -1683,11 +1683,12 @@ pub(crate) fn own_file_global(
 // ----- calls through a module-level instance (upstream #2608) -------------
 
 /// How many module-level variables of one file a call may be typed through:
-/// past this many whose value starts with a constructor-like call, the file's
-/// calls are typed through none of them (`CallGlobals::closed`). Each one is
-/// read across its whole module once per pass (its bindings, its namespace
-/// dict, the scopes that rebind it), so the bound keeps a file's reads
-/// proportional to its size.
+/// past this many whose value starts with a constructor-like call, or whose
+/// first binding sits in a `__main__` block (which [`may_be_constructed`]
+/// lets through whatever its value), the file's calls are typed through none
+/// of them (`CallGlobals::closed`). Each one is read across its whole module
+/// once per pass (its bindings, its namespace dict, the scopes that rebind
+/// it), so the bound keeps a file's reads proportional to its size.
 const CALL_GLOBALS_PER_FILE: usize = 64;
 
 /// What a call through a module-level instance of the reference's own file
@@ -1729,7 +1730,8 @@ pub(crate) fn global_receiver_call(
         return None;
     }
     let facts = context.source_facts(&reference.file_path)?;
-    let table = facts.python_call_globals(|| CallGlobals::build(&reference.file_path, context));
+    let table =
+        facts.python_call_globals(|| CallGlobals::build(&reference.file_path, &facts, context));
     if table.closed {
         return None;
     }
@@ -1788,13 +1790,14 @@ pub(crate) struct CallGlobals {
     /// as [`own_file_global`] takes it.
     globals: HashMap<String, Arc<Node>>,
     /// More than [`CALL_GLOBALS_PER_FILE`] module-level variables start
-    /// their value with a constructor-like call: no call of the file is
-    /// typed through one.
+    /// their value with a constructor-like call or are, by another value,
+    /// the first binding of a global in a `__main__` block: no call of the
+    /// file is typed through one.
     closed: bool,
 }
 
 impl CallGlobals {
-    fn build(file: &str, context: &dyn ResolutionContext) -> Self {
+    fn build(file: &str, facts: &SourceFacts, context: &dyn ResolutionContext) -> Self {
         let all = context.get_nodes_in_file_shared(file);
         let mut nodes: Vec<Arc<Node>> = all
             .iter()
@@ -1841,22 +1844,33 @@ impl CallGlobals {
         globals.sort_by(|a, b| {
             (a.start_line, a.start_column, &a.id).cmp(&(b.start_line, b.start_column, &b.id))
         });
-        let constructed = globals
-            .iter()
-            .filter(|node| {
-                node.signature
-                    .as_deref()
-                    .and_then(|signature| signature.strip_prefix("= "))
-                    .is_some_and(starts_constructor_like)
-            })
-            .count();
-        table.closed = constructed > CALL_GLOBALS_PER_FILE;
+        let constructor_like = |node: &Node| {
+            node.signature
+                .as_deref()
+                .and_then(|signature| signature.strip_prefix("= "))
+                .is_some_and(starts_constructor_like)
+        };
+        let constructed = globals.iter().filter(|node| constructor_like(node)).count();
         for node in globals {
             table
                 .globals
                 .entry(node.name.clone())
                 .or_insert_with(|| Arc::clone(node));
         }
+        // The globals [`may_be_constructed`] lets through for their first
+        // binding's place, not its value.
+        let script = &file_scan(facts).script;
+        let in_main_block = table
+            .globals
+            .values()
+            .filter(|node| {
+                !constructor_like(node)
+                    && usize::try_from(node.start_line - 1)
+                        .ok()
+                        .is_some_and(|line| script.get(line).copied().unwrap_or(false))
+            })
+            .count();
+        table.closed = constructed + in_main_block > CALL_GLOBALS_PER_FILE;
         table
     }
 
@@ -1881,8 +1895,10 @@ impl CallGlobals {
 /// every binding of its module, its own among them unless a `__main__`
 /// block holds it, and takes a class only when each one is. Read before
 /// anything else of the global, so a factory's global (`handler = make()`)
-/// costs no read of its module, and a module's reads stay within
-/// [`CALL_GLOBALS_PER_FILE`] whatever its other globals hold.
+/// costs no read of its module; the globals let through, a `__main__`
+/// block's first bindings among them, are within [`CALL_GLOBALS_PER_FILE`]
+/// of a file whose calls are typed at all ([`CallGlobals::build`]), so a
+/// module's reads stay within that bound whatever its globals hold.
 fn may_be_constructed(global: &Node, facts: &SourceFacts) -> bool {
     global
         .signature
