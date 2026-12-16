@@ -1026,8 +1026,7 @@ pub(crate) fn route_path(
 /// tokens not yet replaced: the action's alone when it starts with `/` or
 /// `~/`, else the two joined with one `/`.
 fn route_template(controller_template: Option<&str>, action_template: Option<&str>) -> String {
-    let absolute = action_template.is_some_and(|t| t.starts_with('/') || t.starts_with("~/"));
-    if absolute {
+    if is_absolute(action_template) {
         let t = action_template.unwrap_or_default();
         t.strip_prefix('~').unwrap_or(t).to_string()
     } else {
@@ -1042,6 +1041,11 @@ fn route_template(controller_template: Option<&str>, action_template: Option<&st
         .collect::<Vec<_>>()
         .join("/")
     }
+}
+
+/// Whether an action template stands alone: it starts with `/` or `~/`.
+fn is_absolute(action_template: Option<&str>) -> bool {
+    action_template.is_some_and(|t| t.starts_with('/') || t.starts_with("~/"))
 }
 
 /// Whether `template` holds a `[controller]` token, in any case.
@@ -1149,13 +1153,12 @@ pub(crate) fn attribute_routes(text: &OffsetText<'_>) -> Vec<AspnetRoute> {
         let (templates, declared, inherit_from) = action
             .class
             .map_or((&[][..], false, None), |at| scan.templates_of(at));
-        // A base's template, read later, may read the name: a name that is
-        // no literal names none of its routes. Nor does a name its
-        // qualified name cannot hold.
+        // A name its qualified name cannot hold names no route.
         if inherit_from.is_some()
-            && !controller
-                .as_deref()
-                .is_some_and(|name| fits_inherited_name(name) && fits_inherited_name(&action_name))
+            && (!fits_inherited_name(&action_name)
+                || controller
+                    .as_deref()
+                    .is_some_and(|name| !fits_inherited_name(name)))
         {
             continue;
         }
@@ -1188,10 +1191,11 @@ pub(crate) fn attribute_routes(text: &OffsetText<'_>) -> Vec<AspnetRoute> {
             };
             for &controller_template in &controller_templates {
                 let template = route_template(controller_template, action_template.as_deref());
-                // A name that is no literal names no route that reads it.
-                let Some(controller) = controller
-                    .as_deref()
-                    .or_else(|| (!reads_controller(&template)).then_some(""))
+                // A name that is no literal names no route that reads it,
+                // nor one a base's template, read later, may join.
+                let may_read = reads_controller(&template)
+                    || (inherit_from.is_some() && !is_absolute(action_template.as_deref()));
+                let Some(controller) = controller.as_deref().or_else(|| (!may_read).then_some(""))
                 else {
                     continue;
                 };
