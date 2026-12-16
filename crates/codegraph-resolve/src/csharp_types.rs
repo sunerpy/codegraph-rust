@@ -1008,7 +1008,10 @@ pub fn csharp_declared_supers(
 
 /// The bases every C# declaration named `type_name` lists, by #2151's
 /// reader (upstream `csharpSupertypesOf`), once per pass.
-fn csharp_supertypes_of(type_name: &str, context: &dyn ResolutionContext) -> Arc<Vec<String>> {
+pub(crate) fn csharp_supertypes_of(
+    type_name: &str,
+    context: &dyn ResolutionContext,
+) -> Arc<Vec<String>> {
     let tables = context.csharp_tables();
     if let Some(hit) = tables
         .supertypes
@@ -1056,30 +1059,6 @@ pub(crate) fn is_csharp_member_in_scope(
     reference: &RefView,
     context: &dyn ResolutionContext,
 ) -> bool {
-    is_csharp_member_in_scope_as(n, reference, context, MemberScope::Bare)
-}
-
-/// How a C# member name is written where it is used: bare (`Helper()`), or
-/// after `this.` or `base.` (`this.Helper()`, `base.Helper()`), which name
-/// a member of the object itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MemberScope {
-    Bare,
-    This,
-    Base,
-}
-
-/// [`is_csharp_member_in_scope`] for a name written as `scope` says. After
-/// `this.` the members are those a bare name reaches less a static using's
-/// type's, whose members belong to no object; after `base.` they are those
-/// of the bases the innermost type around the name lists, and of theirs,
-/// never that type's own.
-pub(crate) fn is_csharp_member_in_scope_as(
-    n: &Node,
-    reference: &RefView,
-    context: &dyn ResolutionContext,
-    scope: MemberScope,
-) -> bool {
     if !matches!(
         n.kind,
         NodeKind::Method
@@ -1093,30 +1072,11 @@ pub(crate) fn is_csharp_member_in_scope_as(
     let Some(owner) = member_owner(n) else {
         return true;
     };
-    if scope == MemberScope::Bare
-        && csharp_static_usings(&reference.file_path, context).contains(owner)
-    {
+    if csharp_static_usings(&reference.file_path, context).contains(owner) {
         return true;
     }
-    let reached = if scope == MemberScope::Base {
-        let Some(innermost) = innermost_csharp_type_around(reference, context) else {
-            return true;
-        };
-        if innermost.name == owner {
-            return false;
-        }
-        Some(reaches_csharp_owner(
-            csharp_supertypes_of(&innermost.name, context)
-                .iter()
-                .cloned(),
-            owner,
-            context,
-        ))
-    } else {
-        csharp_types_around(reference, context, owner)
-    };
     // No type around the name: its declaration was not recovered.
-    reached != Some(false)
+    csharp_types_around(reference, context, owner) != Some(false)
 }
 
 /// The simple name of the type a C# member `n` is declared in: the last

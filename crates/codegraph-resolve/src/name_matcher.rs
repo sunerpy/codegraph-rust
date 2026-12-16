@@ -3603,12 +3603,12 @@ pub fn match_by_exact_name(
 
 /// [`match_by_exact_name`] of a C# member named bare that was written after
 /// `this.` or `base.` (`csharp_self`): the name is judged as a bare C#
-/// name, in the scope [`crate::csharp_types::is_csharp_member_in_scope_as`]
-/// gives that spelling, and only a method answers it.
+/// name, and only a method of a type `csharp_self` admits answers it
+/// ([`crate::csharp_calls::SelfCallOwners`]).
 pub(crate) fn match_by_exact_name_as(
     reference: &RefView,
     context: &dyn ResolutionContext,
-    csharp_self: Option<crate::csharp_types::MemberScope>,
+    csharp_self: Option<&crate::csharp_calls::SelfCallOwners>,
 ) -> Option<ResolvedRef> {
     let bare_js = is_bare_js_call(reference, context);
     let bare_php = crate::php_scope::is_bare_php_call(reference, context);
@@ -3758,7 +3758,6 @@ pub(crate) fn match_by_exact_name_as(
     // written after `this.` or `base.`.
     let csharp_bare = crate::csharp_types::is_csharp_bare_name(reference)
         && (csharp_self.is_some() || has_no_receiver_on_line(reference, context));
-    let csharp_scope = csharp_self.unwrap_or(crate::csharp_types::MemberScope::Bare);
     // How a bare-named Swift call is written decides what it can mean
     // (upstream #2170).
     let swift_shape = crate::swift_scope::swift_call_shape(reference, context);
@@ -3976,16 +3975,13 @@ pub(crate) fn match_by_exact_name_as(
         .filter(|n| !csharp_type_ref || crate::csharp_types::can_name_in_type_position(n))
         // A bare C# name is a member of the types around it, of their bases
         // or of a static using's type (upstream #2151); one after `this.` or
-        // `base.` is a method of the object.
+        // `base.` is a method of the nearest type declaring it.
         .filter(|n| {
             !csharp_bare
-                || ((csharp_self.is_none() || n.kind == NodeKind::Method)
-                    && crate::csharp_types::is_csharp_member_in_scope_as(
-                        n,
-                        reference,
-                        context,
-                        csharp_scope,
-                    ))
+                || match csharp_self {
+                    Some(owners) => owners.admits(n),
+                    None => crate::csharp_types::is_csharp_member_in_scope(n, reference, context),
+                }
         })
         // A C# type name is a type its namespaces can see, and a nested one
         // only from inside its owner, ahead of the ranking, so a visible

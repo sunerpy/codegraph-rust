@@ -4,13 +4,14 @@
 //!
 //! The extractor keeps a C# member call's receiver as written, so
 //! `this.Helper()` arrives as `this.Helper`. Its receiver is the object
-//! whose method is running: the call means the member the bare `Helper()`
-//! would, a method of the types around the call or of the bases they list.
-//! A `using static` type's methods belong to no object, so `this.` never
-//! reaches them; after `base.` the members are those of the bases of the
-//! innermost type around the call, past the type's own override. The name
-//! is matched as the bare name is ([`match_by_exact_name_as`]), in that
-//! scope, or not at all: a receiver word or a name guess never answers it.
+//! whose method is running, and C# looks the member up from a type outward,
+//! taking the nearest type declaring it: after `this.` from the innermost
+//! type around the call, after `base.` from the bases it lists, past the
+//! type's own override. An interface the type lists is no `base`, and an
+//! outer type's methods and a `using static` type's belong to no such
+//! object. The name is then matched as the bare name is
+//! ([`match_by_exact_name_as`]) among that type's methods (its overloads),
+//! or not at all: a receiver word or a name guess never answers it.
 //!
 //! A method group through a receiver arrives as a function value that kept
 //! it, `worker.Run` (upstream #3391). It is a use of the method of the
@@ -27,21 +28,122 @@
 //! method is declared to return. The call is to that type's method, or to
 //! nothing when the methods found declare no return type, or not one.
 //!
-//! Each reference costs what the bare name's exact match costs, plus the
-//! scope walk, which reads at most 40 types per candidate; a method group,
+//! Each reference costs what the bare name's exact match costs, plus one
+//! lookup of the member's name and one walk of at most 40 types; a method
+//! group,
 //! one lookup of its member's name, the receiver's declaration and one
 //! method lookup on the type; a call on a call's result, one walk of the
 //! types around it (at most 40) and one pass over the methods of the inner
 //! call's name, declined past the same-name ceiling, then one method lookup.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
-use crate::csharp_types::{MemberScope, is_csharp_type_kind};
+use crate::csharp_types::{
+    csharp_supertypes_of, innermost_csharp_type_around, is_csharp_type_kind, member_owner,
+};
 use crate::name_matcher::{
     infer_local_receiver_declaration, match_by_exact_name_as, resolve_method_on_type,
 };
 use crate::types::{RefView, ResolutionContext, ResolvedBy, ResolvedRef};
-use codegraph_core::types::{EdgeKind, Language, NodeKind};
+use codegraph_core::types::{EdgeKind, Language, Node, NodeKind};
+
+/// Where a C# member call's lookup starts: the object's own type
+/// (`this.`) or the bases it lists (`base.`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemberScope {
+    This,
+    Base,
+}
+
+/// The types whose methods a `this.` or `base.` call can mean: the one
+/// nearest type declaring a method of its name, none when no type or more
+/// than one at that distance does, and `None` (not judged) when no type
+/// around the call was recovered.
+pub(crate) struct SelfCallOwners {
+    owners: Option<HashSet<String>>,
+}
+
+impl SelfCallOwners {
+    /// Whether `n` is a method of one of the types.
+    pub(crate) fn admits(&self, n: &Node) -> bool {
+        n.kind == NodeKind::Method
+            && self
+                .owners
+                .as_ref()
+                .is_none_or(|owners| member_owner(n).is_some_and(|owner| owners.contains(owner)))
+    }
+
+    fn admits_none(&self) -> bool {
+        self.owners.as_ref().is_some_and(HashSet::is_empty)
+    }
+}
+
+/// Whether every C# type named `name` is an interface.
+fn is_interface_only(name: &str, context: &dyn ResolutionContext) -> bool {
+    let mut types = context
+        .get_nodes_by_name_shared(name)
+        .into_iter()
+        .filter(|n| n.language == Language::CSharp && is_csharp_type_kind(n.kind))
+        .peekable();
+    types.peek().is_some() && types.all(|n| n.kind == NodeKind::Interface)
+}
+
+/// The nearest type declaring a method `member`, walked from the innermost
+/// type around `reference` (`this.`) or from the bases it lists (`base.`),
+/// level by level through every partial declaration's bases by name, at
+/// most 40 types. Interfaces declare no method a `this.` or `base.` call
+/// runs, so they are passed through.
+fn nearest_declaring_owners(
+    reference: &RefView,
+    member: &str,
+    scope: MemberScope,
+    context: &dyn ResolutionContext,
+) -> SelfCallOwners {
+    let Some(innermost) = innermost_csharp_type_around(reference, context) else {
+        return SelfCallOwners { owners: None };
+    };
+    let declaring: HashSet<String> = context
+        .get_nodes_by_name_shared(member)
+        .iter()
+        .filter(|n| n.language == Language::CSharp && n.kind == NodeKind::Method)
+        .filter_map(|n| member_owner(n).map(str::to_string))
+        .collect();
+    let mut level: Vec<String> = match scope {
+        MemberScope::This => vec![innermost.name.clone()],
+        MemberScope::Base => csharp_supertypes_of(&innermost.name, context).to_vec(),
+    };
+    let mut seen: HashSet<String> = HashSet::new();
+    while !level.is_empty() && seen.len() < 40 {
+        let mut hits: BTreeSet<String> = BTreeSet::new();
+        let mut next = Vec::new();
+        for name in level {
+            if seen.len() >= 40 {
+                break;
+            }
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            if declaring.contains(&name) && !is_interface_only(&name, context) {
+                hits.insert(name.clone());
+            }
+            next.extend(csharp_supertypes_of(&name, context).iter().cloned());
+        }
+        if !hits.is_empty() {
+            let owners = if hits.len() == 1 {
+                hits.into_iter().collect()
+            } else {
+                HashSet::new()
+            };
+            return SelfCallOwners {
+                owners: Some(owners),
+            };
+        }
+        level = next;
+    }
+    SelfCallOwners {
+        owners: Some(HashSet::new()),
+    }
+}
 
 /// `this.Name` or `base.Name` (whitespace around the `.` allowed), the
 /// scope it names and the member: `None` for any other name.
@@ -55,9 +157,10 @@ fn self_member_call(name: &str) -> Option<(MemberScope, &str)> {
     crate::csharp_types::is_simple_identifier(member).then_some((scope, member))
 }
 
-/// A C# call written `this.M(…)` or `base.M(…)`: `Some` with what the bare
-/// `M` names in that scope, `Some(None)` when nothing there does, and
-/// `None` for any other reference.
+/// A C# call written `this.M(…)` or `base.M(…)`: `Some` with the method of
+/// the nearest type declaring `M` the bare name's exact match picks,
+/// `Some(None)` when no type, or more than one at that distance, declares
+/// it, and `None` for any other reference.
 pub(crate) fn match_csharp_self_call(
     reference: &RefView,
     context: &dyn ResolutionContext,
@@ -66,12 +169,16 @@ pub(crate) fn match_csharp_self_call(
         return None;
     }
     let (scope, member) = self_member_call(&reference.reference_name)?;
+    let owners = nearest_declaring_owners(reference, member, scope, context);
+    if owners.admits_none() {
+        return Some(None);
+    }
     let bare = RefView {
         reference_name: member.to_string(),
         ..reference.clone()
     };
     Some(
-        match_by_exact_name_as(&bare, context, Some(scope)).map(|result| ResolvedRef {
+        match_by_exact_name_as(&bare, context, Some(&owners)).map(|result| ResolvedRef {
             original: reference.clone(),
             ..result
         }),
