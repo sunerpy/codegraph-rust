@@ -836,7 +836,10 @@ to match.
   such as a later module of `import os, logging.handlers`, an `import` under
   `try:` or after `;`, or a name after a backslash continuation, binds its
   names all the same and, as which module it reaches is not read, gives
-  nothing) and an attribute of the member at each class it
+  nothing, except that a plain name the file also declares a class of, such
+  as a fallback `class Handler` under `except ImportError:`, is that class,
+  while after a recorded `from logging import Handler` the same fallback
+  gives nothing) and an attribute of the member at each class it
   walks, as colby does; it also takes the one project class of a name nothing
   in that file binds, leaves the call untyped where several modules declare
   such a name or two bases give different methods (colby follows its walk's
