@@ -1414,20 +1414,27 @@ full set of env-var knobs — timeouts, sweep intervals, watch settings — see
 The server builds a call's candidates in one order: the path itself when it is
 absolute; otherwise the path joined to the server's working directory, then the
 path as given; then the default project when the path's last component is the
-default project's folder name. A candidate that names a regular file stands for
-the folder holding it, so a file gets the answer its folder gets. The first
-candidate that is an index root answers, as it always has. When none is, the
-nearest indexed folder above each candidate, taken in the same order, answers;
-a path that does not exist yet resolves the same way. The walk goes up the path
-as written, never from where a link leads, and it creates and writes nothing:
+default project's folder name. Each candidate has `.` dropped and `..` folded
+into the folder before it, without asking the file system, as the CLI and
+upstream fold a path: `proj/../other` names `other`, and an index of `proj`
+never answers it. A candidate that names a regular file stands for the folder
+holding it, so a file gets the answer its folder gets. The first candidate
+that is an index root answers, as it always has. When none is, the nearest
+indexed folder above each candidate, taken in the same order, answers; a path
+that does not exist yet resolves the same way. The walk goes up the folded
+path, never from where a link leads, and it creates and writes nothing:
 [automatic initialization](#automatic-initialization-opt-in) still runs only
 for a `projectPath` that names the launch folder itself.
 
-Every candidate is checked against the [sensitive folders](#sensitive-folders)
-before anything else asks the file system about it, so on Windows a network
-path is refused untouched. A file's folder is checked again before it is
-probed, so `/etc/hosts` is refused as `/etc` is, and the folder the walk lands
-on is checked like a candidate. A refused path is never probed.
+Every candidate, folded, is checked against the
+[sensitive folders](#sensitive-folders) before anything else asks the file
+system about it, so on Windows a network path is refused untouched. A file's
+folder is checked again before it is probed, so `/etc/hosts` is refused as
+`/etc` is, and so is the folder holding the file's real path: a link in a
+project to `/etc/hosts` is refused as `/etc` is, and a link to a file in
+`~/.ssh` as `~/.ssh` is. A refused candidate is never probed. The walk only
+asks the folders above a candidate whether they hold an index, and the folder
+it lands on is checked like a candidate before it is opened.
 
 The walk crosses git repository boundaries. When the folder the `projectPath`
 names is inside a git repository of its own below the index root that answers
@@ -1450,7 +1457,14 @@ or anything else that is not a regular file is a repository of its own. A
 regular `.git` file of at most 4 KiB is read without following a link, and its
 `gitdir:` line is compared as a path, never opened: it names a linked worktree
 of the index root's repository when it is `<that repository's git
-directory>/worktrees/<name>`, and another repository otherwise. Both ends are
+directory>/worktrees/<name>`, and another repository otherwise. The index
+root's git directory is its `.git` directory, or the folder its own `.git` file
+names. When that folder is `<common>/worktrees/<name>` and `<common>` is named
+`.git` or ends in `.git`, the index root is itself a linked worktree and the
+git directory is `<common>`. Any other `<common>` could as well be a folder
+that holds separate git directories, so the folder named is then the git
+directory, and a worktree of `<common>` nested in the index root counts as a
+repository of its own. Both ends are
 compared by their real paths; on Windows a drive however it is written, both
 separators, and on Windows and macOS any case name one folder. Whether the
 index holds the repository's files is one probe of its file table per call, so
@@ -1487,7 +1501,11 @@ prints the warning for the user ([`cli.md`](cli.md#codegraph-status--an-index-fr
 Nothing is said in the main checkout or a folder of it, in a submodule or an
 embedded clone, for a worktree whose files the index holds (a worktree the main
 checkout does not ignore is indexed with it), or once the worktree has an index
-of its own, which then answers. The folders are classified as in
+of its own and answers. A call with `projectPath` is answered by the
+worktree's new index at once. A session already running in the worktree keeps
+the default project it resolved when it started, the main checkout's index,
+and its notice, until it is restarted, as upstream's does. The folders are
+classified as in
 [How an explicit `projectPath` resolves](#how-an-explicit-projectpath-resolves),
 without git; a session remembers the classification for each pair of folder
 and index root, so a worktree that gains an index is classified again.

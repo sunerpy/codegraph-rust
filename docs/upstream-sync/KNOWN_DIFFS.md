@@ -504,8 +504,13 @@ CLI `files --json`) in cases the mini golden does not hold.
   with it), where colby warns. A layout this reading cannot tell from another
   repository, such as a `.git` that is a link, counts as a repository of its
   own: no warning, and for an explicit `projectPath` the not-indexed error
-  when the index holds none of its files. The port's streamable-HTTP server
-  has no start folder, so it gives the warning only for calls with
+  when the index holds none of its files. So does a worktree nested in an
+  index root that is itself a linked worktree of a common directory not named
+  `.git` or `*.git`: the root's `.git` file names `<common>/worktrees/<name>`,
+  which the port reads as a worktree's folder only under a common directory so
+  named, since a separate git directory may sit in a folder named `worktrees`
+  too; colby asks git for the common directory. The port's streamable-HTTP
+  server has no start folder, so it gives the warning only for calls with
   `projectPath`.
 
 These are Tier-2 text-formatting differences (identical input schemas; equal
@@ -2118,11 +2123,13 @@ how a path is compared are in [`mcp.md`](../mcp.md#sensitive-folders).
 - **A `projectPath` that names a file (KEEP-RUST).** Both answer a file as the
   folder holding it (upstream #2982). colby checks the file's folder; the port
   first checks the file itself, by its spelling and its real path, then the
-  folder. A link to a file in a sensitive folder is therefore refused for its
-  target, where colby answers as for the folder holding the link
-  ([`mcp.md`](../mcp.md#how-an-explicit-projectpath-resolves)). colby checks a
-  path only when it exists; the port checks every candidate before it asks
-  the file system anything about it.
+  folder holding it as spelled, then the folder holding its real path. A link
+  to a file in a sensitive folder, a system folder such as `/etc` included, is
+  therefore refused as that folder is, where colby answers as for the folder
+  holding the link ([`mcp.md`](../mcp.md#how-an-explicit-projectpath-resolves)).
+  colby checks a path only when it exists; the port checks every candidate,
+  with `.` and `..` folded as colby's `path.resolve` folds them, before it
+  asks the file system anything about it.
 
 ### MCP sessions
 
