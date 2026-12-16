@@ -181,6 +181,34 @@ fn pr693_python_module_comprehension_and_lambda_read_their_own_names() {
     );
 }
 
+/// In a class body too, a comprehension's target or a lambda's parameter
+/// is a name of its own: a module-level binding of the name above does not
+/// type it, through the module's instance or otherwise. A plain read of the
+/// global in a class body is the instance's.
+#[test]
+fn pr2608_python_class_body_comprehension_and_lambda_read_their_own_names() {
+    let project = Project::new()
+        .file(
+            "svc.py",
+            "class A:\n    def run(self):\n        return 1\n\n\nsvc = A()\nitems = []\n\n\nclass K:\n    R = [svc.run() for svc in items]\n\n\nclass L:\n    h = lambda svc: svc.run()\n\n\nclass M:\n    first = svc.run()\n",
+        )
+        .file("other.py", "class Z:\n    def run(self):\n        return 2\n")
+        .index();
+    let graph = project.graph();
+    for name in ["K", "L"] {
+        let out = outgoing(graph, &id_of(graph, "class", name));
+        assert!(
+            !out.contains(&"A::run@svc.py".to_string()),
+            "{name}: {out:?}"
+        );
+    }
+    assert!(
+        outgoing(graph, &id_of(graph, "class", "M")).contains(&"A::run@svc.py".to_string()),
+        "{}",
+        graph.report()
+    );
+}
+
 // ----- a call through a module-level instance (#2608) ----------------------
 
 /// Upstream "reaches an inherited method": the base's method, though another
