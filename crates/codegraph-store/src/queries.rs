@@ -1015,9 +1015,11 @@ impl Store {
         if callees.is_empty() {
             return Ok(out);
         }
+        // `+language`: the kind index reads the variables only; the language
+        // index would read every Python node.
         let mut stmt = self.conn.prepare_cached(
             "SELECT file_path, name, signature FROM nodes \
-             WHERE kind = 'variable' AND language = 'python' AND signature LIKE '= %(%'",
+             WHERE kind = 'variable' AND +language = 'python' AND signature LIKE '= %(%'",
         )?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
@@ -1049,9 +1051,10 @@ impl Store {
     /// ([`PythonImportAliases`]), read once from the import statements that
     /// write `as`.
     pub fn python_import_alias_map(&self) -> rusqlite::Result<PythonImportAliases> {
+        // `+language`: the kind index reads the imports only.
         let mut stmt = self.conn.prepare_cached(
             "SELECT signature FROM nodes \
-             WHERE kind = 'import' AND language = 'python' AND signature LIKE '% as %'",
+             WHERE kind = 'import' AND +language = 'python' AND signature LIKE '% as %'",
         )?;
         let mut rows = stmt.query([])?;
         let mut aliases = PythonImportAliases::default();
@@ -1063,6 +1066,42 @@ impl Store {
             }
         }
         Ok(aliases)
+    }
+
+    /// The sites of `file`'s stored Python `calls` references, resolved or
+    /// not, written through one of `receivers` (`_svc.delete` through
+    /// `_svc`), in row order: the sites [`Self::stored_refs_of_file`] holds
+    /// for them, read without the rest of each row.
+    pub fn python_call_sites_through(
+        &self,
+        file: &str,
+        receivers: &BTreeSet<String>,
+    ) -> rusqlite::Result<Vec<ReferenceSite>> {
+        let mut out = Vec::new();
+        if receivers.is_empty() {
+            return Ok(out);
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, from_node_id, line, col, reference_name FROM unresolved_refs \
+             WHERE file_path = ?1 AND reference_kind = 'calls' AND language = 'python' \
+             UNION ALL SELECT id, from_node_id, line, col, reference_name FROM resolved_refs \
+             WHERE file_path = ?1 AND reference_kind = 'calls' AND language = 'python' \
+             ORDER BY id",
+        )?;
+        let mut rows = stmt.query([file])?;
+        while let Some(row) = rows.next()? {
+            let through = text_column(row, 4)?
+                .split_once('.')
+                .is_some_and(|(receiver, _)| receivers.contains(receiver));
+            if through {
+                out.push(ReferenceSite {
+                    from_node_id: text_column(row, 1)?.to_string(),
+                    line: row.get(2)?,
+                    col: row.get(3)?,
+                });
+            }
+        }
+        Ok(out)
     }
 
     /// Whether a function or method has the qualified name `qualified`
