@@ -265,6 +265,15 @@ fn is_string_prefix(prefix: &str) -> bool {
     )
 }
 
+/// Whether the two bytes of `rest` at `at` are both `quote`, an ASCII
+/// quote: the quote just before them then opens or closes a triple-quoted
+/// string. Bytes are compared, so an empty string (`""`) is no triple
+/// quote, and a step over the two lands after two ASCII bytes, never
+/// inside a character of several bytes.
+fn doubled_quote(rest: &str, at: usize, quote: char) -> bool {
+    u8::try_from(quote).is_ok_and(|quote| rest.as_bytes()[at..].starts_with(&[quote, quote]))
+}
+
 /// Read the base list of the class whose `class` line is `first`, over the
 /// lines `first..=last` that `line` gives, looking at no more than `budget`
 /// bytes: upstream `pythonBaseList`, with strings blanked and a backslash
@@ -329,7 +338,7 @@ fn scan<'t>(line: impl Fn(usize) -> &'t str, first: usize, last: usize, budget: 
                 } else if ch == open {
                     if !triple {
                         quote = None;
-                    } else if rest[at..].starts_with([open, open]) {
+                    } else if doubled_quote(rest, at, open) {
                         at += 2;
                         visited += 2;
                         quote = None;
@@ -340,7 +349,7 @@ fn scan<'t>(line: impl Fn(usize) -> &'t str, first: usize, last: usize, budget: 
             match ch {
                 '#' => break,
                 '"' | '\'' => {
-                    let triple = rest[at..].starts_with([ch, ch]);
+                    let triple = doubled_quote(rest, at, ch);
                     if triple {
                         at += 2;
                         visited += 2;
