@@ -217,9 +217,12 @@ patterns! {
     /// The app's group head before any hole: `MapGroup($"/api/{`.
     group_head_map = r#"MapGroup\({S}*\$"([^"{]*)\{"#;
     /// An inherited attribute route's qualified name: the base it takes
-    /// its template from, its controller, action, verb and the action's
-    /// template as JSON (upstream `INHERITED_ROUTE`).
-    inherited_route_name = r"::aspnet-base:([A-Za-z_][{W}]*):([A-Za-z_][{W}]*):([A-Za-z_][{W}]*):([A-Z]+):({D}*)$";
+    /// its template from, its controller name, action and verb as written
+    /// (none holds a `:` or a line terminator,
+    /// [`aspnet_routes::fits_inherited_name`]), and the action's template as
+    /// JSON (upstream `INHERITED_ROUTE`, whose controller and action are
+    /// identifiers and verb capitals).
+    inherited_route_name = r"::aspnet-base:([A-Za-z_][{W}]*):([^:\n\r\x{2028}\x{2029}]*):([^:\n\r\x{2028}\x{2029}]*):([^:\n\r\x{2028}\x{2029}]+):({D}*)$";
 }
 
 pub struct AspnetResolver;

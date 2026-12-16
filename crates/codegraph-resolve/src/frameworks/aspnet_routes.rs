@@ -1105,6 +1105,14 @@ fn action_name(method: &str) -> &str {
     }
 }
 
+/// Whether `part` (a controller name, action or verb) fits in an inherited
+/// route's qualified name, which puts a `:` between them and ends at a line
+/// terminator: one holding either names no route, since post-extraction
+/// could not read it back.
+pub(crate) fn fits_inherited_name(part: &str) -> bool {
+    !part.contains([':', '\n', '\r', '\u{2028}', '\u{2029}'])
+}
+
 /// The routes ASP.NET attribute routing gives the actions of a C# source
 /// (upstream `aspnetAttributeRoutes`), `text` the source and its
 /// comment-stripped text. A route of a controller that takes its template
@@ -1142,8 +1150,13 @@ pub(crate) fn attribute_routes(text: &OffsetText<'_>) -> Vec<AspnetRoute> {
             .class
             .map_or((&[][..], false, None), |at| scan.templates_of(at));
         // A base's template, read later, may read the name: a name that is
-        // no literal names none of its routes.
-        if inherit_from.is_some() && controller.is_none() {
+        // no literal names none of its routes. Nor does a name its
+        // qualified name cannot hold.
+        if inherit_from.is_some()
+            && !controller
+                .as_deref()
+                .is_some_and(|name| fits_inherited_name(name) && fits_inherited_name(&action_name))
+        {
             continue;
         }
         let area = if inherit_from.is_some() {
@@ -1184,6 +1197,9 @@ pub(crate) fn attribute_routes(text: &OffsetText<'_>) -> Vec<AspnetRoute> {
                 };
                 let path = replace_tokens(&template, controller, &action_name, area.as_deref());
                 for method in &selector.verbs {
+                    if inherit_from.is_some() && !fits_inherited_name(method) {
+                        continue;
+                    }
                     routes.push(AspnetRoute {
                         method: method.clone(),
                         path: path.clone(),
