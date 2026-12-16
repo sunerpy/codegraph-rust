@@ -466,7 +466,9 @@ fn named_argument(arg: &str) -> Option<(&str, usize)> {
 
 /// The attributes of one `[…]` list, `inside` its text between the
 /// brackets as upstream's stripped text holds it, `first_line` the line of
-/// its `[` and `length` its UTF-16 length (upstream `parseSection`).
+/// its `[` and `length` its UTF-16 length (upstream `parseSection`). Each
+/// attribute's line is counted on from the one before it: the parts come
+/// in order, so the list's newlines are counted once.
 fn parse_section(inside: &str, first_line: i64, length: i64) -> Vec<Attribute> {
     // An attribute target (`[return: Foo]`, `[method: Foo]`) is no
     // attribute.
@@ -479,6 +481,9 @@ fn parse_section(inside: &str, first_line: i64, length: i64) -> Vec<Attribute> {
         .map_or(0, |at| at + 1);
     let body = &inside[body_start..];
     let mut out = Vec::new();
+    // The line of `inside[..counted]`'s end.
+    let mut counted = 0;
+    let mut line = first_line;
     for (start, end) in split_top_level(body) {
         let part = &body[start..end];
         let Some(head) = attribute_head().captures(part) else {
@@ -504,11 +509,12 @@ fn parse_section(inside: &str, first_line: i64, length: i64) -> Vec<Attribute> {
                 }
             }
         }
-        let line = first_line
-            + inside[..body_start + start]
-                .bytes()
-                .filter(|&byte| byte == b'\n')
-                .count() as i64;
+        let at = body_start + start;
+        line += inside.as_bytes()[counted..at]
+            .iter()
+            .filter(|&&byte| byte == b'\n')
+            .count() as i64;
+        counted = at;
         out.push(Attribute {
             name,
             positional,
