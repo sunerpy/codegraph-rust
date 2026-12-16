@@ -2634,6 +2634,8 @@ matrix! {
     csharp_aspnet_group_loses_its_route_prefix,
     csharp_aspnet_base_route_template_changes,
     csharp_aspnet_base_route_template_changes_back,
+    csharp_aspnet_base_route_template_is_no_literal,
+    csharp_aspnet_base_route_template_is_a_literal_again,
     csharp_aspnet_base_controller_is_deleted,
     csharp_aspnet_base_controller_comes_back,
     csharp_aspnet_controller_changes_base,

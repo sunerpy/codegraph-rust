@@ -17611,6 +17611,7 @@ pub fn csharp_aspnet_group_loses_its_route_prefix() -> Case {
 const ASPNET_BASES_FILE: &str = "src/Web/Api/BaseApiController.cs";
 const ASPNET_BASES: &str = "[Route(\"[controller]\")]\npublic class BaseApiController : ControllerBase\n{\n}\n\npublic class VersionedController : BaseApiController\n{\n}\n\n[Route(\"legacy/[controller]\")]\npublic class LegacyApiController : ControllerBase\n{\n}\n";
 const ASPNET_BASES_V2: &str = "[Route(\"v2/[controller]\")]\npublic class BaseApiController : ControllerBase\n{\n}\n\npublic class VersionedController : BaseApiController\n{\n}\n\n[Route(\"legacy/[controller]\")]\npublic class LegacyApiController : ControllerBase\n{\n}\n";
+const ASPNET_BASES_NO_LITERAL: &str = "[Route(Routes.Api)]\npublic class BaseApiController : ControllerBase\n{\n}\n\npublic class VersionedController : BaseApiController\n{\n}\n\n[Route(\"legacy/[controller]\")]\npublic class LegacyApiController : ControllerBase\n{\n}\n";
 const ASPNET_AUDIO_FILE: &str = "src/Web/Controllers/AudioController.cs";
 const ASPNET_AUDIO: &str = "public class AudioController : VersionedController\n{\n    [HttpGet(\"{itemId}/stream\")]\n    public IActionResult Stream(string itemId) => Ok();\n}\n";
 const ASPNET_AUDIO_LEGACY: &str = "public class AudioController : LegacyApiController\n{\n    [HttpGet(\"{itemId}/stream\")]\n    public IActionResult Stream(string itemId) => Ok();\n}\n";
@@ -17636,6 +17637,31 @@ pub fn csharp_aspnet_base_route_template_changes_back() -> Case {
         .file(ASPNET_AUDIO_FILE, ASPNET_AUDIO)
         .write(ASPNET_BASES_FILE, ASPNET_BASES)
         .named_before("route", "GET /v2/Audio/{itemId}/stream")
+        .named_after("route", "GET /Audio/{itemId}/stream")
+        .edge_throughout(ASPNET_AUDIO_ROUTE, "references", ASPNET_AUDIO_STREAM)
+}
+
+/// #3389: the base's `[Route]` comes to name no literal: the route, in
+/// another file, keeps the name its own file gives it, as colby's does
+/// (post-extraction renames a route but cannot remove one; in the base's
+/// own file such a template gives no route).
+pub fn csharp_aspnet_base_route_template_is_no_literal() -> Case {
+    Case::new(Change::BodyEdit, &[Language::CSharp])
+        .file(ASPNET_BASES_FILE, ASPNET_BASES)
+        .file(ASPNET_AUDIO_FILE, ASPNET_AUDIO)
+        .write(ASPNET_BASES_FILE, ASPNET_BASES_NO_LITERAL)
+        .named_before("route", "GET /Audio/{itemId}/stream")
+        .named_after("route", "GET /{itemId}/stream")
+        .edge_throughout(ASPNET_AUDIO_ROUTE, "references", ASPNET_AUDIO_STREAM)
+}
+
+/// #3389: the base's `[Route]` names a literal again.
+pub fn csharp_aspnet_base_route_template_is_a_literal_again() -> Case {
+    Case::new(Change::BodyEdit, &[Language::CSharp])
+        .file(ASPNET_BASES_FILE, ASPNET_BASES_NO_LITERAL)
+        .file(ASPNET_AUDIO_FILE, ASPNET_AUDIO)
+        .write(ASPNET_BASES_FILE, ASPNET_BASES)
+        .named_before("route", "GET /{itemId}/stream")
         .named_after("route", "GET /Audio/{itemId}/stream")
         .edge_throughout(ASPNET_AUDIO_ROUTE, "references", ASPNET_AUDIO_STREAM)
 }
