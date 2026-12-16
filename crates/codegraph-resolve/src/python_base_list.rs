@@ -79,15 +79,43 @@ pub(crate) fn base_list(facts: &SourceFacts, class: &Node) -> Arc<BaseList> {
 /// The bases a list's text (as [`scan`] gives it) names: each item at its
 /// top level that is a name, dotted or not (`Base`, `models.Base`), or one
 /// subscripted once (`Base[User]`, `Pair[str, dict[str, int]]`: a type
-/// argument is no base, upstream `cd04b21a`). A keyword (`metaclass=Meta`)
-/// or starred argument, a subscript of a subscript (`Base[int][str]`), a
-/// call or any other expression names none, and nor does `object`.
+/// argument is no base, upstream `cd04b21a`). A base a class's factory
+/// builds, `BaseManager.from_queryset(QuerySet)` (a call of a dotted name),
+/// names the factory's class, `BaseManager`, and each positional argument
+/// that is a name of that kind, `QuerySet`: Django's factory subclasses
+/// the one and copies the other's methods on (upstream `e043efbc`). A
+/// keyword (`metaclass=Meta`) or starred argument, a subscript of a
+/// subscript (`Base[int][str]`), any other call or expression names none,
+/// and nor does `object`.
 fn bases_in(list: &str) -> Vec<PythonBase> {
-    top_level_items(list)
-        .into_iter()
-        .filter_map(base_of)
-        .filter(|base| base.last() != "object")
-        .collect()
+    let mut bases = Vec::new();
+    for item in top_level_items(list) {
+        if let Some(base) = base_of(item) {
+            bases.push(base);
+        } else if let Some(factory) = factory_bases(item) {
+            bases.extend(factory);
+        }
+    }
+    bases.retain(|base| base.last() != "object");
+    bases
+}
+
+/// The class and the arguments of the factory call `item` is, if it is a
+/// call of a dotted name (`X.f(A, …)`) and nothing more.
+fn factory_bases(item: &str) -> Option<Vec<PythonBase>> {
+    let (written, rest) = dotted_name(item)?;
+    let (receiver, _) = written.rsplit_once('.')?;
+    let inner = rest.strip_prefix('(')?;
+    let after = after_group(inner)?;
+    if !after.trim().is_empty() {
+        return None;
+    }
+    let arguments = &inner[..inner.len() - after.len() - 1];
+    let mut bases = vec![PythonBase {
+        written: receiver.to_string(),
+    }];
+    bases.extend(top_level_items(arguments).into_iter().filter_map(base_of));
+    Some(bases)
 }
 
 /// `list` split at its top-level commas.
@@ -398,9 +426,37 @@ mod tests {
         assert_eq!(written("Base, metaclass=Meta"), ["Base"]);
         assert_eq!(written("*bases, **options"), Vec::<String>::new());
         assert_eq!(written("Base[int][str]"), Vec::<String>::new());
-        assert_eq!(written("make()[0], make(), Base.x()"), Vec::<String>::new());
+        assert_eq!(
+            written("make()[0], make(), make(Base)"),
+            Vec::<String>::new()
+        );
         assert_eq!(written("object, None, (Base), 1"), Vec::<String>::new());
         assert_eq!(written("Bäse, _Private"), ["Bäse", "_Private"]);
+    }
+
+    /// A base a dotted name's call builds names the call's receiver and
+    /// each positional argument that is a name, subscripted at most once;
+    /// a call of a call, or one followed by more, names none.
+    #[test]
+    fn a_factory_base_names_its_class_and_arguments() {
+        assert_eq!(
+            written("BaseManager.from_queryset(QuerySet)"),
+            ["BaseManager", "QuerySet"]
+        );
+        assert_eq!(
+            written("models.Manager.from_queryset(sets.QuerySet[int], f(x), name=\"\"), Mixin"),
+            ["models.Manager", "sets.QuerySet", "Mixin"]
+        );
+        assert_eq!(
+            written("six.with_metaclass(Meta, Base)"),
+            ["six", "Meta", "Base"]
+        );
+        assert_eq!(written("X.f()"), ["X"]);
+        assert_eq!(
+            written("X.f(A)(B), X.f(A)[0], X.f(A).g"),
+            Vec::<String>::new()
+        );
+        assert_eq!(written("X.f(Y.g(A))"), ["X"]);
     }
 
     /// The list `scan` reads from `text`'s first line, its white space
