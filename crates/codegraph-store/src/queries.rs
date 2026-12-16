@@ -2817,6 +2817,74 @@ impl Store {
         Ok(out)
     }
 
+    /// The language and site of each reference
+    /// [`Self::unresolved_refs_by_name_tails`] reads for `names` with no
+    /// ceiling, in the same id order. Only the id and the name of each row
+    /// written with a `.` or `:` are scanned, from the covering
+    /// `idx_unresolved_name`; the columns a site needs are read for a name
+    /// that can end in one of `names` (the tail is told from the name alone
+    /// unless it holds a `/`), and the tail is checked again with the row's
+    /// kind.
+    pub fn unresolved_ref_sites_by_name_tails(
+        &self,
+        names: &[String],
+    ) -> rusqlite::Result<Vec<(Language, FileReferenceSite)>> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let names: HashSet<&str> = names.iter().map(String::as_str).collect();
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, reference_name FROM unresolved_refs \
+             WHERE instr(reference_name, '.') > 0 OR instr(reference_name, ':') > 0",
+        )?;
+        // Each name is read where SQLite holds it, never copied.
+        let mut ids = Vec::new();
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let name = row.get_ref(1)?.as_str()?;
+            let base = strip_erlang_arity(name);
+            let tail = base.rfind(['.', ':']).map_or(base, |at| &base[at + 1..]);
+            if name.contains('/') || names.contains(tail) {
+                ids.push(row.get::<_, i64>(0)?);
+            }
+        }
+        drop(rows);
+        ids.sort_unstable();
+        let mut by_id = self.conn.prepare_cached(
+            "SELECT reference_name, reference_kind, language, file_path, from_node_id, line, col \
+             FROM unresolved_refs WHERE id = ?1",
+        )?;
+        let mut out = Vec::new();
+        for id in ids {
+            let (name, kind, language, site) = by_id.query_row([id], |row| {
+                let raw_kind = row.get::<_, String>(1)?;
+                let kind = if raw_kind == "function_ref" {
+                    EdgeKind::References
+                } else {
+                    parse_edge_kind(raw_kind)?
+                };
+                Ok((
+                    row.get::<_, String>(0)?,
+                    kind,
+                    parse_language(row.get::<_, String>(2)?)?,
+                    FileReferenceSite {
+                        file_path: row.get(3)?,
+                        site: Some(ReferenceSite {
+                            from_node_id: row.get(4)?,
+                            line: row.get(5)?,
+                            col: row.get(6)?,
+                        }),
+                    },
+                ))
+            })?;
+            let tail = reference_name_tail_of(&name, kind);
+            if tail != name && names.contains(tail) {
+                out.push((language, site));
+            }
+        }
+        Ok(out)
+    }
+
     /// The unresolved references written with a qualifier (`User.create`,
     /// `objectType.IsEnum`) whose [`reference_name_tail`] is one of `names`,
     /// the symbol names a sync's changed files touched (upstream #1240's
@@ -9701,6 +9769,107 @@ mod tests {
                 }
             )]
         );
+    }
+
+    /// The site lookup by tails reads the language and the site of each row
+    /// the tail lookup with no ceiling reads, in id order, whatever the
+    /// kind, a `/`, an arity or a `::` makes of the tail.
+    #[test]
+    fn the_site_lookup_by_tails_reads_the_rows_of_the_tail_lookup() {
+        let mut store = store("site-tails");
+        store
+            .upsert_nodes(&[
+                node("function:rs", "rs", "src/a.rs"),
+                node("method:cs", "cs", "src/A.cs"),
+            ])
+            .unwrap();
+        let written = [
+            ("crate::util::take", EdgeKind::Calls, Language::Rust),
+            ("x.take", EdgeKind::Calls, Language::Rust),
+            ("take", EdgeKind::Calls, Language::Rust),
+            ("crate::a::take/2", EdgeKind::Calls, Language::Rust),
+            ("crate::lib/take.rs", EdgeKind::References, Language::Rust),
+            ("./lib/take.js", EdgeKind::Imports, Language::Rust),
+            ("a.b/take", EdgeKind::Calls, Language::Rust),
+            ("worker.Run", EdgeKind::References, Language::CSharp),
+            ("_maybe.Run", EdgeKind::Calls, Language::CSharp),
+            ("this.Run", EdgeKind::Calls, Language::CSharp),
+            ("Make().Run", EdgeKind::Calls, Language::CSharp),
+            ("Run", EdgeKind::Calls, Language::CSharp),
+            ("w.Count", EdgeKind::References, Language::CSharp),
+            ("a.b.take", EdgeKind::Calls, Language::CSharp),
+        ];
+        let refs: Vec<UnresolvedRef> = written
+            .iter()
+            .zip(1..)
+            .map(|(&(name, kind, language), line)| UnresolvedRef {
+                id: None,
+                from_node_id: if language == Language::CSharp {
+                    "method:cs".to_string()
+                } else {
+                    "function:rs".to_string()
+                },
+                reference_name: name.to_string(),
+                reference_kind: kind,
+                line,
+                col: 4,
+                candidates: None,
+                file_path: if language == Language::CSharp {
+                    "src/A.cs".to_string()
+                } else {
+                    "src/a.rs".to_string()
+                },
+                language,
+                is_function_ref: kind == EdgeKind::References && language == Language::CSharp,
+                reference_subkind: None,
+            })
+            .collect();
+        store.insert_unresolved_refs(&refs).unwrap();
+        let names =
+            |list: &[&str]| -> Vec<String> { list.iter().map(|n| (*n).to_string()).collect() };
+        let read = |list: &[&str]| {
+            store
+                .unresolved_ref_sites_by_name_tails(&names(list))
+                .unwrap()
+        };
+        for list in [
+            &["take"][..],
+            &["Run"],
+            &["Run", "Count", "take"],
+            &["b.take"],
+            &["take.rs", "rs", "js"],
+            &["nothing"],
+            &[],
+        ] {
+            let tails: Vec<(Language, FileReferenceSite)> = store
+                .unresolved_refs_by_name_tails(&names(list), usize::MAX)
+                .unwrap()
+                .into_iter()
+                .map(|reference| {
+                    (
+                        reference.language,
+                        FileReferenceSite {
+                            file_path: reference.file_path,
+                            site: Some(ReferenceSite {
+                                from_node_id: reference.from_node_id,
+                                line: reference.line,
+                                col: reference.col,
+                            }),
+                        },
+                    )
+                })
+                .collect();
+            assert_eq!(read(list), tails, "{list:?}");
+        }
+        // Not vacuous: the rows of a tail, of every kind and language.
+        let lines = |list: &[&str]| -> Vec<i64> {
+            read(list)
+                .into_iter()
+                .map(|(_, site)| site.site.unwrap().line)
+                .collect()
+        };
+        assert_eq!(lines(&["take"]), [1, 2, 4, 5, 6, 14]);
+        assert_eq!(lines(&["Run"]), [8, 9, 10, 11]);
     }
 
     /// The one-symbol answer's tail lookup reads the rows the two retry

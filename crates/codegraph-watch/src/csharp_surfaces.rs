@@ -410,13 +410,9 @@ pub(crate) fn csharp_refresh(
     members.extend(values);
     let members: Vec<String> = members.into_iter().collect();
     if !members.is_empty() {
-        for reference in store.unresolved_refs_by_name_tails(&members, usize::MAX)? {
-            if reference.language == Language::CSharp && unchanged(&reference.file_path) {
-                refresh.sites.insert(ReferenceSite {
-                    from_node_id: reference.from_node_id,
-                    line: reference.line,
-                    col: reference.col,
-                });
+        for (language, reference) in store.unresolved_ref_sites_by_name_tails(&members)? {
+            if language == Language::CSharp && unchanged(&reference.file_path) {
+                refresh.sites.extend(reference.site);
             }
         }
     }
