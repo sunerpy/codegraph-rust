@@ -648,9 +648,13 @@ fn as_win32_reads_it(path: &Path) -> Cow<'_, Path> {
     Cow::Borrowed(path)
 }
 
-/// `path` with `.` dropped and `..` folded lexically; `..` at the root stays
-/// at the root.
-fn fold_dots(path: &Path) -> PathBuf {
+/// `path` with `.` dropped and `..` folded lexically, without asking the file
+/// system; `..` at the root stays at the root. A relative path keeps a
+/// leading `..`, and one that folds away entirely is empty. This is the
+/// lexical form the checks compare, so a caller that folds a path before it
+/// asks a check checks the path it goes on to use.
+#[must_use]
+pub fn fold_dots(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {

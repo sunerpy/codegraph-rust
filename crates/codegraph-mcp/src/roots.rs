@@ -810,7 +810,9 @@ impl ProjectArg {
 /// it ([`ProjectArg::Walked`]); otherwise the FIRST invalid-config diagnostic
 /// is surfaced (fail closed); otherwise [`ProjectArg::NotIndexed`].
 ///
-/// Each candidate, and the default project, is first checked against the
+/// Each candidate has `.` and `..` folded first, without asking the file
+/// system, so `proj/../other` is `other` and never walks up into `proj`.
+/// Each candidate, and the default project, is then checked against the
 /// folders CodeGraph never opens as a project, and a refused one is never
 /// probed: the first refused candidate before an indexed one is
 /// [`ProjectArg::Refused`], a refused default [`ProjectArg::DefaultRefused`].
@@ -895,14 +897,19 @@ fn resolve_project_arg_with(
     {
         candidates.push(default.to_path_buf());
     }
+    // `.` and `..` are folded before anything else, as the CLI and upstream
+    // (`path.resolve`) fold them: `proj/../other` names `other`, so neither
+    // the exact pass nor the walk starts inside `proj`.
+    let candidates: Vec<PathBuf> = candidates.iter().map(|path| folded(path)).collect();
 
     let mut first_invalid: Option<String> = None;
     let mut starts: Vec<PathBuf> = Vec::with_capacity(candidates.len());
     for candidate in &candidates {
-        // The candidate is the root that would be served, so this also covers
-        // the root it resolves to: the check reads the spelling as Win32 does
-        // and compares its real path too. It comes before anything asks the
-        // file system about the candidate, so a network path is not touched.
+        // The folded candidate is the root that would be served, so this also
+        // covers the root it resolves to: the check reads the spelling as
+        // Win32 does and compares its real path too. It comes before anything
+        // asks the file system about the candidate, so a network path is not
+        // touched.
         if let Some(refused) = guard(candidate) {
             return ProjectArg::Refused(refused);
         }
@@ -927,7 +934,7 @@ fn resolve_project_arg_with(
         starts.push(start);
     }
     // No candidate is an index root: the first one inside one is answered by
-    // it. Only the folders above each start, as spelled, are asked, and the
+    // it. Only the folders above each start, as folded, are asked, and the
     // root the walk lands on is checked as a candidate is (`/etc/x` walks up
     // into an index of `/etc`).
     for start in &starts {
@@ -948,6 +955,18 @@ fn resolve_project_arg_with(
         Some(detail) => ProjectArg::InvalidConfig(detail),
         None => ProjectArg::NotIndexed,
     }
+}
+
+/// `path` with `.` dropped and `..` folded into the folder before it, without
+/// asking the file system: the lexical form the sensitive-folder check
+/// compares ([`root_guard::fold_dots`]). A relative path that folds away
+/// entirely is the current folder.
+fn folded(path: &Path) -> PathBuf {
+    let folded = root_guard::fold_dots(path);
+    if folded.as_os_str().is_empty() && !path.as_os_str().is_empty() {
+        return PathBuf::from(".");
+    }
+    folded
 }
 
 /// The folder holding `candidate` when it is a regular file, links followed:
