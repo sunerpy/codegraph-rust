@@ -357,6 +357,23 @@ fn literal_end(s: &[u8], i: usize) -> usize {
     n
 }
 
+/// Where a scan at `i` goes on from: past the literal that starts there
+/// ([`literal_end`]), past the whole run of `$` and `@` that starts there
+/// when it opens none (`@class`, `$$$`: no bracket, comma, word or literal
+/// a scan looks for is in it), or `i`. Upstream looks at such a run again
+/// from each of its bytes, quadratic in the run; each byte of it is looked
+/// at once here.
+fn skip_literal(s: &[u8], i: usize) -> usize {
+    let end = literal_end(s, i);
+    if end != i {
+        return end;
+    }
+    i + s[i..]
+        .iter()
+        .take_while(|&&byte| byte == b'$' || byte == b'@')
+        .count()
+}
+
 /// `text` without JavaScript's leading and trailing white space (`trim`).
 fn js_trim(text: &str) -> &str {
     text.trim_matches(is_js_space)
@@ -409,7 +426,7 @@ fn split_top_level(text: &str) -> Vec<(usize, usize)> {
         }
     };
     while i < bytes.len() {
-        let end = literal_end(bytes, i);
+        let end = skip_literal(bytes, i);
         if end != i {
             i = end;
             continue;
@@ -585,7 +602,7 @@ pub(crate) fn scan_declarations(text: &OffsetText<'_>) -> Scan {
     };
     let mut i = 0;
     while i < n {
-        let end = literal_end(s, i);
+        let end = skip_literal(s, i);
         if end != i {
             prev = b'"';
             i = end;
@@ -605,7 +622,7 @@ pub(crate) fn scan_declarations(text: &OffsetText<'_>) -> Scan {
             let mut depth = 0i64;
             let mut j = i;
             while j < n {
-                let e = literal_end(s, j);
+                let e = skip_literal(s, j);
                 if e != j {
                     j = e;
                     continue;
