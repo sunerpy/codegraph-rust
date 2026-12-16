@@ -4318,6 +4318,124 @@ pub fn python_module_global_subclass_base_gains_method_past_tail_ceiling() -> Ca
         .edge_after("function remove", "calls", "method Base::delete")
 }
 
+/// The instance's module and the class's module, with two namesake bases
+/// `a.py` and `b.py` and a module `lib.py` the class's head reads its base
+/// through.
+fn python_reexported_base_files(case: Case, lib: &'static str) -> Case {
+    case.file(
+        "a.py",
+        "class Base:\n    def delete(self, obj):\n        return 1\n",
+    )
+    .file(
+        "b.py",
+        "class Base:\n    def delete(self, obj):\n        return 2\n",
+    )
+    .file("lib.py", lib)
+    .file(
+        "child.py",
+        "from lib import Base\n\n\nclass Child(Base):\n    pass\n",
+    )
+    .file(
+        "svc.py",
+        "from child import Child\n\n_svc = Child()\n\n\ndef remove(obj):\n    _svc.delete(obj)\n",
+    )
+}
+
+/// Upstream #2608: the module the instance's class imports its base from
+/// comes to re-export the namesake from another module; no class and no
+/// head changes, and the call through the instance moves to the new base's
+/// method, as a fresh index does.
+pub fn python_module_global_base_reexport_switches() -> Case {
+    python_reexported_base_files(
+        Case::new(Change::ReexportEdit, &[Language::Python]),
+        "from a import Base\n",
+    )
+    .write("lib.py", "from b import Base\n")
+    .edge_before("function remove", "calls", "method Base::delete @a.py")
+    .edge_after("function remove", "calls", "method Base::delete @b.py")
+    .no_edge_after("function remove", "calls", "method Base::delete @a.py")
+}
+
+/// [`python_module_global_base_reexport_switches`] through a package: its
+/// `__init__.py` comes to re-export the base from another of its modules.
+pub fn python_module_global_package_base_reexport_switches() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Python])
+        .file("pkg/__init__.py", "from .v1 import Base\n")
+        .file(
+            "pkg/v1.py",
+            "class Base:\n    def delete(self, obj):\n        return 1\n",
+        )
+        .file(
+            "pkg/v2.py",
+            "class Base:\n    def delete(self, obj):\n        return 2\n",
+        )
+        .file(
+            "child.py",
+            "from pkg import Base\n\n\nclass Child(Base):\n    pass\n",
+        )
+        .file(
+            "svc.py",
+            "from child import Child\n\n_svc = Child()\n\n\ndef remove(obj):\n    _svc.delete(obj)\n",
+        )
+        .write("pkg/__init__.py", "from .v2 import Base\n")
+        .edge_before("function remove", "calls", "method Base::delete @pkg/v1.py")
+        .edge_after("function remove", "calls", "method Base::delete @pkg/v2.py")
+        .no_edge_after("function remove", "calls", "method Base::delete @pkg/v1.py")
+}
+
+/// Upstream #2608: the instance's class names its base through an import
+/// alias (`from base import Base as B`, `class Child(B)`), and the base
+/// gains the method with its head as it was: the call through the instance
+/// reaches it however many parked calls share its name's tail, as a fresh
+/// index does.
+pub fn python_module_global_aliased_base_gains_method_past_tail_ceiling() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Python])
+        .file(
+            "base.py",
+            "class Base:\n    def purge(self):\n        return 1\n",
+        )
+        .file(
+            "child.py",
+            "from base import Base as B\n\n\nclass Child(B):\n    pass\n",
+        )
+        .file(
+            "svc.py",
+            "from child import Child\n\n_svc = Child()\n\n\ndef remove(obj):\n    _svc.delete(obj)\n",
+        )
+        .file("noise.py", UNTYPED_DELETE_CALLS.as_str())
+        .write(
+            "base.py",
+            "class Base:\n    def purge(self):\n        return 1\n\n    def delete(self, obj):\n        return obj\n",
+        )
+        .edge_after("function remove", "calls", "method Base::delete")
+}
+
+/// [`python_module_global_aliased_base_gains_method_past_tail_ceiling`] with
+/// the alias in a third module (`lib.py`: `from impl import RealBase as
+/// Base`) whose name the class's head reads.
+pub fn python_module_global_reexported_base_gains_method_past_tail_ceiling() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Python])
+        .file(
+            "impl.py",
+            "class RealBase:\n    def purge(self):\n        return 1\n",
+        )
+        .file("lib.py", "from impl import RealBase as Base\n")
+        .file(
+            "child.py",
+            "from lib import Base\n\n\nclass Child(Base):\n    pass\n",
+        )
+        .file(
+            "svc.py",
+            "from child import Child\n\n_svc = Child()\n\n\ndef remove(obj):\n    _svc.delete(obj)\n",
+        )
+        .file("noise.py", UNTYPED_DELETE_CALLS.as_str())
+        .write(
+            "impl.py",
+            "class RealBase:\n    def purge(self):\n        return 1\n\n    def delete(self, obj):\n        return obj\n",
+        )
+        .edge_after("function remove", "calls", "method RealBase::delete")
+}
+
 /// Upstream #2263: a CommonJS `require('./application')` imports that file once
 /// it appears, though the binding is only ever used as a value.
 pub fn javascript_require_imports_an_added_module() -> Case {
