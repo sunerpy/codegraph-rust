@@ -2723,6 +2723,7 @@ matrix! {
     csharp_this_call_target_leaves_a_base,
     csharp_this_call_target_appears_in_a_base_past_the_tail_ceiling,
     csharp_method_group_target_appears_past_the_tail_ceiling,
+    csharp_null_conditional_rename_past_the_tail_ceiling,
     swift_vapor_handler_type_appears,
     swift_vapor_handler_type_is_deleted,
     swift_vapor_handler_overload_gains_the_request,

@@ -18926,6 +18926,25 @@ pub fn csharp_this_call_target_appears_in_a_base_past_the_tail_ceiling() -> Case
         )
 }
 
+/// More unresolved C# `….Send` calls than one tail retries in a sync.
+static CSHARP_UNTYPED_SEND_CALLS: LazyLock<String> = LazyLock::new(|| csharp_untyped_calls("Send"));
+
+/// Upstream #3387 past the tail ceiling: the parked `_maybe?.Send(…)`,
+/// named `_maybe.Send`, is found though more parked calls share its tail
+/// than one tail retries, as a plain `_mailer.Send(…)` is.
+pub fn csharp_null_conditional_rename_past_the_tail_ceiling() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::CSharp])
+        .file("src/Mailer.cs", CSHARP_MAILER_POSTS)
+        .file("src/Consumer.cs", CSHARP_NULL_CONDITIONAL)
+        .file("noise/Noise.cs", CSHARP_UNTYPED_SEND_CALLS.as_str())
+        .write("src/Mailer.cs", CSHARP_MAILER_SENDS)
+        .edge_after(
+            "method App::Consumer::Go",
+            "calls",
+            "method App::Mailer::Send",
+        )
+}
+
 /// Upstream #3391 past the tail ceiling: the parked method group
 /// `worker.Run` is found the same way.
 pub fn csharp_method_group_target_appears_past_the_tail_ceiling() -> Case {
