@@ -1051,10 +1051,14 @@ impl Store {
     /// ([`PythonImportAliases`]), read once from the import statements that
     /// write `as`.
     pub fn python_import_alias_map(&self) -> rusqlite::Result<PythonImportAliases> {
-        // `+language`: the kind index reads the imports only.
+        // The full-text index the node triggers keep holds the token `as` of
+        // every signature that holds ` as ` in any case, so it finds a
+        // superset of those imports without reading every import's row; the
+        // `LIKE` keeps exactly them.
         let mut stmt = self.conn.prepare_cached(
-            "SELECT signature FROM nodes \
-             WHERE kind = 'import' AND +language = 'python' AND signature LIKE '% as %'",
+            "SELECT signature FROM nodes WHERE rowid IN \
+             (SELECT rowid FROM nodes_fts WHERE nodes_fts MATCH 'signature : \"as\"') \
+             AND +kind = 'import' AND +language = 'python' AND signature LIKE '% as %'",
         )?;
         let mut rows = stmt.query([])?;
         let mut aliases = PythonImportAliases::default();
@@ -2415,19 +2419,22 @@ impl Store {
     ) -> rusqlite::Result<Vec<UnresolvedRef>> {
         let unique = sites.iter().cloned().collect::<BTreeSet<_>>();
         let mut out = Vec::new();
-        let mut stmt = self.conn.prepare_cached(
-            r#"SELECT * FROM unresolved_refs
-            WHERE from_node_id = ?1 AND line = ?2 AND col = ?3
-            ORDER BY id"#,
-        )?;
-        for site in unique {
-            let rows = stmt.query_map(
-                params![site.from_node_id, site.line, site.col],
-                row_to_unresolved_ref,
-            )?;
-            for reference in rows {
-                out.push(reference?);
+        // No index holds a row's coordinate, so each source's rows are read
+        // once for all of its sites, in id order, and put in site order.
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {UNRESOLVED_REF_COLUMNS} FROM unresolved_refs WHERE from_node_id = ?1 \
+             ORDER BY id"
+        ))?;
+        for (source, coordinates) in sites_by_source(&unique) {
+            let mut found = Vec::new();
+            let mut rows = stmt.query([source])?;
+            while let Some(row) = rows.next()? {
+                if coordinates.contains(&ref_row_coordinate(row)?) {
+                    found.push(row_to_unresolved_ref_columns(row)?);
+                }
             }
+            found.sort_by_key(|reference| (reference.line, reference.col));
+            out.extend(found);
         }
         Ok(out)
     }
@@ -5091,6 +5098,34 @@ fn edge_kind_of(raw_kind: &str) -> rusqlite::Result<EdgeKind> {
 /// The columns `unresolved_refs` and `resolved_refs` share, in table order.
 const UNRESOLVED_REF_COLUMNS: &str = "id, from_node_id, reference_name, reference_kind, line, col, \
      candidates, file_path, language, reference_subkind";
+/// Where [`UNRESOLVED_REF_COLUMNS`] puts `line` and `col`.
+const REF_LINE_COLUMN: usize = 4;
+const REF_COL_COLUMN: usize = 5;
+
+/// [`row_to_unresolved_ref`] of a row read with [`UNRESOLVED_REF_COLUMNS`],
+/// by position.
+fn row_to_unresolved_ref_columns(row: &Row<'_>) -> rusqlite::Result<UnresolvedRef> {
+    let raw_kind = text_column(row, 3)?;
+    let is_function_ref = raw_kind == "function_ref";
+    let reference_kind = if is_function_ref {
+        EdgeKind::References
+    } else {
+        parse_edge_kind(raw_kind.to_string())?
+    };
+    Ok(UnresolvedRef {
+        id: row.get(0)?,
+        from_node_id: row.get(1)?,
+        reference_name: row.get(2)?,
+        reference_kind,
+        line: row.get(REF_LINE_COLUMN)?,
+        col: row.get(REF_COL_COLUMN)?,
+        candidates: parse_optional_json_array(row.get(6)?)?,
+        file_path: row.get(7)?,
+        language: parse_language(row.get::<_, String>(8)?)?,
+        is_function_ref,
+        reference_subkind: parse_reference_subkind(row.get(9)?)?,
+    })
+}
 
 pub(crate) fn row_to_unresolved_ref(row: &Row<'_>) -> rusqlite::Result<UnresolvedRef> {
     let raw_kind = row.get::<_, String>("reference_kind")?;
@@ -5287,17 +5322,29 @@ fn stored_refs_at_sites_in(
     conn: &Connection,
     sites: &BTreeSet<ReferenceSite>,
 ) -> rusqlite::Result<Vec<UnresolvedRef>> {
-    let mut stmt = conn.prepare_cached(&format!(
-        "SELECT {UNRESOLVED_REF_COLUMNS} FROM unresolved_refs \
-         WHERE from_node_id = ?1 AND line = ?2 AND col = ?3 \
-         UNION ALL SELECT {UNRESOLVED_REF_COLUMNS} FROM resolved_refs \
+    let mut out = Vec::new();
+    // An unresolved row is found by its source alone (no index holds its
+    // coordinate), so each source's rows are read once for all of its sites;
+    // a resolved one by the site index.
+    let mut unresolved = conn.prepare_cached(&format!(
+        "SELECT {UNRESOLVED_REF_COLUMNS} FROM unresolved_refs WHERE from_node_id = ?1"
+    ))?;
+    for (source, coordinates) in sites_by_source(sites) {
+        let mut rows = unresolved.query([source])?;
+        while let Some(row) = rows.next()? {
+            if coordinates.contains(&ref_row_coordinate(row)?) {
+                out.push(row_to_unresolved_ref_columns(row)?);
+            }
+        }
+    }
+    let mut resolved = conn.prepare_cached(&format!(
+        "SELECT {UNRESOLVED_REF_COLUMNS} FROM resolved_refs \
          WHERE from_node_id = ?1 AND line = ?2 AND col = ?3"
     ))?;
-    let mut out = Vec::new();
     for site in sites {
-        for reference in stmt.query_map(
+        for reference in resolved.query_map(
             params![site.from_node_id, site.line, site.col],
-            row_to_unresolved_ref,
+            row_to_unresolved_ref_columns,
         )? {
             out.push(reference?);
         }
@@ -5446,13 +5493,7 @@ fn insert_edge_refs_in(tx: &Connection, edges: &[&Edge]) -> rusqlite::Result<usi
         .flat_map(|edge| [edge.source.as_str(), edge.target.as_str()])
         .collect::<Vec<_>>();
     let existing_node_ids = existing_node_ids(tx, &endpoint_ids)?;
-    let mut stmt = tx.prepare_cached(
-        r#"
-        INSERT OR IGNORE INTO edges (source, target, kind, metadata, line, col, provenance)
-        VALUES (@source, @target, @kind, @metadata, @line, @col, @provenance)
-        "#,
-    )?;
-    let mut inserted = 0;
+    let mut rows = Vec::new();
     for &edge in edges {
         if !existing_node_ids.contains(&edge.source) || !existing_node_ids.contains(&edge.target) {
             continue;
@@ -5463,18 +5504,62 @@ fn insert_edge_refs_in(tx: &Connection, edges: &[&Edge]) -> rusqlite::Result<usi
             .map(serde_json::to_string)
             .transpose()
             .map_err(json_to_sql_error)?;
-        inserted += stmt.execute(named_params! {
-            "@source": edge.source,
-            "@target": edge.target,
-            "@kind": edge.kind.as_str(),
-            "@metadata": metadata,
-            "@line": edge.line,
-            "@col": edge.col,
-            "@provenance": edge.provenance,
-        })?;
+        rows.push((edge, metadata, edge.kind.as_str()));
     }
-    Ok(inserted)
+    // Many rows a statement, in order: each statement journals the pages it
+    // writes once, however many rows it writes there.
+    insert_rows(
+        tx,
+        "INSERT OR IGNORE INTO edges (source, target, kind, metadata, line, col, provenance) VALUES ",
+        7,
+        &rows,
+        |(edge, metadata, kind), params| {
+            params.push(&edge.source);
+            params.push(&edge.target);
+            params.push(kind);
+            params.push(metadata);
+            params.push(&edge.line);
+            params.push(&edge.col);
+            params.push(&edge.provenance);
+        },
+    )
 }
+
+/// Insert `rows` through `insert` (`INSERT … VALUES `), `columns`
+/// parameters a row, `bind` pushing one row's in column order; the rows
+/// changed. The rows go in their order, as one statement each would write
+/// them, in statements of [`ROWS_PER_INSERT`] rows while that many are
+/// left, then of fewer: so few statements are cached for a table.
+fn insert_rows<T>(
+    conn: &Connection,
+    insert: &str,
+    columns: usize,
+    rows: &[T],
+    bind: impl for<'a> Fn(&'a T, &mut Vec<&'a dyn ToSql>),
+) -> rusqlite::Result<usize> {
+    let tuple = format!("({})", vec!["?"; columns].join(", "));
+    let mut changed = 0;
+    let mut rest = rows;
+    while !rest.is_empty() {
+        let count = ROWS_PER_INSERT
+            .into_iter()
+            .find(|&count| count <= rest.len())
+            .unwrap_or(1);
+        let (chunk, after) = rest.split_at(count);
+        let mut params: Vec<&dyn ToSql> = Vec::with_capacity(count * columns);
+        for row in chunk {
+            bind(row, &mut params);
+        }
+        let sql = format!("{insert}{}", vec![tuple.as_str(); count].join(", "));
+        changed += conn.prepare_cached(&sql)?.execute(params.as_slice())?;
+        rest = after;
+    }
+    Ok(changed)
+}
+
+/// The rows one `INSERT` of [`insert_rows`] writes, the largest first: with
+/// nine parameters a row, well under SQLite's parameter limit.
+const ROWS_PER_INSERT: [usize; 3] = [48, 8, 1];
 
 /// An edge's identity, as `idx_edges_identity` keys it: `(source, target,
 /// kind, IFNULL(line, -1), IFNULL(col, -1))`.
@@ -5666,28 +5751,73 @@ fn replace_site_resolution_in(
     }
     let mut removed = 0;
     {
-        let mut delete_edges = tx.prepare_cached(&format!(
-            r#"DELETE FROM edges
-                WHERE source = ?1 AND line = ?2 AND col = ?3
-                  AND kind != 'contains' AND NOT ({SYNTHESIZED})"#
+        // The edges and unresolved rows at a site are found by their source
+        // alone (no index holds the coordinate): each source's are read once
+        // for all of its sites and the ones there deleted by id, as deleting
+        // by source and coordinate would delete them.
+        let mut edges_of = tx.prepare_cached(&format!(
+            r#"SELECT id, line, col FROM edges
+                WHERE source = ?1 AND kind != 'contains' AND NOT ({SYNTHESIZED})"#
         ))?;
-        let mut delete_refs = tx.prepare_cached(
-            r#"DELETE FROM unresolved_refs
-                WHERE from_node_id = ?1 AND line = ?2 AND col = ?3"#,
-        )?;
+        let mut delete_edge = tx.prepare_cached("DELETE FROM edges WHERE id = ?1")?;
+        let mut refs_of =
+            tx.prepare_cached("SELECT id, line, col FROM unresolved_refs WHERE from_node_id = ?1")?;
+        let mut delete_ref = tx.prepare_cached("DELETE FROM unresolved_refs WHERE id = ?1")?;
         let mut delete_resolved = tx.prepare_cached(
             r#"DELETE FROM resolved_refs
                 WHERE from_node_id = ?1 AND line = ?2 AND col = ?3"#,
         )?;
-        for site in unique {
-            removed +=
-                delete_edges.execute(params![site.from_node_id.as_str(), site.line, site.col])?;
-            delete_refs.execute(params![site.from_node_id.as_str(), site.line, site.col])?;
+        for (source, coordinates) in sites_by_source(&unique) {
+            for id in ids_at_coordinates(&mut edges_of, source, &coordinates)? {
+                removed += delete_edge.execute([id])?;
+            }
+            for id in ids_at_coordinates(&mut refs_of, source, &coordinates)? {
+                delete_ref.execute([id])?;
+            }
+        }
+        for site in &unique {
             delete_resolved.execute(params![site.from_node_id.as_str(), site.line, site.col])?;
         }
     }
     insert_unresolved_refs_in_connection(tx, refs)?;
     Ok(removed)
+}
+
+/// `sites` grouped by source, each with the set of its coordinates, in
+/// source order.
+fn sites_by_source(sites: &BTreeSet<ReferenceSite>) -> BTreeMap<&str, HashSet<(i64, i64)>> {
+    let mut out: BTreeMap<&str, HashSet<(i64, i64)>> = BTreeMap::new();
+    for site in sites {
+        out.entry(site.from_node_id.as_str())
+            .or_default()
+            .insert((site.line, site.col));
+    }
+    out
+}
+
+/// The ids `rows` (`SELECT id, line, col … WHERE <source> = ?1`) reads for
+/// `source` at one of `coordinates`; a row without a coordinate is at none.
+fn ids_at_coordinates(
+    rows: &mut rusqlite::CachedStatement<'_>,
+    source: &str,
+    coordinates: &HashSet<(i64, i64)>,
+) -> rusqlite::Result<Vec<i64>> {
+    let mut out = Vec::new();
+    let mut found = rows.query([source])?;
+    while let Some(row) = found.next()? {
+        let (line, col) = (row.get::<_, Option<i64>>(1)?, row.get::<_, Option<i64>>(2)?);
+        if let (Some(line), Some(col)) = (line, col)
+            && coordinates.contains(&(line, col))
+        {
+            out.push(row.get(0)?);
+        }
+    }
+    Ok(out)
+}
+
+/// The `(line, col)` of a row read with [`UNRESOLVED_REF_COLUMNS`].
+fn ref_row_coordinate(row: &Row<'_>) -> rusqlite::Result<(i64, i64)> {
+    Ok((row.get(REF_LINE_COLUMN)?, row.get(REF_COL_COLUMN)?))
 }
 
 /// Insert unresolved references through `conn`, which may be either the Store's
@@ -5706,12 +5836,7 @@ fn insert_unresolved_refs_in_connection(
         .map(|unresolved| unresolved.from_node_id.as_str())
         .collect::<Vec<_>>();
     let existing_node_ids = existing_node_ids(conn, &from_ids)?;
-    let mut stmt = conn.prepare_cached(
-        r#"
-        INSERT INTO unresolved_refs (from_node_id, reference_name, reference_kind, line, col, candidates, file_path, language, reference_subkind)
-        VALUES (@fromNodeId, @referenceName, @referenceKind, @line, @col, @candidates, @filePath, @language, @referenceSubkind)
-        "#,
-    )?;
+    let mut rows = Vec::new();
     for unresolved in refs {
         if !existing_node_ids.contains(&unresolved.from_node_id) {
             continue;
@@ -5727,18 +5852,32 @@ fn insert_unresolved_refs_in_connection(
         } else {
             unresolved.reference_kind.as_str()
         };
-        stmt.execute(named_params! {
-            "@fromNodeId": unresolved.from_node_id,
-            "@referenceName": unresolved.reference_name,
-            "@referenceKind": reference_kind,
-            "@line": unresolved.line,
-            "@col": unresolved.col,
-            "@candidates": candidates,
-            "@filePath": unresolved.file_path,
-            "@language": unresolved.language.as_str(),
-            "@referenceSubkind": unresolved.reference_subkind.map(|s| s.as_str()),
-        })?;
+        rows.push((
+            unresolved,
+            candidates,
+            reference_kind,
+            unresolved.language.as_str(),
+            unresolved.reference_subkind.map(|s| s.as_str()),
+        ));
     }
+    insert_rows(
+        conn,
+        "INSERT INTO unresolved_refs (from_node_id, reference_name, reference_kind, line, col, \
+         candidates, file_path, language, reference_subkind) VALUES ",
+        9,
+        &rows,
+        |(unresolved, candidates, kind, language, subkind), params| {
+            params.push(&unresolved.from_node_id);
+            params.push(&unresolved.reference_name);
+            params.push(kind);
+            params.push(&unresolved.line);
+            params.push(&unresolved.col);
+            params.push(candidates);
+            params.push(&unresolved.file_path);
+            params.push(language);
+            params.push(subkind);
+        },
+    )?;
     Ok(())
 }
 
@@ -10486,6 +10625,172 @@ mod tests {
             unrelated_after[0].id, unrelated_before,
             "an unrelated unresolved row must retain physical identity"
         );
+    }
+
+    /// The aliases read through the full-text index are those of every
+    /// stored Python import whose signature holds ` as ` in any case,
+    /// whatever else its signature or other nodes' columns hold.
+    #[test]
+    fn python_import_aliases_are_those_of_the_imports_that_write_as() {
+        let mut store = store("python-import-aliases-full-text");
+        let import = |id: &str, language: Language, signature: &str| {
+            let mut node = node(id, id, "a.py");
+            node.kind = NodeKind::Import;
+            node.language = language;
+            node.signature = Some(signature.to_string());
+            node
+        };
+        let mut docstring = node("function:f", "f", "a.py");
+        docstring.docstring = Some("from x import A as B".to_string());
+        docstring.language = Language::Python;
+        let mut variable = node("variable:v", "v", "a.py");
+        variable.kind = NodeKind::Variable;
+        variable.language = Language::Python;
+        variable.signature = Some("from x import C as D".to_string());
+        store
+            .upsert_nodes(&[
+                import(
+                    "import:1",
+                    Language::Python,
+                    "from scene import SceneService as Svc",
+                ),
+                import(
+                    "import:2",
+                    Language::Python,
+                    "from pkg import (\n    Base as B,\n    Other,\n)",
+                ),
+                import("import:3", Language::Python, "from up import Loud AS L"),
+                import("import:4", Language::Python, "from tab import T\tas\tU"),
+                import(
+                    "import:5",
+                    Language::Python,
+                    "from under import has_as_name as N",
+                ),
+                import("import:6", Language::Python, "import os.path as p"),
+                import("import:7", Language::TypeScript, "from ts import E as F"),
+                docstring,
+                variable,
+            ])
+            .unwrap();
+        let closure = |name: &str| {
+            store
+                .python_import_alias_map()
+                .unwrap()
+                .closure(&BTreeSet::from([name.to_string()]))
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(closure("SceneService"), ["SceneService", "Svc"]);
+        assert_eq!(closure("Base"), ["B", "Base"]);
+        assert_eq!(closure("has_as_name"), ["N", "has_as_name"]);
+        for unbound in ["Loud", "T", "E", "A", "C"] {
+            assert_eq!(closure(unbound), [unbound], "{unbound}");
+        }
+    }
+
+    /// Several sites of one source are read and replaced as each one alone
+    /// is: rows in site order (by id within a site) for the unresolved read,
+    /// by id for the stored read, and only the site rows and non-`contains`
+    /// edges there replaced, the source's other rows and edges kept.
+    #[test]
+    fn sites_sharing_a_source_are_read_and_replaced_as_each_alone() {
+        let mut store = store("sites-sharing-a-source");
+        store
+            .upsert_nodes(&[
+                node("function:caller", "caller", "a.rs"),
+                node("function:callee", "callee", "b.rs"),
+            ])
+            .unwrap();
+        let at = |kind: EdgeKind, line: Option<i64>| {
+            let mut edge = edge("function:caller", "function:callee", kind);
+            edge.line = line;
+            edge.col = line.map(|_| 2);
+            edge
+        };
+        store
+            .insert_edges(&[
+                at(EdgeKind::Calls, Some(10)),
+                at(EdgeKind::References, Some(11)),
+                at(EdgeKind::Calls, Some(12)),
+                at(EdgeKind::Contains, Some(11)),
+                at(EdgeKind::Calls, None),
+            ])
+            .unwrap();
+        let unresolved = |name: &str, line: i64| UnresolvedRef {
+            id: None,
+            from_node_id: "function:caller".to_string(),
+            reference_name: name.to_string(),
+            reference_kind: EdgeKind::Calls,
+            line,
+            col: 2,
+            candidates: None,
+            file_path: "a.rs".to_string(),
+            language: Language::Rust,
+            is_function_ref: false,
+            reference_subkind: None,
+        };
+        store
+            .insert_unresolved_refs(&[
+                unresolved("late", 11),
+                unresolved("early", 10),
+                unresolved("kept", 12),
+                unresolved("late-sibling", 11),
+            ])
+            .unwrap();
+        let site = |line: i64| ReferenceSite {
+            from_node_id: "function:caller".to_string(),
+            line,
+            col: 2,
+        };
+        let names = |refs: &[UnresolvedRef]| {
+            refs.iter()
+                .map(|reference| reference.reference_name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(
+                &store
+                    .unresolved_refs_by_sites(&[site(11), site(10)])
+                    .unwrap()
+            ),
+            ["early", "late", "late-sibling"]
+        );
+        assert_eq!(
+            names(
+                &store
+                    .stored_refs_at_sites(&BTreeSet::from([site(11), site(10)]))
+                    .unwrap()
+            ),
+            ["late", "early", "late-sibling"]
+        );
+        assert_eq!(
+            store
+                .replace_resolution_state_at_sites(
+                    &[site(10), site(11)],
+                    &[unresolved("fresh", 10)]
+                )
+                .unwrap(),
+            2,
+            "the calls edge at 10 and the references edge at 11"
+        );
+        let mut left = store
+            .all_edges()
+            .unwrap()
+            .into_iter()
+            .map(|edge| (edge.kind, edge.line))
+            .collect::<Vec<_>>();
+        left.sort_by_key(|(kind, line)| (kind.as_str(), *line));
+        assert_eq!(
+            left,
+            [
+                (EdgeKind::Calls, None),
+                (EdgeKind::Calls, Some(12)),
+                (EdgeKind::Contains, Some(11)),
+            ]
+        );
+        let mut refs = names(&store.stored_refs_of_file("a.rs").unwrap());
+        refs.sort();
+        assert_eq!(refs, ["fresh", "kept"]);
     }
 
     fn requeue_fixture(test_name: &str) -> (TempStore, ReferenceSite, UnresolvedRef) {
