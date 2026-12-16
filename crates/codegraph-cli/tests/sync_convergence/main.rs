@@ -2741,6 +2741,8 @@ matrix! {
     csharp_override_becomes_a_declaration,
     csharp_declaration_becomes_an_override,
     csharp_override_becomes_a_declaration_past_the_tail_ceiling,
+    csharp_hiding_property_becomes_an_explicit_implementation_past_the_tail_ceiling,
+    csharp_explicit_implementation_becomes_a_hiding_property_past_the_tail_ceiling,
     swift_vapor_handler_type_appears,
     swift_vapor_handler_type_is_deleted,
     swift_vapor_handler_overload_gains_the_request,

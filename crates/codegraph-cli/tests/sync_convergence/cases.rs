@@ -19296,6 +19296,57 @@ pub fn csharp_base_list_comes_to_skip_a_hiding_property_past_the_tail_ceiling() 
         )
 }
 
+const CSHARP_LEVELS: &str = "namespace App;\n\npublic interface ILevel\n{\n    int Level { get; }\n}\n\npublic class Base\n{\n    public int Level() => 0;\n}\n";
+const CSHARP_HOLDER_LEVEL_IMPLICIT: &str =
+    "namespace App;\n\npublic class Holder : Base, ILevel\n{\n    public new int Level => 1;\n}\n";
+const CSHARP_HOLDER_LEVEL_EXPLICIT: &str =
+    "namespace App;\n\npublic class Holder : Base, ILevel\n{\n    int ILevel.Level => 1;\n}\n";
+const CSHARP_LEVEL_USER: &str = "namespace App;\n\npublic class User\n{\n    public object Group(Holder h) { System.Func<int> f = h.Level; return f; }\n}\n";
+static CSHARP_LEVEL_VALUES: LazyLock<String> = LazyLock::new(|| csharp_member_values("Level"));
+
+/// C# member lookup: a property implementing an interface's explicitly
+/// (`int ILevel.Level`) is no member of its class by its name, so turning
+/// the hiding `Level` property into one makes `h.Level` a method group of
+/// `Base`'s method, past the ceiling too.
+pub fn csharp_hiding_property_becomes_an_explicit_implementation_past_the_tail_ceiling() -> Case {
+    Case::new(Change::BodyEdit, &[Language::CSharp])
+        .file("src/Levels.cs", CSHARP_LEVELS)
+        .file("src/Holder.cs", CSHARP_HOLDER_LEVEL_IMPLICIT)
+        .file("src/User.cs", CSHARP_LEVEL_USER)
+        .file("noise/Values.cs", CSHARP_LEVEL_VALUES.as_str())
+        .write("src/Holder.cs", CSHARP_HOLDER_LEVEL_EXPLICIT)
+        .no_edge_before(
+            "method App::User::Group",
+            "references",
+            "method App::Base::Level",
+        )
+        .edge_after(
+            "method App::User::Group",
+            "references",
+            "method App::Base::Level",
+        )
+}
+
+/// The same edit the other way.
+pub fn csharp_explicit_implementation_becomes_a_hiding_property_past_the_tail_ceiling() -> Case {
+    Case::new(Change::BodyEdit, &[Language::CSharp])
+        .file("src/Levels.cs", CSHARP_LEVELS)
+        .file("src/Holder.cs", CSHARP_HOLDER_LEVEL_EXPLICIT)
+        .file("src/User.cs", CSHARP_LEVEL_USER)
+        .file("noise/Values.cs", CSHARP_LEVEL_VALUES.as_str())
+        .write("src/Holder.cs", CSHARP_HOLDER_LEVEL_IMPLICIT)
+        .edge_before(
+            "method App::User::Group",
+            "references",
+            "method App::Base::Level",
+        )
+        .no_edge_after(
+            "method App::User::Group",
+            "references",
+            "method App::Base::Level",
+        )
+}
+
 const CSHARP_VIRTUAL_M: &str =
     "namespace App;\n\npublic class A\n{\n    public virtual void M() { }\n}\n";
 const CSHARP_B_OVERRIDES_M: &str =
