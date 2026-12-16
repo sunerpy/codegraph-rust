@@ -1065,3 +1065,29 @@ fn python_empty_strings_in_a_class_head_read_its_bases() {
         ["pkg/base.py#Base::create"]
     );
 }
+
+/// A base a plain function's call builds, `with_metaclass(Meta, Base)`,
+/// gives the walk from the class name and a module instance the call's
+/// positional name arguments, as `six.with_metaclass(Meta, Base)` does, and
+/// not the function: `Plain.save` reaches `Base`'s, not a rival's of the
+/// name, and the class names no `extends` (the base is computed).
+#[test]
+fn python_plain_call_base_reaches_its_argument_methods() {
+    let project = index(&[(
+        "m.py",
+        "class Meta(type):\n    pass\n\n\nclass Base:\n    def save(self):\n        pass\n\n\nclass Rival:\n    def save(self):\n        pass\n\n\ndef with_metaclass(meta, *bases):\n    return meta(\"NewBase\", bases, {})\n\n\nclass Plain(with_metaclass(Meta, Base)):\n    pass\n\n\ncurrent = Plain()\n\n\ndef by_class(x):\n    Plain.save(x)\n\n\ndef by_instance():\n    current.save()\n",
+    )]);
+    let graph = project.graph();
+    for function in ["by_class", "by_instance"] {
+        assert_eq!(
+            callees_of(graph, "m.py", function),
+            ["m.py#Base::save"],
+            "{function}"
+        );
+    }
+    assert!(
+        bases(graph, "m.py", "Plain").is_empty(),
+        "{:?}",
+        bases(graph, "m.py", "Plain")
+    );
+}

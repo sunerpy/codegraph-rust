@@ -1040,7 +1040,8 @@ class BackslashIn(Mixin, \
     /// base list read whole to its closing parenthesis, past a PEP 695 type
     /// parameter list, without type arguments, keyword or starred
     /// arguments, comments and strings. A base a class's factory builds is
-    /// no `extends`, but gives the walk the factory's class and argument.
+    /// no `extends`, but gives the walk the factory's class and argument,
+    /// and a base a plain function's call builds its name arguments.
     #[test]
     fn python_heads_name_the_bases_the_tree_extends() {
         use codegraph_core::types::EdgeKind;
@@ -1086,7 +1087,7 @@ class BackslashIn(Mixin, \
         assert_eq!(compared, 45, "every class head compared");
         assert_eq!(with_bases, 36, "the heads with bases");
 
-        let factory = "class Manager(BaseManager.from_queryset(QuerySet)):\n    pass\nclass Site(models.Manager.from_queryset(sets.QuerySet[int], name=\"x\")):\n    pass\nclass Made(make_base(Base)):\n    pass\n";
+        let factory = "class Manager(BaseManager.from_queryset(QuerySet)):\n    pass\nclass Site(models.Manager.from_queryset(sets.QuerySet[int], name=\"x\")):\n    pass\nclass Made(make_base(Base)):\n    pass\nclass Plain(with_metaclass(Meta, Base)):\n    pass\n";
         let result = codegraph_extract::extract_source("m.py", factory, Some(Language::Python));
         assert!(
             !result
@@ -1107,7 +1108,8 @@ class BackslashIn(Mixin, \
         };
         assert_eq!(read("Manager"), ["BaseManager", "QuerySet"]);
         assert_eq!(read("Site"), ["Manager", "QuerySet"]);
-        assert!(read("Made").is_empty(), "{:?}", read("Made"));
+        assert_eq!(read("Made"), ["Base"]);
+        assert_eq!(read("Plain"), ["Meta", "Base"]);
     }
 
     #[test]

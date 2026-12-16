@@ -430,8 +430,9 @@ mod tests {
 
     /// Each top-level item that is a name, dotted or not, subscripted at
     /// most once, names a base; its type arguments, a keyword or starred
-    /// argument, a subscript of a subscript, a call, a keyword and
-    /// `object` name none.
+    /// argument, a subscript of a subscript, a call's result subscripted,
+    /// a keyword and `object` name none, and a call names its positional
+    /// name arguments only.
     #[test]
     fn a_list_names_each_base_without_its_type_arguments() {
         assert_eq!(written("Base, Mixin"), ["Base", "Mixin"]);
@@ -442,17 +443,15 @@ mod tests {
         assert_eq!(written("Base, metaclass=Meta"), ["Base"]);
         assert_eq!(written("*bases, **options"), Vec::<String>::new());
         assert_eq!(written("Base[int][str]"), Vec::<String>::new());
-        assert_eq!(
-            written("make()[0], make(), make(Base)"),
-            Vec::<String>::new()
-        );
+        assert_eq!(written("make()[0], make(), make(Base)"), ["Base"]);
         assert_eq!(written("object, None, (Base), 1"), Vec::<String>::new());
         assert_eq!(written("Bäse, _Private"), ["Bäse", "_Private"]);
     }
 
     /// A base a dotted name's call builds names the call's receiver and
     /// each positional argument that is a name, subscripted at most once;
-    /// a call of a call, or one followed by more, names none.
+    /// a plain name's call names those arguments and not the function; a
+    /// call of a call, or one followed by more, names none.
     #[test]
     fn a_factory_base_names_its_class_and_arguments() {
         assert_eq!(
@@ -473,6 +472,15 @@ mod tests {
             Vec::<String>::new()
         );
         assert_eq!(written("X.f(Y.g(A))"), ["X"]);
+        assert_eq!(written("with_metaclass(Meta, Base)"), ["Meta", "Base"]);
+        assert_eq!(
+            written("make_base(Base[int], key=Other, *rest, \"x\"), Mixin"),
+            ["Base", "Mixin"]
+        );
+        assert_eq!(
+            written("f(A)(B), f(A)[0], f(A).g, f(g(A)), f()"),
+            Vec::<String>::new()
+        );
     }
 
     /// The list `scan` reads from `text`'s first line, its white space
