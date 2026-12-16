@@ -898,6 +898,33 @@ to match.
   an overload. The premise of this entry no longer holds; the port's rule covers
   outside and keyword-typed receivers and wants one candidate (v1.6.4 audit rows
   202, 229 and 288, `PARTIAL`).
+- **A C# method group's member is looked up as C# looks it up (#3391).** A
+  method group through a receiver (`Task.Run(worker.Run)`, `Action a =
+  v.Value;`) is walked from the receiver's type through its bases, by name, up
+  to 40 types, to the nearest level where a type declares the member's name:
+  a method there is the group; a property, field, constant or event there
+  hides every method of the name its bases declare, and the value links
+  nothing. This is C#'s member lookup and hiding through inheritance
+  ([§12.5](https://learn.microsoft.com/dotnet/csharp/language-reference/language-specification/expressions#125-member-lookup),
+  [§7.6.2.3](https://learn.microsoft.com/dotnet/csharp/language-reference/language-specification/basic-concepts#7623-hiding-through-inheritance)).
+  colby's `matchCsharpMethodGroup` hands the type to `resolveMethodOnType`,
+  which takes a method the type declares, else one of its supertypes', and
+  reads no property, field or event: on newtonsoft-large (`Src`, 4e13299d)
+  colby 1.6.4 links 55 property reads (`v.Value`, `property.Value`), on a
+  `JValue` or `JProperty` whose `Value` property hides it, to `JToken`'s
+  `Value(key)` method, where the port links none. An event has no node, so
+  the port reads it from the declaring type's source, and each C# file's
+  surface row records the file's properties, fields, constants and events for
+  sync
+  (`csharp_calls.rs`, `csharp_types.rs`, `csharp_surfaces.rs`; probes
+  `pr3391_a_property_hiding_a_base_method_is_no_method_group` and
+  `pr3391_the_nearest_declaring_type_decides_a_method_group`, sync cases
+  `csharp_hiding_property_leaves_past_the_tail_ceiling`,
+  `csharp_hiding_property_appears_past_the_tail_ceiling`,
+  `csharp_derived_method_hides_a_base_property_past_the_tail_ceiling`,
+  `csharp_derived_method_leaves_a_base_property_past_the_tail_ceiling`,
+  `csharp_hiding_event_leaves_past_the_tail_ceiling` and
+  `csharp_hiding_event_appears`).
 - **A test's NestJS bootstrap (W7-02b).** A `NestFactory.create` in a test
   file (an e2e spec) with no `src/` segment above it belongs to the directory
   above its test folder, else the one holding it, and within one app the

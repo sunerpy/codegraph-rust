@@ -1218,10 +1218,13 @@ reached from a type deriving from its owner, and a bare member from the types
 around it and their bases, through heads read by name; and a C# type
 that keeps its node while its owner turns from a type into a namespace of the
 same name, or back, has its name touched for the name lane; a C# method that
-came, went or changed the type it is declared to return sends the unchanged
-files holding C# references parked under its name as their tail (`this.Ping`,
-`_maybe.Send`, `worker.Run`, `Make().Send`) down the whole-file lane,
-however many there are; the
+came, went or changed the type it is declared to return, or a C# property,
+field, constant or event that came, went or moved to another type (one hides
+its bases' methods of its name from a method group), retries the C#
+references parked under that name as their tail in unchanged files
+(`this.Ping`, `_maybe.Send`, `worker.Run`, `Make().Send`) at their sites,
+each alone, however many there are, and a value member's name is touched for
+the name lane, since an event has no node; the
 `csharp_surface_version` marker is withdrawn and restored with the others; a
 C#, Java, Kotlin, Swift or Dart file whose member surface row moved (a class's head, type
 parameters or member-level lines changed, by a digest, or a class came or went)
