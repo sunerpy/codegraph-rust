@@ -211,6 +211,8 @@ pub struct Case {
     languages_after: Vec<(&'static str, &'static str)>,
     names_before: Vec<(&'static str, &'static str)>,
     names_after: Vec<(&'static str, &'static str)>,
+    unnamed_before: Vec<(&'static str, &'static str)>,
+    unnamed_after: Vec<(&'static str, &'static str)>,
     detected_before: Vec<(&'static str, bool)>,
     detected_after: Vec<(&'static str, bool)>,
     /// Files on disk the `before` index must not hold.
@@ -253,6 +255,8 @@ impl Case {
             languages_after: Vec::new(),
             names_before: Vec::new(),
             names_after: Vec::new(),
+            unnamed_before: Vec::new(),
+            unnamed_after: Vec::new(),
             detected_before: Vec::new(),
             detected_after: Vec::new(),
             unindexed_before: Vec::new(),
@@ -341,6 +345,7 @@ impl Case {
         self.absent_metadata_after.clear();
         self.languages_after.clear();
         self.names_after = self.names_before.clone();
+        self.unnamed_after = self.unnamed_before.clone();
         self.detected_after = self.detected_before.clone();
         self.reruns.clear();
         self.keeps = vec![step];
@@ -586,6 +591,20 @@ impl Case {
         self
     }
 
+    /// No node of `kind` named `name` may be in the `before` index: a change
+    /// that adds a node no edge of the case can show (a route).
+    pub fn unnamed_before(mut self, kind: &'static str, name: &'static str) -> Self {
+        self.unnamed_before.push((kind, name));
+        self
+    }
+
+    /// No node of `kind` named `name` may be in a fresh index of the final
+    /// tree: a change that removes a node no edge of the case can show.
+    pub fn unnamed_after(mut self, kind: &'static str, name: &'static str) -> Self {
+        self.unnamed_after.push((kind, name));
+        self
+    }
+
     /// Whether the `before` index detected `framework`: a change of the
     /// frameworks a project shows need not show in any edge.
     pub fn detected_before(mut self, framework: &'static str, detected: bool) -> Self {
@@ -827,6 +846,7 @@ fn run_case_observing(
     expect_no_edges(name, "before", cli.graph(), &case.absent_before);
     expect_edge_metadata(name, "before", cli.graph(), &case.metadata_before);
     expect_names(name, "before", cli.graph(), &case.names_before);
+    expect_no_names(name, "before", cli.graph(), &case.unnamed_before);
     expect_detected(name, "before", &cli.db(), &case.detected_before);
     let mut languages = indexed_languages(cli.graph());
     let before_files = cli.graph().files.len();
@@ -873,6 +893,7 @@ fn run_case_observing(
     expect_edge_metadata(name, "fresh", fresh.graph(), &case.metadata_after);
     expect_no_edge_metadata(name, "fresh", fresh.graph(), &case.absent_metadata_after);
     expect_names(name, "fresh", fresh.graph(), &case.names_after);
+    expect_no_names(name, "fresh", fresh.graph(), &case.unnamed_after);
     expect_detected(name, "fresh", &fresh.db(), &case.detected_after);
     for &(path, language) in &case.languages_after {
         let recorded = fresh
@@ -1451,6 +1472,18 @@ fn expect_names(name: &str, label: &str, graph: &Graph, names: &[(&str, &str)]) 
             !graph.nodes_named(kind, node_name).is_empty(),
             "[{name}] the {label} index has no {kind} named `{node_name}`, which this case \
              exists to exercise\n{}",
+            graph.report()
+        );
+    }
+}
+
+#[track_caller]
+fn expect_no_names(name: &str, label: &str, graph: &Graph, names: &[(&str, &str)]) {
+    for &(kind, node_name) in names {
+        assert!(
+            graph.nodes_named(kind, node_name).is_empty(),
+            "[{name}] the {label} index has a {kind} named `{node_name}`, which this case \
+             exists to rule out\n{}",
             graph.report()
         );
     }
@@ -2640,6 +2673,8 @@ matrix! {
     csharp_aspnet_base_controller_comes_back,
     csharp_aspnet_controller_changes_base,
     csharp_aspnet_controller_changes_base_back,
+    csharp_aspnet_controller_becomes_abstract,
+    csharp_aspnet_controller_is_no_longer_abstract,
     csharp_aspnet_service_moves_out_of_services,
     csharp_aspnet_service_moves_into_services,
     razor_aspnet_page_model_beside_the_page_appears,

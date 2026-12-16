@@ -17707,6 +17707,56 @@ pub fn csharp_aspnet_controller_changes_base_back() -> Case {
         .named_after("route", "GET /Audio/{itemId}/stream")
 }
 
+/// A controller whose template reads `[controller]`, with one action under
+/// it and one whose template stands alone (upstream #3389).
+const ASPNET_CRUD_FILE: &str = "src/Web/Controllers/CrudController.cs";
+const ASPNET_CRUD: &str = "[Route(\"api/[controller]\")]\npublic class CrudController : ControllerBase\n{\n    [HttpGet]\n    public IActionResult List() => Ok();\n\n    [HttpGet(\"~/crud/ping\")]\n    public IActionResult Ping() => Ok();\n}\n";
+const ASPNET_CRUD_ABSTRACT: &str = "[Route(\"api/[controller]\")]\npublic abstract class CrudController : ControllerBase\n{\n    [HttpGet]\n    public IActionResult List() => Ok();\n\n    [HttpGet(\"~/crud/ping\")]\n    public IActionResult Ping() => Ok();\n}\n";
+const ASPNET_CRUD_LIST_ROUTE: &str = "route src/Web/Controllers/CrudController.cs::route:/api/Crud";
+const ASPNET_CRUD_PING_ROUTE: &str =
+    "route src/Web/Controllers/CrudController.cs::route:/crud/ping";
+
+/// #3389: the controller becomes abstract, which ASP.NET Core makes no
+/// controller of: the route reading `[controller]` goes, the one standing
+/// alone stays.
+pub fn csharp_aspnet_controller_becomes_abstract() -> Case {
+    Case::new(Change::BodyEdit, &[Language::CSharp])
+        .file(ASPNET_CRUD_FILE, ASPNET_CRUD)
+        .write(ASPNET_CRUD_FILE, ASPNET_CRUD_ABSTRACT)
+        .named_before("route", "GET /api/Crud")
+        .edge_before(
+            ASPNET_CRUD_LIST_ROUTE,
+            "references",
+            "method CrudController::List",
+        )
+        .unnamed_after("route", "GET /api/Crud")
+        .edge_throughout(
+            ASPNET_CRUD_PING_ROUTE,
+            "references",
+            "method CrudController::Ping",
+        )
+}
+
+/// #3389: the controller is no longer abstract: the route reading
+/// `[controller]` comes back.
+pub fn csharp_aspnet_controller_is_no_longer_abstract() -> Case {
+    Case::new(Change::BodyEdit, &[Language::CSharp])
+        .file(ASPNET_CRUD_FILE, ASPNET_CRUD_ABSTRACT)
+        .write(ASPNET_CRUD_FILE, ASPNET_CRUD)
+        .unnamed_before("route", "GET /api/Crud")
+        .named_after("route", "GET /api/Crud")
+        .edge_after(
+            ASPNET_CRUD_LIST_ROUTE,
+            "references",
+            "method CrudController::List",
+        )
+        .edge_throughout(
+            ASPNET_CRUD_PING_ROUTE,
+            "references",
+            "method CrudController::Ping",
+        )
+}
+
 /// Two classes named `OrderService`, one in a `/Services/` folder Pattern 2
 /// prefers; a parameter of that type, in a controller that shows ASP.NET.
 const ASPNET_SERVICE: &str = "public class OrderService\n{\n}\n";

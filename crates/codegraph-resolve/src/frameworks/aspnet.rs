@@ -2782,6 +2782,89 @@ public class ClerkController : PersonController
         );
     }
 
+    /// An abstract class and an open generic one are no controllers (ASP.NET
+    /// Core's `ControllerFeatureProvider.IsController`): each controller
+    /// deriving from one serves its actions under its own name, which is not
+    /// read here, so a route whose template reads `[controller]` is none, and
+    /// one that reads none stays. An abstract method is no action
+    /// (`DefaultApplicationModelProvider.IsAction`).
+    #[test]
+    fn an_abstract_or_generic_class_names_no_route_reading_its_name() {
+        let src = r#"[ApiController]
+[Route("api/[controller]")]
+public abstract class CrudController<T> : ControllerBase
+{
+    [HttpGet]
+    public IActionResult List() => Ok();
+
+    [HttpGet("{id}")]
+    public abstract IActionResult Get(int id);
+
+    [HttpGet("~/crud/ping")]
+    public IActionResult Ping() => Ok();
+}
+
+public class ItemsController : CrudController<Item>
+{
+    public override IActionResult Get(int id) => Ok();
+
+    [HttpGet("x")]
+    public IActionResult X() => Ok();
+}
+
+[Route("api/[controller]")]
+public abstract class AdminController : ControllerBase
+{
+    [HttpGet("a")]
+    public IActionResult A() => Ok();
+}
+
+[Route("api/[controller]")]
+public class GenericController<T> : ControllerBase
+{
+    [HttpGet("g")]
+    public IActionResult G() => Ok();
+}
+
+public abstract class MiddleController : ItemsController
+{
+    [HttpGet("m")]
+    public IActionResult M() => Ok();
+}
+
+public class PlainController<T> : ItemsController
+{
+    [HttpGet("p")]
+    public IActionResult P() => Ok();
+}
+
+[Route("api/fixed")]
+public abstract class FixedController : ControllerBase
+{
+    [HttpGet("all")]
+    public IActionResult All() => Ok();
+
+    [HttpGet("{id}")]
+    public abstract IActionResult One(int id);
+}
+
+public class ClerkController : ItemsController
+{
+    [HttpGet("c")]
+    public IActionResult C() => Ok();
+}
+"#;
+        assert_eq!(
+            routes("Controllers/CrudControllers.cs", src),
+            [
+                "11 GET /crud/ping -> Ping",
+                "19 GET /api/Items/x -> X",
+                "52 GET /api/fixed/all -> All",
+                "61 GET /api/Clerk/c -> C",
+            ]
+        );
+    }
+
     // -- Inherited templates, read across files in post_extract ------------
 
     const BASE_FILE: &str = "Api/BaseApiController.cs";
@@ -2951,6 +3034,29 @@ public class FilesController : VersionedController
             names(&aspnet("Api/Controllers/FilesController.cs", src)),
             ["GET /files"]
         );
+    }
+
+    /// An abstract or generic class whose template comes from a base in
+    /// another file names no route the base's template, read later, may
+    /// join: it is no controller, so only an action template standing alone
+    /// names one, and post-extraction renames nothing.
+    #[test]
+    fn an_abstract_or_generic_class_names_only_routes_standing_alone_under_a_base_elsewhere() {
+        const CRUD: &str = "Api/Controllers/CrudController.cs";
+        const CRUD_SRC: &str = "public abstract class CrudController : VersionedController\n{\n    [HttpGet]\n    public IActionResult List() => Ok();\n\n    [HttpGet(\"~/crud/all\")]\n    public IActionResult All() => Ok();\n}\n\npublic class PagedController<T> : VersionedController\n{\n    [HttpGet(\"page\")]\n    public IActionResult Page() => Ok();\n}\n";
+        assert_eq!(names(&aspnet(CRUD, CRUD_SRC)), ["GET /crud/all"]);
+        let ctx = with_routes(RouteCtx::default(), CRUD, CRUD_SRC)
+            .file(BASE_FILE, BASE_SRC)
+            .routes(
+                BASE_FILE,
+                vec![
+                    csharp(NodeKind::Class, "BaseApiController", BASE_FILE, 7),
+                    csharp(NodeKind::Class, "VersionedController", BASE_FILE, 11),
+                ],
+            );
+        for ctx in [reversed(&ctx), ctx] {
+            assert!(renamed_to(&ctx).is_empty(), "{:?}", renamed(&ctx));
+        }
     }
 
     /// KEEP-RUST: colby takes the first class of the name that gives a
