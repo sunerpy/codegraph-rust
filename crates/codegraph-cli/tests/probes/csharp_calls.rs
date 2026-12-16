@@ -468,3 +468,30 @@ fn pr3391_the_nearest_declaring_type_decides_a_method_group() {
     );
     checks.finish();
 }
+
+/// G28: in an interface's default method, `this.` is the interface, so
+/// `this.Thing()` calls the interface's own `Thing`, as the bare `Thing()`
+/// does.
+#[test]
+fn g28_this_in_an_interface_default_method_calls_its_own_method() {
+    let project = Project::new()
+        .file("App.csproj", CSPROJ)
+        .file(
+            "src/IThing.cs",
+            "namespace App;\n\npublic interface IThing\n{\n    void Thing();\n\n    void Twice() { this.Thing(); }\n\n    void Once() { Thing(); }\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    let mut checks = Checks::new(graph);
+    checks.eq(
+        "this.Thing() in Twice",
+        targets(graph, "App::IThing::Twice", "calls"),
+        vec!["App::IThing::Thing".to_string()],
+    );
+    checks.eq(
+        "Thing() in Once",
+        targets(graph, "App::IThing::Once", "calls"),
+        vec!["App::IThing::Thing".to_string()],
+    );
+    checks.finish();
+}
