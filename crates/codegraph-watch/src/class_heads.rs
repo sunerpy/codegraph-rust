@@ -8,12 +8,16 @@
 //! so every full index, migration and sync writes a row per file declaring a
 //! type such a walk reads, with an entry per declaration: its language, its
 //! name and the supertypes its own head writes
-//! ([`codegraph_resolve::class_heads::declaration_heads`]). A sync compares
-//! each changed file's row with its new text; the type names whose entries
-//! came, went or changed are the seeds. So is a TS/JS type whose head reads
-//! the same but whose `extends` or `implements` references, resolved again
-//! over the store the sync has written, lead to other nodes than its edges
-//! did (an import naming another module, or one removed), in a changed file
+//! ([`codegraph_resolve::class_heads::declaration_heads`]; a Python class's
+//! base list is read whole, to its closing parenthesis and past a PEP 695
+//! type parameter list, its type arguments left out, so an edit of a second
+//! line moves the entry and an edit of a type argument alone does not). A
+//! sync compares each changed file's row with its new text; the type names
+//! whose entries came, went or changed are the seeds. So is a TS/JS type
+//! whose head reads the same but whose `extends` or `implements`
+//! references, resolved again over the store the sync has written, lead to
+//! other nodes than its edges did (an import naming another module, or one
+//! removed), in a changed file
 //! or in an unchanged one the sync re-resolves whole (an importer of a
 //! barrel whose re-exports moved, of a file that now answers its import),
 //! compared once every lane has sent its files whole
@@ -75,8 +79,10 @@ use codegraph_store::queries::{FileReferenceSite, PythonImportAliases, Reference
 
 /// Metadata key present when no sync left a class-name call unrefreshed.
 pub const VERSION_KEY: &str = "class_heads_version";
-/// Value of [`VERSION_KEY`].
-pub const VERSION: &str = "2";
+/// Value of [`VERSION_KEY`]: 3 since a Python entry records its base list
+/// read whole, without type arguments, a factory base by its class and
+/// argument.
+pub const VERSION: &str = "3";
 
 /// How many levels up a walk from a class name goes (`inheritedClassMethod`).
 const WALK_LEVELS: usize = 5;
