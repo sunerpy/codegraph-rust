@@ -829,7 +829,8 @@ to match.
   bases through the class file's imports and an attribute or property of the
   member at each class it walks. The port reads each base as the file of the
   class naming it binds the name (an import of it, else the one class of the
-  name the file declares) and an attribute of the member at each class it
+  name the file declares; a dotted base whose root an import binds, as that
+  import reaches it, nothing when it leaves the project) and an attribute of the member at each class it
   walks, as colby does; it also takes the one project class of a name nothing
   in that file binds, leaves the call untyped where several modules declare
   such a name or two bases give different methods (colby follows its walk's
@@ -837,8 +838,8 @@ to match.
   instance types nothing, colby goes on to name matching and the port to its
   receiver words (above). The port reads each instance across its module once,
   so a module holding more than 64 module-level variables built by a
-  constructor-like call types no call through any of them; colby has no such
-  bound. The commit's method-value half (a nested `def` or
+  constructor-like call or bound first in a `__main__` block types no call
+  through any of them; colby has no such bound. The commit's method-value half (a nested `def` or
   `class` of the name shadowing the global, a class without the member leaving
   the value unknown) is not taken: a method value through a module global keeps
   its earlier reading (`member_value.rs`).

@@ -1757,8 +1757,11 @@ bind the names those heads write, and each one's body, the method, an
 attribute or a property of the name, which may change with no head changing: a
 sync re-resolves, at their sites and however many there are, the calls through
 the instances of a seed or a type below it, of every Python class a changed
-file declares before or after the change, and of the classes below one at most
-five levels down the rows' heads, each in the instance's own module. The
+file declares before or after the change, of each name a Python import
+statement that came or went binds or re-exports, and of the classes below one
+of these at most five levels down the rows' heads, each level read through the
+names stored imports bind its classes to (`class Child(B)` after `from base
+import Base as B`), each in the instance's own module. The
 instances are found by the stored values of the modules' variables (`=
 SceneService(…)`, or `= Svc(…)` where a stored import binds the class, or a
 name it is imported as, as `Svc`), never by reading a file, and the calls among
