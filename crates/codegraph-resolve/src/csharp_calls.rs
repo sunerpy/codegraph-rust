@@ -10,8 +10,8 @@
 //! declared `override` is no declaration there (§12.5), so a type that
 //! only overrides the method is passed. An interface the type lists is no
 //! `base`, though in an interface's own default method `this.` is that
-//! interface, and an outer type's methods and a `using static` type's
-//! belong to no such object. The name is then matched as the bare name is
+//! interface, which reaches its base interfaces' members, and an outer
+//! type's methods and a `using static` type's belong to no such object. The name is then matched as the bare name is
 //! ([`match_by_exact_name_as`]) among that type's methods (its overloads),
 //! or not at all: a receiver word or a name guess never answers it.
 //!
@@ -102,8 +102,9 @@ fn is_interface_only(name: &str, context: &dyn ResolutionContext) -> bool {
 /// most 40 types. A method declared `override` declares nothing there (C#
 /// member lookup, §12.5): `base.M()` past a type that only overrides `M`
 /// calls the declaration it overrides. Interfaces declare no method a
-/// `this.` or `base.` call runs, so they are passed through, except the
-/// interface whose own default method holds a `this.` call.
+/// class's `this.` or `base.` call runs, so they are passed through; from
+/// an interface's own default method, `this.` reaches the interface and
+/// its base interfaces.
 fn nearest_declaring_owners(
     reference: &RefView,
     member: &str,
@@ -126,9 +127,9 @@ fn nearest_declaring_owners(
         MemberScope::This => vec![innermost.name.clone()],
         MemberScope::Base => csharp_supertypes_of(&innermost.name, context).to_vec(),
     };
-    // `this.` in an interface's default method is the interface itself.
-    let own_interface = (scope == MemberScope::This && innermost.kind == NodeKind::Interface)
-        .then(|| innermost.name.clone());
+    // `this.` in an interface's default method is the interface itself,
+    // whose members and its base interfaces' it reaches.
+    let from_interface = scope == MemberScope::This && innermost.kind == NodeKind::Interface;
     let mut seen: HashSet<String> = HashSet::new();
     while !level.is_empty() && seen.len() < 40 {
         let mut hits: BTreeSet<String> = BTreeSet::new();
@@ -140,8 +141,7 @@ fn nearest_declaring_owners(
             if !seen.insert(name.clone()) {
                 continue;
             }
-            let own = seen.len() == 1 && own_interface.as_ref() == Some(&name);
-            if declaring.contains(&name) && (own || !is_interface_only(&name, context)) {
+            if declaring.contains(&name) && (from_interface || !is_interface_only(&name, context)) {
                 hits.insert(name.clone());
             }
             next.extend(csharp_supertypes_of(&name, context).iter().cloned());
