@@ -1269,6 +1269,24 @@ to match.
   base is read; colby's extraction keeps the area, so only an action
   template that itself writes `[area]` under a base colby never finds reads
   differently (`frameworks/aspnet.rs`, `frameworks/aspnet_routes.rs`).
+- **An ASP.NET base `[Route]` that is no literal names no route in its own
+  file but leaves a controller in another file its own name (#3389, as
+  colby).** A controller with no `[Route]` of its own whose nearest base
+  declares templates, none of them a string literal (`[Route(Routes.Api)]`),
+  gives no route when that base is in the controller's file, as a template
+  that is no literal gives none. When the base is in another file, the
+  controller's routes keep the names their own file gives them (`POST /`,
+  `GET /{id}`): extracting the controller's file cannot read the base, and
+  post-extraction renames a route but cannot remove one
+  (`ReferenceResolver::run_post_extract` upserts the nodes `post_extract`
+  returns). colby reads both cases the same way, and the reading before
+  #3389 read no base's template. A sync ends where a fresh index does both
+  ways: the base's template coming to name no literal, and naming one again
+  (sync cases `csharp_aspnet_base_route_template_is_no_literal` and
+  `csharp_aspnet_base_route_template_is_a_literal_again`). Leaving no route
+  across files too needs a way for post-extraction to remove a route, or a
+  pass that owns inherited routes (`frameworks/aspnet.rs`,
+  `frameworks/aspnet_routes.rs`).
 - **An ASP.NET named template is read only as a string literal (#3389).**
   `[HttpGet(template: Routes.List)]` and
   `[AcceptVerbs("GET", Route = Routes.List)]` give no route, as
