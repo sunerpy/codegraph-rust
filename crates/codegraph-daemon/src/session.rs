@@ -32,11 +32,31 @@ pub const MAX_HELLO_LINE_BYTES: usize = 4096;
 
 /// The OPTIONAL hello a client (the proxy) MAY send back AFTER reading the
 /// daemon hello and BEFORE any JSON-RPC: it announces the host process pid so
-/// the daemon can reap the session if that pid dies (colby `DaemonClientHello`).
+/// the daemon can reap the session if that pid dies (colby `DaemonClientHello`),
+/// and, optionally, the folder the session started in.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DaemonClientHello {
     pub host_pid: u32,
+    /// The folder the proxied session started in, which its default project
+    /// was resolved from, so answers to calls without `projectPath` can say
+    /// when the index belongs to another git worktree. Only an absolute path
+    /// given as a string is one; anything else is no start path, and the line
+    /// is still a hello. An older proxy does not send it.
+    #[serde(default, deserialize_with = "start_path_or_none")]
+    pub start_path: Option<PathBuf>,
+}
+
+fn start_path_or_none<'de, D>(deserializer: D) -> Result<Option<PathBuf>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute()))
 }
 
 /// Try to parse one already-read line as a [`DaemonClientHello`], returning the
@@ -44,13 +64,16 @@ pub struct DaemonClientHello {
 /// is NOT a hello (`None`) — the caller must then treat the line as the first
 /// JSON-RPC frame and never drop it.
 pub fn parse_client_hello_line(line: &str) -> Option<u32> {
+    parse_client_hello(line).map(|hello| hello.host_pid)
+}
+
+/// [`parse_client_hello_line`], with the whole hello.
+pub fn parse_client_hello(line: &str) -> Option<DaemonClientHello> {
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_HELLO_LINE_BYTES {
         return None;
     }
-    serde_json::from_str::<DaemonClientHello>(trimmed)
-        .ok()
-        .map(|hello| hello.host_pid)
+    serde_json::from_str::<DaemonClientHello>(trimmed).ok()
 }
 
 /// A session's force-close handle. Dropping the [`SessionGuard`] removes the
@@ -452,10 +475,12 @@ pub(crate) async fn serve_session_async(
     if !run_mcp {
         return Ok(());
     }
-    let pid = parse_client_hello_line(&line);
+    let hello = parse_client_hello(&line);
+    let pid = hello.as_ref().map(|hello| hello.host_pid);
     if let Some(pid) = pid {
         registry.set_pid(session_id, pid);
     }
+    let start_path = hello.and_then(|hello| hello.start_path);
 
     // Re-chain: when the first line was a hello it is fully consumed (empty
     // put-back); otherwise the first frame's bytes are prepended intact so no
@@ -471,6 +496,7 @@ pub(crate) async fn serve_session_async(
             transport,
             project_root,
             project_services,
+            start_path,
         ) => {
             served?;
         }
@@ -839,6 +865,27 @@ mod tests {
                 "startPath {odd}"
             );
         }
+    }
+
+    /// The start path a hello carries: only an absolute path given as a
+    /// string; the host pid is read either way.
+    #[test]
+    fn a_hello_carries_the_absolute_folder_the_session_started_in() {
+        let start = std::env::temp_dir().join("cg-hello-start");
+        let line = serde_json::json!({ "hostPid": 7, "startPath": start }).to_string();
+        let hello = parse_client_hello(&line).unwrap();
+        assert_eq!(hello.host_pid, 7);
+        assert_eq!(hello.start_path, Some(start));
+        for odd in ["\"relative/wt\"", "\"\"", "5", "null", "[\"/w\"]"] {
+            let hello =
+                parse_client_hello(&format!("{{\"hostPid\":9,\"startPath\":{odd}}}")).unwrap();
+            assert_eq!(hello.host_pid, 9, "startPath {odd}");
+            assert_eq!(hello.start_path, None, "startPath {odd}");
+        }
+        assert_eq!(
+            parse_client_hello("{\"hostPid\":3}").unwrap().start_path,
+            None
+        );
     }
 
     /// A daemon built before the proxy said where the session started (the

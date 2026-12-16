@@ -76,17 +76,21 @@ where
 /// no connection holds, then opens the project again (see
 /// `CodeGraphHandler::folding_own_index`); a read of any other project is
 /// served as by [`serve_session_rmcp_async_with_project_services`].
+/// `start_path` is the folder the proxied session started in, from its client
+/// hello (`CodeGraphHandler::started_in`).
 pub async fn serve_daemon_session_rmcp_async<T>(
     transport: T,
     project_root: PathBuf,
     project_services: Option<ProjectServiceBroker>,
+    start_path: Option<PathBuf>,
 ) -> anyhow::Result<()>
 where
     T: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
     serve_handler_async(
         CodeGraphHandler::new_with_project_services(Some(project_root.clone()), project_services)
-            .folding_own_index(project_root),
+            .folding_own_index(project_root)
+            .started_in(start_path),
         transport,
     )
     .await

@@ -422,14 +422,20 @@ fn a_proxied_session_in_a_borrowed_worktree_says_so() {
     assert!(text(&status).contains(WARNING), "{status}");
     proxied.finish();
 
-    let direct = Session::direct(scratch, &layout.wt, "direct")
-        .call("codegraph_search", json!({ "query": "mainOnly" }));
+    cold.finish();
+    // A direct session takes the writer slot the daemon holds: it runs once
+    // the daemon is gone.
+    if let Some(pid) = daemon.0.get() {
+        wait_for_exit(pid);
+    }
+    let mut direct = Session::direct(scratch, &layout.wt, "direct");
+    let direct_search = direct.call("codegraph_search", json!({ "query": "mainOnly" }));
+    direct.finish();
     assert_eq!(
         text(&search),
-        text(&direct),
+        text(&direct_search),
         "the proxied answer is the direct one"
     );
-    cold.finish();
 }
 
 /// The daemon a test started, waited for on drop: it exits once its last
