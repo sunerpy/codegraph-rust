@@ -4462,6 +4462,97 @@ pub fn python_module_global_class_reexport_switches() -> Case {
         .no_edge_after("function remove", "calls", "method Service::delete @pkg/scene.py")
 }
 
+/// The classes the three instances below are built from, each with the
+/// dotted base under the root `import a.b` binds, outside the project.
+const PYTHON_OUTSIDE_ROOT_BASES: [(&str, &str); 3] = [
+    (
+        "applog.py",
+        "import logging.handlers\n\n\nclass AppHandler(logging.Handler):\n    pass\n",
+    ),
+    (
+        "appmodel.py",
+        "import os.path\n\n\nclass C5(os.Model):\n    pass\n",
+    ),
+    (
+        "appdeep.py",
+        "import a.b.c\n\n\nclass D(a.b.Handler):\n    pass\n",
+    ),
+];
+
+/// The same classes extending the project's `Handler` and `Model`.
+const PYTHON_PROJECT_BASES: [(&str, &str); 3] = [
+    (
+        "applog.py",
+        "from events.handler import Handler\n\n\nclass AppHandler(Handler):\n    pass\n",
+    ),
+    (
+        "appmodel.py",
+        "from base import Model\n\n\nclass C5(Model):\n    pass\n",
+    ),
+    (
+        "appdeep.py",
+        "import events.handler\n\n\nclass D(events.handler.Handler):\n    pass\n",
+    ),
+];
+
+/// The project's namesakes of the outside bases and the module whose calls
+/// go through instances of the three classes.
+fn python_dotted_root_files(case: Case) -> Case {
+    case.file("events/__init__.py", "")
+        .file(
+            "events/handler.py",
+            "class Handler:\n    def handle(self, record):\n        return record\n",
+        )
+        .file(
+            "base.py",
+            "class Model:\n    def save(self):\n        return 1\n",
+        )
+        .file(
+            "svc.py",
+            "from applog import AppHandler\nfrom appmodel import C5\nfrom appdeep import D\n\n_h = AppHandler()\n_m = C5()\n_d = D()\n\n\ndef emit(record):\n    _h.handle(record)\n\n\ndef store():\n    _m.save()\n\n\ndef go(record):\n    _d.handle(record)\n",
+        )
+}
+
+/// Upstream #2608: the instances' classes come to name their bases under
+/// the root `import a.b` binds (`import logging.handlers`, `class
+/// AppHandler(logging.Handler)`; `import os.path`, `os.Model`; `import
+/// a.b.c`, `a.b.Handler`), outside the project, and the calls through the
+/// instances in the unchanged module lose the project namesakes' methods,
+/// as a fresh index does.
+pub fn python_module_global_dotted_base_comes_under_an_outside_root() -> Case {
+    let mut case = python_dotted_root_files(Case::new(Change::EditHeritage, &[Language::Python]));
+    for (path, source) in PYTHON_PROJECT_BASES {
+        case = case.file(path, source);
+    }
+    for (path, source) in PYTHON_OUTSIDE_ROOT_BASES {
+        case = case.write(path, source);
+    }
+    case.edge_before("function emit", "calls", "method Handler::handle")
+        .edge_before("function store", "calls", "method Model::save")
+        .edge_before("function go", "calls", "method Handler::handle")
+        .no_edge_after("function emit", "calls", "method Handler::handle")
+        .no_edge_after("function store", "calls", "method Model::save")
+        .no_edge_after("function go", "calls", "method Handler::handle")
+}
+
+/// The same edit the other way: the classes come to extend the project's
+/// classes, and the calls through the instances reach their methods.
+pub fn python_module_global_dotted_base_leaves_an_outside_root() -> Case {
+    let mut case = python_dotted_root_files(Case::new(Change::EditHeritage, &[Language::Python]));
+    for (path, source) in PYTHON_OUTSIDE_ROOT_BASES {
+        case = case.file(path, source);
+    }
+    for (path, source) in PYTHON_PROJECT_BASES {
+        case = case.write(path, source);
+    }
+    case.no_edge_before("function emit", "calls", "method Handler::handle")
+        .no_edge_before("function store", "calls", "method Model::save")
+        .no_edge_before("function go", "calls", "method Handler::handle")
+        .edge_after("function emit", "calls", "method Handler::handle")
+        .edge_after("function store", "calls", "method Model::save")
+        .edge_after("function go", "calls", "method Handler::handle")
+}
+
 /// Upstream #2263: a CommonJS `require('./application')` imports that file once
 /// it appears, though the binding is only ever used as a value.
 pub fn javascript_require_imports_an_added_module() -> Case {

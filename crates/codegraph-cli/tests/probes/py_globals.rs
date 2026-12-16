@@ -610,6 +610,70 @@ fn pr2608_python_global_call_reads_a_dotted_base_through_its_import() {
     );
 }
 
+/// `import a.b` binds `a`, so a dotted base under that root
+/// (`logging.Handler` after `import logging.handlers`, `os.Model` after
+/// `import os.path`, `a.b.Handler` after `import a.b.c`) is read through
+/// the import like any other: it reaches no project class, and the call
+/// through an instance takes nothing from the project's one class of the
+/// last name. A dotted base the import's module prefixes
+/// (`events.handler.Handler` after `import events.handler`) is still that
+/// module's class.
+#[test]
+fn pr2608_python_global_call_reads_a_dotted_base_under_the_root_a_dotted_import_binds() {
+    let instance = |head: &str, class: &str, base: &str, function: &str, call: &str| {
+        format!(
+            "{head}\n\n\nclass {class}({base}):\n    pass\n\n\n_i = {class}()\n\n\ndef {function}(record):\n    _i.{call}\n"
+        )
+    };
+    let handle = "handle(record)";
+    let log = instance(
+        "import logging.handlers",
+        "AppHandler",
+        "logging.Handler",
+        "emit",
+        handle,
+    );
+    let model = instance("import os.path", "C5", "os.Model", "store", "save()");
+    let deep = instance("import a.b.c", "D", "a.b.Handler", "go", handle);
+    let own = instance(
+        "import events.handler",
+        "Own",
+        "events.handler.Handler",
+        "relay",
+        handle,
+    );
+    let project = Project::new()
+        .file("events/__init__.py", "")
+        .file(
+            "events/handler.py",
+            "class Handler:\n    def handle(self, record):\n        return record\n",
+        )
+        .file(
+            "base.py",
+            "class Model:\n    def save(self):\n        return 1\n",
+        )
+        .file("app/log.py", &log)
+        .file("app/model.py", &model)
+        .file("app/deep.py", &deep)
+        .file("app/own.py", &own)
+        .index();
+    let graph = project.graph();
+    let calls_of = |function: &str| outgoing(graph, &id_of(graph, "function", function));
+    assert!(
+        calls_of("relay").contains(&"Handler::handle@events/handler.py".to_string()),
+        "{:?}",
+        calls_of("relay")
+    );
+    for function in ["emit", "store", "go"] {
+        let out = calls_of(function);
+        assert!(
+            !out.contains(&"Handler::handle@events/handler.py".to_string())
+                && !out.contains(&"Model::save@base.py".to_string()),
+            "{function}: {out:?}"
+        );
+    }
+}
+
 // ----- negatives -----------------------------------------------------------
 
 /// The research probe `b62-py-module-instance`, and the global's class
