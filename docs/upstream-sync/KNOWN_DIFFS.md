@@ -831,7 +831,12 @@ to match.
   class naming it binds the name (an import of it, else the one class of the
   name the file declares; a dotted base whose root an import binds, as that
   import reaches it, nothing when it leaves the project; `import a.b` binds
-  `a`) and an attribute of the member at each class it
+  `a` but reaches only the names under `a.b`, so `pkg.Base` after `import
+  pkg.mod` gives nothing; an import the file's import table does not record,
+  such as a later module of `import os, logging.handlers`, an `import` under
+  `try:` or after `;`, or a name after a backslash continuation, binds its
+  names all the same and, as which module it reaches is not read, gives
+  nothing) and an attribute of the member at each class it
   walks, as colby does; it also takes the one project class of a name nothing
   in that file binds, leaves the call untyped where several modules declare
   such a name or two bases give different methods (colby follows its walk's

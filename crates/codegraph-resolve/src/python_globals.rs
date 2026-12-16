@@ -2402,7 +2402,11 @@ impl CallSupertypes {
 /// binds (`models.Model` after `from django.db import models`, `base.Base`
 /// after `import base`, `logging.Handler` after `import logging.handlers`,
 /// which binds `logging`) is the class that import reaches, else a
-/// supertype from outside: never a namesake found by its last name.
+/// supertype from outside: never a namesake found by its last name. An
+/// import the stored mappings do not read binds the name all the same
+/// ([`import_bindings`]: `import os, logging.handlers`, an import under
+/// `try:`): which module it reaches is not read, so the name reaches
+/// nothing, a dotted one whole or a plain one by the namesake reading.
 fn scoped_supertypes(
     class: &Node,
     reference: &RefView,
@@ -2411,22 +2415,25 @@ fn scoped_supertypes(
     let mut at_class = reference.clone();
     at_class.file_path = class.file_path.clone();
     let imports = context.get_import_mappings(&class.file_path, Language::Python);
+    let facts = context.source_facts(&class.file_path);
+    let any_import_binds = |name: &str| {
+        facts
+            .as_deref()
+            .is_some_and(|facts| import_bindings(facts).contains(name))
+    };
     let mut out = Vec::new();
     for written in crate::class_heads::python_written_supertypes(class, context) {
         let name = written.rsplit([':', '.', '\\']).next().unwrap_or(&written);
         if let Some((root, _)) = written.split_once('.')
-            && imports.iter().any(|import| {
+            && (imports.iter().any(|import| {
                 import.local_name == root
                     || (import.is_namespace
                         && written
                             .strip_prefix(import.source.as_str())
                             .is_some_and(|rest| rest.starts_with('.')))
                     || (import.source.split('.').next() == Some(root)
-                        && is_plain_dotted_import(
-                            import,
-                            context.source_facts(&class.file_path).as_deref(),
-                        ))
-            })
+                        && is_plain_dotted_import(import, facts.as_deref()))
+            }) || any_import_binds(root))
         {
             if let Some(base) = python_ref_class(&written, &at_class, context) {
                 out.push(Arc::new(base));
@@ -2437,7 +2444,7 @@ fn scoped_supertypes(
             out.push(Arc::new(base));
             continue;
         }
-        if imports.iter().any(|import| import.local_name == name) {
+        if imports.iter().any(|import| import.local_name == name) || any_import_binds(name) {
             continue;
         }
         let namesakes: Vec<Arc<Node>> = context
@@ -2452,6 +2459,82 @@ fn scoped_supertypes(
         }
     }
     Some(out)
+}
+
+/// The names the import statements of a Python file bind, however they are
+/// written ([`read_import_bindings`]), read once per file.
+fn import_bindings(facts: &SourceFacts) -> Arc<HashSet<String>> {
+    facts.python_import_bindings(read_import_bindings)
+}
+
+/// The names `facts`' import statements bind: `import a.b` binds `a`,
+/// `import a.b as c` and `from m import x as c` bind `c`, `from m import x`
+/// binds `x`; at any indentation, in a function or not, each module of a
+/// comma list, each statement of a line split by `;`, after a one-line
+/// compound statement's colon (`try: import a`), across a backslash
+/// continuation or a parenthesized list. Comments and strings bind nothing,
+/// nor does `*`. One pass over the file's statements, parsing only those
+/// that spell `import`; none at all when the file never does.
+fn read_import_bindings(facts: &SourceFacts) -> HashSet<String> {
+    let mut names = HashSet::new();
+    let lines = Lines::of(facts);
+    if !lines.code.contains("import") {
+        return names;
+    }
+    let scan = file_scan(facts);
+    let mut index = 0;
+    while index < lines.len() {
+        let mut next = index + 1;
+        while next < lines.len() && !scan.statements.get(next).copied().unwrap_or(true) {
+            next += 1;
+        }
+        if (index..next).any(|line| lines.get(line).contains("import")) {
+            let text = (index..next)
+                .map(|line| blank_strings(lines.get(line)))
+                .collect::<Vec<_>>()
+                .join("\n");
+            for statement in text.split(';') {
+                bind_import_statement(statement, &mut names);
+            }
+        }
+        index = next;
+    }
+    names
+}
+
+/// Add the names one simple statement (`statement`, strings blanked) binds
+/// if it is an import: each item after its `import` keyword binds its alias,
+/// else its first segment (a from-import's names have one).
+fn bind_import_statement(statement: &str, names: &mut HashSet<String>) {
+    let statement = statement.replace('\\', " ");
+    let bytes = statement.as_bytes();
+    let Some(at) = statement
+        .match_indices("import")
+        .map(|(at, _)| at)
+        .find(|&at| {
+            at.checked_sub(1)
+                .is_none_or(|before| !is_word_byte(bytes[before]))
+                && bytes
+                    .get(at + "import".len())
+                    .is_none_or(|&after| !is_word_byte(after))
+        })
+    else {
+        return;
+    };
+    let items = statement[at + "import".len()..].replace(['(', ')'], " ");
+    for item in items.split(',') {
+        let mut words = item.split_whitespace();
+        let Some(written) = words.next() else {
+            continue;
+        };
+        let bound = match (words.next(), words.next()) {
+            (Some("as"), Some(alias)) => alias,
+            _ => written.split('.').next().unwrap_or(written),
+        };
+        if !bound.is_empty() && bound.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            names.insert(bound.to_string());
+        }
+    }
 }
 
 /// The names `class`'s body assigns as attributes on a statement of their
@@ -2928,6 +3011,26 @@ mod tests {
         assert_eq!(constructor_call("Store() if flag else Decoy()"), None);
         assert_eq!(constructor_call("make_store()"), None);
         assert_eq!(constructor_call("Store().fetch"), None);
+    }
+
+    #[test]
+    fn import_bindings_read_every_import_statement() {
+        let facts = crate::source_facts::SourceFacts::new(std::sync::Arc::from(
+            "import os, logging.handlers\nimport a.b as c; from m import x as y, z\ntry:\n    import t.u\nexcept ImportError: from . import v\nif True: import w\nfrom p import (\n    q,\n    r as s,  # import nothing\n)\nfrom k import l, \\\n    n\nfrom star import *\ndef f():\n    import inner\nX = 'import quoted'\n\"\"\"\nimport doc\n\"\"\"\n# import comment\nimportlib = __import__('e')\nfrom g import(h)\nfrom .import rel\n",
+        ));
+        let mut names: Vec<String> = super::read_import_bindings(&facts).into_iter().collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "c", "h", "inner", "l", "logging", "n", "os", "q", "rel", "s", "t", "v", "w", "y",
+                "z"
+            ]
+        );
+        let none = crate::source_facts::SourceFacts::new(std::sync::Arc::from(
+            "X = 1\nclass A(logging.Handler):\n    pass\n",
+        ));
+        assert!(super::read_import_bindings(&none).is_empty());
     }
 
     #[test]

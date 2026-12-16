@@ -185,6 +185,7 @@ pub struct SourceFacts {
     python_call_globals: OnceLock<Arc<crate::python_globals::CallGlobals>>,
     python_module_aliases: OnceLock<Arc<crate::python_globals::ModuleAliases>>,
     python_namespace_writes: OnceLock<Arc<crate::python_globals::NamespaceWrites>>,
+    python_import_bindings: OnceLock<Arc<HashSet<String>>>,
     python_plugged_modules: OnceLock<Vec<String>>,
     python_fixture_types: Mutex<HashMap<String, Option<String>>>,
     minified_script: OnceLock<bool>,
@@ -248,6 +249,7 @@ impl SourceFacts {
             python_call_globals: OnceLock::new(),
             python_module_aliases: OnceLock::new(),
             python_namespace_writes: OnceLock::new(),
+            python_import_bindings: OnceLock::new(),
             python_plugged_modules: OnceLock::new(),
             python_fixture_types: Mutex::new(HashMap::new()),
             minified_script: OnceLock::new(),
@@ -693,6 +695,18 @@ impl SourceFacts {
         Arc::clone(
             self.python_namespace_writes
                 .get_or_init(|| Arc::new(read())),
+        )
+    }
+
+    /// The names this Python file's import statements bind, however they are
+    /// written; `read` runs once.
+    pub(crate) fn python_import_bindings(
+        &self,
+        read: impl FnOnce(&Self) -> HashSet<String>,
+    ) -> Arc<HashSet<String>> {
+        Arc::clone(
+            self.python_import_bindings
+                .get_or_init(|| Arc::new(read(self))),
         )
     }
 
