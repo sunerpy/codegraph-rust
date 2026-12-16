@@ -17,9 +17,11 @@ use std::path::{Component, Path, PathBuf};
 /// code, often another branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorktreeIndexMismatch {
-    /// The linked worktree the call's folder is in, as its real path.
+    /// The linked worktree the call's folder is in, as its real path (on
+    /// Windows without the `\\?\` prefix).
     pub worktree_root: PathBuf,
-    /// The index root that answers, as its real path.
+    /// The index root that answers, as its real path (on Windows without the
+    /// `\\?\` prefix).
     pub index_root: PathBuf,
 }
 
@@ -81,8 +83,10 @@ pub fn borrowed_worktree<E>(
     };
     match holds(prefix) {
         Ok(false) => Some(WorktreeIndexMismatch {
-            worktree_root: root.clone(),
-            index_root: fs::canonicalize(index_root).unwrap_or_else(|_| index_root.to_path_buf()),
+            worktree_root: plain(root.clone()),
+            index_root: plain(
+                fs::canonicalize(index_root).unwrap_or_else(|_| index_root.to_path_buf()),
+            ),
         }),
         Ok(true) | Err(_) => None,
     }
@@ -141,13 +145,16 @@ pub fn git_boundary_below(start: &Path, index_root: &Path) -> GitBoundary {
     let (Ok(start), Ok(root)) = (fs::canonicalize(start), fs::canonicalize(index_root)) else {
         return GitBoundary::None;
     };
-    if start == root || !start.starts_with(&root) {
+    // Compared by key, so two spellings of one folder are one folder.
+    let root_key = path_key(&root);
+    let start_key = path_key(&start);
+    if start_key.len() <= root_key.len() || !start_key.starts_with(&root_key) {
         return GitBoundary::None;
     }
-    let root_key = path_key(&root);
+    let root_depth = root.components().count();
     let root_git_dir = git_dir_of_root(&root, &root_key);
     let mut dir = start;
-    while dir != root {
+    while dir.components().count() > root_depth {
         let found = match git_entry(&dir.join(".git")) {
             GitEntry::Missing => None,
             GitEntry::Gitfile(text) => {
@@ -159,7 +166,7 @@ pub fn git_boundary_below(start: &Path, index_root: &Path) -> GitBoundary {
             GitEntry::Other => Some(false),
         };
         if let Some(worktree) = found {
-            let prefix = relative_prefix(&dir, &root);
+            let prefix = relative_prefix(&dir, root_depth);
             return if worktree {
                 GitBoundary::LinkedWorktree { root: dir, prefix }
             } else {
@@ -256,10 +263,20 @@ fn gitdir_key(text: &str, base: &[String]) -> Option<Vec<String>> {
     Some(key)
 }
 
+/// Whether paths compare ignoring case: NTFS and APFS ignore it by default
+/// (as `codegraph_core::root_guard` compares them).
+const FOLD_CASE: bool = cfg!(any(windows, target_os = "macos"));
+
 /// A path as the classification compares it: its components, `.` dropped and
 /// `..` folded into the folder before it. A prefix is held behind a NUL and
 /// the root as `/`, neither of which a folder name can be, so `..` never
 /// climbs above them.
+///
+/// One folder is spelled several ways, and git writes the spelling it was
+/// given or found on disk while the real path the classification starts from
+/// is the one on disk (upstream #2517): on Windows a drive is one key however
+/// it is written (`C:`, `c:`, `\\?\C:`), `/` and `\` both separate, and on
+/// Windows and macOS case is folded.
 fn path_key(path: &Path) -> Vec<String> {
     let mut key = Vec::new();
     push_components(&mut key, path);
@@ -269,9 +286,7 @@ fn path_key(path: &Path) -> Vec<String> {
 fn push_components(key: &mut Vec<String>, path: &Path) {
     for component in path.components() {
         match component {
-            Component::Prefix(prefix) => {
-                key.push(format!("\0{}", prefix.as_os_str().to_string_lossy()));
-            }
+            Component::Prefix(prefix) => key.push(prefix_key(prefix)),
             Component::RootDir => key.push("/".to_string()),
             Component::CurDir => {}
             Component::ParentDir => {
@@ -282,16 +297,55 @@ fn push_components(key: &mut Vec<String>, path: &Path) {
                     key.pop();
                 }
             }
-            Component::Normal(name) => key.push(name.to_string_lossy().into_owned()),
+            Component::Normal(name) => key.push(folded(&name.to_string_lossy())),
         }
     }
 }
 
-/// `dir` relative to `root`, with `/`.
-fn relative_prefix(dir: &Path, root: &Path) -> String {
-    dir.strip_prefix(root)
-        .unwrap_or(dir)
-        .components()
+/// A drive as `\0c:` whether it is written plainly or as a verbatim path;
+/// any other prefix (a share, a device) as it is spelled, folded, so it never
+/// equals a drive.
+fn prefix_key(prefix: std::path::PrefixComponent<'_>) -> String {
+    use std::path::Prefix;
+    match prefix.kind() {
+        Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => {
+            format!("\0{}:", char::from(drive).to_ascii_lowercase())
+        }
+        _ => format!("\0{}", folded(&prefix.as_os_str().to_string_lossy())),
+    }
+}
+
+fn folded(name: &str) -> String {
+    if FOLD_CASE {
+        name.to_lowercase()
+    } else {
+        name.to_string()
+    }
+}
+
+/// `path` as a message shows it: on Windows a verbatim drive path
+/// (`\\?\C:\x`, what a real path is) as the drive path (`C:\x`).
+fn plain(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::path::Prefix;
+        let mut components = path.components();
+        if let Some(Component::Prefix(prefix)) = components.next()
+            && let Prefix::VerbatimDisk(drive) = prefix.kind()
+        {
+            let mut plain = PathBuf::from(format!("{}:\\", char::from(drive)));
+            plain.extend(components.filter(|part| matches!(part, Component::Normal(_))));
+            return plain;
+        }
+    }
+    path
+}
+
+/// `dir` below the index root, whose real path has `root_depth` components,
+/// with `/`: the folders as the real path spells them.
+fn relative_prefix(dir: &Path, root_depth: usize) -> String {
+    dir.components()
+        .skip(root_depth)
         .map(|component| component.as_os_str().to_string_lossy())
         .collect::<Vec<_>>()
         .join("/")
@@ -540,6 +594,66 @@ mod tests {
         assert_eq!(git_boundary_below(&start, &root), worktree(inner, "a/b"));
         let between = layout.dir("main/a/x");
         assert_eq!(git_boundary_below(&between, &root), nested(outer, "a"));
+    }
+
+    /// The `gitdir:` line in another spelling of the same folder: on Windows
+    /// a lowercase drive, forward slashes or a verbatim path; on macOS
+    /// another case. Where the file system minds case (Linux), another case
+    /// is another folder.
+    #[test]
+    fn a_gitdir_in_another_spelling_of_the_folder_names_the_same_worktree() {
+        let layout = Layout::new("spelling");
+        let root = layout.git_dir("main");
+        let on_disk = root.join(".git").join("worktrees").join("wt");
+        let text = on_disk.to_str().unwrap().to_string();
+        let mut spellings = Vec::new();
+        if cfg!(windows) {
+            let plain = text.strip_prefix(r"\\?\").unwrap_or(&text).to_string();
+            let lower_drive = format!("{}{}", plain[..1].to_ascii_lowercase(), &plain[1..]);
+            spellings.push(lower_drive.replace('\\', "/"));
+            spellings.push(plain.clone());
+            spellings.push(format!(r"\\?\{plain}"));
+        }
+        if cfg!(any(windows, target_os = "macos")) {
+            spellings.push(text.to_uppercase());
+        }
+        for spelling in &spellings {
+            let wt = layout.gitfile("main/wt", &format!("gitdir: {spelling}\n"));
+            assert_eq!(
+                git_boundary_below(&wt, &root),
+                worktree(wt.clone(), "wt"),
+                "{spelling}"
+            );
+        }
+        if cfg!(target_os = "linux") {
+            let wt = layout.gitfile("main/wt", &format!("gitdir: {}\n", text.to_uppercase()));
+            assert_eq!(git_boundary_below(&wt, &root), nested(wt.clone(), "wt"));
+        }
+    }
+
+    /// The mismatch a message shows names both folders as a caller spells
+    /// them: on Windows without the `\\?\` a real path carries.
+    #[test]
+    fn a_borrowed_worktree_is_named_by_its_plain_real_path() {
+        let layout = Layout::new("plain-names");
+        let root = layout.git_dir("main");
+        let wt = layout.gitfile(
+            "main/wt",
+            &format!("gitdir: {}\n", root.join(".git/worktrees/wt").display()),
+        );
+        let mismatch = borrowed_worktree(&git_boundary_below(&wt, &root), &root, |_| {
+            Ok::<bool, ()>(false)
+        })
+        .unwrap();
+        for path in [&mismatch.worktree_root, &mismatch.index_root] {
+            assert!(
+                !path.to_string_lossy().starts_with(r"\\?\"),
+                "{}",
+                path.display()
+            );
+        }
+        assert_eq!(mismatch.worktree_root, plain(wt));
+        assert_eq!(mismatch.index_root, plain(root));
     }
 
     /// A `.git` that is a link is never followed: the folder is a repository
