@@ -73,6 +73,25 @@ colby behaviors are intentionally NOT ported in v1:
   which would name fastapi-realworld's routes `POST /users/login` and the
   like; that is row 70 of the 2026-10-22 audit, a PORT row left to the next
   round (`frameworks/python.rs`).
+- **Python calls through a class name (#1935)** — colby's `e043efbc` binds
+  a Python call through a class name, `Logger.log()`, or through a receiver
+  named after a class, `logger.log()`, to that class itself: its own method,
+  else the nearest one a declared supertype has, a factory base's class
+  included; a class declared inside a function is named only there; and
+  production code never names a test suite's class. Here both strategies
+  take the first method of the class's file whose qualified name contains
+  the class's name, and a receiver named after a class walks no supertype
+  (`find_method_in_class`, `name_matcher.rs`): `Logger.log()` and
+  `logger.log()` take `FileLogger::log`, `Form.is_valid()` on
+  `Form(BaseForm)` takes `AdminForm::is_valid`, `manager.get_queryset()` on
+  `Manager(BaseManager.from_queryset(QuerySet))` takes
+  `CurrentSiteManager::get_queryset` and `manager.filter()` reaches nothing,
+  and `File.write(…)` reaches the `File` a test method declares in its body.
+  The factory base itself is read for the class-name walk, module instances
+  and method values ("Python base lists" under KEEP-RUST). This is the
+  Python half of row 71 of the 2026-10-22 audit, left to the next round;
+  `pr1935_python_owner_class_cases_pin_the_unported_class_name_strategy`
+  (`crates/codegraph-cli/tests/probes/py_bases.rs`) pins today's edges.
 - **`candidates` on framework references** — colby's Astro endpoint and
   Next.js route-handler references carry `candidates: [method]`, which no
   resolution step reads. A framework reference here carries none (`RefView`
