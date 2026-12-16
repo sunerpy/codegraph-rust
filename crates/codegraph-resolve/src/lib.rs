@@ -29,6 +29,7 @@ mod cpp_includers;
 pub mod cpp_namespaces;
 mod cpp_supertypes;
 mod cpp_type_aliases;
+mod csharp_calls;
 mod csharp_extensions;
 mod csharp_scopes;
 pub mod csharp_types;

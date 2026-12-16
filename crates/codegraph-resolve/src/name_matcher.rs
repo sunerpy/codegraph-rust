@@ -3598,6 +3598,18 @@ pub fn match_by_exact_name(
     reference: &RefView,
     context: &dyn ResolutionContext,
 ) -> Option<ResolvedRef> {
+    match_by_exact_name_as(reference, context, None)
+}
+
+/// [`match_by_exact_name`] of a C# member named bare that was written after
+/// `this.` or `base.` (`csharp_self`): the name is judged as a bare C#
+/// name, in the scope [`crate::csharp_types::is_csharp_member_in_scope_as`]
+/// gives that spelling, and only a method answers it.
+pub(crate) fn match_by_exact_name_as(
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+    csharp_self: Option<crate::csharp_types::MemberScope>,
+) -> Option<ResolvedRef> {
     let bare_js = is_bare_js_call(reference, context);
     let bare_php = crate::php_scope::is_bare_php_call(reference, context);
     let lua_bare = crate::lua_scope::is_lua_bare_call(reference);
@@ -3742,9 +3754,11 @@ pub fn match_by_exact_name(
     let kotlin_std_chain = crate::kotlin_scope::std_chain_receiver(reference, context);
     let scala_bare = crate::scala_scope::is_scala_bare_call(reference);
     let csharp_type_ref = crate::csharp_types::is_csharp_type_ref(reference, context);
-    // A bare C# name whose line shows no receiver (upstream #2151).
+    // A bare C# name whose line shows no receiver (upstream #2151), or one
+    // written after `this.` or `base.`.
     let csharp_bare = crate::csharp_types::is_csharp_bare_name(reference)
-        && has_no_receiver_on_line(reference, context);
+        && (csharp_self.is_some() || has_no_receiver_on_line(reference, context));
+    let csharp_scope = csharp_self.unwrap_or(crate::csharp_types::MemberScope::Bare);
     // How a bare-named Swift call is written decides what it can mean
     // (upstream #2170).
     let swift_shape = crate::swift_scope::swift_call_shape(reference, context);
@@ -3961,9 +3975,17 @@ pub fn match_by_exact_name(
         // (upstream #2121).
         .filter(|n| !csharp_type_ref || crate::csharp_types::can_name_in_type_position(n))
         // A bare C# name is a member of the types around it, of their bases
-        // or of a static using's type (upstream #2151).
+        // or of a static using's type (upstream #2151); one after `this.` or
+        // `base.` is a method of the object.
         .filter(|n| {
-            !csharp_bare || crate::csharp_types::is_csharp_member_in_scope(n, reference, context)
+            !csharp_bare
+                || ((csharp_self.is_none() || n.kind == NodeKind::Method)
+                    && crate::csharp_types::is_csharp_member_in_scope_as(
+                        n,
+                        reference,
+                        context,
+                        csharp_scope,
+                    ))
         })
         // A C# type name is a type its namespaces can see, and a nested one
         // only from inside its owner, ahead of the ranking, so a visible
@@ -10245,6 +10267,13 @@ pub fn match_reference(
     // name: the object they are written on comes first (upstream #2363).
     if let Some(result) = crate::object_owners::match_collapsed_object_call(reference, context) {
         return Some(result);
+    }
+
+    // A C# `this.M()` or `base.M()` is the object's method the bare `M()`
+    // reaches in that scope, or none: never one guessed by the receiver's
+    // word.
+    if let Some(result) = crate::csharp_calls::match_csharp_self_call(reference, context) {
+        return result;
     }
 
     // 0. File path match.

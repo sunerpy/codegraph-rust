@@ -1053,6 +1053,30 @@ pub(crate) fn is_csharp_member_in_scope(
     reference: &RefView,
     context: &dyn ResolutionContext,
 ) -> bool {
+    is_csharp_member_in_scope_as(n, reference, context, MemberScope::Bare)
+}
+
+/// How a C# member name is written where it is used: bare (`Helper()`), or
+/// after `this.` or `base.` (`this.Helper()`, `base.Helper()`), which name
+/// a member of the object itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MemberScope {
+    Bare,
+    This,
+    Base,
+}
+
+/// [`is_csharp_member_in_scope`] for a name written as `scope` says. After
+/// `this.` the members are those a bare name reaches less a static using's
+/// type's, whose members belong to no object; after `base.` they are those
+/// of the bases the innermost type around the name lists, and of theirs,
+/// never that type's own.
+pub(crate) fn is_csharp_member_in_scope_as(
+    n: &Node,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+    scope: MemberScope,
+) -> bool {
     if !matches!(
         n.kind,
         NodeKind::Method
@@ -1063,14 +1087,49 @@ pub(crate) fn is_csharp_member_in_scope(
     ) {
         return true;
     }
-    let Some(owner) = csharp_owner_name(&n.qualified_name) else {
+    let Some(owner) = member_owner(n) else {
         return true;
     };
-    let owner = last_segment(owner.rsplit("::").next().unwrap_or(owner));
-    if csharp_static_usings(&reference.file_path, context).contains(owner) {
+    if scope == MemberScope::Bare
+        && csharp_static_usings(&reference.file_path, context).contains(owner)
+    {
         return true;
     }
-    let mut queue: VecDeque<String> = context
+    let reached = if scope == MemberScope::Base {
+        let Some(innermost) = innermost_csharp_type_around(reference, context) else {
+            return true;
+        };
+        if innermost.name == owner {
+            return false;
+        }
+        Some(reaches_csharp_owner(
+            csharp_supertypes_of(&innermost.name, context)
+                .iter()
+                .cloned(),
+            owner,
+            context,
+        ))
+    } else {
+        csharp_types_around(reference, context, owner)
+    };
+    // No type around the name: its declaration was not recovered.
+    reached != Some(false)
+}
+
+/// The simple name of the type a C# member `n` is declared in: the last
+/// segment of what comes before its last `::`.
+pub(crate) fn member_owner(n: &Node) -> Option<&str> {
+    let owner = csharp_owner_name(&n.qualified_name)?;
+    Some(last_segment(owner.rsplit("::").next().unwrap_or(owner)))
+}
+
+/// The C# types declared around `reference` in its file, outer ones
+/// included.
+fn csharp_types_around_names(
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Vec<Arc<Node>> {
+    context
         .get_nodes_in_file_shared(&reference.file_path)
         .into_iter()
         .filter(|t| {
@@ -1078,12 +1137,52 @@ pub(crate) fn is_csharp_member_in_scope(
                 && t.start_line <= reference.line
                 && t.end_line >= reference.line
         })
-        .map(|t| t.name.clone())
-        .collect();
-    // No type around the name: its declaration was not recovered.
-    if queue.is_empty() {
-        return true;
+        .collect()
+}
+
+/// The innermost C# type declared around `reference`: of those around it,
+/// the last to start.
+pub(crate) fn innermost_csharp_type_around(
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Option<Arc<Node>> {
+    csharp_types_around_names(reference, context)
+        .into_iter()
+        .max_by(|a, b| {
+            (a.start_line, a.start_column, &a.id).cmp(&(b.start_line, b.start_column, &b.id))
+        })
+}
+
+/// Whether the C# type named `owner` is one written around `reference` (an
+/// enclosing type, outer ones included) or a base of theirs (upstream
+/// #3388 `csharpTypesAround`): the types whose members a bare name, or one
+/// after `this.` or `base.`, reaches. `None` when no type declaration
+/// around the reference was recovered, so there is nothing to judge by.
+pub(crate) fn csharp_types_around(
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+    owner: &str,
+) -> Option<bool> {
+    let around = csharp_types_around_names(reference, context);
+    if around.is_empty() {
+        return None;
     }
+    Some(reaches_csharp_owner(
+        around.iter().map(|t| t.name.clone()),
+        owner,
+        context,
+    ))
+}
+
+/// Whether `owner` is one of `starts` or a base their heads list, walked
+/// breadth first through every partial declaration by name, at most 40
+/// types (upstream #2151).
+fn reaches_csharp_owner(
+    starts: impl IntoIterator<Item = String>,
+    owner: &str,
+    context: &dyn ResolutionContext,
+) -> bool {
+    let mut queue: VecDeque<String> = starts.into_iter().collect();
     let mut seen: HashSet<String> = HashSet::new();
     while seen.len() < 40 {
         let Some(name) = queue.pop_front() else {
