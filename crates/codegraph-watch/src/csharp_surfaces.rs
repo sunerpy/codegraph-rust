@@ -539,6 +539,88 @@ mod tests {
         );
     }
 
+    /// A store holding `n` parked C# method-group values `oK.Value` in an
+    /// unchanged file, and the refresh of a change of `src/A.cs` from `old`
+    /// to `new` values.
+    fn value_refresh(n: usize, old: &[&str], new: &[&str]) -> CsharpRefresh {
+        let dir = std::env::temp_dir().join(format!(
+            "cg-csharp-value-sites-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = Store::open(&dir.join("index.db")).unwrap();
+        let mut reader = node(NodeKind::Method, "Read", "Noise::Read", 3);
+        reader.file_path = "src/Noise.cs".to_string();
+        store.upsert_nodes(&[reader.clone()]).unwrap();
+        let parked: Vec<codegraph_core::types::UnresolvedRef> = (0..n)
+            .map(|k| codegraph_core::types::UnresolvedRef {
+                id: None,
+                from_node_id: reader.id.clone(),
+                reference_name: format!("o{k}.Value"),
+                reference_kind: codegraph_core::types::EdgeKind::References,
+                line: 4 + k as i64,
+                col: 8,
+                candidates: None,
+                file_path: reader.file_path.clone(),
+                language: Language::CSharp,
+                is_function_ref: true,
+                reference_subkind: None,
+            })
+            .collect();
+        store.insert_unresolved_refs(&parked).unwrap();
+        let with = |values: &[&str]| CsharpSurface {
+            values: values.iter().map(|s| s.to_string()).collect(),
+            ..CsharpSurface::default()
+        };
+        let refresh = csharp_refresh(
+            &store,
+            &dir,
+            1 << 20,
+            &change(with(old), with(new)),
+            &HashSet::from(["src/A.cs".to_string()]),
+            &BTreeSet::new(),
+            false,
+        )
+        .unwrap();
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+        refresh
+    }
+
+    /// A property, field, constant or event that comes only hides methods
+    /// of its name, so no parked reference of the name can come to resolve:
+    /// none is retried, and the name is touched for the name lane. One that
+    /// goes, or moves to another type, can stop hiding them: every parked
+    /// reference of the name is retried at its site.
+    #[test]
+    fn only_a_value_member_that_leaves_retries_the_parked_references_of_its_name() {
+        let came = value_refresh(
+            600,
+            &["Lib::Other::Stay"],
+            &["Lib::Other::Stay", "Lib::Holder::Value"],
+        );
+        assert_eq!(came.sites.len(), 0, "a value that comes retries no site");
+        assert!(came.names.contains("Value"), "{:?}", came.names);
+        let went = value_refresh(600, &["Lib::Holder::Value"], &[]);
+        assert_eq!(
+            went.sites.len(),
+            600,
+            "a value that goes retries every site"
+        );
+        assert!(went.names.contains("Value"), "{:?}", went.names);
+        let moved = value_refresh(600, &["Lib::Holder::Value"], &["Lib::Other::Value"]);
+        assert_eq!(
+            moved.sites.len(),
+            600,
+            "a value that moves retries every site"
+        );
+        assert!(moved.names.contains("Value"), "{:?}", moved.names);
+    }
+
     #[test]
     fn a_files_values_are_its_properties_fields_constants_and_events() {
         let spanning = |kind, name, qualified_name, line, end_line| Node {
