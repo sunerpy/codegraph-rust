@@ -26,14 +26,24 @@
 //! for byte, so an offset indexes the source; upstream measures in UTF-16
 //! code units, and so do the windows and lengths here ([`OffsetText`]).
 //!
-//! Every step is linear in the text: one pass reads it, each attribute list
-//! looks at most [`MEMBER_WINDOW`] code units past its `]`, each class head
-//! at most [`CLASS_WINDOW`] and its base list [`MEMBER_WINDOW`], a char
-//! literal ends within [`CHAR_LITERAL_BYTES`] (C#'s longest is `'\U0001F600'`;
-//! upstream reads to the line's end, which is quadratic on a line of
-//! unclosed quotes), a raw literal's closing run is found in one scan, and
-//! the class around an action and the templates a class inherits come from
-//! the pass's own stack and a memo, not a search per action.
+//! Reading the text is linear in it, and making the routes linear in the
+//! routes made. One pass reads the text, passing a literal, or a run of
+//! `$` and `@` that opens none, whole ([`skip_literal`]; upstream rereads
+//! such a run from each of its bytes); a char literal ends within
+//! [`CHAR_LITERAL_BYTES`] (C#'s longest is `'\U0001F600'`; upstream reads
+//! to the line's end, which is quadratic on a line of unclosed quotes), and
+//! a raw literal's closing run is found in one scan. An attribute list is
+//! read to its `]` once and its attributes' lines are counted on from one
+//! to the next; past the `]`, what it decorates is looked for within
+//! [`MEMBER_WINDOW`] code units (a class head, then its base list within as
+//! many again), and past each word `class` within [`CLASS_WINDOW`] and
+//! [`MEMBER_WINDOW`]. The class around an action comes from the pass's own
+//! stack, and the templates a class takes from the class that declares
+//! them, shared rather than copied. An action reads only its controller's
+//! literal templates and keeps its template-less verbs in a set, so each
+//! template and selector it reads gives a route. The routes can outnumber
+//! the text: each of a controller's templates combines with each of an
+//! action's, as ASP.NET Core serves every combination.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -221,17 +231,36 @@ pub(crate) struct Scan {
     actions: Vec<Action>,
     /// Each class name's first class.
     by_name: HashMap<String, usize>,
-    /// Each class's templates ([`Scan::class_templates`]).
-    templates: Vec<Templates>,
+    /// Each class's own `[Route]` templates ([`own_templates`]).
+    own: Vec<OwnTemplates>,
+    /// Where each class's routes take their templates from
+    /// ([`Scan::template_sources`]).
+    sources: Vec<TemplateSource>,
 }
 
-/// The templates a class's routes start from: its own, or the nearest
-/// base's in its file (`None` entries are templates that are no literal),
-/// and the base declared elsewhere it would take them from.
-#[derive(Debug, Clone, Default)]
-struct Templates {
-    templates: Vec<Option<String>>,
-    inherit_from: Option<String>,
+/// The `[Route]` templates a class declares itself.
+#[derive(Debug, Default)]
+struct OwnTemplates {
+    /// The ones that are string literals, in order.
+    literal: Vec<String>,
+    /// Whether it declares any, literal or not.
+    declared: bool,
+}
+
+/// Where a class's routes take their templates from: a class of its file
+/// that declares some (itself or its nearest base that does), a base its
+/// file does not declare, or nowhere. Each class names the class it shares
+/// them with rather than holding a copy, so many classes deriving from one
+/// with many templates cost one step each.
+#[derive(Debug, Clone, Copy, Default)]
+enum TemplateSource {
+    #[default]
+    Nowhere,
+    /// The `[Route]`s of this class of the file.
+    Declared(usize),
+    /// The base that this class of the file names, which the file does not
+    /// declare.
+    Elsewhere(usize),
 }
 
 /// An open `{` on the scan's stack.
@@ -751,18 +780,19 @@ pub(crate) fn scan_declarations(text: &OffsetText<'_>) -> Scan {
         prev = c;
         i += 1;
     }
-    out.templates = out.class_templates();
+    out.own = out.classes.iter().map(own_templates).collect();
+    out.sources = out.template_sources();
     out
 }
 
 impl Scan {
-    /// The templates every class's routes start from (upstream
+    /// Where every class's routes take their templates from (upstream
     /// `classTemplates`), each class's answer computed once: a walk along
     /// its file's bases ends at a class with templates, one with no base, a
     /// base the file does not declare, or a cycle, and every class on the
     /// walk shares its end.
-    fn class_templates(&self) -> Vec<Templates> {
-        let mut memo: Vec<Option<Templates>> = vec![None; self.classes.len()];
+    fn template_sources(&self) -> Vec<TemplateSource> {
+        let mut memo: Vec<Option<TemplateSource>> = vec![None; self.classes.len()];
         let mut on_path = vec![false; self.classes.len()];
         for start in 0..self.classes.len() {
             if memo[start].is_some() {
@@ -771,41 +801,42 @@ impl Scan {
             let mut path = Vec::new();
             let mut current = start;
             let answer = loop {
-                if let Some(done) = &memo[current] {
-                    break done.clone();
+                if let Some(done) = memo[current] {
+                    break done;
                 }
                 if on_path[current] {
-                    break Templates::default();
+                    break TemplateSource::Nowhere;
                 }
                 on_path[current] = true;
                 path.push(current);
-                let class = &self.classes[current];
-                let own = own_templates(class);
-                if !own.is_empty() {
-                    break Templates {
-                        templates: own,
-                        inherit_from: None,
-                    };
+                if self.own[current].declared {
+                    break TemplateSource::Declared(current);
                 }
-                let Some(base) = &class.base else {
-                    break Templates::default();
+                let Some(base) = &self.classes[current].base else {
+                    break TemplateSource::Nowhere;
                 };
                 match self.by_name.get(base) {
                     Some(&next) => current = next,
-                    None => {
-                        break Templates {
-                            templates: Vec::new(),
-                            inherit_from: Some(base.clone()),
-                        };
-                    }
+                    None => break TemplateSource::Elsewhere(current),
                 }
             };
             for at in path {
                 on_path[at] = false;
-                memo[at] = Some(answer.clone());
+                memo[at] = Some(answer);
             }
         }
         memo.into_iter().map(Option::unwrap_or_default).collect()
+    }
+
+    /// The literal templates a class's routes start from, whether any
+    /// template applies, and the base declared elsewhere they would come
+    /// from.
+    fn templates_of(&self, class: usize) -> (&[String], bool, Option<&String>) {
+        match self.sources[class] {
+            TemplateSource::Nowhere => (&[], false, None),
+            TemplateSource::Declared(at) => (&self.own[at].literal, true, None),
+            TemplateSource::Elsewhere(at) => (&[], false, self.classes[at].base.as_ref()),
+        }
     }
 
     /// The `[Route]` templates the class `name` passes to its subclasses —
@@ -814,23 +845,24 @@ impl Scan {
     /// `aspnetDeclaredTemplates`); `None` when the file declares no class
     /// of that name.
     pub(crate) fn declared_templates(&self, name: &str) -> Option<(Vec<String>, Option<String>)> {
-        let templates = &self.templates[*self.by_name.get(name)?];
-        Some((
-            templates.templates.iter().flatten().cloned().collect(),
-            templates.inherit_from.clone(),
-        ))
+        let (literal, _, elsewhere) = self.templates_of(*self.by_name.get(name)?);
+        Some((literal.to_vec(), elsewhere.cloned()))
     }
 }
 
-/// The `[Route]` templates a class declares itself; `None` entries are
-/// templates that are no literal (or a `[Route]` with none).
-fn own_templates(class: &Class) -> Vec<Option<String>> {
-    class
+/// The `[Route]` templates a class declares itself; a template that is no
+/// literal (or a `[Route]` with none) is declared but gives none.
+fn own_templates(class: &Class) -> OwnTemplates {
+    let mut own = OwnTemplates::default();
+    for attribute in class
         .attributes
         .iter()
         .filter(|attribute| attribute.name == "Route")
-        .map(|attribute| attribute.template().flatten())
-        .collect()
+    {
+        own.declared = true;
+        own.literal.extend(attribute.template().flatten());
+    }
+    own
 }
 
 /// A selector ASP.NET Core makes of an action's attributes: its verbs and
@@ -898,9 +930,10 @@ fn selectors_of(attributes: &[Attribute]) -> Vec<Selector> {
         }
     }
     let mut silent_verbs: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for provider in providers.iter().filter(|provider| provider.silent) {
         for verb in &provider.verbs {
-            if !silent_verbs.contains(verb) {
+            if seen.insert(verb.as_str()) {
                 silent_verbs.push(verb.clone());
             }
         }
@@ -913,7 +946,12 @@ fn selectors_of(attributes: &[Attribute]) -> Vec<Selector> {
         }
     };
     let mut selectors = Vec::new();
-    for provider in providers.iter().filter(|provider| !provider.silent) {
+    // A template that is no literal gives no route: no selector (it still
+    // keeps the template-less verbs from the controller's template below).
+    for provider in providers
+        .iter()
+        .filter(|provider| !provider.silent && !matches!(provider.template, Some(None)))
+    {
         let verbs = if provider.http {
             provider.verbs.clone()
         } else {
@@ -1038,14 +1076,9 @@ pub(crate) fn attribute_routes(text: &OffsetText<'_>) -> Vec<AspnetRoute> {
             .find(|attribute| attribute.name == "ActionName")
             .and_then(|attribute| attribute.positional.first().cloned().flatten())
             .unwrap_or_else(|| action_name(&action.method).to_string());
-        let templates = action
+        let (templates, declared, inherit_from) = action
             .class
-            .map(|at| scan.templates[at].clone())
-            .unwrap_or_default();
-        let inherit_from = templates
-            .inherit_from
-            .as_ref()
-            .filter(|_| templates.templates.is_empty());
+            .map_or((&[][..], false, None), |at| scan.templates_of(at));
         let area = if inherit_from.is_some() {
             None
         } else {
@@ -1057,25 +1090,23 @@ pub(crate) fn attribute_routes(text: &OffsetText<'_>) -> Vec<AspnetRoute> {
                     .and_then(|attribute| attribute.positional.first().cloned().flatten())
             })
         };
-        let controller_templates: Vec<Option<Option<String>>> = if templates.templates.is_empty() {
-            vec![None]
+        // A controller template that is no literal gives no route: only the
+        // literal ones are read, each giving one.
+        let controller_templates: Vec<Option<&str>> = if declared {
+            templates
+                .iter()
+                .map(|template| Some(template.as_str()))
+                .collect()
         } else {
-            templates.templates.iter().cloned().map(Some).collect()
+            vec![None]
         };
         for selector in &selectors {
             let action_template = match &selector.template {
-                // A template that is no literal gives no route.
                 Some(None) => continue,
                 Some(Some(template)) => Some(template.clone()),
                 None => None,
             };
-            for controller_template in &controller_templates {
-                // A controller template that is no literal gives no route.
-                let controller_template = match controller_template {
-                    None => None,
-                    Some(None) => continue,
-                    Some(Some(template)) => Some(template.as_str()),
-                };
+            for &controller_template in &controller_templates {
                 let path = route_path(
                     controller_template,
                     action_template.as_deref(),
