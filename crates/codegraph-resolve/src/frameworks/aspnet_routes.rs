@@ -18,9 +18,15 @@
 //!   `[action]` and `[area]` are replaced by the controller's name without
 //!   its `Controller` suffix, the action's name (`[ActionName]`, or the
 //!   method's without an `Async` suffix) and the controller's `[Area]`.
-//! - Only a public method is an action; a `[NonAction]` one serves nothing;
-//!   a template that is no string literal (`[HttpGet(Routes.List)]`, a
-//!   named `template: Routes.List` too) gives no route.
+//! - Only a public method that is neither static, abstract nor generic is
+//!   an action; a `[NonAction]` one serves nothing; a template that is no
+//!   string literal (`[HttpGet(Routes.List)]`, a named `template:
+//!   Routes.List` too) gives no route.
+//! - An abstract class or an open generic one is no controller (ASP.NET
+//!   Core's `ControllerFeatureProvider.IsController`): the controllers
+//!   deriving from it serve its actions, each under its own name, which is
+//!   not read here, so an action of it gives no route whose template reads
+//!   `[controller]`, as a controller name that is no literal gives none.
 //!
 //! Read from the comment-stripped text with preprocessor lines blanked, byte
 //! for byte, so an offset indexes the source; upstream measures in UTF-16
@@ -149,6 +155,24 @@ const NOT_A_CLASS_NAME: [&str; 7] = [
     "default",
 ];
 
+/// The words a class head may write between `abstract` and `class`
+/// (`abstract partial class`, `abstract record class`).
+const CLASS_MODIFIERS: [&str; 13] = [
+    "public",
+    "internal",
+    "private",
+    "protected",
+    "static",
+    "sealed",
+    "abstract",
+    "partial",
+    "unsafe",
+    "new",
+    "file",
+    "readonly",
+    "record",
+];
+
 /// A pattern ported from upstream: `{S}` is JavaScript's `\s`, `{W}` the
 /// body of its `\w` (ASCII), `{D}` its `.`.
 fn routes_regex(pattern: &str) -> Regex {
@@ -177,8 +201,9 @@ patterns! {
     /// Whether a file can hold an attribute route at all: a cheap gate
     /// before the scan.
     routing_attribute = r"\[{S}*(?:[A-Za-z_][{W}.]*\.)?(?:Http(?:Get|Post|Put|Patch|Delete|Head|Options)|Route|AcceptVerbs)(?-u:\b)";
-    /// A class head after its attributes, or from the word `class`.
-    class_head = r"^{S}*(?:(?:public|internal|private|protected|static|sealed|abstract|partial|unsafe|new|file|readonly){S}+)*(?:record{S}+)?class{S}+([A-Za-z_][{W}]*)";
+    /// A class head after its attributes, or from the word `class`: its
+    /// modifiers and name.
+    class_head = r"^{S}*((?:(?:public|internal|private|protected|static|sealed|abstract|partial|unsafe|new|file|readonly){S}+)*)(?:record{S}+)?class{S}+([A-Za-z_][{W}]*)";
     /// A class's first base after its name: `<T>`, a primary constructor's
     /// `(…)`, then `: Base`.
     base_type = r"^{S}*(?:<[^{};]*?>)?{S}*(?:\([^)]*\))?{S}*:{S}*((?:global::)?[A-Za-z_][{W}.]*)";
@@ -238,6 +263,10 @@ struct Class {
     /// The last segment of the first type its base list names; `None` when
     /// it names none (or an empty one).
     base: Option<String>,
+    /// Whether its head says `abstract`.
+    is_abstract: bool,
+    /// Whether type parameters follow its name (`class CrudController<T>`).
+    generic: bool,
     attributes: Vec<Attribute>,
 }
 
@@ -308,6 +337,8 @@ enum Frame {
 struct Head {
     name: String,
     base: Option<String>,
+    is_abstract: bool,
+    generic: bool,
     attributes: Vec<Attribute>,
 }
 
@@ -627,38 +658,51 @@ fn window_end(text: &OffsetText<'_>, at: usize, units: usize) -> usize {
     }
 }
 
-/// A class head at `at` in the scan text: its name, first base and the
-/// offset past its name.
+/// A class head at `at` in the scan text, with no attributes yet, and the
+/// offset past its name; `abstract_before` tells whether the words before
+/// `at` say `abstract` (a head read from the word `class`).
 fn read_class_head(
     text: &OffsetText<'_>,
     at: usize,
     window: usize,
-) -> Option<(String, Option<String>, usize)> {
+    abstract_before: bool,
+) -> Option<(Head, usize)> {
     step!(1);
     let scan = text.safe.as_str();
     let end = window_end(text, at, window);
     let head = class_head().captures(&scan[at..end])?;
-    let name = head[1].to_string();
+    let name = head[2].to_string();
+    let is_abstract = abstract_before || head[1].split(is_js_space).any(|word| word == "abstract");
     let past = at + head.get(0).expect("whole match").end();
     let rest_end = window_end(text, past, MEMBER_WINDOW);
     let rest = &scan[past..rest_end];
+    let generic = rest.trim_start_matches(is_js_space).starts_with('<');
     let list = rest.find(['{', ';']).map_or(rest, |brace| &rest[..brace]);
     let base = base_type()
         .captures(list)
         .and_then(|found| found[1].rsplit(['.', ':']).next().map(str::to_string))
         .filter(|base| !base.is_empty());
-    Some((name, base, past))
+    Some((
+        Head {
+            name,
+            base,
+            is_abstract,
+            generic,
+            attributes: Vec::new(),
+        },
+        past,
+    ))
 }
 
 /// Whether a method head ([`method_head`]) is an action's, as ASP.NET
 /// Core's `DefaultApplicationModelProvider.IsAction` reads a method: public,
-/// and neither static nor generic.
+/// and neither static, abstract nor generic.
 fn is_action(method: &regex::Captures<'_>) -> bool {
     let mut public = false;
     for word in method[1].split(is_js_space) {
         match word {
             "public" => public = true,
-            "static" => return false,
+            "static" | "abstract" => return false,
             _ => {}
         }
     }
@@ -681,6 +725,9 @@ pub(crate) fn scan_declarations(text: &OffsetText<'_>) -> Scan {
     let mut head: Option<Head> = None;
     // The last non-space byte before the current one; 0 for none.
     let mut prev: u8 = 0;
+    // Whether the words since the last other byte say `abstract` and are
+    // all a class head's modifiers.
+    let mut abstract_words = false;
     let innermost = |stack: &[(Frame, Option<usize>)]| stack.last().and_then(|(_, class)| *class);
     let in_class_body = |stack: &[(Frame, Option<usize>)]| {
         matches!(
@@ -694,6 +741,7 @@ pub(crate) fn scan_declarations(text: &OffsetText<'_>) -> Scan {
         let end = skip_literal(s, i);
         if end != i {
             prev = b'"';
+            abstract_words = false;
             i = end;
             continue;
         }
@@ -737,14 +785,12 @@ pub(crate) fn scan_declarations(text: &OffsetText<'_>) -> Scan {
             ));
             prev = b']';
             i = j + 1;
+            abstract_words = false;
             // What the attributes are on: a class, a method, or something
             // else.
-            if let Some((name, base, past)) = read_class_head(text, i, MEMBER_WINDOW) {
-                head = Some(Head {
-                    name,
-                    base,
-                    attributes: std::mem::take(&mut pending),
-                });
+            if let Some((mut class, past)) = read_class_head(text, i, MEMBER_WINDOW, false) {
+                class.attributes = std::mem::take(&mut pending);
+                head = Some(class);
                 i = past;
                 prev = b'w';
                 continue;
@@ -783,18 +829,17 @@ pub(crate) fn scan_declarations(text: &OffsetText<'_>) -> Scan {
             }
             if word == "class"
                 && head.is_none()
-                && let Some((name, base, past)) = read_class_head(text, i, CLASS_WINDOW)
-                && !NOT_A_CLASS_NAME.contains(&name.as_str())
+                && let Some((class, past)) = read_class_head(text, i, CLASS_WINDOW, abstract_words)
+                && !NOT_A_CLASS_NAME.contains(&class.name.as_str())
             {
-                head = Some(Head {
-                    name,
-                    base,
-                    attributes: Vec::new(),
-                });
+                head = Some(class);
+                abstract_words = false;
                 i = past;
                 prev = b'w';
                 continue;
             }
+            abstract_words =
+                word == "abstract" || (abstract_words && CLASS_MODIFIERS.contains(&word));
             pending.clear();
             prev = b'w';
             i += len;
@@ -805,6 +850,8 @@ pub(crate) fn scan_declarations(text: &OffsetText<'_>) -> Scan {
                 if let Some(Head {
                     name,
                     base,
+                    is_abstract,
+                    generic,
                     attributes,
                 }) = head.take()
                 {
@@ -813,6 +860,8 @@ pub(crate) fn scan_declarations(text: &OffsetText<'_>) -> Scan {
                     out.classes.push(Class {
                         name,
                         base,
+                        is_abstract,
+                        generic,
                         attributes,
                     });
                     stack.push((Frame::Class, Some(index)));
@@ -840,6 +889,7 @@ pub(crate) fn scan_declarations(text: &OffsetText<'_>) -> Scan {
         if c != b']' {
             pending.clear();
         }
+        abstract_words = false;
         prev = c;
         i += 1;
     }
@@ -1164,9 +1214,14 @@ fn controller_name(class: &str) -> &str {
 /// ASP.NET Core's `ControllerModel.ControllerName` and is not inherited:
 /// a base's does not name a subclass), else its class name
 /// ([`controller_name`]); `None` when its `[ControllerName]` names no
-/// literal.
+/// literal, or when the class is abstract or generic, which ASP.NET Core
+/// makes no controller of (`ControllerFeatureProvider.IsController`): each
+/// controller deriving from it serves its actions under its own name.
 fn controller_of(class: &Class) -> Option<String> {
     step!(class.attributes.len());
+    if class.is_abstract || class.generic {
+        return None;
+    }
     match class
         .attributes
         .iter()
