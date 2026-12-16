@@ -1649,6 +1649,34 @@ mod tests {
         );
     }
 
+    /// `n` actions whose templates read a controller name that is no
+    /// literal, of a controller with `n / 2` templates: no route, and each
+    /// action joining every template before dropping its route is
+    /// quadratic.
+    #[test]
+    fn an_action_template_reading_a_controller_name_that_is_no_literal_joins_nothing() {
+        assert_linear(
+            "action templates reading the name",
+            3_000,
+            |n| {
+                let templates: String = (0..n / 2)
+                    .map(|at| format!("[Route(\"r{at}\")]\n"))
+                    .collect();
+                let actions: String = (0..n)
+                    .map(|at| {
+                        format!(
+                            "    [HttpGet(\"[controller]/a{at}\")]\n    public IActionResult A{at}() => Ok();\n"
+                        )
+                    })
+                    .collect();
+                format!(
+                    "[ControllerName(Names.A)]\n{templates}public class AController : ControllerBase\n{{\n{actions}}}\n"
+                )
+            },
+            |_, routes| assert_eq!(routes.len(), 0),
+        );
+    }
+
     /// `n` actions whose templates stand alone, of a controller with `n / 2`
     /// templates: each route is the action's alone, so it is made once
     /// rather than once for each of the controller's templates.
