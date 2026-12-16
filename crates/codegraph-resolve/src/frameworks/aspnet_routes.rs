@@ -1167,6 +1167,28 @@ mod tests {
         );
     }
 
+    /// One list of 30,000 attributes, the route its last: counting each
+    /// attribute's line from the list's start is quadratic in the list
+    /// (seconds); counting on from the attribute before, linear.
+    #[test]
+    fn a_list_of_many_attributes_is_read_in_linear_time() {
+        let many = "A, ".repeat(10_000);
+        let src = format!(
+            "[Route(\"api\")]\npublic class AController\n{{\n    [{many}\n{many}\n{many}HttpGet(\"x\")]\n    public IActionResult X() => Ok();\n}}\n"
+        );
+        let text = OffsetText::csharp(&src);
+        let started = std::time::Instant::now();
+        let routes = attribute_routes(&text);
+        let elapsed = started.elapsed();
+        let read: Vec<(i64, &str)> = routes
+            .iter()
+            .map(|route| (route.line, route.path.as_str()))
+            .collect();
+        // The route's line is its attribute's, two lines into the list.
+        assert_eq!(read, [(6, "/api/x")]);
+        assert!(elapsed < std::time::Duration::from_secs(3), "{elapsed:?}");
+    }
+
     #[test]
     fn preprocessor_lines_are_blanked_after_every_line_terminator() {
         let blanked = blank_directives("a\n  #if X\nb\r#region\u{2028}c\n\u{2029}\t#endif\n#");
