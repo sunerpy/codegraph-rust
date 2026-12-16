@@ -60,7 +60,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// never gated, so resolved golden edges are unchanged.
 const AMBIGUOUS_NAME_CEILING: usize = 500;
 
-fn ambiguous_name_ceiling() -> usize {
+pub(crate) fn ambiguous_name_ceiling() -> usize {
     static CEILING: OnceLock<usize> = OnceLock::new();
     *CEILING.get_or_init(|| {
         std::env::var("CODEGRAPH_AMBIGUOUS_NAME_CEILING")
@@ -9295,6 +9295,14 @@ pub fn match_dotted_call_chain(
                     ..m
                 });
             }
+            // C#: a bare call (`GetMailer().Send()`) is to a method of the
+            // types around it; the receiver is what that method returns
+            // (upstream #3388).
+            if reference.language == Language::CSharp {
+                return crate::csharp_calls::match_csharp_call_result_call(
+                    &inner, &method, reference, context,
+                );
+            }
             // Constructor receiver in construct-via-bare-call languages
             // (name-matcher.ts:659-667).
             if !constructs_via_bare_call(reference.language)
@@ -9312,6 +9320,14 @@ pub fn match_dotted_call_chain(
                 imported_fqn_of(&inner, reference, context).as_deref(),
                 0,
             )
+        }
+        Some(_)
+            if reference.language == Language::CSharp
+                && crate::csharp_calls::is_self_call_result_inner(&inner) =>
+        {
+            // C#: `this.GetMailer().Send()` and `base.GetMailer().Send()`
+            // likewise (upstream #3388).
+            crate::csharp_calls::match_csharp_call_result_call(&inner, &method, reference, context)
         }
         Some(dot) => {
             // Factory/fluent receiver (name-matcher.ts:670-677).

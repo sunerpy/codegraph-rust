@@ -863,7 +863,10 @@ pub(crate) fn is_csharp_nested_type_in_scope(
 /// `csharpStaticUsings`): its own `using static`s, every file's `global using
 /// static`, and the `<Using … Static="true"/>` of the project files above it,
 /// by their last segment.
-fn csharp_static_usings(file: &str, context: &dyn ResolutionContext) -> Arc<HashSet<String>> {
+pub(crate) fn csharp_static_usings(
+    file: &str,
+    context: &dyn ResolutionContext,
+) -> Arc<HashSet<String>> {
     let tables = context.csharp_tables();
     if let Some(hit) = tables
         .static_usings
@@ -1174,6 +1177,44 @@ pub(crate) fn csharp_types_around(
     ))
 }
 
+/// The names [`csharp_types_around`] reaches from `reference`, walked once
+/// for every owner asked: `None` when no type declaration around the
+/// reference was recovered.
+pub(crate) fn csharp_types_around_reached(
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Option<HashSet<String>> {
+    let around = csharp_types_around_names(reference, context);
+    if around.is_empty() {
+        return None;
+    }
+    Some(reached_csharp_types(
+        around.iter().map(|t| t.name.clone()),
+        context,
+    ))
+}
+
+/// Every name [`reaches_csharp_owner`] would pop from `starts`: the first 40
+/// distinct names of the walk, in which an owner is reached exactly when it
+/// is among them.
+fn reached_csharp_types(
+    starts: impl IntoIterator<Item = String>,
+    context: &dyn ResolutionContext,
+) -> HashSet<String> {
+    let mut queue: VecDeque<String> = starts.into_iter().collect();
+    let mut seen: HashSet<String> = HashSet::new();
+    while seen.len() < 40 {
+        let Some(name) = queue.pop_front() else {
+            break;
+        };
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        queue.extend(csharp_supertypes_of(&name, context).iter().cloned());
+    }
+    seen
+}
+
 /// Whether `owner` is one of `starts` or a base their heads list, walked
 /// breadth first through every partial declaration by name, at most 40
 /// types (upstream #2151).
@@ -1228,15 +1269,30 @@ pub struct CsharpHead {
     pub supers: Vec<String>,
 }
 
+/// A C# method as another file's call reads it: its name and the type it
+/// is declared to return (upstream #3388), `None` for `void`, a keyword or
+/// an array type.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CsharpMethod {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub returns: Option<String>,
+}
+
 /// What other files' C# resolution reads of one C# file, by the readers
 /// resolution uses: the namespaces its `global using`s import and the types
-/// its `global using static`s name (each sorted), and the heads of its type
-/// declarations that list a base to either reader (node order).
+/// its `global using static`s name (each sorted), the heads of its type
+/// declarations that list a base to either reader (node order), and its
+/// methods with their return types (sorted): a call through `this.`,
+/// `base.`, a typed receiver, a method group or a call's result waits for
+/// a method of its name, and reads what it returns.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CsharpSurface {
     pub globals: Vec<String>,
     pub global_statics: Vec<String>,
     pub heads: Vec<CsharpHead>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub methods: Vec<CsharpMethod>,
 }
 
 impl CsharpSurface {
@@ -1274,16 +1330,32 @@ impl CsharpSurface {
         } else {
             BTreeSet::new()
         };
+        let mut methods: Vec<CsharpMethod> = nodes
+            .iter()
+            .filter(|node| node.language == Language::CSharp && node.kind == NodeKind::Method)
+            .map(|node| CsharpMethod {
+                name: node.name.clone(),
+                returns: node
+                    .return_type
+                    .clone()
+                    .filter(|returns| !returns.is_empty()),
+            })
+            .collect();
+        methods.sort();
         Self {
             globals: globals.into_iter().collect(),
             global_statics: global_statics.into_iter().collect(),
             heads,
+            methods,
         }
     }
 
     /// No fact: no row records it.
     pub fn is_empty(&self) -> bool {
-        self.globals.is_empty() && self.global_statics.is_empty() && self.heads.is_empty()
+        self.globals.is_empty()
+            && self.global_statics.is_empty()
+            && self.heads.is_empty()
+            && self.methods.is_empty()
     }
 
     pub fn encode(&self) -> String {

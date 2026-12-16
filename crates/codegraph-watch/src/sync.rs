@@ -9075,7 +9075,16 @@ pub(crate) mod tests {
         write_files(dir.path(), &[CSHARP_SPARE_EDITED]);
         sync_changed_paths(dir.path(), &db, ["src/Lib/Spare.cs"]).unwrap();
         assert_eq!(csharp_marker(&db), version);
-        assert_eq!(csharp_rows(&db), rows);
+        // The edit gave `Spare` a method, which a row records; every other
+        // row is rebuilt as it was.
+        let (spare, rebuilt): (Vec<_>, Vec<_>) = csharp_rows(&db)
+            .into_iter()
+            .partition(|(key, _)| key == "csharp_surface:src/Lib/Spare.cs");
+        assert_eq!(rebuilt, rows);
+        assert!(
+            matches!(spare.as_slice(), [(_, row)] if row.contains("\"Count\"")),
+            "{spare:#?}"
+        );
         assert_eq!(edge_projection(&db), expected);
     }
 

@@ -19,7 +19,12 @@
 //!   one; the unchanged files declaring a C# type of a closure name
 //!   re-resolve whole;
 //! - a type whose owner flipped between a type and a namespace of the same
-//!   name keeps its node, so its name is touched for the name lane.
+//!   name keeps its node, so its name is touched for the name lane;
+//! - a method that came, went or changed its return type: a call waiting
+//!   for a method of its name (through `this.`, `base.`, a typed receiver,
+//!   a method group or a call's result) is retried by that name however
+//!   many waiting calls share it, its unchanged file re-resolved whole (the
+//!   name lane retries a qualified name's tail only up to a ceiling).
 //!
 //! The rows are written last, with the other rows. An index without the
 //! marker at [`VERSION`] re-resolves every C# file once and rebuilds the
@@ -31,6 +36,8 @@ use std::path::Path;
 use anyhow::Result;
 use codegraph_core::source_file::{SourceText, read_stored_source};
 use codegraph_core::types::{Language, Node};
+#[cfg(test)]
+use codegraph_resolve::csharp_types::CsharpMethod;
 use codegraph_resolve::csharp_types::{
     CsharpHead, CsharpSurface, SURFACE_ROW_KEY_PREFIX, csharp_owner_name, is_csharp_owner_type,
     is_csharp_type_kind, surface_row_key,
@@ -39,9 +46,10 @@ use codegraph_store::Store;
 
 /// Metadata key present when no sync left a C# dependent unrefreshed.
 pub const VERSION_KEY: &str = "csharp_surface_version";
-/// Value of [`VERSION_KEY`]: 2 since the rows carry `global_statics` and
-/// each head's `supers` (W4-CS-02).
-pub const VERSION: &str = "2";
+/// Value of [`VERSION_KEY`]: 3 since the rows carry each file's methods
+/// and their return types (2 added `global_statics` and each head's
+/// `supers`, W4-CS-02).
+pub const VERSION: &str = "3";
 
 /// `source`'s surface row, `None` when it records nothing: a file that is no
 /// C# file, holds nothing a row records, or is not text.
@@ -259,6 +267,31 @@ fn seeds(changes: &CsharpChanges) -> BTreeSet<String> {
     seeds
 }
 
+/// The names of the methods a changed file's rows differ in: a method of
+/// the name came or went, or declares another return type.
+fn method_seeds(changes: &CsharpChanges) -> BTreeSet<String> {
+    let mut seeds = BTreeSet::new();
+    for change in changes.changes.values() {
+        let by_name = |row: Option<&CsharpSurface>| {
+            let mut out: BTreeMap<String, Vec<Option<String>>> = BTreeMap::new();
+            for method in row.map(|row| row.methods.as_slice()).unwrap_or_default() {
+                out.entry(method.name.clone())
+                    .or_default()
+                    .push(method.returns.clone());
+            }
+            out
+        };
+        let old = by_name(change.old_row.as_ref());
+        let new = by_name(change.new_row.as_ref());
+        for name in old.keys().chain(new.keys()) {
+            if old.get(name) != new.get(name) {
+                seeds.insert(name.clone());
+            }
+        }
+    }
+    seeds
+}
+
 /// `seeds` and the name of every head (every unchanged file's row and each
 /// changed file's new one) listing a name already reached as a base to
 /// either reader, until none is added.
@@ -334,6 +367,19 @@ pub(crate) fn csharp_refresh(
         refresh.names.extend(change.owner_flips.iter().cloned());
         globals_changed |= shared_usings_changed(change);
     }
+    // A C# call waiting for a method by its name (`this.Ping`,
+    // `_maybe.Send`, `worker.Run`, `Make().Send`) is retried by the name
+    // lane only up to a per-tail ceiling: the unchanged files holding such
+    // calls to a method that came, went or changed what it returns
+    // re-resolve whole instead, however many there are.
+    let methods: Vec<String> = method_seeds(changes).into_iter().collect();
+    if !methods.is_empty() {
+        for reference in store.unresolved_refs_by_name_tails(&methods, usize::MAX)? {
+            if reference.language == Language::CSharp && unchanged(&reference.file_path) {
+                refresh.files.insert(reference.file_path);
+            }
+        }
+    }
     if globals_changed {
         for file in store.all_files()? {
             if file.language == Language::CSharp && unchanged(&file.path) {
@@ -404,6 +450,65 @@ mod tests {
         changes
     }
 
+    fn method(name: &str, returns: Option<&str>) -> CsharpMethod {
+        CsharpMethod {
+            name: name.to_string(),
+            returns: returns.map(str::to_string),
+        }
+    }
+
+    fn methods(methods: &[(&str, Option<&str>)]) -> CsharpSurface {
+        CsharpSurface {
+            methods: methods
+                .iter()
+                .map(|(name, returns)| method(name, *returns))
+                .collect(),
+            ..CsharpSurface::default()
+        }
+    }
+
+    #[test]
+    fn a_method_that_comes_goes_or_changes_its_return_type_seeds_its_name() {
+        let old = methods(&[("Make", Some("Mailer")), ("Run", None), ("Stay", None)]);
+        let new = methods(&[("Make", Some("Queue")), ("Ping", None), ("Stay", None)]);
+        assert_eq!(
+            method_seeds(&change(old, new)),
+            BTreeSet::from(["Make".to_string(), "Ping".to_string(), "Run".to_string()])
+        );
+        let overloads = methods(&[("Add", None), ("Add", Some("Cart"))]);
+        let one = methods(&[("Add", None)]);
+        assert_eq!(
+            method_seeds(&change(overloads.clone(), one)),
+            BTreeSet::from(["Add".to_string()])
+        );
+        assert!(method_seeds(&change(overloads.clone(), overloads)).is_empty());
+    }
+
+    #[test]
+    fn a_files_methods_are_read_with_their_return_types_in_order() {
+        let mut make = node(NodeKind::Method, "Make", "Owner::Make", 3);
+        make.return_type = Some("Mailer".to_string());
+        let mut blank = node(NodeKind::Method, "Ping", "Owner::Ping", 4);
+        blank.return_type = Some(String::new());
+        let nodes = vec![
+            node(NodeKind::Class, "Owner", "Owner", 1),
+            make,
+            blank,
+            node(NodeKind::Method, "Add", "Owner::Add", 5),
+            node(NodeKind::Property, "Name", "Owner::Name", 6),
+        ];
+        let row = CsharpSurface::of("class Owner {}\n", &nodes);
+        assert_eq!(
+            row.methods,
+            [
+                method("Add", None),
+                method("Make", Some("Mailer")),
+                method("Ping", None)
+            ]
+        );
+        assert!(!row.is_empty());
+    }
+
     #[test]
     fn a_changed_head_seeds_its_name_and_closes_over_deriving_heads() {
         let old = CsharpSurface {
@@ -456,6 +561,7 @@ mod tests {
             globals: vec!["App.Support".to_string()],
             global_statics: vec!["App.Execution.ExpressionBuilder".to_string()],
             heads: vec![head("Reader", &["Base"])],
+            methods: vec![method("Read", Some("Reader"))],
         };
         assert!(seeds(&change(row.clone(), row)).is_empty());
     }
@@ -550,6 +656,7 @@ mod tests {
             globals: vec!["Unit.Support".to_string()],
             global_statics: vec!["Unit.Support.Some".to_string()],
             heads: vec![head("Reader", &["Base", "IDisposable"])],
+            methods: vec![method("Close", None), method("Open", Some("Reader"))],
         };
         assert_eq!(CsharpSurface::decode(&row.encode()), Some(row));
         assert_eq!(CsharpSurface::decode("not json"), None);
