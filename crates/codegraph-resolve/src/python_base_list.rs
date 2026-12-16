@@ -482,7 +482,8 @@ mod tests {
 
     /// The list from the class line to its closing parenthesis, over lines,
     /// past a PEP 695 parameter list, with comments out and strings blank,
-    /// a string prefix with its string, an empty string no triple quote.
+    /// a string prefix with its string, an empty string no triple quote, a
+    /// backslash continuation white space.
     #[test]
     fn a_base_list_is_read_to_its_closing_parenthesis() {
         assert_eq!(read("class A(B, C):\n    pass\n").as_deref(), Some("B, C"));
@@ -503,6 +504,12 @@ mod tests {
             Some("B[\"\" ], f(x)")
         );
         assert_eq!(read("class A \\\n    (B):\n").as_deref(), Some("B"));
+        // A backslash that ends a line in the list joins the next one.
+        assert_eq!(
+            read("class A(Mixin, \\\n        Base):\n").as_deref(),
+            Some("Mixin, Base")
+        );
+        assert_eq!(read("class A(\\\n    B):\n").as_deref(), Some("B"));
         assert_eq!(read("class A(rb\"(\", B):\n").as_deref(), Some("\"\", B"));
         assert_eq!(read("class A(B, 'x\\\n)'):\n").as_deref(), Some("B, \"\""));
         assert_eq!(read("class A:\n    x = (1)\n"), None);
