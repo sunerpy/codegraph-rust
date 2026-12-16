@@ -1288,8 +1288,9 @@ to match.
   (`AttributeUsage(Inherited = false)`). So a class's own
   `[ControllerName("people")]` names `[controller]` `people`, a base's names
   no subclass, one that is no literal gives no route whose template reads
-  `[controller]` (nor any route of a controller whose template comes from a
-  base in another file), and `Lowercontroller` reads `Lower`. colby reads
+  `[controller]` (under a template that comes from a base in another file,
+  none but a route whose action template stands alone), and
+  `Lowercontroller` reads `Lower`. colby reads
   the class name less a case-sensitive `Controller` and no
   `[ControllerName]`. Not read: Asp.Versioning applies the name only to the
   controllers its filter selects (`[ApiController]`, possibly on a base or
