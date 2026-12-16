@@ -28,9 +28,10 @@
 //!   to a ceiling);
 //! - a property, field, constant or event that came, went or moved to
 //!   another type hides its bases' methods of its name from a method group
-//!   or stops hiding them: the method groups waiting for the name are
-//!   retried the same way, and the name is touched for the name lane, as
-//!   an event has no node whose change would touch it.
+//!   or stops hiding them: its name is touched for the name lane, as an
+//!   event has no node whose change would touch it, and when one went or
+//!   moved, the method groups waiting for the name are retried the same
+//!   way (one that only came can resolve none of them).
 //!
 //! The rows are written last, with the other rows. An index without the
 //! marker at [`VERSION`] re-resolves every C# file once and rebuilds the
@@ -322,6 +323,27 @@ fn value_seeds(changes: &CsharpChanges) -> BTreeSet<String> {
     seeds
 }
 
+/// The names of the properties, fields, constants and events a changed
+/// file's rows held and no longer hold where they were: one of the name
+/// went or moved to another type. One that only comes hides methods of its
+/// name, so no parked reference of the name can come to resolve.
+fn left_value_seeds(changes: &CsharpChanges) -> BTreeSet<String> {
+    let mut seeds = BTreeSet::new();
+    for change in changes.changes.values() {
+        let values = |row: Option<&CsharpSurface>| -> BTreeSet<String> {
+            row.map(|row| row.values.iter().cloned().collect())
+                .unwrap_or_default()
+        };
+        let old = values(change.old_row.as_ref());
+        let new = values(change.new_row.as_ref());
+        for qualified in old.difference(&new) {
+            let name = qualified.rsplit("::").next().unwrap_or(qualified);
+            seeds.insert(name.to_string());
+        }
+    }
+    seeds
+}
+
 /// `seeds` and the name of every head (every unchanged file's row and each
 /// changed file's new one) listing a name already reached as a base to
 /// either reader, until none is added.
@@ -401,13 +423,13 @@ pub(crate) fn csharp_refresh(
     // `_maybe.Send`, `worker.Run`, `Make().Send`) is retried by the name
     // lane only up to a per-tail ceiling: the ones parked in unchanged files
     // on a method that came, went or changed what it returns, or on a name
-    // a property, field, constant or event came to hide or stopped hiding,
-    // are retried at their sites instead, however many there are, and
-    // nothing else of their files.
-    let values = value_seeds(changes);
-    refresh.names.extend(values.iter().cloned());
+    // a property, field, constant or event stopped hiding, are retried at
+    // their sites instead, however many there are, and nothing else of
+    // their files. A value member that only comes hides, so it touches its
+    // name (for the edges it takes away) and retries nothing.
+    refresh.names.extend(value_seeds(changes));
     let mut members = method_seeds(changes);
-    members.extend(values);
+    members.extend(left_value_seeds(changes));
     let members: Vec<String> = members.into_iter().collect();
     if !members.is_empty() {
         for (language, reference) in store.unresolved_ref_sites_by_name_tails(&members)? {
