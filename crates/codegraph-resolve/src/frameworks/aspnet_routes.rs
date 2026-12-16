@@ -1439,6 +1439,28 @@ mod tests {
         routes_in_linear_time(&src, (15_000, "/api"), "templates");
     }
 
+    /// A template that is no literal makes no selector: an action's
+    /// selectors, each holding its template-less verbs, are only the ones
+    /// that give routes, however many `[Route]`s name no literal.
+    #[test]
+    fn a_template_that_is_no_literal_makes_no_selector() {
+        let routes: Vec<String> = (0..100).map(|at| format!("Route(R.T{at})")).collect();
+        let verbs: Vec<String> = (0..100)
+            .map(|at| format!("AcceptVerbs(\"V{at}\")"))
+            .collect();
+        let list = format!(
+            "{}, {}, HttpPost(Routes.X), Route(\"x\")",
+            routes.join(", "),
+            verbs.join(", ")
+        );
+        let selectors = selectors_of(&parse_section(&list, 1, 1));
+        let read: Vec<(usize, Option<Option<String>>)> = selectors
+            .iter()
+            .map(|selector| (selector.verbs.len(), selector.template.clone()))
+            .collect();
+        assert_eq!(read, [(100, Some(Some("x".to_string())))]);
+    }
+
     #[test]
     fn preprocessor_lines_are_blanked_after_every_line_terminator() {
         let blanked = blank_directives("a\n  #if X\nb\r#region\u{2028}c\n\u{2029}\t#endif\n#");
