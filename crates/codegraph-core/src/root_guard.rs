@@ -1563,4 +1563,30 @@ mod tests {
             assert_eq!(unparsed_share_refusal(Path::new(path)), None, "{path}");
         }
     }
+
+    /// A drive with no root after it (`C:x`) names a folder below that
+    /// drive's current folder, as `PathBuf::push` and Win32 read it: folded,
+    /// it stays drive-relative, and a `..` above that folder is kept, while a
+    /// `..` at a drive's root stays at the root.
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_relative_path_folds_to_a_drive_relative_path() {
+        for (path, folded) in [
+            (r"C:x", r"C:x"),
+            (r"C:x\y", r"C:x\y"),
+            (r"C:.\x", r"C:x"),
+            (r"C:..\x", r"C:..\x"),
+            (r"C:..\..\x", r"C:..\..\x"),
+            (r"C:a\..\..\x", r"C:..\x"),
+            (r"C:x\..", r"C:"),
+            (r"C:\..\x", r"C:\x"),
+            (r"C:\a\..\x", r"C:\x"),
+        ] {
+            assert_eq!(
+                fold_dots(Path::new(path)).as_os_str(),
+                std::ffi::OsStr::new(folded),
+                "{path}"
+            );
+        }
+    }
 }
