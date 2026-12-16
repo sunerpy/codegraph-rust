@@ -91,6 +91,106 @@ fn a_file_in_a_system_folder_is_refused_as_that_folder() {
     session.finish();
 }
 
+/// `..` in a `projectPath` is folded into the folder before it, as the CLI
+/// and upstream fold it: `proj/../other` names `other`, an unindexed sibling,
+/// and gets the not-indexed error, never an answer from `proj`'s index.
+#[test]
+fn a_dot_dot_in_a_project_path_names_the_folder_it_folds_to() {
+    let scratch = Scratch::new("dot-dot");
+    let project = indexed_project(&scratch);
+    let other = scratch.dir("other");
+    fs::create_dir_all(other.join("src")).unwrap();
+    fs::write(
+        other.join("src/b.ts"),
+        "export function otherOnly() { return 2; }\n",
+    )
+    .unwrap();
+    let launch = scratch.dir("launch");
+    let not_indexed = |what: &str, result: &serde_json::Value| {
+        let body = text(result);
+        assert!(is_error(result), "{what}: {result}");
+        assert!(body.contains("No indexed project found"), "{what}: {body}");
+        assert!(!body.contains("src/a.ts"), "{what}: {body}");
+    };
+
+    let mut session = Session::direct(&scratch, &launch, "dot-dot");
+    for project_path in [
+        project.join("..").join("other"),
+        project.join("..").join("other").join("src").join("b.ts"),
+        project.join("..").join("other/src/missing/x.ts"),
+        project.join("src").join("..").join("..").join("other"),
+    ] {
+        let result = search(&mut session, &project_path, SYMBOL);
+        not_indexed(&project_path.display().to_string(), &result);
+    }
+    // Folded back into the project, a path is inside it.
+    let back = search(
+        &mut session,
+        &other.join("..").join("proj").join("src"),
+        SYMBOL,
+    );
+    assert!(!is_error(&back), "{back}");
+    assert!(text(&back).contains("src/a.ts"), "{back}");
+    session.finish();
+
+    // Relative to a session started in the project.
+    let mut session = Session::direct(&scratch, &project, "dot-dot-in-proj");
+    for raw in ["../other", "../other/src/b.ts"] {
+        let result = session.call(
+            "codegraph_search",
+            json!({ "query": SYMBOL, "projectPath": raw }),
+        );
+        not_indexed(raw, &result);
+    }
+    let status = session.call("codegraph_status", json!({ "projectPath": "../other" }));
+    not_indexed("codegraph_status ../other", &status);
+    session.finish();
+}
+
+/// A link to a file names the file it leads to, and the folder holding that
+/// file is checked too: a link inside a project to `/etc/hosts` is refused
+/// as `/etc` is, a link to a file in a home credential folder as that folder
+/// is, and neither answer holds anything of the file.
+#[cfg(unix)]
+#[test]
+fn a_link_to_a_file_in_a_sensitive_folder_is_refused_for_its_target() {
+    let scratch = Scratch::new("file-link");
+    let project = indexed_project(&scratch);
+    let ssh = scratch.home().join(".ssh");
+    fs::create_dir_all(&ssh).unwrap();
+    let token = "AAAAC3NzaC1lZDI1NTE5AAAAIlinktesttoken";
+    fs::write(
+        ssh.join("known_hosts"),
+        format!("example.com ssh-ed25519 {token}\n"),
+    )
+    .unwrap();
+    let src = project.join("src");
+    let mut links = vec![src.join("kh-link")];
+    std::os::unix::fs::symlink(ssh.join("known_hosts"), &links[0]).unwrap();
+    if Path::new("/etc/hosts").is_file() {
+        let hosts = src.join("hosts-link");
+        std::os::unix::fs::symlink("/etc/hosts", &hosts).unwrap();
+        links.push(hosts);
+    } else {
+        eprintln!("skipped the /etc/hosts link: /etc/hosts is not a file here");
+    }
+    let launch = scratch.dir("launch");
+    let mut session = Session::direct(&scratch, &launch, "file-link");
+    for link in &links {
+        let result = search(&mut session, link, "example");
+        let body = text(&result);
+        assert!(is_error(&result), "{}: {result}", link.display());
+        assert!(body.contains("sensitive"), "{}: {body}", link.display());
+        assert!(!body.contains(token), "{}: {body}", link.display());
+        assert!(!body.contains("src/a.ts"), "{}: {body}", link.display());
+    }
+    // The project's own file is still answered by it.
+    let own = search(&mut session, &src.join("a.ts"), SYMBOL);
+    assert!(!is_error(&own), "{own}");
+    assert!(text(&own).contains("src/a.ts"), "{own}");
+    session.finish();
+}
+
 /// A file in a home credential folder is refused as sensitive, and the answer
 /// holds nothing of the file.
 #[test]

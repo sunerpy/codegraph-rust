@@ -2870,6 +2870,124 @@ mod tests {
         }
     }
 
+    /// `.` and `..` are folded before anything is asked, as the CLI and
+    /// upstream's `path.resolve` fold them: `proj/../other` names `other`,
+    /// so neither the exact pass nor the walk starts inside `proj`, and a
+    /// path folded back into `proj` is inside it.
+    #[test]
+    fn a_dot_dot_is_folded_before_the_project_path_resolves() {
+        let project = PathBuf::from("/work/cg-dots/proj");
+        let indexed = [project.clone()];
+        let probed = std::cell::RefCell::new(Vec::new());
+        let probe = recording_probe(&indexed, &probed);
+        for (raw, cwd) in [
+            ("/work/cg-dots/proj/../other", None),
+            ("/work/cg-dots/proj/../other/src/b.ts", None),
+            ("/work/cg-dots/proj/src/../../other", None),
+            ("../other", Some(project.as_path())),
+            ("src/../../other/x", Some(project.as_path())),
+        ] {
+            probed.borrow_mut().clear();
+            let resolved =
+                resolve_project_arg_with(Some(raw), cwd, None, None, &probe, never_refused);
+            assert!(
+                matches!(resolved, ProjectArg::NotIndexed),
+                "{raw}: {resolved:?}"
+            );
+            assert!(
+                !probed.borrow().contains(&project),
+                "{raw}: probed {:?}",
+                probed.borrow()
+            );
+        }
+        for raw in [
+            "/work/cg-dots/other/../proj/src",
+            "/work/cg-dots/proj/./src/.",
+        ] {
+            match resolve_project_arg_with(Some(raw), None, None, None, &probe, never_refused) {
+                ProjectArg::Walked { root, start } => {
+                    assert_eq!(root, project, "{raw}");
+                    assert_eq!(start, project.join("src"), "{raw}");
+                }
+                other => panic!("{raw} did not walk up to the project: {other:?}"),
+            }
+        }
+    }
+
+    /// The folded candidate is the one checked: `<refused>/x/..` is the
+    /// refused folder itself, refused before anything is probed.
+    #[test]
+    fn the_folded_candidate_is_the_one_checked() {
+        let refused = PathBuf::from("/work/cg-dots").join(SENSITIVE);
+        let probed = std::cell::RefCell::new(Vec::new());
+        let probe = recording_probe(&[], &probed);
+        let raw = refused.join("x").join("..");
+        match resolve_project_arg_with(
+            Some(raw.to_str().unwrap()),
+            None,
+            None,
+            None,
+            &probe,
+            refuse_exact,
+        ) {
+            ProjectArg::Refused(refusal) => assert_eq!(refusal.spelled, refused),
+            other => panic!(
+                "{} was not refused as {}: {other:?}",
+                raw.display(),
+                refused.display()
+            ),
+        }
+        assert!(probed.borrow().is_empty(), "probed {:?}", probed.borrow());
+    }
+
+    /// A link to a file names the file it leads to, and the folder holding
+    /// that file is checked too: a link in a project to a file in a refused
+    /// folder is refused for that folder, as a link to `/etc/hosts` is for
+    /// `/etc`, before anything is probed. A link to an ordinary file is
+    /// answered as the folder holding the link.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_file_in_a_refused_folder_is_refused_for_its_target() {
+        let base = unindexed_dir("walk-link-target");
+        let refused = base.path().join(SENSITIVE);
+        std::fs::create_dir_all(&refused).unwrap();
+        std::fs::write(refused.join("hosts"), "127.0.0.1 localhost\n").unwrap();
+        std::fs::write(base.path().join("notes.txt"), "notes\n").unwrap();
+        let project = base.path().join("proj");
+        let src = project.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::os::unix::fs::symlink(refused.join("hosts"), src.join("hosts-link")).unwrap();
+        std::os::unix::fs::symlink(base.path().join("notes.txt"), src.join("notes-link")).unwrap();
+        let indexed = [project.clone()];
+        let probed = std::cell::RefCell::new(Vec::new());
+        let probe = recording_probe(&indexed, &probed);
+        let link = src.join("hosts-link");
+        match resolve_project_arg_with(
+            Some(link.to_str().unwrap()),
+            None,
+            None,
+            None,
+            &probe,
+            refuse_exact,
+        ) {
+            ProjectArg::Refused(refusal) => {
+                assert_eq!(refusal.spelled, std::fs::canonicalize(&refused).unwrap());
+            }
+            other => panic!("a link to a file in a refused folder was answered: {other:?}"),
+        }
+        assert!(probed.borrow().is_empty(), "probed {:?}", probed.borrow());
+        let ordinary = src.join("notes-link");
+        let resolved = resolve_project_arg_with(
+            Some(ordinary.to_str().unwrap()),
+            None,
+            None,
+            None,
+            &probe,
+            refuse_exact,
+        );
+        assert_eq!(resolved.resolved(), Some(project.as_path()));
+    }
+
     /// On Windows a network path is refused before anything asks the file
     /// system about it: no probe, and no look at whether it names a file.
     #[cfg(windows)]

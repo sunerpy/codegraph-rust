@@ -581,6 +581,71 @@ mod tests {
         );
     }
 
+    /// A checkout whose separate git directory sits in a folder named
+    /// `worktrees` owns that git directory: its own linked worktrees are
+    /// worktrees of it, and a repository whose git directory sits beside it
+    /// in that folder is a repository of its own.
+    #[test]
+    fn a_separate_git_directory_in_a_folder_named_worktrees_is_the_roots_own() {
+        let layout = Layout::new("separate-in-worktrees");
+        let store = layout.dir("store/worktrees");
+        let git_dir = layout.dir("store/worktrees/sep.git");
+        let root = layout.gitfile("sep", &format!("gitdir: {}\n", git_dir.display()));
+        let wt = layout.gitfile(
+            "sep/wt",
+            &format!("gitdir: {}\n", git_dir.join("worktrees/wt").display()),
+        );
+        assert_eq!(git_boundary_below(&wt, &root), worktree(wt.clone(), "wt"));
+        let other = layout.gitfile(
+            "sep/other",
+            &format!("gitdir: {}\n", store.join("other.git").display()),
+        );
+        assert_eq!(
+            git_boundary_below(&other, &root),
+            nested(other.clone(), "other")
+        );
+    }
+
+    /// An index root that is a linked worktree names `<common>/worktrees/<name>`;
+    /// it is read so only when `<common>` is named as a git directory is:
+    /// `.git`, or ending in `.git` as a bare repository usually does. Any
+    /// other `<common>` could as well be a folder holding separate git
+    /// directories, so a worktree nested under such a root counts as a
+    /// repository of its own.
+    #[test]
+    fn a_root_is_a_linked_worktree_only_of_a_folder_named_as_a_git_directory() {
+        let layout = Layout::new("linked-root");
+        let bare = layout.dir("origin.git");
+        let linked = layout.gitfile(
+            "linked",
+            &format!("gitdir: {}\n", bare.join("worktrees/linked").display()),
+        );
+        let sibling = layout.gitfile(
+            "linked/sibling",
+            &format!("gitdir: {}\n", bare.join("worktrees/sibling").display()),
+        );
+        assert_eq!(
+            git_boundary_below(&sibling, &linked),
+            worktree(sibling.clone(), "sibling")
+        );
+        let unnamed = layout.dir("plain-origin");
+        let root = layout.gitfile(
+            "plain-linked",
+            &format!(
+                "gitdir: {}\n",
+                unnamed.join("worktrees/plain-linked").display()
+            ),
+        );
+        let nested_sibling = layout.gitfile(
+            "plain-linked/sibling",
+            &format!("gitdir: {}\n", unnamed.join("worktrees/sibling").display()),
+        );
+        assert_eq!(
+            git_boundary_below(&nested_sibling, &root),
+            nested(nested_sibling.clone(), "sibling")
+        );
+    }
+
     #[test]
     fn the_innermost_git_entry_decides() {
         let layout = Layout::new("innermost");
