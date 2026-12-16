@@ -55,7 +55,7 @@
 //! gives a route. The routes can outnumber the text: each of a
 //! controller's templates combines with each of an action's, as ASP.NET
 //! Core serves every combination. The tests count the steps reading takes
-//! (`step!`) rather than time it.
+//! (`step!`) rather than time it, and see only what counts.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -95,9 +95,12 @@ thread_local! {
 /// builds compile nothing. A loop whose length the text bounds counts what
 /// it reads (a byte, an attribute, a template, a verb copied, a route); a
 /// read within a fixed window ([`MEMBER_WINDOW`], [`CLASS_WINDOW`]) counts
-/// one. The tests bound a source's steps by its bytes and routes, so a
-/// reading that grows faster than they do fails them however loaded the
-/// machine is.
+/// one; an attribute's newlines are counted through [`newlines`], and a
+/// comparison of the verbs [`distinct_verbs`] keeps counts one ([`Kept`]).
+/// The tests bound a source's steps by its bytes and routes, so a reading
+/// whose counted steps grow faster than they do fails them however loaded
+/// the machine is. Only what counts is seen: a loop or search that counts
+/// nothing (a quadratic form written around these helpers) is not.
 macro_rules! step {
     ($n:expr) => {
         #[cfg(test)]
@@ -629,11 +632,7 @@ fn parse_section(inside: &str, first_line: i64, length: i64) -> Vec<Attribute> {
             }
         }
         let at = body_start + start;
-        step!(at - counted);
-        line += inside.as_bytes()[counted..at]
-            .iter()
-            .filter(|&&byte| byte == b'\n')
-            .count() as i64;
+        line += newlines(&inside.as_bytes()[counted..at]);
         counted = at;
         out.push(Attribute {
             name,
@@ -644,6 +643,14 @@ fn parse_section(inside: &str, first_line: i64, length: i64) -> Vec<Attribute> {
         });
     }
     out
+}
+
+/// The newlines in `bytes`, a step each byte ([`step!`]): counting an
+/// attribute's line from its list's start rather than from the attribute
+/// before reads the list again for each attribute, which the tests see.
+fn newlines(bytes: &[u8]) -> i64 {
+    step!(bytes.len());
+    bytes.iter().filter(|&&byte| byte == b'\n').count() as i64
 }
 
 /// The offset `units` UTF-16 code units of the source past `at`, or the
@@ -1069,16 +1076,12 @@ fn selectors_of(attributes: &[Attribute]) -> Selectors {
             });
         }
     }
-    let mut silent_verbs: Vec<String> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for provider in providers.iter().filter(|provider| provider.silent) {
-        for verb in &provider.verbs {
-            step!(1);
-            if seen.insert(verb.as_str()) {
-                silent_verbs.push(verb.clone());
-            }
-        }
-    }
+    let silent_verbs = distinct_verbs(
+        providers
+            .iter()
+            .filter(|provider| provider.silent)
+            .flat_map(|provider| provider.verbs.iter().map(String::as_str)),
+    );
     let any = |verbs: Vec<String>| {
         if verbs.is_empty() {
             vec!["ANY".to_string()]
@@ -1122,6 +1125,33 @@ fn selectors_of(attributes: &[Attribute]) -> Selectors {
         silent: any(silent_verbs),
         list,
     }
+}
+
+/// A verb [`distinct_verbs`] keeps. Comparing two is a step ([`step!`]),
+/// so a search of the kept verbs (`Vec::contains`, quadratic in them) is
+/// seen by the tests.
+#[derive(Clone, Copy)]
+struct Kept<'a>(&'a str);
+
+impl PartialEq for Kept<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        step!(1);
+        self.0 == other.0
+    }
+}
+
+/// `verbs` in order, each once: a step each verb, its first time looked up
+/// in a set.
+fn distinct_verbs<'a>(verbs: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut kept: Vec<Kept<'a>> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for verb in verbs {
+        step!(1);
+        if seen.insert(verb) {
+            kept.push(Kept(verb));
+        }
+    }
+    kept.into_iter().map(|verb| verb.0.to_string()).collect()
 }
 
 /// `text` without its leading and trailing `/`s.
@@ -1463,8 +1493,9 @@ mod tests {
     /// Asserts that reading `shape(n)` and `shape(2 * n)` takes at least
     /// one step and at most [`STEPS_PER_UNIT`] for each byte and route, and
     /// that the steps grow as the bytes and routes do (a quarter more for
-    /// what does not grow with `n`); quadratic, they grow about four times
-    /// over. `check` reads each size's routes.
+    /// what does not grow with `n`); counted steps that are quadratic grow
+    /// about four times over, and a read that counts nothing is not seen
+    /// ([`step!`]). `check` reads each size's routes.
     fn assert_linear(
         what: &str,
         n: usize,
