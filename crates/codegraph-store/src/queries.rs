@@ -2823,7 +2823,8 @@ impl Store {
     /// `name_tail` retry). The whole-name lookup,
     /// [`Self::unresolved_refs_by_names`], never matches them. A tail more
     /// than `per_key_ceiling` such references share is skipped, as
-    /// upstream's per-name ceiling skips names that common.
+    /// upstream's per-name ceiling skips names that common; C# method-group
+    /// values are counted apart ([`is_csharp_member_value`]).
     pub fn unresolved_refs_by_name_tails(
         &self,
         names: &[String],
@@ -2833,29 +2834,30 @@ impl Store {
             return Ok(Vec::new());
         }
         let names: HashSet<&str> = names.iter().map(String::as_str).collect();
-        // Every dotted or colon reference's name and kind first, the rest of
-        // a row read only for the ones chosen (W5-08): the same rows, the
-        // same order.
+        // Every dotted or colon reference's name, kind and language first,
+        // the rest of a row read only for the ones chosen (W5-08): the same
+        // rows, the same order.
         let mut stmt = self.conn.prepare_cached(
-            "SELECT id, reference_name, reference_kind FROM unresolved_refs \
+            "SELECT id, reference_name, reference_kind, language FROM unresolved_refs \
              WHERE instr(reference_name, '.') > 0 OR instr(reference_name, ':') > 0 ORDER BY id",
         )?;
         let rows = stmt
             .query_map([], |row| {
                 let raw_kind = row.get::<_, String>(2)?;
+                let value = is_csharp_member_value(&raw_kind, text_column(row, 3)?);
                 let kind = if raw_kind == "function_ref" {
                     EdgeKind::References
                 } else {
                     parse_edge_kind(raw_kind)?
                 };
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, kind))
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, kind, value))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut buckets: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-        for (index, (_, name, kind)) in rows.iter().enumerate() {
+        let mut buckets: BTreeMap<(String, bool), Vec<usize>> = BTreeMap::new();
+        for (index, (_, name, kind, value)) in rows.iter().enumerate() {
             let tail = reference_name_tail(name, *kind);
             if tail != *name && names.contains(tail.as_str()) {
-                buckets.entry(tail).or_default().push(index);
+                buckets.entry((tail, *value)).or_default().push(index);
             }
         }
         let mut chosen = BTreeSet::new();
@@ -2941,8 +2943,8 @@ impl Store {
     /// touched that the whole-name lookup ([`Self::unresolved_refs_by_names`])
     /// never matches, found in one pass over the table (W5-08), each row once
     /// in id order: a qualified reference by its tail, a tail more than
-    /// `tail_ceiling` share skipped ([`Self::unresolved_refs_by_name_tails`]);
-    /// a PHP call written `\helper()` by its name, and a name of
+    /// `tail_ceiling` share skipped, C# method-group values counted apart
+    /// ([`Self::unresolved_refs_by_name_tails`]); a PHP call written `\helper()` by its name, and a name of
     /// `folded_languages`, in any ASCII case
     /// ([`Self::unresolved_refs_by_folded_names`]); and a PHP call through a
     /// class written with a namespace whose class or member is one of the
@@ -2983,7 +2985,7 @@ impl Store {
                 .collect::<Vec<_>>()
                 .join(",")
         );
-        let mut tails: HashMap<String, Vec<i64>> = HashMap::new();
+        let mut tails: HashMap<(String, bool), Vec<i64>> = HashMap::new();
         let mut chosen = BTreeSet::new();
         {
             let mut stmt = self.conn.prepare_cached(&sql)?;
@@ -2992,13 +2994,14 @@ impl Store {
                 let id: i64 = row.get(0)?;
                 let name = text_column(row, 1)?;
                 let raw_kind = text_column(row, 2)?;
+                let language = text_column(row, 3)?;
                 if name.contains(['.', ':']) {
                     let tail = reference_name_tail_of(name, edge_kind_of(raw_kind)?);
                     if tail != name && exact.contains(tail) {
-                        tails.entry(tail.to_string()).or_default().push(id);
+                        let value = is_csharp_member_value(raw_kind, language);
+                        tails.entry((tail.to_string(), value)).or_default().push(id);
                     }
                 }
-                let language = text_column(row, 3)?;
                 let is_php = language == php;
                 let in_any_case = (is_php || folded_languages.contains(language)) && {
                     let lowered = name.to_ascii_lowercase();
@@ -5079,6 +5082,16 @@ fn python_from_import_aliases(statement: &str) -> Vec<(String, String)> {
 }
 
 /// A text column of `row`, borrowed rather than copied.
+/// Whether a parked row is a C# method-group value through a receiver
+/// (`oN.Count`, upstream #3391): most are property and enum reads, which
+/// link nothing, and a project holds many of a tail. They are counted
+/// against the per-tail retry ceiling apart from every other row, so they
+/// never push a call of the same tail, in C# or in another language, past
+/// it; the C# lane retries them past it (`csharp_surfaces`).
+fn is_csharp_member_value(raw_kind: &str, language: &str) -> bool {
+    raw_kind == "function_ref" && language == Language::CSharp.as_str()
+}
+
 fn text_column<'row>(row: &'row Row<'_>, index: usize) -> rusqlite::Result<&'row str> {
     let value = row.get_ref(index)?;
     value
