@@ -45,8 +45,9 @@
 use std::collections::{BTreeSet, HashSet};
 
 use crate::csharp_types::{
-    csharp_member_head, csharp_supertypes_of, csharp_type_declares_event,
-    innermost_csharp_type_around, is_csharp_type_kind, is_csharp_value_member, member_owner,
+    csharp_declared_supers, csharp_declares_event, csharp_member_head, csharp_owner_name,
+    csharp_supertypes_of, innermost_csharp_type_around, is_csharp_type_kind,
+    is_csharp_type_visible, is_csharp_value_member, member_owner,
 };
 use crate::name_matcher::{
     infer_local_receiver_declaration, match_by_exact_name_as, resolve_method_on_type,
@@ -203,14 +204,21 @@ pub(crate) fn match_csharp_self_call(
 }
 
 /// Whether a property, field, constant or event hides every method named
-/// `member` from a method group on `type_name` (C# member lookup): walked
-/// from the type through its bases by name, level by level (at most 40
-/// types), the nearest level where a type declares the name has one
-/// declaring it as such a member. A method there stops the walk: it hides
-/// its bases' members of the name that are no methods.
+/// `member` from a method group on `type_name` (C# member lookup, §12.5):
+/// walked from the type through its bases by name, level by level (at
+/// most 40 names), the nearest level where a type declares the name has
+/// one declaring it as such a member. A method there stops the walk: it
+/// hides its bases' members of the name that are no methods. A class's
+/// members are its own and its base classes', so past the first level a
+/// class (or struct) walks no interface, an interface its base interfaces;
+/// an explicit interface implementation (`int IA.Level`) is no member by
+/// its name. Of namesake types the one `reference`'s file sees is the
+/// receiver's type, when it sees exactly one; otherwise each counts, and a
+/// value member any of them declares at a level hides (fail closed).
 fn hidden_by_a_value_member(
     type_name: &str,
     member: &str,
+    reference: &RefView,
     context: &dyn ResolutionContext,
 ) -> bool {
     let named = context.get_nodes_by_name_shared(member);
@@ -220,17 +228,33 @@ fn hidden_by_a_value_member(
         if n.language != Language::CSharp {
             continue;
         }
-        let Some(owner) = member_owner(n) else {
+        let Some(owner) = csharp_owner_name(&n.qualified_name) else {
             continue;
         };
-        if n.kind == NodeKind::Method {
+        let method = n.kind == NodeKind::Method;
+        if !method && !is_csharp_value_member(n) {
+            continue;
+        }
+        if csharp_member_head(n, context).explicit {
+            continue;
+        }
+        if method {
             methods.insert(owner);
-        } else if is_csharp_value_member(n) {
+        } else {
             values.insert(owner);
         }
     }
+    let types_named = |name: &str| -> Vec<std::sync::Arc<Node>> {
+        context
+            .get_nodes_by_name_shared(name)
+            .into_iter()
+            .filter(|n| n.language == Language::CSharp && is_csharp_type_kind(n.kind))
+            .collect()
+    };
     let mut level = vec![type_name.to_string()];
     let mut seen: HashSet<String> = HashSet::new();
+    let mut first = true;
+    let mut interface = false;
     while !level.is_empty() && seen.len() < 40 {
         let mut method = false;
         let mut next = Vec::new();
@@ -241,16 +265,43 @@ fn hidden_by_a_value_member(
             if !seen.insert(name.clone()) {
                 continue;
             }
-            if values.contains(name.as_str()) || csharp_type_declares_event(&name, member, context)
-            {
-                return true;
+            let mut decls = types_named(&name);
+            if first {
+                let probe = RefView {
+                    reference_name: name.clone(),
+                    ..reference.clone()
+                };
+                let qualified: BTreeSet<&str> =
+                    decls.iter().map(|d| d.qualified_name.as_str()).collect();
+                let visible: BTreeSet<String> = decls
+                    .iter()
+                    .filter(|d| is_csharp_type_visible(d, &probe, context))
+                    .map(|d| d.qualified_name.clone())
+                    .collect();
+                if qualified.len() > 1 && visible.len() == 1 {
+                    decls.retain(|d| visible.contains(&d.qualified_name));
+                }
+                interface =
+                    !decls.is_empty() && decls.iter().all(|d| d.kind == NodeKind::Interface);
+            } else if !interface {
+                decls.retain(|d| d.kind != NodeKind::Interface);
             }
-            method |= methods.contains(name.as_str());
-            next.extend(csharp_supertypes_of(&name, context).iter().cloned());
+            for decl in &decls {
+                if values.contains(decl.qualified_name.as_str())
+                    || csharp_declares_event(decl, member, context)
+                {
+                    return true;
+                }
+                method |= methods.contains(decl.qualified_name.as_str());
+                if let Some(facts) = context.source_facts(&decl.file_path) {
+                    next.extend(csharp_declared_supers(&facts, decl));
+                }
+            }
         }
         if method {
             return false;
         }
+        first = false;
         level = next;
     }
     false
@@ -308,7 +359,7 @@ pub(crate) fn match_csharp_method_group(
         .rsplit(['.', ':'])
         .next()
         .unwrap_or(generic_free);
-    if hidden_by_a_value_member(simple, member, context) {
+    if hidden_by_a_value_member(simple, member, reference, context) {
         return None;
     }
     let found = resolve_method_on_type(

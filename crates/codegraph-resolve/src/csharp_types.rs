@@ -198,7 +198,7 @@ pub struct CsharpTables {
     /// The types a file's `using Name = …;` aliases name (#2171), by file.
     aliases: Mutex<HashMap<String, Arc<HashMap<String, String>>>>,
     /// The events a file's types declare, each type by its node id, by
-    /// file ([`csharp_type_declares_event`]).
+    /// file ([`csharp_declares_event`]).
     events: Mutex<HashMap<String, FileEvents>>,
     /// What each member's declaration says before its name, by node id
     /// ([`csharp_member_head`]).
@@ -1344,22 +1344,15 @@ fn csharp_file_events(file: &str, context: &dyn ResolutionContext) -> FileEvents
     events
 }
 
-/// Whether a C# type named `type_name` declares an event `member`, in any
-/// of its declarations (partial parts and namesakes alike).
-pub(crate) fn csharp_type_declares_event(
-    type_name: &str,
+/// Whether the C# type declaration `decl` declares an event `member`.
+pub(crate) fn csharp_declares_event(
+    decl: &Node,
     member: &str,
     context: &dyn ResolutionContext,
 ) -> bool {
-    context
-        .get_nodes_by_name_shared(type_name)
+    csharp_file_events(&decl.file_path, context)
         .iter()
-        .filter(|decl| decl.language == Language::CSharp && is_csharp_type_kind(decl.kind))
-        .any(|decl| {
-            csharp_file_events(&decl.file_path, context)
-                .iter()
-                .any(|(owner, name)| owner == &decl.id && name == member)
-        })
+        .any(|(owner, name)| owner == &decl.id && name == member)
 }
 
 /// Whether `n` is a C# member that is no method a member lookup can stop
@@ -1544,7 +1537,8 @@ pub struct CsharpMethod {
 /// `base.`, a typed receiver, a method group or a call's result waits for
 /// a method of its name, and reads what it returns; and the qualified names
 /// of its properties, fields, constants and events (sorted), which hide
-/// their bases' methods of the name from a method group.
+/// their bases' methods of the name from a method group. An explicit
+/// interface implementation is no member by its name and is left out.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CsharpSurface {
     pub globals: Vec<String>,
@@ -1594,19 +1588,23 @@ impl CsharpSurface {
         let mut methods: Vec<CsharpMethod> = nodes
             .iter()
             .filter(|node| node.language == Language::CSharp && node.kind == NodeKind::Method)
-            .map(|node| CsharpMethod {
-                name: node.name.clone(),
-                returns: node
-                    .return_type
-                    .clone()
-                    .filter(|returns| !returns.is_empty()),
-                overrides: csharp_member_head_in(&facts, node).overrides,
+            .filter_map(|node| {
+                let head = csharp_member_head_in(&facts, node);
+                (!head.explicit).then(|| CsharpMethod {
+                    name: node.name.clone(),
+                    returns: node
+                        .return_type
+                        .clone()
+                        .filter(|returns| !returns.is_empty()),
+                    overrides: head.overrides,
+                })
             })
             .collect();
         methods.sort();
         let mut values: BTreeSet<String> = nodes
             .iter()
             .filter(|node| is_csharp_value_member(node))
+            .filter(|node| !csharp_member_head_in(&facts, node).explicit)
             .map(|node| node.qualified_name.clone())
             .collect();
         if source.contains("event") {
