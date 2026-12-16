@@ -2940,6 +2940,19 @@ public class FilesController : VersionedController
         }
     }
 
+    /// A controller whose template comes from a base in another file and
+    /// whose `[ControllerName]` is no literal names no route the base's
+    /// template, read later, may join: only an action template standing
+    /// alone that reads no `[controller]` names one.
+    #[test]
+    fn a_controller_name_that_is_no_literal_names_only_routes_standing_alone() {
+        let src = "[ControllerName(Names.Files)]\npublic class FilesController : VersionedController\n{\n    [HttpGet(\"~/files\")]\n    public IActionResult All() => Ok();\n\n    [HttpGet(\"x\")]\n    public IActionResult X() => Ok();\n}\n";
+        assert_eq!(
+            names(&aspnet("Api/Controllers/FilesController.cs", src)),
+            ["GET /files"]
+        );
+    }
+
     /// KEEP-RUST: colby takes the first class of the name that gives a
     /// template.
     #[test]
