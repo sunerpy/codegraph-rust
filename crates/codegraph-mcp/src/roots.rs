@@ -3358,4 +3358,145 @@ mod tests {
         }
         assert!(probed.borrow().is_empty(), "probed {:?}", probed.borrow());
     }
+
+    thread_local! {
+        /// Every path [`recording_guard`] was asked about, in order, and the
+        /// one spelling it refuses.
+        static GUARD_LOG: std::cell::RefCell<(Vec<PathBuf>, PathBuf)> =
+            const { std::cell::RefCell::new((Vec::new(), PathBuf::new())) };
+    }
+
+    /// A sensitive-folder check that records every path it is asked about
+    /// and refuses only the spelling set in [`GUARD_LOG`], byte for byte: the
+    /// same path joined to a folder or folded is not refused.
+    fn recording_guard(path: &Path) -> Option<Refused> {
+        GUARD_LOG.with(|log| {
+            let mut log = log.borrow_mut();
+            log.0.push(path.to_path_buf());
+            (path.as_os_str() == log.1.as_os_str()).then(|| Refused {
+                kind: RootRefusal::SensitiveHome,
+                spelled: path.to_path_buf(),
+                resolved: None,
+            })
+        })
+    }
+
+    /// The path as given is checked before it is joined to a folder, folded
+    /// or probed, in every kind of session: a spelling that a join or a fold
+    /// changes is checked as it was given (on Windows `\??\C:\x` joined to a
+    /// folder is a folder below it, which no longer reads as `C:\x`). A
+    /// proxied session's relative path is joined to its start only, since
+    /// the check reads a relative path against this process's current
+    /// folder, which is the daemon's. A refused path is the only path
+    /// checked, so nothing else is checked or stat'ed, and nothing is probed.
+    #[test]
+    fn the_path_as_given_is_checked_before_it_is_joined_or_folded() {
+        let cwd = fixture_path("/work/cg-given/cwd");
+        let start = fixture_path("/work/cg-given/start");
+        let nt = PathBuf::from(r"\??\D:\cg-given\home\.ssh");
+        let dotted_absolute = fixture_path("/work/cg-given/x/../cg-sensitive");
+        let dotted = PathBuf::from("x/../cg-sensitive");
+        let mut cases = Vec::new();
+        for base in [
+            RelativeBase::WorkingDirectory(Some(&cwd)),
+            RelativeBase::ServerFolder(Some(&cwd)),
+        ] {
+            for raw in [&nt, &dotted_absolute, &dotted] {
+                cases.push((base, raw.clone(), raw.clone()));
+            }
+        }
+        let proxied = RelativeBase::SessionStart(&start);
+        cases.push((proxied, dotted_absolute.clone(), dotted_absolute.clone()));
+        cases.push((proxied, dotted.clone(), start.join(&dotted)));
+        for (base, raw, checked) in cases {
+            GUARD_LOG.with(|log| *log.borrow_mut() = (Vec::new(), checked.clone()));
+            let probed = std::cell::RefCell::new(Vec::new());
+            let probe = recording_probe(&[], &probed);
+            let raw = raw.to_str().unwrap();
+            let resolved = resolve_project_arg_from_with(
+                Some(raw),
+                base,
+                None,
+                None,
+                &probe,
+                recording_guard,
+            );
+            let guarded = GUARD_LOG.with(|log| std::mem::take(&mut log.borrow_mut().0));
+            assert!(
+                matches!(&resolved, ProjectArg::Refused(refusal)
+                    if refusal.spelled.as_os_str() == checked.as_os_str()),
+                "{base:?} {raw}: {resolved:?}; checked {guarded:?}"
+            );
+            assert_eq!(
+                guarded.iter().map(|path| path.as_os_str()).collect::<Vec<_>>(),
+                [checked.as_os_str()],
+                "{base:?} {raw}: checked"
+            );
+            assert!(
+                probed.borrow().is_empty(),
+                "{base:?} {raw}: probed {:?}",
+                probed.borrow()
+            );
+        }
+    }
+
+    /// On Windows a spelling that Rust's `Path` reads as relative while Win32
+    /// reads it as an absolute path, an NT-namespace path or a drive
+    /// designator that is not a letter, is refused as Win32 reads it in every
+    /// kind of session, before it is joined to the session's folder; so are
+    /// the verbatim and device spellings of a share or a system folder.
+    /// Nothing is probed.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_spelling_is_refused_as_win32_reads_it_in_every_session() {
+        let folder = Path::new(r"C:\cg-given");
+        let mut spellings = vec![
+            (r"\??\C:\Windows".to_owned(), RootRefusal::SensitiveSystem),
+            (r"\\.\C:\Windows".to_owned(), RootRefusal::SensitiveSystem),
+            (
+                r"\??\UNC\127.0.0.1\cg-no-such-share\cg-given".to_owned(),
+                RootRefusal::NetworkPath,
+            ),
+            (
+                r"\\?\UNC\127.0.0.1\cg-no-such-share\cg-given".to_owned(),
+                RootRefusal::NetworkPath,
+            ),
+            (r"\\.\pipe\cg-given".to_owned(), RootRefusal::NetworkPath),
+            (r"+:\cg-given".to_owned(), RootRefusal::NetworkPath),
+        ];
+        if let Some(home) = home_dir() {
+            spellings.push((
+                format!(r"\??\{}", home.join(".ssh").display()),
+                RootRefusal::SensitiveHome,
+            ));
+        }
+        for base in [
+            RelativeBase::WorkingDirectory(Some(folder)),
+            RelativeBase::SessionStart(folder),
+            RelativeBase::ServerFolder(Some(folder)),
+        ] {
+            for (raw, kind) in &spellings {
+                let probed = std::cell::RefCell::new(Vec::new());
+                let probe = recording_probe(&[], &probed);
+                match resolve_project_arg_from_with(
+                    Some(raw),
+                    base,
+                    None,
+                    None,
+                    &probe,
+                    root_guard::sensitive_refusal,
+                ) {
+                    ProjectArg::Refused(refusal) => {
+                        assert_eq!(refusal.kind, *kind, "{base:?} {raw}: {refusal:?}");
+                    }
+                    other => panic!("{base:?} {raw} was not refused: {other:?}"),
+                }
+                assert!(
+                    probed.borrow().is_empty(),
+                    "{base:?} {raw}: probed {:?}",
+                    probed.borrow()
+                );
+            }
+        }
+    }
 }
