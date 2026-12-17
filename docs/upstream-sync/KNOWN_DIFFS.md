@@ -2127,9 +2127,14 @@ how a path is compared are in [`mcp.md`](../mcp.md#sensitive-folders).
   to a file in a sensitive folder, a system folder such as `/etc` included, is
   therefore refused as that folder is, where colby answers as for the folder
   holding the link ([`mcp.md`](../mcp.md#how-an-explicit-projectpath-resolves)).
-  colby checks a path only when it exists; the port checks every candidate,
-  made absolute and with `.` and `..` folded as colby's `path.resolve` does,
-  before it asks the file system anything about it.
+  A session that uses a relative path only when it names an index root
+  (streamable HTTP, a proxied session whose client hello names no start
+  folder) has no file step for a relative path: there a relative path naming
+  such a file or link gets the not-indexed error, as v0.56.0 answers it, and
+  only its absolute spelling is refused. colby checks a path only when it
+  exists; the port checks every candidate, made absolute and with `.` and `..`
+  folded as colby's `path.resolve` does, before it asks the file system
+  anything about it.
 
 ### MCP sessions
 

@@ -1436,22 +1436,26 @@ for a `projectPath` that names the launch folder itself, folded as above.
 A session that does not know the folder it started in reads a relative path
 against the server's own current folder and uses it only when it names an index
 root itself, as before the walk: neither a file's folder nor the walk answers
-it, and the not-indexed error says why. Such a session is a streamable-HTTP
-session, or a proxied session whose client hello names no start folder: an
-older proxy, a session adopted from a client root, a start folder too long for
-the hello or not valid UTF-8, or one the
+it, and the not-indexed error says why. Such a path is probed as spelled, never
+replaced by a file's folder, so the two file checks below do not apply to it: a
+relative path that names a file in a sensitive folder, or a link to one, gets
+the not-indexed error, while its absolute spelling is refused. Such a session
+is a streamable-HTTP session, or a proxied session whose client hello names no
+start folder: an older proxy, a session adopted from a client root, a start
+folder too long for the hello or not valid UTF-8, or one the
 [sensitive-folder](#sensitive-folders) check refuses. An absolute path resolves
 the same way in every session.
 
 Every candidate, folded, is checked against the
 [sensitive folders](#sensitive-folders) before anything else asks the file
-system about it, so on Windows a network path is refused untouched. A file's
-folder is checked again before it is probed, so `/etc/hosts` is refused as
-`/etc` is, and so is the folder holding the file's real path: a link in a
-project to `/etc/hosts` is refused as `/etc` is, and a link to a file in
-`~/.ssh` as `~/.ssh` is. A refused candidate is never probed. The walk only
-asks the folders above a candidate whether they hold an index, and the folder
-it lands on is checked like a candidate before it is opened.
+system about it, so on Windows a network path is refused untouched. When a file
+stands for its folder, that folder is checked again before it is probed, so
+`/etc/hosts` is refused as `/etc` is, and so is the folder holding the file's
+real path: a link in a project to `/etc/hosts` is refused as `/etc` is, and a
+link to a file in `~/.ssh` as `~/.ssh` is. A refused candidate is never
+probed. The walk only asks the folders above a candidate whether they hold an
+index, and the folder it lands on is checked like a candidate before it is
+opened.
 
 The walk crosses git repository boundaries. When the folder the `projectPath`
 names is inside a git repository of its own below the index root that answers
