@@ -2185,10 +2185,8 @@ fn split_member_access(text: &str) -> Option<(&str, bool, &str)> {
     let before = trimmed[..start].trim_end();
     let (object, arrow) = if let Some(object) = before.strip_suffix("->") {
         (object, true)
-    } else if let Some(object) = before.strip_suffix('.') {
-        (object, false)
     } else {
-        return None;
+        (before.strip_suffix('.')?, false)
     };
     let object = object.trim_end();
     (!object.is_empty()).then_some((object, arrow, member))
@@ -2470,9 +2468,7 @@ fn cpp_range_expression(lines: &[&str], line: usize, column: usize) -> Option<St
         } else {
             0
         };
-        let Some(rest) = code.get(from..) else {
-            return None;
-        };
+        let rest = code.get(from..)?;
         for c in rest.chars() {
             match c {
                 '"' | '\'' => return None,
