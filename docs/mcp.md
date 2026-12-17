@@ -1413,18 +1413,20 @@ full set of env-var knobs — timeouts, sweep intervals, watch settings — see
 
 The server builds a call's candidates in one order: the path itself when it is
 absolute; otherwise the path joined to the server's working directory, then the
-path as given; then the default project when the path's last component is the
-default project's folder name. Each candidate has `.` dropped and `..` folded
-into the folder before it, without asking the file system, as the CLI and
-upstream fold a path: `proj/../other` names `other`, and an index of `proj`
-never answers it. A candidate that names a regular file stands for the folder
-holding it, so a file gets the answer its folder gets. The first candidate
+path as given, made absolute against the server process's current folder; then
+the default project when the path's last component is the default project's
+folder name. Each candidate has `.` dropped and `..` folded into the folder
+before it, without asking the file system, as the CLI and upstream fold a path:
+`proj/../other` names `other`, and so does `../../other` from a session that
+started in `proj/src`; an index of `proj` answers neither. A candidate that
+names a regular file stands for the folder holding it, so a file gets the
+answer its folder gets. The first candidate
 that is an index root answers, as it always has. When none is, the nearest
 indexed folder above each candidate, taken in the same order, answers; a path
 that does not exist yet resolves the same way. The walk goes up the folded
 path, never from where a link leads, and it creates and writes nothing:
 [automatic initialization](#automatic-initialization-opt-in) still runs only
-for a `projectPath` that names the launch folder itself.
+for a `projectPath` that names the launch folder itself, folded as above.
 
 Every candidate, folded, is checked against the
 [sensitive folders](#sensitive-folders) before anything else asks the file
@@ -1646,8 +1648,11 @@ these hold:
   session was given, or else its working directory. A call without
   `projectPath` qualifies when the default project is the launch folder. A call
   with one qualifies when the path, taken as absolute or relative to the
-  working directory, is the launch folder itself, compared by file identity, so
-  a link to it or another spelling of it counts. A call about any other folder
+  working directory, with `.` and `..` folded as
+  [resolution](#how-an-explicit-projectpath-resolves) folds them, is the launch
+  folder itself, compared by file identity, so a link to it or another spelling
+  of it counts: `<launch>/link/..` is the launch folder wherever `link` leads,
+  and `x/link/..` is `x`. A call about any other folder
   starts no build: not a parent, not a child, not another `projectPath`.
 - **The client's roots allow it.** When the session asks the client for its
   roots with `roots/list` (source 4 above), a call about the launch folder

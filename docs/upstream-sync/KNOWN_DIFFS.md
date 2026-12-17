@@ -2128,8 +2128,8 @@ how a path is compared are in [`mcp.md`](../mcp.md#sensitive-folders).
   therefore refused as that folder is, where colby answers as for the folder
   holding the link ([`mcp.md`](../mcp.md#how-an-explicit-projectpath-resolves)).
   colby checks a path only when it exists; the port checks every candidate,
-  with `.` and `..` folded as colby's `path.resolve` folds them, before it
-  asks the file system anything about it.
+  made absolute and with `.` and `..` folded as colby's `path.resolve` does,
+  before it asks the file system anything about it.
 
 ### MCP sessions
 
