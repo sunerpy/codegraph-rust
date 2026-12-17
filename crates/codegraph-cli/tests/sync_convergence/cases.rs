@@ -6430,6 +6430,22 @@ pub fn cpp_only_namesake_loses_a_rival() -> Case {
     )
 }
 
+const CPP_WALK_HELD_PAST_A_COMMENTED_USING: &str = "#include <memory>\n#include \"ns/iter.h\"\n// using namespace ns;\nvoid Walk() {\n  std::unique_ptr<Iterator> it;\n  it->Next();\n}\n";
+
+/// [`cpp_only_namesake_gains_a_rival`], the walker's file writing a
+/// using-directive only in a comment, which no lookup reads.
+pub fn cpp_only_namesake_past_a_commented_using_gains_a_rival() -> Case {
+    cpp_lookup_gains_a_class(
+        &[
+            ("ns/iter.h", CPP_OUTER_ITERATOR),
+            ("walk.cc", CPP_WALK_HELD_PAST_A_COMMENTED_USING),
+        ],
+        "other/iter.h",
+        CPP_OTHER_ITERATOR,
+        ("function Walk", "method ns::Iterator::Next"),
+    )
+}
+
 const CPP_BASE_PLAIN: &str =
     "namespace ns {\nclass Base {\n public:\n  void Run() {}\n};\n}  // namespace ns\n";
 const CPP_BASE_WITH_ITERATOR: &str = "namespace ns {\nclass Base {\n public:\n  void Run() {}\n  class Iterator {\n   public:\n    void Prev() {}\n  };\n};\n}  // namespace ns\n";
@@ -6477,6 +6493,44 @@ pub fn cpp_base_loses_a_nested_class_its_derived_method_reads() -> Case {
             "calls",
             "method ns::Iterator::Next",
         )
+}
+
+const CPP_NS_BASE_RUNS: &str =
+    "namespace ns {\nclass Base {\n public:\n  void Run() {}\n};\n}  // namespace ns\n";
+const CPP_INNER_BASE_STOPS: &str = "namespace ns {\nnamespace inner {\nclass Base {\n public:\n  void Stop() {}\n};\n}  // namespace inner\n}  // namespace ns\n";
+const CPP_INNER_DERIVED: &str = "#include \"ns/base.h\"\nnamespace ns {\nnamespace inner {\nclass D : public Base {\n public:\n  void Halt() {}\n};\n}  // namespace inner\n}  // namespace ns\n";
+const CPP_WALK_ON_DERIVED: &str =
+    "#include \"ns/inner/d.h\"\nvoid Walk(ns::inner::D* d) {\n  d->Run();\n}\n";
+
+/// Upstream #2493 and #2530: an unchanged class's base clause writes
+/// `Base`, `ns::Base` until a nearer `ns::inner::Base` comes; the class
+/// then derives from that one, which lacks the method, and the walker's
+/// `d->Run()` through the class has no edge, as on a fresh index.
+pub fn cpp_derived_class_base_moves_to_a_class_that_comes() -> Case {
+    cpp_lookup_gains_a_class(
+        &[
+            ("ns/base.h", CPP_NS_BASE_RUNS),
+            ("ns/inner/d.h", CPP_INNER_DERIVED),
+            ("walk.cc", CPP_WALK_ON_DERIVED),
+        ],
+        "ns/inner/base.h",
+        CPP_INNER_BASE_STOPS,
+        ("function Walk", "method ns::Base::Run"),
+    )
+}
+
+/// [`cpp_derived_class_base_moves_to_a_class_that_comes`] the other way.
+pub fn cpp_derived_class_base_moves_back_when_the_class_goes() -> Case {
+    cpp_lookup_loses_a_class(
+        &[
+            ("ns/base.h", CPP_NS_BASE_RUNS),
+            ("ns/inner/d.h", CPP_INNER_DERIVED),
+            ("walk.cc", CPP_WALK_ON_DERIVED),
+        ],
+        "ns/inner/base.h",
+        CPP_INNER_BASE_STOPS,
+        ("function Walk", "method ns::Base::Run"),
+    )
 }
 
 const CPP_ITERATOR_WITH_CONSTRUCTOR: &str = "namespace ns {\nclass Iterator {\n public:\n  Iterator(int n) {}\n  void Next() {}\n};\n}  // namespace ns\n";
