@@ -2861,19 +2861,33 @@ mod tests {
         assert!(!has_indexed_default_with(None, refuse_tree));
     }
 
+    /// `spelled`, a fixture path written from `/`, as an absolute path on
+    /// this platform: as written on Unix, on drive `C:` with `\` on Windows.
+    /// There a path with a root and no drive is relative: it is read against
+    /// the current drive, as Win32 reads it, so a probe or a guard keyed on
+    /// the bare spelling would never see the candidate resolution builds.
+    fn fixture_path(spelled: &str) -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from(format!("C:{}", spelled.replace('/', "\\")))
+        } else {
+            PathBuf::from(spelled)
+        }
+    }
+
     /// A `projectPath` below an indexed project, existing or not, resolves to
     /// that project by walking up its lexical parents; the folders are asked
     /// in order, from the path itself up to the project.
     #[test]
     fn a_project_path_inside_an_indexed_project_walks_up_to_it() {
-        let project = PathBuf::from("/work/cg-walk/app");
+        let project = fixture_path("/work/cg-walk/app");
         let indexed = [project.clone()];
         let probed = std::cell::RefCell::new(Vec::new());
         let probe = recording_probe(&indexed, &probed);
         for raw in [
-            "/work/cg-walk/app/src",
-            "/work/cg-walk/app/src/missing/x.ts",
+            fixture_path("/work/cg-walk/app/src"),
+            fixture_path("/work/cg-walk/app/src/missing/x.ts"),
         ] {
+            let raw = raw.to_str().unwrap();
             probed.borrow_mut().clear();
             let resolved =
                 resolve_project_arg_with(Some(raw), None, None, None, &probe, never_refused);
@@ -2891,9 +2905,10 @@ mod tests {
         );
         assert_eq!(resolved.resolved(), Some(project.as_path()));
         // Nothing indexed above: still the not-indexed answer.
+        let elsewhere = fixture_path("/elsewhere/cg-walk/x");
         assert!(matches!(
             resolve_project_arg_with(
-                Some("/elsewhere/cg-walk/x"),
+                Some(elsewhere.to_str().unwrap()),
                 None,
                 None,
                 None,
@@ -2968,7 +2983,7 @@ mod tests {
     /// walking up into an index of the refused `/x/sys` is refused.
     #[test]
     fn the_root_a_walk_lands_on_is_checked_too() {
-        let refused = PathBuf::from("/work/cg-walk").join(SENSITIVE);
+        let refused = fixture_path("/work/cg-walk").join(SENSITIVE);
         let indexed = [refused.clone()];
         let probed = std::cell::RefCell::new(Vec::new());
         let probe = recording_probe(&indexed, &probed);
@@ -2990,8 +3005,8 @@ mod tests {
     /// project a bare name matches wins over a folder above the cwd.
     #[test]
     fn an_indexed_candidate_wins_over_a_walk_from_an_earlier_one() {
-        let above_cwd = PathBuf::from("/work/cg-walk/outer");
-        let default = PathBuf::from("/srv/cg-walk/app");
+        let above_cwd = fixture_path("/work/cg-walk/outer");
+        let default = fixture_path("/srv/cg-walk/app");
         let indexed = [above_cwd.clone(), default.clone()];
         let probed = std::cell::RefCell::new(Vec::new());
         let probe = recording_probe(&indexed, &probed);
@@ -3011,8 +3026,9 @@ mod tests {
     #[test]
     fn an_invalid_configuration_is_still_reported_by_a_walking_path() {
         let probe = |_: &Path| RootStatus::Invalid("unsafe root".to_string());
+        let raw = fixture_path("/work/cg-walk/app/src/a.ts");
         match resolve_project_arg_with(
-            Some("/work/cg-walk/app/src/a.ts"),
+            Some(raw.to_str().unwrap()),
             None,
             None,
             None,
@@ -3030,17 +3046,18 @@ mod tests {
     /// path folded back into `proj` is inside it.
     #[test]
     fn a_dot_dot_is_folded_before_the_project_path_resolves() {
-        let project = PathBuf::from("/work/cg-dots/proj");
+        let project = fixture_path("/work/cg-dots/proj");
         let indexed = [project.clone()];
         let probed = std::cell::RefCell::new(Vec::new());
         let probe = recording_probe(&indexed, &probed);
         for (raw, cwd) in [
-            ("/work/cg-dots/proj/../other", None),
-            ("/work/cg-dots/proj/../other/src/b.ts", None),
-            ("/work/cg-dots/proj/src/../../other", None),
-            ("../other", Some(project.as_path())),
-            ("src/../../other/x", Some(project.as_path())),
+            (fixture_path("/work/cg-dots/proj/../other"), None),
+            (fixture_path("/work/cg-dots/proj/../other/src/b.ts"), None),
+            (fixture_path("/work/cg-dots/proj/src/../../other"), None),
+            (PathBuf::from("../other"), Some(project.as_path())),
+            (PathBuf::from("src/../../other/x"), Some(project.as_path())),
         ] {
+            let raw = raw.to_str().unwrap();
             probed.borrow_mut().clear();
             let resolved =
                 resolve_project_arg_with(Some(raw), cwd, None, None, &probe, never_refused);
@@ -3055,9 +3072,10 @@ mod tests {
             );
         }
         for raw in [
-            "/work/cg-dots/other/../proj/src",
-            "/work/cg-dots/proj/./src/.",
+            fixture_path("/work/cg-dots/other/../proj/src"),
+            fixture_path("/work/cg-dots/proj/./src/."),
         ] {
+            let raw = raw.to_str().unwrap();
             match resolve_project_arg_with(Some(raw), None, None, None, &probe, never_refused) {
                 ProjectArg::Walked { root, start } => {
                     assert_eq!(root, project, "{raw}");
@@ -3144,11 +3162,7 @@ mod tests {
     #[test]
     fn a_relative_project_path_is_read_as_the_session_reads_it() {
         let here = std::env::current_dir().unwrap();
-        let base = PathBuf::from(if cfg!(windows) {
-            r"C:\work\cg-rel"
-        } else {
-            "/work/cg-rel"
-        });
+        let base = fixture_path("/work/cg-rel");
         let project = base.join("proj");
         let start = project.join("src");
         let server = base.join("elsewhere");
@@ -3237,11 +3251,11 @@ mod tests {
                 "{start}"
             );
         }
-        let indexed = [PathBuf::from("/work/cg-dots/proj")];
+        let indexed = [fixture_path("/work/cg-dots/proj")];
         let probed = std::cell::RefCell::new(Vec::new());
         let probe = recording_probe(&indexed, &probed);
         assert_eq!(
-            find_nearest_indexed_root_with(Path::new("/work/cg-dots/proj/src/x"), &probe),
+            find_nearest_indexed_root_with(&fixture_path("/work/cg-dots/proj/src/x"), &probe),
             Some(indexed[0].clone())
         );
     }
@@ -3250,7 +3264,7 @@ mod tests {
     /// refused folder itself, refused before anything is probed.
     #[test]
     fn the_folded_candidate_is_the_one_checked() {
-        let refused = PathBuf::from("/work/cg-dots").join(SENSITIVE);
+        let refused = fixture_path("/work/cg-dots").join(SENSITIVE);
         let probed = std::cell::RefCell::new(Vec::new());
         let probe = recording_probe(&[], &probed);
         let raw = refused.join("x").join("..");
