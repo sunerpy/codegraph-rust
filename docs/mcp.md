@@ -1451,11 +1451,17 @@ Before any candidate is built, the path as given is checked against the
 check reads it as Windows does, so an NT-namespace path (`\??\C:\x`) or a drive
 designator that is not a letter (`+:\x`), which Rust's `Path` reads as relative
 and a join would turn into a folder below the session's folder, gets the
-refusal its Windows reading gets. A proxied session's relative path is joined
-to the folder it started in for this check, since the check would otherwise read
-it against the daemon's current folder. Every candidate, folded, is then checked
-the same way before anything else asks the file system about it, so on Windows a
-network path is refused untouched. When a file
+refusal its Windows reading gets. This check does not fold `.` and `..`: the
+real path it compares reads a `..` after a link from where the link leads. So
+`link/..` is refused when the folder above the link's target is one the check
+refuses, `~/.ssh` when `link` leads to `~/.ssh/sub` or `/etc` when it leads to
+`/etc/ssl`, although its candidate folds to the folder holding `link`; the
+refusal names that folder, followed by `(resolves to <real path>)`. A proxied
+session's relative path is joined to the folder it started in for this check,
+since the check would otherwise read it against the daemon's current folder.
+Every candidate, folded, is then checked the same way before anything else asks
+the file system about it, so on Windows a network path is refused untouched.
+When a file
 stands for its folder, that folder is checked again before it is probed, so
 `/etc/hosts` is refused as `/etc` is, and so is the folder holding the file's
 real path: a link in a project to `/etc/hosts` is refused as `/etc` is, and a
@@ -1680,8 +1686,10 @@ these hold:
   [resolution](#how-an-explicit-projectpath-resolves) folds them, is the launch
   folder itself, compared by file identity, so a link to it or another spelling
   of it counts: `<launch>/link/..` is the launch folder wherever `link` leads,
-  and `x/link/..` is `x`. A call about any other folder
-  starts no build: not a parent, not a child, not another `projectPath`.
+  and `x/link/..` is `x`. The path as given is still checked first, as
+  resolution describes, so `link/..` is refused, and nothing is built, when the
+  folder above where `link` leads is a sensitive folder. A call about any other
+  folder starts no build: not a parent, not a child, not another `projectPath`.
 - **The client's roots allow it.** When the session asks the client for its
   roots with `roots/list` (source 4 above), a call about the launch folder
   first waits for the answer, at most 3 seconds in the whole session and no

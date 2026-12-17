@@ -2134,7 +2134,11 @@ how a path is compared are in [`mcp.md`](../mcp.md#sensitive-folders).
   only its absolute spelling is refused. colby checks a path only when it
   exists; the port checks every candidate, made absolute and with `.` and `..`
   folded as colby's `path.resolve` does, before it asks the file system
-  anything about it.
+  anything about it. Before the candidates it checks the path as given, `.` and
+  `..` not folded, and the real path of that spelling reads a `..` after a link
+  from where the link leads: `link/..` is refused when the folder above the
+  link's target is sensitive (`link` leading to `~/.ssh/sub`, or to `/etc/ssl`),
+  where colby answers for the folder `link/..` folds to.
 
 ### MCP sessions
 
