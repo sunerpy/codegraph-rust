@@ -22,6 +22,7 @@ pub mod explore_budget;
 pub(crate) mod explore_gather;
 pub(crate) mod explore_one_symbol;
 pub(crate) mod explore_rank;
+pub(crate) mod git_boundary;
 pub(crate) mod handover;
 pub(crate) mod host_output;
 pub mod instructions;

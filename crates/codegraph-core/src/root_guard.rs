@@ -31,8 +31,10 @@
 //! (`\\server\`, `\\server\\share`): Win32 opens it on the server it names.
 //! Made absolute with `Path` it would read as a folder on the current drive
 //! (`C:\server`), so a caller that makes a path it was given absolute first
-//! asks [`unparsed_share_refusal`] about the path as given. The lexical form is
-//! judged before the file system is asked anything.
+//! asks [`unparsed_share_refusal`] about the path as given, and
+//! [`reads_against_current_dir`] tells it which paths the checks read against
+//! the current directory. The lexical form is judged before the file system is
+//! asked anything.
 //! Paths compare component by component, ignoring case on Windows and macOS,
 //! whose file systems ignore it by default. The home credential folders are
 //! also compared by physical identity, which catches an alias whose spelling
@@ -167,6 +169,19 @@ pub fn unparsed_share_refusal(path: &Path) -> Option<Refused> {
         spelled: path.to_path_buf(),
         resolved: None,
     })
+}
+
+/// Whether the checks read `path`, as given, against the current directory:
+/// it is relative, and on Windows Win32 does not read it as an absolute path
+/// either. An NT-namespace path (`\??\C:\x`), a drive designator that is not
+/// a letter (`+:\x`) and a share `Path` finds no prefix in (`\\server\`) are
+/// relative to `Path`, but the checks read each as the absolute path Win32
+/// opens; joined to a folder, one would name a folder below it instead. A
+/// caller that reads a relative path against a folder of its own joins only
+/// a path this is true of. Nothing is read.
+#[must_use]
+pub fn reads_against_current_dir(path: &Path) -> bool {
+    !is_unparsed_share(path) && !as_win32_reads_it(path).is_absolute()
 }
 
 /// Which question a check answers.
@@ -648,9 +663,16 @@ fn as_win32_reads_it(path: &Path) -> Cow<'_, Path> {
     Cow::Borrowed(path)
 }
 
-/// `path` with `.` dropped and `..` folded lexically; `..` at the root stays
-/// at the root.
-fn fold_dots(path: &Path) -> PathBuf {
+/// `path` with `.` dropped and `..` folded lexically, without asking the file
+/// system; `..` at the root stays at the root. A relative path keeps a
+/// leading `..`, and one that folds away entirely is empty. On Windows a
+/// drive with no root after it stays drive-relative, as `PathBuf::push` and
+/// Win32 read it: `C:x` is a folder below that drive's current folder, and
+/// `C:..\x` keeps its `..`. This is the lexical form the checks compare, so
+/// a caller that folds a path before it asks a check checks the path it goes
+/// on to use.
+#[must_use]
+pub fn fold_dots(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
@@ -659,7 +681,8 @@ fn fold_dots(path: &Path) -> PathBuf {
                 Some(Component::Normal(_)) => {
                     out.pop();
                 }
-                Some(Component::RootDir | Component::Prefix(_)) => {}
+                Some(Component::RootDir) => {}
+                Some(Component::Prefix(_)) if !is_bare_drive(&out) => {}
                 _ => push_name(&mut out, component.as_os_str()),
             },
             Component::Normal(name) => push_name(&mut out, name),
@@ -669,14 +692,28 @@ fn fold_dots(path: &Path) -> PathBuf {
     out
 }
 
+/// Whether `path` is a drive and nothing else, no root after it (`C:` on
+/// Windows): a path that goes on from that drive's current folder.
+fn is_bare_drive(path: &Path) -> bool {
+    let mut components = path.components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(Component::Prefix(prefix)), None)
+            if matches!(prefix.kind(), std::path::Prefix::Disk(_))
+    )
+}
+
 /// `out` with `name` appended as one more component, even a name that
-/// `PathBuf::push` would take for a new root (`D:` on Windows).
+/// `PathBuf::push` would take for a new root (`D:` on Windows). After a
+/// drive with no root, as `PathBuf::push` does, no separator comes first.
 fn push_name(out: &mut PathBuf, name: &std::ffi::OsStr) {
+    let separate = !is_bare_drive(out);
     let mut path = std::mem::take(out).into_os_string();
-    if path
-        .as_encoded_bytes()
-        .last()
-        .is_some_and(|last| *last != b'/' && !(cfg!(windows) && *last == b'\\'))
+    if separate
+        && path
+            .as_encoded_bytes()
+            .last()
+            .is_some_and(|last| *last != b'/' && !(cfg!(windows) && *last == b'\\'))
     {
         path.push(std::path::MAIN_SEPARATOR_STR);
     }
@@ -1557,6 +1594,69 @@ mod tests {
     fn only_windows_reads_two_separators_as_a_share() {
         for path in UNPARSED_SHARES.iter().chain(&PARSED_OR_LOCAL) {
             assert_eq!(unparsed_share_refusal(Path::new(path)), None, "{path}");
+        }
+    }
+
+    /// A path is read against the current directory only when it is relative
+    /// as Win32 reads it too: on Windows an NT-namespace path, a drive
+    /// designator that is not a letter and a share `Path` finds no prefix in
+    /// are read as given, while a rooted path with no drive and a drive with
+    /// no root are read against the current directory, as Win32 reads them.
+    #[test]
+    fn only_a_path_win32_reads_as_relative_is_read_against_the_current_dir() {
+        let (against, as_given): (&[&str], &[&str]) = if cfg!(windows) {
+            (
+                &["proj", r"x\..\y", "", r"\proj", r"C:proj", r"C:..\x"],
+                &[
+                    r"\??\C:\proj",
+                    r"\??\UNC\server\share\x",
+                    r"+:\proj",
+                    r"+:proj",
+                    r"\\server\",
+                    "//server//share/proj",
+                    r"C:\proj",
+                    r"\\?\C:\proj",
+                    r"\\.\pipe\x",
+                    r"\\server\share\x",
+                ],
+            )
+        } else {
+            (
+                &["proj", "x/../y", "", r"\??\C:\proj", r"+:\proj"],
+                &["/proj", "/"],
+            )
+        };
+        for path in against {
+            assert!(reads_against_current_dir(Path::new(path)), "{path}");
+        }
+        for path in as_given {
+            assert!(!reads_against_current_dir(Path::new(path)), "{path}");
+        }
+    }
+
+    /// A drive with no root after it (`C:x`) names a folder below that
+    /// drive's current folder, as `PathBuf::push` and Win32 read it: folded,
+    /// it stays drive-relative, and a `..` above that folder is kept, while a
+    /// `..` at a drive's root stays at the root.
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_relative_path_folds_to_a_drive_relative_path() {
+        for (path, folded) in [
+            (r"C:x", r"C:x"),
+            (r"C:x\y", r"C:x\y"),
+            (r"C:.\x", r"C:x"),
+            (r"C:..\x", r"C:..\x"),
+            (r"C:..\..\x", r"C:..\..\x"),
+            (r"C:a\..\..\x", r"C:..\x"),
+            (r"C:x\..", r"C:"),
+            (r"C:\..\x", r"C:\x"),
+            (r"C:\a\..\x", r"C:\x"),
+        ] {
+            assert_eq!(
+                fold_dots(Path::new(path)).as_os_str(),
+                std::ffi::OsStr::new(folded),
+                "{path}"
+            );
         }
     }
 }

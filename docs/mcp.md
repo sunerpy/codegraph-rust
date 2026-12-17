@@ -1335,8 +1335,11 @@ them by passing an explicit `projectPath`; for single-project setups, pinning
 With no default, a tool call that omits `projectPath` returns normal
 success-shaped text explaining the remedies. If the child scan found several
 indexes, that text and stderr list the sorted candidates. A caller-supplied
-absolute `projectPath` is authoritative and bypasses the ambiguity; an explicit
-path that does not resolve remains an `isError` tool result. The cheap upward
+absolute `projectPath` is authoritative and bypasses the ambiguity: any path
+inside an indexed project, a file included, is answered by that project
+([How an explicit `projectPath` resolves](#how-an-explicit-projectpath-resolves)),
+and an explicit path that resolves to no index remains an `isError` tool
+result. The cheap upward
 probe runs again on relevant requests, while the downward scan is throttled to
 once per five seconds so a project initialized after server startup can be
 adopted without walking the workspace on every call.
@@ -1406,6 +1409,141 @@ clients should leave daemon mode enabled and proxy to the shared process. For th
 full set of env-var knobs — timeouts, sweep intervals, watch settings — see
 [`docs/cli.md`](cli.md).
 
+### How an explicit `projectPath` resolves
+
+The server builds a call's candidates in one order: the path itself when it is
+absolute; otherwise the path joined to the session's folder, then, except in a
+proxied session that names its start folder, the path as given, made absolute
+against the server process's current folder; then the default project when the
+path's last component is the default project's folder name. A direct stdio
+session's folder is its working directory. A session a proxy attaches to the
+project's daemon reads a relative path against the folder it started in (its
+`--path`, or its working directory), which the proxy names in its client hello:
+the daemon's own current folder is the folder of whichever process started it,
+another session's or another project's. Each candidate has `.` dropped and `..`
+folded into the folder before it, without asking the file system, as the CLI and
+upstream fold a path: `proj/../other` names `other`, and so does `../../other`
+from a session that started in `proj/src`; an index of `proj` answers neither. A
+candidate that names a regular file stands for the folder holding it, so a file
+gets the answer its folder gets. The first candidate that is an index root
+answers, as it always has. When none is, the nearest indexed folder above each
+candidate, taken in the same order, answers; a path that does not exist yet
+resolves the same way. The walk goes up the folded path, never from where a link
+leads, and it creates and writes nothing:
+[automatic initialization](#automatic-initialization-opt-in) still runs only
+for a `projectPath` that names the launch folder itself, folded as above.
+
+A session that does not know the folder it started in reads a relative path
+against the server's own current folder and uses it only when it names an index
+root itself, as before the walk: neither a file's folder nor the walk answers
+it, and the not-indexed error says why. Such a path is probed as spelled, never
+replaced by a file's folder, so the two file checks below do not apply to it: a
+relative path that names a file in a sensitive folder, or a link to one, gets
+the not-indexed error, while its absolute spelling is refused. Such a session
+is a streamable-HTTP session, or a proxied session whose client hello names no
+start folder: an older proxy, a session adopted from a client root, a start
+folder too long for the hello or not valid UTF-8, or one the
+[sensitive-folder](#sensitive-folders) check refuses. An absolute path resolves
+the same way in every session.
+
+Before any candidate is built, the path as given is checked against the
+[sensitive folders](#sensitive-folders), and a refused one ends the call. The
+check reads it as Windows does, so an NT-namespace path (`\??\C:\x`) or a drive
+designator that is not a letter (`+:\x`), which Rust's `Path` reads as relative
+and a join would turn into a folder below the session's folder, gets the
+refusal its Windows reading gets. This check does not fold `.` and `..`: the
+real path it compares reads a `..` after a link from where the link leads. So
+`link/..` is refused when the folder above the link's target is one the check
+refuses, `~/.ssh` when `link` leads to `~/.ssh/sub` or `/etc` when it leads to
+`/etc/ssl`, although its candidate folds to the folder holding `link`; the
+refusal names that folder, followed by `(resolves to <real path>)`. A proxied
+session's relative path is joined to the folder it started in for this check,
+since the check would otherwise read it against the daemon's current folder.
+Every candidate, folded, is then checked the same way before anything else asks
+the file system about it, so on Windows a network path is refused untouched.
+When a file
+stands for its folder, that folder is checked again before it is probed, so
+`/etc/hosts` is refused as `/etc` is, and so is the folder holding the file's
+real path: a link in a project to `/etc/hosts` is refused as `/etc` is, and a
+link to a file in `~/.ssh` as `~/.ssh` is. A refused candidate is never
+probed. The walk only asks the folders above a candidate whether they hold an
+index, and the folder it lands on is checked like a candidate before it is
+opened.
+
+The walk crosses git repository boundaries. When the folder the `projectPath`
+names is inside a git repository of its own below the index root that answers
+(an embedded clone, a submodule, a checkout of another repository) and that
+index holds none of the repository's files, typically because a `.gitignore`
+of the parent leaves it out, the call is an `isError` result that says the
+folder is inside its own git repository and that the nearest index holds none
+of its files, never an answer from the parent's code (upstream #2110). When the
+index does hold files of that repository, as for a submodule or embedded clone
+the parent indexes, the index answers. A linked worktree of the index root's
+own repository is not such a repository: the index answers it, with
+[the notice below](#an-index-from-another-git-worktree). This check applies to
+an explicit `projectPath` only; the default project and the CLI's read commands
+walk up as they did before it.
+
+Which repository a folder is in is read from fixed names, without running git:
+each folder from the named one up to, not including, the index root is asked,
+innermost first, about its `.git` entry with `lstat`. A `.git` directory, a link
+or anything else that is not a regular file is a repository of its own. A
+regular `.git` file of at most 4 KiB is read without following a link, and its
+`gitdir:` line is compared as a path, never opened: it names a linked worktree
+of the index root's repository when it is `<that repository's git
+directory>/worktrees/<name>`, and another repository otherwise. The index
+root's git directory is its `.git` directory, or the folder its own `.git` file
+names. When that folder is `<common>/worktrees/<name>` and `<common>` is named
+`.git` or ends in `.git`, the index root is itself a linked worktree and the
+git directory is `<common>`. Any other `<common>` could as well be a folder
+that holds separate git directories, so the folder named is then the git
+directory, and a worktree of `<common>` nested in the index root counts as a
+repository of its own. Both ends are
+compared by their real paths; on Windows a drive however it is written, both
+separators, and on Windows and macOS any case name one folder. Whether the
+index holds the repository's files is one probe of its file table per call, so
+an index that comes to hold them answers without a restart.
+
+### An index from another git worktree
+
+A linked worktree nested in the main checkout (some tools put worktrees under
+ignored folders such as `.claude/worktrees/<name>/`) has no index of its own,
+so a call about it walks up to the main checkout's index and is answered from
+that tree's code, often another branch. When the folder a call is about is in a
+linked worktree of the index root's repository and the index holds none of the
+worktree's files, the answer says so (upstream #155, #3067):
+
+- every read tool's successful answer starts with one line, followed by a blank
+  line:
+  `⚠ CodeGraph results below come from a different git worktree (<index root>), not where you're working (<worktree>) — they may reflect another branch, and symbols changed only here are missing. The user can run "codegraph init" in this worktree for a worktree-local index.`
+- `codegraph_status` shows the warning, quoted, after its heading:
+  `This CodeGraph index belongs to a different git working tree.`, the two
+  folders, and the same sentence about the user's option.
+
+Indexing stays the user's decision, so the agent is told the user can build a
+worktree-local index, never to build one. For a call with `projectPath` the
+folder is the one it names; for a call without one it is the folder the stdio
+session started in (its `--path`, or its working directory). A session a proxy
+attaches to the project's daemon tells the daemon that folder in its client
+hello ([`architecture.md`](architecture.md#daemon-and-watch-lifecycle)); a
+proxy that predates this, or a start folder too long for the hello, gives the
+session no notice. A streamable-HTTP server has no start folder, so only its
+calls with `projectPath` can carry the notice. The CLI's `explore` and `node`
+and the prompt hook's explore carry the same line, and `codegraph status`
+prints the warning for the user ([`cli.md`](cli.md#codegraph-status--an-index-from-another-git-worktree)).
+
+Nothing is said in the main checkout or a folder of it, in a submodule or an
+embedded clone, for a worktree whose files the index holds (a worktree the main
+checkout does not ignore is indexed with it), or once the worktree has an index
+of its own and answers. A call with `projectPath` is answered by the
+worktree's new index at once. A session already running in the worktree keeps
+the default project it resolved when it started, the main checkout's index,
+and its notice, until it is restarted, as upstream's does. The folders are
+classified as in
+[How an explicit `projectPath` resolves](#how-an-explicit-projectpath-resolves),
+without git; a session remembers the classification for each pair of folder
+and index root, so a worktree that gains an index is classified again.
+
 ### Sensitive folders
 
 CodeGraph never opens a sensitive folder as a project. These are refused:
@@ -1460,8 +1598,10 @@ seconds, the system folders' once per process.
 
 Every place that would serve a folder checks it first:
 
-- **`projectPath`:** each candidate is checked, in the order they are tried,
-  before it is probed. A refused candidate ahead of an indexed one ends the call
+- **`projectPath`:** the path as given is checked first, then each candidate,
+  in the order they are tried, before it is probed (see
+  [How an explicit `projectPath` resolves](#how-an-explicit-projectpath-resolves)).
+  A refused path, or a refused candidate ahead of an indexed one, ends the call
   with an `isError` result:
   `Error: Refusing to operate on sensitive directory: <path>`, with
   `sensitive system directory` for a system folder and, on Windows,
@@ -1542,9 +1682,14 @@ these hold:
   session was given, or else its working directory. A call without
   `projectPath` qualifies when the default project is the launch folder. A call
   with one qualifies when the path, taken as absolute or relative to the
-  working directory, is the launch folder itself, compared by file identity, so
-  a link to it or another spelling of it counts. A call about any other folder
-  starts no build: not a parent, not a child, not another `projectPath`.
+  working directory, with `.` and `..` folded as
+  [resolution](#how-an-explicit-projectpath-resolves) folds them, is the launch
+  folder itself, compared by file identity, so a link to it or another spelling
+  of it counts: `<launch>/link/..` is the launch folder wherever `link` leads,
+  and `x/link/..` is `x`. The path as given is still checked first, as
+  resolution describes, so `link/..` is refused, and nothing is built, when the
+  folder above where `link` leads is a sensitive folder. A call about any other
+  folder starts no build: not a parent, not a child, not another `projectPath`.
 - **The client's roots allow it.** When the session asks the client for its
   roots with `roots/list` (source 4 above), a call about the launch folder
   first waits for the answer, at most 3 seconds in the whole session and no

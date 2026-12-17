@@ -491,17 +491,28 @@ mini golden does not hold.
   counted. The row counts, `filesByLanguage` and
   `parsedFilesByLanguage` still count every file
   ([CLI reference](../cli.md#codegraph-status--files-missing-their-symbols)).
-- **`codegraph_status` omits the git-worktree-mismatch warning.** This entry
-  once omitted the `Pending sync:` watcher section (`tools.ts:2936-2944`) and
-  the warning (`tools.ts:2889-2891`) because a static index has no live file
-  watcher and no git probe. That reason no longer holds: the MCP server runs a
-  live watcher, `codegraph_status` renders a `Pending sync:` section, and the
-  git probe is ported (`detect_worktree_index_mismatch`,
-  `crates/codegraph-watch/src/worktree.rs`). No surface calls the probe, so
-  neither `codegraph_status`, the read tools nor CLI `status` warn about a
-  worktree that another checkout's index serves (rows 76 and 129 of
-  [`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md), `PORT` for
-  C-late).
+- **The git-worktree-mismatch warning is decided without git.** This entry
+  once said that `codegraph_status`, the read tools and CLI `status` omitted
+  the warning because no surface called the ported probe (rows 76 and 129 of
+  [`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md)). They now give
+  it, in colby's words for each reader (`sync/worktree.ts` @ `461a5d87`), and a
+  session proxied to a daemon gives it too ([`mcp.md`](../mcp.md#an-index-from-another-git-worktree)).
+  colby asks git (`rev-parse --show-toplevel` and `--git-common-dir`, 5 s
+  each); the port reads fixed `.git` names and compares a worktree's `gitdir:`
+  line with the index root's git directory as a path, never opening what it
+  names. The port also says nothing when the index holds files under the
+  worktree's folder (a worktree the main checkout does not ignore is indexed
+  with it), where colby warns. A layout this reading cannot tell from another
+  repository, such as a `.git` that is a link, counts as a repository of its
+  own: no warning, and for an explicit `projectPath` the not-indexed error
+  when the index holds none of its files. So does a worktree nested in an
+  index root that is itself a linked worktree of a common directory not named
+  `.git` or `*.git`: the root's `.git` file names `<common>/worktrees/<name>`,
+  which the port reads as a worktree's folder only under a common directory so
+  named, since a separate git directory may sit in a folder named `worktrees`
+  too; colby asks git for the common directory. The port's streamable-HTTP
+  server has no start folder, so it gives the warning only for calls with
+  `projectPath`.
 
 These are Tier-2 text-formatting differences (identical input schemas; equal
 output structure), not Tier-3 allowlist rules: they do not change a value the
@@ -2882,6 +2893,25 @@ how a path is compared are in [`mcp.md`](../mcp.md#sensitive-folders).
   checks every child it finds: a refused child is neither listed nor adopted,
   and it still counts, so a second child found beside it is not adopted
   either (`roots.rs`).
+- **A `projectPath` that names a file (KEEP-RUST).** Both answer a file as the
+  folder holding it (upstream #2982). colby checks the file's folder; the port
+  first checks the file itself, by its spelling and its real path, then the
+  folder holding it as spelled, then the folder holding its real path. A link
+  to a file in a sensitive folder, a system folder such as `/etc` included, is
+  therefore refused as that folder is, where colby answers as for the folder
+  holding the link ([`mcp.md`](../mcp.md#how-an-explicit-projectpath-resolves)).
+  A session that uses a relative path only when it names an index root
+  (streamable HTTP, a proxied session whose client hello names no start
+  folder) has no file step for a relative path: there a relative path naming
+  such a file or link gets the not-indexed error, as v0.56.0 answers it, and
+  only its absolute spelling is refused. colby checks a path only when it
+  exists; the port checks every candidate, made absolute and with `.` and `..`
+  folded as colby's `path.resolve` does, before it asks the file system
+  anything about it. Before the candidates it checks the path as given, `.` and
+  `..` not folded, and the real path of that spelling reads a `..` after a link
+  from where the link leads: `link/..` is refused when the folder above the
+  link's target is sensitive (`link` leading to `~/.ssh/sub`, or to `/etc/ssl`),
+  where colby answers for the folder `link/..` folds to.
 
 ### MCP sessions
 

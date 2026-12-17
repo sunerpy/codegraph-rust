@@ -465,15 +465,30 @@ fn absolute_search_path(path: &Path) -> PathBuf {
 }
 
 fn find_nearest_indexed_root(start: &Path) -> Option<PathBuf> {
-    let mut current = start.to_path_buf();
-    loop {
-        if db_exists_for(&current) {
-            return Some(current);
-        }
-        if !current.pop() {
-            return None;
-        }
-    }
+    find_nearest_indexed_root_with(start, &probe_root)
+}
+
+/// The nearest of `start` and its lexical ancestors that `probe` finds
+/// indexed. The walk goes up the path as spelled: it never resolves a link
+/// to carry on from where the link leads. It stops at a folder spelled with
+/// `.` or `..` as its last component, which callers fold away before: `..`
+/// above `../..` would be read against the current folder as a folder below
+/// it.
+fn find_nearest_indexed_root_with(
+    start: &Path,
+    probe: &dyn Fn(&Path) -> RootStatus,
+) -> Option<PathBuf> {
+    start
+        .ancestors()
+        .filter(|ancestor| !ancestor.as_os_str().is_empty())
+        .take_while(|ancestor| {
+            !matches!(
+                ancestor.components().next_back(),
+                Some(std::path::Component::CurDir | std::path::Component::ParentDir)
+            )
+        })
+        .find(|ancestor| matches!(probe(ancestor), RootStatus::Indexed))
+        .map(Path::to_path_buf)
 }
 
 fn eligible_for_subproject_scan(base: &Path) -> bool {
@@ -757,6 +772,17 @@ fn classify_resolve(
 pub enum ProjectArg {
     /// Resolved to an indexed project directory.
     Resolved(PathBuf),
+    /// Resolved to the indexed project at `root` by walking up from `start`,
+    /// the folder the `projectPath` names (a file's folder), which is below
+    /// `root`. Once the index is open, the caller asks whether `start` is in
+    /// a git repository of its own that the index leaves out
+    /// ([`codegraph_watch::git_boundary_below`]).
+    Walked {
+        /// The indexed project that answers.
+        root: PathBuf,
+        /// The folder the walk started from.
+        start: PathBuf,
+    },
     /// A candidate's configured `CODEGRAPH_DIR` is unsafe/aliased/overlapping;
     /// carries the stable `IndexPaths` diagnostic. Fail closed with this rather
     /// than masking it as a generic miss.
@@ -777,7 +803,7 @@ impl ProjectArg {
     /// resolution unit tests (which only assert the resolved/none outcome).
     pub fn resolved(&self) -> Option<&Path> {
         match self {
-            ProjectArg::Resolved(p) => Some(p.as_path()),
+            ProjectArg::Resolved(p) | ProjectArg::Walked { root: p, .. } => Some(p.as_path()),
             _ => None,
         }
     }
@@ -785,18 +811,32 @@ impl ProjectArg {
 
 /// Resolve a caller's `projectPath` to an INDEXED project dir, in the SAME
 /// candidate order both server front-ends use: absolute raw → cwd-join → bare
-/// raw → default-by-basename; `None` raw → the default project. An INDEXED
+/// raw, made absolute against this process's current folder →
+/// default-by-basename; `None` raw → the default project. A candidate
+/// that is a regular file stands for the folder holding it. An INDEXED
 /// candidate wins immediately (a valid configured root is honored even if an
-/// earlier candidate carried a bad config); otherwise the FIRST invalid-config
-/// diagnostic is surfaced (fail closed); otherwise [`ProjectArg::NotIndexed`].
+/// earlier candidate carried a bad config). When none is indexed, each one,
+/// in the same order, is walked up from to the nearest indexed folder above
+/// it ([`ProjectArg::Walked`]); otherwise the FIRST invalid-config diagnostic
+/// is surfaced (fail closed); otherwise [`ProjectArg::NotIndexed`].
 ///
-/// Each candidate, and the default project, is first checked against the
+/// Each candidate has `.` and `..` folded first, without asking the file
+/// system, so `proj/../other` is `other` and never walks up into `proj`.
+/// Each candidate, and the default project, is then checked against the
 /// folders CodeGraph never opens as a project, and a refused one is never
 /// probed: the first refused candidate before an indexed one is
 /// [`ProjectArg::Refused`], a refused default [`ProjectArg::DefaultRefused`].
+/// A file's folder is checked the same way before it is probed, so a file in
+/// a refused folder gets that folder's refusal, and so is the folder holding
+/// the file's real path (a link to `/etc/hosts` gets `/etc`'s refusal) and
+/// the folder a walk lands on. Walking up builds and writes nothing.
 /// Before any candidate is built, a raw path that starts with two separators
 /// and names no share is [`ProjectArg::Refused`] as given
-/// ([`root_guard::unparsed_share_refusal`]; Windows only).
+/// ([`root_guard::unparsed_share_refusal`]; Windows only), and the raw path
+/// as given is checked as a candidate is, so a spelling a join would change
+/// (on Windows `\??\C:\x`, `+:\x`) is refused as it reads; a proxied
+/// session's relative path is joined to its start for that check
+/// ([`root_guard::reads_against_current_dir`]).
 /// `default_refusal` is the session's own refused default (the folder it
 /// started in, a client root it did not adopt), explained to a call without
 /// `projectPath` when no indexed default is left.
@@ -816,6 +856,59 @@ pub fn resolve_project_arg(
     )
 }
 
+/// The folder a session reads a relative `projectPath` against, and whether
+/// a folder inside an index root, read that way, is answered by it.
+#[derive(Clone, Copy, Debug)]
+pub enum RelativeBase<'a> {
+    /// The folder the session runs in, which is its client's (a direct stdio
+    /// session): the path is joined to `cwd`, then to this process's current
+    /// folder, and a folder inside an index root is answered by it.
+    WorkingDirectory(Option<&'a Path>),
+    /// The folder a session proxied to a daemon started in, from its client
+    /// hello. The daemon runs in the folder of whichever process started it,
+    /// so the path is joined to the start only; a folder inside an index root
+    /// is answered by it.
+    SessionStart(&'a Path),
+    /// No folder of the session's is known (a daemon session whose client
+    /// hello gave none, a streamable-HTTP session): the path is joined to
+    /// `cwd`, the server's own folder, then to this process's current folder,
+    /// as before the walk, and used only when it names an index root itself.
+    ServerFolder(Option<&'a Path>),
+}
+
+impl<'a> RelativeBase<'a> {
+    /// The folder a relative path is joined to first.
+    pub fn folder(self) -> Option<&'a Path> {
+        match self {
+            Self::WorkingDirectory(cwd) | Self::ServerFolder(cwd) => cwd,
+            Self::SessionStart(start) => Some(start),
+        }
+    }
+}
+
+/// What a not-indexed answer to a relative `projectPath` adds in a session
+/// that uses one only when it names an index root
+/// ([`RelativeBase::ServerFolder`]).
+pub(crate) const RELATIVE_AS_INDEX_ROOT_ONLY: &str = "This server does not know the folder the session started in: a relative projectPath is read against the server's own folder and used only when it names an index root itself.";
+
+/// [`resolve_project_arg`] for a session that reads a relative `projectPath`
+/// as `base` says.
+pub fn resolve_project_arg_from(
+    raw: Option<&str>,
+    base: RelativeBase<'_>,
+    default_project: Option<&Path>,
+    default_refusal: Option<&Refused>,
+) -> ProjectArg {
+    resolve_project_arg_from_with(
+        raw,
+        base,
+        default_project,
+        default_refusal,
+        &probe_root,
+        root_guard::sensitive_refusal,
+    )
+}
+
 /// [`resolve_project_arg`] with the per-candidate classifier and the
 /// sensitive-folder check injected, so the candidate ORDER and the
 /// indexed/absent/invalid/refused decision are unit-tested without mutating
@@ -825,6 +918,26 @@ pub fn resolve_project_arg(
 fn resolve_project_arg_with(
     raw: Option<&str>,
     cwd: Option<&Path>,
+    default_project: Option<&Path>,
+    default_refusal: Option<&Refused>,
+    probe: &dyn Fn(&Path) -> RootStatus,
+    guard: Guard,
+) -> ProjectArg {
+    resolve_project_arg_from_with(
+        raw,
+        RelativeBase::WorkingDirectory(cwd),
+        default_project,
+        default_refusal,
+        probe,
+        guard,
+    )
+}
+
+/// [`resolve_project_arg_with`] for a session that reads a relative
+/// `projectPath` as `base` says ([`resolve_project_arg_from`]).
+fn resolve_project_arg_from_with(
+    raw: Option<&str>,
+    base: RelativeBase<'_>,
     default_project: Option<&Path>,
     default_refusal: Option<&Refused>,
     probe: &dyn Fn(&Path) -> RootStatus,
@@ -857,42 +970,182 @@ fn resolve_project_arg_with(
     if let Some(refused) = root_guard::unparsed_share_refusal(Path::new(raw)) {
         return ProjectArg::Refused(refused);
     }
-    let raw_path = PathBuf::from(raw);
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if raw_path.is_absolute() {
-        candidates.push(raw_path.clone());
-    } else {
-        if let Some(cwd) = cwd {
-            candidates.push(cwd.join(&raw_path));
+    // The path as given is checked next, before it is joined to a folder,
+    // folded or asked about: the check reads it as Win32 does, while a join
+    // could change what it names (`\??\C:\x` or `+:\x` joined to a folder is
+    // a folder below it). A proxied session's path that the check would read
+    // against this process's current folder, the daemon's, is joined to the
+    // session's start for it, and to nothing else.
+    let given = match base {
+        RelativeBase::SessionStart(start)
+            if root_guard::reads_against_current_dir(Path::new(raw)) =>
+        {
+            start.join(raw)
         }
-        candidates.push(raw_path.clone());
+        _ => PathBuf::from(raw),
+    };
+    if let Some(refused) = guard(&given) {
+        return ProjectArg::Refused(refused);
+    }
+    let raw_path = PathBuf::from(raw);
+    let relative = !raw_path.is_absolute();
+    // `.` and `..` are folded before anything else, as the CLI and upstream
+    // (`path.resolve`) fold them: `proj/../other` names `other`, so neither
+    // the exact pass nor the walk starts inside `proj`.
+    let mut candidates: Vec<PathBuf> = named_candidate(&raw_path, base.folder())
+        .into_iter()
+        .collect();
+    // A proxied session's path is read against its start only: this
+    // process's current folder is the daemon's.
+    if relative && !matches!(base, RelativeBase::SessionStart(_)) {
+        // The path as given is read against this process's current folder,
+        // as `path.resolve` reads it, and made absolute before it is folded:
+        // a leading `..` then names the folder it reads as, and the walk
+        // goes up absolute folders only. It is the first candidate again
+        // when the working directory is this process's, as it is outside
+        // tests, and is not asked twice.
+        let here = folded(&absolute_search_path(&raw_path));
+        if !candidates.contains(&here) {
+            candidates.push(here);
+        }
     }
     if let Some(default) = default_project
         && raw_path.file_name() == default.file_name()
     {
-        candidates.push(default.to_path_buf());
+        candidates.push(folded(default));
     }
+    // Read against a folder that is not the session's, a relative path is
+    // used only when it names an index root, as before the walk: the project
+    // holding the server's folder would otherwise answer for a folder, or a
+    // file's folder, the session never meant.
+    let index_root_only = relative && matches!(base, RelativeBase::ServerFolder(_));
 
     let mut first_invalid: Option<String> = None;
+    let mut starts: Vec<PathBuf> = Vec::with_capacity(candidates.len());
     for candidate in &candidates {
-        // The candidate is the root that would be served, so this also covers
-        // the root it resolves to: the check reads the spelling as Win32 does
-        // and compares its real path too.
+        // The folded candidate is the root that would be served, so this also
+        // covers the root it resolves to: the check reads the spelling as
+        // Win32 does and compares its real path too. It comes before anything
+        // asks the file system about the candidate, so a network path is not
+        // touched.
         if let Some(refused) = guard(candidate) {
             return ProjectArg::Refused(refused);
         }
-        match probe(candidate) {
-            RootStatus::Indexed => return ProjectArg::Resolved(candidate.clone()),
+        // A file names the folder holding it, which is checked in turn:
+        // `/etc/hosts` gets the answer `/etc` gets.
+        let file_folder = if index_root_only {
+            None
+        } else {
+            folder_of_file(candidate)
+        };
+        let start = match file_folder {
+            Some(folder) => {
+                if let Some(refused) = guard(&folder) {
+                    return ProjectArg::Refused(refused);
+                }
+                // A link names the file it leads to, and the folder holding
+                // that file is checked too: a link to `/etc/hosts` gets the
+                // answer `/etc` gets.
+                if let Some(refused) = real_folder_of(candidate).and_then(|real| guard(&real)) {
+                    return ProjectArg::Refused(refused);
+                }
+                folder
+            }
+            None => candidate.clone(),
+        };
+        match probe(&start) {
+            RootStatus::Indexed => return ProjectArg::Resolved(start),
             RootStatus::Invalid(detail) if first_invalid.is_none() => {
                 first_invalid = Some(detail);
             }
             _ => {}
+        }
+        starts.push(start);
+    }
+    // No candidate is an index root: the first one inside one is answered by
+    // it. Only the folders above each start, as folded, are asked, and the
+    // root the walk lands on is checked as a candidate is (`/etc/x` walks up
+    // into an index of `/etc`).
+    for start in starts.iter().filter(|_| !index_root_only) {
+        let Some(above) = start.parent() else {
+            continue;
+        };
+        if let Some(root) = find_nearest_indexed_root_with(above, probe) {
+            if let Some(refused) = guard(&root) {
+                return ProjectArg::Refused(refused);
+            }
+            return ProjectArg::Walked {
+                root,
+                start: start.clone(),
+            };
         }
     }
     match first_invalid {
         Some(detail) => ProjectArg::InvalidConfig(detail),
         None => ProjectArg::NotIndexed,
     }
+}
+
+/// The folder a `projectPath` of `raw` names first: `raw` itself when it is
+/// absolute, else `raw` joined to `cwd`, the server's working directory;
+/// `.` and `..` folded ([`folded`]). `None` for a relative `raw` without a
+/// working directory. It is the first candidate
+/// [`resolve_project_arg`] tries, and the folder automatic initialization
+/// compares with the launch folder, so both read a path the same way.
+pub(crate) fn named_candidate(raw: &Path, cwd: Option<&Path>) -> Option<PathBuf> {
+    if raw.is_absolute() {
+        Some(folded(raw))
+    } else {
+        cwd.map(|cwd| folded(&cwd.join(raw)))
+    }
+}
+
+/// `path` with `.` dropped and `..` folded into the folder before it, without
+/// asking the file system: the lexical form the sensitive-folder check
+/// compares ([`root_guard::fold_dots`]). A relative path that folds away
+/// entirely is the current folder.
+fn folded(path: &Path) -> PathBuf {
+    let folded = root_guard::fold_dots(path);
+    if folded.as_os_str().is_empty() && !path.as_os_str().is_empty() {
+        return PathBuf::from(".");
+    }
+    folded
+}
+
+/// The folder holding `candidate` when it is a regular file, links followed:
+/// a `projectPath` naming a file is answered as the folder holding it. `None`
+/// for anything else, and for a file named with no folder.
+fn folder_of_file(candidate: &Path) -> Option<PathBuf> {
+    std::fs::metadata(candidate)
+        .ok()
+        .filter(std::fs::Metadata::is_file)?;
+    candidate
+        .parent()
+        .filter(|folder| !folder.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+}
+
+/// The folder holding the file `candidate` really is, links followed: for a
+/// link, the folder of the file it leads to. `None` when its real path cannot
+/// be read; the candidate's own check has then compared the real path of its
+/// nearest folder that resolves.
+fn real_folder_of(candidate: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(candidate)
+        .ok()?
+        .parent()
+        .map(Path::to_path_buf)
+}
+
+/// The tool error for an explicit `projectPath` whose folder is in
+/// `repository`, a git repository of its own below `index_root`, the nearest
+/// index above it, which holds none of that repository's files (upstream
+/// #2110): answering from that index would answer about the parent's code.
+pub(crate) fn nested_repository_message(raw: &str, repository: &Path, index_root: &Path) -> String {
+    format!(
+        "No indexed project found for projectPath {raw:?}: it is inside its own git repository, {}, and the nearest index, at {}, holds none of that repository's files (a .gitignore may leave the repository out of it). {ASK_BEFORE_INIT}",
+        crate::auto_init::shown(repository),
+        crate::auto_init::shown(index_root),
+    )
 }
 
 /// The actionable tool-error text for an unsafe/aliased configured root, shared
@@ -1910,8 +2163,9 @@ mod tests {
     #[test]
     fn resolve_project_arg_indexed_candidate_wins_over_earlier_invalid() {
         let cwd = PathBuf::from("/tmp/cg-stub-cwd");
-        let bare = PathBuf::from("proj");
-        let joined = cwd.join(&bare);
+        // The path as given, read against this process's current folder.
+        let bare = std::env::current_dir().unwrap().join("proj");
+        let joined = cwd.join("proj");
         let probe = stub_probe(vec![
             (joined, RootStatus::Invalid("bad".to_string())),
             (bare.clone(), RootStatus::Indexed),
@@ -1930,8 +2184,9 @@ mod tests {
     #[test]
     fn resolve_project_arg_reports_first_invalid_in_candidate_order() {
         let cwd = PathBuf::from("/tmp/cg-stub-cwd2");
-        let bare = PathBuf::from("proj");
-        let joined = cwd.join(&bare);
+        // The path as given, read against this process's current folder.
+        let bare = std::env::current_dir().unwrap().join("proj");
+        let joined = cwd.join("proj");
         let probe = stub_probe(vec![
             (joined, RootStatus::Invalid("first-invalid".to_string())),
             (bare, RootStatus::Invalid("second-invalid".to_string())),
@@ -2625,5 +2880,641 @@ mod tests {
         assert!(!has_indexed_default_with(Some(&sensitive), refuse_tree));
         assert!(has_indexed_default_with(Some(project.path()), refuse_tree));
         assert!(!has_indexed_default_with(None, refuse_tree));
+    }
+
+    /// `spelled`, a fixture path written from `/`, as an absolute path on
+    /// this platform: as written on Unix, on drive `C:` with `\` on Windows.
+    /// There a path with a root and no drive is relative: it is read against
+    /// the current drive, as Win32 reads it, so a probe or a guard keyed on
+    /// the bare spelling would never see the candidate resolution builds.
+    fn fixture_path(spelled: &str) -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from(format!("C:{}", spelled.replace('/', "\\")))
+        } else {
+            PathBuf::from(spelled)
+        }
+    }
+
+    /// A `projectPath` below an indexed project, existing or not, resolves to
+    /// that project by walking up its lexical parents; the folders are asked
+    /// in order, from the path itself up to the project.
+    #[test]
+    fn a_project_path_inside_an_indexed_project_walks_up_to_it() {
+        let project = fixture_path("/work/cg-walk/app");
+        let indexed = [project.clone()];
+        let probed = std::cell::RefCell::new(Vec::new());
+        let probe = recording_probe(&indexed, &probed);
+        for raw in [
+            fixture_path("/work/cg-walk/app/src"),
+            fixture_path("/work/cg-walk/app/src/missing/x.ts"),
+        ] {
+            let raw = raw.to_str().unwrap();
+            probed.borrow_mut().clear();
+            let resolved =
+                resolve_project_arg_with(Some(raw), None, None, None, &probe, never_refused);
+            assert_eq!(resolved.resolved(), Some(project.as_path()), "{raw}");
+            assert_eq!(probed.borrow().last(), Some(&project), "{raw}");
+        }
+        // Relative to the cwd as well.
+        let resolved = resolve_project_arg_with(
+            Some("src/lib"),
+            Some(&project),
+            None,
+            None,
+            &probe,
+            never_refused,
+        );
+        assert_eq!(resolved.resolved(), Some(project.as_path()));
+        // Nothing indexed above: still the not-indexed answer.
+        let elsewhere = fixture_path("/elsewhere/cg-walk/x");
+        assert!(matches!(
+            resolve_project_arg_with(
+                Some(elsewhere.to_str().unwrap()),
+                None,
+                None,
+                None,
+                &probe,
+                never_refused
+            ),
+            ProjectArg::NotIndexed
+        ));
+    }
+
+    /// A candidate that is a regular file stands for the folder holding it.
+    #[test]
+    fn a_project_path_naming_a_file_resolves_through_its_folder() {
+        let project = unindexed_dir("walk-file");
+        let src = project.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.ts"), "export const a = 1;\n").unwrap();
+        let indexed = [project.path().to_path_buf()];
+        let probed = std::cell::RefCell::new(Vec::new());
+        let probe = recording_probe(&indexed, &probed);
+        let raw = src.join("a.ts");
+        let resolved = resolve_project_arg_with(
+            Some(raw.to_str().unwrap()),
+            None,
+            None,
+            None,
+            &probe,
+            never_refused,
+        );
+        assert_eq!(resolved.resolved(), Some(project.path()));
+        // A file whose folder is itself the indexed project.
+        let at_root = project.path().join("README.md");
+        std::fs::write(&at_root, "# x\n").unwrap();
+        let resolved = resolve_project_arg_with(
+            Some(at_root.to_str().unwrap()),
+            None,
+            None,
+            None,
+            &probe,
+            never_refused,
+        );
+        assert_eq!(resolved.resolved(), Some(project.path()));
+    }
+
+    /// A file in a folder the guard refuses gets that folder's refusal, as
+    /// `/etc/hosts` gets `/etc`'s; the folder is checked before it is probed.
+    #[test]
+    fn a_file_in_a_refused_folder_is_refused_as_that_folder() {
+        let base = unindexed_dir("walk-refused-file");
+        let refused = base.path().join(SENSITIVE);
+        std::fs::create_dir_all(&refused).unwrap();
+        std::fs::write(refused.join("hosts"), "127.0.0.1 localhost\n").unwrap();
+        let indexed = [refused.clone()];
+        let probed = std::cell::RefCell::new(Vec::new());
+        let probe = recording_probe(&indexed, &probed);
+        let raw = refused.join("hosts");
+        match resolve_project_arg_with(
+            Some(raw.to_str().unwrap()),
+            None,
+            None,
+            None,
+            &probe,
+            refuse_exact,
+        ) {
+            ProjectArg::Refused(refusal) => assert_eq!(refusal.spelled, refused),
+            other => panic!("a file in a refused folder was not refused: {other:?}"),
+        }
+        assert!(!probed.borrow().contains(&refused), "{:?}", probed.borrow());
+    }
+
+    /// The root the walk lands on is checked like a candidate: `/x/sys/a`
+    /// walking up into an index of the refused `/x/sys` is refused.
+    #[test]
+    fn the_root_a_walk_lands_on_is_checked_too() {
+        let refused = fixture_path("/work/cg-walk").join(SENSITIVE);
+        let indexed = [refused.clone()];
+        let probed = std::cell::RefCell::new(Vec::new());
+        let probe = recording_probe(&indexed, &probed);
+        let raw = refused.join("missing/x");
+        match resolve_project_arg_with(
+            Some(raw.to_str().unwrap()),
+            None,
+            None,
+            None,
+            &probe,
+            refuse_exact,
+        ) {
+            ProjectArg::Refused(refusal) => assert_eq!(refusal.spelled, refused),
+            other => panic!("the root the walk landed on was not refused: {other:?}"),
+        }
+    }
+
+    /// An indexed candidate is used as it was before any walk: the default
+    /// project a bare name matches wins over a folder above the cwd.
+    #[test]
+    fn an_indexed_candidate_wins_over_a_walk_from_an_earlier_one() {
+        let above_cwd = fixture_path("/work/cg-walk/outer");
+        let default = fixture_path("/srv/cg-walk/app");
+        let indexed = [above_cwd.clone(), default.clone()];
+        let probed = std::cell::RefCell::new(Vec::new());
+        let probe = recording_probe(&indexed, &probed);
+        let resolved = resolve_project_arg_with(
+            Some("app"),
+            Some(&above_cwd.join("inner")),
+            Some(&default),
+            None,
+            &probe,
+            never_refused,
+        );
+        assert_eq!(resolved.resolved(), Some(default.as_path()));
+    }
+
+    /// An unsafe `CODEGRAPH_DIR` is still the configuration error, wherever
+    /// the walk goes.
+    #[test]
+    fn an_invalid_configuration_is_still_reported_by_a_walking_path() {
+        let probe = |_: &Path| RootStatus::Invalid("unsafe root".to_string());
+        let raw = fixture_path("/work/cg-walk/app/src/a.ts");
+        match resolve_project_arg_with(
+            Some(raw.to_str().unwrap()),
+            None,
+            None,
+            None,
+            &probe,
+            never_refused,
+        ) {
+            ProjectArg::InvalidConfig(detail) => assert_eq!(detail, "unsafe root"),
+            other => panic!("expected InvalidConfig, got {other:?}"),
+        }
+    }
+
+    /// `.` and `..` are folded before anything is asked, as the CLI and
+    /// upstream's `path.resolve` fold them: `proj/../other` names `other`,
+    /// so neither the exact pass nor the walk starts inside `proj`, and a
+    /// path folded back into `proj` is inside it.
+    #[test]
+    fn a_dot_dot_is_folded_before_the_project_path_resolves() {
+        let project = fixture_path("/work/cg-dots/proj");
+        let indexed = [project.clone()];
+        let probed = std::cell::RefCell::new(Vec::new());
+        let probe = recording_probe(&indexed, &probed);
+        for (raw, cwd) in [
+            (fixture_path("/work/cg-dots/proj/../other"), None),
+            (fixture_path("/work/cg-dots/proj/../other/src/b.ts"), None),
+            (fixture_path("/work/cg-dots/proj/src/../../other"), None),
+            (PathBuf::from("../other"), Some(project.as_path())),
+            (PathBuf::from("src/../../other/x"), Some(project.as_path())),
+        ] {
+            let raw = raw.to_str().unwrap();
+            probed.borrow_mut().clear();
+            let resolved =
+                resolve_project_arg_with(Some(raw), cwd, None, None, &probe, never_refused);
+            assert!(
+                matches!(resolved, ProjectArg::NotIndexed),
+                "{raw}: {resolved:?}"
+            );
+            assert!(
+                !probed.borrow().contains(&project),
+                "{raw}: probed {:?}",
+                probed.borrow()
+            );
+        }
+        for raw in [
+            fixture_path("/work/cg-dots/other/../proj/src"),
+            fixture_path("/work/cg-dots/proj/./src/."),
+        ] {
+            let raw = raw.to_str().unwrap();
+            match resolve_project_arg_with(Some(raw), None, None, None, &probe, never_refused) {
+                ProjectArg::Walked { root, start } => {
+                    assert_eq!(root, project, "{raw}");
+                    assert_eq!(start, project.join("src"), "{raw}");
+                }
+                other => panic!("{raw} did not walk up to the project: {other:?}"),
+            }
+        }
+    }
+
+    /// A probe that reads a relative path against this process's current
+    /// folder, as the file system does, and finds an index only at `indexed`.
+    /// It records every path it is asked about, as given.
+    fn current_folder_probe<'a>(
+        indexed: &'a Path,
+        probed: &'a std::cell::RefCell<Vec<PathBuf>>,
+    ) -> impl Fn(&Path) -> RootStatus + 'a {
+        let here = std::env::current_dir().unwrap();
+        move |candidate: &Path| {
+            probed.borrow_mut().push(candidate.to_path_buf());
+            if root_guard::fold_dots(&here.join(candidate)) == indexed {
+                RootStatus::Indexed
+            } else {
+                RootStatus::Absent
+            }
+        }
+    }
+
+    /// The path as given is read against this process's current folder, as
+    /// upstream's `path.resolve` reads it, and made absolute before it is
+    /// folded: from a session in a folder inside a project, `../../other`
+    /// names the project's sibling, and the walk asks only absolute folders,
+    /// so `..` is never read as a folder above `../..`.
+    #[test]
+    fn a_relative_project_path_is_read_against_the_current_folder() {
+        let here = std::env::current_dir().unwrap();
+        let project = here.parent().unwrap().to_path_buf();
+        let probed = std::cell::RefCell::new(Vec::new());
+        let probe = current_folder_probe(&project, &probed);
+        for cwd in [Some(here.as_path()), None] {
+            for raw in [
+                "../../cg-r2-missing-other",
+                "../../cg-r2-missing-other/src/b.ts",
+                "../../cg-r2-missing-other/src/missing/x.ts",
+                "x/../../../cg-r2-missing-other",
+            ] {
+                probed.borrow_mut().clear();
+                let resolved =
+                    resolve_project_arg_with(Some(raw), cwd, None, None, &probe, never_refused);
+                assert!(
+                    matches!(resolved, ProjectArg::NotIndexed),
+                    "{raw} from {cwd:?}: {resolved:?}"
+                );
+                assert!(
+                    probed.borrow().iter().all(|path| path.is_absolute()),
+                    "{raw} from {cwd:?}: probed {:?}",
+                    probed.borrow()
+                );
+            }
+        }
+        // A name of an index in the current folder resolves to its absolute
+        // path.
+        let named = here.join("cg-r2-missing-sub");
+        let probed = std::cell::RefCell::new(Vec::new());
+        let probe = current_folder_probe(&named, &probed);
+        let resolved = resolve_project_arg_with(
+            Some("cg-r2-missing-sub"),
+            None,
+            None,
+            None,
+            &probe,
+            never_refused,
+        );
+        assert_eq!(resolved.resolved(), Some(named.as_path()), "{resolved:?}");
+    }
+
+    /// Which folders a relative `projectPath` makes resolution ask, as each
+    /// kind of session reads it. A proxied session's path is read against
+    /// its start only, never against this process's current folder, which
+    /// is the daemon's, and walked up from. In a session that knows no folder
+    /// of its own the path is asked about as an index root only: no file's
+    /// folder, no walk. An absolute path is read the same way in every
+    /// session.
+    #[test]
+    fn a_relative_project_path_is_read_as_the_session_reads_it() {
+        let here = std::env::current_dir().unwrap();
+        let base = fixture_path("/work/cg-rel");
+        let project = base.join("proj");
+        let start = project.join("src");
+        let server = base.join("elsewhere");
+        let indexed = [project.clone()];
+        let probed = std::cell::RefCell::new(Vec::new());
+        let probe = recording_probe(&indexed, &probed);
+        let resolve = |raw: &str, relative: RelativeBase<'_>| {
+            probed.borrow_mut().clear();
+            let resolved = resolve_project_arg_from_with(
+                Some(raw),
+                relative,
+                None,
+                None,
+                &probe,
+                never_refused,
+            );
+            (resolved, probed.borrow().clone())
+        };
+
+        // Proxied: `x` is `proj/src/x`, answered by `proj`; nothing under
+        // this process's current folder is asked.
+        let (resolved, asked) = resolve("x", RelativeBase::SessionStart(&start));
+        match resolved {
+            ProjectArg::Walked { root, start: from } => {
+                assert_eq!(root, project);
+                assert_eq!(from, start.join("x"));
+            }
+            other => panic!("`x` from the start: {other:?}"),
+        }
+        assert_eq!(asked.first(), Some(&start.join("x")), "{asked:?}");
+        assert!(
+            asked.iter().all(|path| !path.starts_with(&here)),
+            "{asked:?}"
+        );
+        let (resolved, asked) = resolve("..", RelativeBase::SessionStart(&start));
+        assert_eq!(resolved.resolved(), Some(project.as_path()), "{resolved:?}");
+        assert_eq!(asked, vec![project.clone()]);
+
+        // No folder of the session's: the server's folder and this
+        // process's current folder are asked, as index roots, and nothing
+        // else.
+        let (resolved, asked) = resolve("x", RelativeBase::ServerFolder(Some(&server)));
+        assert!(matches!(resolved, ProjectArg::NotIndexed), "{resolved:?}");
+        assert_eq!(asked, vec![server.join("x"), folded(&here.join("x"))]);
+        let (resolved, _) = resolve("../proj", RelativeBase::ServerFolder(Some(&server)));
+        assert_eq!(resolved.resolved(), Some(project.as_path()), "{resolved:?}");
+
+        // The working directory: walked up from, this process's current
+        // folder asked too.
+        let (resolved, asked) = resolve("x", RelativeBase::WorkingDirectory(Some(&start)));
+        assert_eq!(resolved.resolved(), Some(project.as_path()), "{resolved:?}");
+        assert!(asked.contains(&folded(&here.join("x"))), "{asked:?}");
+
+        let inside = start.join("x");
+        let absolute = inside.to_str().unwrap();
+        for relative in [
+            RelativeBase::SessionStart(&start),
+            RelativeBase::ServerFolder(Some(&server)),
+            RelativeBase::WorkingDirectory(Some(&server)),
+        ] {
+            let (resolved, _) = resolve(absolute, relative);
+            assert_eq!(
+                resolved.resolved(),
+                Some(project.as_path()),
+                "{relative:?}: {resolved:?}"
+            );
+        }
+    }
+
+    /// The walk goes up absolute folders only. Were a path spelled with `.`
+    /// or `..` to reach it, the walk stops there: `..` above `../..` is a
+    /// folder below it, read against the current folder.
+    #[test]
+    fn the_walk_stops_at_a_folder_spelled_with_dots() {
+        let probe = |candidate: &Path| {
+            if candidate == Path::new("..") || candidate == Path::new(".") {
+                RootStatus::Indexed
+            } else {
+                RootStatus::Absent
+            }
+        };
+        for start in ["../../other", "../other/src", "./x"] {
+            assert_eq!(
+                find_nearest_indexed_root_with(Path::new(start), &probe),
+                None,
+                "{start}"
+            );
+        }
+        let indexed = [fixture_path("/work/cg-dots/proj")];
+        let probed = std::cell::RefCell::new(Vec::new());
+        let probe = recording_probe(&indexed, &probed);
+        assert_eq!(
+            find_nearest_indexed_root_with(&fixture_path("/work/cg-dots/proj/src/x"), &probe),
+            Some(indexed[0].clone())
+        );
+    }
+
+    /// The folded candidate is the one checked: `<refused>/x/..` is the
+    /// refused folder itself, refused before anything is probed.
+    #[test]
+    fn the_folded_candidate_is_the_one_checked() {
+        let refused = fixture_path("/work/cg-dots").join(SENSITIVE);
+        let probed = std::cell::RefCell::new(Vec::new());
+        let probe = recording_probe(&[], &probed);
+        let raw = refused.join("x").join("..");
+        match resolve_project_arg_with(
+            Some(raw.to_str().unwrap()),
+            None,
+            None,
+            None,
+            &probe,
+            refuse_exact,
+        ) {
+            ProjectArg::Refused(refusal) => assert_eq!(refusal.spelled, refused),
+            other => panic!(
+                "{} was not refused as {}: {other:?}",
+                raw.display(),
+                refused.display()
+            ),
+        }
+        assert!(probed.borrow().is_empty(), "probed {:?}", probed.borrow());
+    }
+
+    /// A link to a file names the file it leads to, and the folder holding
+    /// that file is checked too: a link in a project to a file in a refused
+    /// folder is refused for that folder, as a link to `/etc/hosts` is for
+    /// `/etc`, before anything is probed. A link to an ordinary file is
+    /// answered as the folder holding the link.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_file_in_a_refused_folder_is_refused_for_its_target() {
+        let base = unindexed_dir("walk-link-target");
+        let refused = base.path().join(SENSITIVE);
+        std::fs::create_dir_all(&refused).unwrap();
+        std::fs::write(refused.join("hosts"), "127.0.0.1 localhost\n").unwrap();
+        std::fs::write(base.path().join("notes.txt"), "notes\n").unwrap();
+        let project = base.path().join("proj");
+        let src = project.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::os::unix::fs::symlink(refused.join("hosts"), src.join("hosts-link")).unwrap();
+        std::os::unix::fs::symlink(base.path().join("notes.txt"), src.join("notes-link")).unwrap();
+        let indexed = [project.clone()];
+        let probed = std::cell::RefCell::new(Vec::new());
+        let probe = recording_probe(&indexed, &probed);
+        let link = src.join("hosts-link");
+        match resolve_project_arg_with(
+            Some(link.to_str().unwrap()),
+            None,
+            None,
+            None,
+            &probe,
+            refuse_exact,
+        ) {
+            ProjectArg::Refused(refusal) => {
+                assert_eq!(refusal.spelled, std::fs::canonicalize(&refused).unwrap());
+            }
+            other => panic!("a link to a file in a refused folder was answered: {other:?}"),
+        }
+        assert!(probed.borrow().is_empty(), "probed {:?}", probed.borrow());
+        let ordinary = src.join("notes-link");
+        let resolved = resolve_project_arg_with(
+            Some(ordinary.to_str().unwrap()),
+            None,
+            None,
+            None,
+            &probe,
+            refuse_exact,
+        );
+        assert_eq!(resolved.resolved(), Some(project.as_path()));
+    }
+
+    /// On Windows a network path is refused before anything asks the file
+    /// system about it: no probe, and no look at whether it names a file.
+    #[cfg(windows)]
+    #[test]
+    fn a_network_project_path_is_refused_before_any_probe() {
+        let probed = std::cell::RefCell::new(Vec::new());
+        let probe = recording_probe(&[], &probed);
+        for raw in [r"\\server\share\proj\a.ts", r"\\?\UNC\server\share\proj"] {
+            match resolve_project_arg_with(
+                Some(raw),
+                Some(Path::new(r"C:\cg-walk")),
+                None,
+                None,
+                &probe,
+                root_guard::sensitive_refusal,
+            ) {
+                ProjectArg::Refused(refusal) => {
+                    assert_eq!(refusal.kind, RootRefusal::NetworkPath, "{raw}");
+                }
+                other => panic!("{raw} was not refused as a network path: {other:?}"),
+            }
+        }
+        assert!(probed.borrow().is_empty(), "probed {:?}", probed.borrow());
+    }
+
+    thread_local! {
+        /// Every path [`recording_guard`] was asked about, in order, and the
+        /// one spelling it refuses.
+        static GUARD_LOG: std::cell::RefCell<(Vec<PathBuf>, PathBuf)> =
+            const { std::cell::RefCell::new((Vec::new(), PathBuf::new())) };
+    }
+
+    /// A sensitive-folder check that records every path it is asked about
+    /// and refuses only the spelling set in [`GUARD_LOG`], byte for byte: the
+    /// same path joined to a folder or folded is not refused.
+    fn recording_guard(path: &Path) -> Option<Refused> {
+        GUARD_LOG.with(|log| {
+            let mut log = log.borrow_mut();
+            log.0.push(path.to_path_buf());
+            (path.as_os_str() == log.1.as_os_str()).then(|| Refused {
+                kind: RootRefusal::SensitiveHome,
+                spelled: path.to_path_buf(),
+                resolved: None,
+            })
+        })
+    }
+
+    /// The path as given is checked before it is joined to a folder, folded
+    /// or probed, in every kind of session: a spelling that a join or a fold
+    /// changes is checked as it was given (on Windows `\??\C:\x` joined to a
+    /// folder is a folder below it, which no longer reads as `C:\x`). A
+    /// proxied session's relative path is joined to its start only, since
+    /// the check reads a relative path against this process's current
+    /// folder, which is the daemon's. A refused path is the only path
+    /// checked, so nothing else is checked or stat'ed, and nothing is probed.
+    #[test]
+    fn the_path_as_given_is_checked_before_it_is_joined_or_folded() {
+        let cwd = fixture_path("/work/cg-given/cwd");
+        let start = fixture_path("/work/cg-given/start");
+        let nt = PathBuf::from(r"\??\D:\cg-given\home\.ssh");
+        let dotted_absolute = fixture_path("/work/cg-given/x/../cg-sensitive");
+        let dotted = PathBuf::from("x/../cg-sensitive");
+        let mut cases = Vec::new();
+        for base in [
+            RelativeBase::WorkingDirectory(Some(&cwd)),
+            RelativeBase::ServerFolder(Some(&cwd)),
+        ] {
+            for raw in [&nt, &dotted_absolute, &dotted] {
+                cases.push((base, raw.clone(), raw.clone()));
+            }
+        }
+        let proxied = RelativeBase::SessionStart(&start);
+        cases.push((proxied, dotted_absolute.clone(), dotted_absolute.clone()));
+        cases.push((proxied, dotted.clone(), start.join(&dotted)));
+        for (base, raw, checked) in cases {
+            GUARD_LOG.with(|log| *log.borrow_mut() = (Vec::new(), checked.clone()));
+            let probed = std::cell::RefCell::new(Vec::new());
+            let probe = recording_probe(&[], &probed);
+            let raw = raw.to_str().unwrap();
+            let resolved =
+                resolve_project_arg_from_with(Some(raw), base, None, None, &probe, recording_guard);
+            let guarded = GUARD_LOG.with(|log| std::mem::take(&mut log.borrow_mut().0));
+            assert!(
+                matches!(&resolved, ProjectArg::Refused(refusal)
+                    if refusal.spelled.as_os_str() == checked.as_os_str()),
+                "{base:?} {raw}: {resolved:?}; checked {guarded:?}"
+            );
+            assert_eq!(
+                guarded
+                    .iter()
+                    .map(|path| path.as_os_str())
+                    .collect::<Vec<_>>(),
+                [checked.as_os_str()],
+                "{base:?} {raw}: checked"
+            );
+            assert!(
+                probed.borrow().is_empty(),
+                "{base:?} {raw}: probed {:?}",
+                probed.borrow()
+            );
+        }
+    }
+
+    /// On Windows a spelling that Rust's `Path` reads as relative while Win32
+    /// reads it as an absolute path, an NT-namespace path or a drive
+    /// designator that is not a letter, is refused as Win32 reads it in every
+    /// kind of session, before it is joined to the session's folder; so are
+    /// the verbatim and device spellings of a share or a system folder.
+    /// Nothing is probed.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_spelling_is_refused_as_win32_reads_it_in_every_session() {
+        let folder = Path::new(r"C:\cg-given");
+        let mut spellings = vec![
+            (r"\??\C:\Windows".to_owned(), RootRefusal::SensitiveSystem),
+            (r"\\.\C:\Windows".to_owned(), RootRefusal::SensitiveSystem),
+            (
+                r"\??\UNC\127.0.0.1\cg-no-such-share\cg-given".to_owned(),
+                RootRefusal::NetworkPath,
+            ),
+            (
+                r"\\?\UNC\127.0.0.1\cg-no-such-share\cg-given".to_owned(),
+                RootRefusal::NetworkPath,
+            ),
+            (r"\\.\pipe\cg-given".to_owned(), RootRefusal::NetworkPath),
+            (r"+:\cg-given".to_owned(), RootRefusal::NetworkPath),
+        ];
+        if let Some(home) = home_dir() {
+            spellings.push((
+                format!(r"\??\{}", home.join(".ssh").display()),
+                RootRefusal::SensitiveHome,
+            ));
+        }
+        for base in [
+            RelativeBase::WorkingDirectory(Some(folder)),
+            RelativeBase::SessionStart(folder),
+            RelativeBase::ServerFolder(Some(folder)),
+        ] {
+            for (raw, kind) in &spellings {
+                let probed = std::cell::RefCell::new(Vec::new());
+                let probe = recording_probe(&[], &probed);
+                match resolve_project_arg_from_with(
+                    Some(raw),
+                    base,
+                    None,
+                    None,
+                    &probe,
+                    root_guard::sensitive_refusal,
+                ) {
+                    ProjectArg::Refused(refusal) => {
+                        assert_eq!(refusal.kind, *kind, "{base:?} {raw}: {refusal:?}");
+                    }
+                    other => panic!("{base:?} {raw} was not refused: {other:?}"),
+                }
+                assert!(
+                    probed.borrow().is_empty(),
+                    "{base:?} {raw}: probed {:?}",
+                    probed.borrow()
+                );
+            }
+        }
     }
 }

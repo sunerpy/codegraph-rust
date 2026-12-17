@@ -53,7 +53,7 @@ use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
 use crate::process::{SupervisionState, current_ppid, is_process_alive, supervision_lost_reason};
-use crate::session::read_daemon_hello;
+use crate::session::{MAX_HELLO_LINE_BYTES, read_daemon_hello};
 use crate::transport::{ConnectError, Rendezvous, Shared, Stream, connect};
 
 /// The wire protocol version the daemon advertises in its hello
@@ -305,6 +305,29 @@ pub fn run_proxy<R: BufRead, W: Write + Send + 'static>(
     host_in: R,
     host_out: W,
 ) -> Result<ProxyOutcome> {
+    run_proxy_from(
+        socket_path,
+        project_identity,
+        host_ppid,
+        None,
+        host_in,
+        host_out,
+    )
+}
+
+/// [`run_proxy`] for a session that started in `start_path`, the folder its
+/// default project was resolved from. The client hello tells the daemon that
+/// folder ([`client_hello_line`]), so the daemon's answers to calls without
+/// `projectPath` say when the index belongs to another git worktree, as a
+/// direct session's do.
+pub fn run_proxy_from<R: BufRead, W: Write + Send + 'static>(
+    socket_path: &Path,
+    project_identity: &str,
+    host_ppid: Option<u32>,
+    start_path: Option<&Path>,
+    host_in: R,
+    host_out: W,
+) -> Result<ProxyOutcome> {
     let rendezvous = Rendezvous::from_socket_path(socket_path);
     let mut stream = connect(&rendezvous)
         .with_context(|| format!("connecting to daemon socket {}", socket_path.display()))?;
@@ -338,7 +361,7 @@ pub fn run_proxy<R: BufRead, W: Write + Send + 'static>(
     // non-JSON-RPC first line. Use the served host pid when known, else our own
     // parent pid.
     let host_pid = host_ppid.unwrap_or_else(current_ppid);
-    let client_hello = json!({ "hostPid": host_pid }).to_string();
+    let client_hello = client_hello_line(host_pid, start_path);
     forward_to_daemon(&mut send, &client_hello).context("sending client hello")?;
 
     // Shared shutdown flag flipped by the watchdog on host death and polled
@@ -1409,6 +1432,26 @@ fn park_until_exit() -> ! {
 }
 
 /// Forward one host line to the daemon socket with newline framing + flush.
+/// The client hello a proxy sends the daemon, without its newline: the host
+/// pid, and `start_path`, the folder the session started in, when it is UTF-8
+/// and the line stays within [`MAX_HELLO_LINE_BYTES`]. A longer first line is
+/// not a hello to the daemon, which hands it on as the first JSON-RPC frame,
+/// so the start path is left out instead and the session gets no worktree
+/// notice. A daemon that predates the field ignores it.
+#[must_use]
+pub fn client_hello_line(host_pid: u32, start_path: Option<&Path>) -> String {
+    let bare = json!({ "hostPid": host_pid }).to_string();
+    let Some(start) = start_path.and_then(Path::to_str) else {
+        return bare;
+    };
+    let line = json!({ "hostPid": host_pid, "startPath": start }).to_string();
+    if line.len() <= MAX_HELLO_LINE_BYTES {
+        line
+    } else {
+        bare
+    }
+}
+
 fn forward_to_daemon<S: Write>(daemon_send: &mut S, line: &str) -> Result<()> {
     writeln!(daemon_send, "{line}")?;
     daemon_send.flush()?;
@@ -1528,6 +1571,47 @@ impl Drop for WatchdogGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The client hello names where the session started, and the daemon
+    /// reads it back.
+    #[test]
+    fn the_client_hello_names_the_folder_the_session_started_in() {
+        let start = std::env::temp_dir().join("cg-proxy-start").join("wt");
+        let line = client_hello_line(42, Some(&start));
+        let hello = crate::session::parse_client_hello(&line).unwrap();
+        assert_eq!(hello.host_pid, 42);
+        assert_eq!(hello.start_path, Some(start));
+        assert_eq!(client_hello_line(42, None), "{\"hostPid\":42}");
+    }
+
+    /// A line the daemon would not read as a hello is never sent: a start
+    /// path that would take it past 4096 bytes is left out, and the session
+    /// gets no worktree notice instead of losing its hello.
+    #[test]
+    fn a_client_hello_past_the_line_limit_leaves_the_start_path_out() {
+        let overhead = json!({ "hostPid": 42, "startPath": "" }).to_string().len();
+        let fitting = format!("/{}", "a".repeat(MAX_HELLO_LINE_BYTES - overhead - 1));
+        let line = client_hello_line(42, Some(Path::new(&fitting)));
+        assert_eq!(line.len(), MAX_HELLO_LINE_BYTES);
+        assert!(
+            line.contains("startPath"),
+            "a line of exactly the limit keeps it"
+        );
+        assert_eq!(crate::session::parse_client_hello_line(&line), Some(42));
+        let longer = format!("{fitting}a");
+        let line = client_hello_line(42, Some(Path::new(&longer)));
+        assert_eq!(line, "{\"hostPid\":42}");
+        assert_eq!(crate::session::parse_client_hello_line(&line), Some(42));
+    }
+
+    /// A start path that is not UTF-8 cannot be a JSON string: it is left out.
+    #[cfg(unix)]
+    #[test]
+    fn a_start_path_that_is_not_utf8_is_left_out() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let start = Path::new(std::ffi::OsStr::from_bytes(b"/work/w\xff"));
+        assert_eq!(client_hello_line(5, Some(start)), "{\"hostPid\":5}");
+    }
     use std::time::Instant;
 
     /// A watchdog still needs to wake every poll interval to run the supervision

@@ -2102,6 +2102,25 @@ impl Store {
             .optional()
     }
 
+    /// Whether any indexed file lies below `dir`, a project-relative folder
+    /// spelled with `/` (upstream `hasFilesUnder`, #2110): one range probe on
+    /// the `path` primary key, `dir/` up to `dir0` (`0` is the byte after
+    /// `/`), whatever the size of the index. An empty `dir` is the project
+    /// root, which holds every file.
+    pub fn has_files_under(&self, dir: &str) -> rusqlite::Result<bool> {
+        let dir = dir.trim_end_matches('/');
+        if dir.is_empty() {
+            return self
+                .conn
+                .query_row("SELECT EXISTS(SELECT 1 FROM files)", [], |row| row.get(0));
+        }
+        self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM files WHERE path >= ?1 AND path < ?2)",
+            [format!("{dir}/"), format!("{dir}0")],
+            |row| row.get(0),
+        )
+    }
+
     /// Ports `getAllFiles` from `upstream db/queries.ts:1481-1490`.
     pub fn all_files(&self) -> rusqlite::Result<Vec<FileRecord>> {
         let mut stmt = self.conn.prepare("SELECT * FROM files ORDER BY path")?;
@@ -6453,6 +6472,34 @@ mod tests {
                 format!("gen/f{:04}.go", total - 1),
             ])
         );
+    }
+
+    #[test]
+    fn files_under_a_folder_are_found_by_its_prefix_alone() {
+        let store = store("files-under");
+        assert!(!store.has_files_under("").unwrap(), "an empty index");
+        for path in [
+            "nested-sibling.ts",
+            "nested0/x.ts",
+            "nest/x.ts",
+            "wt/src/a.ts",
+        ] {
+            store.upsert_file(&file(path)).unwrap();
+        }
+        // `nested-sibling.ts` and `nested0/` sort right around `nested/`.
+        assert!(!store.has_files_under("nested").unwrap());
+        assert!(!store.has_files_under("nested/").unwrap());
+        store.upsert_file(&file("nested/lib/deep.ts")).unwrap();
+        assert!(store.has_files_under("nested").unwrap());
+        assert!(store.has_files_under("nested/lib").unwrap());
+        assert!(!store.has_files_under("nested/li").unwrap());
+        assert!(store.has_files_under("wt").unwrap());
+        assert!(store.has_files_under("wt/src").unwrap());
+        assert!(
+            !store.has_files_under("Wt").unwrap(),
+            "paths compare as stored"
+        );
+        assert!(store.has_files_under("").unwrap());
     }
 
     #[test]
