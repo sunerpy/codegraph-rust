@@ -164,6 +164,35 @@ pub(crate) fn cpp_type_segments(raw: &str) -> Option<Vec<String>> {
     cpp_type_name(raw).map(|name| name.names)
 }
 
+/// The top-level arguments of the first template argument list in a written
+/// type (upstream #2440 `cppTemplateArguments`): `["Iterator"]` for `const
+/// std::unique_ptr<Iterator>&`, `["Foo", "Deleter<Foo>"]` for
+/// `std::unique_ptr<Foo, Deleter<Foo>>`. `None` when it has none, or the list
+/// is not closed. Linear in the text.
+pub(crate) fn cpp_template_arguments(raw: &str) -> Option<Vec<String>> {
+    let open = raw.find('<')?;
+    let mut depth = 0usize;
+    for (at, c) in raw[open..].char_indices() {
+        match c {
+            '<' => depth += 1,
+            '>' => {
+                depth -= 1;
+                if depth == 0 {
+                    let inner = &raw[open + 1..open + at];
+                    return Some(
+                        split_top_level(inner)
+                            .into_iter()
+                            .map(|argument| argument.trim().to_string())
+                            .collect(),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// C and C++ declare the names a C++ file can see (a header may be either).
 pub(crate) fn is_c_family(node: &Node) -> bool {
     matches!(node.language, Language::Cpp | Language::C)
@@ -1109,6 +1138,24 @@ fn expand(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_written_type_lists_its_first_template_arguments() {
+        assert_eq!(
+            cpp_template_arguments("const std::unique_ptr<Iterator>&"),
+            Some(vec!["Iterator".to_string()])
+        );
+        assert_eq!(
+            cpp_template_arguments("std::unique_ptr<Foo, Deleter<Foo>>"),
+            Some(vec!["Foo".to_string(), "Deleter<Foo>".to_string()])
+        );
+        assert_eq!(
+            cpp_template_arguments("std::map<int, std::vector<é>>::iterator"),
+            Some(vec!["int".to_string(), "std::vector<é>".to_string()])
+        );
+        assert_eq!(cpp_template_arguments("Iterator*"), None);
+        assert_eq!(cpp_template_arguments("std::unique_ptr<Iterator"), None);
+    }
 
     fn segments(raw: &str) -> Option<Vec<String>> {
         cpp_type_segments(raw)

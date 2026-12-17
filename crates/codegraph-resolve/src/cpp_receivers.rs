@@ -6,16 +6,76 @@
 //! the plain declarator:
 //!  - a range-based `for`, whose variable has the type the loop writes, in the
 //!    loop's body only ([`cpp_range_for_declaration`],
-//!    [`cpp_for_body_encloses`]).
+//!    [`cpp_for_body_encloses`]);
+//!  - a `std::unique_ptr`, `std::shared_ptr` or `std::optional`, whose `->`
+//!    reaches the class it holds, looked up as C++ looks a name up where the
+//!    call is written ([`match_cpp_held_type_call`], through
+//!    [`cpp_class_written`]), with the method its own or one it inherits
+//!    through its base edges ([`cpp_method_of`]).
 //!
 //! Cost: every reader here is linear in the text it is handed. The range-for
 //! header is read once per line the receiver scan already visits, and the
 //! body check walks the lines from the loop to the call at most once, which
-//! the scan back from the call has already paid for.
+//! the scan back from the call has already paid for. A class lookup and a
+//! method walk are kept for the pass ([`CppReceiverTables`]), keyed by
+//! everything they read; the walk visits each class of the hierarchy once,
+//! at most four bases deep.
 
-use std::sync::OnceLock;
+use std::collections::HashSet;
+use std::sync::{Arc, OnceLock};
 
+use codegraph_core::types::{Language, Node, NodeKind};
 use regex::Regex;
+
+use crate::cpp_supertypes::{CppNameSite, CppWrittenClass, cpp_class_written, usings_before};
+use crate::cpp_type_aliases::{
+    CppAliased, cpp_template_arguments, cpp_type_segments, is_c_family, is_class_kind,
+    is_cpp_pointer_type, resolve_cpp_aliased_type, template_parameters_around,
+};
+use crate::name_matcher::{
+    Memo, is_cpp_library_type, memo_or, prefer_call_site_file, same_language_family,
+};
+use crate::types::{RefView, ResolutionContext, ResolvedBy, ResolvedRef};
+
+/// How many bases deep [`cpp_method_of`] looks for an inherited method.
+const MAX_BASE_DEPTH: u32 = 4;
+
+/// A class lookup's key: everything [`cpp_class_written`] reads.
+type ClassKey = (String, CppNameSite, usize, String);
+
+/// The C++ receiver lookups of one resolution pass (upstream #3181's
+/// question asked once). The nodes and the base edges don't change during a
+/// pass, so neither does an answer.
+#[derive(Debug, Default)]
+pub(crate) struct CppReceiverTables {
+    /// [`cpp_class_written`] by the written name, the site (without its line,
+    /// for which the `using`s before it stand) and the calling file.
+    classes: Memo<ClassKey, CppWrittenClass>,
+    /// [`cpp_method_of`] by the class's qualified name, the method's name,
+    /// the calling file and its language.
+    methods: Memo<(String, String, String, Language), Option<Arc<Node>>>,
+}
+
+/// [`cpp_class_written`], kept for the pass.
+pub(crate) fn class_written(
+    written: &str,
+    site: &CppNameSite,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> CppWrittenClass {
+    let tables = context.name_matcher_tables();
+    let mut keyed = site.clone();
+    keyed.line = 0;
+    let key = (
+        written.to_string(),
+        keyed,
+        usings_before(site, context),
+        reference.file_path.clone(),
+    );
+    memo_or(&tables.cpp_receivers().classes, key, || {
+        cpp_class_written(written, site, reference, context)
+    })
+}
 
 /// What a range-based `for` declares its variable with: `for
 /// (ConformanceTestSuite *suite : suites)`.
@@ -273,6 +333,203 @@ pub(crate) fn cpp_for_body_encloses(
         }
     }
     !matches!(phase, ForPhase::Before | ForPhase::Header)
+}
+
+/// Standard-library types whose `->` reaches the value they hold.
+const CPP_STD_HOLDERS: &[&str] = &["unique_ptr", "shared_ptr", "optional"];
+
+/// The type a standard smart pointer or optional written as `raw` holds
+/// (`Iterator` for `std::unique_ptr<Iterator>`), or `None`.
+pub(crate) fn cpp_std_held_type(raw: &str) -> Option<String> {
+    let holder = cpp_type_segments(raw)?;
+    if holder.len() != 2 || holder[0] != "std" || !CPP_STD_HOLDERS.contains(&holder[1].as_str()) {
+        return None;
+    }
+    cpp_template_arguments(raw)?.into_iter().next()
+}
+
+/// Where a type the calling function writes is looked up from: the function
+/// itself, so a class local to it is found first.
+pub(crate) fn cpp_call_site(
+    caller: &Node,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> CppNameSite {
+    CppNameSite {
+        scope: if caller.kind == NodeKind::File {
+            String::new()
+        } else {
+            caller.qualified_name.clone()
+        },
+        file: reference.file_path.clone(),
+        line: reference.line,
+        parameters: template_parameters_around(caller, context),
+        self_id: None,
+    }
+}
+
+/// What a typed C++ call settles: an edge, no edge, or nothing, so the call
+/// goes on to the strategies after it.
+#[derive(Debug)]
+pub(crate) enum CppTypedCall {
+    Call(ResolvedRef),
+    NoEdge,
+    AsBefore,
+}
+
+/// A `->` call on a C++ receiver declared as a standard smart pointer or
+/// optional (`std::unique_ptr<Iterator> iter; iter->Valid()`) calls a member
+/// of the type it holds (upstream #2440 `matchCppHeldTypeCall`). That type is
+/// looked up as C++ looks it up where the call is written
+/// ([`cpp_class_written`]): looking it up by its last name finds namesakes,
+/// as rocksdb's nested `MemTableRep::Iterator` is to the `Iterator` the call
+/// means, which inherits `Valid` from `IteratorBase`.
+///  - [`CppTypedCall::Call`]: the member of the class it names, or of a class
+///    that class derives from.
+///  - [`CppTypedCall::NoEdge`]: no project method is called: the type is a
+///    template parameter's, a library type (`std::unique_ptr<std::deque<…>>`)
+///    or an alias of one, or a class that lacks the method (but a class
+///    template's specialization may declare it, so not there).
+///  - [`CppTypedCall::AsBefore`]: `raw` declares no such holder, or the type
+///    it holds is none the project declares (a generated message, a class
+///    the index doesn't name).
+pub(crate) fn match_cpp_held_type_call(
+    raw: &str,
+    method_name: &str,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> CppTypedCall {
+    let Some(held) = cpp_std_held_type(raw) else {
+        return CppTypedCall::AsBefore;
+    };
+    if !is_cpp_library_type(raw, context) {
+        return CppTypedCall::AsBefore;
+    }
+    let Some(caller) = context.get_node_by_id_shared(&reference.from_node_id) else {
+        return CppTypedCall::AsBefore;
+    };
+    if is_cpp_pointer_type(&held) {
+        return CppTypedCall::AsBefore;
+    }
+    if is_cpp_library_type(&held, context) {
+        return CppTypedCall::NoEdge;
+    }
+    let site = cpp_call_site(&caller, reference, context);
+    let (node, exact) = match class_written(&held, &site, reference, context) {
+        CppWrittenClass::NotFound => return CppTypedCall::AsBefore,
+        // A template parameter's type (`std::unique_ptr<T>`, `typename
+        // T::Iter`) names no particular class.
+        CppWrittenClass::NoClass => return CppTypedCall::NoEdge,
+        CppWrittenClass::Found { node, exact } => (node, exact),
+    };
+    if !is_class_kind(node.kind) {
+        // An alias that leads to none of the project's classes. When it
+        // names a library type (`using VectorWalPtr = std::vector<…>;`) or a
+        // template parameter's, nothing of the project's is called.
+        // Otherwise it may be one each `#if` arm declares differently
+        // (rocksdb's `port::Thread`) or name a class the index keeps under
+        // another namespace: no telling.
+        return match resolve_cpp_aliased_type(&held, reference, context) {
+            CppAliased::Unreadable => CppTypedCall::NoEdge,
+            CppAliased::Followed(aliased)
+                if is_cpp_library_type(&aliased.target.join("::"), context) =>
+            {
+                CppTypedCall::NoEdge
+            }
+            _ => CppTypedCall::AsBefore,
+        };
+    }
+    if let Some(method) = cpp_method_of(&node, method_name, reference, context) {
+        return CppTypedCall::Call(ResolvedRef::new(
+            reference.clone(),
+            method.id.clone(),
+            if exact { 0.9 } else { 0.85 },
+            ResolvedBy::InstanceMethod,
+        ));
+    }
+    if template_parameters_around(&node, context).is_empty() {
+        CppTypedCall::NoEdge
+    } else {
+        CppTypedCall::AsBefore
+    }
+}
+
+/// C++ class `class`'s method `name`: its own, else the nearest one of a
+/// class it derives from, through the base edges every declaration of
+/// `class` has (upstream #2440 `cppMethodOf`). Kept for the pass.
+pub(crate) fn cpp_method_of(
+    class: &Node,
+    name: &str,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Option<Arc<Node>> {
+    let tables = context.name_matcher_tables();
+    let key = (
+        class.qualified_name.clone(),
+        name.to_string(),
+        reference.file_path.clone(),
+        reference.language,
+    );
+    memo_or(&tables.cpp_receivers().methods, key, || {
+        method_of(
+            &class.qualified_name,
+            name,
+            reference,
+            context,
+            0,
+            &mut HashSet::new(),
+        )
+    })
+}
+
+/// [`cpp_method_of`] from `depth` bases down, past the classes in `seen`.
+fn method_of(
+    class: &str,
+    name: &str,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+    depth: u32,
+    seen: &mut HashSet<String>,
+) -> Option<Arc<Node>> {
+    let want = format!("{class}::{name}");
+    let own: Vec<Arc<Node>> = context
+        .get_nodes_by_qualified_name_shared(&want)
+        .into_iter()
+        .filter(|node| {
+            node.kind == NodeKind::Method && same_language_family(node.language, reference.language)
+        })
+        .collect();
+    if let Some(first) = prefer_call_site_file(own, &reference.file_path)
+        .into_iter()
+        .next()
+    {
+        return Some(first);
+    }
+    seen.insert(class.to_string());
+    if depth >= MAX_BASE_DEPTH || !context.reads_supertype_nodes() {
+        return None;
+    }
+    for declaration in context.get_nodes_by_qualified_name_shared(class) {
+        if !is_c_family(&declaration) || !is_class_kind(declaration.kind) {
+            continue;
+        }
+        for base in context.get_supertype_nodes(&declaration.id) {
+            if !is_class_kind(base.kind) || seen.contains(&base.qualified_name) {
+                continue;
+            }
+            if let Some(inherited) = method_of(
+                &base.qualified_name,
+                name,
+                reference,
+                context,
+                depth + 1,
+                seen,
+            ) {
+                return Some(inherited);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]

@@ -39,7 +39,13 @@
 //! partial specialization), and the lookup from the wrong scope finds nothing.
 //! Several such classes would be a guess, so there is no edge. Only C and C++
 //! declarations are candidates, and no other strategy sees these references.
+//!
+//! The same lookup ([`cpp_class_written`]) finds the class a
+//! `std::unique_ptr`, `std::shared_ptr` or `std::optional` holds, for a `->`
+//! call on it, looked up from the calling function (upstream #2440,
+//! `crate::cpp_receivers`).
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
 
 use codegraph_core::types::{EdgeKind, Language, Node};
@@ -82,52 +88,122 @@ pub(crate) fn match_cpp_supertype(
     if !is_c_family(&derived) || !is_class_kind(derived.kind) {
         return None;
     }
-    let written = written_base(reference, context);
-    let segments = cpp_type_segments(&written)?;
-    let global = written.starts_with("::");
-    if !global && template_parameters_around(&derived, context).contains(&segments[0]) {
-        return None;
-    }
-
-    let derived_file = derived.file_path.clone();
-    let visible =
-        move |node: &Node| node.file_path == derived_file || !is_source_file(&node.file_path);
-    let scopes = scopes_within(parent_scope(&derived.qualified_name));
-    let resolved = |target: Arc<Node>| {
-        ResolvedRef::new(
+    let site = CppNameSite {
+        scope: parent_scope(&derived.qualified_name).to_string(),
+        file: derived.file_path.clone(),
+        line: reference.line,
+        parameters: template_parameters_around(&derived, context),
+        self_id: Some(derived.id.clone()),
+    };
+    match cpp_class_written(&written_base(reference, context), &site, reference, context) {
+        CppWrittenClass::Found { node, exact: true } => Some(ResolvedRef::new(
             reference.clone(),
-            target.id.clone(),
+            node.id.clone(),
             0.9,
             ResolvedBy::QualifiedName,
-        )
+        )),
+        CppWrittenClass::Found { node, exact: false } => Some(ResolvedRef::new(
+            reference.clone(),
+            node.id.clone(),
+            0.7,
+            ResolvedBy::ExactMatch,
+        )),
+        CppWrittenClass::NoClass | CppWrittenClass::NotFound => None,
+    }
+}
+
+/// Where a C or C++ type name is written, which is where its lookup starts
+/// (upstream #2440 `CppNameSite`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct CppNameSite {
+    /// The scope it is looked up from: a class's enclosing scope for its base
+    /// clause, the calling function for code in a function.
+    pub(crate) scope: String,
+    /// The file that writes it: its translation unit decides which classes
+    /// it sees, and its `using`s before `line` apply.
+    pub(crate) file: String,
+    pub(crate) line: i64,
+    /// The template parameters in scope there; a name that starts with one
+    /// names no particular class.
+    pub(crate) parameters: Arc<BTreeSet<String>>,
+    /// A class the name cannot be: the deriving class, in its own base clause.
+    pub(crate) self_id: Option<String>,
+}
+
+/// The class a C or C++ type name names (upstream #2440 `cppClassWritten`).
+#[derive(Debug, Clone)]
+pub(crate) enum CppWrittenClass {
+    /// The class, or an alias of a type that is none of the project's
+    /// classes; `exact` when C++ name lookup found it, rather than as the only
+    /// class of that name the file can see.
+    Found { node: Arc<Node>, exact: bool },
+    /// The name names no particular class: a template parameter, an enum, a
+    /// member of a type outside the project.
+    NoClass,
+    /// Nothing the file can see is named so, or several classes could be.
+    NotFound,
+}
+
+/// How many of the `using`s and namespace aliases of `site`'s file come
+/// before its line: all [`cpp_class_written`] reads of them, so a memo of
+/// its answers keys on this rather than on the line.
+pub(crate) fn usings_before(site: &CppNameSite, context: &dyn ResolutionContext) -> usize {
+    context.source_facts(&site.file).map_or(0, |facts| {
+        usings_in(&facts)
+            .iter()
+            .filter(|using| using.line < site.line)
+            .count()
+    })
+}
+
+/// The class a C or C++ type name written at `site` names, looked up as the
+/// comment at the top of this file says.
+pub(crate) fn cpp_class_written(
+    written: &str,
+    site: &CppNameSite,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> CppWrittenClass {
+    let Some(segments) = cpp_type_segments(written) else {
+        return CppWrittenClass::NoClass;
     };
+    let global = written.starts_with("::");
+    if !global && site.parameters.contains(&segments[0]) {
+        return CppWrittenClass::NoClass;
+    }
+
+    let site_file = site.file.clone();
+    let visible =
+        move |node: &Node| node.file_path == site_file || !is_source_file(&node.file_path);
+    let scopes = scopes_within(&site.scope);
+    let resolved = |node: Arc<Node>| CppWrittenClass::Found { node, exact: true };
     let look_up = |spelled: &str, scopes: &[String]| {
         class_node(
             cpp_class_named(spelled, scopes, reference, context, Some(&visible)),
-            &derived,
+            site,
             context,
         )
     };
     let global_scope = [String::new()];
 
-    // The scopes around the class, or only the global one for `::Base`.
-    match look_up(&written, if global { &global_scope } else { &scopes }) {
-        Lookup::Found(target) => return Some(resolved(target)),
-        Lookup::NoClass => return None,
+    // The scopes around the name, or only the global one for `::Base`.
+    match look_up(written, if global { &global_scope } else { &scopes }) {
+        Lookup::Found(target) => return resolved(target),
+        Lookup::NoClass => return CppWrittenClass::NoClass,
         Lookup::NotFound => {}
     }
 
-    // What the file writes before the class, the nearest first: each stands
+    // What the file writes before the name, the nearest first: each stands
     // for the name's first segment, and the rest stays as written.
     let path = segments.join("::");
-    let after = after_first_segment(&written);
+    let after = after_first_segment(written);
     let usings = context
-        .source_facts(&derived.file_path)
+        .source_facts(&site.file)
         .map(|facts| usings_in(&facts))
         .unwrap_or_default();
     let before: Vec<&CppUsing> = usings
         .iter()
-        .filter(|using| using.line < reference.line)
+        .filter(|using| using.line < site.line)
         .rev()
         .collect();
     let spelled_from = |spelled: String| {
@@ -156,7 +232,7 @@ pub(crate) fn match_cpp_supertype(
         if let Some(target) = target
             && let Some(hit) = spelled_from(format!("{target}{after}"))
         {
-            return Some(resolved(hit));
+            return resolved(hit);
         }
     }
     if !global {
@@ -166,7 +242,7 @@ pub(crate) fn match_cpp_supertype(
                 && using.name == segments[0]
                 && let Some(hit) = spelled_from(format!("{}{after}", using.path))
             {
-                return Some(resolved(hit));
+                return resolved(hit);
             }
         }
         // `using namespace ROCKSDB_NAMESPACE;` … `public EventListener`.
@@ -174,7 +250,7 @@ pub(crate) fn match_cpp_supertype(
             if using.kind == UsingKind::Directive
                 && let Some(hit) = spelled_from(format!("{}::{written}", using.path))
             {
-                return Some(resolved(hit));
+                return resolved(hit);
             }
         }
     }
@@ -182,24 +258,24 @@ pub(crate) fn match_cpp_supertype(
     // `detail::buffer`.
     if segments.len() > 1
         && let Some(hit) = pick(
-            named_classes(&segments, &derived, context, &visible)
+            named_classes(&segments, site, context, &visible)
                 .into_iter()
                 .filter(|node| crate::cpp_namespaces::macro_qualified_name(node, context) == path)
                 .collect(),
-            &derived,
+            &site.file,
         )
     {
-        return Some(resolved(hit));
+        return resolved(hit);
     }
     // The only class of that name the file can see, by its qualified tail.
     let suffix = format!("::{path}");
-    let tail: Vec<Arc<Node>> = named_classes(&segments, &derived, context, &visible)
+    let tail: Vec<Arc<Node>> = named_classes(&segments, site, context, &visible)
         .into_iter()
         .filter(|node| node.qualified_name == path || node.qualified_name.ends_with(&suffix))
         .collect();
     let own: Vec<&Arc<Node>> = tail
         .iter()
-        .filter(|node| node.file_path == derived.file_path)
+        .filter(|node| node.file_path == site.file)
         .collect();
     let sole: Vec<&Arc<Node>> = if own.is_empty() {
         tail.iter().collect()
@@ -207,13 +283,11 @@ pub(crate) fn match_cpp_supertype(
         own
     };
     match sole.as_slice() {
-        [only] => Some(ResolvedRef::new(
-            reference.clone(),
-            only.id.clone(),
-            0.7,
-            ResolvedBy::ExactMatch,
-        )),
-        _ => None,
+        [only] => CppWrittenClass::Found {
+            node: Arc::clone(only),
+            exact: false,
+        },
+        _ => CppWrittenClass::NotFound,
     }
 }
 
@@ -292,9 +366,9 @@ enum Lookup {
     NotFound,
 }
 
-/// The node of the class a lookup found, as the deriving class's file sees
-/// it.
-fn class_node(named: CppNamedClass, derived: &Node, context: &dyn ResolutionContext) -> Lookup {
+/// The node of the class a lookup found, as the file that writes the name
+/// sees it.
+fn class_node(named: CppNamedClass, site: &CppNameSite, context: &dyn ResolutionContext) -> Lookup {
     match named {
         CppNamedClass::NoClass => Lookup::NoClass,
         CppNamedClass::NotFound => Lookup::NotFound,
@@ -304,7 +378,9 @@ fn class_node(named: CppNamedClass, derived: &Node, context: &dyn ResolutionCont
                 .get_nodes_by_qualified_name_shared(&class)
                 .into_iter()
                 .filter(|node| {
-                    is_c_family(node) && is_class_kind(node.kind) && node.id != derived.id
+                    is_c_family(node)
+                        && is_class_kind(node.kind)
+                        && site.self_id.as_deref() != Some(node.id.as_str())
                 })
                 .collect();
             // A lookup that ended on the class itself (its namespace lost)
@@ -314,12 +390,10 @@ fn class_node(named: CppNamedClass, derived: &Node, context: &dyn ResolutionCont
             }
             let seen: Vec<Arc<Node>> = classes
                 .iter()
-                .filter(|node| {
-                    node.file_path == derived.file_path || !is_source_file(&node.file_path)
-                })
+                .filter(|node| node.file_path == site.file || !is_source_file(&node.file_path))
                 .cloned()
                 .collect();
-            match pick(if seen.is_empty() { classes } else { seen }, derived) {
+            match pick(if seen.is_empty() { classes } else { seen }, &site.file) {
                 Some(target) => Lookup::Found(target),
                 None => Lookup::NotFound,
             }
@@ -328,16 +402,13 @@ fn class_node(named: CppNamedClass, derived: &Node, context: &dyn ResolutionCont
 }
 
 /// One of several declarations of a class (separate translation units,
-/// vendored copies): the deriving class's own file's, then its header's, then
-/// the nearest by path.
-fn pick(classes: Vec<Arc<Node>>, derived: &Node) -> Option<Arc<Node>> {
+/// vendored copies): the one in `file` itself, then in its header, then the
+/// nearest by path.
+fn pick(classes: Vec<Arc<Node>>, file: &str) -> Option<Arc<Node>> {
     if classes.len() <= 1 {
         return classes.into_iter().next();
     }
-    if let Some(own) = classes
-        .iter()
-        .find(|node| node.file_path == derived.file_path)
-    {
+    if let Some(own) = classes.iter().find(|node| node.file_path == file) {
         return Some(Arc::clone(own));
     }
     let stem = |path: &str| -> String {
@@ -348,7 +419,7 @@ fn pick(classes: Vec<Arc<Node>>, derived: &Node) -> Option<Arc<Node>> {
             _ => path.to_string(),
         }
     };
-    let own_stem = stem(&derived.file_path);
+    let own_stem = stem(file);
     if let Some(header) = classes
         .iter()
         .find(|node| stem(&node.file_path) == own_stem)
@@ -357,7 +428,7 @@ fn pick(classes: Vec<Arc<Node>>, derived: &Node) -> Option<Arc<Node>> {
     }
     let shared = |path: &str| -> usize {
         let a: Vec<&str> = path.split('/').collect();
-        let b: Vec<&str> = derived.file_path.split('/').collect();
+        let b: Vec<&str> = file.split('/').collect();
         let mut i = 0usize;
         while i + 1 < a.len() && i + 1 < b.len() && a[i] == b[i] {
             i += 1;
@@ -373,11 +444,11 @@ fn pick(classes: Vec<Arc<Node>>, derived: &Node) -> Option<Arc<Node>> {
     Some(best)
 }
 
-/// C and C++ classes named like the last of `segments` that `derived`'s file
-/// can see.
+/// C and C++ classes named like the last of `segments` that the file at
+/// `site` can see.
 fn named_classes(
     segments: &[String],
-    derived: &Node,
+    site: &CppNameSite,
     context: &dyn ResolutionContext,
     visible: &dyn Fn(&Node) -> bool,
 ) -> Vec<Arc<Node>> {
@@ -385,7 +456,10 @@ fn named_classes(
         .get_nodes_by_name_shared(&segments[segments.len() - 1])
         .into_iter()
         .filter(|node| {
-            is_c_family(node) && is_class_kind(node.kind) && node.id != derived.id && visible(node)
+            is_c_family(node)
+                && is_class_kind(node.kind)
+                && site.self_id.as_deref() != Some(node.id.as_str())
+                && visible(node)
         })
         .collect()
 }

@@ -831,7 +831,7 @@ impl FileMethods {
 }
 
 /// One memo of [`NameMatcherTables`].
-type Memo<K, V> = std::sync::RwLock<HashMap<K, V>>;
+pub(crate) type Memo<K, V> = std::sync::RwLock<HashMap<K, V>>;
 
 /// A name's candidates, each with its [`CandidateReach`].
 type NamedCandidates = Vec<(Arc<Node>, CandidateReach)>;
@@ -879,6 +879,8 @@ pub struct NameMatcherTables {
     /// Whether a type's head names a supertype, by the type's id
     /// ([`crate::enclosing_members`]).
     declares_supertype: Memo<String, bool>,
+    /// The C++ receiver lookups ([`crate::cpp_receivers::CppReceiverTables`]).
+    cpp_receivers: crate::cpp_receivers::CppReceiverTables,
 }
 
 /// Constants and variables by the path each is reached by, each path's in
@@ -1492,7 +1494,7 @@ fn memo_or_str<V: Clone>(memo: &Memo<String, V>, key: &str, compute: impl FnOnce
 }
 
 /// Read a memo of [`NameMatcherTables`], or compute and keep the answer.
-fn memo_or<K, V>(memo: &Memo<K, V>, key: K, compute: impl FnOnce() -> V) -> V
+pub(crate) fn memo_or<K, V>(memo: &Memo<K, V>, key: K, compute: impl FnOnce() -> V) -> V
 where
     K: std::hash::Hash + Eq,
     V: Clone,
@@ -1523,6 +1525,11 @@ impl NameMatcherTables {
     /// The Java ancestor walk's memos for the pass.
     pub(crate) fn java_ancestors(&self) -> &AncestorMemo {
         &self.java_ancestors
+    }
+
+    /// The C++ receiver lookups' memos for the pass.
+    pub(crate) fn cpp_receivers(&self) -> &crate::cpp_receivers::CppReceiverTables {
+        &self.cpp_receivers
     }
 
     /// [`inherited_class_method`] of the classes named `class` in
@@ -5591,7 +5598,7 @@ fn is_cpp_callers_declaration(
 /// #2413 `cppMemberOperator`): `.` for `receiver.method(…)`, `->` through a
 /// pointer, iterator or smart pointer, `None` when the source doesn't show
 /// it.
-fn cpp_member_operator(
+pub(crate) fn cpp_member_operator(
     receiver: &str,
     reference: &RefView,
     context: &dyn ResolutionContext,
@@ -5663,7 +5670,7 @@ fn cpp_types_named(name: &str, context: &dyn ResolutionContext) -> Vec<Arc<Node>
 /// (`std::size_t`, so the declaration is another variable's), a tag, or a
 /// trait naming another type (rocksdb's `std::conditional_t<kIsDigested,
 /// void*, Slice> dict`).
-fn is_cpp_library_type(raw: &str, context: &dyn ResolutionContext) -> bool {
+pub(crate) fn is_cpp_library_type(raw: &str, context: &dyn ResolutionContext) -> bool {
     if raw.matches('<').count() != raw.matches('>').count() {
         return false;
     }
@@ -8216,6 +8223,29 @@ pub fn match_method_call(
             && is_cpp_library_type(&cpp_declaration.raw, context)
         {
             return None;
+        }
+        // A `->` call on a standard smart pointer or optional the calling
+        // function or its class declares is a call on the type it holds
+        // (upstream #2440): rocksdb's `std::unique_ptr<Iterator> iter;
+        // iter->Valid()` reached `ArenaWrappedDBIter::Valid` by the method's
+        // name.
+        if reference.language == Language::Cpp
+            && cpp_declaration.callers
+            && !cpp_declaration.aliased
+            && !cpp_declaration.shadowed
+            && !cpp_declaration.pointer
+            && cpp_member_operator(&object_or_class, reference, context) == Some("->")
+        {
+            match crate::cpp_receivers::match_cpp_held_type_call(
+                &cpp_declaration.raw,
+                &method_name,
+                reference,
+                context,
+            ) {
+                crate::cpp_receivers::CppTypedCall::Call(resolved) => return Some(resolved),
+                crate::cpp_receivers::CppTypedCall::NoEdge => return None,
+                crate::cpp_receivers::CppTypedCall::AsBefore => {}
+            }
         }
     }
 
