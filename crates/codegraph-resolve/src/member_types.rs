@@ -123,13 +123,15 @@ pub(crate) enum TypeParameterBound {
 type MemberLines = Arc<Vec<(String, usize)>>;
 
 /// The per-pass memos of the member walk (upstream #2181's `MEMBER_LINES`,
-/// `MEMBER_TYPE_MEMO`, `MEMBER_WALKS` and `MEMBER_SHADOWS`).
+/// `MEMBER_TYPE_MEMO`, `MEMBER_WALKS` and `MEMBER_SHADOWS`), and the type
+/// parameters each class declares, read once per pass.
 #[derive(Debug, Default)]
 pub struct MemberTables {
     lines: Mutex<HashMap<String, MemberLines>>,
     member_types: Mutex<HashMap<(String, String), Option<String>>>,
     walks: Mutex<HashMap<(String, String), Option<String>>>,
     shadows: Mutex<HashMap<(String, String), bool>>,
+    type_parameters: Mutex<HashMap<String, Vec<String>>>,
 }
 
 impl MemberTables {
@@ -396,12 +398,20 @@ pub(crate) fn angle_arguments(text: &str) -> Vec<String> {
 
 /// The type parameters a class declares: `TFixture` for `class
 /// IntegrationTest<TFixture>` (upstream `declaredTypeParameters`, four lines
-/// of its head).
+/// of its head), read once per pass: a member walk asks it of every
+/// supertype it passes, and a head writing the class's name before `<`
+/// compiles a pattern for it.
 pub(crate) fn class_type_parameters(decl: &Node, context: &dyn ResolutionContext) -> Vec<String> {
-    context
+    let tables = context.member_tables();
+    if let Some(hit) = memo_get(&tables.type_parameters, &decl.id) {
+        return hit;
+    }
+    let parameters = context
         .source_facts(&decl.file_path)
         .map(|facts| class_type_parameters_in(&facts, decl))
-        .unwrap_or_default()
+        .unwrap_or_default();
+    memo_set(&tables.type_parameters, decl.id.clone(), parameters.clone());
+    parameters
 }
 
 /// [`class_type_parameters`] of `decl` in a file whose facts are `facts`.
