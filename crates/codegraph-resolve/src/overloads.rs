@@ -1212,6 +1212,31 @@ mod tests {
     }
 
     #[test]
+    fn an_explicit_type_argument_list_after_a_dot_or_a_path_is_one_argument() {
+        // Java's explicit type witness: `put(Collections.<String, Integer>emptyMap(), 1)`
+        // passes two arguments.
+        assert_eq!(
+            split_top_level("Collections.<String, Integer>emptyMap(), 1"),
+            ["Collections.<String, Integer>emptyMap()", "1"]
+        );
+        assert_eq!(
+            split_top_level("this.<K, V>make(a, b), c"),
+            ["this.<K, V>make(a, b)", "c"]
+        );
+        // Rust's turbofish: `f(convert::<u8, u16>(x), y)` passes two.
+        assert_eq!(
+            split_top_level("convert::<u8, u16>(x), y"),
+            ["convert::<u8, u16>(x)", "y"]
+        );
+        assert_eq!(
+            split_top_level("iter.collect::<HashMap<K, V>>(), n"),
+            ["iter.collect::<HashMap<K, V>>()", "n"]
+        );
+        // A comparison after a dot-less operand still opens nothing.
+        assert_eq!(split_top_level("a.b < c, d > e"), ["a.b < c", "d > e"]);
+    }
+
+    #[test]
     fn swift_labels_fit_in_order_with_optional_parameters() {
         let labels = vec!["_".to_string(), "numberOfRowsInSection".to_string()];
         assert!(swift_labels_fit(
