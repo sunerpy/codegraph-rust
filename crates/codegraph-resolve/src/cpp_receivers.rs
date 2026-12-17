@@ -102,15 +102,18 @@ pub(crate) fn class_written(
     })
 }
 
-/// The column ranges a C or C++ file's raw string literals take on each
-/// line, their quotes and delimiters included (upstream #2531
-/// `cppRawStringLines`): text that can span lines and hold anything,
-/// declarations included. upb's generator writes `upb_MiniTableField field =
-/// $field_init$;` inside one, above calls on its own `upb::FieldDefPtr field`
-/// parameter. Found by reading the file once as the compiler does: comments,
-/// ordinary string and character literals, and raw strings with their
-/// delimiters. An ordinary string can't span lines, so its contents are
-/// blanked on the line being read ([`cpp_literals_blanked`]).
+/// The column ranges a C or C++ file's raw string literals and block
+/// comments take on each line, their quotes, delimiters and comment markers
+/// included (upstream #2531 `cppRawStringLines`, #2552 `cppNonCodeLines`):
+/// text that can span lines and hold anything, declarations included. upb's
+/// generator writes `upb_MiniTableField field = $field_init$;` inside a raw
+/// string, above calls on its own `upb::FieldDefPtr field` parameter. Found
+/// by reading the file once as the compiler does: comments, ordinary string
+/// and character literals, and raw strings with their delimiters. An
+/// ordinary string can't span lines, so its contents are blanked on the line
+/// being read ([`cpp_literals_blanked`]). A line inside a block comment is no
+/// code whatever it starts with, and a line outside one is code even when it
+/// starts with `*` (`*out = value;`).
 ///
 /// Linear in the file: each byte is read once, a raw string's delimiter is
 /// looked for in the 17 bytes after its quote, and every search for a
@@ -131,7 +134,7 @@ impl CppNonCode {
     pub(crate) fn read(source: &str) -> Self {
         let text = source.as_bytes();
         let mut ranges = Vec::new();
-        if !source.contains("R\"") {
+        if !(source.contains("R\"") || source.contains("/*")) {
             return Self { ranges };
         }
         let n = text.len();
@@ -168,7 +171,9 @@ impl CppNonCode {
             let to = if c == b'/' && next == Some(b'/') {
                 memchr_from(text, b'\n', i).unwrap_or(n)
             } else if c == b'/' && next == Some(b'*') {
-                find_from(text, b"*/", i + 2).map_or(n, |end| end + 2)
+                let end = find_from(text, b"*/", i + 2).map_or(n, |end| end + 2);
+                mark(&mut ranges, i, end, line, column);
+                end
             } else if c == b'"' {
                 match raw_string_delimiter(text, i) {
                     Some((open, delimiter)) => {
@@ -842,13 +847,15 @@ fn base_specifiers(declaration: &Node, context: &dyn ResolutionContext) -> Vec<S
         return Vec::new();
     }
     let last = (first + 12).min(facts.line_count());
+    let non_code = facts.cpp_non_code();
     let text = (first..last)
         .map(|index| {
-            let line = facts.line(index);
+            // Block comments and literals blanked first (upstream #2552).
+            let blanked = cpp_literals_blanked(facts.line(index), index, &non_code);
             let line = if index == first {
-                from_column(line, declaration.start_column)
+                from_column(&blanked, declaration.start_column)
             } else {
-                line
+                &blanked
             };
             crate::name_matcher::cpp_code_of(line).unwrap_or_default()
         })
@@ -1406,6 +1413,7 @@ fn data_member_type(
         let Some(facts) = context.source_facts(&declaration.file_path) else {
             continue;
         };
+        let non_code = facts.cpp_non_code();
         let start = declaration.start_line.max(1);
         let end = if declaration.end_line != 0 {
             declaration.end_line
@@ -1449,11 +1457,12 @@ fn data_member_type(
             if line <= covered_to {
                 continue;
             }
-            let text = facts.line(usize::try_from(line - 1).unwrap_or(0));
+            let index = usize::try_from(line - 1).unwrap_or(0);
+            let text = facts.line(index);
             if !writes_word(text, name) {
                 continue;
             }
-            let Some(code) = cpp_code_of(text) else {
+            let Some(code) = cpp_code_of(&cpp_literals_blanked(text, index, &non_code)) else {
                 continue;
             };
             if !may_declare_cpp_receiver(&code, name) {
@@ -2225,7 +2234,7 @@ mod tests {
             blanked_lines("/* R\"( not a raw string */ Runner* runner = Make();\nrunner->Run();\n");
         assert_eq!(
             lines[0],
-            "/* R\"( not a raw string */ Runner* runner = Make();"
+            "                           Runner* runner = Make();"
         );
         assert_eq!(lines[1], "runner->Run();");
         // `uR"` and `u8R"` open raw strings; `FooR"` does not.
@@ -2246,5 +2255,17 @@ mod tests {
             blanked_lines(long)[0],
             "a = R\"                                     \"; b;"
         );
+    }
+
+    #[test]
+    fn a_block_comment_is_blanked_across_lines_and_a_star_line_outside_is_code() {
+        let lines = blanked_lines(
+            "/**\n * Widget* widget;\n */\nconst auto& el =\n    *reinterpret_cast<Foo*>(h);\nint x; /* Bar* y; */ Baz* z;\n",
+        );
+        assert_eq!(lines[0], "   ");
+        assert_eq!(lines[1], "                  ");
+        assert_eq!(lines[2], "   ");
+        assert_eq!(lines[4], "    *reinterpret_cast<Foo*>(h);");
+        assert_eq!(lines[5], "int x;               Baz* z;");
     }
 }

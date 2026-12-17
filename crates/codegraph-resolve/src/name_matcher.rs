@@ -5433,15 +5433,17 @@ pub(crate) fn normalize_cpp_type_name(raw: &str) -> Option<String> {
 }
 
 /// A C++ source line as code, for reading declarations (upstream #2413
-/// `cppCodeOf`): `None` for a line of a comment (`// …`, ` * …`), else the
-/// line with its comments blanked, columns kept. Receiver inference read
-/// leveldb's `// … non-null imm_` as a declaration of `imm_` with the type
-/// `null`.
+/// `cppCodeOf`, #2552): `None` for a `// …` line, else the line with its
+/// comments blanked, columns kept. Receiver inference read leveldb's `// …
+/// non-null imm_` as a declaration of `imm_` with the type `null`. A line
+/// inside a block comment is blank by the time it gets here
+/// ([`crate::cpp_receivers::cpp_literals_blanked`]): a line starting with
+/// `*` is not one by that alone, as `*widget_;` continuing a declaration is
+/// not.
 pub(crate) fn cpp_code_of(line: &str) -> Option<String> {
     static COMMENT_LINE: OnceLock<Regex> = OnceLock::new();
     static BLOCK: OnceLock<Regex> = OnceLock::new();
-    let comment_line =
-        COMMENT_LINE.get_or_init(|| Regex::new(r"^\s*(?://|\*)").expect("comment line"));
+    let comment_line = COMMENT_LINE.get_or_init(|| Regex::new(r"^\s*//").expect("comment line"));
     if comment_line.is_match(line) {
         return None;
     }
@@ -11650,12 +11652,17 @@ mod cpp_declared_type_tests {
         assert!(!super::cpp_type_began_above("a<b<c>>"));
     }
 
-    /// Upstream #2413: the declaration scan reads code, not comments.
+    /// Upstream #2413: the declaration scan reads code, not comments. A line
+    /// starting with `*` is code since #2552: a block comment's lines are
+    /// blanked before this reads them.
     #[test]
     fn a_line_as_code_blanks_its_comments_and_keeps_columns() {
         let code = |line: &str| super::cpp_code_of(line);
         assert_eq!(code("  // a non-null imm_"), None);
-        assert_eq!(code("   * imm_ is never null"), None);
+        assert_eq!(
+            code("   *reinterpret_cast<Foo*>(handle);").as_deref(),
+            Some("   *reinterpret_cast<Foo*>(handle);")
+        );
         assert_eq!(
             code("/* static */ bool Status::Check(const std::string& msg) {").as_deref(),
             Some("             bool Status::Check(const std::string& msg) {")
