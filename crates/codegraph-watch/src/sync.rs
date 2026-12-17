@@ -1900,17 +1900,30 @@ fn sync_paths_with_store(
             &reindexed,
             cpp_bootstrap,
         )?;
-        for file in changed_names.cpp.dependent_files(
+        let cpp = changed_names.cpp.dependent_files(
             store,
             project_root,
             scope.options.max_file_size,
             &reindexed,
             cpp_bootstrap,
             &namespaces.names,
-        )? {
-            dependent_sites.remove(&file);
-            dependent_fallbacks.insert(file);
+        )?;
+        for file in &cpp.files {
+            dependent_sites.remove(file);
+            dependent_fallbacks.insert(file.clone());
         }
+        // And the references a type that came or went may reach as a
+        // declared type or a base, at their sites.
+        cpp_declared_type_sites(
+            project_root,
+            store,
+            scope,
+            &resolver,
+            &cpp,
+            stored_refs_marker.is_some(),
+            &mut dependent_sites,
+            &mut dependent_fallbacks,
+        )?;
         // What Java resolution in an unchanged file read from a changed
         // file: the heads its scope walks pass through, the packages its
         // imports are from (W4-JVM-01), and the namesakes the heads' names
@@ -3370,6 +3383,59 @@ fn dart_private_sites(
         };
         for reference in refs {
             if crate::dart_libraries::names_one_of(&reference.reference_name, names) {
+                merge_dependent_site(
+                    dependent_sites,
+                    dependent_fallbacks,
+                    FileReferenceSite {
+                        file_path: file.clone(),
+                        site: Some(ReferenceSite {
+                            from_node_id: reference.from_node_id,
+                            line: reference.line,
+                            col: reference.col,
+                        }),
+                    },
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The C/C++ declared-type lane's sites: in each file it names, the
+/// references that may read a type that came or went
+/// ([`crate::cpp_dependents::CppDependents::reads_through`]), from the
+/// file's stored references while the stored-references marker holds
+/// (W5-09e) and from its extraction otherwise. A file going whole is
+/// skipped.
+#[allow(clippy::too_many_arguments)]
+fn cpp_declared_type_sites(
+    project_root: &Path,
+    store: &Store,
+    scope: &ProjectScope,
+    resolver: &ReferenceResolver,
+    cpp: &crate::cpp_dependents::CppDependents,
+    stored_refs: bool,
+    dependent_sites: &mut BTreeMap<String, BTreeSet<ReferenceSite>>,
+    dependent_fallbacks: &mut BTreeSet<String>,
+) -> Result<()> {
+    for file in cpp.reads.keys() {
+        if dependent_fallbacks.contains(file)
+            // A stored row outside the root is never probed (S1f).
+            || !is_stored_form(file)
+            || !project_root.join(file).exists()
+        {
+            continue;
+        }
+        let refs = if stored_refs && !resolver.framework_extraction_reads_other_files(file) {
+            store.stored_refs_of_file(file)?
+        } else {
+            let Some(refs) = extract_dependent_refs(project_root, file, scope, resolver) else {
+                continue;
+            };
+            refs
+        };
+        for reference in refs {
+            if cpp.reads_through(file, &reference.reference_name) {
                 merge_dependent_site(
                     dependent_sites,
                     dependent_fallbacks,

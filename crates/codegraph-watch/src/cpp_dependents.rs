@@ -19,6 +19,19 @@
 //!   whose declarations mention them. Every unchanged C/C++ file whose text
 //!   mentions one of them is re-resolved whole, with a header's same-stem
 //!   sources.
+//! - **Declared types:** a class-like type or enum added or removed under
+//!   any name changes the class a receiver's declared or held type names
+//!   when C++ name lookup reads it (upstream #2493, #2440), and, as a base,
+//!   whether every base of a class deriving from it is known (#2530). The
+//!   names that came or went seed a second set, closed over the classes
+//!   deriving from them and the aliases whose declarations mention them. In
+//!   each unchanged C/C++ file whose text mentions one, or whose same-stem
+//!   header does, only the references that may read it are re-resolved, at
+//!   their sites ([`CppDependents::reads`], [`reads_through`]): those written
+//!   with such a name, and those written through a name its declaration
+//!   lines give a type, closed over the range-`for` and `auto` lines that
+//!   hand that type on. The work goes with the sites so found, not with the
+//!   files mentioning the name, of which a common class name has many.
 //!
 //! The surfaces before the change come from one snapshot of the store taken
 //! before the sync first changes a C/C++ file, so a file changed earlier in
@@ -39,8 +52,57 @@ use codegraph_store::Store;
 
 /// Metadata key present when no sync left a C/C++ dependent unrefreshed.
 pub const VERSION_KEY: &str = "cpp_type_surface_version";
-/// Value of [`VERSION_KEY`]. 2: the namespace rows exist (W4-CPP-07).
-pub const VERSION: &str = "2";
+/// Value of [`VERSION_KEY`]. 2: the namespace rows exist (W4-CPP-07). 3: a
+/// type that came or went re-resolves the references that may read it as a
+/// declared type or a base.
+pub const VERSION: &str = "3";
+
+/// The lines a declaration whose type a line opens may run on to, past that
+/// line: a declaration begun above is read over six lines at most
+/// (`cpp_receivers::cpp_declaration_begun_above`).
+const DECLARATION_LINES: usize = 6;
+
+/// The lines a range-`for`'s range is read over (`cpp_range_expression`).
+const RANGE_LINES: usize = 4;
+
+/// Words that name no variable a type is read for, nor hand one on.
+const NOT_RECEIVERS: &[&str] = &[
+    "auto",
+    "bool",
+    "char",
+    "class",
+    "const",
+    "constexpr",
+    "decltype",
+    "delete",
+    "do",
+    "double",
+    "else",
+    "false",
+    "float",
+    "for",
+    "if",
+    "inline",
+    "int",
+    "long",
+    "new",
+    "nullptr",
+    "return",
+    "short",
+    "signed",
+    "sizeof",
+    "static",
+    "std",
+    "struct",
+    "template",
+    "this",
+    "true",
+    "typename",
+    "unsigned",
+    "void",
+    "volatile",
+    "while",
+];
 
 /// Kinds of the nodes a type surface reads.
 const SURFACE_KINDS: [NodeKind; 5] = [
@@ -284,9 +346,9 @@ impl CppChanges {
     }
 
     /// The names a changed surface touches: see the module documentation.
-    fn touched_names(&self, store: &Store) -> Result<HashSet<String>> {
+    fn touched_names(&self, store: &Store) -> Result<Touched> {
         let Some(snapshot) = &self.snapshot else {
-            return Ok(HashSet::new());
+            return Ok(Touched::default());
         };
         let empty = TypeSurface::default();
         let mut aliases_changed = HashSet::new();
@@ -338,8 +400,9 @@ impl CppChanges {
         let mut names: HashSet<String> = aliases_changed;
         names.extend(
             types_changed
-                .into_iter()
-                .filter(|name| alias_names.contains(name.as_str())),
+                .iter()
+                .filter(|name| alias_names.contains(name.as_str()))
+                .cloned(),
         );
         // A class whose bases changed, and every class deriving from it.
         let mut derivations: Vec<(String, String)> = snapshot
@@ -365,22 +428,27 @@ impl CppChanges {
         }
         names.extend(classes);
         // Close over the aliases whose declarations mention a touched name.
+        close_over_aliases(&mut names, &aliases);
+        // A type that came or went under any name, with the classes deriving
+        // from it and the aliases naming it.
+        let mut declared = types_changed;
         loop {
-            let before = names.len();
-            for (name, declaration) in &aliases {
-                if !names.contains(name) && mentions(declaration, &names) {
-                    names.insert(name.clone());
+            let before = declared.len();
+            for (class, base) in &derivations {
+                if declared.contains(base) {
+                    declared.insert(class.clone());
                 }
             }
-            if names.len() == before {
+            close_over_aliases(&mut declared, &aliases);
+            if declared.len() == before {
                 break;
             }
         }
-        Ok(names)
+        Ok(Touched { names, declared })
     }
 
-    /// The unchanged files this sync must re-resolve whole: every indexed
-    /// C/C++ file on `bootstrap`, otherwise the two lanes of the module
+    /// The unchanged files this sync must re-resolve: every indexed C/C++
+    /// file whole on `bootstrap`, otherwise the lanes of the module
     /// documentation, the name lane also taking the namespace rows'
     /// `namespace_names`. `reindexed` files resolve anyway and are left out.
     pub(crate) fn dependent_files(
@@ -391,16 +459,18 @@ impl CppChanges {
         reindexed: &HashSet<String>,
         bootstrap: bool,
         namespace_names: &HashSet<String>,
-    ) -> Result<BTreeSet<String>> {
+    ) -> Result<CppDependents> {
         if !bootstrap
             && self.headers.is_empty()
             && self.snapshot.is_none()
             && namespace_names.is_empty()
         {
-            return Ok(BTreeSet::new());
+            return Ok(CppDependents::default());
         }
         let files = store.all_files()?;
         let mut out = BTreeSet::new();
+        let mut declared = HashSet::new();
+        let mut reads = BTreeMap::new();
         if bootstrap {
             out.extend(
                 files
@@ -419,15 +489,20 @@ impl CppChanges {
                         .cloned(),
                 );
             }
-            let mut names = self.touched_names(store)?;
+            let touched = self.touched_names(store)?;
+            let mut names = touched.names;
             names.extend(namespace_names.iter().cloned());
+            declared = touched.declared;
             #[cfg(test)]
             tests::LAST_NAMES.with(|last| {
                 let mut sorted: Vec<String> = names.iter().cloned().collect();
                 sorted.sort();
                 *last.borrow_mut() = Some(sorted);
             });
-            if !names.is_empty() {
+            // The texts of the files mentioning a declared type's name, for
+            // the declared-type lane.
+            let mut mentioning: BTreeMap<String, String> = BTreeMap::new();
+            if !names.is_empty() || !declared.is_empty() {
                 for file in &files {
                     if !(is_c_family(file.language) || is_header_path(&file.path))
                         || reindexed.contains(&file.path)
@@ -450,13 +525,235 @@ impl CppChanges {
                                     .cloned(),
                             );
                         }
+                    } else if mentions(&text, &declared) {
+                        mentioning.insert(file.path.clone(), text);
                     }
                 }
             }
+            reads = declared_type_reads(&mentioning, &sources, &out, &declared, |path| {
+                match read_stored_source(project_root, path, max_file_size) {
+                    Ok((_, SourceText::Text(text))) => Some(text),
+                    _ => None,
+                }
+            });
         }
         out.retain(|file| !reindexed.contains(file));
-        Ok(out)
+        reads.retain(|file, _| !reindexed.contains(file) && !out.contains(file));
+        Ok(CppDependents {
+            files: out,
+            reads,
+            declared,
+        })
     }
+}
+
+/// What the C/C++ lanes send a sync's resolution: the files it
+/// re-resolves whole, and for the declared-type lane the names each other
+/// file's references may read a touched type through.
+#[derive(Debug, Default)]
+pub(crate) struct CppDependents {
+    /// The unchanged files re-resolved whole.
+    pub(crate) files: BTreeSet<String>,
+    /// For each unchanged file whose references may read a declared type
+    /// that came or went, the names [`reads_through`] takes.
+    pub(crate) reads: BTreeMap<String, BTreeSet<String>>,
+    /// The declared-type lane's names.
+    pub(crate) declared: HashSet<String>,
+}
+
+impl CppDependents {
+    /// Whether `reference_name`, in `file`, may read a declared type of the
+    /// lane's ([`reads_through`]).
+    pub(crate) fn reads_through(&self, file: &str, reference_name: &str) -> bool {
+        self.reads
+            .get(file)
+            .is_some_and(|receivers| reads_through(reference_name, receivers, &self.declared))
+    }
+}
+
+/// The names of [`CppChanges::touched_names`].
+#[derive(Debug, Default)]
+struct Touched {
+    /// Their files are re-resolved whole.
+    names: HashSet<String>,
+    /// The declared-type lane's.
+    declared: HashSet<String>,
+}
+
+/// Add to `names` every alias whose declaration mentions one of them.
+fn close_over_aliases(names: &mut HashSet<String>, aliases: &[(String, String)]) {
+    loop {
+        let before = names.len();
+        for (name, declaration) in aliases {
+            if !names.contains(name) && mentions(declaration, names) {
+                names.insert(name.clone());
+            }
+        }
+        if names.len() == before {
+            break;
+        }
+    }
+}
+
+/// For each file `mentioning` (path → text) a `declared` name, and each
+/// same-stem source of such a header, the names its references may read a
+/// declared type through ([`receivers_reading`]): a source reads its own
+/// text and its same-stem headers', as receiver inference does. `whole`
+/// files go whole anyway; `read` reads a source the map lacks.
+fn declared_type_reads(
+    mentioning: &BTreeMap<String, String>,
+    sources: &HashMap<&str, Vec<String>>,
+    whole: &BTreeSet<String>,
+    declared: &HashSet<String>,
+    read: impl Fn(&str) -> Option<String>,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let mut out = BTreeMap::new();
+    if declared.is_empty() || mentioning.is_empty() {
+        return out;
+    }
+    // Each source with the mentioning headers it reads.
+    let mut headers_of: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for path in mentioning.keys() {
+        if is_header_path(path) {
+            for source in sources.get(header_stem(path)).into_iter().flatten() {
+                headers_of
+                    .entry(source.as_str())
+                    .or_default()
+                    .push(path.as_str());
+            }
+        }
+    }
+    let mut files: BTreeSet<&str> = mentioning.keys().map(String::as_str).collect();
+    files.extend(headers_of.keys().copied());
+    for file in files {
+        if whole.contains(file) {
+            continue;
+        }
+        let own = match mentioning.get(file) {
+            Some(text) => Some(text.clone()),
+            None => read(file),
+        };
+        let Some(own) = own else {
+            continue;
+        };
+        let mut texts = vec![own.as_str()];
+        for header in headers_of.get(file).into_iter().flatten() {
+            if let Some(text) = mentioning.get(*header) {
+                texts.push(text.as_str());
+            }
+        }
+        let receivers = receivers_reading(&texts, declared);
+        if !receivers.is_empty() {
+            out.insert(file.to_string(), receivers);
+        }
+    }
+    out
+}
+
+/// The names in `texts` a reference may read a type named in `seeds`
+/// through, an over-approximation: every identifier of a line mentioning
+/// one, of the line after it when it ends no statement (a type written
+/// alone above its name, upstream #2555) and, when it leaves a template
+/// argument list open, of the lines a declaration begun there runs on to;
+/// then every identifier of a range-`for` line whose range (read on to
+/// [`RANGE_LINES`] lines while its parentheses stay open) names one of
+/// those, and of an `auto` line that does, until none is added: the loop's
+/// variable has its range's element type (upstream #2492), the local its
+/// initializer's. Linear in the texts.
+fn receivers_reading(texts: &[&str], seeds: &HashSet<String>) -> BTreeSet<String> {
+    let mut receivers: BTreeSet<String> = BTreeSet::new();
+    // (identifiers a line gives a type to, identifiers it reads one from)
+    let mut flows: Vec<(Vec<&str>, Vec<&str>)> = Vec::new();
+    for text in texts {
+        let lines: Vec<&str> = text.split('\n').collect();
+        let mut reach = 0usize;
+        for (index, line) in lines.iter().enumerate() {
+            let all: Vec<&str> = identifiers(line).collect();
+            let is_for = all.contains(&"for");
+            let is_auto = all.contains(&"auto");
+            let words: Vec<&str> = all
+                .into_iter()
+                .filter(|word| !NOT_RECEIVERS.contains(word))
+                .collect();
+            if words.iter().any(|word| seeds.contains(*word)) {
+                // A type line ends no statement.
+                reach = reach.max(if line.contains(';') {
+                    index + 1
+                } else {
+                    index + 2
+                });
+                let mut open = 0usize;
+                for byte in line.bytes() {
+                    match byte {
+                        b'<' => open += 1,
+                        b'>' => open = open.saturating_sub(1),
+                        _ => {}
+                    }
+                }
+                if open > 0 {
+                    reach = reach.max(index + 1 + DECLARATION_LINES);
+                }
+            }
+            if index < reach {
+                receivers.extend(words.iter().map(|word| (*word).to_string()));
+            }
+            if is_for {
+                // The range runs on past the line only while the header's
+                // parentheses stay open.
+                let open = line.bytes().filter(|&byte| byte == b'(').count()
+                    > line.bytes().filter(|&byte| byte == b')').count();
+                let lines_read = if open { RANGE_LINES } else { 1 };
+                let range = lines[index..lines.len().min(index + lines_read)]
+                    .iter()
+                    .flat_map(|line| identifiers(line))
+                    .filter(|word| !NOT_RECEIVERS.contains(word))
+                    .collect();
+                flows.push((words, range));
+            } else if is_auto {
+                flows.push((words.clone(), words));
+            }
+        }
+    }
+    let mut by_word: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (at, (_, reads)) in flows.iter().enumerate() {
+        for word in reads {
+            by_word.entry(*word).or_default().push(at);
+        }
+    }
+    let mut fired = vec![false; flows.len()];
+    let mut queue: Vec<String> = receivers.iter().cloned().collect();
+    while let Some(word) = queue.pop() {
+        for &at in by_word.get(word.as_str()).into_iter().flatten() {
+            if std::mem::replace(&mut fired[at], true) {
+                continue;
+            }
+            for given in &flows[at].0 {
+                if receivers.insert((*given).to_string()) {
+                    queue.push((*given).to_string());
+                }
+            }
+        }
+    }
+    receivers
+}
+
+/// Whether a reference written `reference_name` may read a type named in
+/// `declared` through `receivers` ([`receivers_reading`]): its last name is
+/// one of `declared` (a base's `extends`, a construction), or a name before
+/// it (a receiver, a qualifier) is one of either (`it.Next`, `Iterator::Make`).
+pub(crate) fn reads_through(
+    reference_name: &str,
+    receivers: &BTreeSet<String>,
+    declared: &HashSet<String>,
+) -> bool {
+    let words: Vec<&str> = identifiers(reference_name).collect();
+    let Some((last, heads)) = words.split_last() else {
+        return false;
+    };
+    declared.contains(*last)
+        || heads
+            .iter()
+            .any(|word| receivers.contains(*word) || declared.contains(*word))
 }
 
 /// The items of `a` and `b` (sorted multisets) that one has more of.
@@ -547,6 +844,39 @@ pub(crate) mod tests {
         assert_eq!(base_name("ns::Base<T, U<V>>"), "Base");
         assert_eq!(base_name("::Base"), "Base");
         assert_eq!(base_name("Base"), "Base");
+    }
+
+    #[test]
+    fn a_declared_type_reaches_the_names_its_declarations_type() {
+        let seeds: HashSet<String> = ["Iterator".to_string()].into();
+        let text = "class Holder {\n  std::vector<Iterator*> items_;\n  Other* o;\n};\n\n\n\n\n\nvoid F(Iterator* it, Other* p) {\n  it->Next();\n  for (auto* x : items_)\n    x->Next();\n  for (auto* y : others_) y->Go();\n  auto z = items_.front();\n  Iterator*\n      alone = nullptr;\n  std::map<Iterator*,\n           int,\n           int> table;\n}\n";
+        let receivers = receivers_reading(&[text], &seeds);
+        for name in ["items_", "it", "p", "x", "z", "alone", "table", "Iterator"] {
+            assert!(receivers.contains(name), "{name} in {receivers:?}");
+        }
+        for name in ["o", "y", "others_"] {
+            assert!(!receivers.contains(name), "{name} in {receivers:?}");
+        }
+        // A source reads its same-stem header's declarations.
+        let header = "class Holder {\n  Iterator* member_;\n};\n";
+        let source = "void Holder::Run() {\n  member_->Next();\n  for (auto* m : member_->All()) m->Next();\n}\n";
+        let receivers = receivers_reading(&[source, header], &seeds);
+        assert!(receivers.contains("member_") && receivers.contains("m"));
+        assert!(receivers_reading(&[source], &seeds).is_empty());
+    }
+
+    #[test]
+    fn a_reference_reads_a_declared_type_through_a_receiver_or_a_name() {
+        let receivers: BTreeSet<String> = ["it".to_string(), "items_".to_string()].into();
+        let declared: HashSet<String> = ["Iterator".to_string()].into();
+        let reads = |name: &str| reads_through(name, &receivers, &declared);
+        assert!(reads("it.Next"));
+        assert!(reads("this.items_.front"));
+        assert!(reads("Iterator"));
+        assert!(reads("ns::Iterator::Make"));
+        assert!(!reads("o.Go"));
+        assert!(!reads("Next"));
+        assert!(!reads("it"));
     }
 
     #[test]
