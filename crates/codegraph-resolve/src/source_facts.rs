@@ -29,14 +29,12 @@ pub struct LineIndex {
 }
 
 impl LineIndex {
-    /// Index every `\n` in `text`.
+    /// Index every `\n` in `text`, found by the standard library's byte
+    /// search rather than one byte at a time: every file a pass reads is
+    /// indexed.
     pub fn new(text: &str) -> Self {
         Self {
-            newlines: text
-                .bytes()
-                .enumerate()
-                .filter_map(|(offset, byte)| (byte == b'\n').then_some(offset))
-                .collect(),
+            newlines: text.match_indices('\n').map(|(offset, _)| offset).collect(),
             len: text.len(),
         }
     }
@@ -1176,6 +1174,32 @@ mod tests {
             }
             assert_eq!(index.raw_line(text, split.len()), None);
         }
+    }
+
+    /// A long text's newlines, which the byte search finds a word at a
+    /// time, are every `\n` byte: line runs of every length up to past a
+    /// word, with multi-byte characters and `\r` beside them.
+    #[test]
+    fn line_index_finds_every_newline_of_a_long_text() {
+        let mut text = String::new();
+        for run in 0..200usize {
+            for at in 0..run % 37 {
+                text.push(match at % 5 {
+                    0 => 'é',
+                    1 => '\r',
+                    2 => '中',
+                    _ => 'x',
+                });
+            }
+            text.push('\n');
+        }
+        let index = LineIndex::new(&text);
+        let split: Vec<&str> = text.split('\n').collect();
+        assert_eq!(index.raw_line_count(), split.len());
+        for (i, segment) in split.iter().enumerate() {
+            assert_eq!(index.raw_line(&text, i), Some(*segment), "raw {i}");
+        }
+        assert_eq!(index.line_count(), text.lines().count());
     }
 
     #[test]
