@@ -694,13 +694,12 @@ impl CodeGraphHandler {
         let asked = std::time::Instant::now();
         // Without `projectPath`, the default project the call was resolved
         // against, not the one now: the roots exchange may have adopted the
-        // client's root since. Else the first two `resolve_project_arg`
-        // candidates: the path itself when it is absolute, else joined to
-        // the cwd.
+        // client's root since. Else the first `resolve_project_arg`
+        // candidate, read as resolution reads it: the path itself when it is
+        // absolute, else joined to the cwd, `.` and `..` folded.
         let target = match raw_project.map(Path::new) {
             None => default_project.map(Path::to_path_buf),
-            Some(raw) if raw.is_absolute() => Some(raw.to_path_buf()),
-            Some(raw) => self.cwd.as_ref().map(|cwd| cwd.join(raw)),
+            Some(raw) => crate::roots::named_candidate(raw, self.cwd.as_deref()),
         };
         // A call that cannot start a build whatever the client's roots are
         // does not wait for them.
