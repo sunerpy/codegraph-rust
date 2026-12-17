@@ -564,7 +564,11 @@ fn g28_several_overloads_leave_the_overload_to_the_exact_name_ranking() {
         ("Ol::C8::One", "Ol::B8::W (exact-match 0.9)"),
         ("Ol::C8::Two", "Ol::B8::W (exact-match 0.4)"),
     ] {
-        checks.eq(caller, links(graph, caller, "calls"), vec![want.to_string()]);
+        checks.eq(
+            caller,
+            links(graph, caller, "calls"),
+            vec![want.to_string()],
+        );
     }
     checks.finish();
 }

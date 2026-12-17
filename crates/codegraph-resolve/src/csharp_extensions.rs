@@ -165,7 +165,9 @@ fn read_extension_shape(method: &Node, context: &dyn ResolutionContext) -> Optio
         context,
     )?;
     let params = split_top_level(&list);
-    let this_type = params.first().and_then(|first| this_parameter_type(first))?;
+    let this_type = params
+        .first()
+        .and_then(|first| this_parameter_type(first))?;
     if is_own_type_parameter(method, &this_type, context) {
         return None;
     }

@@ -812,13 +812,12 @@ mod tests {
     #[test]
     fn a_value_member_that_leaves_retries_only_the_method_groups_of_its_name() {
         let went = value_refresh(600, 300, &["Lib::Holder::Value"], &[]);
-        assert_eq!(went.sites.len(), 600, "a value that goes retries the groups");
-        let moved = value_refresh(
+        assert_eq!(
+            went.sites.len(),
             600,
-            300,
-            &["Lib::Holder::Value"],
-            &["Lib::Other::Value"],
+            "a value that goes retries the groups"
         );
+        let moved = value_refresh(600, 300, &["Lib::Holder::Value"], &["Lib::Other::Value"]);
         assert_eq!(
             moved.sites.len(),
             600,

@@ -520,9 +520,7 @@ pub fn member_type_in_lines(
     name: &str,
     language: Language,
 ) -> Option<String> {
-    member_type_in_lines_with(lines, name, language, |pattern| {
-        Regex::new(pattern).ok()
-    })
+    member_type_in_lines_with(lines, name, language, |pattern| Regex::new(pattern).ok())
 }
 
 /// [`member_type_in_lines`] with its pattern compiled by `compile` (a
@@ -584,7 +582,11 @@ fn writes_member_name(text: &str, name: &str, kotlin: bool) -> bool {
     while let Some(found) = text[from..].find(name) {
         let at = from + found;
         from = at + name.chars().next().map_or(1, char::len_utf8);
-        if !text[..at].chars().next_back().is_some_and(char::is_whitespace) {
+        if !text[..at]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_whitespace)
+        {
             continue;
         }
         let next = text[at + name.len()..]
