@@ -5235,22 +5235,43 @@ fn declarator_pattern(
     boundary: &str,
     free: &str,
 ) -> String {
+    let declared = declarator_type_pattern(word, space, boundary, free);
+    // An annotation macro's call after a declared name: leveldb's
+    // `VersionSet* const versions_ GUARDED_BY(mutex_);`.
+    let trailing = format!(r"{boundary}[A-Z][A-Z0-9]*_[A-Z0-9_]*{space}*\([^()]*\)");
+    format!(r"({declared}){space}*{boundary}{escaped_receiver}{boundary}(?:{space}*{trailing})*")
+}
+
+/// A declared type as the declarator pattern reads it, what it carries
+/// included: `const FieldDescriptor* PROTOBUF_NULLABLE*` (upstream #2536
+/// `CPP_DECLARATOR_TYPE`), spelled as [`declarator_pattern`] says.
+fn declarator_type_pattern(word: &str, space: &str, boundary: &str, free: &str) -> String {
     let cv = format!("{boundary}{CPP_DECLARATOR_CV}{boundary}");
     let annotation = format!("{boundary}{CPP_DECLARATOR_ANNOTATION}{boundary}");
-    // A declared type as the pattern reads it, what it carries included:
-    // `const FieldDescriptor* PROTOBUF_NULLABLE*`.
     // A template argument list, nested up to three deep, its `<`s and `>`s
     // paired (upstream #2553 `CPP_TEMPLATE_ARGUMENTS`): on a line declaring
     // `const std::vector<A*>& a, const std::vector<B>& b` the list read for
     // `b` is `<B>`.
     let arguments = format!("<(?:{free}|<(?:{free}|<{free}*>)*>)*>");
-    let declared = format!(
+    format!(
         r"[A-Za-z_][{word}:]*(?:{space}*{arguments})?(?:{space}*(?:{cv}|[*&]+(?:{space}*{annotation})*))*"
-    );
-    // An annotation macro's call after a declared name: leveldb's
-    // `VersionSet* const versions_ GUARDED_BY(mutex_);`.
-    let trailing = format!(r"{boundary}[A-Z][A-Z0-9]*_[A-Z0-9_]*{space}*\([^()]*\)");
-    format!(r"({declared}){space}*{boundary}{escaped_receiver}{boundary}(?:{space}*{trailing})*")
+    )
+}
+
+/// Is `line` (code) a declared type and nothing else, what may come before
+/// a type included (upstream #2555 `CPP_TYPE_LINE`): `const std::map<int,
+/// Foo*>&`?
+pub(crate) fn is_cpp_type_line(line: &str) -> bool {
+    static TYPE_LINE: OnceLock<Regex> = OnceLock::new();
+    TYPE_LINE
+        .get_or_init(|| {
+            Regex::new(&format!(
+                r"^\s*(?:(?:const|volatile|static|mutable|constexpr|inline)\s+)*{}\s*$",
+                declarator_type_pattern(r"\w", r"\s", r"\b", r"[^<>;=(){}]")
+            ))
+            .expect("type line")
+        })
+        .is_match(line)
 }
 
 /// Declarator regex matching `Type recv`, `Type* recv`, `Type<X> recv`, etc.,
@@ -5884,6 +5905,9 @@ pub(crate) fn infer_cpp_receiver_type(
             declarator_regex.get_or_init(|| build_declarator_regex(&escaped))
         }
     };
+    // The pattern for a text, by its own reading: kept apart from the scan's
+    // per-line `declarator` below.
+    let declarator_for = &declarator;
     let mut rebinding: Option<Option<CppRebinding>> = None;
     // A declaration in a string literal is text (upstream #2531): protobuf's
     // upb generator writes `upb_MiniTableField field = $field_init$;` in the
@@ -6026,7 +6050,49 @@ pub(crate) fn infer_cpp_receiver_type(
                     return cpp_declared_type(&text, element_type, true, reference, context, found);
                 }
             }
-            // The end of a declaration begun on an earlier line, maybe the
+            // A declaration begun on an earlier line, read with the lines it
+            // began on (upstream #2555).
+            let code_at = |j: usize| {
+                cpp_code_of(&crate::cpp_receivers::cpp_literals_blanked(
+                    lines[j], j, &non_code,
+                ))
+                .unwrap_or_default()
+            };
+            let read_declared = |text: &str| {
+                if !may_declare_cpp_receiver(text, receiver_name) {
+                    return None;
+                }
+                let caps = declarator_for(text).captures(text)?;
+                let whole = caps.get(0)?;
+                declarator_terminator_ok(text, whole.end())
+                    .then(|| cpp_declarator_type(caps.get(1).map_or("", |m| m.as_str())))
+            };
+            if let Some(begun) = crate::cpp_receivers::cpp_declaration_begun_above(
+                i,
+                &line,
+                receiver_name,
+                &code_at,
+                &read_declared,
+            ) && let Some(begun_type) =
+                normalize_cpp_type_name(&begun).filter(|normalized| normalized != "auto")
+            {
+                let in_caller_scope = is_cpp_callers_declaration(
+                    &reference.file_path,
+                    i as i64 + 1,
+                    reference,
+                    context,
+                );
+                note_cpp_declaration(found.as_deref_mut(), &begun, in_caller_scope);
+                return cpp_declared_type(
+                    &begun,
+                    begun_type,
+                    in_caller_scope,
+                    reference,
+                    context,
+                    found,
+                );
+            }
+            // One those lines don't make readable is still maybe the
             // receiver's: one found further up may be another variable
             // (upstream #2553).
             if let Some(found) = found.as_deref_mut()
@@ -7093,7 +7159,10 @@ fn is_regex_word_char(c: char) -> bool {
 
 /// The byte offsets where `text` writes `word` with a word boundary, as the
 /// `regex` crate's Unicode `\b` reads one, at both ends.
-fn word_occurrences<'t>(text: &'t str, word: &'t str) -> impl Iterator<Item = usize> + 't {
+pub(crate) fn word_occurrences<'t>(
+    text: &'t str,
+    word: &'t str,
+) -> impl Iterator<Item = usize> + 't {
     let boundary = move |at: usize| {
         text[..at]
             .chars()

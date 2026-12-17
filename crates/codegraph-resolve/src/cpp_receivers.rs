@@ -474,6 +474,64 @@ fn declared_type_tail(head: &str) -> Option<String> {
         .map(|found| crate::name_matcher::cpp_declarator_type(found.as_str()))
 }
 
+/// How many lines above a declaration whose type began earlier are read.
+const BEGUN_ABOVE_LINES: usize = 6;
+
+/// The type a declaration of `receiver` on the code `line` (the file's
+/// `index`th) declares when its type is written on lines above, read with
+/// them (upstream #2555 `cppDeclarationBegunAbove`):
+///  - the end of a type begun above, its text before the name closing a `<`
+///    an earlier line opened (protobuf's `const
+///    google::protobuf::internal::ExtensionIdentifier<` above `FeatureSet,
+///    TypeTraitsT, field_type, is_packed>& extension) const {`): lines are
+///    joined, up to six, until the brackets pair;
+///  - a type alone on the line above, the name starting this one (rocksdb's
+///    `std::unordered_map<std::string, std::shared_ptr<const
+///    TableProperties>>` above `props;`).
+///
+/// `code_at` gives a line as code, `read` the type a declarator reads of a
+/// text. `None` when the line needs no line above, or the lines read
+/// together declare no type there. At most six lines are read and joined.
+pub(crate) fn cpp_declaration_begun_above(
+    index: usize,
+    line: &str,
+    receiver: &str,
+    code_at: &dyn Fn(usize) -> String,
+    read: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    if index == 0 {
+        return None;
+    }
+    let bytes = line.as_bytes();
+    let at = crate::name_matcher::word_occurrences(line, receiver).next()?;
+    let head = &line[..at];
+    if bytes[..at]
+        .iter()
+        .all(|&byte| byte.is_ascii_whitespace() || matches!(byte, b'*' | b'&'))
+    {
+        let above = code_at(index - 1);
+        return crate::name_matcher::is_cpp_type_line(&above)
+            .then(|| read(&format!("{above} {line}")))
+            .flatten();
+    }
+    // Only such a line can need the lines above: every other line naming
+    // the receiver is spared joining them.
+    if !crate::name_matcher::cpp_type_began_above(head) {
+        return None;
+    }
+    let mut text = line.to_string();
+    let mut before = head.to_string();
+    for j in (index.saturating_sub(BEGUN_ABOVE_LINES)..index).rev() {
+        let above = code_at(j);
+        text = format!("{above} {text}");
+        before = format!("{above} {before}");
+        if !crate::name_matcher::cpp_type_began_above(&before) {
+            return read(&text);
+        }
+    }
+    None
+}
+
 /// Does `line` (code) end a declaration of `receiver` begun on an earlier
 /// line: a templated type whose `>`s outnumber its `<`s before the name
 /// (upstream #2553 `cppEndsDeclarationBegunAbove`)? rocksdb's
