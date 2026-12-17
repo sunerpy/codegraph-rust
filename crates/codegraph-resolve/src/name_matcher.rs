@@ -5280,7 +5280,79 @@ pub(crate) fn is_cpp_type_line(line: &str) -> bool {
             ))
             .expect("type line")
         })
-        .is_match(line)
+        .is_match(&cpp_deep_template_arguments_blanked(line))
+}
+
+/// How many template argument lists inside one another the declarator
+/// patterns pair (upstream #2553 `CPP_TEMPLATE_ARGUMENTS`).
+const CPP_PATTERN_TEMPLATE_DEPTH: usize = 3;
+
+/// `text` with the `<` and `>` of every template argument list nested
+/// inside [`CPP_PATTERN_TEMPLATE_DEPTH`] others replaced by `#`, byte for
+/// byte, so that a declarator pattern, which pairs three levels, pairs lists
+/// of any depth (`std::map<int, std::vector<std::pair<int, std::set<Foo>>>>`),
+/// and what it captures is cut from `text` at the same columns. Brackets pair
+/// as the pattern pairs them: within a run of text holding none of
+/// `;=(){}`, each `>` closes the latest `<` still open there, and a `<` that
+/// no `>` closes, or a `>` that closes none, stays as it is, so a type whose
+/// brackets don't pair reads as before. One pass over the bytes, the text
+/// itself when no list nests that deep.
+pub(crate) fn cpp_deep_template_arguments_blanked(text: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = text.as_bytes();
+    if bytes.iter().filter(|&&byte| byte == b'<').count() <= CPP_PATTERN_TEMPLATE_DEPTH {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut paired = vec![false; bytes.len()];
+    let mut open: Vec<usize> = Vec::new();
+    for (at, &byte) in bytes.iter().enumerate() {
+        match byte {
+            b'<' => open.push(at),
+            b'>' => {
+                if let Some(opened) = open.pop() {
+                    paired[opened] = true;
+                    paired[at] = true;
+                }
+            }
+            b';' | b'=' | b'(' | b')' | b'{' | b'}' => open.clear(),
+            _ => {}
+        }
+    }
+    let mut out = bytes.to_vec();
+    let mut depth = 0usize;
+    let mut blanked = false;
+    for (at, &byte) in bytes.iter().enumerate() {
+        if !paired[at] {
+            continue;
+        }
+        if byte == b'<' {
+            depth += 1;
+        }
+        if depth > CPP_PATTERN_TEMPLATE_DEPTH {
+            out[at] = b'#';
+            blanked = true;
+        }
+        if byte == b'>' {
+            depth -= 1;
+        }
+    }
+    if !blanked {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    // Only ASCII bytes changed, to ASCII.
+    String::from_utf8(out).map_or(std::borrow::Cow::Borrowed(text), std::borrow::Cow::Owned)
+}
+
+/// What the declarator `pattern` ([`build_declarator_regex`],
+/// [`build_ascii_declarator_regex`]) reads on `line`, its template argument
+/// lists paired at any depth ([`cpp_deep_template_arguments_blanked`]): the
+/// declared type, cut from `line` without the annotations it reads past
+/// ([`cpp_declarator_type`]), and the byte where the match ends.
+pub(crate) fn cpp_declarator_captures(pattern: &Regex, line: &str) -> Option<(String, usize)> {
+    let read = cpp_deep_template_arguments_blanked(line);
+    let caps = pattern.captures(&read)?;
+    let whole = caps.get(0)?;
+    let declared = caps.get(1).map_or("", |found| &line[found.range()]);
+    Some((cpp_declarator_type(declared), whole.end()))
 }
 
 /// Declarator regex matching `Type recv`, `Type* recv`, `Type<X> recv`, etc.,
@@ -5978,17 +6050,13 @@ pub(crate) fn infer_cpp_receiver_type(
         if !writes_word(&line, receiver_name) {
             continue;
         }
-        let declarator = may_declare_cpp_receiver(&line, receiver_name)
-            .then(|| declarator(&line).captures(&line))
-            .flatten()
-            .filter(|caps| {
-                caps.get(0)
-                    .is_some_and(|whole| declarator_terminator_ok(&line, whole.end()))
-            });
         // A name a declaration lists after its first (upstream #2698): `ByteBuffer
         // symbols_found, strings_found;`.
-        let declared = declarator
-            .map(|caps| cpp_declarator_type(caps.get(1).map_or("", |m| m.as_str())))
+        let declared = may_declare_cpp_receiver(&line, receiver_name)
+            .then(|| cpp_declarator_captures(declarator(&line), &line))
+            .flatten()
+            .filter(|(_, end)| declarator_terminator_ok(&line, *end))
+            .map(|(declared, _)| declared)
             .or_else(|| crate::cpp_receivers::cpp_listed_declarator(&line, receiver_name));
         if let Some(declared) = declared {
             let raw = declared.as_str();
@@ -6113,10 +6181,8 @@ pub(crate) fn infer_cpp_receiver_type(
                 if !may_declare_cpp_receiver(text, receiver_name) {
                     return None;
                 }
-                let caps = declarator_for(text).captures(text)?;
-                let whole = caps.get(0)?;
-                declarator_terminator_ok(text, whole.end())
-                    .then(|| cpp_declarator_type(caps.get(1).map_or("", |m| m.as_str())))
+                let (declared, end) = cpp_declarator_captures(declarator_for(text), text)?;
+                declarator_terminator_ok(text, end).then_some(declared)
             };
             if let Some(begun) = crate::cpp_receivers::cpp_declaration_begun_above(
                 i,
@@ -6200,13 +6266,10 @@ pub(crate) fn infer_cpp_receiver_type(
                 continue;
             };
             let declared = may_declare_cpp_receiver(&line, receiver_name)
-                .then(|| declarator(&line).captures(&line))
+                .then(|| cpp_declarator_captures(declarator(&line), &line))
                 .flatten()
-                .filter(|caps| {
-                    caps.get(0)
-                        .is_some_and(|whole| declarator_terminator_ok(&line, whole.end()))
-                })
-                .map(|caps| cpp_declarator_type(caps.get(1).map_or("", |m| m.as_str())))
+                .filter(|(_, end)| declarator_terminator_ok(&line, *end))
+                .map(|(declared, _)| declared)
                 .or_else(|| crate::cpp_receivers::cpp_listed_declarator(&line, receiver_name));
             let Some(declared) = declared else {
                 continue;
@@ -18845,6 +18908,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Template argument lists nested past three are blanked byte for byte,
+    /// and the declarator reads the type a declaration writes at any depth;
+    /// brackets that don't pair, and a run cut by `;`, `=` or a bracket, stay.
+    #[test]
+    fn template_arguments_nested_past_three_are_paired_by_hand() {
+        let blanked = |text: &str| cpp_deep_template_arguments_blanked(text).into_owned();
+        assert!(matches!(
+            cpp_deep_template_arguments_blanked("A<B<C<D>>> x"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert_eq!(blanked("A<B<C<D<E>>>> x"), "A<B<C<D#E#>>> x");
+        assert_eq!(blanked("A<B<C<D<E<F>>>>> x"), "A<B<C<D#E#F##>>> x");
+        // Unpaired: a `>` closing nothing and a `<` nothing closes.
+        assert_eq!(blanked("a<b<c<d<e>>>>> x"), "a<b<c<d#e#>>>> x");
+        assert_eq!(
+            blanked("f(a < b, A<B<C<D<E>>>> x)"),
+            "f(a < b, A<B<C<D#E#>>> x)"
+        );
+        assert_eq!(blanked("a<b<c<d; e>>>>"), "a<b<c<d; e>>>>");
+        // Multi-byte text keeps its bytes and columns.
+        assert_eq!(blanked("Größe<B<C<D<É>>>> x"), "Größe<B<C<D#É#>>> x");
+        let four = "std::map<int, std::vector<std::pair<int, std::set<Foo>>>>";
+        let line = format!("  {four}* const buffer;");
+        let read = cpp_declarator_captures(&build_declarator_regex("buffer"), &line);
+        assert_eq!(read, Some((format!("{four}* const"), line.len() - 1)));
+        let read = cpp_declarator_captures(&build_ascii_declarator_regex("buffer"), &line);
+        assert_eq!(read, Some((format!("{four}* const"), line.len() - 1)));
+        let sixty = format!("{}Foo{}", "Box<".repeat(60), ">".repeat(60));
+        let line = format!("{sixty} b;");
+        let read = cpp_declarator_captures(&build_ascii_declarator_regex("b"), &line);
+        assert_eq!(read.map(|(declared, _)| declared), Some(sixty));
     }
 
     /// A declared type keeps its cv-qualifiers and its own ALL-CAPS name, and

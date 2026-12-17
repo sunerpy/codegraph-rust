@@ -471,9 +471,11 @@ fn declared_type_tail(head: &str) -> Option<String> {
         ))
         .expect("declared type tail")
     });
-    tail.captures(head)
+    // Lists nested past the pattern's three levels are paired by hand.
+    let read = crate::name_matcher::cpp_deep_template_arguments_blanked(head);
+    tail.captures(&read)
         .and_then(|caps| caps.get(1))
-        .map(|found| crate::name_matcher::cpp_declarator_type(found.as_str()))
+        .map(|found| crate::name_matcher::cpp_declarator_type(&head[found.range()]))
 }
 
 /// Words a C++ declaration may open with before its type.
@@ -2021,15 +2023,9 @@ fn data_member_type(
                 unicode.get_or_init(|| build_declarator_regex(&escaped))
             };
             // `Table *index_, *data_;` declares both members (upstream #2698).
-            let declared = pattern
-                .captures(&code)
-                .filter(|caps| {
-                    caps.get(0)
-                        .is_some_and(|whole| declarator_terminator_ok(&code, whole.end()))
-                })
-                .map(|caps| {
-                    crate::name_matcher::cpp_declarator_type(caps.get(1).map_or("", |m| m.as_str()))
-                })
+            let declared = crate::name_matcher::cpp_declarator_captures(pattern, &code)
+                .filter(|(_, end)| declarator_terminator_ok(&code, *end))
+                .map(|(declared, _)| declared)
                 .or_else(|| cpp_listed_declarator(&code, name));
             let Some(declared) = declared else {
                 continue;
