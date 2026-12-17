@@ -1446,9 +1446,16 @@ folder too long for the hello or not valid UTF-8, or one the
 [sensitive-folder](#sensitive-folders) check refuses. An absolute path resolves
 the same way in every session.
 
-Every candidate, folded, is checked against the
-[sensitive folders](#sensitive-folders) before anything else asks the file
-system about it, so on Windows a network path is refused untouched. When a file
+Before any candidate is built, the path as given is checked against the
+[sensitive folders](#sensitive-folders), and a refused one ends the call. The
+check reads it as Windows does, so an NT-namespace path (`\??\C:\x`) or a drive
+designator that is not a letter (`+:\x`), which Rust's `Path` reads as relative
+and a join would turn into a folder below the session's folder, gets the
+refusal its Windows reading gets. A proxied session's relative path is joined
+to the folder it started in for this check, since the check would otherwise read
+it against the daemon's current folder. Every candidate, folded, is then checked
+the same way before anything else asks the file system about it, so on Windows a
+network path is refused untouched. When a file
 stands for its folder, that folder is checked again before it is probed, so
 `/etc/hosts` is refused as `/etc` is, and so is the folder holding the file's
 real path: a link in a project to `/etc/hosts` is refused as `/etc` is, and a
@@ -1585,8 +1592,10 @@ seconds, the system folders' once per process.
 
 Every place that would serve a folder checks it first:
 
-- **`projectPath`:** each candidate is checked, in the order they are tried,
-  before it is probed. A refused candidate ahead of an indexed one ends the call
+- **`projectPath`:** the path as given is checked first, then each candidate,
+  in the order they are tried, before it is probed (see
+  [How an explicit `projectPath` resolves](#how-an-explicit-projectpath-resolves)).
+  A refused path, or a refused candidate ahead of an indexed one, ends the call
   with an `isError` result:
   `Error: Refusing to operate on sensitive directory: <path>`, with
   `sensitive system directory` for a system folder and, on Windows,

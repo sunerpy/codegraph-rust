@@ -832,7 +832,11 @@ impl ProjectArg {
 /// the folder a walk lands on. Walking up builds and writes nothing.
 /// Before any candidate is built, a raw path that starts with two separators
 /// and names no share is [`ProjectArg::Refused`] as given
-/// ([`root_guard::unparsed_share_refusal`]; Windows only).
+/// ([`root_guard::unparsed_share_refusal`]; Windows only), and the raw path
+/// as given is checked as a candidate is, so a spelling a join would change
+/// (on Windows `\??\C:\x`, `+:\x`) is refused as it reads; a proxied
+/// session's relative path is joined to its start for that check
+/// ([`root_guard::reads_against_current_dir`]).
 /// `default_refusal` is the session's own refused default (the folder it
 /// started in, a client root it did not adopt), explained to a call without
 /// `projectPath` when no indexed default is left.
@@ -964,6 +968,23 @@ fn resolve_project_arg_from_with(
     // share is refused as given, before `cwd.join` could read it as a folder
     // on the current drive (`\\server\` as `C:\server`).
     if let Some(refused) = root_guard::unparsed_share_refusal(Path::new(raw)) {
+        return ProjectArg::Refused(refused);
+    }
+    // The path as given is checked next, before it is joined to a folder,
+    // folded or asked about: the check reads it as Win32 does, while a join
+    // could change what it names (`\??\C:\x` or `+:\x` joined to a folder is
+    // a folder below it). A proxied session's path that the check would read
+    // against this process's current folder, the daemon's, is joined to the
+    // session's start for it, and to nothing else.
+    let given = match base {
+        RelativeBase::SessionStart(start)
+            if root_guard::reads_against_current_dir(Path::new(raw)) =>
+        {
+            start.join(raw)
+        }
+        _ => PathBuf::from(raw),
+    };
+    if let Some(refused) = guard(&given) {
         return ProjectArg::Refused(refused);
     }
     let raw_path = PathBuf::from(raw);
@@ -3413,14 +3434,8 @@ mod tests {
             let probed = std::cell::RefCell::new(Vec::new());
             let probe = recording_probe(&[], &probed);
             let raw = raw.to_str().unwrap();
-            let resolved = resolve_project_arg_from_with(
-                Some(raw),
-                base,
-                None,
-                None,
-                &probe,
-                recording_guard,
-            );
+            let resolved =
+                resolve_project_arg_from_with(Some(raw), base, None, None, &probe, recording_guard);
             let guarded = GUARD_LOG.with(|log| std::mem::take(&mut log.borrow_mut().0));
             assert!(
                 matches!(&resolved, ProjectArg::Refused(refusal)
@@ -3428,7 +3443,10 @@ mod tests {
                 "{base:?} {raw}: {resolved:?}; checked {guarded:?}"
             );
             assert_eq!(
-                guarded.iter().map(|path| path.as_os_str()).collect::<Vec<_>>(),
+                guarded
+                    .iter()
+                    .map(|path| path.as_os_str())
+                    .collect::<Vec<_>>(),
                 [checked.as_os_str()],
                 "{base:?} {raw}: checked"
             );
