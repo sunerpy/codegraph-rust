@@ -5631,6 +5631,72 @@ pub fn cpp_base_gains_the_method_a_declared_receiver_calls() -> Case {
         .no_edge_after("function rocksdb::Use", "calls", "method rocksdb::Flusher::Flush")
 }
 
+/// Upstream #2492: an `auto` loop over a data member another header
+/// declares (not the caller's same-stem header) has the member's element
+/// type; the member's type changes there, and the unchanged method's
+/// `item->Touch()` reaches the new element class's method.
+pub fn cpp_auto_loop_member_type_moves_an_unchanged_receiver() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cpp])
+        .file(
+            "db/items.h",
+            "namespace rocksdb {\nclass ItemA {\n public:\n  void Touch() {}\n};\nclass ItemB {\n public:\n  void Touch() {}\n};\n}  // namespace rocksdb\n",
+        )
+        .file(
+            "db/holder.h",
+            "#include <vector>\n#include \"db/items.h\"\nnamespace rocksdb {\nclass Holder {\n public:\n  void Run();\n private:\n  std::vector<ItemA*> items_;\n};\n}  // namespace rocksdb\n",
+        )
+        .file(
+            "db/holder_run.cc",
+            "#include \"db/holder.h\"\nnamespace rocksdb {\nvoid Holder::Run() {\n  for (auto item : items_) item->Touch();\n}\n}  // namespace rocksdb\n",
+        )
+        .write(
+            "db/holder.h",
+            "#include <vector>\n#include \"db/items.h\"\nnamespace rocksdb {\nclass Holder {\n public:\n  void Run();\n private:\n  std::vector<ItemB*> items_;\n};\n}  // namespace rocksdb\n",
+        )
+        .edge_before(
+            "method rocksdb::Holder::Run @db/holder_run.cc",
+            "calls",
+            "method rocksdb::ItemA::Touch",
+        )
+        .edge_after(
+            "method rocksdb::Holder::Run @db/holder_run.cc",
+            "calls",
+            "method rocksdb::ItemB::Touch",
+        )
+        .no_edge_after(
+            "method rocksdb::Holder::Run @db/holder_run.cc",
+            "calls",
+            "method rocksdb::ItemA::Touch",
+        )
+}
+
+/// Upstream #2492: an `auto` loop over a call whose declaration writes its
+/// return type has that type's element; the return type changes in another
+/// header, and the unchanged caller's `item->Touch()` reaches the new
+/// element class's method.
+pub fn cpp_auto_loop_return_type_moves_an_unchanged_receiver() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cpp])
+        .file(
+            "db/items.h",
+            "namespace rocksdb {\nclass ItemA {\n public:\n  void Touch() {}\n};\nclass ItemB {\n public:\n  void Touch() {}\n};\n}  // namespace rocksdb\n",
+        )
+        .file(
+            "db/source.h",
+            "#include <vector>\n#include \"db/items.h\"\nnamespace rocksdb {\ninline std::vector<ItemA*> Items() { return {}; }\n}  // namespace rocksdb\n",
+        )
+        .file(
+            "db/use.cc",
+            "#include \"db/source.h\"\nnamespace rocksdb {\nvoid Use() {\n  for (auto item : Items()) item->Touch();\n}\n}  // namespace rocksdb\n",
+        )
+        .write(
+            "db/source.h",
+            "#include <vector>\n#include \"db/items.h\"\nnamespace rocksdb {\ninline std::vector<ItemB*> Items() { return {}; }\n}  // namespace rocksdb\n",
+        )
+        .edge_before("function rocksdb::Use", "calls", "method rocksdb::ItemA::Touch")
+        .edge_after("function rocksdb::Use", "calls", "method rocksdb::ItemB::Touch")
+        .no_edge_after("function rocksdb::Use", "calls", "method rocksdb::ItemA::Touch")
+}
+
 /// Upstream #2176 (W4-CPP-07): a namespace alias another header writes
 /// moves, so the unchanged caller's `py::print("hi")` reaches the other
 /// namespace's `print`.
