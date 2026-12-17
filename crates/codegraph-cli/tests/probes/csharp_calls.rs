@@ -543,14 +543,16 @@ fn g28_this_and_base_calls_take_an_override_as_the_bare_call_does() {
 /// argument count (`base.W(1, 2)`), the overload and its confidence are the
 /// exact-name ranking's among the declaring type's methods: the one method
 /// left is no proof of the overload, so it is not linked as a lone
-/// candidate.
+/// candidate, nor scored as the one candidate of the call's own file and
+/// type (`this.M("s")` in `B1`), since its bases' overloads are candidates
+/// too.
 #[test]
 fn g28_several_overloads_leave_the_overload_to_the_exact_name_ranking() {
     let project = Project::new()
         .file("App.csproj", CSPROJ)
         .file(
             "src/Overloads.cs",
-            "namespace Ol;\n\npublic class A1\n{\n    public virtual void M(int i) { }\n\n    public virtual void M(string s) { }\n}\n\npublic class B1 : A1\n{\n    public override void M(int i) { }\n}\n\npublic class C1 : B1\n{\n    public void ViaBase() { base.M(\"s\"); }\n\n    public void ViaThis() { this.M(\"s\"); }\n}\n\npublic class A8\n{\n    public virtual void W(int i) { }\n}\n\npublic class B8 : A8\n{\n    public override void W(int i) { }\n}\n\npublic class C8 : B8\n{\n    public void One() { base.W(1); }\n\n    public void Two() { base.W(1, 2); }\n}\n",
+            "namespace Ol;\n\npublic class A1\n{\n    public virtual void M(int i) { }\n\n    public virtual void M(string s) { }\n}\n\npublic class B1 : A1\n{\n    public override void M(int i) { }\n\n    public void Own() { this.M(\"s\"); }\n}\n\npublic class C1 : B1\n{\n    public void ViaBase() { base.M(\"s\"); }\n\n    public void ViaThis() { this.M(\"s\"); }\n}\n\npublic class A8\n{\n    public virtual void W(int i) { }\n}\n\npublic class B8 : A8\n{\n    public override void W(int i) { }\n}\n\npublic class C8 : B8\n{\n    public void One() { base.W(1); }\n\n    public void Two() { base.W(1, 2); }\n}\n",
         )
         .index();
     let graph = project.graph();
@@ -558,6 +560,7 @@ fn g28_several_overloads_leave_the_overload_to_the_exact_name_ranking() {
     for (caller, want) in [
         ("Ol::C1::ViaBase", "Ol::B1::M (exact-match 0.4)"),
         ("Ol::C1::ViaThis", "Ol::B1::M (exact-match 0.4)"),
+        ("Ol::B1::Own", "Ol::B1::M (exact-match 0.4)"),
         ("Ol::C8::One", "Ol::B8::W (exact-match 0.9)"),
         ("Ol::C8::Two", "Ol::B8::W (exact-match 0.4)"),
     ] {
@@ -632,14 +635,15 @@ fn pr3391_a_class_method_group_reads_the_class_and_its_base_classes() {
 /// An explicit interface implementation (`void IFoo.Stop()`) is no member
 /// of its class by its name: the method group `x.Stop`, the call
 /// `x.Stop()` and `this.Stop()` on the class reach the `Stop` its base
-/// class declares.
+/// class declares, and `this.Stop()` in a class declaring both reaches its
+/// public `Stop` alone.
 #[test]
 fn pr3391_an_explicit_interface_implementation_is_no_member_by_its_name() {
     let project = Project::new()
         .file("App.csproj", CSPROJ)
         .file(
             "src/Explicit.cs",
-            "namespace Ex;\n\npublic interface IFoo\n{\n    void Stop();\n}\n\npublic class Base\n{\n    public void Stop() { }\n}\n\npublic class Explicit : Base, IFoo\n{\n    void IFoo.Stop() { }\n\n    public void Self() { this.Stop(); }\n}\n\npublic class User\n{\n    public object Group(Explicit x) { System.Action a = x.Stop; return a; }\n\n    public void Call(Explicit x) { x.Stop(); }\n}\n",
+            "namespace Ex;\n\npublic interface IFoo\n{\n    void Stop();\n}\n\npublic class Base\n{\n    public void Stop() { }\n}\n\npublic class Explicit : Base, IFoo\n{\n    void IFoo.Stop() { }\n\n    public void Self() { this.Stop(); }\n}\n\npublic class Both : IFoo\n{\n    void IFoo.Stop() { }\n\n    public void Stop() { }\n\n    public void Self() { this.Stop(); }\n}\n\npublic class User\n{\n    public object Group(Explicit x) { System.Action a = x.Stop; return a; }\n\n    public void Call(Explicit x) { x.Stop(); }\n}\n",
         )
         .index();
     let graph = project.graph();
@@ -656,6 +660,11 @@ fn pr3391_an_explicit_interface_implementation_is_no_member_by_its_name() {
             vec!["Ex::Base::Stop".to_string()],
         );
     }
+    checks.eq(
+        "this.Stop() beside an explicit Stop links the public one alone",
+        links(graph, "Ex::Both::Self", "calls"),
+        vec!["Ex::Both::Stop (exact-match 0.9)".to_string()],
+    );
     checks.finish();
 }
 

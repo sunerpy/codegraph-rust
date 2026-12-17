@@ -2091,6 +2091,9 @@ mod tests {
             "[A(\"\"\"raw; {\"\"\")] public ",
             "[A(';')] [B(\"\\\";\")] public ",
             "[A(new[] { 1 })] public ",
+            "[A(\"]\")] public ",
+            "F(\"[\"); public ",
+            "F('['); public ",
         ] {
             assert_eq!(event_declaration_prefix(before), "public", "{before}");
         }
