@@ -20,13 +20,12 @@
 //!   re-resolve whole;
 //! - a type whose owner flipped between a type and a namespace of the same
 //!   name keeps its node, so its name is touched for the name lane;
-//! - a method that came, went, changed its return type or came or ceased
-//!   to be declared `override`: a call waiting for a method of its name
-//!   (through `this.`, `base.`, a typed receiver, a method group or a
-//!   call's result) is retried by that name however many waiting calls
-//!   share it, each at its site, its unchanged file left as it is (the name
-//!   lane retries a qualified name's tail only up to a ceiling); a modifier
-//!   no node records also touches the name for the name lane;
+//! - a method that came, went or changed its return type: a call waiting
+//!   for a method of its name (through `this.`, `base.`, a typed receiver,
+//!   a method group or a call's result) is retried by that name however
+//!   many waiting calls share it, each at its site, its unchanged file
+//!   left as it is (the name lane retries a qualified name's tail only up
+//!   to a ceiling);
 //! - a property, field, constant or event that came, went or moved to
 //!   another type hides its bases' methods of its name from a method group
 //!   or stops hiding them: its name is touched for the name lane, as an
@@ -48,9 +47,11 @@ use std::path::Path;
 use anyhow::Result;
 use codegraph_core::source_file::{SourceText, read_stored_source};
 use codegraph_core::types::{Language, Node, NodeKind};
+#[cfg(test)]
+use codegraph_resolve::csharp_types::CsharpMethod;
 use codegraph_resolve::csharp_types::{
-    CsharpHead, CsharpMethod, CsharpSurface, SURFACE_ROW_KEY_PREFIX, csharp_owner_name,
-    is_csharp_owner_type, is_csharp_type_kind, surface_row_key,
+    CsharpHead, CsharpSurface, SURFACE_ROW_KEY_PREFIX, csharp_owner_name, is_csharp_owner_type,
+    is_csharp_type_kind, surface_row_key,
 };
 use codegraph_store::Store;
 use codegraph_store::queries::ReferenceSite;
@@ -282,31 +283,16 @@ fn seeds(changes: &CsharpChanges) -> BTreeSet<String> {
 }
 
 /// The names of the methods a changed file's rows differ in: a method of
-/// the name came or went, declares another return type, or came or ceased
-/// to be declared `override`.
+/// the name came or went, or declares another return type.
 fn method_seeds(changes: &CsharpChanges) -> BTreeSet<String> {
-    differing_methods(changes, |method| (method.returns.clone(), method.overrides))
-}
-
-/// The names of the methods whose `override` modifiers a changed file's
-/// rows differ in, which no node records.
-fn override_seeds(changes: &CsharpChanges) -> BTreeSet<String> {
-    differing_methods(changes, |method| method.overrides)
-}
-
-/// The names whose methods' `key`s a changed file's rows differ in.
-fn differing_methods<K: PartialEq>(
-    changes: &CsharpChanges,
-    key: impl Fn(&CsharpMethod) -> K,
-) -> BTreeSet<String> {
     let mut seeds = BTreeSet::new();
     for change in changes.changes.values() {
         let by_name = |row: Option<&CsharpSurface>| {
-            let mut out: BTreeMap<String, Vec<K>> = BTreeMap::new();
+            let mut out: BTreeMap<String, Vec<Option<String>>> = BTreeMap::new();
             for method in row.map(|row| row.methods.as_slice()).unwrap_or_default() {
                 out.entry(method.name.clone())
                     .or_default()
-                    .push(key(method));
+                    .push(method.returns.clone());
             }
             out
         };
@@ -554,9 +540,6 @@ pub(crate) fn csharp_refresh(
     // their files. A value member that only comes hides, so it touches its
     // name (for the edges it takes away) and retries nothing.
     refresh.names.extend(value_seeds(changes));
-    // A method coming or ceasing to be declared `override` keeps its node,
-    // so its name is touched for the edges a `this.` or `base.` call holds.
-    refresh.names.extend(override_seeds(changes));
     let mut members = method_seeds(changes);
     members.extend(left_value_seeds(changes));
     // Heads that came, went or changed seed a closure over every head
@@ -650,7 +633,6 @@ mod tests {
         CsharpMethod {
             name: name.to_string(),
             returns: returns.map(str::to_string),
-            ..CsharpMethod::default()
         }
     }
 

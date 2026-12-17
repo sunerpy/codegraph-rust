@@ -6,14 +6,19 @@
 //! `this.Helper()` arrives as `this.Helper`. Its receiver is the object
 //! whose method is running, and C# looks the member up from a type outward,
 //! taking the nearest type declaring it: after `this.` from the innermost
-//! type around the call, after `base.` from the bases it lists. A member
-//! declared `override` is no declaration there (§12.5), so a type that
-//! only overrides the method is passed. An interface the type lists is no
+//! type around the call, after `base.` from the bases it lists. A type's
+//! override of the method declares it there, as it does for the bare call:
+//! it is the method the call runs. An interface the type lists is no
 //! `base`, though in an interface's own default method `this.` is that
 //! interface, which reaches its base interfaces' members, and an outer
-//! type's methods and a `using static` type's belong to no such object. The name is then matched as the bare name is
-//! ([`match_by_exact_name_as`]) among that type's methods (its overloads),
-//! or not at all: a receiver word or a name guess never answers it.
+//! type's methods and a `using static` type's belong to no such object.
+//! The name is then matched as the bare name is ([`match_by_exact_name_as`])
+//! among that type's methods (its overloads), or not at all: a receiver
+//! word or a name guess never answers it. When the name has more than one
+//! overload on that type and its bases, or no overload of that type takes
+//! the call's argument count, the method left is no proof of the overload:
+//! the exact-name ranking picks it and scores it among the overloads of the
+//! type and its bases, never as a lone candidate.
 //!
 //! A method group through a receiver arrives as a function value that kept
 //! it, `worker.Run` (upstream #3391). It is a use of the method of the
@@ -43,10 +48,11 @@
 //! call's name, declined past the same-name ceiling, then one method lookup.
 
 use std::collections::{BTreeSet, HashSet};
+use std::sync::Arc;
 
 use crate::csharp_types::{
     csharp_declaration_supers, csharp_declares_event, csharp_member_head, csharp_owner_name,
-    csharp_supertypes_of, innermost_csharp_type_around, is_csharp_type_kind,
+    csharp_parameters, csharp_supertypes_of, innermost_csharp_type_around, is_csharp_type_kind,
     is_csharp_type_visible, is_csharp_value_member, member_owner,
 };
 use crate::name_matcher::{
@@ -66,9 +72,12 @@ enum MemberScope {
 /// The types whose methods a `this.` or `base.` call can mean: the one
 /// nearest type declaring a method of its name, none when no type or more
 /// than one at that distance does, and `None` (not judged) when no type
-/// around the call was recovered.
+/// around the call was recovered; and, when the overload is in doubt, the
+/// methods of the name that type and its bases declare
+/// ([`overloads_in_doubt`]).
 pub(crate) struct SelfCallOwners {
     owners: Option<HashSet<String>>,
+    in_doubt: Option<Vec<Arc<Node>>>,
 }
 
 impl SelfCallOwners {
@@ -83,6 +92,13 @@ impl SelfCallOwners {
 
     fn admits_none(&self) -> bool {
         self.owners.as_ref().is_some_and(HashSet::is_empty)
+    }
+
+    /// The methods of the name the exact-name ranking scores the pick
+    /// against when the overload is in doubt, which then links no lone
+    /// candidate as one; `None` when it is not.
+    pub(crate) fn in_doubt(&self) -> Option<&[Arc<Node>]> {
+        self.in_doubt.as_deref()
     }
 }
 
@@ -99,12 +115,11 @@ fn is_interface_only(name: &str, context: &dyn ResolutionContext) -> bool {
 /// The nearest type declaring a method `member`, walked from the innermost
 /// type around `reference` (`this.`) or from the bases it lists (`base.`),
 /// level by level through every partial declaration's bases by name, at
-/// most 40 types. A method declared `override` declares nothing there (C#
-/// member lookup, §12.5): `base.M()` past a type that only overrides `M`
-/// calls the declaration it overrides. Interfaces declare no method a
-/// class's `this.` or `base.` call runs, so they are passed through; from
-/// an interface's own default method, `this.` reaches the interface and
-/// its base interfaces.
+/// most 40 types. A type's override of `M` declares `M` there: it is the
+/// method a call through `this.` or `base.` runs, as the bare call's
+/// lookup has it. Interfaces declare no method a class's `this.` or
+/// `base.` call runs, so they are passed through; from an interface's own
+/// default method, `this.` reaches the interface and its base interfaces.
 fn nearest_declaring_owners(
     reference: &RefView,
     member: &str,
@@ -112,15 +127,18 @@ fn nearest_declaring_owners(
     context: &dyn ResolutionContext,
 ) -> SelfCallOwners {
     let Some(innermost) = innermost_csharp_type_around(reference, context) else {
-        return SelfCallOwners { owners: None };
+        return SelfCallOwners {
+            owners: None,
+            in_doubt: None,
+        };
     };
-    // C# member lookup leaves out a member declared `override` (§12.5): a
-    // type that only overrides `M` declares no `M` of its own.
-    let declaring: HashSet<String> = context
+    let methods: Vec<Arc<Node>> = context
         .get_nodes_by_name_shared(member)
-        .iter()
+        .into_iter()
         .filter(|n| n.language == Language::CSharp && n.kind == NodeKind::Method)
-        .filter(|n| !csharp_member_head(n, context).overrides)
+        .collect();
+    let declaring: HashSet<String> = methods
+        .iter()
         .filter_map(|n| member_owner(n).map(str::to_string))
         .collect();
     let mut level: Vec<String> = match scope {
@@ -147,20 +165,99 @@ fn nearest_declaring_owners(
             next.extend(csharp_supertypes_of(&name, context).iter().cloned());
         }
         if !hits.is_empty() {
-            let owners = if hits.len() == 1 {
-                hits.into_iter().collect()
-            } else {
-                HashSet::new()
+            let mut hits = hits.into_iter();
+            let (Some(owner), None) = (hits.next(), hits.next()) else {
+                return SelfCallOwners {
+                    owners: Some(HashSet::new()),
+                    in_doubt: None,
+                };
             };
+            let in_doubt =
+                overloads_in_doubt(&owner, &methods, from_interface, reference, member, context);
             return SelfCallOwners {
-                owners: Some(owners),
+                owners: Some(HashSet::from([owner])),
+                in_doubt,
             };
         }
         level = next;
     }
     SelfCallOwners {
         owners: Some(HashSet::new()),
+        in_doubt: None,
     }
+}
+
+/// The methods of `methods` (every C# method named `member`) that `owner`
+/// and its bases declare (by name, at most 40 types; interfaces only from
+/// an interface's own default method), when they leave the overload a call
+/// `reference` means in doubt: they declare more than one overload (an
+/// override and the method it overrides are one, told apart by their
+/// parameters' types), or no method of `owner` takes the call's argument
+/// count. `None` when one overload, `owner`'s, takes it. A parameter list
+/// or argument list not read counts as a doubt.
+fn overloads_in_doubt(
+    owner: &str,
+    methods: &[Arc<Node>],
+    from_interface: bool,
+    reference: &RefView,
+    member: &str,
+    context: &dyn ResolutionContext,
+) -> Option<Vec<Arc<Node>>> {
+    let mut chain: HashSet<String> = HashSet::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut level = vec![owner.to_string()];
+    while !level.is_empty() && seen.len() < 40 {
+        let mut next = Vec::new();
+        for name in level {
+            if seen.len() >= 40 {
+                break;
+            }
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            if from_interface || !is_interface_only(&name, context) {
+                chain.insert(name.clone());
+            }
+            next.extend(csharp_supertypes_of(&name, context).iter().cloned());
+        }
+        level = next;
+    }
+    let declared: Vec<Arc<Node>> = methods
+        .iter()
+        .filter(|n| member_owner(n).is_some_and(|o| chain.contains(o)))
+        .cloned()
+        .collect();
+    let mut overloads: BTreeSet<Vec<String>> = BTreeSet::new();
+    let mut unread = 0usize;
+    for method in &declared {
+        match csharp_parameters(method, context) {
+            Some(parameters) => {
+                overloads.insert(parameters.types.clone());
+            }
+            None => unread += 1,
+        }
+    }
+    let arguments = crate::overloads::paren_list_after(
+        &reference.file_path,
+        reference.line,
+        usize::try_from(reference.column).unwrap_or(0),
+        member,
+        context,
+    )
+    .map(|list| {
+        if list.trim().is_empty() {
+            0
+        } else {
+            crate::overloads::split_top_level(&list).len()
+        }
+    });
+    let taken = arguments.is_some_and(|count| {
+        declared
+            .iter()
+            .filter(|method| member_owner(method) == Some(owner))
+            .any(|method| csharp_parameters(method, context).is_some_and(|p| p.takes(count)))
+    });
+    (overloads.len() + unread != 1 || !taken).then_some(declared)
 }
 
 /// `this.Name` or `base.Name` (whitespace around the `.` allowed), the

@@ -4043,6 +4043,10 @@ pub(crate) fn match_by_exact_name_as(
     if candidates.is_empty() {
         return None;
     }
+    // A C# `this.` or `base.` call whose overload the declaring type and its
+    // bases leave in doubt: the pick is ranked and scored among their
+    // overloads, and a lone candidate is no proof of one.
+    let csharp_doubt = csharp_self.and_then(crate::csharp_calls::SelfCallOwners::in_doubt);
 
     // The one candidate the scope filters leave is the match, counted after
     // them as upstream's `matchByExactName` counts it (`name-matcher.ts` at
@@ -4057,7 +4061,9 @@ pub(crate) fn match_by_exact_name_as(
     // Between two code families the 0.5 match is left to the gate, as
     // upstream's is, which keeps it across a bridge (an Objective-C call to
     // the Go function cgo exports to C).
-    if let [candidate] = candidates.as_slice() {
+    if let [candidate] = candidates.as_slice()
+        && csharp_doubt.is_none()
+    {
         let is_cross_language = !same_language_family(candidate.language, reference.language);
         if is_cross_language
             && reachable.len() > 1
@@ -4088,9 +4094,10 @@ pub(crate) fn match_by_exact_name_as(
     // namesake in another language never wins while one in the reference's
     // own exists; the caller's own copy being the caller is no evidence, as
     // for a same-file match. Any other pick scores by how near it is.
-    let confidence = if is_decisive_same_file_match(best, reference, &candidates, context) {
+    let weighed = csharp_doubt.unwrap_or(&candidates);
+    let confidence = if is_decisive_same_file_match(best, reference, weighed, context) {
         0.9
-    } else if best.id != reference.from_node_id && is_closest_copy(best, reference, &candidates) {
+    } else if best.id != reference.from_node_id && is_closest_copy(best, reference, weighed) {
         0.8
     } else if compute_path_proximity(&reference.file_path, &best.file_path) >= 30.0 {
         0.7

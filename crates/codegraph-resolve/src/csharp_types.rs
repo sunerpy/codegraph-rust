@@ -206,6 +206,9 @@ pub struct CsharpTables {
     /// The bases one type declaration lists by #2151's reader, by node id
     /// ([`csharp_declaration_supers`]).
     declaration_supers: Mutex<HashMap<String, Arc<Vec<String>>>>,
+    /// Each method's declared parameters, by node id
+    /// ([`csharp_parameters`]).
+    parameters: Mutex<HashMap<String, Option<Arc<CsharpParameters>>>>,
 }
 
 /// The events one file's C# types declare: each as its type's node id and
@@ -1213,8 +1216,6 @@ pub fn csharp_declared_events(text: &str) -> Vec<(i64, String)> {
 /// What a C# member's declaration writes before its name.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CsharpMemberHead {
-    /// It is declared `override`: C# member lookup leaves it out (§12.5).
-    pub overrides: bool,
     /// It implements an interface member explicitly (`void IFoo.Run()`,
     /// `int IA.Level`): no member of its type by its name.
     pub explicit: bool,
@@ -1296,7 +1297,6 @@ pub fn csharp_member_head_in(
         }
         let head = &rest[..at];
         return CsharpMemberHead {
-            overrides: head.split(|c: char| !word(c)).any(|w| w == "override"),
             explicit: head.trim_end().ends_with('.'),
         };
     }
@@ -1322,6 +1322,101 @@ pub(crate) fn csharp_member_head(n: &Node, context: &dyn ResolutionContext) -> C
         memo.insert(n.id.clone(), head);
     }
     head
+}
+
+/// The parameters a C# method declares, as an overload is told apart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CsharpParameters {
+    /// Each parameter's type as written, with its modifiers (`ref int`,
+    /// `params object[]`, `this Type`): its attributes, its name and its
+    /// default left out, whitespace runs collapsed.
+    pub(crate) types: Vec<String>,
+    /// The fewest arguments a call passes it.
+    pub(crate) min: usize,
+    /// The most, `None` with a `params` parameter.
+    pub(crate) max: Option<usize>,
+}
+
+impl CsharpParameters {
+    /// The parameters of the list `list` (what the parentheses after a
+    /// method's name hold).
+    pub(crate) fn of_list(list: &str) -> Self {
+        let params: Vec<String> = crate::overloads::split_top_level(list)
+            .into_iter()
+            .filter(|param| !param.is_empty())
+            .collect();
+        let min = params
+            .iter()
+            .filter(|param| !param.contains('=') && !crate::overloads::is_pack(param))
+            .count();
+        let max =
+            (!params.iter().any(|param| crate::overloads::is_pack(param))).then_some(params.len());
+        let types = params.iter().map(|param| parameter_type(param)).collect();
+        Self { types, min, max }
+    }
+
+    /// Whether a call passing `count` arguments can be to it.
+    pub(crate) fn takes(&self, count: usize) -> bool {
+        count >= self.min && self.max.is_none_or(|max| count <= max)
+    }
+}
+
+/// A declared parameter's type with its modifiers: attributes skipped,
+/// what follows its `=` and its last word (the name) dropped, whitespace
+/// runs collapsed.
+fn parameter_type(param: &str) -> String {
+    let mut rest = param.trim();
+    while let Some(inner) = rest.strip_prefix('[') {
+        let mut depth = 1usize;
+        let mut end = None;
+        for (at, ch) in inner.char_indices() {
+            match ch {
+                '[' => depth += 1,
+                ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(at + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(end) = end else {
+            break;
+        };
+        rest = inner[end..].trim_start();
+    }
+    let declared = rest.split('=').next().unwrap_or(rest).trim_end();
+    let written = declared
+        .rsplit_once(char::is_whitespace)
+        .map_or(declared, |(written, _name)| written);
+    written.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The parameters C# method `n` declares, read from the parentheses after
+/// its name at its declaration once per pass, or `None` when they are not
+/// found there.
+pub(crate) fn csharp_parameters(
+    n: &Node,
+    context: &dyn ResolutionContext,
+) -> Option<Arc<CsharpParameters>> {
+    let tables = context.csharp_tables();
+    if let Some(hit) = tables
+        .parameters
+        .lock()
+        .ok()
+        .and_then(|memo| memo.get(&n.id).cloned())
+    {
+        return hit;
+    }
+    let parameters =
+        crate::overloads::paren_list_after(&n.file_path, n.start_line, 0, &n.name, context)
+            .map(|list| Arc::new(CsharpParameters::of_list(&list)));
+    if let Ok(mut memo) = tables.parameters.lock() {
+        memo.insert(n.id.clone(), parameters.clone());
+    }
+    parameters
 }
 
 /// The innermost C# type of `nodes` whose lines hold `line`.
@@ -1545,17 +1640,14 @@ pub struct CsharpHead {
     pub supers: Vec<String>,
 }
 
-/// A C# method as another file's call reads it: its name, the type it is
-/// declared to return (upstream #3388), `None` for `void`, a keyword or an
-/// array type, and whether it is declared `override`, which C# member
-/// lookup leaves out (§12.5).
-#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+/// A C# method as another file's call reads it: its name and the type it
+/// is declared to return (upstream #3388), `None` for `void`, a keyword or
+/// an array type.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct CsharpMethod {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub returns: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub overrides: bool,
 }
 
 /// What other files' C# resolution reads of one C# file, by the readers
@@ -1617,16 +1709,13 @@ impl CsharpSurface {
         let mut methods: Vec<CsharpMethod> = nodes
             .iter()
             .filter(|node| node.language == Language::CSharp && node.kind == NodeKind::Method)
-            .filter_map(|node| {
-                let head = csharp_member_head_in(&facts, node);
-                (!head.explicit).then(|| CsharpMethod {
-                    name: node.name.clone(),
-                    returns: node
-                        .return_type
-                        .clone()
-                        .filter(|returns| !returns.is_empty()),
-                    overrides: head.overrides,
-                })
+            .filter(|node| !csharp_member_head_in(&facts, node).explicit)
+            .map(|node| CsharpMethod {
+                name: node.name.clone(),
+                returns: node
+                    .return_type
+                    .clone()
+                    .filter(|returns| !returns.is_empty()),
             })
             .collect();
         methods.sort();
@@ -1739,7 +1828,7 @@ mod tests {
     }
 
     #[test]
-    fn a_member_head_says_override_and_explicit_implementation() {
+    fn a_member_head_says_explicit_implementation() {
         let text = "class A : B, IA\n{\n    [Obsolete(\"x\")] [Pure]\n    public override List<M> M(int i) => null;\n    protected override\n        void Run<T>() { }\n    int IA.Level => 1;\n    void IFoo<int>.Value() { }\n    public virtual string Name { get; }\n    override public int @override() => 0;\n    public int Count;\n    [A(\"]\")]\n    public override string ToString() => \"\";\n}\n";
         let facts = crate::source_facts::SourceFacts::new(Arc::from(text));
         let member = |name: &str, line: i64, col: i64| Node {
@@ -1765,19 +1854,39 @@ mod tests {
             return_type: None,
             updated_at: 0,
         };
-        let head = |name: &str, line: i64, col: i64| {
-            let head = csharp_member_head_in(&facts, &member(name, line, col));
-            (head.overrides, head.explicit)
+        let explicit = |name: &str, line: i64, col: i64| {
+            csharp_member_head_in(&facts, &member(name, line, col)).explicit
         };
-        assert_eq!(head("M", 3, 4), (true, false));
-        assert_eq!(head("Run", 5, 4), (true, false));
-        assert_eq!(head("Level", 7, 4), (false, true));
-        assert_eq!(head("Value", 8, 4), (false, true));
-        assert_eq!(head("Name", 9, 4), (false, false));
-        assert_eq!(head("@override", 10, 4), (true, false));
-        assert_eq!(head("Count", 11, 4), (false, false));
-        assert_eq!(head("ToString", 12, 4), (true, false));
-        assert_eq!(head("Missing", 9, 4), (false, false));
+        assert!(!explicit("M", 3, 4));
+        assert!(!explicit("Run", 5, 4));
+        assert!(explicit("Level", 7, 4));
+        assert!(explicit("Value", 8, 4));
+        assert!(!explicit("Name", 9, 4));
+        assert!(!explicit("@override", 10, 4));
+        assert!(!explicit("Count", 11, 4));
+        assert!(!explicit("ToString", 12, 4));
+        assert!(!explicit("Missing", 9, 4));
+    }
+
+    #[test]
+    fn parameters_are_told_apart_by_their_types_and_counted() {
+        let of = |list: &str| CsharpParameters::of_list(list);
+        assert_eq!(of("").types, Vec::<String>::new());
+        assert_eq!(of("int i").types, ["int"]);
+        assert_eq!(of("int  value").types, of("int i").types);
+        assert_eq!(
+            of("[NotNull] ref  Span<byte> s, string? name = \"a=b\"").types,
+            ["ref Span<byte>", "string?"]
+        );
+        assert_eq!(
+            of("Dictionary<string, int> map, params object[] rest").types,
+            ["Dictionary<string, int>", "params object[]"]
+        );
+        let optional = of("int a, int b = 2");
+        assert!(!optional.takes(0) && optional.takes(1) && optional.takes(2));
+        assert!(!optional.takes(3));
+        let variadic = of("string format, params object[] args");
+        assert!(variadic.takes(1) && variadic.takes(9) && !variadic.takes(0));
     }
 
     #[test]
