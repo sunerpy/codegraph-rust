@@ -907,7 +907,11 @@ to match.
   nothing. Past the receiver's own type a class or struct walks its base
   classes only, as a class's members are its own and its base classes', and
   an interface its base interfaces; an explicit interface implementation
-  (`int IA.Level`) is no member by its name. Of namesake receiver types in
+  (`int IA.Level`, `void IFoo.Stop()`) is no member of its type by its name,
+  so a method group, a call through a typed receiver and a `this.` or `base.`
+  call on the type reach the member its bases declare, as C# binds them
+  (colby's `resolveMethodOnType` takes the explicit implementation the type
+  declares). Of namesake receiver types in
   different namespaces the one the file sees is walked when it sees exactly
   one; otherwise each is, and a value member any of them declares at a level
   hides (fail closed), as namesake bases at deeper levels also are. This is
@@ -932,9 +936,10 @@ to match.
   `csharp_derived_method_leaves_a_base_property_past_the_tail_ceiling`,
   `csharp_hiding_event_leaves_past_the_tail_ceiling`,
   `csharp_hiding_event_appears`, and for the class-only walk, explicit
-  implementations and namesakes the probe
-  `pr3391_a_class_method_group_reads_the_class_and_its_base_classes` and the
-  sync cases
+  implementations and namesakes the probes
+  `pr3391_a_class_method_group_reads_the_class_and_its_base_classes` and
+  `pr3391_an_explicit_interface_implementation_is_no_member_by_its_name` and
+  the sync cases
   `csharp_hiding_property_becomes_an_explicit_implementation_past_the_tail_ceiling`
   and
   `csharp_explicit_implementation_becomes_a_hiding_property_past_the_tail_ceiling`).

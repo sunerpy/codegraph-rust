@@ -1218,17 +1218,17 @@ reached from a type deriving from its owner, and a bare member from the types
 around it and their bases, through heads read by name; and a C# type
 that keeps its node while its owner turns from a type into a namespace of the
 same name, or back, has its name touched for the name lane; a C# method that
-came, went, changed the type it is declared to return or came or ceased to be
-declared `override`, a C# property, field, constant or event that went or
-moved to another type (one hides its bases' methods of its name from a method
-group), and a method a changed head's closure newly reaches through its bases,
-or a value member of a type it no longer reaches, retries the C# references
+came, went or changed the type it is declared to return, and a method a changed
+head's closure newly reaches through its bases, retries the C# references
 parked under that name as their tail in unchanged files (`this.Ping`,
 `_maybe.Send`, `worker.Run`, `Make().Send`) at their sites, each alone,
-however many there are; a value member that came, went or moved and an
-`override` modifier that moved have their names touched for the name lane,
-since an event has no node and no node records the modifier (a value member
-that only came hides, so it retries nothing); the
+however many there are; a C# property, field, constant or event that went or
+moved to another type (one hides its bases' methods of its name from a method
+group), and a value member of a type the closure no longer reaches, retries
+the method groups parked under that name the same way, since no value member
+moves a call; a value member that came, went or moved has its name touched for
+the name lane, since an event has no node (a value member that only came
+hides, so it retries nothing); the
 `csharp_surface_version` marker is withdrawn and restored with the others; a
 C#, Java, Kotlin, Swift or Dart file whose member surface row moved (a class's head, type
 parameters or member-level lines changed, by a digest, or a class came or went)

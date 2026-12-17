@@ -435,8 +435,7 @@ head's name, qualified name and the bases each of the two readers reads from it
 (`bases`, seven lines; `supers`, nine lines with `<…>` and `(…)` dropped; in
 node order; a head listing no base to either has no entry); and, sorted, each
 method's `name` with the type it is declared to return (`returns`, left out for
-`void`, a keyword or an array type) and `overrides: true` when it is declared
-`override` (left out otherwise; `methods` is left out when the file declares
+`void`, a keyword or an array type; `methods` is left out when the file declares
 none); and, sorted, the qualified names of its properties, fields, constants
 and events (an event, which has no node, under the innermost type around its
 declaration; `values` is left out when the file declares none). An explicit
