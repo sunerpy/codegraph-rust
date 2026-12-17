@@ -2556,6 +2556,180 @@ mod handler_tests {
         }
     }
 
+    /// `codegraph_search` with each of `project_paths` in one session the
+    /// daemon that owns `own` serves, as the daemon serves a proxied session
+    /// whose client hello gave `start` ([`crate::rmcp_session::serve_daemon_session_rmcp_async`]):
+    /// whether each result is an error, and its text. The daemon's current
+    /// folder is this test process's.
+    fn daemon_session_answers(
+        own: &Path,
+        start: Option<PathBuf>,
+        project_paths: &[&str],
+    ) -> Vec<(bool, String)> {
+        use rmcp::ServiceExt;
+        rt().block_on(async {
+            let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
+            let own = own.to_path_buf();
+            let server = tokio::spawn(async move {
+                let _ = crate::rmcp_session::serve_daemon_session_rmcp_async(
+                    server_io, own, None, start,
+                )
+                .await;
+            });
+            let client = rmcp::model::ClientConfig::default()
+                .serve(client_io)
+                .await
+                .expect("rmcp client handshake");
+            let mut answers = Vec::new();
+            for project_path in project_paths {
+                let result = client
+                    .call_tool(call_params(
+                        "codegraph_search",
+                        json!({ "query": "anything", "projectPath": project_path }),
+                    ))
+                    .await
+                    .expect("a tool result");
+                let text: String = result
+                    .content
+                    .iter()
+                    .filter_map(|c| c.as_text().map(|t| t.text.clone()))
+                    .collect();
+                answers.push((result.is_error == Some(true), text));
+            }
+            let _ = client.cancel().await;
+            let _ = server.await;
+            answers
+        })
+    }
+
+    /// The answer a call that resolved to `root` gets from a placeholder
+    /// index, which does not open.
+    fn opened(root: &Path) -> String {
+        format!("Failed to open project at {}:", root.display())
+    }
+
+    /// `target` spelled relative to this process's current folder through
+    /// the root: a `..` for each of the current folder's names, then
+    /// `target`'s names. `None` when `target` is on another drive.
+    fn spelled_from_here(target: &Path) -> Option<String> {
+        use std::path::Component;
+        let here = std::env::current_dir().ok()?;
+        let prefix = |path: &Path| match path.components().next() {
+            Some(Component::Prefix(prefix)) => Some(prefix.as_os_str().to_ascii_lowercase()),
+            _ => None,
+        };
+        if prefix(&here) != prefix(target) {
+            return None;
+        }
+        let mut spelled = PathBuf::new();
+        for _ in here
+            .components()
+            .filter(|c| matches!(c, Component::Normal(_)))
+        {
+            spelled.push("..");
+        }
+        for component in target.components() {
+            if let Component::Normal(name) = component {
+                spelled.push(name);
+            }
+        }
+        spelled.to_str().map(str::to_owned)
+    }
+
+    /// A daemon session reads a relative `projectPath` against the folder
+    /// its client hello says the session started in, not against the
+    /// daemon's current folder, which is the folder of whichever process
+    /// started the daemon: `.` is the start, a sibling of the start's
+    /// project is answered by its own index or by none.
+    #[test]
+    fn a_daemon_session_reads_a_relative_project_path_against_its_start() {
+        let workspace = unique_dir("daemon-start");
+        let proj = placeholder_indexed_child(&workspace, "proj");
+        let other = placeholder_indexed_child(&workspace, "other");
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        std::fs::create_dir_all(workspace.path.join("other3")).unwrap();
+        let answers = daemon_session_answers(
+            &proj,
+            Some(proj.clone()),
+            &[
+                ".",
+                "src",
+                "missing/x.ts",
+                "../other",
+                "src/../../other",
+                "../other3",
+            ],
+        );
+        let expected = [
+            (true, opened(&proj)),
+            (true, opened(&proj)),
+            (true, opened(&proj)),
+            (true, opened(&other)),
+            (true, opened(&other)),
+            (true, "No indexed project found for projectPath".to_string()),
+        ];
+        for (index, ((is_error, text), (want_error, want))) in
+            answers.iter().zip(&expected).enumerate()
+        {
+            assert!(
+                *is_error == *want_error && text.contains(want.as_str()),
+                "call {index}: wanted {want:?}, got {text:?}"
+            );
+        }
+    }
+
+    /// A daemon session whose client hello gave no start folder reads a
+    /// relative `projectPath` against the daemon's current folder only as an
+    /// index root, as before the walk: that folder is not the session's, so
+    /// neither the project holding it nor a file's folder answers, and the
+    /// not-indexed answer says why. An absolute path resolves as in any
+    /// session.
+    #[test]
+    fn a_daemon_session_without_a_start_reads_a_relative_project_path_only_as_an_index_root() {
+        let workspace = unique_dir("daemon-no-start");
+        let proj = placeholder_indexed_child(&workspace, "proj");
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        std::fs::write(proj.join("a.ts"), "export const a = 1;\n").unwrap();
+        let (Some(root), Some(src), Some(file)) = (
+            spelled_from_here(&proj),
+            spelled_from_here(&proj.join("src")),
+            spelled_from_here(&proj.join("a.ts")),
+        ) else {
+            eprintln!("skipped: the temporary folder is on another drive than the current folder");
+            return;
+        };
+        let absolute_src = proj.join("src");
+        let answers = daemon_session_answers(
+            &proj,
+            None,
+            &[&root, &src, &file, ".", absolute_src.to_str().unwrap()],
+        );
+        assert!(
+            answers[0].0 && answers[0].1.contains(&opened(&proj)),
+            "a relative path naming the index root: {:?}",
+            answers[0]
+        );
+        for (what, (is_error, text)) in [
+            ("a folder inside the project", &answers[1]),
+            ("a file in the project root", &answers[2]),
+            ("`.`", &answers[3]),
+        ] {
+            assert!(
+                *is_error && text.contains("No indexed project found for projectPath"),
+                "{what}: {text:?}"
+            );
+            assert!(
+                text.contains("does not know the folder the session started in"),
+                "{what}: the answer does not say why: {text:?}"
+            );
+        }
+        assert!(
+            answers[4].0 && answers[4].1.contains(&opened(&proj)),
+            "an absolute path inside the project: {:?}",
+            answers[4]
+        );
+    }
+
     #[test]
     fn adopt_client_roots_adopts_indexed_root_and_returns_it() {
         let project = placeholder_indexed("adopt-ok");

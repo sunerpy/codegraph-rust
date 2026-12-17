@@ -10,6 +10,7 @@ mod deprioritize_rules;
 mod implementations;
 mod live_sync_stream;
 mod local_only;
+mod projectpath_proxied;
 mod projectpath_walk;
 mod qualified_lookup;
 mod read_in_place;

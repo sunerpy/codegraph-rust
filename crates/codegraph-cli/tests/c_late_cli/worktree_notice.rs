@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 
 use super::walk_support::{
     Scratch, Session, codegraph, git, git_runs, init, is_error, path_arg, repo, stdout, text,
+    wait_for_daemon,
 };
 
 /// The one-line notice a read tool's answer starts with.
@@ -447,34 +448,6 @@ impl Drop for DaemonExit {
         if let Some(pid) = self.0.get() {
             wait_for_exit(pid);
         }
-    }
-}
-
-fn daemon_pid(project: &Path) -> Option<u32> {
-    let path = codegraph_daemon::daemon_pid_path(project).ok()?;
-    let raw = fs::read_to_string(path).ok()?;
-    codegraph_daemon::decode_lock_info(&raw)
-        .map(|info| info.pid)
-        .filter(|&pid| pid > 0 && codegraph_daemon::is_process_alive(pid))
-}
-
-/// The daemon of `project` once its socket answers.
-fn wait_for_daemon(project: &Path) -> u32 {
-    let deadline = Instant::now() + super::walk_support::GUARD;
-    loop {
-        if let Some(pid) = daemon_pid(project)
-            && codegraph_daemon::recorded_socket_path(project)
-                .ok()
-                .is_some_and(|socket| codegraph_daemon::attach_to_daemon(&socket).is_ok())
-        {
-            return pid;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "no daemon answered for {}",
-            project.display()
-        );
-        std::thread::sleep(Duration::from_millis(50));
     }
 }
 

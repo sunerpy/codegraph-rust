@@ -1,6 +1,7 @@
-//! What `projectpath_walk` and `worktree_notice` share: a scratch folder with
-//! a private home, `git` and `codegraph` runs that end within a bound, and a
-//! stdio MCP session whose output is read as it arrives.
+//! What `projectpath_walk`, `projectpath_proxied` and `worktree_notice`
+//! share: a scratch folder with a private home, `git` and `codegraph` runs
+//! that end within a bound, a stdio MCP session whose output is read as it
+//! arrives, and a project's daemon found by its pid file.
 //!
 //! Every child's stdout and stderr are drained by their own threads while the
 //! child runs, so a child that writes more than a pipe holds never parks.
@@ -430,4 +431,33 @@ pub(crate) fn text(result: &Value) -> String {
 
 pub(crate) fn is_error(result: &Value) -> bool {
     result["isError"] == json!(true)
+}
+
+/// The pid of `project`'s daemon, from its pid file, while that process runs.
+pub(crate) fn daemon_pid(project: &Path) -> Option<u32> {
+    let path = codegraph_daemon::daemon_pid_path(project).ok()?;
+    let raw = fs::read_to_string(path).ok()?;
+    codegraph_daemon::decode_lock_info(&raw)
+        .map(|info| info.pid)
+        .filter(|&pid| pid > 0 && codegraph_daemon::is_process_alive(pid))
+}
+
+/// The daemon of `project` once its socket answers.
+pub(crate) fn wait_for_daemon(project: &Path) -> u32 {
+    let deadline = Instant::now() + GUARD;
+    loop {
+        if let Some(pid) = daemon_pid(project)
+            && codegraph_daemon::recorded_socket_path(project)
+                .ok()
+                .is_some_and(|socket| codegraph_daemon::attach_to_daemon(&socket).is_ok())
+        {
+            return pid;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no daemon answered for {}",
+            project.display()
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
 }
