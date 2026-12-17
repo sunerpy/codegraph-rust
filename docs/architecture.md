@@ -1210,15 +1210,32 @@ touched name down the same lane, the names closed over the aliases whose
 declarations mention them and over the classes deriving from a class whose
 bases changed, since an alias lookup reads those declarations by name across
 the project; a class-like type or enum that came or went under any name, with
-the classes deriving from it and the aliases naming it, re-resolves, in each
-unchanged C or C++ file whose text or whose same-stem header's text mentions
-one, only the references that may read it, at their sites: those written with
-such a name, and those written through a name a line mentioning one gives a
-type (with the line after it, and the lines a template argument list left open
-there runs on to), closed over the range-`for` and `auto` lines that hand the
-type on, since a receiver's declared or held type and a base are looked up by
-name and a class's bases decide whether it surely lacks a method; a C or C++
-file whose namespace row moved (a namespace alias or a
+the classes deriving from it and the aliases whose declarations may name it,
+re-resolves, in each unchanged C or C++ file whose text or whose same-stem
+header's text mentions one, only the references whose lookup may now find it,
+or no longer find it, at their sites: a base naming it, looked up from the
+class's scope; a construction of it, by the constructor's owner choice; a
+qualified reference through it, by its qualified tail; and a member call
+through a receiver that a line mentioning it declares (the line read as code,
+with the line after it and the lines a template argument list left open since
+the last statement end runs on to, through a typedef or using alias the file
+writes of it, and on through the range-`for` loops over `auto` elements of
+such a receiver), on a line receiver inference may read for the call (the
+calling function's own lines up to the call, a class body of the caller's
+class, a line in no function, or a function's own declaration line),
+when the lookup from the calling function may reach it as the resolver's C++
+name lookup does: from a scope around the call, through a using of the file,
+from the global scope, or by the only-namesake fallback when no scope around
+the call holds another declaration of the name. A type nested in a class,
+oddly named, declared under its qualified name in another unchanged file, or
+in a file that uses a namespace macro counts at every mention, since a
+receiver's declared or held type and a base are looked up by name and a
+class's bases decide whether it surely lacks a method. A method a C or C++
+class gains re-resolves, at their sites and however many references share
+its name's tail, the parked calls of its name through receivers the same
+reading types with the class, a class deriving from it or an alias naming
+them, since a typed call on a class that surely lacks a method waits
+unresolved; a C or C++ file whose namespace row moved (a namespace alias or a
 namespace macro definition that came, went or changed, with the names its body
 writes, or a changed use of an opener or closer, with the namespaces it opens,
 closed over every alias and macro whose body names a seed) sends every
