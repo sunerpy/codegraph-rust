@@ -1121,6 +1121,107 @@ pub(crate) fn is_csharp_member_in_scope(
     csharp_types_around(reference, context, owner) != Some(false)
 }
 
+/// What a line holds before an `event` keyword, `before`, from the start
+/// of the declaration the keyword is in: past the last `;`, `{` or `}`
+/// outside string and character literals and brackets, its attribute lists
+/// skipped, trimmed.
+fn event_declaration_prefix(before: &str) -> &str {
+    let bytes = before.as_bytes();
+    let mut depth = 0usize;
+    let mut cut = 0usize;
+    let mut at = 0usize;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'"' | b'\'' => {
+                at = past_literal(bytes, at);
+                continue;
+            }
+            b'[' | b'(' => depth += 1,
+            b']' | b')' => depth = depth.saturating_sub(1),
+            b';' | b'{' | b'}' if depth == 0 => cut = at + 1,
+            _ => {}
+        }
+        at += 1;
+    }
+    let mut prefix = before[cut..].trim();
+    while prefix.starts_with('[') {
+        let bytes = prefix.as_bytes();
+        let mut depth = 0usize;
+        let mut at = 0usize;
+        let mut end = None;
+        while at < bytes.len() {
+            match bytes[at] {
+                b'"' | b'\'' => {
+                    at = past_literal(bytes, at);
+                    continue;
+                }
+                b'[' => depth += 1,
+                b']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(at + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            at += 1;
+        }
+        let Some(end) = end else {
+            break;
+        };
+        prefix = prefix[end..].trim_start();
+    }
+    prefix
+}
+
+/// The offset past the string or character literal opening at `at` (a
+/// `"` or `'`): a regular one ends at its first unescaped quote, a
+/// verbatim one (`@"`, `$@"`, `@$"`) at a quote not doubled, a raw one
+/// (`"""`) at as many quotes as open it; the end of `bytes` when it does
+/// not end on the line.
+fn past_literal(bytes: &[u8], at: usize) -> usize {
+    let quote = bytes[at];
+    if quote == b'\'' {
+        let mut end = at + 1;
+        while end < bytes.len() {
+            match bytes[end] {
+                b'\\' => end += 2,
+                b'\'' => return end + 1,
+                _ => end += 1,
+            }
+        }
+        return bytes.len();
+    }
+    let run = bytes[at..].iter().take_while(|&&b| b == b'"').count();
+    if run >= 3 {
+        let mut end = at + run;
+        while end < bytes.len() {
+            let closing = bytes[end..].iter().take_while(|&&b| b == b'"').count();
+            if closing >= run {
+                return end + closing;
+            }
+            end += closing.max(1);
+        }
+        return bytes.len();
+    }
+    if run == 2 {
+        return at + 2;
+    }
+    let verbatim = at > 0
+        && (bytes[at - 1] == b'@' || (at > 1 && bytes[at - 1] == b'$' && bytes[at - 2] == b'@'));
+    let mut end = at + 1;
+    while end < bytes.len() {
+        match bytes[end] {
+            b'\\' if !verbatim => end += 2,
+            b'"' if verbatim && bytes.get(end + 1) == Some(&b'"') => end += 2,
+            b'"' => return end + 1,
+            _ => end += 1,
+        }
+    }
+    bytes.len()
+}
+
 /// The events `text` declares (`public event Action Fired;`, `event
 /// EventHandler<T> A, B;`, `event Action Fire { add {} remove {} }`), each
 /// by the 1-based line of its keyword and its name. An event has no node,
@@ -1128,8 +1229,10 @@ pub(crate) fn is_csharp_member_in_scope(
 /// member lookup). `text` has its comments blanked, offsets kept; a
 /// declaration is one whose keyword follows only modifiers (C# 14's
 /// `partial` too) and attributes since the last `;`, `{` or `}` of its
-/// line, or its line's start: a second event on a line and an event in a
-/// type body written on one line are declarations.
+/// line outside strings, characters and brackets, or its line's start: a
+/// second event on a line and an event in a type body written on one line
+/// are declarations, and an attribute's string holding `;` (`[Obsolete("a;
+/// b")]`) is skipped whole.
 pub fn csharp_declared_events(text: &str) -> Vec<(i64, String)> {
     const MODIFIERS: [&str; 15] = [
         "public",
@@ -1172,14 +1275,7 @@ pub fn csharp_declared_events(text: &str) -> Vec<(i64, String)> {
         {
             continue;
         }
-        let before = &text[line_start..start];
-        let mut prefix = before[before.rfind([';', '{', '}']).map_or(0, |at| at + 1)..].trim();
-        while let Some(rest) = prefix.strip_prefix('[') {
-            let Some(close) = rest.find(']') else {
-                break;
-            };
-            prefix = rest[close + 1..].trim_start();
-        }
+        let prefix = event_declaration_prefix(&text[line_start..start]);
         if !prefix
             .split_whitespace()
             .all(|word| MODIFIERS.contains(&word))
@@ -1904,6 +2000,22 @@ mod tests {
                 (6, "Go".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn an_event_declaration_starts_past_literals_and_brackets() {
+        assert_eq!(event_declaration_prefix("    public new "), "public new");
+        assert_eq!(event_declaration_prefix("void F() { } public "), "public");
+        for before in [
+            "[Obsolete(\"a; b\")] public ",
+            "[A(@\"x;\"\" }\")] public ",
+            "[A(\"\"\"raw; {\"\"\")] public ",
+            "[A(';')] [B(\"\\\";\")] public ",
+            "[A(new[] { 1 })] public ",
+        ] {
+            assert_eq!(event_declaration_prefix(before), "public", "{before}");
+        }
+        assert_eq!(event_declaration_prefix("x = \"a\"; static "), "static");
     }
 
     #[test]
