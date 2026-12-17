@@ -382,11 +382,10 @@ fn pr3388_a_bare_call_whose_methods_disagree_types_nothing() {
 
 /// C# looks a member up from the type it starts at outward and takes the
 /// nearest type declaring it, wherever the declarations sit in the file:
-/// C# member lookup leaves out a member declared `override` (§12.5), so
-/// `base.Append()` in `Leaf` calls the `Append` `Root` declares, past
-/// `Middle`'s override of it, and an interface the class also lists
-/// (`IAppend`) is no `base`; `this.Append()` in a type that does not
-/// declare it calls its nearest base's declaration, and `this.` in an
+/// `base.Append()` in `Leaf` calls `Middle`'s override, not `Root`'s
+/// virtual it overrides, declared nearer the call, and an interface the
+/// class also lists (`IAppend`) is no `base`; `this.Append()` in a type
+/// that does not declare it calls its nearest base's, and `this.` in an
 /// inner type never names an outer type's method.
 #[test]
 fn g28_this_and_base_calls_take_the_nearest_declaring_type() {
@@ -401,17 +400,17 @@ fn g28_this_and_base_calls_take_the_nearest_declaring_type() {
     checks.eq(
         "base.Append() in Leaf",
         targets(graph, "Tree::Leaf::Append", "calls"),
-        vec!["Tree::Root::Append".to_string()],
+        vec!["Tree::Middle::Append".to_string()],
     );
     checks.eq(
         "base.Append() in Doc",
         targets(graph, "Tree::Doc::Append", "calls"),
-        vec!["Tree::Root::Append".to_string()],
+        vec!["Tree::Middle::Append".to_string()],
     );
     checks.eq(
         "this.Append() in Walker",
         targets(graph, "Tree::Walker::Go", "calls"),
-        vec!["Tree::Root::Append".to_string()],
+        vec!["Tree::Middle::Append".to_string()],
     );
     checks.eq(
         "this.Help() in the inner Step",
@@ -497,31 +496,73 @@ fn g28_this_in_an_interface_default_method_calls_its_own_method() {
     checks.finish();
 }
 
-/// G28: C# member lookup leaves out a member declared `override` (§12.5),
-/// so a type that only overrides another overload of `M` declares no `M`
-/// for a `base.M(i)` or `this.M(i)` call: both call the `M` of `A`, which
-/// declares the overloads, not `B`'s override of `M(string)`.
+/// G28: the nearest type declaring `M` counts its override of `M`, the
+/// method a call through `this.` or `base.` runs, so `this.M()` and
+/// `base.M()` call what the bare `M()` calls: `B5`'s override of `T`,
+/// `P6`'s override of `object`'s `ToString`, `C2`'s override two levels
+/// up, `B3`'s sealed override and `B7`'s override of an abstract `V`. Each
+/// is the one overload of its name on the declaring type and its bases, so
+/// it is linked as the one candidate it is.
 #[test]
-fn g28_an_override_is_no_declaration_of_its_name() {
+fn g28_this_and_base_calls_take_an_override_as_the_bare_call_does() {
     let project = Project::new()
         .file("App.csproj", CSPROJ)
         .file(
-            "src/Writers.cs",
-            "namespace Ov;\n\npublic class A\n{\n    public virtual void M(string s) { }\n\n    public virtual void M(int i) { }\n}\n\npublic class B : A\n{\n    public override void M(string s) { }\n}\n\npublic class C : B\n{\n    public void ViaBase(int i) { base.M(i); }\n\n    public void ViaThis(int i) { this.M(i); }\n}\n",
+            "src/Overrides.cs",
+            "namespace Ov;\n\npublic class A5\n{\n    public virtual void T() { }\n}\n\npublic class B5 : A5\n{\n    public override void T() { }\n\n    public void ViaThis() { this.T(); }\n\n    public void Bare() { T(); }\n}\n\npublic class P6\n{\n    public override string ToString() => \"\";\n\n    public string ViaThis() { return this.ToString(); }\n\n    public string Bare() { return ToString(); }\n}\n\npublic class A2\n{\n    public virtual void N() { }\n}\n\npublic class B2 : A2\n{\n}\n\npublic class C2 : B2\n{\n    public override void N() { }\n}\n\npublic class D2 : C2\n{\n    public void ViaBase() { base.N(); }\n\n    public void ViaThis() { this.N(); }\n\n    public void Bare() { N(); }\n}\n\npublic class A3\n{\n    public virtual void S() { }\n}\n\npublic class B3 : A3\n{\n    public sealed override void S() { }\n}\n\npublic class C3 : B3\n{\n    public void ViaBase() { base.S(); }\n\n    public void Bare() { S(); }\n}\n\npublic abstract class A7\n{\n    public abstract void V();\n}\n\npublic class B7 : A7\n{\n    public override void V() { }\n}\n\npublic class C7 : B7\n{\n    public void ViaBase() { base.V(); }\n\n    public void ViaThis() { this.V(); }\n\n    public void Bare() { V(); }\n}\n",
         )
         .index();
     let graph = project.graph();
     let mut checks = Checks::new(graph);
-    checks.eq(
-        "base.M(i) in C",
-        targets(graph, "Ov::C::ViaBase", "calls"),
-        vec!["Ov::A::M".to_string()],
-    );
-    checks.eq(
-        "this.M(i) in C",
-        targets(graph, "Ov::C::ViaThis", "calls"),
-        vec!["Ov::A::M".to_string()],
-    );
+    for (written, bare, want) in [
+        ("Ov::B5::ViaThis", "Ov::B5::Bare", "Ov::B5::T"),
+        ("Ov::P6::ViaThis", "Ov::P6::Bare", "Ov::P6::ToString"),
+        ("Ov::D2::ViaBase", "Ov::D2::Bare", "Ov::C2::N"),
+        ("Ov::D2::ViaThis", "Ov::D2::Bare", "Ov::C2::N"),
+        ("Ov::C3::ViaBase", "Ov::C3::Bare", "Ov::B3::S"),
+        ("Ov::C7::ViaBase", "Ov::C7::Bare", "Ov::B7::V"),
+        ("Ov::C7::ViaThis", "Ov::C7::Bare", "Ov::B7::V"),
+    ] {
+        checks.eq(
+            &format!("{written} calls what {bare} calls"),
+            targets(graph, written, "calls"),
+            targets(graph, bare, "calls"),
+        );
+        checks.eq(
+            &format!("{written} links"),
+            links(graph, written, "calls"),
+            vec![format!("{want} (exact-match 0.9)")],
+        );
+    }
+    checks.finish();
+}
+
+/// G28: when the name has more than one overload on the declaring type and
+/// its bases (`A1`'s `M(int)` and `M(string)` past `B1`'s override of
+/// `M(int)`), or no overload of the declaring type takes the call's
+/// argument count (`base.W(1, 2)`), the overload and its confidence are the
+/// exact-name ranking's among the declaring type's methods: the one method
+/// left is no proof of the overload, so it is not linked as a lone
+/// candidate.
+#[test]
+fn g28_several_overloads_leave_the_overload_to_the_exact_name_ranking() {
+    let project = Project::new()
+        .file("App.csproj", CSPROJ)
+        .file(
+            "src/Overloads.cs",
+            "namespace Ol;\n\npublic class A1\n{\n    public virtual void M(int i) { }\n\n    public virtual void M(string s) { }\n}\n\npublic class B1 : A1\n{\n    public override void M(int i) { }\n}\n\npublic class C1 : B1\n{\n    public void ViaBase() { base.M(\"s\"); }\n\n    public void ViaThis() { this.M(\"s\"); }\n}\n\npublic class A8\n{\n    public virtual void W(int i) { }\n}\n\npublic class B8 : A8\n{\n    public override void W(int i) { }\n}\n\npublic class C8 : B8\n{\n    public void One() { base.W(1); }\n\n    public void Two() { base.W(1, 2); }\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    let mut checks = Checks::new(graph);
+    for (caller, want) in [
+        ("Ol::C1::ViaBase", "Ol::B1::M (exact-match 0.4)"),
+        ("Ol::C1::ViaThis", "Ol::B1::M (exact-match 0.4)"),
+        ("Ol::C8::One", "Ol::B8::W (exact-match 0.9)"),
+        ("Ol::C8::Two", "Ol::B8::W (exact-match 0.4)"),
+    ] {
+        checks.eq(caller, links(graph, caller, "calls"), vec![want.to_string()]);
+    }
     checks.finish();
 }
 
@@ -585,6 +626,36 @@ fn pr3391_a_class_method_group_reads_the_class_and_its_base_classes() {
         method_references(graph, "App::Seen"),
         vec!["Group -> N2::Holder::Value".to_string()],
     );
+    checks.finish();
+}
+
+/// An explicit interface implementation (`void IFoo.Stop()`) is no member
+/// of its class by its name: the method group `x.Stop`, the call
+/// `x.Stop()` and `this.Stop()` on the class reach the `Stop` its base
+/// class declares.
+#[test]
+fn pr3391_an_explicit_interface_implementation_is_no_member_by_its_name() {
+    let project = Project::new()
+        .file("App.csproj", CSPROJ)
+        .file(
+            "src/Explicit.cs",
+            "namespace Ex;\n\npublic interface IFoo\n{\n    void Stop();\n}\n\npublic class Base\n{\n    public void Stop() { }\n}\n\npublic class Explicit : Base, IFoo\n{\n    void IFoo.Stop() { }\n\n    public void Self() { this.Stop(); }\n}\n\npublic class User\n{\n    public object Group(Explicit x) { System.Action a = x.Stop; return a; }\n\n    public void Call(Explicit x) { x.Stop(); }\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    let mut checks = Checks::new(graph);
+    checks.eq(
+        "method references",
+        method_references(graph, "Ex::User"),
+        vec!["Group -> Ex::Base::Stop".to_string()],
+    );
+    for caller in ["Ex::User::Call", "Ex::Explicit::Self"] {
+        checks.eq(
+            caller,
+            targets(graph, caller, "calls"),
+            vec!["Ex::Base::Stop".to_string()],
+        );
+    }
     checks.finish();
 }
 

@@ -19349,59 +19349,50 @@ pub fn csharp_explicit_implementation_becomes_a_hiding_property_past_the_tail_ce
 
 const CSHARP_VIRTUAL_M: &str =
     "namespace App;\n\npublic class A\n{\n    public virtual void M() { }\n}\n";
+const CSHARP_VIRTUAL_M_OVERLOADS: &str = "namespace App;\n\npublic class A\n{\n    public virtual void M() { }\n\n    public virtual void M(int i) { }\n}\n";
 const CSHARP_B_OVERRIDES_M: &str =
     "namespace App;\n\npublic class B : A\n{\n    public override void M() { }\n}\n";
-const CSHARP_B_DECLARES_M: &str =
-    "namespace App;\n\npublic class B : A\n{\n    public new virtual void M() { }\n}\n";
 const CSHARP_C_CALLS_BASE_M: &str =
     "namespace App;\n\npublic class C : B\n{\n    public void Go() { base.M(); }\n}\n";
 
-/// G28: C# member lookup leaves out a member declared `override`, so
-/// `base.M()` in `C` calls `A`'s `M` past `B`'s override, and `B`'s `M`
-/// once `B` declares it `new`: a modifier no node records moves the call
-/// in a file the edit leaves as it is.
-pub fn csharp_override_becomes_a_declaration() -> Case {
+/// G28: `base.M()` in `C` calls `B`'s override of `M`, the one overload of
+/// its name on `B` and its bases, until `A` declares another overload: the
+/// overload is then the exact-name ranking's, and so is its confidence, in
+/// a file the edit leaves as it is.
+pub fn csharp_a_base_overload_comes_beside_an_overridden_method() -> Case {
     Case::new(Change::BodyEdit, &[Language::CSharp])
         .file("src/A.cs", CSHARP_VIRTUAL_M)
         .file("src/B.cs", CSHARP_B_OVERRIDES_M)
         .file("src/C.cs", CSHARP_C_CALLS_BASE_M)
-        .write("src/B.cs", CSHARP_B_DECLARES_M)
-        .edge_before("method App::C::Go", "calls", "method App::A::M")
+        .write("src/A.cs", CSHARP_VIRTUAL_M_OVERLOADS)
+        .edge_before("method App::C::Go", "calls", "method App::B::M")
         .edge_after("method App::C::Go", "calls", "method App::B::M")
-        .no_edge_after("method App::C::Go", "calls", "method App::A::M")
 }
 
 /// The same edit the other way.
-pub fn csharp_declaration_becomes_an_override() -> Case {
+pub fn csharp_a_base_overload_goes_beside_an_overridden_method() -> Case {
     Case::new(Change::BodyEdit, &[Language::CSharp])
-        .file("src/A.cs", CSHARP_VIRTUAL_M)
-        .file("src/B.cs", CSHARP_B_DECLARES_M)
+        .file("src/A.cs", CSHARP_VIRTUAL_M_OVERLOADS)
+        .file("src/B.cs", CSHARP_B_OVERRIDES_M)
         .file("src/C.cs", CSHARP_C_CALLS_BASE_M)
-        .write("src/B.cs", CSHARP_B_OVERRIDES_M)
+        .write("src/A.cs", CSHARP_VIRTUAL_M)
         .edge_before("method App::C::Go", "calls", "method App::B::M")
-        .edge_after("method App::C::Go", "calls", "method App::A::M")
-        .no_edge_after("method App::C::Go", "calls", "method App::B::M")
+        .edge_after("method App::C::Go", "calls", "method App::B::M")
 }
 
-const CSHARP_B_OVERRIDES_TO_STRING: &str =
-    "namespace App;\n\npublic class B\n{\n    public override string ToString() => \"b\";\n}\n";
-const CSHARP_B_DECLARES_TO_STRING: &str =
-    "namespace App;\n\npublic class B\n{\n    public new string ToString() => \"b\";\n}\n";
-const CSHARP_C_CALLS_BASE_TO_STRING: &str = "namespace App;\n\npublic class C : B\n{\n    public string Go() { return base.ToString(); }\n}\n";
-static CSHARP_UNTYPED_TO_STRING_CALLS: LazyLock<String> =
-    LazyLock::new(|| csharp_untyped_calls("ToString"));
+static CSHARP_UNTYPED_M_CALLS: LazyLock<String> = LazyLock::new(|| csharp_untyped_calls("M"));
 
-/// `base.ToString()` past an override of `object`'s waits for a project
-/// declaration, and is found once `B` declares `ToString` `new`, though
-/// more parked calls share its tail than one tail retries.
-pub fn csharp_override_becomes_a_declaration_past_the_tail_ceiling() -> Case {
+/// The overload that comes, though more parked calls share the tail of
+/// `M` than one tail retries.
+pub fn csharp_a_base_overload_comes_beside_an_overridden_method_past_the_tail_ceiling() -> Case {
     Case::new(Change::BodyEdit, &[Language::CSharp])
-        .file("src/B.cs", CSHARP_B_OVERRIDES_TO_STRING)
-        .file("src/C.cs", CSHARP_C_CALLS_BASE_TO_STRING)
-        .file("noise/Noise.cs", CSHARP_UNTYPED_TO_STRING_CALLS.as_str())
-        .write("src/B.cs", CSHARP_B_DECLARES_TO_STRING)
-        .no_edge_before("method App::C::Go", "calls", "method App::B::ToString")
-        .edge_after("method App::C::Go", "calls", "method App::B::ToString")
+        .file("src/A.cs", CSHARP_VIRTUAL_M)
+        .file("src/B.cs", CSHARP_B_OVERRIDES_M)
+        .file("src/C.cs", CSHARP_C_CALLS_BASE_M)
+        .file("noise/Noise.cs", CSHARP_UNTYPED_M_CALLS.as_str())
+        .write("src/A.cs", CSHARP_VIRTUAL_M_OVERLOADS)
+        .edge_before("method App::C::Go", "calls", "method App::B::M")
+        .edge_after("method App::C::Go", "calls", "method App::B::M")
 }
 
 /// A root `Package.swift` that names `vapor`, which Vapor is detected by, and
