@@ -5505,6 +5505,9 @@ pub(crate) struct CppReceiverDeclaration {
     /// earlier line), so the declaration it found may be an earlier
     /// variable's.
     pub(crate) shadowed: bool,
+    /// The type a followed alias names, looked up from the calling function
+    /// (its own typedefs included; upstream #2493).
+    pub(crate) alias: Option<crate::cpp_type_aliases::CppAliasedType>,
     /// The receiver is an `auto` range-for's variable, and this is the
     /// element type of its range as written where the range's type is
     /// declared (`raw` is its text; upstream #2492).
@@ -5544,6 +5547,7 @@ fn cpp_declared_type(
     };
     if let Some(found) = found {
         found.aliased = true;
+        found.alias = followed.cloned();
         found.written = cpp_declared_type_name(raw).unwrap_or_default();
         found.pointer = followed.map_or_else(
             || crate::cpp_type_aliases::is_cpp_pointer_type(raw),
@@ -7907,6 +7911,22 @@ pub fn match_method_call(
                         .flatten()
                 })
         };
+        // A C++ receiver the calling function or its class declares calls a
+        // member of the class C++ name lookup finds for its type, not of any
+        // class sharing the type's last name (upstream #2493).
+        if reference.language == Language::Cpp {
+            match crate::cpp_receivers::match_cpp_declared_type_call(
+                &object_or_class,
+                &method_name,
+                &cpp_declaration,
+                reference,
+                context,
+            ) {
+                crate::cpp_receivers::CppTypedCall::Call(resolved) => return Some(resolved),
+                crate::cpp_receivers::CppTypedCall::NoEdge => return None,
+                crate::cpp_receivers::CppTypedCall::AsBefore => {}
+            }
+        }
         // A call through a module-level instance of this file, `_svc =
         // SceneService()` at module scope, from a function: the method its
         // class has or inherits (upstream #2608), as a method value through

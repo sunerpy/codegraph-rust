@@ -915,6 +915,22 @@ pub(crate) fn cpp_aliased_type_name(resolved: &CppAliasedType) -> String {
         .join("::")
 }
 
+/// The qualified name of the project class a type resolved through aliases
+/// is, if it is one: `leveldb::SkipList::Iterator` (upstream #2493
+/// `cppAliasedClass`).
+pub(crate) fn cpp_aliased_class(
+    resolved: &CppAliasedType,
+    context: &dyn ResolutionContext,
+) -> Option<String> {
+    let names: Vec<String> = resolved
+        .target
+        .iter()
+        .chain(&resolved.rest)
+        .cloned()
+        .collect();
+    class_named(&names, &scopes_within(&resolved.scope), context)
+}
+
 /// What a C++ type name names when it is looked up for a class (upstream
 /// #2407 `CppNamedClass`).
 #[derive(Debug, Clone)]

@@ -12,6 +12,11 @@
 //!    call is written ([`match_cpp_held_type_call`], through
 //!    [`cpp_class_written`]), with the method its own or one it inherits
 //!    through its base edges ([`cpp_method_of`]);
+//!  - a pointer, value or reference the calling function or its class
+//!    declares, called with the operator it takes, whose class is the one
+//!    C++ name lookup finds for the declared type, not a namesake; a class
+//!    with no such method gets no edge when every base on the way is known
+//!    ([`match_cpp_declared_type_call`], [`cpp_bases_known`]);
 //!  - an `auto` range-for, whose variable has the element type of the range
 //!    it iterates, read from where the range's type is written
 //!    ([`cpp_auto_loop_element`]): a container's first template argument, or
@@ -72,6 +77,8 @@ pub(crate) struct CppReceiverTables {
     loop_elements: Memo<(String, String, usize, usize, u32), Option<CppWrittenType>>,
     /// [`cpp_data_member_type`] by the class's qualified name and the member.
     data_members: Memo<(String, String), Option<CppWrittenType>>,
+    /// [`cpp_base_specifiers`] by the class declaration's id.
+    base_specifiers: Memo<String, Arc<Vec<String>>>,
 }
 
 /// [`cpp_class_written`], kept for the pass.
@@ -470,6 +477,197 @@ pub(crate) fn match_cpp_held_type_call(
     } else {
         CppTypedCall::AsBefore
     }
+}
+
+/// A C++ member call on a receiver the calling function or its class
+/// declares (`Iterator* iter; iter->Valid()`, `const Slice& key;
+/// key.size()`), with the operator that declaration takes (`->` on a
+/// pointer, `.` on a value or reference), calls a member of the class the
+/// declared type names, looked up as for a smart pointer's held type; a type
+/// named through an alias is the class the alias names (upstream #2493
+/// `matchCppDeclaredTypeCall`). The type's last name alone finds namesakes:
+/// rocksdb's `Iterator* iter; iter->Valid()` reached
+/// `MemTableRep::Iterator::Valid`, while the `Iterator` the code means
+/// inherits `Valid` from `IteratorBase`.
+///  - [`CppTypedCall::Call`]: the member of that class, or of a class it
+///    derives from.
+///  - [`CppTypedCall::NoEdge`]: that class has no such method, and is no
+///    class template, and every base on the way is known
+///    ([`cpp_bases_known`]): protobuf's descriptor accessors aren't indexed,
+///    and `field->full_name()` reached unrelated classes' by the method's
+///    name.
+///  - [`CppTypedCall::AsBefore`]: the declaration may be another variable's
+///    (read from elsewhere, past one of the receiver the scan couldn't read,
+///    or not taking that operator), or the lookup doesn't place the type: a
+///    library type, a template parameter's, an alias of a type outside the
+///    project, a name nothing the file sees declares, or one only the class
+///    of that name the file can see shares.
+pub(crate) fn match_cpp_declared_type_call(
+    receiver: &str,
+    method_name: &str,
+    declaration: &crate::name_matcher::CppReceiverDeclaration,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> CppTypedCall {
+    if !declaration.callers
+        || declaration.shadowed
+        || declaration.raw.is_empty()
+        || is_cpp_library_type(&declaration.raw, context)
+    {
+        return CppTypedCall::AsBefore;
+    }
+    let operator = if declaration.pointer { "->" } else { "." };
+    if crate::name_matcher::cpp_member_operator(receiver, reference, context) != Some(operator) {
+        return CppTypedCall::AsBefore;
+    }
+    let Some(caller) = context.get_node_by_id_shared(&reference.from_node_id) else {
+        return CppTypedCall::AsBefore;
+    };
+    // An alias was followed from the calling function, through typedefs of
+    // its own the index doesn't hold: the class it names, by its qualified
+    // name.
+    let aliased_class = declaration
+        .alias
+        .as_ref()
+        .and_then(|alias| crate::cpp_type_aliases::cpp_aliased_class(alias, context));
+    if declaration.aliased && aliased_class.is_none() {
+        return CppTypedCall::AsBefore;
+    }
+    // An `auto` loop's element type is looked up where its range's type is
+    // written.
+    let site = declaration.element.as_ref().map_or_else(
+        || cpp_call_site(&caller, reference, context),
+        |element| element.site.clone(),
+    );
+    let written =
+        aliased_class.map_or_else(|| declaration.raw.clone(), |class| format!("::{class}"));
+    let class = match class_written(&written, &site, reference, context) {
+        CppWrittenClass::Found { node, exact: true } if is_class_kind(node.kind) => node,
+        _ => return CppTypedCall::AsBefore,
+    };
+    if let Some(method) = cpp_method_of(&class, method_name, reference, context) {
+        return CppTypedCall::Call(ResolvedRef::new(
+            reference.clone(),
+            method.id.clone(),
+            0.9,
+            ResolvedBy::InstanceMethod,
+        ));
+    }
+    if template_parameters_around(&class, context).is_empty() && cpp_bases_known(&class, context) {
+        CppTypedCall::NoEdge
+    } else {
+        CppTypedCall::AsBefore
+    }
+}
+
+/// The base specifiers a C or C++ class declaration writes (`public
+/// Base<T>`, `private Mixin`), read from its own head, at most twelve lines;
+/// none for a forward declaration (upstream `cppBaseSpecifiers`). Kept for
+/// the pass.
+fn cpp_base_specifiers(declaration: &Node, context: &dyn ResolutionContext) -> Arc<Vec<String>> {
+    let tables = context.name_matcher_tables();
+    memo_or(
+        &tables.cpp_receivers().base_specifiers,
+        declaration.id.clone(),
+        || Arc::new(base_specifiers(declaration, context)),
+    )
+}
+
+fn base_specifiers(declaration: &Node, context: &dyn ResolutionContext) -> Vec<String> {
+    let Some(facts) = context.source_facts(&declaration.file_path) else {
+        return Vec::new();
+    };
+    let Ok(first) = usize::try_from(declaration.start_line - 1) else {
+        return Vec::new();
+    };
+    if first >= facts.line_count() {
+        return Vec::new();
+    }
+    let last = (first + 12).min(facts.line_count());
+    let text = (first..last)
+        .map(|index| {
+            let line = facts.line(index);
+            let line = if index == first {
+                from_column(line, declaration.start_column)
+            } else {
+                line
+            };
+            crate::name_matcher::cpp_code_of(line).unwrap_or_default()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let Some(brace) = text.find('{') else {
+        return Vec::new();
+    };
+    let head = &text[..brace];
+    if head.contains(';') {
+        return Vec::new();
+    }
+    let bytes = head.as_bytes();
+    let Some(colon) = (0..bytes.len()).find(|&at| {
+        bytes[at] == b':' && (at == 0 || bytes[at - 1] != b':') && bytes.get(at + 1) != Some(&b':')
+    }) else {
+        return Vec::new();
+    };
+    static ACCESS: OnceLock<Regex> = OnceLock::new();
+    let access = ACCESS.get_or_init(|| {
+        Regex::new(r"\b(?:public|protected|private|virtual)\b").expect("access specifier")
+    });
+    crate::cpp_namespaces::split_cpp_top_level(&head[colon + 1..])
+        .iter()
+        .map(|specifier| access.replace_all(specifier, " ").trim().to_string())
+        .collect()
+}
+
+/// Whether every base C++ class `class` writes, and every base of those, is
+/// one [`cpp_method_of`] walks (a base edge to a class) or a library type
+/// such as `std::runtime_error`, which declares no project method (upstream
+/// #2493 `cppBasesKnown`). A base the index doesn't link may declare any
+/// method: protobuf's `FlatAllocator` derives from a `decltype(…)` that names
+/// `FlatAllocatorImpl`. Visits each class once, four bases deep.
+pub(crate) fn cpp_bases_known(class: &Node, context: &dyn ResolutionContext) -> bool {
+    bases_known(&class.qualified_name, context, 0, &mut HashSet::new())
+}
+
+fn bases_known(
+    class: &str,
+    context: &dyn ResolutionContext,
+    depth: u32,
+    seen: &mut HashSet<String>,
+) -> bool {
+    if !seen.insert(class.to_string()) {
+        return true;
+    }
+    if !context.reads_supertype_nodes() {
+        return false;
+    }
+    for declaration in context.get_nodes_by_qualified_name_shared(class) {
+        if !is_c_family(&declaration) || !is_class_kind(declaration.kind) {
+            continue;
+        }
+        let bases = context.get_supertype_nodes(&declaration.id);
+        let written = cpp_base_specifiers(&declaration, context)
+            .iter()
+            .filter(|specifier| !is_cpp_library_type(specifier, context))
+            .count();
+        // (The method walk looks no deeper than this.)
+        let unknown = if depth >= MAX_BASE_DEPTH {
+            bases.len() + written > 0
+        } else {
+            written > bases.len()
+        };
+        if unknown {
+            return false;
+        }
+        for base in bases {
+            if !is_class_kind(base.kind)
+                || !bases_known(&base.qualified_name, context, depth + 1, seen)
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// C++ class `class`'s method `name`: its own, else the nearest one of a
