@@ -478,9 +478,10 @@ fn a_worktree_spelled_with_a_lowercase_drive_letter_is_the_same_worktree() {
         let first = chars.next().unwrap().to_ascii_lowercase();
         PathBuf::from(format!("{first}{}", chars.as_str()))
     };
+    // Byte for byte: `Path` equality ignores the case of a drive letter.
     assert_ne!(
-        lower(&layout.wt),
-        layout.wt,
+        lower(&layout.wt).as_os_str(),
+        layout.wt.as_os_str(),
         "the scratch is on a drive letter"
     );
     respelled_cases(&layout, &lower);
