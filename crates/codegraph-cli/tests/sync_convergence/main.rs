@@ -1930,6 +1930,8 @@ matrix! {
     cpp_declared_class_base_gains_its_definition,
     cpp_declared_class_base_loses_its_definition,
     cpp_common_type_name_gains_a_namesake,
+    cpp_header_member_type_gains_a_nearer_class,
+    cpp_auto_loop_element_gains_a_nearer_class,
     cpp_cross_file_namespace_alias_retarget,
     cpp_macro_opener_opens_another_namespace,
     cpp_macro_alias_moves_an_opener_it_feeds,

@@ -5849,6 +5849,75 @@ pub fn cpp_common_type_name_gains_a_namesake() -> Case {
         .edge_after("function db::Merge", "calls", "method db::Iterator::Seek")
 }
 
+/// Upstream #2493: the receiver is a member the unchanged source's same-stem
+/// header declares, and a third header gains a class of the member type's
+/// name nearer the method than the class it named; that class lacks the
+/// method, so `iter_->Next()` has no edge, as on a fresh index.
+pub fn cpp_header_member_type_gains_a_nearer_class() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file(
+            "db/iterator.h",
+            "namespace db {\nclass Iterator {\n public:\n  void Next() {}\n};\n}  // namespace db\n",
+        )
+        .file(
+            "db/impl/db_impl.h",
+            "#include \"db/iterator.h\"\nnamespace db {\nnamespace impl {\nclass DBImpl {\n public:\n  void Step();\n private:\n  Iterator* iter_;\n};\n}  // namespace impl\n}  // namespace db\n",
+        )
+        .file(
+            "db/impl/db_impl.cc",
+            "#include \"db/impl/db_impl.h\"\nnamespace db {\nnamespace impl {\nvoid DBImpl::Step() {\n  iter_->Next();\n}\n}  // namespace impl\n}  // namespace db\n",
+        )
+        .write(
+            "db/impl/iterator.h",
+            "namespace db {\nnamespace impl {\nclass Iterator {\n public:\n  void Prev() {}\n};\n}  // namespace impl\n}  // namespace db\n",
+        )
+        .edge_before(
+            "method db::impl::DBImpl::Step @db/impl/db_impl.cc",
+            "calls",
+            "method db::Iterator::Next",
+        )
+        .no_edge_after(
+            "method db::impl::DBImpl::Step @db/impl/db_impl.cc",
+            "calls",
+            "method db::Iterator::Next",
+        )
+}
+
+/// Upstream #2492 and #2493: an `auto` loop over a member the unchanged
+/// source's same-stem header declares has the member's element type, and a
+/// third header gains a class of that type's name nearer the class than the
+/// one it named; that class lacks the method, so `item->Touch()` has no
+/// edge, as on a fresh index.
+pub fn cpp_auto_loop_element_gains_a_nearer_class() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file(
+            "db/item.h",
+            "namespace db {\nclass Item {\n public:\n  void Touch() {}\n};\n}  // namespace db\n",
+        )
+        .file(
+            "db/h/holder.h",
+            "#include <vector>\n#include \"db/item.h\"\nnamespace db {\nnamespace h {\nclass Holder {\n public:\n  void Run();\n private:\n  std::vector<Item*> items_;\n};\n}  // namespace h\n}  // namespace db\n",
+        )
+        .file(
+            "db/h/holder.cc",
+            "#include \"db/h/holder.h\"\nnamespace db {\nnamespace h {\nvoid Holder::Run() {\n  for (auto item : items_) item->Touch();\n}\n}  // namespace h\n}  // namespace db\n",
+        )
+        .write(
+            "db/h/item.h",
+            "namespace db {\nnamespace h {\nclass Item {\n public:\n  void Drop() {}\n};\n}  // namespace h\n}  // namespace db\n",
+        )
+        .edge_before(
+            "method db::h::Holder::Run @db/h/holder.cc",
+            "calls",
+            "method db::Item::Touch",
+        )
+        .no_edge_after(
+            "method db::h::Holder::Run @db/h/holder.cc",
+            "calls",
+            "method db::Item::Touch",
+        )
+}
+
 /// Upstream #2176 (W4-CPP-07): a namespace alias another header writes
 /// moves, so the unchanged caller's `py::print("hi")` reaches the other
 /// namespace's `print`.
