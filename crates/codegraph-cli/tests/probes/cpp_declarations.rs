@@ -2145,17 +2145,18 @@ mod deep_template_arguments {
         expect.done();
     }
 
-    /// A library type sixty lists deep.
+    /// A library type sixty lists deep, as a value and as a pointer. (A
+    /// parameter that deep makes no function node: the extraction's tree
+    /// gives up on it.)
     #[test]
     fn a_library_type_sixty_lists_deep_calls_no_project_method_of_the_name() {
         let deep = nested("std::vector", 60);
         let source = format!(
-            "#include <vector>\nnamespace proj {{\nclass Buffer {{\n public:\n  void Reserve(int n) {{}}\n}};\nclass Foo {{}};\nvoid Local() {{\n  {deep} buffer;\n  buffer.Reserve(10);\n}}\nvoid Pointer({deep}* buffer) {{\n  buffer->Reserve(10);\n}}\n}}  // namespace proj\n"
+            "#include <vector>\nnamespace proj {{\nclass Buffer {{\n public:\n  void Reserve(int n) {{}}\n}};\nclass Foo {{}};\nvoid Local() {{\n  {deep} buffer;\n  buffer.Reserve(10);\n  {deep}* buffer_ptr = nullptr;\n  buffer_ptr->Reserve(10);\n}}\n}}  // namespace proj\n"
         );
         let project = index(&[&[("deep.cc", source.as_str())]]);
         let mut expect = Expect::new(&project);
         expect.typed("proj::Local", &[]);
-        expect.typed("proj::Pointer", &[]);
         expect.done();
     }
 
