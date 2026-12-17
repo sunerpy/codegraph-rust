@@ -2185,6 +2185,15 @@ to match.
   of the name in the file: each call reads every overload's parameters, so a
   larger set is left to the label check, which keeps the ranking's pick where
   the labels fit more than one. colby reads every set (`overloads.rs`).
+- **An explicit type argument list in a call's arguments (#2553).** Counting a
+  call's arguments to pick an overload, a `<` right after a `.` or a `::`
+  opens a template argument list as one right after a name does, so Java's
+  `put(Collections.<String, Integer>emptyMap(), 1)` passes two arguments and
+  Rust's `f(convert::<u8, u16>(x), y)` two (a half-open range's `..<` opens
+  none). colby's `splitCppTopLevel` (`cppTemplateArgumentsEnd`, #2553) opens a
+  list only after a name, for every language whose arguments it splits, and
+  splits those at their commas: the Java call counts three and picks a
+  three-parameter overload (`cpp_namespaces.rs`).
 
 ### Synthesis
 

@@ -363,10 +363,11 @@ changed last, with the module-surface rows. When an alias or a macro is defined
 in several files, the first by path wins, and within a file its first
 definition.
 
-`cpp_type_surface_version` (2) records that no sync left a C or C++ reference
+`cpp_type_surface_version` (3) records that no sync left a C or C++ reference
 unrefreshed whose resolution reads another file's text (a same-stem header's
 declarations, the aliases and class heads an alias lookup walks, the namespace
-aliases and macros a qualified name reads) and that the namespace rows are
+aliases and macros a qualified name reads) or the classes a declared type or a
+base names, by name, in another file, and that the namespace rows are
 current. A full index and a migration write it with the module-surface marker;
 a sync withdraws it before its first mutation and writes it back last, after
 resolution is persisted, and a sync that finds it missing or at another version

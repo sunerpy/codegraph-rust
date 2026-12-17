@@ -1209,7 +1209,16 @@ C or C++ file, sends every unchanged C or C++ file whose text mentions a
 touched name down the same lane, the names closed over the aliases whose
 declarations mention them and over the classes deriving from a class whose
 bases changed, since an alias lookup reads those declarations by name across
-the project; a C or C++ file whose namespace row moved (a namespace alias or a
+the project; a class-like type or enum that came or went under any name, with
+the classes deriving from it and the aliases naming it, re-resolves, in each
+unchanged C or C++ file whose text or whose same-stem header's text mentions
+one, only the references that may read it, at their sites: those written with
+such a name, and those written through a name a line mentioning one gives a
+type (with the line after it, and the lines a template argument list left open
+there runs on to), closed over the range-`for` and `auto` lines that hand the
+type on, since a receiver's declared or held type and a base are looked up by
+name and a class's bases decide whether it surely lacks a method; a C or C++
+file whose namespace row moved (a namespace alias or a
 namespace macro definition that came, went or changed, with the names its body
 writes, or a changed use of an opener or closer, with the namespaces it opens,
 closed over every alias and macro whose body names a seed) sends every
