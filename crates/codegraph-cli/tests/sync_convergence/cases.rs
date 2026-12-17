@@ -6560,6 +6560,80 @@ pub fn cpp_construction_gains_a_rival_owner() -> Case {
         .no_edge_after("function Walk", "calls", "method ns::Iterator::Iterator")
 }
 
+const CPP_WALKER_WITH_A_SIBLING_LOCAL: &str = "#include \"ns/iter.h\"\nnamespace ns {\nnamespace inner {\nclass Walker {\n public:\n  void Hold() { Iterator* it = nullptr; (void)it; }\n  void Walk() { it->Next(); }\n};\n}  // namespace inner\n}  // namespace ns\n";
+const CPP_WALKER_HEADER_WITH_A_LATER_LOCAL: &str = "#include \"ns/iter.h\"\nnamespace ns {\nnamespace inner {\nclass Walker {\n public:\n  void Walk();\n  void Hold() { Iterator* it = nullptr; (void)it; }\n};\n}  // namespace inner\n}  // namespace ns\n";
+const CPP_WALKER_SOURCE: &str = "#include \"ns/inner/walker.h\"\nnamespace ns { namespace inner { void Walker::Walk() { it->Next(); } } }\n";
+
+/// Upstream #2399 (`isCppCallersDeclaration`): receiver inference takes a
+/// declaration in a class body of the caller's class as the receiver's,
+/// even one in another of its methods; a nearer class of the name comes.
+pub fn cpp_sibling_method_local_gains_a_nearer_class() -> Case {
+    cpp_lookup_gains_a_class(
+        &[
+            ("ns/iter.h", CPP_OUTER_ITERATOR),
+            ("ns/inner/walker.cc", CPP_WALKER_WITH_A_SIBLING_LOCAL),
+        ],
+        "ns/inner/iter2.h",
+        CPP_INNER_ITERATOR,
+        (
+            "method ns::inner::Walker::Walk",
+            "method ns::Iterator::Next",
+        ),
+    )
+}
+
+/// [`cpp_sibling_method_local_gains_a_nearer_class`] the other way.
+pub fn cpp_sibling_method_local_loses_a_nearer_class() -> Case {
+    cpp_lookup_loses_a_class(
+        &[
+            ("ns/iter.h", CPP_OUTER_ITERATOR),
+            ("ns/inner/walker.cc", CPP_WALKER_WITH_A_SIBLING_LOCAL),
+        ],
+        "ns/inner/iter2.h",
+        CPP_INNER_ITERATOR,
+        (
+            "method ns::inner::Walker::Walk",
+            "method ns::Iterator::Next",
+        ),
+    )
+}
+
+/// [`cpp_sibling_method_local_gains_a_nearer_class`] through the class's
+/// same-stem header, which receiver inference reads whole: the declaration
+/// sits on a later line than the call.
+pub fn cpp_header_sibling_method_local_gains_a_nearer_class() -> Case {
+    cpp_lookup_gains_a_class(
+        &[
+            ("ns/iter.h", CPP_OUTER_ITERATOR),
+            ("ns/inner/walker.h", CPP_WALKER_HEADER_WITH_A_LATER_LOCAL),
+            ("ns/inner/walker.cc", CPP_WALKER_SOURCE),
+        ],
+        "ns/inner/iter2.h",
+        CPP_INNER_ITERATOR,
+        (
+            "method ns::inner::Walker::Walk",
+            "method ns::Iterator::Next",
+        ),
+    )
+}
+
+/// [`cpp_header_sibling_method_local_gains_a_nearer_class`] the other way.
+pub fn cpp_header_sibling_method_local_loses_a_nearer_class() -> Case {
+    cpp_lookup_loses_a_class(
+        &[
+            ("ns/iter.h", CPP_OUTER_ITERATOR),
+            ("ns/inner/walker.h", CPP_WALKER_HEADER_WITH_A_LATER_LOCAL),
+            ("ns/inner/walker.cc", CPP_WALKER_SOURCE),
+        ],
+        "ns/inner/iter2.h",
+        CPP_INNER_ITERATOR,
+        (
+            "method ns::inner::Walker::Walk",
+            "method ns::Iterator::Next",
+        ),
+    )
+}
+
 /// Upstream #2176 (W4-CPP-07): a namespace alias another header writes
 /// moves, so the unchanged caller's `py::print("hi")` reaches the other
 /// namespace's `print`.
