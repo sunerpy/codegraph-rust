@@ -6446,6 +6446,67 @@ pub fn cpp_only_namesake_past_a_commented_using_gains_a_rival() -> Case {
     )
 }
 
+const CPP_WALK_HELD_IN_APP: &str = "#include <memory>\n#include \"ns/iter.h\"\nnamespace app {\nvoid Walk() {\n  std::unique_ptr<Iterator> it;\n  it->Next();\n}\n}  // namespace app\n";
+const CPP_GLOBAL_ITERATOR_WITHOUT_NEXT: &str = "class Iterator {\n public:\n  void Prev() {}\n};\n";
+const CPP_WALK_HELD_ABOVE_A_USING: &str = "#include <memory>\n#include \"ns/iter.h\"\nvoid Walk() {\n  std::unique_ptr<Iterator> it;\n  it->Next();\n}\nusing namespace ns;\n";
+
+/// Upstream #2440: a walker in a namespace no `Iterator` is declared in
+/// holds the only one its file sees (`ns::Iterator`); a global class of the
+/// name comes, which the lookup reaches from the global scope first, and
+/// which lacks the method.
+pub fn cpp_global_class_comes_past_a_namespace_walker() -> Case {
+    cpp_lookup_gains_a_class(
+        &[
+            ("ns/iter.h", CPP_OUTER_ITERATOR),
+            ("app/walk.cc", CPP_WALK_HELD_IN_APP),
+        ],
+        "global.h",
+        CPP_GLOBAL_ITERATOR_WITHOUT_NEXT,
+        ("function app::Walk", "method ns::Iterator::Next"),
+    )
+}
+
+/// [`cpp_global_class_comes_past_a_namespace_walker`] the other way.
+pub fn cpp_global_class_goes_past_a_namespace_walker() -> Case {
+    cpp_lookup_loses_a_class(
+        &[
+            ("ns/iter.h", CPP_OUTER_ITERATOR),
+            ("app/walk.cc", CPP_WALK_HELD_IN_APP),
+        ],
+        "global.h",
+        CPP_GLOBAL_ITERATOR_WITHOUT_NEXT,
+        ("function app::Walk", "method ns::Iterator::Next"),
+    )
+}
+
+/// [`cpp_only_namesake_gains_a_rival`], the walker's file writing a
+/// using-directive after the walker, which the walker's lookup does not
+/// read.
+pub fn cpp_only_namesake_above_a_later_using_gains_a_rival() -> Case {
+    cpp_lookup_gains_a_class(
+        &[
+            ("ns/iter.h", CPP_OUTER_ITERATOR),
+            ("walk.cc", CPP_WALK_HELD_ABOVE_A_USING),
+        ],
+        "other/iter.h",
+        CPP_OTHER_ITERATOR,
+        ("function Walk", "method ns::Iterator::Next"),
+    )
+}
+
+/// [`cpp_only_namesake_above_a_later_using_gains_a_rival`] the other way.
+pub fn cpp_only_namesake_above_a_later_using_loses_a_rival() -> Case {
+    cpp_lookup_loses_a_class(
+        &[
+            ("ns/iter.h", CPP_OUTER_ITERATOR),
+            ("walk.cc", CPP_WALK_HELD_ABOVE_A_USING),
+        ],
+        "other/iter.h",
+        CPP_OTHER_ITERATOR,
+        ("function Walk", "method ns::Iterator::Next"),
+    )
+}
+
 const CPP_BASE_PLAIN: &str =
     "namespace ns {\nclass Base {\n public:\n  void Run() {}\n};\n}  // namespace ns\n";
 const CPP_BASE_WITH_ITERATOR: &str = "namespace ns {\nclass Base {\n public:\n  void Run() {}\n  class Iterator {\n   public:\n    void Prev() {}\n  };\n};\n}  // namespace ns\n";
