@@ -6267,6 +6267,245 @@ pub fn cpp_local_using_alias_of_a_declared_type_loses_a_nearer_class() -> Case {
     cpp_declaration_over_lines_loses_a_nearer_class(CPP_WALK_LOCAL_USING)
 }
 
+const CPP_GLOBAL_ITERATOR: &str = "class Iterator {\n public:\n  void Next() {}\n};\n";
+const CPP_OTHER_ITERATOR: &str =
+    "namespace other {\nclass Iterator {\n public:\n  void Prev() {}\n};\n}  // namespace other\n";
+
+/// A class comes in `path` (`contents`): `walk` (with `files`) has the
+/// edge `edge` before and not after, as on a fresh index.
+fn cpp_lookup_gains_a_class(
+    files: &[(&'static str, &'static str)],
+    path: &'static str,
+    contents: &'static str,
+    edge: (&'static str, &'static str),
+) -> Case {
+    let mut case = Case::new(Change::AddCompetitor, &[Language::Cpp]);
+    for (file, text) in files {
+        case = case.file(file, text);
+    }
+    case.write(path, contents)
+        .edge_before(edge.0, "calls", edge.1)
+        .no_edge_after(edge.0, "calls", edge.1)
+}
+
+/// [`cpp_lookup_gains_a_class`] the other way: the class goes, and the
+/// edge comes.
+fn cpp_lookup_loses_a_class(
+    files: &[(&'static str, &'static str)],
+    path: &'static str,
+    contents: &'static str,
+    edge: (&'static str, &'static str),
+) -> Case {
+    let mut case = Case::new(Change::AddCompetitor, &[Language::Cpp]);
+    for (file, text) in files {
+        case = case.file(file, text);
+    }
+    case.file(path, contents)
+        .remove(path)
+        .no_edge_before(edge.0, "calls", edge.1)
+        .edge_after(edge.0, "calls", edge.1)
+}
+
+const CPP_WALK_THROUGH_DIRECTIVES: &str = "#include \"ns/iter.h\"\nusing namespace ns;\nusing namespace ns::inner;\nvoid Walk(Iterator* it) {\n  it->Next();\n}\n";
+const CPP_WALK_THROUGH_A_DECLARATION: &str = "#include \"ns/iter.h\"\nusing namespace ns;\nusing ns::inner::Iterator;\nvoid Walk(Iterator* it) {\n  it->Next();\n}\n";
+const CPP_WALK_QUALIFIED: &str = "#include \"ns/iter.h\"\nnamespace ns {\nvoid Walk(inner::Iterator* it) {\n  it->Next();\n}\n}  // namespace ns\n";
+const CPP_GLOBAL_INNER_ITERATOR: &str =
+    "namespace inner {\nclass Iterator {\n public:\n  void Next() {}\n};\n}  // namespace inner\n";
+const CPP_WALK_HELD_GLOBALLY: &str = "#include <memory>\n#include \"ns/iter.h\"\nvoid Walk() {\n  std::unique_ptr<Iterator> it;\n  it->Next();\n}\n";
+
+/// Upstream #2493: a global walker reads `Iterator` through the
+/// using-directives its file writes, the later first, past a global
+/// `Iterator`; the class comes in the later directive's namespace and lacks
+/// the method.
+pub fn cpp_using_directive_reaches_a_class_that_comes() -> Case {
+    cpp_lookup_gains_a_class(
+        &[
+            ("ns/iter.h", CPP_OUTER_ITERATOR),
+            ("global.h", CPP_GLOBAL_ITERATOR),
+            ("walk.cc", CPP_WALK_THROUGH_DIRECTIVES),
+        ],
+        "ns/inner/iter2.h",
+        CPP_INNER_ITERATOR,
+        ("function Walk", "method ns::Iterator::Next"),
+    )
+}
+
+/// [`cpp_using_directive_reaches_a_class_that_comes`] the other way.
+pub fn cpp_using_directive_reaches_a_class_that_goes() -> Case {
+    cpp_lookup_loses_a_class(
+        &[
+            ("ns/iter.h", CPP_OUTER_ITERATOR),
+            ("global.h", CPP_GLOBAL_ITERATOR),
+            ("walk.cc", CPP_WALK_THROUGH_DIRECTIVES),
+        ],
+        "ns/inner/iter2.h",
+        CPP_INNER_ITERATOR,
+        ("function Walk", "method ns::Iterator::Next"),
+    )
+}
+
+/// Upstream #2493: a global walker's using-declaration names the class
+/// that comes, ahead of its using-directive and a global `Iterator`.
+pub fn cpp_using_declaration_reaches_a_class_that_comes() -> Case {
+    cpp_lookup_gains_a_class(
+        &[
+            ("ns/iter.h", CPP_OUTER_ITERATOR),
+            ("global.h", CPP_GLOBAL_ITERATOR),
+            ("walk.cc", CPP_WALK_THROUGH_A_DECLARATION),
+        ],
+        "ns/inner/iter2.h",
+        CPP_INNER_ITERATOR,
+        ("function Walk", "method ns::Iterator::Next"),
+    )
+}
+
+/// [`cpp_using_declaration_reaches_a_class_that_comes`] the other way.
+pub fn cpp_using_declaration_reaches_a_class_that_goes() -> Case {
+    cpp_lookup_loses_a_class(
+        &[
+            ("ns/iter.h", CPP_OUTER_ITERATOR),
+            ("global.h", CPP_GLOBAL_ITERATOR),
+            ("walk.cc", CPP_WALK_THROUGH_A_DECLARATION),
+        ],
+        "ns/inner/iter2.h",
+        CPP_INNER_ITERATOR,
+        ("function Walk", "method ns::Iterator::Next"),
+    )
+}
+
+/// Upstream #2493: a walker in `ns` writes `inner::Iterator`, the global
+/// `inner`'s until `ns::inner::Iterator` comes.
+pub fn cpp_qualified_type_reaches_a_class_that_comes() -> Case {
+    cpp_lookup_gains_a_class(
+        &[
+            ("ns/iter.h", CPP_OUTER_ITERATOR),
+            ("inner.h", CPP_GLOBAL_INNER_ITERATOR),
+            ("ns/walk.cc", CPP_WALK_QUALIFIED),
+        ],
+        "ns/inner/iter2.h",
+        CPP_INNER_ITERATOR,
+        ("function ns::Walk", "method inner::Iterator::Next"),
+    )
+}
+
+/// [`cpp_qualified_type_reaches_a_class_that_comes`] the other way.
+pub fn cpp_qualified_type_reaches_a_class_that_goes() -> Case {
+    cpp_lookup_loses_a_class(
+        &[
+            ("ns/iter.h", CPP_OUTER_ITERATOR),
+            ("inner.h", CPP_GLOBAL_INNER_ITERATOR),
+            ("ns/walk.cc", CPP_WALK_QUALIFIED),
+        ],
+        "ns/inner/iter2.h",
+        CPP_INNER_ITERATOR,
+        ("function ns::Walk", "method inner::Iterator::Next"),
+    )
+}
+
+/// Upstream #2440: a global walker holds an `Iterator` no scope around it
+/// declares, the only one the file sees (`ns::Iterator`); a namesake in
+/// another namespace comes, and the held type names no class.
+pub fn cpp_only_namesake_gains_a_rival() -> Case {
+    cpp_lookup_gains_a_class(
+        &[
+            ("ns/iter.h", CPP_OUTER_ITERATOR),
+            ("walk.cc", CPP_WALK_HELD_GLOBALLY),
+        ],
+        "other/iter.h",
+        CPP_OTHER_ITERATOR,
+        ("function Walk", "method ns::Iterator::Next"),
+    )
+}
+
+/// [`cpp_only_namesake_gains_a_rival`] the other way.
+pub fn cpp_only_namesake_loses_a_rival() -> Case {
+    cpp_lookup_loses_a_class(
+        &[
+            ("ns/iter.h", CPP_OUTER_ITERATOR),
+            ("walk.cc", CPP_WALK_HELD_GLOBALLY),
+        ],
+        "other/iter.h",
+        CPP_OTHER_ITERATOR,
+        ("function Walk", "method ns::Iterator::Next"),
+    )
+}
+
+const CPP_BASE_PLAIN: &str =
+    "namespace ns {\nclass Base {\n public:\n  void Run() {}\n};\n}  // namespace ns\n";
+const CPP_BASE_WITH_ITERATOR: &str = "namespace ns {\nclass Base {\n public:\n  void Run() {}\n  class Iterator {\n   public:\n    void Prev() {}\n  };\n};\n}  // namespace ns\n";
+const CPP_DERIVED_WALKER: &str = "#include \"ns/base.h\"\nnamespace ns {\nclass D : public Base {\n public:\n  void Walk();\n};\n}  // namespace ns\n";
+const CPP_DERIVED_WALK: &str = "#include \"ns/d.h\"\n#include \"ns/iter.h\"\nnamespace ns {\nvoid D::Walk() {\n  Iterator* it = nullptr;\n  it->Next();\n}\n}  // namespace ns\n";
+
+/// Upstream #2493: a class's scope holds its bases' members, so a nested
+/// `Iterator` the base gains is the one the derived class's method reads,
+/// and it lacks the method.
+pub fn cpp_base_gains_a_nested_class_its_derived_method_reads() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("ns/iter.h", CPP_OUTER_ITERATOR)
+        .file("ns/base.h", CPP_BASE_PLAIN)
+        .file("ns/d.h", CPP_DERIVED_WALKER)
+        .file("ns/d.cc", CPP_DERIVED_WALK)
+        .write("ns/base.h", CPP_BASE_WITH_ITERATOR)
+        .edge_before(
+            "method ns::D::Walk @ns/d.cc",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+        .no_edge_after(
+            "method ns::D::Walk @ns/d.cc",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+}
+
+/// [`cpp_base_gains_a_nested_class_its_derived_method_reads`] the other
+/// way.
+pub fn cpp_base_loses_a_nested_class_its_derived_method_reads() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("ns/iter.h", CPP_OUTER_ITERATOR)
+        .file("ns/base.h", CPP_BASE_WITH_ITERATOR)
+        .file("ns/d.h", CPP_DERIVED_WALKER)
+        .file("ns/d.cc", CPP_DERIVED_WALK)
+        .write("ns/base.h", CPP_BASE_PLAIN)
+        .no_edge_before(
+            "method ns::D::Walk @ns/d.cc",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+        .edge_after(
+            "method ns::D::Walk @ns/d.cc",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+}
+
+const CPP_ITERATOR_WITH_CONSTRUCTOR: &str = "namespace ns {\nclass Iterator {\n public:\n  Iterator(int n) {}\n  void Next() {}\n};\n}  // namespace ns\n";
+const CPP_GLOBAL_CONSTRUCTION: &str =
+    "#include \"ns/iter.h\"\nvoid Walk() {\n  Iterator it(1);\n}\n";
+
+/// A global walker constructs an `Iterator` two namespaces declare, neither
+/// around it, so neither is the owner; one goes, and the construction
+/// reaches the other's constructor, as on a fresh index.
+pub fn cpp_construction_loses_a_rival_owner() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("ns/iter.h", CPP_ITERATOR_WITH_CONSTRUCTOR)
+        .file("other/iter.h", CPP_OTHER_ITERATOR)
+        .file("walk.cc", CPP_GLOBAL_CONSTRUCTION)
+        .remove("other/iter.h")
+        .no_edge_before("function Walk", "calls", "method ns::Iterator::Iterator")
+        .edge_after("function Walk", "calls", "method ns::Iterator::Iterator")
+}
+
+/// [`cpp_construction_loses_a_rival_owner`] the other way.
+pub fn cpp_construction_gains_a_rival_owner() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("ns/iter.h", CPP_ITERATOR_WITH_CONSTRUCTOR)
+        .file("walk.cc", CPP_GLOBAL_CONSTRUCTION)
+        .write("other/iter.h", CPP_OTHER_ITERATOR)
+        .edge_before("function Walk", "calls", "method ns::Iterator::Iterator")
+        .no_edge_after("function Walk", "calls", "method ns::Iterator::Iterator")
+}
+
 /// Upstream #2176 (W4-CPP-07): a namespace alias another header writes
 /// moves, so the unchanged caller's `py::print("hi")` reaches the other
 /// namespace's `print`.
