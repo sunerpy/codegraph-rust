@@ -105,7 +105,7 @@ impl SelfCallOwners {
 }
 
 /// Whether every C# type named `name` is an interface.
-fn is_interface_only(name: &str, context: &dyn ResolutionContext) -> bool {
+pub(crate) fn is_interface_only(name: &str, context: &dyn ResolutionContext) -> bool {
     let mut types = context
         .get_nodes_by_name_shared(name)
         .into_iter()

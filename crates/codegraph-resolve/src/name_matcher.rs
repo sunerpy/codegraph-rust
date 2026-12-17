@@ -4531,6 +4531,7 @@ fn method_on_type(
 ) -> Option<ResolvedRef> {
     let method_candidates = nodes_named(context, method_name);
     let want = format!("{type_name}::{method_name}");
+    let mut explicit_passed = false;
     let matches: Vec<Arc<Node>> = method_candidates
         .into_iter()
         .filter(|m| {
@@ -4538,15 +4539,20 @@ fn method_on_type(
             // reaches a `.ts` class's method (upstream #1862). A Dart named
             // constructor is reached through its class, never a value of it
             // ([`callable_on_a_value`]).
-            m.kind == NodeKind::Method
+            if !(m.kind == NodeKind::Method
                 && same_language_family(m.language, reference.language)
                 && (m.qualified_name == want || m.qualified_name.ends_with(&format!("::{want}")))
-                && callable_on_a_value(m, reference, context)
-                // A C# explicit interface implementation (`void IFoo.Stop()`)
-                // is no member of its class by its name: the class's call or
-                // method group reaches what its bases declare (KEEP-RUST).
-                && !(m.language == Language::CSharp
-                    && crate::csharp_types::csharp_member_head(m, context).explicit)
+                && callable_on_a_value(m, reference, context))
+            {
+                return false;
+            }
+            // A C# explicit interface implementation (`void IFoo.Stop()`)
+            // is no member of its class by its name: the class's call or
+            // method group reaches what its bases declare (KEEP-RUST).
+            let explicit = m.language == Language::CSharp
+                && crate::csharp_types::csharp_member_head(m, context).explicit;
+            explicit_passed |= explicit;
+            !explicit
         })
         .collect();
 
@@ -4669,11 +4675,19 @@ fn method_on_type(
                 }
                 return None;
             }
-            let supertypes = if es {
+            let mut supertypes = if es {
                 es_class_supertypes(type_name, reference.language, context)
             } else {
                 context.get_supertypes(type_name, reference.language)
             };
+            // Past a C# explicit implementation the class's base classes come
+            // before the interfaces it lists, whose members are none of the
+            // class's: `l.Stop()` on `Late : Zed, IFoo` is `Zed`'s.
+            if explicit_passed && reference.language == Language::CSharp {
+                supertypes.sort_by_key(|supertype| {
+                    crate::csharp_calls::is_interface_only(supertype, context)
+                });
+            }
             for supertype in supertypes {
                 if let Some(via) = resolve_method_on_type(
                     &supertype,
