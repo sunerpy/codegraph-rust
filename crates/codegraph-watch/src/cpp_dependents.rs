@@ -49,6 +49,7 @@ use anyhow::Result;
 use codegraph_core::source_file::{SourceText, read_stored_source};
 use codegraph_core::types::{EdgeKind, Language, Node, NodeKind};
 use codegraph_store::Store;
+use codegraph_store::queries::ReferenceSite;
 
 /// Metadata key present when no sync left a C/C++ dependent unrefreshed.
 pub const VERSION_KEY: &str = "cpp_type_surface_version";
@@ -302,6 +303,10 @@ pub(crate) struct CppChanges {
     /// Every changed path a source's receiver inference may read as its
     /// header.
     headers: BTreeSet<String>,
+    /// Each changed C/C++ file's methods before its first change and after
+    /// its last, as `(owner's qualified name, method name)`.
+    methods_before: BTreeMap<String, BTreeSet<(String, String)>>,
+    methods_after: BTreeMap<String, BTreeSet<(String, String)>>,
     /// What the changed files held for their namespace rows (W4-CPP-07).
     pub(crate) namespaces: crate::cpp_namespace_rows::NamespaceChanges,
 }
@@ -320,6 +325,10 @@ impl CppChanges {
         }
         if c_family && self.snapshot.is_none() {
             self.snapshot = Some(Snapshot::read(store)?);
+        }
+        if c_family && !self.methods_before.contains_key(path) {
+            self.methods_before
+                .insert(path.to_string(), methods_of_file(store, path)?);
         }
         Ok(())
     }
@@ -341,8 +350,31 @@ impl CppChanges {
                 TypeSurface::default()
             };
             self.after.insert(path.to_string(), surface);
+            let methods = if present {
+                methods_of_file(store, path)?
+            } else {
+                BTreeSet::new()
+            };
+            self.methods_after.insert(path.to_string(), methods);
         }
         Ok(())
+    }
+
+    /// The methods the changed files gained, by name, each with the names
+    /// of the classes that gained it.
+    fn gained_methods(&self) -> BTreeMap<String, HashSet<String>> {
+        let before: BTreeSet<&(String, String)> = self.methods_before.values().flatten().collect();
+        let mut gained: BTreeMap<String, HashSet<String>> = BTreeMap::new();
+        for (owner, method) in self.methods_after.values().flatten() {
+            if !before.contains(&(owner.clone(), method.clone())) {
+                let class = owner.rsplit("::").next().unwrap_or(owner);
+                gained
+                    .entry(method.clone())
+                    .or_default()
+                    .insert(class.to_string());
+            }
+        }
+        gained
     }
 
     /// The names a changed surface touches: see the module documentation.
@@ -432,19 +464,20 @@ impl CppChanges {
         // A type that came or went under any name, with the classes deriving
         // from it and the aliases naming it.
         let mut declared = types_changed;
-        loop {
-            let before = declared.len();
-            for (class, base) in &derivations {
-                if declared.contains(base) {
-                    declared.insert(class.clone());
-                }
-            }
-            close_over_aliases(&mut declared, &aliases);
-            if declared.len() == before {
-                break;
-            }
+        close_over_derivations(&mut declared, &derivations, &aliases);
+        // A class that gained a method, with the classes deriving from it and
+        // the aliases naming them, unless a type of its name came or went.
+        let mut gained = self.gained_methods();
+        for classes in gained.values_mut() {
+            classes.retain(|class| !declared.contains(class));
+            close_over_derivations(classes, &derivations, &aliases);
         }
-        Ok(Touched { names, declared })
+        gained.retain(|_, classes| !classes.is_empty());
+        Ok(Touched {
+            names,
+            declared,
+            gained,
+        })
     }
 
     /// The unchanged files this sync must re-resolve: every indexed C/C++
@@ -471,6 +504,7 @@ impl CppChanges {
         let mut out = BTreeSet::new();
         let mut declared = HashSet::new();
         let mut reads = BTreeMap::new();
+        let mut gained_sites = BTreeMap::new();
         if bootstrap {
             out.extend(
                 files
@@ -490,9 +524,9 @@ impl CppChanges {
                 );
             }
             let touched = self.touched_names(store)?;
-            let mut names = touched.names;
+            let mut names = touched.names.clone();
             names.extend(namespace_names.iter().cloned());
-            declared = touched.declared;
+            declared = touched.declared.clone();
             #[cfg(test)]
             tests::LAST_NAMES.with(|last| {
                 let mut sorted: Vec<String> = names.iter().cloned().collect();
@@ -530,19 +564,21 @@ impl CppChanges {
                     }
                 }
             }
-            reads = declared_type_reads(&mentioning, &sources, &out, &declared, |path| {
-                match read_stored_source(project_root, path, max_file_size) {
-                    Ok((_, SourceText::Text(text))) => Some(text),
-                    _ => None,
-                }
-            });
+            let read = |path: &str| match read_stored_source(project_root, path, max_file_size) {
+                Ok((_, SourceText::Text(text))) => Some(text),
+                _ => None,
+            };
+            reads = declared_type_reads(&mentioning, &sources, &out, &declared, read);
+            gained_sites = gained_method_sites(store, &touched.gained, read)?;
         }
         out.retain(|file| !reindexed.contains(file));
         reads.retain(|file, _| !reindexed.contains(file) && !out.contains(file));
+        gained_sites.retain(|file, _| !reindexed.contains(file) && !out.contains(file));
         Ok(CppDependents {
             files: out,
             reads,
             declared,
+            gained_sites,
         })
     }
 }
@@ -559,6 +595,9 @@ pub(crate) struct CppDependents {
     pub(crate) reads: BTreeMap<String, BTreeSet<String>>,
     /// The declared-type lane's names.
     pub(crate) declared: HashSet<String>,
+    /// The parked calls of a method a class gained whose receivers may be
+    /// typed with it, at their sites ([`gained_method_sites`]).
+    pub(crate) gained_sites: BTreeMap<String, BTreeSet<ReferenceSite>>,
 }
 
 impl CppDependents {
@@ -578,6 +617,46 @@ struct Touched {
     names: HashSet<String>,
     /// The declared-type lane's.
     declared: HashSet<String>,
+    /// For each method name a class gained, the names of the classes whose
+    /// receivers may now reach it (the class, the classes deriving from it,
+    /// the aliases naming them).
+    gained: BTreeMap<String, HashSet<String>>,
+}
+
+/// Add to `names` the classes deriving from one of them (`derivations` are
+/// `(class, base)` names) and the aliases whose declarations mention one,
+/// until none is added.
+fn close_over_derivations(
+    names: &mut HashSet<String>,
+    derivations: &[(String, String)],
+    aliases: &[(String, String)],
+) {
+    loop {
+        let before = names.len();
+        for (class, base) in derivations {
+            if names.contains(base) {
+                names.insert(class.clone());
+            }
+        }
+        close_over_aliases(names, aliases);
+        if names.len() == before {
+            break;
+        }
+    }
+}
+
+/// `(owner's qualified name, method name)` of each C/C++ method `path`
+/// declares or defines, as the store holds it.
+fn methods_of_file(store: &Store, path: &str) -> Result<BTreeSet<(String, String)>> {
+    Ok(store
+        .nodes_by_file_path(path)?
+        .into_iter()
+        .filter(|node| is_c_family(node.language) && node.kind == NodeKind::Method)
+        .filter_map(|node| {
+            let (owner, _) = node.qualified_name.rsplit_once("::")?;
+            Some((owner.to_string(), node.name))
+        })
+        .collect())
 }
 
 /// Add to `names` every alias whose declaration mentions one of them.
@@ -816,6 +895,73 @@ fn open_template_arguments(line: &str, mut open: usize) -> usize {
     open
 }
 
+/// For each method a class gained (`gained`: the method's name, the names
+/// of the classes whose receivers may now reach it), the C/C++ calls of its
+/// name waiting unresolved whose receiver may be typed with one of them
+/// ([`receivers_reading`] over the calling file and its same-stem headers,
+/// [`reads_through`]), at their sites. A typed call on a class that surely
+/// lacks a method waits unresolved (upstream #2530); the sync's retry by a
+/// name's tail wakes at most a ceiling of such calls, so this lane takes
+/// every one, and re-resolves only those. `read` reads a file's text.
+fn gained_method_sites(
+    store: &Store,
+    gained: &BTreeMap<String, HashSet<String>>,
+    read: impl Fn(&str) -> Option<String>,
+) -> Result<BTreeMap<String, BTreeSet<ReferenceSite>>> {
+    let mut out: BTreeMap<String, BTreeSet<ReferenceSite>> = BTreeMap::new();
+    if gained.is_empty() {
+        return Ok(out);
+    }
+    let names: Vec<String> = gained.keys().cloned().collect();
+    // Each file's waiting calls, by the method they name.
+    let mut by_file: BTreeMap<String, Vec<(String, codegraph_core::types::UnresolvedRef)>> =
+        BTreeMap::new();
+    for reference in store.unresolved_refs_by_name_tails(&names, usize::MAX)? {
+        if !is_c_family(reference.language) || reference.reference_kind != EdgeKind::Calls {
+            continue;
+        }
+        let tail = codegraph_store::reference_name_tail(
+            &reference.reference_name,
+            reference.reference_kind,
+        );
+        if gained.contains_key(&tail) {
+            by_file
+                .entry(reference.file_path.clone())
+                .or_default()
+                .push((tail, reference));
+        }
+    }
+    for (file, references) in by_file {
+        let Some(own) = read(&file) else {
+            continue;
+        };
+        // A source reads its same-stem headers' declarations.
+        let headers: Vec<String> = same_stem_headers(&file)
+            .iter()
+            .filter_map(|header| read(header))
+            .collect();
+        let mut texts = vec![own.as_str()];
+        texts.extend(headers.iter().map(String::as_str));
+        let mut receivers: HashMap<&str, BTreeSet<String>> = HashMap::new();
+        for (tail, reference) in references {
+            let Some((method, classes)) = gained.get_key_value(&tail) else {
+                continue;
+            };
+            let reached = receivers
+                .entry(method.as_str())
+                .or_insert_with(|| receivers_reading(&texts, classes));
+            if reads_through(&reference.reference_name, reached, classes) {
+                out.entry(file.clone()).or_default().insert(ReferenceSite {
+                    from_node_id: reference.from_node_id,
+                    line: reference.line,
+                    col: reference.col,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// The names in `texts` a reference may read a type named in `seeds`
 /// through, an over-approximation read from the texts' code
 /// ([`code_lines`]): every identifier from the first one of them on a line
@@ -985,6 +1131,25 @@ fn same_stem_sources<'p>(paths: impl Iterator<Item = &'p str>) -> HashMap<&'p st
         }
     }
     sources
+}
+
+/// The headers a source's receiver inference reads as its own
+/// (`infer_cpp_receiver_type`): `x.h`, `x.hpp` and `x.hxx` of `x.cc`, `x.c`,
+/// `x.cpp` or `x.cxx` in any case. None for a header.
+fn same_stem_headers(path: &str) -> Vec<String> {
+    match path.rsplit_once('.') {
+        Some((stem, extension))
+            if SOURCE_EXTENSIONS
+                .iter()
+                .any(|known| extension.eq_ignore_ascii_case(known)) =>
+        {
+            ["h", "hpp", "hxx"]
+                .iter()
+                .map(|header| format!("{stem}.{header}"))
+                .collect()
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// Whether the index holds no proof that every C/C++ dependent is current.

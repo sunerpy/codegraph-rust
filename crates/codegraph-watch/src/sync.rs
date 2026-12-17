@@ -1924,6 +1924,23 @@ fn sync_paths_with_store(
             &mut dependent_sites,
             &mut dependent_fallbacks,
         )?;
+        // And the parked calls of a method a class gained whose receivers
+        // may be typed with that class, however many share its name's tail.
+        for (file, sites) in &cpp.gained_sites {
+            if !is_stored_form(file) {
+                continue;
+            }
+            for site in sites {
+                merge_dependent_site(
+                    &mut dependent_sites,
+                    &mut dependent_fallbacks,
+                    FileReferenceSite {
+                        file_path: file.clone(),
+                        site: Some(site.clone()),
+                    },
+                );
+            }
+        }
         // What Java resolution in an unchanged file read from a changed
         // file: the heads its scope walks pass through, the packages its
         // imports are from (W4-JVM-01), and the namesakes the heads' names
@@ -15817,6 +15834,48 @@ pub(crate) mod tests {
                     CPP_DB_TABLE_ITERATOR
                 ]
             )
+        );
+    }
+
+    /// A class gaining a method re-resolves, at their sites and from the
+    /// stored references, the parked calls of its name through receivers
+    /// that may be typed with it: a call through another class's receiver,
+    /// and a file calling only through such receivers, are left alone.
+    #[test]
+    fn a_method_a_class_gains_re_resolves_the_parked_calls_through_its_receivers() {
+        let foo = (
+            "foo.h",
+            "namespace ns {\nclass Foo {\n public:\n  void Prev() {}\n};\n}  // namespace ns\n",
+        );
+        let bar = (
+            "bar.h",
+            "namespace ns {\nclass Bar {\n public:\n  void Prev() {}\n};\n}  // namespace ns\n",
+        );
+        let walk = (
+            "walk.cc",
+            "#include \"foo.h\"\n#include \"bar.h\"\nnamespace ns {\nvoid Walk(Foo* f, Bar* b) {\n  f->Next();\n  b->Next();\n}\n}  // namespace ns\n",
+        );
+        let other = (
+            "other.cc",
+            "#include \"bar.h\"\nnamespace ns {\nvoid Other(Bar* b) {\n  b->Next();\n}\n}  // namespace ns\n",
+        );
+        let gained = (
+            "foo.h",
+            "namespace ns {\nclass Foo {\n public:\n  void Prev() {}\n  void Next() {}\n};\n}  // namespace ns\n",
+        );
+        let (dir, db) = fully_indexed("cpp-gained-method", &[foo, bar, walk, other]);
+        take_dependent_refreshes();
+
+        write_files(dir.path(), &[gained]);
+        sync_changed_paths(dir.path(), &db, ["foo.h"]).unwrap();
+
+        assert_eq!(
+            take_dependent_refreshes(),
+            [refresh("walk.cc", true, false)]
+        );
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges("cpp-gained-method-fresh", &[gained, bar, walk, other])
         );
     }
 
