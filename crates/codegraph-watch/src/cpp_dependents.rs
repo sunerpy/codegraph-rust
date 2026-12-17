@@ -777,8 +777,7 @@ fn literal_end(bytes: &[u8], open: usize, quote: u8, out: &mut [u8]) -> usize {
     let mut at = open + 1;
     while at < bytes.len() && bytes[at] != quote && bytes[at] != b'\n' {
         if bytes[at] == b'\\' && at + 1 < bytes.len() && bytes[at + 1] != b'\n' {
-            out[at + 1] = if is_structural(bytes[at + 1]) || matches!(bytes[at + 1], b'/' | b'*')
-            {
+            out[at + 1] = if is_structural(bytes[at + 1]) || matches!(bytes[at + 1], b'/' | b'*') {
                 b' '
             } else {
                 bytes[at + 1]
@@ -1105,10 +1104,16 @@ pub(crate) mod tests {
             ),
         ] {
             let receivers = receivers_reading(&[text], &seeds);
-            assert!(receivers.contains(name), "{name} in {receivers:?} of {text:?}");
+            assert!(
+                receivers.contains(name),
+                "{name} in {receivers:?} of {text:?}"
+            );
         }
         // A type written only in a comment declares nothing.
-        let receivers = receivers_reading(&["void W() {\n  // Iterator* it;\n  it->Next();\n}\n"], &seeds);
+        let receivers = receivers_reading(
+            &["void W() {\n  // Iterator* it;\n  it->Next();\n}\n"],
+            &seeds,
+        );
         assert!(receivers.is_empty(), "{receivers:?}");
     }
 
