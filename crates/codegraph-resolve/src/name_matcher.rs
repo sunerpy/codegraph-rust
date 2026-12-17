@@ -5811,14 +5811,52 @@ fn infer_cpp_receiver_type(
                 }
                 None => {}
             }
-        } else if let Some(found) = found.as_deref_mut()
-            && may_rebind_cpp_receiver(&line, receiver_name)
-            && rebinding
-                .get_or_insert_with(|| CppRebinding::new(&escaped))
-                .as_ref()
-                .is_some_and(|rebinding| rebinding.rebinds(&line))
-        {
-            found.shadowed = true;
+        } else {
+            // `for (ConformanceTestSuite *suite : suites)`, when the call is in
+            // the loop's body (upstream #2439). A loop over `auto` elements has
+            // no initializer to read, so the scan goes on as for an `auto`
+            // local whose initializer is unreadable.
+            if let Some(loop_variable) =
+                crate::cpp_receivers::cpp_range_for_declaration(&line, receiver_name)
+                && crate::cpp_receivers::cpp_for_body_encloses(
+                    &lines,
+                    i,
+                    loop_variable.paren,
+                    call_line_index,
+                    usize::try_from(reference.column).unwrap_or(0),
+                )
+                && let Some(normalized) = normalize_cpp_type_name(&loop_variable.type_text)
+                    .filter(|normalized| normalized != "auto")
+            {
+                let in_caller_scope = is_cpp_callers_declaration(
+                    &reference.file_path,
+                    i as i64 + 1,
+                    reference,
+                    context,
+                );
+                note_cpp_declaration(
+                    found.as_deref_mut(),
+                    &loop_variable.type_text,
+                    in_caller_scope,
+                );
+                return cpp_declared_type(
+                    &loop_variable.type_text,
+                    normalized,
+                    in_caller_scope,
+                    reference,
+                    context,
+                    found,
+                );
+            }
+            if let Some(found) = found.as_deref_mut()
+                && may_rebind_cpp_receiver(&line, receiver_name)
+                && rebinding
+                    .get_or_insert_with(|| CppRebinding::new(&escaped))
+                    .as_ref()
+                    .is_some_and(|rebinding| rebinding.rebinds(&line))
+            {
+                found.shadowed = true;
+            }
         }
     }
 

@@ -27,6 +27,7 @@ pub mod context;
 mod counted_context;
 mod cpp_includers;
 pub mod cpp_namespaces;
+pub(crate) mod cpp_receivers;
 mod cpp_supertypes;
 mod cpp_type_aliases;
 mod csharp_calls;
