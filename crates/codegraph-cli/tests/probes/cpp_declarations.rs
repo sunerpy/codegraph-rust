@@ -2094,3 +2094,86 @@ fn a_declaration_in_a_string_or_an_expression_declares_nothing() {
     expect.calls("Mask", &["Key::Hash"]);
     expect.done();
 }
+
+/// Template arguments nested past the three levels upstream's
+/// `CPP_TEMPLATE_ARGUMENTS` pairs: the declarator still pairs every bracket,
+/// so a library type four or sixty lists deep keeps its call off a project
+/// method of the name, and a project class template that deep takes the
+/// call to its own method.
+mod deep_template_arguments {
+    #[allow(unused_imports)]
+    use super::*;
+
+    /// `Box<Box<…<Foo>…>>`, `depth` lists deep (`template` is `Box` or
+    /// `std::vector`).
+    fn nested(template: &str, depth: usize) -> String {
+        format!(
+            "{}Foo{}",
+            format!("{template}<").repeat(depth),
+            ">".repeat(depth)
+        )
+    }
+
+    const FOUR: &str = "std::map<int, std::vector<std::pair<int, std::set<Foo>>>>";
+
+    /// A library type four lists deep, as a local, a parameter, a range-for
+    /// variable and a declaration begun on the line above.
+    #[test]
+    fn a_library_type_four_lists_deep_calls_no_project_method_of_the_name() {
+        let source = format!(
+            "#include <map>\n#include <set>\n#include <utility>\n#include <vector>\nnamespace proj {{\nclass Buffer {{\n public:\n  void Reserve(int n) {{}}\n}};\nclass Foo {{}};\nvoid Local() {{\n  {FOUR} buffer;\n  buffer.Reserve(10);\n}}\nvoid Pointer({FOUR}* buffer) {{\n  buffer->Reserve(10);\n}}\nvoid Loop(const std::vector<{FOUR}>& all) {{\n  for (const {FOUR}& buffer : all) buffer.Reserve(1);\n}}\nvoid TwoLines() {{\n  std::map<int,\n           std::vector<std::pair<int, std::set<Foo>>>> buffer;\n  buffer.Reserve(2);\n}}\n}}  // namespace proj\n"
+        );
+        let project = index(&[&[("deep.cc", source.as_str())]]);
+        let mut expect = Expect::new(&project);
+        expect.typed("proj::Local", &[]);
+        expect.typed("proj::Pointer", &[]);
+        expect.typed("proj::Loop", &[]);
+        expect.typed("proj::TwoLines", &[]);
+        expect.done();
+    }
+
+    /// A project class template with arguments four lists deep.
+    #[test]
+    fn a_project_template_four_lists_deep_calls_its_own_method() {
+        let source = format!(
+            "#include <map>\n#include <set>\n#include <utility>\n#include <vector>\nnamespace proj {{\ntemplate <typename K, typename V>\nclass MyMap {{\n public:\n  void Lookup() {{}}\n}};\nclass Foo {{}};\nvoid Use() {{\n  MyMap<int, std::vector<std::pair<int, std::set<Foo>>>> mm;\n  mm.Lookup();\n}}\nvoid Param(const MyMap<int, std::vector<std::pair<int, std::set<Foo>>>>& mm) {{\n  mm.Lookup();\n}}\n}}  // namespace proj\n"
+        );
+        let project = index(&[&[("deep.cc", source.as_str())]]);
+        let mut expect = Expect::new(&project);
+        expect.typed("proj::Use", &["proj::MyMap::Lookup @0.9"]);
+        expect.typed("proj::Param", &["proj::MyMap::Lookup @0.9"]);
+        expect.done();
+    }
+
+    /// A library type sixty lists deep.
+    #[test]
+    fn a_library_type_sixty_lists_deep_calls_no_project_method_of_the_name() {
+        let deep = nested("std::vector", 60);
+        let source = format!(
+            "#include <vector>\nnamespace proj {{\nclass Buffer {{\n public:\n  void Reserve(int n) {{}}\n}};\nclass Foo {{}};\nvoid Local() {{\n  {deep} buffer;\n  buffer.Reserve(10);\n}}\nvoid Pointer({deep}* buffer) {{\n  buffer->Reserve(10);\n}}\n}}  // namespace proj\n"
+        );
+        let project = index(&[&[("deep.cc", source.as_str())]]);
+        let mut expect = Expect::new(&project);
+        expect.typed("proj::Local", &[]);
+        expect.typed("proj::Pointer", &[]);
+        expect.done();
+    }
+
+    /// A project class template sixty lists deep, for each of many locals.
+    #[test]
+    fn a_project_template_sixty_lists_deep_calls_its_own_method() {
+        let deep = nested("Box", 60);
+        let locals: String = (0..50)
+            .map(|i| format!("  {deep} b{i};\n  b{i}.Run();\n"))
+            .collect();
+        let source = format!(
+            "template <typename T>\nclass Box {{\n public:\n  void Run() {{}}\n}};\nclass Foo {{}};\nclass Runner {{\n public:\n  void Run() {{}}\n}};\nvoid Use() {{\n{locals}}}\n"
+        );
+        let project = index(&[&[("deep.cc", source.as_str())]]);
+        let mut expect = Expect::new(&project);
+        let want: Vec<String> = (0..50).map(|_| "Box::Run @0.9".to_string()).collect();
+        let want: Vec<&str> = want.iter().map(String::as_str).collect();
+        expect.typed("Use", &want);
+        expect.done();
+    }
+}

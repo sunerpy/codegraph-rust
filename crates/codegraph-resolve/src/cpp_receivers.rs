@@ -2558,6 +2558,32 @@ mod tests {
     }
 
     #[test]
+    fn a_declared_type_pairs_template_arguments_of_any_depth() {
+        let four = "std::map<int, std::vector<std::pair<int, std::set<Foo>>>>";
+        assert_eq!(
+            declares(&format!("for (const {four}& m : all) m.size();"), "m").map(|found| found.0),
+            Some(format!("{four}&"))
+        );
+        let sixty = format!("{}Foo{}", "Box<".repeat(60), ">".repeat(60));
+        assert_eq!(
+            declares(&format!("for ({sixty}* b : boxes)"), "b").map(|found| found.0),
+            Some(format!("{sixty}*"))
+        );
+        // A type line above a name, four lists deep, and one whose brackets
+        // don't pair.
+        assert!(crate::name_matcher::is_cpp_type_line(&format!(
+            "  const {four}&"
+        )));
+        assert!(crate::name_matcher::is_cpp_type_line(&format!(
+            "  {sixty}*"
+        )));
+        assert!(!crate::name_matcher::is_cpp_type_line(
+            "  std::map<int, std::vector<std::pair<int, std::set<Foo>>>>>"
+        ));
+        assert!(!crate::name_matcher::is_cpp_type_line("  a < b > c"));
+    }
+
+    #[test]
     fn what_declares_no_loop_variable() {
         // The scope operator, a bit-field, another loop's name, a member access
         // or an initializer before the colon.
