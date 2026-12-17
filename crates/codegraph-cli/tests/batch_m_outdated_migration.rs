@@ -450,7 +450,7 @@ fn incremental_sync_on_outdated_v2_forces_all_files() {
     };
     assert_eq!(
         cpp_marker(&paths),
-        vec![("cpp_type_surface_version".to_string(), "2".to_string())],
+        vec![("cpp_type_surface_version".to_string(), "3".to_string())],
         "a migration writes the C/C++ dependents marker"
     );
     assert_eq!(
