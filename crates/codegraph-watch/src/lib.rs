@@ -75,7 +75,7 @@ pub use watcher::{
 #[cfg(feature = "test-hooks")]
 pub use watcher::{WatchHealthGuard, register_watch_health_for_tests};
 pub use worktree::{
-    WorktreeIndexMismatch, detect_worktree_index_mismatch, git_worktree_root,
+    GitBoundary, Reader, WorktreeIndexMismatch, borrowed_worktree, git_boundary_below,
     worktree_mismatch_notice, worktree_mismatch_warning,
 };
 

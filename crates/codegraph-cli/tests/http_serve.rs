@@ -397,6 +397,50 @@ fn serve_http_global_without_projectpath_returns_actionable_error() {
     );
 }
 
+/// GLOBAL mode started inside an indexed project: the server's current folder
+/// is not its clients', so a relative `projectPath` is used only when it names
+/// an index root itself (`..` from `src/`), never walked up from (`.`), and the
+/// not-indexed answer says why. An absolute path inside the project is answered
+/// by it.
+#[test]
+fn serve_http_reads_a_relative_projectpath_only_as_an_index_root() {
+    let home = TestDir::new("relative");
+    let project = indexed_project(&home);
+    let inside = project.join("src");
+    let port = free_port();
+    let addr = format!("127.0.0.1:{port}");
+
+    let mut child = Command::new(bin())
+        .args(["serve", "--http", "--http-addr", &addr])
+        .current_dir(&inside)
+        .env("CODEGRAPH_NO_DAEMON", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn global serve --http");
+    let reachable = wait_reachable(&addr);
+    let dot = call_search(&addr, "Greeter", Some("."));
+    let up = call_search(&addr, "Greeter", Some(".."));
+    let absolute = call_search(&addr, "Greeter", inside.to_str());
+
+    let _ = child.kill();
+    let _ = child.wait();
+
+    assert!(reachable, "global serve --http must start");
+    assert!(
+        dot.contains("No indexed project found for projectPath")
+            && dot.contains("does not know the folder the session started in")
+            && !dot.contains("greeter.py"),
+        "`.` inside the project is not answered by it: {dot}"
+    );
+    assert!(up.contains("greeter.py"), "`..` names the index root: {up}");
+    assert!(
+        absolute.contains("greeter.py"),
+        "an absolute path inside the project is answered by it: {absolute}"
+    );
+}
+
 /// Spawn `serve --http --path <indexed>` with `CODEGRAPH_DEBUG` set to `debug`
 /// and stderr redirected to `err_path` (a file, so the still-running child does
 /// not block a piped read). Returns the child handle.

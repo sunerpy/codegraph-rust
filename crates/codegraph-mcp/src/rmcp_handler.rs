@@ -42,6 +42,7 @@ use crate::auto_init::{
     stepped_aside_message,
 };
 use crate::engine::CodeGraphEngine;
+use crate::git_boundary::{BoundaryCache, CallOrigin};
 use crate::host_output::BrokenPipeAwareWriter;
 use crate::instructions::{instructions_for_client, server_instructions};
 use crate::opencode::tools_for_client;
@@ -151,6 +152,21 @@ enum AutoInitCall {
     Resolve(Option<String>),
 }
 
+/// How a session reads a relative `projectPath`
+/// ([`crate::roots::RelativeBase`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelativePaths {
+    /// Against the session's working directory, its client's: a direct
+    /// session.
+    WorkingDirectory,
+    /// Against the folder a proxied session started in; as an index root
+    /// only when the session gave none.
+    SessionStart,
+    /// As an index root only, against the server's own folder: a
+    /// streamable-HTTP session.
+    ServerFolder,
+}
+
 /// rmcp handler state: the default project / cwd used to resolve a per-call
 /// `projectPath`. `no_roots` mirrors the
 /// [`crate::McpServer::http`] pin — when set, roots adoption is OFF (HTTP /
@@ -170,6 +186,15 @@ pub struct CodeGraphHandler {
     /// holds ([`open_engine`]). Only a daemon session sets it
     /// ([`Self::folding_own_index`]).
     own_index: Option<PathBuf>,
+    /// What this session found between the folders its calls named and the
+    /// index roots that answered them ([`crate::git_boundary`]).
+    boundaries: Arc<BoundaryCache>,
+    /// The folder the session started in, which its default project was
+    /// resolved from ([`Self::started_in`]): a call without `projectPath`
+    /// whose answer comes from another git worktree's index says so.
+    start_path: Option<PathBuf>,
+    /// What a relative `projectPath` is read against ([`Self::relative_base`]).
+    relative_paths: RelativePaths,
     roots_exchange: watch::Sender<RootsExchange>,
     /// What a test holds each tool call with after the call resolved its
     /// project ([`Self::hold_calls_after_resolution`]).
@@ -197,6 +222,9 @@ impl CodeGraphHandler {
             project_services,
             auto_init: None,
             own_index: None,
+            boundaries: Arc::default(),
+            start_path: None,
+            relative_paths: RelativePaths::WorkingDirectory,
             roots_exchange: watch::Sender::new(RootsExchange::Pending),
             #[cfg(test)]
             resolution_gate: None,
@@ -214,20 +242,85 @@ impl CodeGraphHandler {
         self
     }
 
+    /// This handler, for a session that started in `start`, the folder its
+    /// default project was resolved from: a call without `projectPath` whose
+    /// answer comes from the index of another git worktree than the one
+    /// `start` is in says so ([`crate::git_boundary`]). A folder CodeGraph
+    /// never opens as a project is not used, and nothing is asked about it.
+    #[must_use]
+    pub fn started_in(mut self, start: Option<PathBuf>) -> Self {
+        self.start_path =
+            start.filter(|start| codegraph_core::root_guard::sensitive_refusal(start).is_none());
+        self
+    }
+
+    /// This handler, for a session a proxy attached to the daemon. The
+    /// daemon runs in the folder of whichever process started it, which need
+    /// not be the session's, so a relative `projectPath` is read against the
+    /// folder the session started in ([`Self::started_in`]); in a session
+    /// that gave none, it is used only when it names an index root.
+    pub(crate) fn proxied(mut self) -> Self {
+        self.relative_paths = RelativePaths::SessionStart;
+        self
+    }
+
+    /// This handler, for a streamable-HTTP session: the server's folder is
+    /// not its clients', so a relative `projectPath` is used only when it
+    /// names an index root.
+    fn over_http(mut self) -> Self {
+        self.relative_paths = RelativePaths::ServerFolder;
+        self
+    }
+
+    /// What a relative `projectPath` of this session is read against.
+    fn relative_base(&self) -> crate::roots::RelativeBase<'_> {
+        use crate::roots::RelativeBase;
+        match (self.relative_paths, self.start_path.as_deref()) {
+            (RelativePaths::WorkingDirectory, _) => {
+                RelativeBase::WorkingDirectory(self.cwd.as_deref())
+            }
+            (RelativePaths::SessionStart, Some(start)) => RelativeBase::SessionStart(start),
+            (RelativePaths::SessionStart, None) | (RelativePaths::ServerFolder, _) => {
+                RelativeBase::ServerFolder(self.cwd.as_deref())
+            }
+        }
+    }
+
+    /// What a not-indexed answer to `raw_project` notes besides
+    /// `auto_init_note`: a relative path in a session that uses one only when
+    /// it names an index root says so.
+    fn not_indexed_note(
+        &self,
+        raw_project: Option<&str>,
+        auto_init_note: Option<&str>,
+    ) -> Option<String> {
+        let index_root_only = raw_project.is_some_and(|raw| !Path::new(raw).is_absolute())
+            && matches!(
+                self.relative_base(),
+                crate::roots::RelativeBase::ServerFolder(_)
+            );
+        let relative = crate::roots::RELATIVE_AS_INDEX_ROOT_ONLY;
+        match (index_root_only, auto_init_note) {
+            (false, note) => note.map(str::to_owned),
+            (true, None) => Some(relative.to_owned()),
+            (true, Some(note)) => Some(format!("{relative} {note}")),
+        }
+    }
+
     /// Streamable-HTTP constructor: the project is PINNED via
     /// `--path` and roots adoption is OFF (`no_roots`), mirroring
     /// [`crate::McpServer::http`]. Identical state to [`Self::new`] with the
     /// default project set; named separately to make the no_roots/pinned intent
     /// explicit at the HTTP serve site.
     pub fn http(project: PathBuf) -> Self {
-        Self::new(Some(project))
+        Self::new(Some(project)).over_http()
     }
 
     pub fn http_with_project_services(
         project: PathBuf,
         project_services: Option<ProjectServiceBroker>,
     ) -> Self {
-        Self::new_with_project_services(Some(project), project_services)
+        Self::new_with_project_services(Some(project), project_services).over_http()
     }
 
     /// Non-pinned stdio constructor: `no_roots = false`, so
@@ -354,6 +447,9 @@ impl CodeGraphHandler {
             project_services,
             auto_init: None,
             own_index: None,
+            boundaries: Arc::default(),
+            start_path: None,
+            relative_paths: RelativePaths::WorkingDirectory,
             roots_exchange: watch::Sender::new(RootsExchange::Pending),
             #[cfg(test)]
             resolution_gate: None,
@@ -413,6 +509,9 @@ impl CodeGraphHandler {
             project_services,
             auto_init: None,
             own_index: None,
+            boundaries: Arc::default(),
+            start_path: None,
+            relative_paths: RelativePaths::WorkingDirectory,
             roots_exchange: watch::Sender::new(RootsExchange::Pending),
             #[cfg(test)]
             resolution_gate: None,
@@ -507,9 +606,9 @@ impl CodeGraphHandler {
                 .default_refusal()
                 .cloned()
         });
-        crate::roots::resolve_project_arg(
+        crate::roots::resolve_project_arg_from(
             raw,
-            self.cwd.as_deref(),
+            self.relative_base(),
             default_project,
             default_refusal.as_ref(),
         )
@@ -668,13 +767,13 @@ impl CodeGraphHandler {
         let asked = std::time::Instant::now();
         // Without `projectPath`, the default project the call was resolved
         // against, not the one now: the roots exchange may have adopted the
-        // client's root since. Else the first two `resolve_project_arg`
-        // candidates: the path itself when it is absolute, else joined to
-        // the cwd.
+        // client's root since. Else the first `resolve_project_arg`
+        // candidate, read as resolution reads it: the path itself when it is
+        // absolute, else joined to the session's folder, `.` and `..`
+        // folded.
         let target = match raw_project.map(Path::new) {
             None => default_project.map(Path::to_path_buf),
-            Some(raw) if raw.is_absolute() => Some(raw.to_path_buf()),
-            Some(raw) => self.cwd.as_ref().map(|cwd| cwd.join(raw)),
+            Some(raw) => crate::roots::named_candidate(raw, self.relative_base().folder()),
         };
         // A call that cannot start a build whatever the client's roots are
         // does not wait for them.
@@ -842,16 +941,31 @@ fn tool_result_to_call_result(result: &ToolResult) -> CallToolResult {
     }
 }
 
-/// Open a request-scoped engine + execute + render inside a `spawn_blocking`
-/// closure. The engine (and therefore SQLite handle + shared lease) drops only
-/// after the owned result has been fully produced. `own_index` is the project
-/// a daemon session owns ([`CodeGraphHandler::folding_own_index`]), `None` in
-/// every other session.
+/// [`execute_owned_from`] for a call with no origin to check.
+#[cfg(test)]
 fn execute_owned(
     project_path: &Path,
     tool_name: &str,
     args: &Value,
     own_index: Option<&Path>,
+) -> ToolResult {
+    execute_owned_from(project_path, tool_name, args, own_index, None)
+}
+
+/// Open a request-scoped engine + execute + render inside a `spawn_blocking`
+/// closure. The engine (and therefore SQLite handle + shared lease) drops only
+/// after the owned result has been fully produced. `own_index` is the project
+/// a daemon session owns ([`CodeGraphHandler::folding_own_index`]), `None` in
+/// every other session. Once the index is open, a call from `origin` that
+/// walked up from a folder in a git repository of its own that the index
+/// leaves out gets the not-indexed error instead
+/// ([`CallOrigin::answer_instead`]).
+fn execute_owned_from(
+    project_path: &Path,
+    tool_name: &str,
+    args: &Value,
+    own_index: Option<&Path>,
+    origin: Option<&CallOrigin>,
 ) -> ToolResult {
     #[cfg(feature = "test-hooks")]
     if tool_name == PANIC_TOOL {
@@ -865,12 +979,19 @@ fn execute_owned(
         return ToolResult::text(format!("slept {secs}s"));
     }
 
-    let engine = match open_engine(project_path, own_index) {
+    let mut engine = match open_engine(project_path, own_index) {
         Ok(engine) => engine,
         Err(e) => {
             return ToolResult::error(crate::roots::open_failure_message(project_path, &e));
         }
     };
+    if let Some(origin) = origin {
+        if let Some(answer) = origin.answer_instead(&engine, project_path) {
+            return answer;
+        }
+        let mismatch = origin.worktree_mismatch(&engine, project_path);
+        engine.noting_worktree(mismatch);
+    }
     engine.execute(tool_name, args)
 }
 
@@ -1159,8 +1280,9 @@ impl ServerHandler for CodeGraphHandler {
             }
             auto_init_spent = asked.elapsed();
         }
-        let project_path = match resolved {
-            crate::roots::ProjectArg::Resolved(p) => p,
+        let (project_path, walked_from) = match resolved {
+            crate::roots::ProjectArg::Resolved(p) => (p, None),
+            crate::roots::ProjectArg::Walked { root, start } => (root, Some(start)),
             crate::roots::ProjectArg::InvalidConfig(detail) => {
                 return Ok(tool_result_to_call_result(&ToolResult::error(
                     crate::roots::invalid_config_message(&detail),
@@ -1168,11 +1290,9 @@ impl ServerHandler for CodeGraphHandler {
                 .into());
             }
             crate::roots::ProjectArg::NotIndexed => {
-                let result = not_indexed_answer(
-                    raw_project,
-                    &self.discovery_snapshot(),
-                    auto_init_note.as_deref(),
-                );
+                let note = self.not_indexed_note(raw_project, auto_init_note.as_deref());
+                let result =
+                    not_indexed_answer(raw_project, &self.discovery_snapshot(), note.as_deref());
                 return Ok(tool_result_to_call_result(&result).into());
             }
             crate::roots::ProjectArg::Refused(refused) => {
@@ -1216,6 +1336,12 @@ impl ServerHandler for CodeGraphHandler {
         let project_services = self.project_services.clone();
         let auto_init = self.auto_init.clone();
         let own_index = self.own_index.clone();
+        let origin = CallOrigin {
+            raw_project: raw_project.map(str::to_owned),
+            walked_from,
+            session_start: self.start_path.clone(),
+            boundaries: Arc::clone(&self.boundaries),
+        };
         // What a not-indexed answer lists, for a call about an index a failed
         // build of this session left.
         let discovery = auto_init.as_ref().map(|_| self.discovery_snapshot());
@@ -1254,7 +1380,13 @@ impl ServerHandler for CodeGraphHandler {
                     {
                         session.report_services_failure(&project, &error);
                     }
-                    return execute_owned(&project_path, &tool_name, &args, own_index.as_deref());
+                    return execute_owned_from(
+                        &project_path,
+                        &tool_name,
+                        &args,
+                        own_index.as_deref(),
+                        Some(&origin),
+                    );
                 }
             }
             // Default-project reads keep the established startup lifecycle. An
@@ -1271,7 +1403,13 @@ impl ServerHandler for CodeGraphHandler {
                     &error,
                 ));
             }
-            execute_owned(&project_path, &tool_name, &args, own_index.as_deref())
+            execute_owned_from(
+                &project_path,
+                &tool_name,
+                &args,
+                own_index.as_deref(),
+                Some(&origin),
+            )
         });
 
         let timed_out;
@@ -1433,24 +1571,27 @@ pub fn serve_stdio_rmcp_with_project_services(
     project: Option<PathBuf>,
     project_services: Option<ProjectServiceBroker>,
 ) -> anyhow::Result<()> {
-    serve_stdio(project, project_services, None)
+    serve_stdio(project, project_services, None, None)
 }
 
 /// [`serve_stdio_rmcp_with_project_services`] for a session that builds an
 /// index for the folder it started in when `auto_init.policy` turns that on
-/// ([`crate::auto_init`]).
+/// ([`crate::auto_init`]). `start` is the folder the session started in, which
+/// `project` was resolved from ([`CodeGraphHandler::started_in`]).
 pub fn serve_stdio_rmcp_with_auto_init(
     project: Option<PathBuf>,
     project_services: Option<ProjectServiceBroker>,
     auto_init: AutoInit,
+    start: Option<PathBuf>,
 ) -> anyhow::Result<()> {
-    serve_stdio(project, project_services, Some(auto_init))
+    serve_stdio(project, project_services, Some(auto_init), start)
 }
 
 fn serve_stdio(
     project: Option<PathBuf>,
     project_services: Option<ProjectServiceBroker>,
     auto_init: Option<AutoInit>,
+    start: Option<PathBuf>,
 ) -> anyhow::Result<()> {
     use rmcp::ServiceExt;
 
@@ -1473,7 +1614,8 @@ fn serve_stdio(
                 cwd,
                 project_services,
             ),
-        };
+        }
+        .started_in(start);
         let (stdin, stdout) = rmcp::transport::stdio();
         let stdout = BrokenPipeAwareWriter::new(stdout, reader_gone.clone());
         // A child token: the running service cancels its own token when it
@@ -1651,7 +1793,8 @@ pub fn serve_http_with_project_services(
                     Ok(CodeGraphHandler::new_with_project_services(
                         handler_default.clone(),
                         handler_project_services.clone(),
-                    ))
+                    )
+                    .over_http())
                 },
                 Arc::new(LocalSessionManager::default()),
                 build_http_config(addr, guard),
@@ -2470,15 +2613,193 @@ mod handler_tests {
         );
     }
 
+    /// A name that matches nothing is not answered by the default project.
+    /// Read against this process's current folder, as upstream's
+    /// `path.resolve` reads it, it is answered only by an index above that
+    /// folder when there is one (a checkout indexed locally), else by none.
     #[test]
     fn resolve_project_arg_bogus_is_none() {
         let project = placeholder_indexed("resolve-bogus");
         let handler = CodeGraphHandler::new_with_cwd(Some(project.path.clone()), None);
-        assert_eq!(
-            handler
-                .resolve_project_arg(Some("no-such-project-xyz"))
-                .resolved(),
-            None
+        let resolved = handler.resolve_project_arg(Some("no-such-project-xyz"));
+        if let Some(root) = resolved.resolved() {
+            let here = std::env::current_dir().unwrap();
+            assert_ne!(root, project.path.as_path());
+            assert!(here.starts_with(root), "{root:?} is not above {here:?}");
+        }
+    }
+
+    /// `codegraph_search` with each of `project_paths` in one session the
+    /// daemon that owns `own` serves, as the daemon serves a proxied session
+    /// whose client hello gave `start` ([`crate::rmcp_session::serve_daemon_session_rmcp_async`]):
+    /// whether each result is an error, and its text. The daemon's current
+    /// folder is this test process's.
+    fn daemon_session_answers(
+        own: &Path,
+        start: Option<PathBuf>,
+        project_paths: &[&str],
+    ) -> Vec<(bool, String)> {
+        use rmcp::ServiceExt;
+        rt().block_on(async {
+            let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
+            let own = own.to_path_buf();
+            let server = tokio::spawn(async move {
+                let _ = crate::rmcp_session::serve_daemon_session_rmcp_async(
+                    server_io, own, None, start,
+                )
+                .await;
+            });
+            let client = rmcp::model::ClientConfig::default()
+                .serve(client_io)
+                .await
+                .expect("rmcp client handshake");
+            let mut answers = Vec::new();
+            for project_path in project_paths {
+                let result = client
+                    .call_tool(call_params(
+                        "codegraph_search",
+                        json!({ "query": "anything", "projectPath": project_path }),
+                    ))
+                    .await
+                    .expect("a tool result");
+                let text: String = result
+                    .content
+                    .iter()
+                    .filter_map(|c| c.as_text().map(|t| t.text.clone()))
+                    .collect();
+                answers.push((result.is_error == Some(true), text));
+            }
+            let _ = client.cancel().await;
+            let _ = server.await;
+            answers
+        })
+    }
+
+    /// The answer a call that resolved to `root` gets from a placeholder
+    /// index, which does not open.
+    fn opened(root: &Path) -> String {
+        format!("Failed to open project at {}:", root.display())
+    }
+
+    /// `target` spelled relative to this process's current folder through
+    /// the root: a `..` for each of the current folder's names, then
+    /// `target`'s names. `None` when `target` is on another drive.
+    fn spelled_from_here(target: &Path) -> Option<String> {
+        use std::path::Component;
+        let here = std::env::current_dir().ok()?;
+        let prefix = |path: &Path| match path.components().next() {
+            Some(Component::Prefix(prefix)) => Some(prefix.as_os_str().to_ascii_lowercase()),
+            _ => None,
+        };
+        if prefix(&here) != prefix(target) {
+            return None;
+        }
+        let mut spelled = PathBuf::new();
+        for _ in here
+            .components()
+            .filter(|c| matches!(c, Component::Normal(_)))
+        {
+            spelled.push("..");
+        }
+        for component in target.components() {
+            if let Component::Normal(name) = component {
+                spelled.push(name);
+            }
+        }
+        spelled.to_str().map(str::to_owned)
+    }
+
+    /// A daemon session reads a relative `projectPath` against the folder
+    /// its client hello says the session started in, not against the
+    /// daemon's current folder, which is the folder of whichever process
+    /// started the daemon: `.` is the start, a sibling of the start's
+    /// project is answered by its own index or by none.
+    #[test]
+    fn a_daemon_session_reads_a_relative_project_path_against_its_start() {
+        let workspace = unique_dir("daemon-start");
+        let proj = placeholder_indexed_child(&workspace, "proj");
+        let other = placeholder_indexed_child(&workspace, "other");
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        std::fs::create_dir_all(workspace.path.join("other3")).unwrap();
+        let answers = daemon_session_answers(
+            &proj,
+            Some(proj.clone()),
+            &[
+                ".",
+                "src",
+                "missing/x.ts",
+                "../other",
+                "src/../../other",
+                "../other3",
+            ],
+        );
+        let expected = [
+            (true, opened(&proj)),
+            (true, opened(&proj)),
+            (true, opened(&proj)),
+            (true, opened(&other)),
+            (true, opened(&other)),
+            (true, "No indexed project found for projectPath".to_string()),
+        ];
+        for (index, ((is_error, text), (want_error, want))) in
+            answers.iter().zip(&expected).enumerate()
+        {
+            assert!(
+                *is_error == *want_error && text.contains(want.as_str()),
+                "call {index}: wanted {want:?}, got {text:?}"
+            );
+        }
+    }
+
+    /// A daemon session whose client hello gave no start folder reads a
+    /// relative `projectPath` against the daemon's current folder only as an
+    /// index root, as before the walk: that folder is not the session's, so
+    /// neither the project holding it nor a file's folder answers, and the
+    /// not-indexed answer says why. An absolute path resolves as in any
+    /// session.
+    #[test]
+    fn a_daemon_session_without_a_start_reads_a_relative_project_path_only_as_an_index_root() {
+        let workspace = unique_dir("daemon-no-start");
+        let proj = placeholder_indexed_child(&workspace, "proj");
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        std::fs::write(proj.join("a.ts"), "export const a = 1;\n").unwrap();
+        let (Some(root), Some(src), Some(file)) = (
+            spelled_from_here(&proj),
+            spelled_from_here(&proj.join("src")),
+            spelled_from_here(&proj.join("a.ts")),
+        ) else {
+            eprintln!("skipped: the temporary folder is on another drive than the current folder");
+            return;
+        };
+        let absolute_src = proj.join("src");
+        let answers = daemon_session_answers(
+            &proj,
+            None,
+            &[&root, &src, &file, ".", absolute_src.to_str().unwrap()],
+        );
+        assert!(
+            answers[0].0 && answers[0].1.contains(&opened(&proj)),
+            "a relative path naming the index root: {:?}",
+            answers[0]
+        );
+        for (what, (is_error, text)) in [
+            ("a folder inside the project", &answers[1]),
+            ("a file in the project root", &answers[2]),
+            ("`.`", &answers[3]),
+        ] {
+            assert!(
+                *is_error && text.contains("No indexed project found for projectPath"),
+                "{what}: {text:?}"
+            );
+            assert!(
+                text.contains("does not know the folder the session started in"),
+                "{what}: the answer does not say why: {text:?}"
+            );
+        }
+        assert!(
+            answers[4].0 && answers[4].1.contains(&opened(&proj)),
+            "an absolute path inside the project: {:?}",
+            answers[4]
         );
     }
 

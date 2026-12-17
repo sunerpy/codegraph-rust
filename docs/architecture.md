@@ -1621,6 +1621,26 @@ user's daemon, it serves reads only. A cold-start session's lease keeper tries
 the slot at most three times on its backoff. A replacement keeps an unproven
 daemon and sends it no drain request. See [`mcp.md`](mcp.md#daemon--live-watch).
 
+Once the daemon's hello passed these checks, a proxy sends one line of its own
+before any JSON-RPC, the client hello: `hostPid`, the process it serves, and
+`startPath`, the absolute folder the session started in, which its default
+project was resolved from. The daemon reads a first line of at most
+`MAX_HELLO_LINE_BYTES` bytes that parses with a `hostPid` as the client hello
+and hands any other first line on, intact, as the first JSON-RPC frame. So the
+proxy sends `startPath` only when the path is UTF-8 and the whole line stays
+within those 4096 bytes; otherwise it leaves the field out. The daemon takes
+only an absolute path given as a string; a field of any other kind is no start
+path, and the line is still the hello. It uses the start path for two things:
+an answer to a call without `projectPath` says when its index belongs to
+another git worktree than the one the session started in
+([`mcp.md`](mcp.md#an-index-from-another-git-worktree)), and a relative
+`projectPath` is read against it rather than against the daemon's own current
+folder, the folder of whichever process started the daemon
+([`mcp.md`](mcp.md#how-an-explicit-projectpath-resolves)). A daemon that
+predates the field ignores it. A session whose proxy predates it, or left it
+out, gets no such notice, and its relative `projectPath` is used only when it
+names an index root.
+
 A daemon publishes its rendezvous record, `daemon.pid`, by writing a regular
 file and renaming it into place, so only a regular file there is a record. Every
 read goes through one classifier in `codegraph-daemon`'s `lock` module. A link

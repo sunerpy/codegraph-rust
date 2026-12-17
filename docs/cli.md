@@ -2179,6 +2179,25 @@ such byte reads as U+FFFD (`�`), as in the text output. Such a string does
 not name the folder, so it cannot be used to open the project again. A UTF-8
 path is given as it is.
 
+## `codegraph status` — an index from another git worktree
+
+`status` reads the nearest index at or above the folder it is given (or the
+working directory). When that folder is in a linked worktree of the index
+root's repository, and the index holds none of the worktree's files, the index
+belongs to another working tree: a worktree nested in the main checkout and
+ignored by it is answered from the main checkout's code, often another branch.
+The text output then prints, after `Project:`, a warning that names both
+folders and ends `Run "codegraph init" in this worktree for a worktree-local
+index.`, and `status --json` reports
+`"worktreeMismatch": {"worktreeRoot": …, "indexRoot": …}`, both real paths. In
+every other case `worktreeMismatch` stays `null`: in the main checkout or a
+folder of it, in a submodule or an embedded clone, for a worktree whose files
+the index holds, and once the worktree has an index of its own. `explore` and
+`node` start their output with a one-line notice in the same case, worded for
+an agent, as the MCP tools do; the prompt hook's explore carries it too. The
+worktree is recognised from fixed `.git` names, without running git
+([`mcp.md`](mcp.md#an-index-from-another-git-worktree)).
+
 ---
 
 ## Daemon, watch & environment variables
@@ -2205,7 +2224,9 @@ scope are keyed to the child rather than the unindexed workspace container.
 Zero or multiple candidates remain unresolved. stderr reports the no-default
 state and lists sorted candidates when present; tool calls without
 `projectPath` return success-shaped guidance rather than guessing. An explicit
-`projectPath` always bypasses the ambiguity. While no default exists, the
+`projectPath` always bypasses the ambiguity: a path inside an indexed project,
+a file included, is answered by that project
+([`mcp.md`](mcp.md#how-an-explicit-projectpath-resolves)). While no default exists, the
 upward probe runs on each relevant request and the bounded child scan runs at
 most once every five seconds, allowing an index created after startup to be
 adopted.

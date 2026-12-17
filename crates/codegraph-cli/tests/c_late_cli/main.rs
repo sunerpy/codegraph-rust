@@ -10,9 +10,13 @@ mod deprioritize_rules;
 mod implementations;
 mod live_sync_stream;
 mod local_only;
+mod projectpath_proxied;
+mod projectpath_walk;
 mod qualified_lookup;
 mod read_in_place;
 mod reads_during_writes;
 mod status_coverage;
 #[cfg(windows)]
 mod unc_spellings;
+mod walk_support;
+mod worktree_notice;
