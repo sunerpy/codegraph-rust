@@ -302,6 +302,26 @@ pub struct ReferenceSite {
     pub col: i64,
 }
 
+/// A node's kind, names and lines ([`Store::node_names_and_spans_in_file`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeNamesSpan {
+    pub id: String,
+    pub kind: NodeKind,
+    pub name: String,
+    pub qualified_name: String,
+    pub start_line: i64,
+    pub end_line: i64,
+}
+
+/// A stored reference's site, name and kind
+/// ([`Store::stored_ref_names_of_file`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredRefName {
+    pub site: ReferenceSite,
+    pub reference_name: String,
+    pub reference_kind: EdgeKind,
+}
+
 /// A source file and either one precise reference site or a whole-file fallback.
 /// `site = None` means at least one historical non-`contains` edge had a NULL
 /// line or column, so a caller cannot safely select a narrower group.
@@ -629,6 +649,29 @@ impl Store {
                     end_line: row.get(5)?,
                 },
             ))
+        })?;
+        rows.collect()
+    }
+
+    /// The kind, names and lines of each node of `file_path`, by start line:
+    /// [`Self::nodes_by_file_path`]'s rows without the rest of each row.
+    pub fn node_names_and_spans_in_file(
+        &self,
+        file_path: &str,
+    ) -> rusqlite::Result<Vec<NodeNamesSpan>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, kind, name, qualified_name, start_line, end_line FROM nodes \
+             WHERE file_path = ? ORDER BY start_line",
+        )?;
+        let rows = stmt.query_map([file_path], |row| {
+            Ok(NodeNamesSpan {
+                id: row.get(0)?,
+                kind: parse_node_kind(row.get::<_, String>(1)?)?,
+                name: row.get(2)?,
+                qualified_name: row.get(3)?,
+                start_line: row.get(4)?,
+                end_line: row.get(5)?,
+            })
         })?;
         rows.collect()
     }
@@ -2381,6 +2424,38 @@ impl Store {
             })
         })
         .collect()
+    }
+
+    /// The sites, names and kinds of [`Self::stored_refs_of_file`]'s rows,
+    /// in the same order, without the rest of a row: for a lane that picks
+    /// sites by a reference's name.
+    pub fn stored_ref_names_of_file(
+        &self,
+        file_path: &str,
+    ) -> rusqlite::Result<Vec<StoredRefName>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, from_node_id, reference_name, reference_kind, line, col FROM unresolved_refs \
+             WHERE file_path = ?1 UNION ALL SELECT id, from_node_id, reference_name, reference_kind, \
+             line, col FROM resolved_refs WHERE file_path = ?1 ORDER BY id",
+        )?;
+        let rows = stmt.query_map([file_path], |row| {
+            let raw_kind = row.get::<_, String>(3)?;
+            let reference_kind = if raw_kind == "function_ref" {
+                EdgeKind::References
+            } else {
+                parse_edge_kind(raw_kind)?
+            };
+            Ok(StoredRefName {
+                site: ReferenceSite {
+                    from_node_id: row.get(1)?,
+                    line: row.get(4)?,
+                    col: row.get(5)?,
+                },
+                reference_name: row.get(2)?,
+                reference_kind,
+            })
+        })?;
+        rows.collect()
     }
 
     /// Ports `getUnresolvedReferencesByFiles` from `upstream db/queries.ts:1663-1694`.

@@ -23,15 +23,29 @@
 //!   any name changes the class a receiver's declared or held type names
 //!   when C++ name lookup reads it (upstream #2493, #2440), and, as a base,
 //!   whether every base of a class deriving from it is known (#2530). The
-//!   names that came or went seed a second set, closed over the classes
-//!   deriving from them and the aliases whose declarations mention them. In
-//!   each unchanged C/C++ file whose text mentions one, or whose same-stem
-//!   header does, only the references that may read it are re-resolved, at
-//!   their sites ([`CppDependents::reads`], [`reads_through`]): those written
-//!   with such a name, and those written through a name its declaration
-//!   lines give a type, closed over the range-`for` and `auto` lines that
-//!   hand that type on. The work goes with the sites so found, not with the
-//!   files mentioning the name, of which a common class name has many.
+//!   types that came or went seed a second set ([`Seeds`]), closed over the
+//!   classes deriving from them and the aliases whose declarations may name
+//!   them. In each unchanged C/C++ file whose text mentions one, or whose
+//!   same-stem header does, only the references whose lookup may come out
+//!   otherwise are re-resolved, at their sites ([`CppDependents::reads`],
+//!   [`site_may_change`]): a base, a construction or a qualified reference
+//!   naming one, and a call through a receiver a declaration line of it
+//!   types ([`receivers_reading`]) where receiver inference may read that
+//!   line for the call ([`may_read`]: the calling function's own lines, a
+//!   class body of its class, a line in no function, a function's own
+//!   name), each when the resolver's own lookup from
+//!   where it is written may reach the type ([`Lookups::may_find`],
+//!   [`Lookups::may_construct`]): a class in a namespace no code around the
+//!   call is in, and no using of the file names, changes no site the
+//!   namespace's own class of that name answers. The work goes with the
+//!   sites so found, not with the files mentioning the name, of which a
+//!   common class name has many.
+//! - **Gained methods:** a typed call on a class that surely lacks the
+//!   method waits unresolved (#2530), and the sync's retry by a name's tail
+//!   takes at most a ceiling of such calls. A method a class (or a base of
+//!   it) gains re-resolves every parked C/C++ call of its name whose
+//!   receiver the same reading may type with the class, at its site
+//!   ([`gained_method_sites`]).
 //!
 //! The surfaces before the change come from one snapshot of the store taken
 //! before the sync first changes a C/C++ file, so a file changed earlier in
@@ -243,12 +257,43 @@ impl TypeSurface {
 #[derive(Debug, Default)]
 struct Snapshot {
     files: BTreeMap<String, TypeSurface>,
+    /// Each class, struct, union and enum declaration by its qualified
+    /// name.
+    declarations: HashMap<String, Vec<Declaration>>,
+    /// Each base a C/C++ class writes.
+    derivations: Vec<Derivation>,
+}
+
+/// A base a C/C++ class writes, as the store holds it.
+#[derive(Debug, Clone)]
+struct Derivation {
+    /// The deriving class's qualified name, name and file.
+    class: String,
+    class_name: String,
+    file: String,
+    /// The base's name.
+    base_name: String,
+    /// The class the base's edge reaches; `None` while it is unresolved.
+    target: Option<String>,
+    line: i64,
+    col: i64,
+}
+
+/// A C/C++ class, struct, union or enum declaration.
+#[derive(Debug, Clone)]
+struct Declaration {
+    file: String,
+    /// Of C++ rather than C.
+    cpp: bool,
+    /// A class, struct or union.
+    class_like: bool,
 }
 
 impl Snapshot {
     fn read(store: &Store) -> Result<Self> {
         let mut files: BTreeMap<String, TypeSurface> = BTreeMap::new();
         let mut nodes: HashMap<String, Node> = HashMap::new();
+        let mut declarations: HashMap<String, Vec<Declaration>> = HashMap::new();
         for kind in SURFACE_KINDS {
             for node in store.nodes_by_kind(kind)? {
                 if is_c_family(node.language) {
@@ -256,21 +301,41 @@ impl Snapshot {
                         .entry(node.file_path.clone())
                         .or_default()
                         .note_node(&node);
+                    if kind != NodeKind::TypeAlias {
+                        declarations
+                            .entry(node.qualified_name.clone())
+                            .or_default()
+                            .push(Declaration {
+                                file: node.file_path.clone(),
+                                cpp: node.language == Language::Cpp,
+                                class_like: kind != NodeKind::Enum,
+                            });
+                    }
                     nodes.insert(node.id.clone(), node);
                 }
             }
         }
+        let mut derivations = Vec::new();
         for edge in store.edges_by_kind(EdgeKind::Extends)? {
             let Some(class) = nodes.get(&edge.source) else {
                 continue;
             };
-            let base = match nodes.get(&edge.target) {
-                Some(target) => target.name.clone(),
+            let (base, target) = match nodes.get(&edge.target) {
+                Some(target) => (target.name.clone(), target.qualified_name.clone()),
                 None => match store.node_by_id(&edge.target)? {
-                    Some(target) => target.name,
+                    Some(target) => (target.name, target.qualified_name),
                     None => continue,
                 },
             };
+            derivations.push(Derivation {
+                class: class.qualified_name.clone(),
+                class_name: class.name.clone(),
+                file: class.file_path.clone(),
+                base_name: base.clone(),
+                target: Some(target),
+                line: edge.line.unwrap_or(0),
+                col: edge.col.unwrap_or(0),
+            });
             files
                 .entry(class.file_path.clone())
                 .or_default()
@@ -278,6 +343,7 @@ impl Snapshot {
         }
         for reference in store.unresolved_refs_of_kind(EdgeKind::Extends)? {
             if let Some(class) = nodes.get(&reference.from_node_id) {
+                derivations.push(derivation_of_ref(class, &reference));
                 files
                     .entry(class.file_path.clone())
                     .or_default()
@@ -287,8 +353,87 @@ impl Snapshot {
         for surface in files.values_mut() {
             surface.sort();
         }
-        Ok(Self { files })
+        Ok(Self {
+            files,
+            declarations,
+            derivations,
+        })
     }
+}
+
+/// An unresolved base `reference` of `class`.
+fn derivation_of_ref(class: &Node, reference: &codegraph_core::types::UnresolvedRef) -> Derivation {
+    Derivation {
+        class: class.qualified_name.clone(),
+        class_name: class.name.clone(),
+        file: class.file_path.clone(),
+        base_name: base_name(&reference.reference_name),
+        target: None,
+        line: reference.line,
+        col: reference.col,
+    }
+}
+
+/// The bases the classes of changed `path` write, right after it was
+/// re-extracted: all still unresolved.
+fn derivations_of_file(store: &Store, path: &str) -> Result<Vec<Derivation>> {
+    let classes: HashMap<String, Node> = store
+        .nodes_by_file_path(path)?
+        .into_iter()
+        .filter(|node| is_c_family(node.language) && SURFACE_KINDS.contains(&node.kind))
+        .map(|node| (node.id.clone(), node))
+        .collect();
+    Ok(store
+        .unresolved_refs_by_file_path(path)?
+        .iter()
+        .filter(|reference| reference.reference_kind == EdgeKind::Extends)
+        .filter_map(|reference| {
+            classes
+                .get(&reference.from_node_id)
+                .map(|class| derivation_of_ref(class, reference))
+        })
+        .collect())
+}
+
+/// The base written at `line` (1-based) and byte column `col` of `text`
+/// (`ns::Base` of `public ns::Base<T>`), its template arguments left out.
+fn base_written_at(text: &str, line: i64, col: i64) -> Option<String> {
+    let line = text
+        .split('\n')
+        .nth(usize::try_from(line).ok()?.checked_sub(1)?)?;
+    let rest = line.get(usize::try_from(col).ok()?..)?;
+    let bytes = rest.as_bytes();
+    let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
+    let mut at = 0usize;
+    let mut path = String::new();
+    loop {
+        while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        if rest[at..].starts_with("::") {
+            path.push_str("::");
+            at += 2;
+            continue;
+        }
+        let start = at;
+        while at < bytes.len() && is_name(bytes[at]) {
+            at += 1;
+        }
+        if start == at {
+            break;
+        }
+        path.push_str(&rest[start..at]);
+        let mut next = at;
+        while next < bytes.len() && bytes[next].is_ascii_whitespace() {
+            next += 1;
+        }
+        if !rest[next..].starts_with("::") {
+            break;
+        }
+        at = next;
+    }
+    let last = path.rsplit("::").next().unwrap_or_default();
+    (!last.is_empty()).then_some(path)
 }
 
 /// What one sync changed that C/C++ resolution in other files reads.
@@ -307,6 +452,8 @@ pub(crate) struct CppChanges {
     /// its last, as `(owner's qualified name, method name)`.
     methods_before: BTreeMap<String, BTreeSet<(String, String)>>,
     methods_after: BTreeMap<String, BTreeSet<(String, String)>>,
+    /// The bases each changed C/C++ file's classes write after its change.
+    derivations_after: BTreeMap<String, Vec<Derivation>>,
     /// What the changed files held for their namespace rows (W4-CPP-07).
     pub(crate) namespaces: crate::cpp_namespace_rows::NamespaceChanges,
 }
@@ -356,43 +503,66 @@ impl CppChanges {
                 BTreeSet::new()
             };
             self.methods_after.insert(path.to_string(), methods);
+            let derivations = if present {
+                derivations_of_file(store, path)?
+            } else {
+                Vec::new()
+            };
+            self.derivations_after.insert(path.to_string(), derivations);
         }
         Ok(())
     }
 
-    /// The methods the changed files gained, by name, each with the names
-    /// of the classes that gained it.
-    fn gained_methods(&self) -> BTreeMap<String, HashSet<String>> {
+    /// The methods the changed files gained, by name, each with the
+    /// qualified names of the classes that gained it.
+    fn gained_methods(&self) -> BTreeMap<String, BTreeSet<String>> {
         let before: BTreeSet<&(String, String)> = self.methods_before.values().flatten().collect();
-        let mut gained: BTreeMap<String, HashSet<String>> = BTreeMap::new();
+        let mut gained: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for (owner, method) in self.methods_after.values().flatten() {
             if !before.contains(&(owner.clone(), method.clone())) {
-                let class = owner.rsplit("::").next().unwrap_or(owner);
                 gained
                     .entry(method.clone())
                     .or_default()
-                    .insert(class.to_string());
+                    .insert(owner.clone());
             }
         }
         gained
     }
 
+    /// Whether `path` may use a namespace opener or closer, before or after
+    /// the sync's change to it.
+    fn may_use_namespace_macros(&self, store: &Store, path: &str) -> Result<bool> {
+        match self.namespaces.may_use_macros(path) {
+            Some(uses) => Ok(uses),
+            None => crate::cpp_namespace_rows::row_uses_macros(store, path),
+        }
+    }
+
     /// The names a changed surface touches: see the module documentation.
-    fn touched_names(&self, store: &Store) -> Result<Touched> {
+    fn touched_names(
+        &self,
+        store: &Store,
+        read: impl Fn(&str) -> Option<String>,
+    ) -> Result<Touched> {
         let Some(snapshot) = &self.snapshot else {
             return Ok(Touched::default());
         };
         let empty = TypeSurface::default();
         let mut aliases_changed = HashSet::new();
         let mut types_changed = HashSet::new();
+        // `(qualified name, name, file, came)` of each type that came or went.
+        let mut changed_types: BTreeSet<(String, String, String, bool)> = BTreeSet::new();
         let mut classes_changed = HashSet::new();
         for (path, after) in &self.after {
             let before = snapshot.files.get(path).unwrap_or(&empty);
             for (_, name, _) in symmetric_difference(&before.aliases, &after.aliases) {
                 aliases_changed.insert(name.clone());
             }
-            for (_, _, name) in symmetric_difference(&before.types, &after.types) {
+            for item in symmetric_difference(&before.types, &after.types) {
+                let (_, qualified, name) = item;
                 types_changed.insert(name.clone());
+                let came = after.types.contains(item);
+                changed_types.insert((qualified.clone(), name.clone(), path.clone(), came));
             }
             let bases = |surface: &TypeSurface| {
                 let mut by_class: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
@@ -416,19 +586,26 @@ impl CppChanges {
                 }
             }
         }
-        // Every alias the lookup may see, before the change and now.
-        let mut aliases: Vec<(String, String)> = snapshot
+        // Every alias the lookup may see, before the change and now, as
+        // `(qualified name, name, declaration)`.
+        let mut aliases: Vec<(String, String, String)> = snapshot
             .files
             .values()
             .flat_map(|surface| surface.aliases.iter())
-            .map(|(_, name, declaration)| (name.clone(), declaration.clone()))
+            .cloned()
             .collect();
         for node in store.nodes_by_kind(NodeKind::TypeAlias)? {
             if is_c_family(node.language) {
-                aliases.push((node.name, node.signature.unwrap_or_default()));
+                aliases.push((
+                    node.qualified_name,
+                    node.name,
+                    node.signature.unwrap_or_default(),
+                ));
             }
         }
-        let alias_names: HashSet<&str> = aliases.iter().map(|(name, _)| name.as_str()).collect();
+        aliases.sort();
+        aliases.dedup();
+        let alias_names: HashSet<&str> = aliases.iter().map(|(_, name, _)| name.as_str()).collect();
         let mut names: HashSet<String> = aliases_changed;
         names.extend(
             types_changed
@@ -461,22 +638,165 @@ impl CppChanges {
         names.extend(classes);
         // Close over the aliases whose declarations mention a touched name.
         close_over_aliases(&mut names, &aliases);
-        // A type that came or went under any name, with the classes deriving
-        // from it and the aliases naming it.
-        let mut declared = types_changed;
-        close_over_derivations(&mut declared, &derivations, &aliases);
-        // A class that gained a method, with the classes deriving from it and
-        // the aliases naming them, unless a type of its name came or went.
-        let mut gained = self.gained_methods();
-        for classes in gained.values_mut() {
-            classes.retain(|class| !declared.contains(class));
-            close_over_derivations(classes, &derivations, &aliases);
+        // What the class lookups read besides: every class, struct, union
+        // and enum declaration of the files the sync left alone, every
+        // qualified name a type has (a type nested in one is not narrowed),
+        // every alias name, and the namespace aliases.
+        let unchanged: HashMap<String, Vec<Declaration>> = snapshot
+            .declarations
+            .iter()
+            .filter_map(|(qualified, declarations)| {
+                let kept: Vec<Declaration> = declarations
+                    .iter()
+                    .filter(|declaration| !self.after.contains_key(&declaration.file))
+                    .cloned()
+                    .collect();
+                (!kept.is_empty()).then(|| (qualified.clone(), kept))
+            })
+            .collect();
+        let type_names: HashSet<&str> = snapshot
+            .files
+            .values()
+            .chain(self.after.values())
+            .flat_map(|surface| surface.types.iter())
+            .map(|(_, qualified, _)| qualified.as_str())
+            .collect();
+        let unchanged_names: HashSet<String> = unchanged.keys().cloned().collect();
+        // Whether a target is narrowable, and whether its file may put a
+        // namespace macro's prefix in front of its qualified name, which a
+        // qualified name's lookup reads (`fmt::detail::buffer`).
+        let is_narrowable =
+            |qualified: &str, files: &[&str], duplicates: bool| -> Result<(bool, bool)> {
+                let mut macro_prefixed = false;
+                for file in files {
+                    macro_prefixed |= self.may_use_namespace_macros(store, file)?;
+                }
+                let narrowable = !(qualified.is_empty()
+                    || qualified.bytes().any(|byte| {
+                        !(byte == b'_' || byte == b':' || byte.is_ascii_alphanumeric())
+                    })
+                    || qualified.contains("anonymous")
+                    || type_names.contains(parent_scope(qualified))
+                    || (duplicates && unchanged_names.contains(qualified)));
+                Ok((narrowable, macro_prefixed))
+            };
+        let gained_methods = self.gained_methods();
+        let mut namespace_aliases = HashSet::new();
+        if !changed_types.is_empty() || !gained_methods.is_empty() {
+            namespace_aliases = crate::cpp_namespace_rows::row_alias_names(store)?;
+            namespace_aliases.extend(self.namespaces.new_alias_names().map(str::to_string));
         }
-        gained.retain(|_, classes| !classes.is_empty());
+        let lookups = Lookups {
+            unchanged,
+            alias_names: alias_names.iter().map(|name| (*name).to_string()).collect(),
+            namespace_aliases,
+        };
+        // Every base the classes write, before the change and after it.
+        let bases: Vec<&Derivation> = snapshot
+            .derivations
+            .iter()
+            .chain(self.derivations_after.values().flatten())
+            .collect();
+        let mut texts: HashMap<String, Option<String>> = HashMap::new();
+        let mut text_of = |path: &str| -> Option<String> {
+            texts
+                .entry(path.to_string())
+                .or_insert_with(|| read(path))
+                .clone()
+        };
+        // A type that came or went under any name, with the classes deriving
+        // from it (whose base's lookup may find it, or no longer) and the
+        // aliases naming it.
+        let mut declared = Seeds::default();
+        for (qualified, name, file, came) in &changed_types {
+            let (narrowable, macro_prefixed) = is_narrowable(qualified, &[file.as_str()], true)?;
+            declared
+                .targets
+                .entry(name.clone())
+                .or_default()
+                .push(Target {
+                    qualified: qualified.clone(),
+                    files: vec![file.clone()],
+                    narrowable,
+                    macro_prefixed,
+                    came: *came,
+                });
+        }
+        declared.close(&bases, &aliases, &mut |target, base| {
+            // A base whose edge reaches the type, or reaches nothing; once
+            // the type comes, one that may find it instead.
+            if !target.narrowable
+                || base.target.is_none()
+                || base.target.as_deref() == Some(target.qualified.as_str())
+            {
+                return true;
+            }
+            if !target.came {
+                return false;
+            }
+            let Some(text) = text_of(&base.file) else {
+                return true;
+            };
+            let Some(written) = base_written_at(&text, base.line, base.col) else {
+                return true;
+            };
+            lookups.may_find(
+                target,
+                &written,
+                parent_scope(&base.class),
+                &base.file,
+                base.line,
+                &usings_of(&text),
+                Some(base.class.as_str()),
+            )
+        });
+        // A class that gained a method, with the classes deriving from it
+        // (whose base edges reach it: a base the index doesn't link is one
+        // no method walk follows) and the aliases naming them.
+        let mut gained: BTreeMap<String, Seeds> = BTreeMap::new();
+        for (method, owners) in gained_methods {
+            let seeds = gained.entry(method).or_default();
+            for owner in owners {
+                let mut files: Vec<String> = snapshot
+                    .declarations
+                    .get(&owner)
+                    .into_iter()
+                    .flatten()
+                    .map(|declaration| declaration.file.clone())
+                    .collect();
+                files.extend(
+                    self.after
+                        .iter()
+                        .filter(|(_, surface)| {
+                            surface
+                                .types
+                                .iter()
+                                .any(|(_, qualified, _)| *qualified == owner)
+                        })
+                        .map(|(path, _)| path.clone()),
+                );
+                files.sort();
+                files.dedup();
+                let file_names: Vec<&str> = files.iter().map(String::as_str).collect();
+                let (narrowable, macro_prefixed) = is_narrowable(&owner, &file_names, false)?;
+                let name = owner.rsplit("::").next().unwrap_or(&owner).to_string();
+                seeds.targets.entry(name).or_default().push(Target {
+                    qualified: owner.clone(),
+                    files,
+                    narrowable,
+                    macro_prefixed,
+                    came: true,
+                });
+            }
+            seeds.close(&bases, &aliases, &mut |target, base| {
+                !target.narrowable || base.target.as_deref() == Some(target.qualified.as_str())
+            });
+        }
         Ok(Touched {
             names,
             declared,
             gained,
+            lookups,
         })
     }
 
@@ -502,7 +822,8 @@ impl CppChanges {
         }
         let files = store.all_files()?;
         let mut out = BTreeSet::new();
-        let mut declared = HashSet::new();
+        let mut declared = Seeds::default();
+        let mut lookups = Lookups::default();
         let mut reads = BTreeMap::new();
         let mut gained_sites = BTreeMap::new();
         if bootstrap {
@@ -523,10 +844,16 @@ impl CppChanges {
                         .cloned(),
                 );
             }
-            let touched = self.touched_names(store)?;
-            let mut names = touched.names.clone();
+            let read = |path: &str| match read_stored_source(project_root, path, max_file_size) {
+                Ok((_, SourceText::Text(text))) => Some(text),
+                _ => None,
+            };
+            let touched = self.touched_names(store, read)?;
+            let mut names = touched.names;
             names.extend(namespace_names.iter().cloned());
-            declared = touched.declared.clone();
+            declared = touched.declared;
+            lookups = touched.lookups;
+            let declared_names = declared.names();
             #[cfg(test)]
             tests::LAST_NAMES.with(|last| {
                 let mut sorted: Vec<String> = names.iter().cloned().collect();
@@ -536,7 +863,7 @@ impl CppChanges {
             // The texts of the files mentioning a declared type's name, for
             // the declared-type lane.
             let mut mentioning: BTreeMap<String, String> = BTreeMap::new();
-            if !names.is_empty() || !declared.is_empty() {
+            if !names.is_empty() || !declared_names.is_empty() {
                 for file in &files {
                     if !(is_c_family(file.language) || is_header_path(&file.path))
                         || reindexed.contains(&file.path)
@@ -559,7 +886,7 @@ impl CppChanges {
                                     .cloned(),
                             );
                         }
-                    } else if mentions(&text, &declared) {
+                    } else if mentions(&text, &declared_names) {
                         mentioning.insert(file.path.clone(), text);
                     }
                 }
@@ -569,7 +896,7 @@ impl CppChanges {
                 _ => None,
             };
             reads = declared_type_reads(&mentioning, &sources, &out, &declared, read);
-            gained_sites = gained_method_sites(store, &touched.gained, read)?;
+            gained_sites = gained_method_sites(store, &touched.gained, &lookups, read)?;
         }
         out.retain(|file| !reindexed.contains(file));
         reads.retain(|file, _| !reindexed.contains(file) && !out.contains(file));
@@ -578,6 +905,7 @@ impl CppChanges {
             files: out,
             reads,
             declared,
+            lookups,
             gained_sites,
         })
     }
@@ -590,24 +918,109 @@ impl CppChanges {
 pub(crate) struct CppDependents {
     /// The unchanged files re-resolved whole.
     pub(crate) files: BTreeSet<String>,
-    /// For each unchanged file whose references may read a declared type
-    /// that came or went, the names [`reads_through`] takes.
-    pub(crate) reads: BTreeMap<String, BTreeSet<String>>,
-    /// The declared-type lane's names.
-    pub(crate) declared: HashSet<String>,
+    /// What the declared-type lane reads of each unchanged file whose
+    /// references may read a type that came or went.
+    pub(crate) reads: BTreeMap<String, FileReads>,
+    /// The declared-type lane's seeds.
+    declared: Seeds,
+    /// What the class lookups read besides.
+    lookups: Lookups,
     /// The parked calls of a method a class gained whose receivers may be
     /// typed with it, at their sites ([`gained_method_sites`]).
     pub(crate) gained_sites: BTreeMap<String, BTreeSet<ReferenceSite>>,
 }
 
 impl CppDependents {
-    /// Whether `reference_name`, in `file`, may read a declared type of the
-    /// lane's ([`reads_through`]).
-    pub(crate) fn reads_through(&self, file: &str, reference_name: &str) -> bool {
-        self.reads
+    /// The nodes of `file`'s texts, its own (`own`) then its headers'
+    /// ([`FileReads::headers`]).
+    pub(crate) fn text_nodes(
+        &self,
+        store: &Store,
+        file: &str,
+        own: FileNodes,
+    ) -> Result<Vec<FileNodes>> {
+        let mut nodes = vec![own];
+        for header in self
+            .reads
             .get(file)
-            .is_some_and(|receivers| reads_through(reference_name, receivers, &self.declared))
+            .into_iter()
+            .flat_map(|reads| &reads.headers)
+        {
+            nodes.push(file_nodes(store, header, false)?);
+        }
+        Ok(nodes)
     }
+
+    /// Whether `reference_name` (of `kind`) in `file`, made from `from`,
+    /// may resolve otherwise now that the declared-type lane's types came
+    /// or went ([`site_may_change`]).
+    pub(crate) fn may_change(
+        &self,
+        file: &str,
+        nodes: &[FileNodes],
+        reference_name: &str,
+        kind: EdgeKind,
+        from: Option<&FromNode>,
+        line: i64,
+    ) -> bool {
+        self.reads.get(file).is_some_and(|reads| {
+            site_may_change(
+                &self.declared,
+                &self.lookups,
+                reads,
+                nodes,
+                file,
+                reference_name,
+                kind,
+                from,
+                line,
+            )
+        })
+    }
+}
+
+/// The nodes of `file` a site lane reads a reference's calling node from.
+pub(crate) fn from_nodes(store: &Store, file: &str) -> Result<FileNodes> {
+    file_nodes(store, file, true)
+}
+
+/// [`from_nodes`], with the nodes by id only when `by_id` (a header's text
+/// is read for its lines alone).
+fn file_nodes(store: &Store, file: &str, by_id: bool) -> Result<FileNodes> {
+    let mut nodes = FileNodes::default();
+    for node in store.node_names_and_spans_in_file(file)? {
+        let end = if node.end_line != 0 {
+            node.end_line
+        } else {
+            node.start_line
+        };
+        let function = matches!(node.kind, NodeKind::Method | NodeKind::Function);
+        if function {
+            nodes
+                .functions
+                .push((node.start_line, end, node.name.clone()));
+        }
+        if matches!(
+            node.kind,
+            NodeKind::Class | NodeKind::Struct | NodeKind::Union
+        ) {
+            nodes
+                .classes
+                .push((node.start_line, end, node.qualified_name.clone()));
+        }
+        if !by_id {
+            continue;
+        }
+        nodes.by_id.insert(
+            node.id,
+            FromNode {
+                is_file: node.kind == NodeKind::File,
+                qualified: node.qualified_name,
+                function_start: function.then_some(node.start_line),
+            },
+        );
+    }
+    Ok(nodes)
 }
 
 /// The names of [`CppChanges::touched_names`].
@@ -616,33 +1029,162 @@ struct Touched {
     /// Their files are re-resolved whole.
     names: HashSet<String>,
     /// The declared-type lane's.
-    declared: HashSet<String>,
-    /// For each method name a class gained, the names of the classes whose
-    /// receivers may now reach it (the class, the classes deriving from it,
-    /// the aliases naming them).
-    gained: BTreeMap<String, HashSet<String>>,
+    declared: Seeds,
+    /// For each method name a class gained, the classes whose receivers may
+    /// now reach it (the class, the classes deriving from it, the aliases
+    /// naming them).
+    gained: BTreeMap<String, Seeds>,
+    /// What the class lookups read besides.
+    lookups: Lookups,
 }
 
-/// Add to `names` the classes deriving from one of them (`derivations` are
-/// `(class, base)` names) and the aliases whose declarations mention one,
-/// until none is added.
-fn close_over_derivations(
-    names: &mut HashSet<String>,
-    derivations: &[(String, String)],
-    aliases: &[(String, String)],
-) {
-    loop {
-        let before = names.len();
-        for (class, base) in derivations {
-            if names.contains(base) {
-                names.insert(class.clone());
+/// A class a site lane follows: one that came or went, or that gained a
+/// method.
+#[derive(Debug, Clone)]
+struct Target {
+    qualified: String,
+    /// The files declaring it.
+    files: Vec<String>,
+    /// Whether the sites the lookup may find it from can be told apart
+    /// ([`Lookups::may_find`]); not for a type nested in another (a scope's
+    /// bases are looked in), one with an odd name, one another file also
+    /// declares under its qualified name (when it came or went), or one in
+    /// a file that may use a namespace macro.
+    narrowable: bool,
+    /// Its file may put a namespace macro's prefix in front of it, which the
+    /// lookup of a qualified name reads.
+    macro_prefixed: bool,
+    /// It came, rather than went.
+    came: bool,
+}
+
+/// The names a site lane follows.
+#[derive(Debug, Default)]
+pub(crate) struct Seeds {
+    /// The classes by their names.
+    targets: HashMap<String, Vec<Target>>,
+    /// The names whose every mention counts: a class deriving from a target,
+    /// an alias whose declaration may name one.
+    open: HashSet<String>,
+}
+
+impl Seeds {
+    fn is_empty(&self) -> bool {
+        self.targets.is_empty() && self.open.is_empty()
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        self.targets.contains_key(name) || self.open.contains(name)
+    }
+
+    fn names(&self) -> HashSet<String> {
+        self.targets.keys().chain(&self.open).cloned().collect()
+    }
+
+    /// Add the classes deriving from a seed and the aliases whose
+    /// declarations may name one, until none is added. A class deriving
+    /// from an open seed joins; one deriving from a target when `base_joins`
+    /// says its base clause's answer may move with it. An alias's type is
+    /// the class C++ lookup finds from the alias's own scope (`class_named`,
+    /// no file's `using` read, no namesake taken), so an alias names a
+    /// narrowable target only when its declaration writes the target's
+    /// qualified name past one of the scopes around the alias.
+    fn close(
+        &mut self,
+        bases: &[&Derivation],
+        aliases: &[(String, String, String)],
+        base_joins: &mut dyn FnMut(&Target, &Derivation) -> bool,
+    ) {
+        loop {
+            let before = self.open.len();
+            for base in bases {
+                if self.contains(&base.class_name) {
+                    continue;
+                }
+                let joins = self.open.contains(&base.base_name)
+                    || self.targets.get(&base.base_name).is_some_and(|targets| {
+                        targets.iter().any(|target| base_joins(target, base))
+                    });
+                if joins {
+                    self.open.insert(base.class_name.clone());
+                }
+            }
+            for (qualified, name, declaration) in aliases {
+                if self.contains(name) {
+                    continue;
+                }
+                let names_one = identifiers(declaration).any(|word| {
+                    self.open.contains(word)
+                        || self.targets.get(word).is_some_and(|targets| {
+                            targets.iter().any(|target| {
+                                !target.narrowable
+                                    || alias_may_name(&target.qualified, qualified, declaration)
+                            })
+                        })
+                });
+                if names_one {
+                    self.open.insert(name.clone());
+                }
+            }
+            if self.open.len() == before {
+                break;
             }
         }
-        close_over_aliases(names, aliases);
-        if names.len() == before {
-            break;
-        }
     }
+}
+
+/// Whether an alias `alias` (qualified) declared as `declaration` may name
+/// the class `target` (qualified): for a scope around the alias, the
+/// declaration writes the target's name past it (`Slice` in
+/// `ns::blob_db` for `ns::blob_db::Slice`, `blob_db::Slice` in `ns`).
+fn alias_may_name(target: &str, alias: &str, declaration: &str) -> bool {
+    let squashed: String = declaration
+        .split("::")
+        .map(str::trim)
+        .collect::<Vec<_>>()
+        .join("::");
+    scopes_within(parent_scope(alias)).iter().any(|scope| {
+        let rest = if scope.is_empty() {
+            Some(target)
+        } else {
+            target
+                .strip_prefix(scope.as_str())
+                .and_then(|rest| rest.strip_prefix("::"))
+        };
+        rest.is_some_and(|rest| writes_path(&squashed, rest))
+    })
+}
+
+/// Whether `text` writes `path` (`a::b`) with no name character on either
+/// side.
+fn writes_path(text: &str, path: &str) -> bool {
+    let bytes = text.as_bytes();
+    let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
+    text.match_indices(path).any(|(at, _)| {
+        (at == 0 || !is_name(bytes[at - 1]))
+            && bytes
+                .get(at + path.len())
+                .is_none_or(|&byte| !is_name(byte))
+    })
+}
+
+/// The scopes visible from inside the scope `qualified`, innermost first,
+/// ending with the global one (`cpp_type_aliases::scopes_within`).
+fn scopes_within(qualified: &str) -> Vec<String> {
+    let parts: Vec<&str> = if qualified.is_empty() {
+        Vec::new()
+    } else {
+        qualified.split("::").collect()
+    };
+    (0..=parts.len())
+        .rev()
+        .map(|end| parts[..end].join("::"))
+        .collect()
+}
+
+/// `ns::Foo` of `ns::Foo::Bar`, `` of `Bar`.
+fn parent_scope(qualified: &str) -> &str {
+    qualified.rsplit_once("::").map_or("", |(scope, _)| scope)
 }
 
 /// `(owner's qualified name, method name)` of each C/C++ method `path`
@@ -659,11 +1201,610 @@ fn methods_of_file(store: &Store, path: &str) -> Result<BTreeSet<(String, String
         .collect())
 }
 
+/// What a site's class lookup reads besides the targets.
+#[derive(Debug, Default)]
+pub(crate) struct Lookups {
+    /// The class, struct, union and enum declarations of the files the sync
+    /// left alone, by qualified name.
+    unchanged: HashMap<String, Vec<Declaration>>,
+    /// Every C/C++ type alias's name, before the change and now.
+    alias_names: HashSet<String>,
+    /// Every namespace alias's name the project's rows and the changed
+    /// files record.
+    namespace_aliases: HashSet<String>,
+}
+
+/// A file the resolver reads as a translation unit of its own, whose
+/// declarations only it sees (`cpp_supertypes::is_source_file`).
+fn is_source_file(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(_, extension)| {
+        ["c", "cc", "cpp", "cxx", "c++", "cu", "metal"]
+            .iter()
+            .any(|known| extension.eq_ignore_ascii_case(known))
+    })
+}
+
+/// Whether qualified name `long` is `short` or ends in `::short`.
+fn ends_in(long: &str, short: &str) -> bool {
+    long == short
+        || long
+            .strip_suffix(short)
+            .is_some_and(|prefix| prefix.ends_with("::"))
+}
+
+/// What a file writes that a class lookup at a site in it reads besides
+/// the scopes (`cpp_supertypes::usings_in`): its using-directives, the
+/// paths of its using-declarations, and the names those and its namespace
+/// aliases bring in. Read from the text as it is, comments and literals
+/// included, so it holds at least what the resolver reads.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Usings {
+    directives: Vec<String>,
+    declarations: Vec<String>,
+    names: HashSet<String>,
+    /// The using-directives (`true`) and using-declarations the file's code
+    /// writes whole on one line, with the line (1-based): the ones the
+    /// resolver surely reads before a later line, for telling that its
+    /// lookup finds another class first.
+    sure: Vec<(i64, bool, String)>,
+}
+
+/// [`Usings`] of a C/C++ text: `using namespace a::b;`, `using a::B;`,
+/// `namespace c = a::b;`, wherever they are written. Linear in the text.
+fn usings_of(text: &str) -> Usings {
+    let mut usings = usings_in(text);
+    // Only a line holding `using` writes a sure one.
+    if !text.contains("using") {
+        return usings;
+    }
+    for (index, line) in code_lines(text).iter().enumerate() {
+        if !line.contains("using") {
+            continue;
+        }
+        let on_line = usings_in(&format!("{line}\n"));
+        let line_number = i64::try_from(index).unwrap_or(i64::MAX).saturating_add(1);
+        for directive in on_line.directives {
+            usings.sure.push((line_number, true, directive));
+        }
+        for declaration in on_line.declarations {
+            usings.sure.push((line_number, false, declaration));
+        }
+    }
+    usings
+}
+
+/// The usings of [`usings_of`] in `text`, without the sure ones.
+fn usings_in(text: &str) -> Usings {
+    #[derive(PartialEq)]
+    enum Token<'t> {
+        Name(&'t str),
+        Scope,
+        End,
+        Equals,
+        Other,
+    }
+    let mut usings = Usings::default();
+    if !text.contains("using") && !text.contains("namespace") {
+        return usings;
+    }
+    let bytes = text.as_bytes();
+    let mut tokens = Vec::new();
+    let mut at = 0usize;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        if byte == b'_' || byte.is_ascii_alphabetic() {
+            let start = at;
+            while at < bytes.len() && (bytes[at] == b'_' || bytes[at].is_ascii_alphanumeric()) {
+                at += 1;
+            }
+            tokens.push(Token::Name(&text[start..at]));
+            continue;
+        }
+        if byte.is_ascii_whitespace() {
+            at += 1;
+            continue;
+        }
+        if byte == b':' && bytes.get(at + 1) == Some(&b':') {
+            tokens.push(Token::Scope);
+            at += 2;
+            continue;
+        }
+        tokens.push(match byte {
+            b';' => Token::End,
+            b'=' => Token::Equals,
+            _ => Token::Other,
+        });
+        at += 1;
+    }
+    // A path from `tokens[from]` (`::a::b`) up to a `;`: its text, its last
+    // name and where it ends.
+    let path_at = |from: usize| -> Option<(String, &str, usize)> {
+        let mut path = String::new();
+        let mut last = None;
+        let mut index = from;
+        loop {
+            match tokens.get(index)? {
+                Token::Scope => path.push_str("::"),
+                Token::Name(name) => {
+                    path.push_str(name);
+                    last = Some(*name);
+                }
+                Token::End => return last.map(|last| (path, last, index)),
+                _ => return None,
+            }
+            index += 1;
+        }
+    };
+    for (index, token) in tokens.iter().enumerate() {
+        match token {
+            Token::Name("using") => {
+                if tokens.get(index + 1) == Some(&Token::Name("namespace")) {
+                    if let Some((path, _, _)) = path_at(index + 2) {
+                        usings.directives.push(path);
+                    }
+                } else if let Some((path, last, _)) = path_at(index + 1)
+                    && path.contains("::")
+                {
+                    usings.names.insert(last.to_string());
+                    usings.declarations.push(path);
+                }
+            }
+            Token::Name("namespace") => {
+                if let (Some(Token::Name(alias)), Some(Token::Equals)) =
+                    (tokens.get(index + 1), tokens.get(index + 2))
+                {
+                    usings.names.insert((*alias).to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    usings
+}
+
+impl Lookups {
+    /// Whether C++ name lookup of `written` (template arguments dropped,
+    /// its last name `target`'s) from `scope` in `file` may find `target`,
+    /// or find it no more, as `cpp_class_written` looks a name up (see the
+    /// impl notes of the module documentation): `exclude` is the class a
+    /// base clause's lookup cannot find.
+    #[allow(clippy::too_many_arguments)]
+    fn may_find(
+        &self,
+        target: &Target,
+        written: &str,
+        scope: &str,
+        file: &str,
+        line: i64,
+        usings: &Usings,
+        exclude: Option<&str>,
+    ) -> bool {
+        if !target.narrowable {
+            return true;
+        }
+        let visible = |path: &str| path == file || !is_source_file(path);
+        // A class in another translation unit is none the file sees.
+        if !target.files.iter().any(|path| visible(path)) {
+            return false;
+        }
+        let global = written.trim_start().starts_with("::");
+        let segments: Vec<&str> = written
+            .split("::")
+            .map(str::trim)
+            .filter(|segment| !segment.is_empty())
+            .collect();
+        let Some(&name) = segments.last() else {
+            return true;
+        };
+        let qualified = target.qualified.as_str();
+        let enclosing = parent_scope(qualified);
+        if segments.len() > 1 || global {
+            // From a scope around the site, globally, by a namesake's
+            // qualified tail, or past a macro's prefix; through a using or
+            // a namespace alias of its first segment, anything.
+            let path = segments.join("::");
+            return target.macro_prefixed
+                || ends_in(qualified, &path)
+                || ends_in(&path, qualified)
+                || (!global
+                    && (usings.names.contains(segments[0])
+                        || self.namespace_aliases.contains(segments[0])));
+        }
+        // In a scope around the site.
+        if !enclosing.is_empty()
+            && (scope == enclosing || scope.starts_with(&format!("{enclosing}::")))
+        {
+            return true;
+        }
+        // Through what the file writes.
+        if usings.directives.iter().any(|directive| {
+            !enclosing.is_empty() && ends_in(enclosing, directive.trim_start_matches("::"))
+        }) || usings.declarations.iter().any(|declaration| {
+            declaration.rsplit("::").next() == Some(name)
+                && ends_in(qualified, declaration.trim_start_matches("::"))
+        }) {
+            return true;
+        }
+        // Another declaration of the name a scope around the site holds (or
+        // of `spelled` there), which the lookup finds first.
+        let held_spelled = |at: &str, spelled: &str| {
+            let candidate = if at.is_empty() {
+                spelled.to_string()
+            } else {
+                format!("{at}::{spelled}")
+            };
+            candidate != qualified
+                && exclude != Some(candidate.as_str())
+                && self
+                    .unchanged
+                    .get(&candidate)
+                    .is_some_and(|declarations| declarations.iter().any(|d| visible(&d.file)))
+        };
+        let held_at = |at: &str| held_spelled(at, name);
+        let scopes = scopes_within(scope);
+        // Or one a using the file surely writes before the site spells.
+        let held_through_usings = || {
+            usings
+                .sure
+                .iter()
+                .filter(|(at_line, _, _)| *at_line < line)
+                .any(|(_, directive, path)| {
+                    let global = path.starts_with("::");
+                    let path = path.trim_start_matches("::");
+                    let spelled = if *directive {
+                        format!("{path}::{name}")
+                    } else if path.rsplit("::").next() == Some(name) {
+                        path.to_string()
+                    } else {
+                        return false;
+                    };
+                    let from: &[String] = if global { &[] } else { &scopes };
+                    held_spelled("", &spelled)
+                        || from
+                            .iter()
+                            .any(|at| !at.is_empty() && held_spelled(at, &spelled))
+                })
+        };
+        if enclosing.is_empty() {
+            // A global class: unless one short of the global scope, or one
+            // a using spells, comes first.
+            return !(scopes.iter().any(|at| !at.is_empty() && held_at(at))
+                || held_through_usings());
+        }
+        // Otherwise only the only-namesake fallback may: when no scope
+        // around the site holds one, nor a using spells one.
+        !(scopes.iter().any(|at| held_at(at)) || held_through_usings())
+    }
+
+    /// Whether a construction spelled `spelled` from `caller` (the scope of
+    /// the calling node's parent) may pick `target` or stop picking it, as
+    /// `resolve_cpp_constructor` picks the owner (`unique_cpp_type_owner`):
+    /// the only C++ class of a matching spelling, else the deepest of those
+    /// whose scope is around the caller.
+    fn may_construct(&self, target: &Target, spelled: &str, caller: &str) -> bool {
+        if !target.narrowable {
+            return true;
+        }
+        let spelled = spelled.trim_start_matches("::");
+        let matches = |qualified: &str| {
+            if spelled.contains("::") {
+                ends_in(qualified, spelled)
+            } else {
+                qualified.rsplit("::").next() == Some(spelled)
+            }
+        };
+        if !matches(&target.qualified) {
+            return false;
+        }
+        let in_scope = |qualified: &str| {
+            let owner = parent_scope(qualified);
+            owner.is_empty() || caller == owner || caller.starts_with(&format!("{owner}::"))
+        };
+        if in_scope(&target.qualified) {
+            return true;
+        }
+        let name = spelled.rsplit("::").next().unwrap_or(spelled);
+        // Unless an unchanged one around the caller is picked either way.
+        !scopes_within(caller).iter().any(|at| {
+            let candidate = if at.is_empty() {
+                name.to_string()
+            } else {
+                format!("{at}::{name}")
+            };
+            candidate != target.qualified
+                && matches(&candidate)
+                && in_scope(&candidate)
+                && self.unchanged.get(&candidate).is_some_and(|declarations| {
+                    declarations
+                        .iter()
+                        .any(|declaration| declaration.cpp && declaration.class_like)
+                })
+        })
+    }
+}
+
+/// What a site lane reads of one file: the names its references may read
+/// a seed through, each with how its declarations write the seed, and what
+/// the file writes for a class lookup besides its scopes.
+#[derive(Debug, Default)]
+pub(crate) struct FileReads {
+    receivers: HashMap<String, Vec<Given>>,
+    usings: Usings,
+    /// The headers whose texts follow the file's own, in order.
+    headers: Vec<String>,
+}
+
+/// How a receiver's declarations write a seed: each written path ending in
+/// one (`leveldb::Slice`, `Iterator`), or in a way no lookup is read for
+/// (`any`: an `auto` line, a range-`for` or `auto` flow, an alias the text
+/// declares, a seed whose every mention counts).
+#[derive(Debug, Default, Clone)]
+struct Readings {
+    any: bool,
+    written: BTreeSet<String>,
+}
+
+impl Readings {
+    fn add(&mut self, other: &Readings) {
+        self.any |= other.any;
+        self.written.extend(other.written.iter().cloned());
+    }
+}
+
+/// A line that gives a receiver [`Readings`]: line `line` (1-based) of
+/// text `text` (0 the file's own, then its headers', [`FileReads::headers`]).
+#[derive(Debug, Clone)]
+struct Given {
+    text: usize,
+    line: i64,
+    readings: Readings,
+}
+
+/// The node a reference is made from, as a site lane reads it.
+#[derive(Debug, Clone)]
+pub(crate) struct FromNode {
+    pub(crate) qualified: String,
+    pub(crate) is_file: bool,
+    /// A function's or method's first line.
+    pub(crate) function_start: Option<i64>,
+}
+
+/// The nodes of a file a site lane reads ([`from_nodes`]): by id, and the
+/// lines its functions and classes take, with their names.
+#[derive(Debug, Default)]
+pub(crate) struct FileNodes {
+    pub(crate) by_id: HashMap<String, FromNode>,
+    functions: Vec<(i64, i64, String)>,
+    classes: Vec<(i64, i64, String)>,
+}
+
+/// Whether receiver inference may take `given`, which gives `word` a type,
+/// for a call at line `at` of the file's own text made from `from`; `nodes`
+/// are its texts' ([`FileReads::headers`]). The inference reads the file
+/// back from the call and its headers whole, and types the receiver by a
+/// declaration it finds only when that is the calling function's, from its
+/// first line on, or in a class body of the caller's class
+/// (`is_cpp_callers_declaration`): one it finds elsewhere keeps the type as
+/// before. So another function's line (its locals, parameters and loops)
+/// gives nothing, unless it is that function's own name (a return type a
+/// member access reads). A line in no function (a data member's, which a
+/// class's members are read from wherever they are, or a global's) and a
+/// call from no function are taken as maybe read.
+fn may_read(
+    nodes: &[FileNodes],
+    from: Option<&FromNode>,
+    word: &str,
+    given: &Given,
+    at: i64,
+) -> bool {
+    let Some(from) = from else {
+        return true;
+    };
+    let Some(start) = from.function_start else {
+        return true;
+    };
+    let line = given.line;
+    if given.text == 0 && start <= line && line <= at {
+        return true;
+    }
+    let Some(text) = nodes.get(given.text) else {
+        return true;
+    };
+    let owner = parent_scope(&from.qualified);
+    let within = |&(start, end, _): &(i64, i64, String)| start <= line && line <= end;
+    let callers_class = text
+        .classes
+        .iter()
+        .any(|class| within(class) && class.2 == owner);
+    (callers_class && (given.text != 0 || line <= at))
+        || !text
+            .functions
+            .iter()
+            .any(|function| within(function) && function.2 != word)
+}
+
+/// The constructed type a constructor reference spells
+/// (`codegraph:cpp-constructor:ns::Slice#2` → `ns::Slice`).
+fn constructor_spelling(reference_name: &str) -> Option<&str> {
+    codegraph_extract::lang::parse_cpp_constructor_reference_name(reference_name)
+        .map(|(spelled, _)| spelled)
+}
+
+/// `written` without its template argument lists.
+fn without_template_arguments(written: &str) -> String {
+    let mut bare = String::with_capacity(written.len());
+    let mut depth = 0usize;
+    for c in written.chars() {
+        match c {
+            '<' => depth += 1,
+            '>' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => bare.push(c),
+            _ => {}
+        }
+    }
+    bare
+}
+
+/// Whether the reference `reference_name` (of `kind`) in `file`, made from
+/// `from`, may resolve otherwise once `seeds` came, went or gained a
+/// method, as the site lanes read it:
+///  - a base (`extends`) naming a seed, by its base clause's lookup;
+///  - a construction of a seed, by the constructor's owner choice;
+///  - a qualified reference with a seed as a qualifier or as its name (one
+///    written as the seed's name alone the sync retries by that name);
+///  - a member call through a receiver whose declaration writes a seed
+///    ([`receivers_reading`]) on a line receiver inference may read for the
+///    call ([`may_read`]), by the lookup of what it writes from the calling
+///    node.
+///
+/// When the calling node is unknown, every such reference may.
+#[allow(clippy::too_many_arguments)]
+fn site_may_change(
+    seeds: &Seeds,
+    lookups: &Lookups,
+    reads: &FileReads,
+    nodes: &[FileNodes],
+    file: &str,
+    reference_name: &str,
+    kind: EdgeKind,
+    from: Option<&FromNode>,
+    line: i64,
+) -> bool {
+    // An import reads no declared type.
+    if kind == EdgeKind::Imports {
+        return false;
+    }
+    let written_may_change = |written: &str, scope: &str, exclude: Option<&str>| {
+        let name = written
+            .rsplit("::")
+            .map(str::trim)
+            .find(|segment| !segment.is_empty())
+            .unwrap_or_default();
+        seeds.open.contains(name)
+            || seeds.targets.get(name).is_some_and(|targets| {
+                targets.iter().any(|target| {
+                    lookups.may_find(target, written, scope, file, line, &reads.usings, exclude)
+                })
+            })
+    };
+    if let Some(spelled) = constructor_spelling(reference_name) {
+        let segments: Vec<&str> = identifiers(spelled).collect();
+        let Some((name, qualifiers)) = segments.split_last() else {
+            return false;
+        };
+        if !seeds.contains(name) && !qualifiers.iter().any(|word| seeds.contains(word)) {
+            return false;
+        }
+        let Some(from) = from else {
+            return true;
+        };
+        return seeds.open.contains(*name)
+            || qualifiers.iter().any(|word| seeds.contains(word))
+            || lookups.alias_names.contains(segments[0])
+            || seeds.targets.get(*name).is_some_and(|targets| {
+                targets.iter().any(|target| {
+                    lookups.may_construct(target, spelled, parent_scope(&from.qualified))
+                })
+            });
+    }
+    let words: Vec<&str> = identifiers(reference_name).collect();
+    let Some((last, heads)) = words.split_last() else {
+        return false;
+    };
+    if matches!(kind, EdgeKind::Extends | EdgeKind::Implements) {
+        if !seeds.contains(last) && !heads.iter().any(|word| seeds.contains(word)) {
+            return false;
+        }
+        let Some(from) = from else {
+            return true;
+        };
+        return written_may_change(
+            &without_template_arguments(reference_name),
+            parent_scope(&from.qualified),
+            Some(&from.qualified),
+        );
+    }
+    // A seed as a qualifier, or the name of a qualified reference, which
+    // the resolver matches by its qualified tail: by the path through the
+    // seed. A member access through a seed's name may be anything; a seed's
+    // name written alone is one the sync retries by its whole name.
+    let seed_qualifies = words
+        .iter()
+        .position(|word| seeds.contains(word))
+        .is_some_and(|at| at + 1 < words.len());
+    if seed_qualifies || (!heads.is_empty() && seeds.contains(last)) {
+        if reference_name.contains('.') || reference_name.contains("->") {
+            return true;
+        }
+        let segments: Vec<&str> = without_template_arguments(reference_name)
+            .split("::")
+            .map(str::trim)
+            .filter(|segment| !segment.is_empty())
+            .map(|segment| {
+                words
+                    .iter()
+                    .copied()
+                    .find(|word| *word == segment)
+                    .unwrap_or("")
+            })
+            .collect();
+        let Some(through) = segments.iter().position(|segment| seeds.contains(segment)) else {
+            return true;
+        };
+        let path = segments[..=through].join("::");
+        let seed = segments[through];
+        return seeds.open.contains(seed)
+            || reads.usings.names.contains(segments[0])
+            || lookups.namespace_aliases.contains(segments[0])
+            || seeds.targets.get(seed).is_some_and(|targets| {
+                targets.iter().any(|target| {
+                    !target.narrowable
+                        || target.macro_prefixed
+                        || ends_in(&target.qualified, &path)
+                        || ends_in(&path, &target.qualified)
+                })
+            });
+    }
+    // A receiver is a name a member access follows (`it.Next`, `a.b->c`),
+    // not a qualifier (`leveldb::Options`).
+    let mut readings = Readings::default();
+    let mut reached = false;
+    for head in heads {
+        let at = head.as_ptr() as usize - reference_name.as_ptr() as usize;
+        let after = &reference_name[at + head.len()..];
+        if !(after.starts_with('.') || after.starts_with("->")) {
+            continue;
+        }
+        for given in reads.receivers.get(*head).into_iter().flatten() {
+            if may_read(nodes, from, head, given, line) {
+                readings.add(&given.readings);
+                reached = true;
+            }
+        }
+    }
+    if !reached {
+        return false;
+    }
+    let Some(from) = from else {
+        return true;
+    };
+    let scope = if from.is_file {
+        ""
+    } else {
+        from.qualified.as_str()
+    };
+    readings.any
+        || readings
+            .written
+            .iter()
+            .any(|written| written_may_change(written, scope, None))
+}
+
 /// Add to `names` every alias whose declaration mentions one of them.
-fn close_over_aliases(names: &mut HashSet<String>, aliases: &[(String, String)]) {
+fn close_over_aliases(names: &mut HashSet<String>, aliases: &[(String, String, String)]) {
     loop {
         let before = names.len();
-        for (name, declaration) in aliases {
+        for (_, name, declaration) in aliases {
             if !names.contains(name) && mentions(declaration, names) {
                 names.insert(name.clone());
             }
@@ -683,9 +1824,9 @@ fn declared_type_reads(
     mentioning: &BTreeMap<String, String>,
     sources: &HashMap<&str, Vec<String>>,
     whole: &BTreeSet<String>,
-    declared: &HashSet<String>,
+    declared: &Seeds,
     read: impl Fn(&str) -> Option<String>,
-) -> BTreeMap<String, BTreeSet<String>> {
+) -> BTreeMap<String, FileReads> {
     let mut out = BTreeMap::new();
     if declared.is_empty() || mentioning.is_empty() {
         return out;
@@ -716,14 +1857,23 @@ fn declared_type_reads(
             continue;
         };
         let mut texts = vec![own.as_str()];
+        let mut headers = Vec::new();
         for header in headers_of.get(file).into_iter().flatten() {
             if let Some(text) = mentioning.get(*header) {
                 texts.push(text.as_str());
+                headers.push((*header).to_string());
             }
         }
         let receivers = receivers_reading(&texts, declared);
         if !receivers.is_empty() {
-            out.insert(file.to_string(), receivers);
+            out.insert(
+                file.to_string(),
+                FileReads {
+                    receivers,
+                    usings: usings_of(&own),
+                    headers,
+                },
+            );
         }
     }
     out
@@ -895,17 +2045,20 @@ fn open_template_arguments(line: &str, mut open: usize) -> usize {
     open
 }
 
-/// For each method a class gained (`gained`: the method's name, the names
-/// of the classes whose receivers may now reach it), the C/C++ calls of its
-/// name waiting unresolved whose receiver may be typed with one of them
+/// For each method a class gained (`gained`: the method's name, the
+/// classes whose receivers may now reach it), the C/C++ calls of its name
+/// waiting unresolved whose receiver may be typed with one of them
 /// ([`receivers_reading`] over the calling file and its same-stem headers,
-/// [`reads_through`]), at their sites. A typed call on a class that surely
-/// lacks a method waits unresolved (upstream #2530); the sync's retry by a
-/// name's tail wakes at most a ceiling of such calls, so this lane takes
-/// every one, and re-resolves only those. `read` reads a file's text.
+/// [`site_may_change`]: the lookup of the receiver's declared type from the
+/// calling node may find one), at their sites. A typed call on a class that
+/// surely lacks a method waits unresolved (upstream #2530); the sync's
+/// retry by a name's tail wakes at most a ceiling of such calls, so this
+/// lane takes every one, and re-resolves only those. `read` reads a file's
+/// text.
 fn gained_method_sites(
     store: &Store,
-    gained: &BTreeMap<String, HashSet<String>>,
+    gained: &BTreeMap<String, Seeds>,
+    lookups: &Lookups,
     read: impl Fn(&str) -> Option<String>,
 ) -> Result<BTreeMap<String, BTreeSet<ReferenceSite>>> {
     let mut out: BTreeMap<String, BTreeSet<ReferenceSite>> = BTreeMap::new();
@@ -931,26 +2084,48 @@ fn gained_method_sites(
                 .push((tail, reference));
         }
     }
+    let seed_names: HashSet<String> = gained.values().flat_map(Seeds::names).collect();
     for (file, references) in by_file {
         let Some(own) = read(&file) else {
             continue;
         };
         // A source reads its same-stem headers' declarations.
-        let headers: Vec<String> = same_stem_headers(&file)
-            .iter()
-            .filter_map(|header| read(header))
-            .collect();
+        let (header_paths, headers): (Vec<String>, Vec<String>) = same_stem_headers(&file)
+            .into_iter()
+            .filter_map(|header| read(&header).map(|text| (header, text)))
+            .unzip();
         let mut texts = vec![own.as_str()];
         texts.extend(headers.iter().map(String::as_str));
-        let mut receivers: HashMap<&str, BTreeSet<String>> = HashMap::new();
+        // A file whose texts write no seed declares no receiver with one.
+        if !texts.iter().any(|text| mentions(text, &seed_names)) {
+            continue;
+        }
+        let usings = usings_of(&own);
+        let mut nodes = vec![from_nodes(store, &file)?];
+        for header in &header_paths {
+            nodes.push(file_nodes(store, header, false)?);
+        }
+        let mut reads: HashMap<&str, FileReads> = HashMap::new();
         for (tail, reference) in references {
             let Some((method, classes)) = gained.get_key_value(&tail) else {
                 continue;
             };
-            let reached = receivers
-                .entry(method.as_str())
-                .or_insert_with(|| receivers_reading(&texts, classes));
-            if reads_through(&reference.reference_name, reached, classes) {
+            let read = reads.entry(method.as_str()).or_insert_with(|| FileReads {
+                receivers: receivers_reading(&texts, classes),
+                usings: usings.clone(),
+                headers: header_paths.clone(),
+            });
+            if site_may_change(
+                classes,
+                lookups,
+                read,
+                &nodes,
+                &file,
+                &reference.reference_name,
+                reference.reference_kind,
+                nodes[0].by_id.get(&reference.from_node_id),
+                reference.line,
+            ) {
                 out.entry(file.clone()).or_default().insert(ReferenceSite {
                     from_node_id: reference.from_node_id,
                     line: reference.line,
@@ -962,26 +2137,100 @@ fn gained_method_sites(
     Ok(out)
 }
 
+/// The path a type is written with around the name at `line[start..end]`,
+/// its qualifiers included, through the name (`leveldb::Slice` of
+/// `const leveldb::Slice&`, `Outer::Inner` of `Outer::Inner::Deep` for
+/// `Inner`, `::Slice` for a global one); `None` when a qualifier is a
+/// template's (`Box<T>::Slice`), whose lookup no file writes alone.
+fn written_path(line: &str, start: usize, end: usize) -> Option<String> {
+    let bytes = line.as_bytes();
+    let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
+    let mut begin = start;
+    loop {
+        let mut at = begin;
+        while at > 0 && bytes[at - 1].is_ascii_whitespace() {
+            at -= 1;
+        }
+        if at < 2 || &bytes[at - 2..at] != b"::" {
+            break;
+        }
+        let mut before = at - 2;
+        while before > 0 && bytes[before - 1].is_ascii_whitespace() {
+            before -= 1;
+        }
+        if before > 0 && is_name(bytes[before - 1]) {
+            while before > 0 && is_name(bytes[before - 1]) {
+                before -= 1;
+            }
+            begin = before;
+            continue;
+        }
+        if before > 0 && bytes[before - 1] == b'>' {
+            return None;
+        }
+        begin = at - 2;
+        break;
+    }
+    Some(line[begin..end].split_whitespace().collect())
+}
+
+/// A line [`receivers_reading`] hands a type on from.
+struct Flow<'t> {
+    /// The identifiers it gives a type to.
+    given: Vec<&'t str>,
+    /// The identifiers it reads one from.
+    reads: Vec<&'t str>,
+    /// A range-`for`'s header rather than an `auto` line.
+    ranged: bool,
+    /// Its text and line index.
+    text: usize,
+    index: usize,
+}
+
 /// The names in `texts` a reference may read a type named in `seeds`
-/// through, an over-approximation read from the texts' code
-/// ([`code_lines`]): every identifier from the first one of them on a line
-/// that writes one (every identifier of an `auto` line), of the line after
-/// it when it ends no statement (a type written alone above its name,
-/// upstream #2555) and, when a template argument list is open after it (one
-/// it opens or one opened on a line above, since the last `;`, `{` or `}`),
-/// of the [`DECLARATION_LINES`] lines a declaration begun there may run on
-/// to; then every identifier of a range-`for` line whose range (read on to
-/// [`RANGE_LINES`] lines while its parentheses stay open) names one of
-/// those, and of an `auto` line that does, until none is added: the loop's
-/// variable has its range's element type (upstream #2492), the local its
-/// initializer's. Linear in the texts.
-fn receivers_reading(texts: &[&str], seeds: &HashSet<String>) -> BTreeSet<String> {
-    let mut receivers: BTreeSet<String> = BTreeSet::new();
+/// through, with how their declarations write it ([`Readings`]), an
+/// over-approximation read from the texts' code ([`code_lines`]): every
+/// identifier from the first seed on a line that writes one (every
+/// identifier of an `auto` line), of the line after it when it ends no
+/// statement (a type written alone above its name, upstream #2555) and,
+/// when a template argument list is open after it (one it opens or one
+/// opened on a line above, since the last `;`, `{` or `}`), of the
+/// [`DECLARATION_LINES`] lines a declaration begun there may run on to; an
+/// alias the text declares of a seed (`typedef`, `using =`) is a seed from
+/// there on; then every variable of a range-`for` over `auto` elements whose
+/// range (read on to [`RANGE_LINES`] lines while its parentheses stay open)
+/// names one of those, and every identifier of an `auto` line that does,
+/// until none is added: the loop's variable has its range's element type
+/// (upstream #2492), the local its initializer's; a loop that writes its
+/// variable's type is read as any declaration. Each reading keeps the line
+/// that gives it ([`Given`]), for [`may_read`]. Linear in the texts.
+fn receivers_reading(texts: &[&str], seeds: &Seeds) -> HashMap<String, Vec<Given>> {
+    let mut receivers: HashMap<String, Vec<Given>> = HashMap::new();
+    let give = |receivers: &mut HashMap<String, Vec<Given>>,
+                words: &[&str],
+                text: usize,
+                index: usize,
+                readings: &Readings| {
+        for word in words {
+            receivers
+                .entry((*word).to_string())
+                .or_default()
+                .push(Given {
+                    text,
+                    line: i64::try_from(index + 1).unwrap_or(i64::MAX),
+                    readings: readings.clone(),
+                });
+        }
+    };
     let code: Vec<Vec<String>> = texts.iter().map(|text| code_lines(text)).collect();
-    // (identifiers a line gives a type to, identifiers it reads one from)
-    let mut flows: Vec<(Vec<&str>, Vec<&str>)> = Vec::new();
-    for lines in &code {
+    let mut flows: Vec<Flow> = Vec::new();
+    // The names an `auto` line gives a type to: receiver inference types
+    // them from their initializers, by no class lookup, but a range-`for`
+    // over one reads its element type from there (upstream #2492).
+    let mut carriers: HashSet<String> = HashSet::new();
+    for (text, lines) in code.iter().enumerate() {
         let mut reach = 0usize;
+        let mut carried = Readings::default();
         let mut open = 0usize;
         // The aliases the text declares of a seed (`typedef Iterator It;`,
         // `using It = Iterator;`), which receiver inference follows from the
@@ -990,19 +2239,44 @@ fn receivers_reading(texts: &[&str], seeds: &HashSet<String>) -> BTreeSet<String
         let mut local: HashSet<&str> = HashSet::new();
         for (index, line) in lines.iter().enumerate() {
             open = open_template_arguments(line, open);
+            // A line past every reach that writes no seed, no alias of one,
+            // no `for` and no `auto` gives and carries nothing.
+            if index >= reach
+                && !identifiers(line).any(|word| {
+                    word == "for" || word == "auto" || local.contains(word) || seeds.contains(word)
+                })
+            {
+                continue;
+            }
             let all: Vec<&str> = identifiers(line).collect();
             let is_for = all.contains(&"for");
             let is_auto = all.contains(&"auto");
             let words: Vec<&str> = all
-                .into_iter()
+                .iter()
+                .copied()
                 .filter(|word| !NOT_RECEIVERS.contains(word))
                 .collect();
+            // How the line writes its seeds.
+            let mut written = Readings::default();
+            for word in &all {
+                if local.contains(word) || seeds.open.contains(*word) {
+                    written.any = true;
+                } else if seeds.targets.contains_key(*word) {
+                    let start = word.as_ptr() as usize - line.as_ptr() as usize;
+                    match written_path(line, start, start + word.len()) {
+                        Some(path) => {
+                            written.written.insert(path);
+                        }
+                        None => written.any = true,
+                    }
+                }
+            }
             // A line a declaration begun above runs on to names its
             // variables anywhere; on the line a type is written, they come
             // after it, unless an `auto` initializer names the type.
             let seeded = words
                 .iter()
-                .position(|word| seeds.contains(*word) || local.contains(word));
+                .position(|word| seeds.contains(word) || local.contains(word));
             if let Some(seed) = seeded {
                 if let Some(alias) = words.iter().position(|word| *word == "using")
                     && line.contains('=')
@@ -1014,17 +2288,23 @@ fn receivers_reading(texts: &[&str], seeds: &HashSet<String>) -> BTreeSet<String
                     local.extend(words[seed + 1..].iter().copied());
                 }
             }
-            let first = if index < reach {
-                Some(0)
-            } else if is_auto {
-                seeded.map(|_| 0)
-            } else {
-                seeded
-            };
-            if let Some(first) = first {
-                receivers.extend(words[first..].iter().map(|word| (*word).to_string()));
+            if is_auto && (index < reach || seeded.is_some()) {
+                carriers.extend(words.iter().map(|word| (*word).to_string()));
+            } else if index < reach {
+                let mut readings = carried.clone();
+                readings.add(&written);
+                give(&mut receivers, &words, text, index, &readings);
+            } else if let Some(seed) = seeded {
+                give(&mut receivers, &words[seed..], text, index, &written);
             }
             if seeded.is_some() {
+                if index >= reach {
+                    carried = Readings::default();
+                }
+                carried.add(&written);
+                if is_auto {
+                    carried.any = true;
+                }
                 // A type line ends no statement.
                 reach = reach.max(if line.contains(';') {
                     index + 1
@@ -1044,57 +2324,110 @@ fn receivers_reading(texts: &[&str], seeds: &HashSet<String>) -> BTreeSet<String
                 let parens_open = line.bytes().filter(|&byte| byte == b'(').count()
                     > line.bytes().filter(|&byte| byte == b')').count();
                 let lines_read = if parens_open { RANGE_LINES } else { 1 };
-                let range = lines[index..lines.len().min(index + lines_read)]
-                    .iter()
-                    .flat_map(|line| identifiers(line))
-                    .filter(|word| !NOT_RECEIVERS.contains(word))
-                    .collect();
-                flows.push((words, range));
-            } else if is_auto {
-                flows.push((words.clone(), words));
+                let header = &lines[index..lines.len().min(index + lines_read)];
+                // Only a range-`for` (a `:` that is no half of `::`, after
+                // `for`) over `auto` elements types its variables, the names
+                // before the colon, from its range; one that writes their
+                // type is read as any declaration is.
+                let single_colon = |line: &str| {
+                    let bytes = line.as_bytes();
+                    (0..bytes.len()).find(|&at| {
+                        bytes[at] == b':'
+                            && (at == 0 || bytes[at - 1] != b':')
+                            && bytes.get(at + 1) != Some(&b':')
+                    })
+                };
+                let from = line.find("for").unwrap_or(0);
+                let mut variables: Vec<&str> = Vec::new();
+                let mut ranged = false;
+                for (offset, header_line) in header.iter().enumerate() {
+                    let start = if offset == 0 { from } else { 0 };
+                    let part = header_line.get(start..).unwrap_or("");
+                    match single_colon(part) {
+                        Some(colon) => {
+                            variables.extend(identifiers(&part[..colon]));
+                            ranged = true;
+                            break;
+                        }
+                        None => variables.extend(identifiers(part)),
+                    }
+                }
+                if ranged && variables.contains(&"auto") {
+                    let range = header
+                        .iter()
+                        .flat_map(|line| identifiers(line))
+                        .filter(|word| !NOT_RECEIVERS.contains(word))
+                        .collect();
+                    let given = variables
+                        .into_iter()
+                        .filter(|word| !NOT_RECEIVERS.contains(word))
+                        .collect();
+                    flows.push(Flow {
+                        given,
+                        reads: range,
+                        ranged: true,
+                        text,
+                        index,
+                    });
+                }
+            }
+            if is_auto && !is_for {
+                flows.push(Flow {
+                    given: words.clone(),
+                    reads: words,
+                    ranged: false,
+                    text,
+                    index,
+                });
             }
         }
     }
     let mut by_word: HashMap<&str, Vec<usize>> = HashMap::new();
-    for (at, (_, reads)) in flows.iter().enumerate() {
-        for word in reads {
+    for (at, flow) in flows.iter().enumerate() {
+        for word in &flow.reads {
             by_word.entry(*word).or_default().push(at);
         }
     }
+    // A range-`for`'s variable has the element type of what it reads,
+    // looked up where that is written: read as any; an `auto` line hands a
+    // type on to the loops over what it declares.
     let mut fired = vec![false; flows.len()];
-    let mut queue: Vec<String> = receivers.iter().cloned().collect();
+    let mut queue: Vec<String> = receivers.keys().chain(&carriers).cloned().collect();
     while let Some(word) = queue.pop() {
         for &at in by_word.get(word.as_str()).into_iter().flatten() {
             if std::mem::replace(&mut fired[at], true) {
                 continue;
             }
-            for given in &flows[at].0 {
-                if receivers.insert((*given).to_string()) {
+            let Flow {
+                given,
+                ranged,
+                text,
+                index,
+                ..
+            } = &flows[at];
+            for given in given {
+                let new = !receivers.contains_key(*given) && !carriers.contains(*given);
+                if *ranged {
+                    give(
+                        &mut receivers,
+                        &[given],
+                        *text,
+                        *index,
+                        &Readings {
+                            any: true,
+                            written: BTreeSet::new(),
+                        },
+                    );
+                } else {
+                    carriers.insert((*given).to_string());
+                }
+                if new {
                     queue.push((*given).to_string());
                 }
             }
         }
     }
     receivers
-}
-
-/// Whether a reference written `reference_name` may read a type named in
-/// `declared` through `receivers` ([`receivers_reading`]): its last name is
-/// one of `declared` (a base's `extends`, a construction), or a name before
-/// it (a receiver, a qualifier) is one of either (`it.Next`, `Iterator::Make`).
-pub(crate) fn reads_through(
-    reference_name: &str,
-    receivers: &BTreeSet<String>,
-    declared: &HashSet<String>,
-) -> bool {
-    let words: Vec<&str> = identifiers(reference_name).collect();
-    let Some((last, heads)) = words.split_last() else {
-        return false;
-    };
-    declared.contains(*last)
-        || heads
-            .iter()
-            .any(|word| receivers.contains(*word) || declared.contains(*word))
 }
 
 /// The items of `a` and `b` (sorted multisets) that one has more of.
@@ -1208,21 +2541,22 @@ pub(crate) mod tests {
 
     #[test]
     fn a_declared_type_reaches_the_names_its_declarations_type() {
-        let seeds: HashSet<String> = ["Iterator".to_string()].into();
+        let seeds = open_seeds(&["Iterator"]);
         let text = "class Holder {\n  std::vector<Iterator*> items_;\n  Other* o;\n};\n\n\n\n\n\nvoid F(Iterator* it, Other* p) {\n  it->Next();\n  for (auto* x : items_)\n    x->Next();\n  for (auto* y : others_) y->Go();\n  auto z = items_.front();\n  Iterator*\n      alone = nullptr;\n  std::map<Iterator*,\n           int,\n           int> table;\n}\n";
         let receivers = receivers_reading(&[text], &seeds);
-        for name in ["items_", "it", "p", "x", "z", "alone", "table", "Iterator"] {
-            assert!(receivers.contains(name), "{name} in {receivers:?}");
+        for name in ["items_", "it", "p", "x", "alone", "table", "Iterator"] {
+            assert!(receivers.contains_key(name), "{name} in {receivers:?}");
         }
-        // Names left of the type on its line, as `F`, declare nothing with it.
-        for name in ["o", "y", "others_", "F", "Holder"] {
-            assert!(!receivers.contains(name), "{name} in {receivers:?}");
+        // Names left of the type on its line, as `F`, declare nothing with
+        // it; an `auto` local is typed by its initializer, no class lookup.
+        for name in ["o", "y", "others_", "F", "Holder", "z"] {
+            assert!(!receivers.contains_key(name), "{name} in {receivers:?}");
         }
         // A source reads its same-stem header's declarations.
         let header = "class Holder {\n  Iterator* member_;\n};\n";
         let source = "void Holder::Run() {\n  member_->Next();\n  for (auto* m : member_->All()) m->Next();\n}\n";
         let receivers = receivers_reading(&[source, header], &seeds);
-        assert!(receivers.contains("member_") && receivers.contains("m"));
+        assert!(receivers.contains_key("member_") && receivers.contains_key("m"));
         assert!(receivers_reading(&[source], &seeds).is_empty());
     }
 
@@ -1264,7 +2598,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_declaration_over_lines_reaches_its_name() {
-        let seeds: HashSet<String> = ["Iterator".to_string()].into();
+        let seeds = open_seeds(&["Iterator"]);
         for (text, name) in [
             // A list opened above the type, the name two lines below it.
             (
@@ -1288,7 +2622,7 @@ pub(crate) mod tests {
         ] {
             let receivers = receivers_reading(&[text], &seeds);
             assert!(
-                receivers.contains(name),
+                receivers.contains_key(name),
                 "{name} in {receivers:?} of {text:?}"
             );
         }
@@ -1298,7 +2632,7 @@ pub(crate) mod tests {
             "void W() {\n  using It = Iterator;\n  It* it = nullptr;\n  it->Next();\n}\n",
         ] {
             let receivers = receivers_reading(&[text], &seeds);
-            assert!(receivers.contains("it"), "{receivers:?} of {text:?}");
+            assert!(receivers.contains_key("it"), "{receivers:?} of {text:?}");
         }
         // A type written only in a comment declares nothing.
         let receivers = receivers_reading(
@@ -1308,18 +2642,371 @@ pub(crate) mod tests {
         assert!(receivers.is_empty(), "{receivers:?}");
     }
 
+    /// Seeds whose every mention counts.
+    fn open_seeds(names: &[&str]) -> Seeds {
+        Seeds {
+            targets: HashMap::new(),
+            open: names.iter().map(|name| (*name).to_string()).collect(),
+        }
+    }
+
+    fn target(qualified: &str, file: &str) -> Target {
+        Target {
+            qualified: qualified.to_string(),
+            files: vec![file.to_string()],
+            narrowable: true,
+            macro_prefixed: false,
+            came: true,
+        }
+    }
+
+    fn lookups(unchanged: &[(&str, &str)]) -> Lookups {
+        let mut out = Lookups::default();
+        for (qualified, file) in unchanged {
+            out.unchanged
+                .entry((*qualified).to_string())
+                .or_default()
+                .push(Declaration {
+                    file: (*file).to_string(),
+                    cpp: true,
+                    class_like: true,
+                });
+        }
+        out
+    }
+
     #[test]
     fn a_reference_reads_a_declared_type_through_a_receiver_or_a_name() {
-        let receivers: BTreeSet<String> = ["it".to_string(), "items_".to_string()].into();
-        let declared: HashSet<String> = ["Iterator".to_string()].into();
-        let reads = |name: &str| reads_through(name, &receivers, &declared);
-        assert!(reads("it.Next"));
-        assert!(reads("this.items_.front"));
-        assert!(reads("Iterator"));
-        assert!(reads("ns::Iterator::Make"));
-        assert!(!reads("o.Go"));
-        assert!(!reads("Next"));
-        assert!(!reads("it"));
+        let seeds = open_seeds(&["Iterator"]);
+        let reads = FileReads {
+            receivers: receivers_reading(
+                &["void F(Iterator* it) {\n  std::vector<Iterator*> items_;\n}\n"],
+                &seeds,
+            ),
+            usings: Usings::default(),
+            headers: Vec::new(),
+        };
+        let from = FromNode {
+            qualified: "ns::F".to_string(),
+            is_file: false,
+            function_start: None,
+        };
+        let changes = |name: &str| {
+            site_may_change(
+                &seeds,
+                &Lookups::default(),
+                &reads,
+                &[],
+                "a.cc",
+                name,
+                EdgeKind::Calls,
+                Some(&from),
+                1,
+            )
+        };
+        assert!(changes("it.Next"));
+        assert!(changes("this.items_.front"));
+        assert!(changes("ns::Iterator::Make"));
+        // The sync retries a reference written as a seed's name by it.
+        assert!(!changes("Iterator"));
+        // A qualified one by the path through the seed, against the targets.
+        let narrow = Seeds {
+            targets: [(
+                "Iterator".to_string(),
+                vec![target("ns::inner::Iterator", "ns/inner/iter.h")],
+            )]
+            .into(),
+            open: HashSet::new(),
+        };
+        let qualified = |name: &str| {
+            site_may_change(
+                &narrow,
+                &Lookups::default(),
+                &reads,
+                &[],
+                "a.cc",
+                name,
+                EdgeKind::Calls,
+                Some(&from),
+                1,
+            )
+        };
+        assert!(qualified("inner::Iterator::Make"));
+        assert!(!qualified("other::Iterator::Make"));
+        assert!(!qualified("leveldb::Iterator"));
+        assert!(qualified("Iterator.size"));
+        assert!(!changes("o.Go"));
+        assert!(!changes("Next"));
+        assert!(!changes("it"));
+        // A qualifier is no receiver.
+        assert!(!changes("it::Next"));
+    }
+
+    #[test]
+    fn a_receiver_reads_the_declarations_its_call_may_read() {
+        let seeds = open_seeds(&["Iterator"]);
+        let own = "void F() {\n  Iterator* it;\n}\nvoid G() {\n  it->Next();\n}\n\
+                   class C {\n  void H() { Iterator* it; }\n  void I() { it->Next(); }\n};\n";
+        let header = "struct D {\n  Iterator* member;\n  Iterator* Make();\n  \
+                      void K() { Iterator* local; }\n};\n";
+        let reads = FileReads {
+            receivers: receivers_reading(&[own, header], &seeds),
+            usings: Usings::default(),
+            headers: vec!["a.h".to_string()],
+        };
+        let spans = |spans: &[(i64, i64, &str)]| {
+            spans
+                .iter()
+                .map(|&(start, end, name)| (start, end, name.to_string()))
+                .collect()
+        };
+        let nodes = [
+            FileNodes {
+                by_id: HashMap::new(),
+                functions: spans(&[(1, 3, "F"), (4, 6, "G"), (8, 8, "H"), (9, 9, "I")]),
+                classes: spans(&[(7, 10, "ns::C")]),
+            },
+            FileNodes {
+                by_id: HashMap::new(),
+                functions: spans(&[(3, 3, "Make"), (4, 4, "K")]),
+                classes: spans(&[(1, 5, "ns::D")]),
+            },
+        ];
+        let function = |qualified: &str, start: i64| FromNode {
+            qualified: qualified.to_string(),
+            is_file: false,
+            function_start: Some(start),
+        };
+        let changes = |name: &str, from: Option<&FromNode>, line: i64| {
+            site_may_change(
+                &seeds,
+                &Lookups::default(),
+                &reads,
+                &nodes,
+                "a.cc",
+                name,
+                EdgeKind::Calls,
+                from,
+                line,
+            )
+        };
+        let f = function("ns::F", 1);
+        let g = function("ns::G", 4);
+        // Its own function's declaration, before the call.
+        assert!(changes("it->Next", Some(&f), 3));
+        assert!(!changes("it->Next", Some(&f), 1));
+        // Not another function's, not even an inline method's of a class
+        // that is not the caller's.
+        assert!(!changes("it->Next", Some(&g), 5));
+        assert!(changes("it->Next", Some(&function("ns::C::I", 9)), 9));
+        // Its class's method's, but after the call: never read back to.
+        assert!(!changes("it->Next", Some(&function("ns::C::I", 7)), 7));
+        // A header's data member and a method's return type, not another
+        // function's local, unless it is of the caller's class.
+        assert!(changes("member->Next", Some(&g), 5));
+        assert!(changes("Make->Next", Some(&g), 5));
+        assert!(!changes("local->Next", Some(&g), 5));
+        assert!(changes("local->Next", Some(&function("ns::D::K", 4)), 5));
+        // Any for a call from no function.
+        assert!(changes("it->Next", None, 5));
+        assert!(changes(
+            "it->Next",
+            Some(&FromNode {
+                function_start: None,
+                ..g.clone()
+            }),
+            5
+        ));
+    }
+
+    #[test]
+    fn a_base_reads_as_written_at_its_column() {
+        let text = "class D : public ::ns :: Base<T>, private Other {\n};\n";
+        let at = |word: &str| i64::try_from(text.find(word).unwrap()).unwrap();
+        assert_eq!(
+            base_written_at(text, 1, at("::ns")).as_deref(),
+            Some("::ns::Base")
+        );
+        assert_eq!(
+            base_written_at(text, 1, at("Other")).as_deref(),
+            Some("Other")
+        );
+        assert_eq!(base_written_at(text, 2, 0), None);
+        assert_eq!(base_written_at(text, 9, 0), None);
+    }
+
+    #[test]
+    fn a_declaration_writes_the_path_through_the_seed() {
+        let path = |line: &str, word: &str| {
+            let start = line.find(word).unwrap();
+            written_path(line, start, start + word.len())
+        };
+        assert_eq!(
+            path("const leveldb::Slice& key", "Slice").as_deref(),
+            Some("leveldb::Slice")
+        );
+        assert_eq!(path("  ::Slice s;", "Slice").as_deref(), Some("::Slice"));
+        assert_eq!(
+            path("a :: b ::Slice* s", "Slice").as_deref(),
+            Some("a::b::Slice")
+        );
+        assert_eq!(
+            path("Outer::Inner::Deep d", "Inner").as_deref(),
+            Some("Outer::Inner")
+        );
+        assert_eq!(
+            path("std::unique_ptr<Slice> p", "Slice").as_deref(),
+            Some("Slice")
+        );
+        assert_eq!(path("typename Box<T>::Slice s", "Slice"), None);
+    }
+
+    #[test]
+    fn usings_are_read_wherever_they_are_written() {
+        let usings = usings_of(
+            "using namespace a::b;\nnamespace {\n  using ::c::Slice;\n}\nnamespace io = d::e;\nusing Alias = Slice;\n// using namespace f;\n",
+        );
+        assert_eq!(usings.directives, ["a::b", "f"]);
+        // Only code says what the resolver surely reads.
+        assert_eq!(
+            usings.sure,
+            [
+                (1, true, "a::b".to_string()),
+                (3, false, "::c::Slice".to_string())
+            ]
+        );
+        assert_eq!(usings.declarations, ["::c::Slice"]);
+        let mut names: Vec<&str> = usings.names.iter().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["Slice", "io"]);
+    }
+
+    #[test]
+    fn a_lookup_may_find_a_class_only_where_cpp_lookup_reads_it() {
+        let none = Usings::default();
+        let probe = target("leveldb::cgprobe::Slice", "include/env.h");
+        let held = lookups(&[("leveldb::Slice", "include/slice.h")]);
+        let find = |lookups: &Lookups, written: &str, scope: &str, usings: &Usings| {
+            lookups.may_find(&probe, written, scope, "db/a.cc", i64::MAX, usings, None)
+        };
+        // A scope around the site holds the namespace's own Slice first.
+        assert!(!find(&held, "Slice", "leveldb::DBImpl::Get", &none));
+        assert!(!find(
+            &held,
+            "leveldb::Slice",
+            "leveldb::DBImpl::Get",
+            &none
+        ));
+        // Inside the new class's namespace.
+        assert!(find(&held, "Slice", "leveldb::cgprobe::Use", &none));
+        // Spelled with its namespace, or past a macro's prefix.
+        assert!(find(&held, "cgprobe::Slice", "leveldb::F", &none));
+        assert!(find(&held, "x::leveldb::cgprobe::Slice", "F", &none));
+        // Through a directive or a declaration the file writes.
+        let directive = usings_of("using namespace cgprobe;\n");
+        assert!(find(&held, "Slice", "leveldb::F", &directive));
+        let declaration = usings_of("using leveldb::cgprobe::Slice;\n");
+        assert!(find(&held, "Slice", "F", &declaration));
+        // A qualifier the file or the project aliases may spell anything.
+        let alias = usings_of("namespace cg = leveldb::cgprobe;\n");
+        assert!(find(&held, "cg::Slice", "F", &alias));
+        let mut aliased = lookups(&[("leveldb::Slice", "include/slice.h")]);
+        aliased.namespace_aliases.insert("cg".to_string());
+        assert!(find(&aliased, "cg::Slice", "F", &none));
+        // No scope around the site holds one: the only-namesake fallback,
+        // unless a using the file writes before the site spells one.
+        assert!(find(&held, "Slice", "F", &none));
+        let sure = usings_of("using leveldb::Slice;\nusing namespace leveldb;  // all\n");
+        assert!(!held.may_find(&probe, "Slice", "F", "db/a.cc", 3, &sure, None));
+        assert!(held.may_find(&probe, "Slice", "F", "db/a.cc", 1, &sure, None));
+        let directive = usings_of("using namespace leveldb;\n");
+        assert!(!held.may_find(&probe, "Slice", "F", "db/a.cc", 2, &directive, None));
+        let commented = usings_of("// using leveldb::Slice;\n");
+        assert!(held.may_find(&probe, "Slice", "F", "db/a.cc", 2, &commented, None));
+        assert!(find(&lookups(&[]), "Slice", "leveldb::F", &none));
+        // One in another translation unit only it sees.
+        assert!(!lookups(&[]).may_find(
+            &target("leveldb::cgprobe::Slice", "db/other.cc"),
+            "Slice",
+            "F",
+            "db/a.cc",
+            i64::MAX,
+            &none,
+            None
+        ));
+        // A global class, unless a scope short of the global one holds one.
+        let global = target("Slice", "include/env.h");
+        assert!(!held.may_find(
+            &global,
+            "Slice",
+            "leveldb::F",
+            "db/a.cc",
+            i64::MAX,
+            &none,
+            None
+        ));
+        assert!(held.may_find(&global, "Slice", "F", "db/a.cc", i64::MAX, &none, None));
+        // A class not narrowed is found from anywhere.
+        let mut nested = target("leveldb::DB::Slice", "include/db.h");
+        nested.narrowable = false;
+        assert!(held.may_find(
+            &nested,
+            "Slice",
+            "leveldb::F",
+            "db/a.cc",
+            i64::MAX,
+            &none,
+            None
+        ));
+        // A base clause never finds the class deriving from it.
+        let base = lookups(&[("ns::Slice", "a.h")]);
+        let outer = target("Slice", "b.h");
+        assert!(base.may_find(
+            &outer,
+            "Slice",
+            "ns",
+            "a.h",
+            i64::MAX,
+            &none,
+            Some("ns::Slice")
+        ));
+        assert!(!base.may_find(&outer, "Slice", "ns", "a.h", i64::MAX, &none, None));
+    }
+
+    #[test]
+    fn a_construction_may_pick_a_class_as_the_owner_choice_reads_it() {
+        let held = lookups(&[("leveldb::Slice", "include/slice.h")]);
+        let probe = target("leveldb::cgprobe::Slice", "include/env.h");
+        assert!(!held.may_construct(&probe, "Slice", "leveldb"));
+        assert!(held.may_construct(&probe, "Slice", "leveldb::cgprobe"));
+        assert!(held.may_construct(&probe, "cgprobe::Slice", "leveldb"));
+        assert!(!held.may_construct(&probe, "other::Slice", "leveldb"));
+        // The only owner otherwise, not around the caller.
+        assert!(held.may_construct(&probe, "Slice", "F"));
+    }
+
+    #[test]
+    fn an_alias_names_a_class_its_declaration_writes_past_a_scope_around_it() {
+        assert!(alias_may_name(
+            "ns::blob::Slice",
+            "ns::blob::Ptr",
+            "using Ptr = Slice*"
+        ));
+        assert!(alias_may_name(
+            "ns::blob::Slice",
+            "ns::Ptr",
+            "using Ptr = blob :: Slice*"
+        ));
+        assert!(!alias_may_name(
+            "ns::blob::Slice",
+            "ns::Ptr",
+            "using Ptr = Slice*"
+        ));
+        assert!(!alias_may_name(
+            "ns::blob::Slice",
+            "ns::Ptr",
+            "using Ptr = MySlice*"
+        ));
     }
 
     #[test]

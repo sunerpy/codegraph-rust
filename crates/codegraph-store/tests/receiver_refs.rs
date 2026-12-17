@@ -138,3 +138,94 @@ fn a_reference_is_found_through_its_receiver_and_nothing_else() {
             .is_empty()
     );
 }
+
+#[test]
+fn a_site_lane_reads_the_names_and_lines_alone() {
+    let mut store = TempStore::open("ref-names");
+    let mut class = file_node("a.py");
+    class.id = "class:a".to_string();
+    class.kind = NodeKind::Class;
+    class.name = "A".to_string();
+    class.qualified_name = "ns::A".to_string();
+    class.start_line = 2;
+    class.end_line = 9;
+    store
+        .upsert_nodes(&[file_node("a.py"), class])
+        .expect("nodes");
+    let at = |name: &str, kind: EdgeKind, line: i64| UnresolvedRef {
+        reference_kind: kind,
+        line,
+        col: 4,
+        ..parked(name)
+    };
+    store
+        .insert_unresolved_refs(&[
+            at("it.Next", EdgeKind::Calls, 3),
+            at("Base", EdgeKind::Extends, 2),
+            at("Next", EdgeKind::Calls, 5),
+        ])
+        .expect("park refs");
+    let names: Vec<(String, EdgeKind, String, i64, i64)> = store
+        .stored_ref_names_of_file("a.py")
+        .expect("ref names")
+        .into_iter()
+        .map(|reference| {
+            (
+                reference.reference_name,
+                reference.reference_kind,
+                reference.site.from_node_id,
+                reference.site.line,
+                reference.site.col,
+            )
+        })
+        .collect();
+    let site = |name: &str, kind: EdgeKind, line: i64| {
+        (name.to_string(), kind, "file:a.py".to_string(), line, 4)
+    };
+    assert_eq!(
+        names,
+        [
+            site("it.Next", EdgeKind::Calls, 3),
+            site("Base", EdgeKind::Extends, 2),
+            site("Next", EdgeKind::Calls, 5),
+        ]
+    );
+    assert!(
+        store
+            .stored_ref_names_of_file("b.py")
+            .expect("none")
+            .is_empty()
+    );
+    let spans: Vec<(String, NodeKind, String, String, i64, i64)> = store
+        .node_names_and_spans_in_file("a.py")
+        .expect("spans")
+        .into_iter()
+        .map(|node| {
+            (
+                node.id,
+                node.kind,
+                node.name,
+                node.qualified_name,
+                node.start_line,
+                node.end_line,
+            )
+        })
+        .collect();
+    let span = |id: &str, kind: NodeKind, name: &str, qualified: &str, lines: (i64, i64)| {
+        (
+            id.to_string(),
+            kind,
+            name.to_string(),
+            qualified.to_string(),
+            lines.0,
+            lines.1,
+        )
+    };
+    assert_eq!(
+        spans,
+        [
+            span("file:a.py", NodeKind::File, "a.py", "a.py", (1, 1)),
+            span("class:a", NodeKind::Class, "A", "ns::A", (2, 9)),
+        ]
+    );
+}

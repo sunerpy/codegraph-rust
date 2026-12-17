@@ -3420,7 +3420,7 @@ fn dart_private_sites(
 
 /// The C/C++ declared-type lane's sites: in each file it names, the
 /// references that may read a type that came or went
-/// ([`crate::cpp_dependents::CppDependents::reads_through`]), from the
+/// ([`crate::cpp_dependents::CppDependents::may_change`]), from the
 /// file's stored references while the stored-references marker holds
 /// (W5-09e) and from its extraction otherwise. A file going whole is
 /// skipped.
@@ -3444,25 +3444,39 @@ fn cpp_declared_type_sites(
             continue;
         }
         let refs = if stored_refs && !resolver.framework_extraction_reads_other_files(file) {
-            store.stored_refs_of_file(file)?
+            store.stored_ref_names_of_file(file)?
         } else {
             let Some(refs) = extract_dependent_refs(project_root, file, scope, resolver) else {
                 continue;
             };
-            refs
+            refs.into_iter()
+                .map(|reference| codegraph_store::queries::StoredRefName {
+                    site: ReferenceSite {
+                        from_node_id: reference.from_node_id,
+                        line: reference.line,
+                        col: reference.col,
+                    },
+                    reference_name: reference.reference_name,
+                    reference_kind: reference.reference_kind,
+                })
+                .collect()
         };
+        let nodes = cpp.text_nodes(store, file, crate::cpp_dependents::from_nodes(store, file)?)?;
         for reference in refs {
-            if cpp.reads_through(file, &reference.reference_name) {
+            if cpp.may_change(
+                file,
+                &nodes,
+                &reference.reference_name,
+                reference.reference_kind,
+                nodes[0].by_id.get(&reference.site.from_node_id),
+                reference.site.line,
+            ) {
                 merge_dependent_site(
                     dependent_sites,
                     dependent_fallbacks,
                     FileReferenceSite {
                         file_path: file.clone(),
-                        site: Some(ReferenceSite {
-                            from_node_id: reference.from_node_id,
-                            line: reference.line,
-                            col: reference.col,
-                        }),
+                        site: Some(reference.site),
                     },
                 );
             }
