@@ -651,10 +651,11 @@ fn declared_type_reads(
 }
 
 /// The names in `texts` a reference may read a type named in `seeds`
-/// through, an over-approximation: every identifier of a line mentioning
-/// one, of the line after it when it ends no statement (a type written
-/// alone above its name, upstream #2555) and, when it leaves a template
-/// argument list open, of the lines a declaration begun there runs on to;
+/// through, an over-approximation: every identifier from the first one of
+/// them on a line that writes one (every identifier of an `auto` line), of
+/// the line after it when it ends no statement (a type written alone above
+/// its name, upstream #2555) and, when it leaves a template argument list
+/// open, of the lines a declaration begun there runs on to;
 /// then every identifier of a range-`for` line whose range (read on to
 /// [`RANGE_LINES`] lines while its parentheses stay open) names one of
 /// those, and of an `auto` line that does, until none is added: the loop's
@@ -675,7 +676,21 @@ fn receivers_reading(texts: &[&str], seeds: &HashSet<String>) -> BTreeSet<String
                 .into_iter()
                 .filter(|word| !NOT_RECEIVERS.contains(word))
                 .collect();
-            if words.iter().any(|word| seeds.contains(*word)) {
+            // A line a declaration begun above runs on to names its
+            // variables anywhere; on the line a type is written, they come
+            // after it, unless an `auto` initializer names the type.
+            let seeded = words.iter().position(|word| seeds.contains(*word));
+            let first = if index < reach {
+                Some(0)
+            } else if is_auto {
+                seeded.map(|_| 0)
+            } else {
+                seeded
+            };
+            if let Some(first) = first {
+                receivers.extend(words[first..].iter().map(|word| (*word).to_string()));
+            }
+            if seeded.is_some() {
                 // A type line ends no statement.
                 reach = reach.max(if line.contains(';') {
                     index + 1
@@ -693,9 +708,6 @@ fn receivers_reading(texts: &[&str], seeds: &HashSet<String>) -> BTreeSet<String
                 if open > 0 {
                     reach = reach.max(index + 1 + DECLARATION_LINES);
                 }
-            }
-            if index < reach {
-                receivers.extend(words.iter().map(|word| (*word).to_string()));
             }
             if is_for {
                 // The range runs on past the line only while the header's
@@ -854,7 +866,8 @@ pub(crate) mod tests {
         for name in ["items_", "it", "p", "x", "z", "alone", "table", "Iterator"] {
             assert!(receivers.contains(name), "{name} in {receivers:?}");
         }
-        for name in ["o", "y", "others_"] {
+        // Names left of the type on its line, as `F`, declare nothing with it.
+        for name in ["o", "y", "others_", "F", "Holder"] {
             assert!(!receivers.contains(name), "{name} in {receivers:?}");
         }
         // A source reads its same-stem header's declarations.
