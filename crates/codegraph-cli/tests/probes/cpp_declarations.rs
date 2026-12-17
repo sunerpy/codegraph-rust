@@ -1764,3 +1764,20 @@ int Parameters(Writer writer, Table table) {
         expect.done();
     }
 }
+
+/// The audit's probe: a string literal's `WriteBatch handler;` above a call
+/// on the parameter `Handler* handler` declares nothing, though the call
+/// went to `WriteBatch::Run` at 0.9. `Foo::kMask & key` reads like a
+/// declaration of `key` whose type names no class: no edge is taken from
+/// it, and the call stays on the guess by name.
+#[test]
+fn a_declaration_in_a_string_or_an_expression_declares_nothing() {
+    let project = index(&[&[(
+        "h.cc",
+        "class Handler { public: void Run() {} };\nclass WriteBatch { public: void Run() {} };\nclass Foo { public: static const int kMask = 1; };\nclass Key { public: void Hash() {} };\nclass Other { public: void Hash() {} };\nvoid Log(const char* s) {}\nvoid Go(Handler* handler) {\n  Log(\"x WriteBatch handler;\");\n  handler->Run();\n}\nint Mask(Key& key) {\n  int bits = Foo::kMask & key;\n  key.Hash();\n  return bits;\n}\n",
+    )]]);
+    let mut expect = Expect::new(&project);
+    expect.typed("Go", &["Handler::Run @0.9", "Log @0.9"]);
+    expect.calls("Mask", &["Key::Hash"]);
+    expect.done();
+}

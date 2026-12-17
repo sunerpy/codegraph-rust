@@ -1924,6 +1924,7 @@ matrix! {
     cpp_auto_loop_member_type_moves_an_unchanged_receiver,
     #[ignore = "B-C03: an auto loop's element read from the written return type of a function another header declares; closed by the return types of the cpp_dependents type surface"]
     cpp_auto_loop_return_type_moves_an_unchanged_receiver,
+    cpp_header_raw_string_gains_a_declaration_text,
     cpp_cross_file_namespace_alias_retarget,
     cpp_macro_opener_opens_another_namespace,
     cpp_macro_alias_moves_an_opener_it_feeds,

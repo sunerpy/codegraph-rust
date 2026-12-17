@@ -5697,6 +5697,41 @@ pub fn cpp_auto_loop_return_type_moves_an_unchanged_receiver() -> Case {
         .no_edge_after("function rocksdb::Use", "calls", "method rocksdb::ItemA::Touch")
 }
 
+/// Upstream #2531: a raw string in a source's same-stem header gains a
+/// declaration-like line above the class member the unchanged source calls
+/// through; that text declares nothing, so `field->Run()` stays on the
+/// member's class, as on a fresh index.
+pub fn cpp_header_raw_string_gains_a_declaration_text() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cpp])
+        .file(
+            "gen/emitter.h",
+            "namespace gen {\nclass Handler {\n public:\n  void Run() {}\n};\nclass Stub {\n public:\n  void Run() {}\n};\ninline const char* kTemplate = R\"cc(\n  int count = 0;\n)cc\";\nclass Emitter {\n public:\n  void Emit();\n private:\n  Handler* field;\n};\n}  // namespace gen\n",
+        )
+        .file(
+            "gen/emitter.cc",
+            "#include \"gen/emitter.h\"\nnamespace gen {\nvoid Emitter::Emit() {\n  field->Run();\n}\n}  // namespace gen\n",
+        )
+        .write(
+            "gen/emitter.h",
+            "namespace gen {\nclass Handler {\n public:\n  void Run() {}\n};\nclass Stub {\n public:\n  void Run() {}\n};\ninline const char* kTemplate = R\"cc(\n  Stub* field = nullptr;\n)cc\";\nclass Emitter {\n public:\n  void Emit();\n private:\n  Handler* field;\n};\n}  // namespace gen\n",
+        )
+        .edge_before(
+            "method gen::Emitter::Emit @gen/emitter.cc",
+            "calls",
+            "method gen::Handler::Run",
+        )
+        .edge_after(
+            "method gen::Emitter::Emit @gen/emitter.cc",
+            "calls",
+            "method gen::Handler::Run",
+        )
+        .no_edge_after(
+            "method gen::Emitter::Emit @gen/emitter.cc",
+            "calls",
+            "method gen::Stub::Run",
+        )
+}
+
 /// Upstream #2176 (W4-CPP-07): a namespace alias another header writes
 /// moves, so the unchanged caller's `py::print("hi")` reaches the other
 /// namespace's `print`.
