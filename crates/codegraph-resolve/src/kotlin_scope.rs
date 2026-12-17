@@ -1399,33 +1399,57 @@ pub(crate) fn is_kotlin_std_method(name: &str) -> bool {
 /// (letters and digits only, a trailing number dropped, any case), or one of
 /// its words is one of the owner's words longer than two letters.
 pub(crate) fn shares_receiver_word(receiver: &str, method: &Node) -> bool {
-    static SPLIT: OnceLock<Regex> = OnceLock::new();
-    let split = SPLIT.get_or_init(|| Regex::new(r"::|\.").expect("owner split"));
     let Some((owner_qualified, _)) = method.qualified_name.rsplit_once("::") else {
         return false;
     };
-    let flat = |word: &str| {
-        let letters: String = word.chars().filter(char::is_ascii_alphanumeric).collect();
-        letters
-            .trim_end_matches(|c: char| c.is_ascii_digit())
-            .to_ascii_lowercase()
-    };
+    shares_owner_word(receiver, &OwnerWords::of(owner_qualified))
+}
+
+/// What [`shares_receiver_word`] reads of a method's owner (the qualified
+/// name before its last `::`): its last segment and its camel-case words
+/// longer than two letters, each flattened.
+#[derive(Debug)]
+pub(crate) struct OwnerWords {
+    last: String,
+    words: HashSet<String>,
+}
+
+impl OwnerWords {
+    pub(crate) fn of(owner_qualified: &str) -> Self {
+        static SPLIT: OnceLock<Regex> = OnceLock::new();
+        let split = SPLIT.get_or_init(|| Regex::new(r"::|\.").expect("owner split"));
+        let owner_last = split
+            .split(owner_qualified)
+            .last()
+            .unwrap_or(owner_qualified);
+        Self {
+            last: flat_word(owner_last),
+            words: crate::name_matcher::split_camel_case(owner_qualified)
+                .iter()
+                .map(|word| flat_word(word))
+                .filter(|word| word.len() > 2)
+                .collect(),
+        }
+    }
+}
+
+/// A word's ASCII letters and digits, trailing digits dropped, lowercased.
+fn flat_word(word: &str) -> String {
+    let letters: String = word.chars().filter(char::is_ascii_alphanumeric).collect();
+    letters
+        .trim_end_matches(|c: char| c.is_ascii_digit())
+        .to_ascii_lowercase()
+}
+
+/// [`shares_receiver_word`] of an owner whose words `owner` are.
+pub(crate) fn shares_owner_word(receiver: &str, owner: &OwnerWords) -> bool {
     let receiver_last = receiver.rsplit('.').next().unwrap_or(receiver);
-    let owner_last = split
-        .split(owner_qualified)
-        .last()
-        .unwrap_or(owner_qualified);
-    if flat(receiver_last) == flat(owner_last) {
+    if flat_word(receiver_last) == owner.last {
         return true;
     }
-    let owner: HashSet<String> = crate::name_matcher::split_camel_case(owner_qualified)
-        .iter()
-        .map(|word| flat(word))
-        .filter(|word| word.len() > 2)
-        .collect();
     crate::name_matcher::split_camel_case(receiver)
         .iter()
-        .any(|word| owner.contains(&flat(word)))
+        .any(|word| owner.words.contains(&flat_word(word)))
 }
 
 /// Key prefix of the Kotlin surface rows (W4-JVM-03): one

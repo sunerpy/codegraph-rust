@@ -324,29 +324,31 @@ fn hidden_by_a_value_member(
     reference: &RefView,
     context: &dyn ResolutionContext,
 ) -> bool {
-    let named = context.get_nodes_by_name_shared(member);
-    let mut methods: HashSet<&str> = HashSet::new();
-    let mut values: HashSet<&str> = HashSet::new();
-    for n in &named {
-        if n.language != Language::CSharp {
-            continue;
+    let owners = crate::csharp_types::csharp_member_owners(member, context, |named| {
+        let mut owners = crate::csharp_types::CsharpMemberOwners::default();
+        for n in named {
+            if n.language != Language::CSharp {
+                continue;
+            }
+            let Some(owner) = csharp_owner_name(&n.qualified_name) else {
+                continue;
+            };
+            let method = n.kind == NodeKind::Method;
+            if !method && !is_csharp_value_member(n) {
+                continue;
+            }
+            if csharp_member_head(n, context).explicit {
+                continue;
+            }
+            if method {
+                owners.methods.insert(owner.to_string());
+            } else {
+                owners.values.insert(owner.to_string());
+            }
         }
-        let Some(owner) = csharp_owner_name(&n.qualified_name) else {
-            continue;
-        };
-        let method = n.kind == NodeKind::Method;
-        if !method && !is_csharp_value_member(n) {
-            continue;
-        }
-        if csharp_member_head(n, context).explicit {
-            continue;
-        }
-        if method {
-            methods.insert(owner);
-        } else {
-            values.insert(owner);
-        }
-    }
+        owners
+    });
+    let (methods, values) = (&owners.methods, &owners.values);
     let types_named = |name: &str| -> Vec<std::sync::Arc<Node>> {
         context
             .get_nodes_by_name_shared(name)
@@ -376,13 +378,17 @@ fn hidden_by_a_value_member(
                 };
                 let qualified: BTreeSet<&str> =
                     decls.iter().map(|d| d.qualified_name.as_str()).collect();
-                let visible: BTreeSet<String> = decls
-                    .iter()
-                    .filter(|d| is_csharp_type_visible(d, &probe, context))
-                    .map(|d| d.qualified_name.clone())
-                    .collect();
-                if qualified.len() > 1 && visible.len() == 1 {
-                    decls.retain(|d| visible.contains(&d.qualified_name));
+                // Which namesake the file sees is read only when there are
+                // namesakes.
+                if qualified.len() > 1 {
+                    let visible: BTreeSet<String> = decls
+                        .iter()
+                        .filter(|d| is_csharp_type_visible(d, &probe, context))
+                        .map(|d| d.qualified_name.clone())
+                        .collect();
+                    if visible.len() == 1 {
+                        decls.retain(|d| visible.contains(&d.qualified_name));
+                    }
                 }
                 interface =
                     !decls.is_empty() && decls.iter().all(|d| d.kind == NodeKind::Interface);
@@ -390,12 +396,12 @@ fn hidden_by_a_value_member(
                 decls.retain(|d| d.kind != NodeKind::Interface);
             }
             for decl in &decls {
-                if values.contains(decl.qualified_name.as_str())
+                if values.contains(&decl.qualified_name)
                     || csharp_declares_event(decl, member, context)
                 {
                     return true;
                 }
-                method |= methods.contains(decl.qualified_name.as_str());
+                method |= methods.contains(&decl.qualified_name);
                 next.extend(csharp_declaration_supers(decl, context).iter().cloned());
             }
         }

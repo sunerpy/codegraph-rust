@@ -209,6 +209,9 @@ pub struct CsharpTables {
     /// Each method's declared parameters, by node id
     /// ([`csharp_parameters`]).
     parameters: Mutex<HashMap<String, Option<Arc<CsharpParameters>>>>,
+    /// The owners of each member name's methods and value members, by the
+    /// name ([`csharp_member_owners`]).
+    member_owners: Mutex<HashMap<String, Arc<CsharpMemberOwners>>>,
     /// What each method asks of a call as an extension method, by node id
     /// ([`crate::csharp_extensions`]).
     pub(crate) extension_shapes:
@@ -1449,6 +1452,38 @@ pub(crate) fn csharp_member_head(n: &Node, context: &dyn ResolutionContext) -> C
     head
 }
 
+/// The qualified names of the C# types declaring a member name by name
+/// (explicit interface implementations left out): as a method, and as a
+/// property, field or constant.
+#[derive(Debug, Default)]
+pub(crate) struct CsharpMemberOwners {
+    pub(crate) methods: HashSet<String>,
+    pub(crate) values: HashSet<String>,
+}
+
+/// The [`CsharpMemberOwners`] `compute` reads of the nodes named `member`,
+/// computed once per pass.
+pub(crate) fn csharp_member_owners(
+    member: &str,
+    context: &dyn ResolutionContext,
+    compute: impl FnOnce(&[Arc<Node>]) -> CsharpMemberOwners,
+) -> Arc<CsharpMemberOwners> {
+    let tables = context.csharp_tables();
+    if let Some(hit) = tables
+        .member_owners
+        .lock()
+        .ok()
+        .and_then(|memo| memo.get(member).cloned())
+    {
+        return hit;
+    }
+    let owners = Arc::new(compute(&context.get_nodes_by_name_shared(member)));
+    if let Ok(mut memo) = tables.member_owners.lock() {
+        memo.insert(member.to_string(), Arc::clone(&owners));
+    }
+    owners
+}
+
 /// The parameters a C# method declares, as an overload is told apart.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CsharpParameters {
@@ -1573,7 +1608,7 @@ fn csharp_file_events(file: &str, context: &dyn ResolutionContext) -> FileEvents
     }
     let mut events = HashSet::new();
     if let Some(facts) = context.source_facts(file)
-        && facts.source().contains("event")
+        && may_declare_an_event(facts.source())
     {
         let text = crate::strip_comments::strip_java_comments_keeping_offsets(facts.source());
         let declared = csharp_declared_events(&text);
@@ -1591,6 +1626,21 @@ fn csharp_file_events(file: &str, context: &dyn ResolutionContext) -> FileEvents
         memo.insert(file.to_string(), Arc::clone(&events));
     }
     events
+}
+
+/// Whether `source` writes the word `event` where [`csharp_declared_events`]
+/// can read a declaration of it once comments are blanked: after no word
+/// character, `@` or `.`, and before whitespace or a comment's `/`. A
+/// necessary condition only, read on the text as written, so a file that
+/// fails it is not blanked.
+fn may_declare_an_event(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    crate::name_matcher::occurrences(source, "event").any(|at| {
+        let before = at.checked_sub(1).map(|i| bytes[i]);
+        let after = bytes.get(at + "event".len()).copied();
+        !before.is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'@' | b'.'))
+            && after.is_some_and(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'/'))
+    })
 }
 
 /// Whether the C# type declaration `decl` declares an event `member`.

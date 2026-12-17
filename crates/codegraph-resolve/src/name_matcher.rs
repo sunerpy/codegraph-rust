@@ -864,6 +864,12 @@ pub struct NameMatcherTables {
     property_scopes: Memo<String, Option<(i64, i64)>>,
     /// The Java ancestor memo ([`AncestorMemo`]).
     java_ancestors: AncestorMemo,
+    /// What the receiver-word rule reads of a method's owner, by the owner's
+    /// qualified name ([`crate::kotlin_scope::OwnerWords`]).
+    owner_words: Memo<String, Arc<crate::kotlin_scope::OwnerWords>>,
+    /// The start and end lines of a file's functions and methods of a
+    /// language ([`enclosing_scope_start_line`]).
+    function_spans: Memo<(Language, String), Arc<Vec<(i64, i64)>>>,
 }
 
 /// Constants and variables by the path each is reached by, each path's in
@@ -1553,6 +1559,27 @@ impl NameMatcherTables {
         compute: impl FnOnce() -> HashSet<String>,
     ) -> Arc<HashSet<String>> {
         memo_or_str(&self.method_owners, name, || Arc::new(compute()))
+    }
+
+    /// The functions' and methods' spans `compute` reads of `file` in
+    /// `language`, computed once per pass.
+    fn function_spans(
+        &self,
+        language: Language,
+        file: &str,
+        compute: impl FnOnce() -> Vec<(i64, i64)>,
+    ) -> Arc<Vec<(i64, i64)>> {
+        memo_or(&self.function_spans, (language, file.to_string()), || {
+            Arc::new(compute())
+        })
+    }
+
+    /// What the receiver-word rule reads of the owner `owner_qualified`,
+    /// computed once per pass.
+    fn owner_words(&self, owner_qualified: &str) -> Arc<crate::kotlin_scope::OwnerWords> {
+        memo_or_str(&self.owner_words, owner_qualified, || {
+            Arc::new(crate::kotlin_scope::OwnerWords::of(owner_qualified))
+        })
     }
 
     /// The files holding a method named `name`, computed once per pass.
@@ -2730,7 +2757,13 @@ fn receiver_names_owner(receiver: &str, method: &Node, context: &dyn ResolutionC
         };
         return crate::kotlin_scope::shares_receiver_word(receiver, &on);
     }
-    crate::kotlin_scope::shares_receiver_word(receiver, method)
+    // The owner's words, read once per pass: a standard name's call weighs
+    // every method of the name.
+    let Some((owner_qualified, _)) = method.qualified_name.rsplit_once("::") else {
+        return false;
+    };
+    let owner = context.name_matcher_tables().owner_words(owner_qualified);
+    crate::kotlin_scope::shares_owner_word(receiver, &owner)
 }
 
 /// A method of a test double (`MockedResponse`, `_FakeHTTPResponse`) the
@@ -6220,14 +6253,31 @@ pub(crate) fn enclosing_scope_start_line(
     reference: &RefView,
     context: &dyn ResolutionContext,
 ) -> i64 {
-    scope_start_line_in(
-        context
-            .get_nodes_in_file_shared(&reference.file_path)
-            .iter()
-            .map(AsRef::as_ref),
+    // The file's function and method spans in the reference's language,
+    // read once per pass: a sync's retried references sit in large files,
+    // whose every node a scan per reference would walk.
+    let spans = context.name_matcher_tables().function_spans(
         reference.language,
-        reference.line,
-    )
+        &reference.file_path,
+        || {
+            context
+                .get_nodes_in_file_shared(&reference.file_path)
+                .iter()
+                .filter(|n| {
+                    matches!(n.kind, NodeKind::Function | NodeKind::Method)
+                        && n.language == reference.language
+                })
+                .map(|n| (n.start_line, span_end_line(n)))
+                .collect()
+        },
+    );
+    let mut start = 1i64;
+    for &(span_start, span_end) in spans.iter() {
+        if span_start <= reference.line && span_end >= reference.line && span_start >= start {
+            start = span_start;
+        }
+    }
+    start
 }
 
 /// [`enclosing_scope_start_line`] of 1-based `line` among a file's `nodes`.
