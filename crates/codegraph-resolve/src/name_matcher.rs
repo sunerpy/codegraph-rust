@@ -2409,6 +2409,11 @@ fn is_undeclared_type_name(
             .any(|n| is_method_owner(n) && same_language_family(n.language, reference.language))
 }
 
+/// Is `word` one of [`CPP_NON_TYPE_TOKENS`]?
+pub(crate) fn is_cpp_non_type_token(word: &str) -> bool {
+    CPP_NON_TYPE_TOKENS.contains(&word)
+}
+
 /// Words that end a C++ declarator scan without naming a type (upstream
 /// `CPP_NON_TYPE_TOKENS`).
 const CPP_NON_TYPE_TOKENS: &[&str] = &[
@@ -5980,9 +5985,13 @@ pub(crate) fn infer_cpp_receiver_type(
                 caps.get(0)
                     .is_some_and(|whole| declarator_terminator_ok(&line, whole.end()))
             });
-        if let Some(caps) = declarator {
-            let raw = cpp_declarator_type(caps.get(1).map_or("", |m| m.as_str()));
-            let raw = raw.as_str();
+        // A name a declaration lists after its first (upstream #2698): `ByteBuffer
+        // symbols_found, strings_found;`.
+        let declared = declarator
+            .map(|caps| cpp_declarator_type(caps.get(1).map_or("", |m| m.as_str())))
+            .or_else(|| crate::cpp_receivers::cpp_listed_declarator(&line, receiver_name));
+        if let Some(declared) = declared {
+            let raw = declared.as_str();
             match normalize_cpp_type_name(raw) {
                 Some(normalized) if normalized == "auto" => {
                     // `auto x = Foo::instance();` — recover the type from the
@@ -6190,18 +6199,19 @@ pub(crate) fn infer_cpp_receiver_type(
             )) else {
                 continue;
             };
-            if !may_declare_cpp_receiver(&line, receiver_name) {
-                continue;
-            }
-            let Some(caps) = declarator(&line).captures(&line) else {
+            let declared = may_declare_cpp_receiver(&line, receiver_name)
+                .then(|| declarator(&line).captures(&line))
+                .flatten()
+                .filter(|caps| {
+                    caps.get(0)
+                        .is_some_and(|whole| declarator_terminator_ok(&line, whole.end()))
+                })
+                .map(|caps| cpp_declarator_type(caps.get(1).map_or("", |m| m.as_str())))
+                .or_else(|| crate::cpp_receivers::cpp_listed_declarator(&line, receiver_name));
+            let Some(declared) = declared else {
                 continue;
             };
-            let Some(whole) = caps.get(0) else { continue };
-            if !declarator_terminator_ok(&line, whole.end()) {
-                continue;
-            }
-            let raw = cpp_declarator_type(caps.get(1).map_or("", |m| m.as_str()));
-            let raw = raw.as_str();
+            let raw = declared.as_str();
             if let Some(normalized) = normalize_cpp_type_name(raw).filter(|n| n != "auto") {
                 let in_caller_scope =
                     is_cpp_callers_declaration(&header_path, i as i64 + 1, reference, context);

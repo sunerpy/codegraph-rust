@@ -476,6 +476,410 @@ fn declared_type_tail(head: &str) -> Option<String> {
         .map(|found| crate::name_matcher::cpp_declarator_type(found.as_str()))
 }
 
+/// Words a C++ declaration may open with before its type.
+const CPP_DECL_SPECIFIERS: &[&str] = &[
+    "static",
+    "extern",
+    "inline",
+    "constexpr",
+    "constinit",
+    "thread_local",
+    "register",
+    "mutable",
+    "const",
+    "volatile",
+    "typename",
+    "struct",
+    "class",
+    "union",
+    "enum",
+];
+
+/// Words that never are the type a declaration of variables opens with:
+/// the scan's non-type words and these.
+const CPP_NOT_A_DECLARED_TYPE: &[&str] = &[
+    "typedef",
+    "using",
+    "namespace",
+    "template",
+    "friend",
+    "operator",
+    "public",
+    "private",
+    "protected",
+    "virtual",
+    "explicit",
+    "static_assert",
+    "asm",
+    "try",
+    "catch",
+    "this",
+    "true",
+    "false",
+    "nullptr",
+];
+
+/// The built-in types, which no listed name is.
+const CPP_BUILT_IN_TYPES: &[&str] = &[
+    "auto", "void", "bool", "char", "wchar_t", "char8_t", "char16_t", "char32_t", "short", "int",
+    "long", "signed", "unsigned", "float", "double",
+];
+
+fn is_not_a_declared_type(word: &str) -> bool {
+    CPP_NOT_A_DECLARED_TYPE.contains(&word) || crate::name_matcher::is_cpp_non_type_token(word)
+}
+
+/// Nor a declared variable's name: those, the specifiers and the built-in
+/// types (`const Message& message, int, int)` ends a parameter list).
+fn is_not_a_declared_name(word: &str) -> bool {
+    is_not_a_declared_type(word)
+        || CPP_DECL_SPECIFIERS.contains(&word)
+        || CPP_BUILT_IN_TYPES.contains(&word)
+}
+
+/// The ASCII identifier at `code[i]`.
+fn word_at(code: &[u8], i: usize) -> Option<&str> {
+    let first = *code.get(i)?;
+    if !(first == b'_' || first.is_ascii_alphabetic()) {
+        return None;
+    }
+    let mut end = i + 1;
+    while end < code.len() && is_word_byte(code[end]) {
+        end += 1;
+    }
+    std::str::from_utf8(&code[i..end]).ok()
+}
+
+/// Past the white space at `code[i]`.
+fn skip_space(code: &[u8], mut i: usize) -> usize {
+    while i < code.len() && code[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+/// Does a string or character literal open at `code[i]`?
+fn opens_literal(code: &[u8], i: usize) -> bool {
+    code[i] == b'"' || (code[i] == b'\'' && !(i > 0 && code[i - 1].is_ascii_digit()))
+}
+
+/// Past the bracket that closes the `(`, `[` or `{` at `code[i]`, over what
+/// is nested or quoted inside: the line's length when the line ends first,
+/// `None` when a bracket closes out of turn.
+fn past_brackets(code: &[u8], mut i: usize) -> Option<usize> {
+    let mut closers: Vec<u8> = Vec::new();
+    while i < code.len() {
+        match code[i] {
+            b'(' => closers.push(b')'),
+            b'[' => closers.push(b']'),
+            b'{' => closers.push(b'}'),
+            c @ (b')' | b']' | b'}') => {
+                if closers.pop() != Some(c) {
+                    return None;
+                }
+                if closers.is_empty() {
+                    return Some(i + 1);
+                }
+            }
+            _ if opens_literal(code, i) => i = cpp_literal_end(code, i),
+            _ => {}
+        }
+        i += 1;
+    }
+    Some(code.len())
+}
+
+/// Where the initializer starting at `code[i]` ends: at the first `,`, `;`
+/// or closing bracket outside its own brackets, or the line's end; `None`
+/// when its brackets don't match. A `<` is no bracket here (`a < b`).
+fn past_initializer(code: &[u8], mut i: usize) -> Option<usize> {
+    while i < code.len() {
+        match code[i] {
+            b',' | b';' | b')' | b']' | b'}' => return Some(i),
+            b'(' | b'[' | b'{' => i = past_brackets(code, i)?,
+            _ if opens_literal(code, i) => i = cpp_literal_end(code, i) + 1,
+            _ => i += 1,
+        }
+    }
+    Some(i)
+}
+
+/// Past the template argument list opening at `code[i]` (`<`), or `None`
+/// when it doesn't close on the line.
+fn past_template_arguments(code: &[u8], mut i: usize) -> Option<usize> {
+    let (mut angles, mut parens) = (0usize, 0usize);
+    while i < code.len() {
+        match code[i] {
+            b'(' => parens += 1,
+            b')' => parens = parens.checked_sub(1)?,
+            _ if parens > 0 => {}
+            b'<' => angles += 1,
+            b'>' => {
+                angles = angles.checked_sub(1)?;
+                if angles == 0 {
+                    return Some(i + 1);
+                }
+            }
+            b';' | b'{' | b'}' => return None,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Past the type a C++ declaration opens with at `code[i]`
+/// (`ns::Table<int, Box<int>>`, `::Foo`).
+fn past_declared_type(code: &[u8], mut i: usize) -> Option<usize> {
+    if code[i..].starts_with(b"::") {
+        i = skip_space(code, i + 2);
+    }
+    let mut segment = 0usize;
+    loop {
+        let mut word = word_at(code, i)?;
+        // `typename Traits<T>::template Rebind<U>`
+        if word == "template" && segment > 0 {
+            i = skip_space(code, i + word.len());
+            word = word_at(code, i)?;
+        }
+        if is_not_a_declared_type(word) {
+            return None;
+        }
+        i += word.len();
+        let mut next = skip_space(code, i);
+        if code.get(next) == Some(&b'<') {
+            i = past_template_arguments(code, next)?;
+            next = skip_space(code, i);
+        }
+        if !code[next..].starts_with(b"::") {
+            return Some(i);
+        }
+        i = skip_space(code, next + 2);
+        segment += 1;
+    }
+}
+
+fn is_cv_word(word: &str) -> bool {
+    matches!(word, "const" | "volatile" | "__restrict__" | "__restrict")
+}
+
+fn is_annotation_word(word: &str) -> bool {
+    matches!(
+        word,
+        "absl_nonnull"
+            | "absl_nullable"
+            | "absl_nullability_unknown"
+            | "_Nonnull"
+            | "_Nullable"
+            | "_Null_unspecified"
+    ) || {
+        let bytes = word.as_bytes();
+        bytes.first().is_some_and(u8::is_ascii_uppercase)
+            && bytes
+                .iter()
+                .all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            && bytes[1..].contains(&b'_')
+    }
+}
+
+/// Past an ALL-CAPS annotation macro's call at `code[i]` (`GUARDED_BY(mu_)`).
+fn past_trailing_annotation(code: &[u8], i: usize) -> Option<usize> {
+    let word = word_at(code, i)?;
+    if !is_annotation_word(word) || word.starts_with('_') || word.starts_with("absl") {
+        return None;
+    }
+    let open = skip_space(code, i + word.len());
+    if code.get(open) != Some(&b'(') {
+        return None;
+    }
+    let close = code[open + 1..]
+        .iter()
+        .position(|&b| b == b')' || b == b'(')?;
+    (code[open + 1 + close] == b')').then_some(open + close + 2)
+}
+
+/// A name a C++ declaration lists after its first: its name, the type the
+/// declaration opens with plus this name's own `*`s and `&`s.
+#[derive(Debug, PartialEq, Eq)]
+struct ListedName<'c> {
+    name: &'c str,
+    type_text: String,
+}
+
+/// The names after the first that the C++ declaration starting at
+/// `code[start]` lists, or `None` when no declaration starts there
+/// (upstream #2698 `cppDeclaratorsAfterFirst`). In a `for`, `if` or `switch`
+/// header a `)` may end it; one that runs on past the line ends with it. A
+/// declarator's `*`s and `&`s are its own, and so are the cv-qualifiers and
+/// annotations the declarator pattern reads past. Linear in the text.
+fn declarators_after_first<'c>(
+    line: &'c str,
+    start: usize,
+    in_header: bool,
+) -> Option<Vec<ListedName<'c>>> {
+    let code = line.as_bytes();
+    let mut i = skip_space(code, start);
+    while let Some(word) = word_at(code, i).filter(|word| CPP_DECL_SPECIFIERS.contains(word)) {
+        i = skip_space(code, i + word.len());
+    }
+    let type_at = i;
+    i = past_declared_type(code, i)?;
+    let type_text = &line[type_at..i];
+    let mut listed = Vec::new();
+    let mut first = true;
+    loop {
+        let mut pointer = String::new();
+        i = skip_space(code, i);
+        loop {
+            if let Some(&c @ (b'*' | b'&')) = code.get(i) {
+                pointer.push(c as char);
+                i = skip_space(code, i + 1);
+                continue;
+            }
+            let Some(word) = word_at(code, i) else {
+                break;
+            };
+            // An annotation after a `*` or `&` is one only when the name
+            // still follows it.
+            let after = skip_space(code, i + word.len());
+            let still_named =
+                matches!(code.get(after), Some(b'*' | b'&')) || word_at(code, after).is_some();
+            if !is_cv_word(word)
+                && !(!pointer.is_empty() && is_annotation_word(word) && still_named)
+            {
+                break;
+            }
+            i = skip_space(code, i + word.len());
+        }
+        // `Foo a,` with the rest of the list on the next line.
+        if i >= code.len() && !first && pointer.is_empty() {
+            return Some(listed);
+        }
+        let name = word_at(code, i)?;
+        if is_not_a_declared_name(name) {
+            return None;
+        }
+        i = skip_space(code, i + name.len());
+        // `Foo Bar::baz` defines a member of Bar.
+        if code[i..].starts_with(b"::") {
+            return None;
+        }
+        while let Some(past) = past_trailing_annotation(code, i) {
+            i = skip_space(code, past);
+        }
+        if !first {
+            listed.push(ListedName {
+                name,
+                type_text: format!("{type_text}{pointer}"),
+            });
+        }
+        while code.get(i) == Some(&b'[') {
+            i = skip_space(code, past_brackets(code, i)?);
+        }
+        match code.get(i) {
+            Some(b'(' | b'{') => i = past_brackets(code, i)?,
+            Some(b'=') if code.get(i + 1) != Some(&b'=') => i = past_initializer(code, i + 1)?,
+            _ => {}
+        }
+        i = skip_space(code, i);
+        if i >= code.len() || code[i] == b';' || (in_header && code[i] == b')') {
+            return Some(listed);
+        }
+        if code[i] != b',' {
+            return None;
+        }
+        i += 1;
+        first = false;
+    }
+}
+
+/// How many places a declaration may start at are tried on one line.
+const LISTED_STARTS: usize = 64;
+
+/// Could `line` list `receiver` after a comma (upstream #2698
+/// `buildListedDeclaratorRegex`'s `,(?:\s|[*&]|cv|annotation)*\bname\b`)?
+fn may_list_receiver(line: &str, receiver: &str) -> bool {
+    if !line.contains(',') {
+        return false;
+    }
+    let bytes = line.as_bytes();
+    crate::name_matcher::word_occurrences(line, receiver).any(|at| {
+        let mut cursor = at;
+        loop {
+            while cursor > 0
+                && (bytes[cursor - 1].is_ascii_whitespace()
+                    || matches!(bytes[cursor - 1], b'*' | b'&'))
+            {
+                cursor -= 1;
+            }
+            if cursor > 0 && bytes[cursor - 1] == b',' {
+                return true;
+            }
+            let mut word = cursor;
+            while word > 0 && is_word_byte(bytes[word - 1]) {
+                word -= 1;
+            }
+            if word == cursor {
+                return false;
+            }
+            let text = &line[word..cursor];
+            if !(is_cv_word(text) || is_annotation_word(text)) {
+                return false;
+            }
+            cursor = word;
+        }
+    })
+}
+
+/// The type the declaration on the code `line` gives `receiver` when the
+/// name follows another in the declaration's list (upstream #2698
+/// `matchCppListedDeclarator`): `ByteBuffer symbols_found, strings_found;`,
+/// `Foo* a = nullptr, *b;`, `Bar a{1}, b(2);`. The type is the one the
+/// declaration opens with plus this name's own `*`s and `&`s, since `Foo *a,
+/// b;` declares one pointer. A comma in template arguments, in a call's or
+/// a constructor's arguments, or in an expression lists no name. A
+/// declaration opens the line, follows a statement or a brace, or opens a
+/// `for`, `if` or `switch` header. At most [`LISTED_STARTS`] places are
+/// tried, each read in time linear in the line.
+pub(crate) fn cpp_listed_declarator(line: &str, receiver: &str) -> Option<String> {
+    if !may_list_receiver(line, receiver) {
+        return None;
+    }
+    let code = line.as_bytes();
+    let mut tried = 0usize;
+    for start in std::iter::once(None).chain((0..code.len()).map(Some)) {
+        let header = match start {
+            None => false,
+            Some(at) => {
+                let c = code[at];
+                let header = c == b'(' && {
+                    let before = line[..at].trim_end();
+                    let word_start = before
+                        .bytes()
+                        .rposition(|b| !is_word_byte(b))
+                        .map_or(0, |p| p + 1);
+                    matches!(&before[word_start..], "for" | "if" | "switch")
+                };
+                if !matches!(c, b';' | b'{' | b'}') && !header {
+                    continue;
+                }
+                header
+            }
+        };
+        tried += 1;
+        if tried > LISTED_STARTS {
+            return None;
+        }
+        let from = start.map_or(0, |at| at + 1);
+        if let Some(named) = declarators_after_first(line, from, header)
+            .and_then(|names| names.into_iter().find(|listed| listed.name == receiver))
+        {
+            return Some(named.type_text);
+        }
+    }
+    None
+}
+
 /// How many lines above a declaration whose type began earlier are read.
 const BEGUN_ABOVE_LINES: usize = 6;
 
@@ -1608,7 +2012,7 @@ fn data_member_type(
             let Some(code) = cpp_code_of(&cpp_literals_blanked(text, index, &non_code)) else {
                 continue;
             };
-            if !may_declare_cpp_receiver(&code, name) {
+            if !may_declare_cpp_receiver(&code, name) && !code.contains(',') {
                 continue;
             }
             let pattern = if code.is_ascii() {
@@ -1616,17 +2020,20 @@ fn data_member_type(
             } else {
                 unicode.get_or_init(|| build_declarator_regex(&escaped))
             };
-            let Some(caps) = pattern.captures(&code) else {
+            // `Table *index_, *data_;` declares both members (upstream #2698).
+            let declared = pattern
+                .captures(&code)
+                .filter(|caps| {
+                    caps.get(0)
+                        .is_some_and(|whole| declarator_terminator_ok(&code, whole.end()))
+                })
+                .map(|caps| {
+                    crate::name_matcher::cpp_declarator_type(caps.get(1).map_or("", |m| m.as_str()))
+                })
+                .or_else(|| cpp_listed_declarator(&code, name));
+            let Some(declared) = declared else {
                 continue;
             };
-            if !caps
-                .get(0)
-                .is_some_and(|whole| declarator_terminator_ok(&code, whole.end()))
-            {
-                continue;
-            }
-            let declared =
-                crate::name_matcher::cpp_declarator_type(caps.get(1).map_or("", |m| m.as_str()));
             let declared = declared.as_str();
             if normalize_cpp_type_name(declared).is_some_and(|normalized| normalized != "auto") {
                 return Some(CppWrittenType {
@@ -2435,5 +2842,67 @@ mod tests {
             "reqs"
         ));
         assert!(!cpp_ends_declaration_begun_above("  é<a>> reqs;", "reqs"));
+    }
+
+    #[test]
+    fn a_later_name_in_a_list_has_the_declarations_type() {
+        let listed = |line: &str, name: &str| cpp_listed_declarator(line, name);
+        assert_eq!(
+            listed(
+                "  ByteBuffer symbols_found, strings_found;",
+                "strings_found"
+            )
+            .as_deref(),
+            Some("ByteBuffer")
+        );
+        assert_eq!(
+            listed("Foo* a = nullptr, *b;", "b").as_deref(),
+            Some("Foo*")
+        );
+        assert_eq!(listed("Foo *a, b;", "b").as_deref(), Some("Foo"));
+        assert_eq!(listed("Bar a{1}, b(2);", "b").as_deref(), Some("Bar"));
+        assert_eq!(
+            listed("std::string *out, text;", "text").as_deref(),
+            Some("std::string")
+        );
+        assert_eq!(
+            listed("std::string text, *out;", "out").as_deref(),
+            Some("std::string*")
+        );
+        assert_eq!(
+            listed("Table *index_, *data_ GUARDED_BY(mu_);", "data_").as_deref(),
+            Some("Table*")
+        );
+        assert_eq!(
+            listed(
+                "for (Iter it = a.begin(), end = a.end(); it != end; ++it)",
+                "end"
+            )
+            .as_deref(),
+            Some("Iter")
+        );
+        assert_eq!(
+            listed("  std::function<void()> done, failed;", "failed").as_deref(),
+            Some("std::function<void()>")
+        );
+        // A comma in template arguments, arguments or an expression lists no
+        // name; the first name is the declarator pattern's.
+        assert_eq!(listed("std::map<K, V> m;", "V"), None);
+        assert_eq!(listed("Writer w(log, table, 3);", "table"), None);
+        assert_eq!(listed("x = f(a, b);", "b"), None);
+        assert_eq!(listed("ByteBuffer a, b;", "a"), None);
+        assert_eq!(listed("return a, b;", "b"), None);
+        assert_eq!(listed("Foo a, Bar::b;", "b"), None);
+        assert_eq!(listed("é a, b;", "b"), None);
+    }
+
+    #[test]
+    fn a_line_tries_a_bounded_number_of_starts() {
+        // Each `;` is a place a declaration may start: past the budget the
+        // line lists no name, so a line costs at most that many reads.
+        let line = format!("{} Foo a, b;", "x;".repeat(LISTED_STARTS + 1));
+        assert_eq!(cpp_listed_declarator(&line, "b"), None);
+        let line = format!("{} Foo a, b;", "x;".repeat(LISTED_STARTS - 2));
+        assert_eq!(cpp_listed_declarator(&line, "b").as_deref(), Some("Foo"));
     }
 }
