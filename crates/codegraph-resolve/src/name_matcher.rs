@@ -5214,13 +5214,54 @@ pub(crate) fn regex_escape(s: &str) -> String {
     out
 }
 
+/// cv-qualifiers and `__restrict`, before or after a declarator's `*` or
+/// `&` (upstream #2536 `CPP_DECLARATOR_CV`): `Iterator* const iter`,
+/// `Slice const& key`.
+const CPP_DECLARATOR_CV: &str = r"(?:const|volatile|__restrict__|__restrict)";
+
+/// What a pointer or reference declarator may carry after its `*` or `&`
+/// (upstream #2536 `CPP_DECLARATOR_ANNOTATION`): clang's and abseil's
+/// nullability annotations, and the ALL-CAPS macros the extractor blanks for
+/// the parser (protobuf's `Arena* PROTOBUF_NULLABLE arena`).
+const CPP_DECLARATOR_ANNOTATION: &str = r"(?:absl_nonnull|absl_nullable|absl_nullability_unknown|_Nonnull|_Nullable|_Null_unspecified|[A-Z][A-Z0-9]*_[A-Z0-9_]*)";
+
+/// The declarator pattern's parts, spelled with `word` for `\w`, `space` for
+/// `\s`, `boundary` for `\b` and `free` for a character no template
+/// argument list holds (`[^;=(){}]`).
+fn declarator_pattern(
+    escaped_receiver: &str,
+    word: &str,
+    space: &str,
+    boundary: &str,
+    free: &str,
+) -> String {
+    let cv = format!("{boundary}{CPP_DECLARATOR_CV}{boundary}");
+    let annotation = format!("{boundary}{CPP_DECLARATOR_ANNOTATION}{boundary}");
+    // A declared type as the pattern reads it, what it carries included:
+    // `const FieldDescriptor* PROTOBUF_NULLABLE*`.
+    let declared = format!(
+        r"[A-Za-z_][{word}:]*(?:{space}*<{free}+>)?(?:{space}*(?:{cv}|[*&]+(?:{space}*{annotation})*))*"
+    );
+    // An annotation macro's call after a declared name: leveldb's
+    // `VersionSet* const versions_ GUARDED_BY(mutex_);`.
+    let trailing = format!(r"{boundary}[A-Z][A-Z0-9]*_[A-Z0-9_]*{space}*\([^()]*\)");
+    format!(r"({declared}){space}*{boundary}{escaped_receiver}{boundary}(?:{space}*{trailing})*")
+}
+
 /// Declarator regex matching `Type recv`, `Type* recv`, `Type<X> recv`, etc.,
 /// requiring a declarator terminator after the receiver (`buildDeclaratorRegex`,
 /// `name-matcher.ts:506-510`). The terminator is matched manually (the regex
-/// crate has no lookahead), so this captures up to and through the receiver word.
+/// crate has no lookahead), so this captures up to and through the receiver
+/// word and the annotation calls after it. Qualifiers and annotations around
+/// the name are read past (upstream #2536), and [`cpp_declarator_type`]
+/// drops the annotations from the type.
 pub(crate) fn build_declarator_regex(escaped_receiver: &str) -> Regex {
-    Regex::new(&format!(
-        r"([A-Za-z_][\w:]*(?:\s*<[^;=(){{}}]+>)?(?:\s*[*&]+)?)\s*\b{escaped_receiver}\b"
+    Regex::new(&declarator_pattern(
+        escaped_receiver,
+        r"\w",
+        r"\s",
+        r"\b",
+        r"[^;=(){}]",
     ))
     .expect("declarator regex")
 }
@@ -5234,10 +5275,74 @@ pub(crate) fn build_declarator_regex(escaped_receiver: &str) -> Regex {
 pub(crate) fn build_ascii_declarator_regex(escaped_receiver: &str) -> Regex {
     // `\s` is `[\x09-\x0D\x20]` on ASCII, `\w` `[0-9A-Za-z_]`, and
     // `[^;=(){}]` every other ASCII character.
-    Regex::new(&format!(
-        r"([A-Za-z_][0-9A-Za-z_:]*(?:[\x09-\x0D\x20]*<[\x00-\x27\x2A-\x3A\x3C\x3E-\x7A\x7C\x7E\x7F]+>)?(?:[\x09-\x0D\x20]*[*&]+)?)[\x09-\x0D\x20]*(?-u:\b){escaped_receiver}(?-u:\b)"
+    Regex::new(&declarator_pattern(
+        escaped_receiver,
+        "0-9A-Za-z_",
+        r"[\x09-\x0D\x20]",
+        r"(?-u:\b)",
+        r"[\x00-\x27\x2A-\x3A\x3C\x3E-\x7A\x7C\x7E\x7F]",
     ))
     .expect("ASCII declarator regex")
+}
+
+/// A type the declarator pattern read, without the annotations it reads past
+/// after a `*` or `&`, outside template arguments (upstream #2536
+/// `cppDeclaratorType`): `Arena* PROTOBUF_NULLABLE` → `Arena*`. An ALL-CAPS
+/// word stands for an annotation only there, so a type's own name stays
+/// (`OS_HANDLE* const h`), and so do its cv-qualifiers, which what reads a
+/// type reads past. A type with nothing to drop comes back as it is.
+/// Linear in the text.
+pub(crate) fn cpp_declarator_type(text: &str) -> String {
+    static ANNOTATION: OnceLock<Regex> = OnceLock::new();
+    let annotation = ANNOTATION.get_or_init(|| {
+        Regex::new(&format!("^{CPP_DECLARATOR_ANNOTATION}$")).expect("declarator annotation")
+    });
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut depth = 0i64;
+    let mut after_pointer = false;
+    let mut dropped = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let starts_word = depth == 0
+            && (bytes[i] == b'_' || bytes[i].is_ascii_alphabetic())
+            && (i == 0 || !(is_regex_word_byte(bytes[i - 1]) || bytes[i - 1] == b':'));
+        if starts_word {
+            let mut end = i + 1;
+            while end < bytes.len() && is_regex_word_byte(bytes[end]) {
+                end += 1;
+            }
+            let word = &text[i..end];
+            if after_pointer && annotation.is_match(word) {
+                dropped = true;
+            } else {
+                out.push_str(word);
+                after_pointer = false;
+            }
+            i = end;
+            continue;
+        }
+        let c = text[i..].chars().next().unwrap_or(' ');
+        match c {
+            '<' => depth += 1,
+            '>' => depth -= 1,
+            '*' | '&' if depth == 0 => after_pointer = true,
+            _ if depth == 0 && !c.is_whitespace() => after_pointer = false,
+            _ => {}
+        }
+        out.push(c);
+        i += c.len_utf8();
+    }
+    if dropped {
+        out.split_whitespace().collect::<Vec<_>>().join(" ")
+    } else {
+        text.to_string()
+    }
+}
+
+/// Is `byte` an ASCII word character (`[0-9A-Za-z_]`)?
+fn is_regex_word_byte(byte: u8) -> bool {
+    byte == b'_' || byte.is_ascii_alphanumeric()
 }
 
 /// Whether `line` could match [`build_declarator_regex`]'s pattern for
@@ -5311,7 +5416,14 @@ pub(crate) fn normalize_cpp_type_name(raw: &str) -> Option<String> {
         .filter(|word| {
             !matches!(
                 *word,
-                "const" | "volatile" | "mutable" | "typename" | "class" | "struct"
+                "const"
+                    | "volatile"
+                    | "mutable"
+                    | "typename"
+                    | "class"
+                    | "struct"
+                    | "__restrict"
+                    | "__restrict__"
             )
         })
         .collect::<Vec<_>>()
@@ -5796,7 +5908,8 @@ pub(crate) fn infer_cpp_receiver_type(
                     .is_some_and(|whole| declarator_terminator_ok(&line, whole.end()))
             });
         if let Some(caps) = declarator {
-            let raw = caps.get(1).map_or("", |m| m.as_str());
+            let raw = cpp_declarator_type(caps.get(1).map_or("", |m| m.as_str()));
+            let raw = raw.as_str();
             match normalize_cpp_type_name(raw) {
                 Some(normalized) if normalized == "auto" => {
                     // `auto x = Foo::instance();` — recover the type from the
@@ -5964,7 +6077,8 @@ pub(crate) fn infer_cpp_receiver_type(
             if !declarator_terminator_ok(&line, whole.end()) {
                 continue;
             }
-            let raw = caps.get(1).map_or("", |m| m.as_str());
+            let raw = cpp_declarator_type(caps.get(1).map_or("", |m| m.as_str()));
+            let raw = raw.as_str();
             if let Some(normalized) = normalize_cpp_type_name(raw).filter(|n| n != "auto") {
                 let in_caller_scope =
                     is_cpp_callers_declaration(&header_path, i as i64 + 1, reference, context);
@@ -18592,6 +18706,21 @@ mod tests {
         }
     }
 
+    /// A declared type keeps its cv-qualifiers and its own ALL-CAPS name, and
+    /// loses the annotations after a `*` or `&` (upstream #2536).
+    #[test]
+    fn a_declarator_type_drops_the_annotations_after_a_pointer() {
+        assert_eq!(cpp_declarator_type("Arena* PROTOBUF_NULLABLE"), "Arena*");
+        assert_eq!(cpp_declarator_type("Arena* absl_nonnull"), "Arena*");
+        assert_eq!(cpp_declarator_type("OS_HANDLE* const"), "OS_HANDLE* const");
+        assert_eq!(cpp_declarator_type("Iterator* const"), "Iterator* const");
+        assert_eq!(
+            cpp_declarator_type("Map<A* NOT_DROPPED>* PROTOBUF_NONNULL*"),
+            "Map<A* NOT_DROPPED>* *"
+        );
+        assert_eq!(cpp_declarator_type("Größe* MY_NULLABLE"), "Größe*");
+    }
+
     /// The C++ receiver scan compiles its declarator and rebinding patterns
     /// only once a line could match them (W4d end, leveldb): every line
     /// either pattern matches is admitted, and the call lines are not.
@@ -18622,6 +18751,12 @@ mod tests {
             "  Foo::db",
             "  return db;",
             "  Größe db;",
+            // Qualifiers and annotations around the name (upstream #2536).
+            "  Iterator* const db = x;",
+            "  Slice const& db;",
+            "  Arena* PROTOBUF_NULLABLE db",
+            "  VersionSet* const db GUARDED_BY(mu_);",
+            "  T* __restrict db;",
         ];
         let (mut declared, mut rebound) = (0, 0);
         for line in lines.iter().chain(&calls) {
@@ -18634,7 +18769,7 @@ mod tests {
                 assert!(may_rebind_cpp_receiver(line, receiver), "{line}");
             }
         }
-        assert_eq!((declared, rebound), (12, 4));
+        assert_eq!((declared, rebound), (17, 4));
         // On an ASCII line the ASCII-spelled pattern captures what the Unicode
         // one captures.
         let ascii = build_ascii_declarator_regex(&escaped);

@@ -451,14 +451,19 @@ fn first_single_colon_name(bytes: &[u8], start: usize) -> Option<((usize, usize)
 fn declared_type_tail(head: &str) -> Option<String> {
     static TAIL: OnceLock<Regex> = OnceLock::new();
     let tail = TAIL.get_or_init(|| {
-        Regex::new(
-            r"([A-Za-z_][0-9A-Za-z_:]*(?:[\t\n\x0B\x0C\r ]*<[^;=(){}]+>)?(?:[\t\n\x0B\x0C\r ]*[*&]+)?)[\t\n\x0B\x0C\r ]*$",
-        )
+        // The declarator pattern's type (upstream #2536 `CPP_DECLARATOR_TYPE`),
+        // qualifiers and annotations included, at the end of the text.
+        let cv = r"(?-u:\b)(?:const|volatile|__restrict__|__restrict)(?-u:\b)";
+        let annotation = r"(?-u:\b)(?:absl_nonnull|absl_nullable|absl_nullability_unknown|_Nonnull|_Nullable|_Null_unspecified|[A-Z][A-Z0-9]*_[A-Z0-9_]*)(?-u:\b)";
+        let space = r"[\t\n\x0B\x0C\r ]";
+        Regex::new(&format!(
+            r"([A-Za-z_][0-9A-Za-z_:]*(?:{space}*<[^;=(){{}}]+>)?(?:{space}*(?:{cv}|[*&]+(?:{space}*{annotation})*))*){space}*$"
+        ))
         .expect("declared type tail")
     });
     tail.captures(head)
         .and_then(|caps| caps.get(1))
-        .map(|found| found.as_str().to_string())
+        .map(|found| crate::name_matcher::cpp_declarator_type(found.as_str()))
 }
 
 /// Where the C or C++ string or character literal opening at `bytes[start]`
@@ -1468,7 +1473,9 @@ fn data_member_type(
             {
                 continue;
             }
-            let declared = caps.get(1).map_or("", |m| m.as_str());
+            let declared =
+                crate::name_matcher::cpp_declarator_type(caps.get(1).map_or("", |m| m.as_str()));
+            let declared = declared.as_str();
             if normalize_cpp_type_name(declared).is_some_and(|normalized| normalized != "auto") {
                 return Some(CppWrittenType {
                     text: declared.to_string(),
