@@ -758,12 +758,20 @@ const TEMPLATE_ARGUMENTS_BUDGET: usize = 4096;
 /// #2553 `cppTemplateArgumentsEnd`). A template's `<` is written right after
 /// a name, and its `>` comes before the bracket around it closes: protobuf's
 /// `{"declare", has_bit_word_index < 0 ? … : ""}` was read as one argument,
-/// the `<` holding the rest open. A list is looked for in the next
-/// [`TEMPLATE_ARGUMENTS_BUDGET`] characters; one longer is read as no list,
-/// so splitting a text costs at most that much per `<`.
+/// the `<` holding the rest open. So is an explicit type argument list after
+/// a `.` or a `::`, Java's `Collections.<String, Integer>emptyMap()` and
+/// Rust's `convert::<u8, u16>(x)`, though not a half-open range's `..<`
+/// (KEEP-RUST: upstream opens a list only after a name, splitting those at
+/// their commas). A list is looked for in
+/// the next [`TEMPLATE_ARGUMENTS_BUDGET`] characters; one longer is read as
+/// no list, so splitting a text costs at most that much per `<`.
 fn template_arguments_end(chars: &[char], at: usize) -> Option<usize> {
     let after_name = at > 0 && (chars[at - 1] == '_' || chars[at - 1].is_ascii_alphanumeric());
-    if !after_name || matches!(chars.get(at + 1), Some('<' | '=')) {
+    // Not Swift's or Kotlin's half-open range, `0..<n`.
+    let after_member = at > 1
+        && ((chars[at - 1] == '.' && chars[at - 2] != '.')
+            || (chars[at - 1] == ':' && chars[at - 2] == ':'));
+    if !(after_name || after_member) || matches!(chars.get(at + 1), Some('<' | '=')) {
         return None;
     }
     let end = chars.len().min(at + TEMPLATE_ARGUMENTS_BUDGET);
@@ -1114,6 +1122,20 @@ mod tests {
         assert_eq!(
             split("std::map<A<B>, C> m, int n"),
             ["std::map<A<B>, C> m", "int n"]
+        );
+    }
+
+    #[test]
+    fn a_half_open_range_opens_no_template() {
+        // Swift's and Kotlin's `..<` compares nothing and opens no list, even
+        // with a `>` later in the arguments.
+        assert_eq!(
+            split_cpp_top_level("0..<count, x > 0"),
+            ["0..<count", "x > 0"]
+        );
+        assert_eq!(
+            split_cpp_top_level("Collections.<K, V>of(), 0..<n"),
+            ["Collections.<K, V>of()", "0..<n"]
         );
     }
 
