@@ -701,6 +701,23 @@ mod tests {
     /// `calls` parked calls `cK.Value()` in an unchanged file, and the
     /// refresh of a change of `src/A.cs` from `old` to `new` values.
     fn value_refresh(n: usize, calls: usize, old: &[&str], new: &[&str]) -> CsharpRefresh {
+        let with = |values: &[&str]| CsharpSurface {
+            values: values.iter().map(|s| s.to_string()).collect(),
+            ..CsharpSurface::default()
+        };
+        parked_refresh(n, calls, "Value", with(old), with(new))
+    }
+
+    /// A store holding `n` parked C# method-group values `oK.<member>` and
+    /// `calls` parked calls `cK.<member>()` in an unchanged file, and the
+    /// refresh of a change of `src/A.cs`'s row from `old` to `new`.
+    fn parked_refresh(
+        n: usize,
+        calls: usize,
+        member: &str,
+        old: CsharpSurface,
+        new: CsharpSurface,
+    ) -> CsharpRefresh {
         let dir = std::env::temp_dir().join(format!(
             "cg-csharp-value-sites-{}-{}",
             std::process::id(),
@@ -718,7 +735,7 @@ mod tests {
             .map(|k| codegraph_core::types::UnresolvedRef {
                 id: None,
                 from_node_id: reader.id.clone(),
-                reference_name: format!("o{k}.Value"),
+                reference_name: format!("o{k}.{member}"),
                 reference_kind: codegraph_core::types::EdgeKind::References,
                 line: 4 + k as i64,
                 col: 8,
@@ -732,7 +749,7 @@ mod tests {
         parked.extend((0..calls).map(|k| codegraph_core::types::UnresolvedRef {
             id: None,
             from_node_id: reader.id.clone(),
-            reference_name: format!("c{k}.Value"),
+            reference_name: format!("c{k}.{member}"),
             reference_kind: codegraph_core::types::EdgeKind::Calls,
             line: 4 + (n + k) as i64,
             col: 8,
@@ -743,15 +760,11 @@ mod tests {
             reference_subkind: None,
         }));
         store.insert_unresolved_refs(&parked).unwrap();
-        let with = |values: &[&str]| CsharpSurface {
-            values: values.iter().map(|s| s.to_string()).collect(),
-            ..CsharpSurface::default()
-        };
         let refresh = csharp_refresh(
             &store,
             &dir,
             1 << 20,
-            &change(with(old), with(new)),
+            &change(old, new),
             &HashSet::from(["src/A.cs".to_string()]),
             &BTreeSet::new(),
             false,
@@ -811,6 +824,21 @@ mod tests {
             600,
             "a value that moves retries the groups"
         );
+    }
+
+    /// A type whose base list no longer reaches a middle type stops being
+    /// hidden by the middle type's value member from its bases' methods:
+    /// the parked method groups of the value's name are retried at their
+    /// sites, and none of its parked calls.
+    #[test]
+    fn a_value_member_no_longer_reached_retries_only_the_method_groups_of_its_name() {
+        let row = |holder_base: &str| CsharpSurface {
+            heads: vec![head("Holder", &[holder_base]), head("Mid", &["Base"])],
+            values: vec!["Lib::Mid::Run".to_string()],
+            ..CsharpSurface::default()
+        };
+        let refresh = parked_refresh(600, 300, "Run", row("Mid"), row("Base"));
+        assert_eq!(refresh.sites.len(), 600, "the groups alone are retried");
     }
 
     #[test]
