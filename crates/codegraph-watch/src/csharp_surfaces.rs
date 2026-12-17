@@ -700,10 +700,10 @@ mod tests {
         );
     }
 
-    /// A store holding `n` parked C# method-group values `oK.Value` in an
-    /// unchanged file, and the refresh of a change of `src/A.cs` from `old`
-    /// to `new` values.
-    fn value_refresh(n: usize, old: &[&str], new: &[&str]) -> CsharpRefresh {
+    /// A store holding `n` parked C# method-group values `oK.Value` and
+    /// `calls` parked calls `cK.Value()` in an unchanged file, and the
+    /// refresh of a change of `src/A.cs` from `old` to `new` values.
+    fn value_refresh(n: usize, calls: usize, old: &[&str], new: &[&str]) -> CsharpRefresh {
         let dir = std::env::temp_dir().join(format!(
             "cg-csharp-value-sites-{}-{}",
             std::process::id(),
@@ -717,7 +717,7 @@ mod tests {
         let mut reader = node(NodeKind::Method, "Read", "Noise::Read", 3);
         reader.file_path = "src/Noise.cs".to_string();
         store.upsert_nodes(&[reader.clone()]).unwrap();
-        let parked: Vec<codegraph_core::types::UnresolvedRef> = (0..n)
+        let mut parked: Vec<codegraph_core::types::UnresolvedRef> = (0..n)
             .map(|k| codegraph_core::types::UnresolvedRef {
                 id: None,
                 from_node_id: reader.id.clone(),
@@ -732,6 +732,19 @@ mod tests {
                 reference_subkind: None,
             })
             .collect();
+        parked.extend((0..calls).map(|k| codegraph_core::types::UnresolvedRef {
+            id: None,
+            from_node_id: reader.id.clone(),
+            reference_name: format!("c{k}.Value"),
+            reference_kind: codegraph_core::types::EdgeKind::Calls,
+            line: 4 + (n + k) as i64,
+            col: 8,
+            candidates: None,
+            file_path: reader.file_path.clone(),
+            language: Language::CSharp,
+            is_function_ref: false,
+            reference_subkind: None,
+        }));
         store.insert_unresolved_refs(&parked).unwrap();
         let with = |values: &[&str]| CsharpSurface {
             values: values.iter().map(|s| s.to_string()).collect(),
@@ -761,25 +774,46 @@ mod tests {
     fn only_a_value_member_that_leaves_retries_the_parked_references_of_its_name() {
         let came = value_refresh(
             600,
+            0,
             &["Lib::Other::Stay"],
             &["Lib::Other::Stay", "Lib::Holder::Value"],
         );
         assert_eq!(came.sites.len(), 0, "a value that comes retries no site");
         assert!(came.names.contains("Value"), "{:?}", came.names);
-        let went = value_refresh(600, &["Lib::Holder::Value"], &[]);
+        let went = value_refresh(600, 0, &["Lib::Holder::Value"], &[]);
         assert_eq!(
             went.sites.len(),
             600,
             "a value that goes retries every site"
         );
         assert!(went.names.contains("Value"), "{:?}", went.names);
-        let moved = value_refresh(600, &["Lib::Holder::Value"], &["Lib::Other::Value"]);
+        let moved = value_refresh(600, 0, &["Lib::Holder::Value"], &["Lib::Other::Value"]);
         assert_eq!(
             moved.sites.len(),
             600,
             "a value that moves retries every site"
         );
         assert!(moved.names.contains("Value"), "{:?}", moved.names);
+    }
+
+    /// No call resolves to a property, field, constant or event, nor past
+    /// one, so a value member that goes or moves retries the parked method
+    /// groups of its name and none of the parked calls.
+    #[test]
+    fn a_value_member_that_leaves_retries_only_the_method_groups_of_its_name() {
+        let went = value_refresh(600, 300, &["Lib::Holder::Value"], &[]);
+        assert_eq!(went.sites.len(), 600, "a value that goes retries the groups");
+        let moved = value_refresh(
+            600,
+            300,
+            &["Lib::Holder::Value"],
+            &["Lib::Other::Value"],
+        );
+        assert_eq!(
+            moved.sites.len(),
+            600,
+            "a value that moves retries the groups"
+        );
     }
 
     #[test]
