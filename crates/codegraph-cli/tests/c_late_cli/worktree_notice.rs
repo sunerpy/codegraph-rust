@@ -290,36 +290,63 @@ fn a_worktree_with_its_own_index_gets_no_notice() {
     assert_eq!(value["worktreeMismatch"], Value::Null, "{value}");
 }
 
-/// A worktree the main checkout does not ignore is indexed with it, so its
-/// files are in the answer: nothing is said about it until the scan skips
-/// nested worktrees.
+/// A worktree the main checkout does not ignore, and the scan does not read
+/// as one, is indexed with it, so its files are in the answer: no notice.
+///
+/// The scan skips a linked worktree whose `.git` file names a
+/// `.git/worktrees/` entry (`codegraph_core::config::is_linked_worktree_dir`),
+/// so a worktree of a checkout with a `.git` directory never has its files in
+/// the main index. Here the main checkout keeps its git directory apart
+/// (`git init --separate-git-dir`): its worktrees' `.git` files name
+/// `<that directory>/worktrees/<name>`, which the scan reads as no worktree and
+/// the notice, comparing it with the main checkout's own `.git` file, reads as
+/// one. The worktree the main checkout ignores is the control: the index holds
+/// none of its files, so the same reading gives the notice there.
 #[test]
 fn a_worktree_whose_files_the_main_index_holds_gets_no_notice() {
     if !git_runs("a_worktree_whose_files_the_main_index_holds_gets_no_notice") {
         return;
     }
     let scratch = Scratch::new("held");
-    let main = scratch.path().join("main");
-    repo(
-        &scratch,
-        &main,
-        &[("src/a.ts", "export function mainOnly() { return 1; }\n")],
-    );
-    git(
-        &scratch,
-        &main,
-        &["worktree", "add", "-q", "-b", "feature", "wt"],
-    );
+    let main = scratch.dir("main");
+    let git_dir = scratch.dir("gitdirs").join("main.git");
+    let separate = format!("--separate-git-dir={}", path_arg(&git_dir));
+    git(&scratch, &main, &["init", "-q", "-b", "main", &separate]);
+    git(&scratch, &main, &["config", "commit.gpgsign", "false"]);
+    fs::write(main.join(".gitignore"), "ignored/\n").unwrap();
+    fs::create_dir_all(main.join("src")).unwrap();
+    fs::write(
+        main.join("src/a.ts"),
+        "export function mainOnly() { return 1; }\n",
+    )
+    .unwrap();
+    git(&scratch, &main, &["add", "-A"]);
+    git(&scratch, &main, &["commit", "-q", "-m", "fixture"]);
+    for (name, branch) in [("wt", "feature"), ("ignored", "other")] {
+        git(
+            &scratch,
+            &main,
+            &["worktree", "add", "-q", "-b", branch, name],
+        );
+    }
     init(&scratch, &main);
-    let files = codegraph(&scratch, &main, &["files", "--json", "-p", path_arg(&main)]);
+    let files = stdout(&codegraph(
+        &scratch,
+        &main,
+        &["files", "--json", "-p", path_arg(&main)],
+    ));
     assert!(
-        stdout(&files).contains("wt/src/a.ts"),
-        "the fixture expects the main index to hold the worktree's files: {}",
-        stdout(&files)
+        files.contains("wt/src/a.ts"),
+        "the fixture expects the main index to hold the worktree's files: {files}"
     );
+    assert!(!files.contains("ignored/src/a.ts"), "{files}");
     let mut session = Session::direct(&scratch, &main.join("wt"), "held");
     let search = session.call("codegraph_search", json!({ "query": "mainOnly" }));
     assert_no_notice("held worktree", &search);
+    session.finish();
+    let mut session = Session::direct(&scratch, &main.join("ignored"), "not-held");
+    let search = session.call("codegraph_search", json!({ "query": "mainOnly" }));
+    assert_notice_first("ignored worktree", &search);
     session.finish();
 }
 
