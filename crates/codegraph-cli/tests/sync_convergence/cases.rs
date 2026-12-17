@@ -6145,6 +6145,92 @@ pub fn cpp_base_of_a_held_class_gains_a_method_past_the_tail_ceiling() -> Case {
         .edge_after("function ns::Walk", "calls", "method ns::Base::Next")
 }
 
+const CPP_ALIAS_USING_ITERATOR: &str = "#include \"ns/iter.h\"\nnamespace ns {\nnamespace inner {\nusing IterPtr = Iterator*;\n}  // namespace inner\n}  // namespace ns\n";
+const CPP_WALK_THROUGH_ALIAS_USING: &str = "#include \"ns/alias.h\"\nnamespace ns {\nnamespace inner {\nvoid Walk(IterPtr it) {\n  it->Next();\n}\n}  // namespace inner\n}  // namespace ns\n";
+const CPP_ALIAS_TYPEDEF_ITERATOR: &str = "#include \"ns/iter.h\"\nnamespace ns {\nnamespace inner {\ntypedef Iterator Iter;\n}  // namespace inner\n}  // namespace ns\n";
+const CPP_WALK_THROUGH_ALIAS_TYPEDEF: &str = "#include \"ns/alias.h\"\nnamespace ns {\nnamespace inner {\nvoid Walk(Iter* it) {\n  it->Next();\n}\n}  // namespace inner\n}  // namespace ns\n";
+
+/// Upstream #2493: an unchanged walker writes only an alias another header
+/// declares in `ns::inner` for `Iterator`; a third header gains
+/// `ns::inner::Iterator`, the class the alias's type now names, which lacks
+/// the method, so `it->Next()` has no edge, as on a fresh index.
+fn cpp_alias_of_a_declared_type_gains_a_nearer_class(
+    alias: &'static str,
+    walk: &'static str,
+) -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("ns/iter.h", CPP_OUTER_ITERATOR)
+        .file("ns/alias.h", alias)
+        .file("ns/inner/walk.cc", walk)
+        .write("ns/inner/iter2.h", CPP_INNER_ITERATOR)
+        .edge_before(
+            "function ns::inner::Walk",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+        .no_edge_after(
+            "function ns::inner::Walk",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+}
+
+/// [`cpp_alias_of_a_declared_type_gains_a_nearer_class`] the other way: the
+/// nearer class goes, and `it->Next()` reaches the outer class's method.
+fn cpp_alias_of_a_declared_type_loses_a_nearer_class(
+    alias: &'static str,
+    walk: &'static str,
+) -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("ns/iter.h", CPP_OUTER_ITERATOR)
+        .file("ns/alias.h", alias)
+        .file("ns/inner/walk.cc", walk)
+        .file("ns/inner/iter2.h", CPP_INNER_ITERATOR)
+        .remove("ns/inner/iter2.h")
+        .no_edge_before(
+            "function ns::inner::Walk",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+        .edge_after(
+            "function ns::inner::Walk",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+}
+
+/// The alias is `using IterPtr = Iterator*;`.
+pub fn cpp_using_alias_of_a_declared_type_gains_a_nearer_class() -> Case {
+    cpp_alias_of_a_declared_type_gains_a_nearer_class(
+        CPP_ALIAS_USING_ITERATOR,
+        CPP_WALK_THROUGH_ALIAS_USING,
+    )
+}
+
+/// [`cpp_using_alias_of_a_declared_type_gains_a_nearer_class`] the other way.
+pub fn cpp_using_alias_of_a_declared_type_loses_a_nearer_class() -> Case {
+    cpp_alias_of_a_declared_type_loses_a_nearer_class(
+        CPP_ALIAS_USING_ITERATOR,
+        CPP_WALK_THROUGH_ALIAS_USING,
+    )
+}
+
+/// The alias is `typedef Iterator Iter;`.
+pub fn cpp_typedef_of_a_declared_type_gains_a_nearer_class() -> Case {
+    cpp_alias_of_a_declared_type_gains_a_nearer_class(
+        CPP_ALIAS_TYPEDEF_ITERATOR,
+        CPP_WALK_THROUGH_ALIAS_TYPEDEF,
+    )
+}
+
+/// [`cpp_typedef_of_a_declared_type_gains_a_nearer_class`] the other way.
+pub fn cpp_typedef_of_a_declared_type_loses_a_nearer_class() -> Case {
+    cpp_alias_of_a_declared_type_loses_a_nearer_class(
+        CPP_ALIAS_TYPEDEF_ITERATOR,
+        CPP_WALK_THROUGH_ALIAS_TYPEDEF,
+    )
+}
+
 /// Upstream #2176 (W4-CPP-07): a namespace alias another header writes
 /// moves, so the unchanged caller's `py::print("hi")` reaches the other
 /// namespace's `print`.
