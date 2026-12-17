@@ -6231,6 +6231,42 @@ pub fn cpp_typedef_of_a_declared_type_loses_a_nearer_class() -> Case {
     )
 }
 
+/// A walker naming its receiver's type through a `typedef` of its own.
+const CPP_WALK_LOCAL_TYPEDEF: &str = cpp_inner_walk!(
+    "",
+    "  typedef Iterator It;\n  It* it = nullptr;\n  it->Next();\n"
+);
+/// A walker naming its receiver's type through a `using` alias of its own.
+const CPP_WALK_LOCAL_USING: &str = cpp_inner_walk!(
+    "",
+    "  using It = Iterator;\n  It* it = nullptr;\n  it->Next();\n"
+);
+
+/// Upstream #2493: the walker declares its receiver with an alias it
+/// writes itself, which the index holds no node of; the class the alias's
+/// type names moves nearer, and lacks the method.
+pub fn cpp_local_typedef_of_a_declared_type_gains_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_gains_a_nearer_class(CPP_WALK_LOCAL_TYPEDEF)
+}
+
+/// [`cpp_local_typedef_of_a_declared_type_gains_a_nearer_class`] the other
+/// way.
+pub fn cpp_local_typedef_of_a_declared_type_loses_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_loses_a_nearer_class(CPP_WALK_LOCAL_TYPEDEF)
+}
+
+/// [`cpp_local_typedef_of_a_declared_type_gains_a_nearer_class`] with
+/// `using It = Iterator;`.
+pub fn cpp_local_using_alias_of_a_declared_type_gains_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_gains_a_nearer_class(CPP_WALK_LOCAL_USING)
+}
+
+/// [`cpp_local_using_alias_of_a_declared_type_gains_a_nearer_class`] the
+/// other way.
+pub fn cpp_local_using_alias_of_a_declared_type_loses_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_loses_a_nearer_class(CPP_WALK_LOCAL_USING)
+}
+
 /// Upstream #2176 (W4-CPP-07): a namespace alias another header writes
 /// moves, so the unchanged caller's `py::print("hi")` reaches the other
 /// namespace's `print`.
