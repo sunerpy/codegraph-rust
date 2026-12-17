@@ -909,7 +909,8 @@ to match.
   an interface its base interfaces; an explicit interface implementation
   (`int IA.Level`, `void IFoo.Stop()`) is no member of its type by its name,
   so a method group, a call through a typed receiver and a `this.` or `base.`
-  call on the type reach the member its bases declare, as C# binds them
+  call on the type reach the member its base classes declare, before any
+  interface it lists, as C# binds them
   (colby's `resolveMethodOnType` takes the explicit implementation the type
   declares). Of namesake receiver types in
   different namespaces the one the file sees is walked when it sees exactly
