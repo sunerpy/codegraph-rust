@@ -413,8 +413,9 @@ pub(crate) enum CppTypedCall {
 ///    that class derives from.
 ///  - [`CppTypedCall::NoEdge`]: no project method is called: the type is a
 ///    template parameter's, a library type (`std::unique_ptr<std::deque<…>>`)
-///    or an alias of one, or a class that lacks the method (but a class
-///    template's specialization may declare it, so not there).
+///    or an alias of one, or a class that surely lacks the method
+///    ([`cpp_lacks_method`]: not when a class template's specialization or a
+///    base the index doesn't link may declare it; upstream #2530).
 ///  - [`CppTypedCall::AsBefore`]: `raw` declares no such holder, or the type
 ///    it holds is none the project declares (a generated message, a class
 ///    the index doesn't name).
@@ -472,7 +473,7 @@ pub(crate) fn match_cpp_held_type_call(
             ResolvedBy::InstanceMethod,
         ));
     }
-    if template_parameters_around(&node, context).is_empty() {
+    if cpp_lacks_method(&node, context) {
         CppTypedCall::NoEdge
     } else {
         CppTypedCall::AsBefore
@@ -491,9 +492,8 @@ pub(crate) fn match_cpp_held_type_call(
 /// inherits `Valid` from `IteratorBase`.
 ///  - [`CppTypedCall::Call`]: the member of that class, or of a class it
 ///    derives from.
-///  - [`CppTypedCall::NoEdge`]: that class has no such method, and is no
-///    class template, and every base on the way is known
-///    ([`cpp_bases_known`]): protobuf's descriptor accessors aren't indexed,
+///  - [`CppTypedCall::NoEdge`]: that class surely has no such method
+///    ([`cpp_lacks_method`]): protobuf's descriptor accessors aren't indexed,
 ///    and `field->full_name()` reached unrelated classes' by the method's
 ///    name.
 ///  - [`CppTypedCall::AsBefore`]: the declaration may be another variable's
@@ -553,11 +553,21 @@ pub(crate) fn match_cpp_declared_type_call(
             ResolvedBy::InstanceMethod,
         ));
     }
-    if template_parameters_around(&class, context).is_empty() && cpp_bases_known(&class, context) {
+    if cpp_lacks_method(&class, context) {
         CppTypedCall::NoEdge
     } else {
         CppTypedCall::AsBefore
     }
+}
+
+/// Whether a C++ class with no method of a name, its own or one it inherits
+/// through its base edges, surely has none (upstream #2530
+/// `cppLacksMethod`): it is no class template, whose specializations may
+/// declare members the template doesn't, and every base on the way is one
+/// the walk follows ([`cpp_bases_known`]). The held types and the declared
+/// types share this one verdict.
+fn cpp_lacks_method(class: &Node, context: &dyn ResolutionContext) -> bool {
+    template_parameters_around(class, context).is_empty() && cpp_bases_known(class, context)
 }
 
 /// The base specifiers a C or C++ class declaration writes (`public
