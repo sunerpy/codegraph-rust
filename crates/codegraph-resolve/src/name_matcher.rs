@@ -5226,8 +5226,8 @@ const CPP_DECLARATOR_CV: &str = r"(?:const|volatile|__restrict__|__restrict)";
 const CPP_DECLARATOR_ANNOTATION: &str = r"(?:absl_nonnull|absl_nullable|absl_nullability_unknown|_Nonnull|_Nullable|_Null_unspecified|[A-Z][A-Z0-9]*_[A-Z0-9_]*)";
 
 /// The declarator pattern's parts, spelled with `word` for `\w`, `space` for
-/// `\s`, `boundary` for `\b` and `free` for a character no template
-/// argument list holds (`[^;=(){}]`).
+/// `\s`, `boundary` for `\b` and `free` for a character of a template
+/// argument list that opens or closes none (`[^<>;=(){}]`).
 fn declarator_pattern(
     escaped_receiver: &str,
     word: &str,
@@ -5239,8 +5239,13 @@ fn declarator_pattern(
     let annotation = format!("{boundary}{CPP_DECLARATOR_ANNOTATION}{boundary}");
     // A declared type as the pattern reads it, what it carries included:
     // `const FieldDescriptor* PROTOBUF_NULLABLE*`.
+    // A template argument list, nested up to three deep, its `<`s and `>`s
+    // paired (upstream #2553 `CPP_TEMPLATE_ARGUMENTS`): on a line declaring
+    // `const std::vector<A*>& a, const std::vector<B>& b` the list read for
+    // `b` is `<B>`.
+    let arguments = format!("<(?:{free}|<(?:{free}|<{free}*>)*>)*>");
     let declared = format!(
-        r"[A-Za-z_][{word}:]*(?:{space}*<{free}+>)?(?:{space}*(?:{cv}|[*&]+(?:{space}*{annotation})*))*"
+        r"[A-Za-z_][{word}:]*(?:{space}*{arguments})?(?:{space}*(?:{cv}|[*&]+(?:{space}*{annotation})*))*"
     );
     // An annotation macro's call after a declared name: leveldb's
     // `VersionSet* const versions_ GUARDED_BY(mutex_);`.
@@ -5261,7 +5266,7 @@ pub(crate) fn build_declarator_regex(escaped_receiver: &str) -> Regex {
         r"\w",
         r"\s",
         r"\b",
-        r"[^;=(){}]",
+        r"[^<>;=(){}]",
     ))
     .expect("declarator regex")
 }
@@ -5274,13 +5279,13 @@ pub(crate) fn build_declarator_regex(escaped_receiver: &str) -> Regex {
 /// over v0.54.0 at 32 threads (W4d end).
 pub(crate) fn build_ascii_declarator_regex(escaped_receiver: &str) -> Regex {
     // `\s` is `[\x09-\x0D\x20]` on ASCII, `\w` `[0-9A-Za-z_]`, and
-    // `[^;=(){}]` every other ASCII character.
+    // `[^<>;=(){}]` every other ASCII character.
     Regex::new(&declarator_pattern(
         escaped_receiver,
         "0-9A-Za-z_",
         r"[\x09-\x0D\x20]",
         r"(?-u:\b)",
-        r"[\x00-\x27\x2A-\x3A\x3C\x3E-\x7A\x7C\x7E\x7F]",
+        r"[\x00-\x27\x2A-\x3A\x3F-\x7A\x7C\x7E\x7F]",
     ))
     .expect("ASCII declarator regex")
 }
@@ -5376,7 +5381,7 @@ fn may_rebind_cpp_receiver(line: &str, receiver: &str) -> bool {
 /// `std::unique_ptr<BlobContents>>>& blob_reqs` under
 /// `autovector<std::pair<BlobRangeReadRequest*,`), or the text is an
 /// expression (`i < a->b->c`).
-fn cpp_type_began_above(type_name: &str) -> bool {
+pub(crate) fn cpp_type_began_above(type_name: &str) -> bool {
     let mut depth = 0usize;
     for c in type_name.chars() {
         match c {
@@ -6020,6 +6025,14 @@ pub(crate) fn infer_cpp_receiver_type(
                     }
                     return cpp_declared_type(&text, element_type, true, reference, context, found);
                 }
+            }
+            // The end of a declaration begun on an earlier line, maybe the
+            // receiver's: one found further up may be another variable
+            // (upstream #2553).
+            if let Some(found) = found.as_deref_mut()
+                && crate::cpp_receivers::cpp_ends_declaration_begun_above(&line, receiver_name)
+            {
+                found.shadowed = true;
             }
             if let Some(found) = found.as_deref_mut()
                 && may_rebind_cpp_receiver(&line, receiver_name)

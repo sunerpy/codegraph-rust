@@ -695,11 +695,21 @@ pub(crate) fn match_cpp_global_name(
     ))
 }
 
-/// Split `a, f(b, c), d<e, f>` at its top-level commas.
+/// Split `a, f(b, c), d<e, f>` at its top-level commas. A `<` nests only
+/// when it opens template arguments ([`template_arguments_end`]): a
+/// comparison or shift in an argument opens nothing (upstream #2553).
 pub(crate) fn split_cpp_top_level(text: &str) -> Vec<String> {
+    split_at_top_level_commas(text)
+}
+
+/// [`split_cpp_top_level`], shared with `overloads::split_top_level`.
+pub(crate) fn split_at_top_level_commas(text: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
     let mut depth = 0usize;
+    // Where each template argument list open around the current character
+    // closes.
+    let mut closes: Vec<usize> = Vec::new();
     let mut current = String::new();
     let mut i = 0usize;
     while i < chars.len() {
@@ -714,12 +724,19 @@ pub(crate) fn split_cpp_top_level(text: &str) -> Vec<String> {
             continue;
         }
         match c {
-            '(' | '[' | '{' | '<' => depth += 1,
+            '(' | '[' | '{' => depth += 1,
             ')' | ']' | '}' => depth = depth.saturating_sub(1),
-            '>' if i == 0 || chars[i - 1] != '-' => depth = depth.saturating_sub(1),
+            '<' => {
+                if let Some(end) = template_arguments_end(&chars, i) {
+                    closes.push(end);
+                }
+            }
+            '>' if closes.last() == Some(&i) => {
+                closes.pop();
+            }
             _ => {}
         }
-        if c == ',' && depth == 0 {
+        if c == ',' && depth == 0 && closes.is_empty() {
             out.push(current.trim().to_string());
             current.clear();
         } else {
@@ -731,6 +748,56 @@ pub(crate) fn split_cpp_top_level(text: &str) -> Vec<String> {
         out.push(current.trim().to_string());
     }
     out
+}
+
+/// How far past a `<` its template argument list is looked for.
+const TEMPLATE_ARGUMENTS_BUDGET: usize = 4096;
+
+/// Where the template argument list the `<` at `chars[at]` opens closes:
+/// the index of its `>`, or `None` when the `<` compares or shifts (upstream
+/// #2553 `cppTemplateArgumentsEnd`). A template's `<` is written right after
+/// a name, and its `>` comes before the bracket around it closes: protobuf's
+/// `{"declare", has_bit_word_index < 0 ? … : ""}` was read as one argument,
+/// the `<` holding the rest open. A list is looked for in the next
+/// [`TEMPLATE_ARGUMENTS_BUDGET`] characters; one longer is read as no list,
+/// so splitting a text costs at most that much per `<`.
+fn template_arguments_end(chars: &[char], at: usize) -> Option<usize> {
+    let after_name = at > 0 && (chars[at - 1] == '_' || chars[at - 1].is_ascii_alphanumeric());
+    if !after_name || matches!(chars.get(at + 1), Some('<' | '=')) {
+        return None;
+    }
+    let end = chars.len().min(at + TEMPLATE_ARGUMENTS_BUDGET);
+    let mut angles = 0usize;
+    let mut others = 0usize;
+    let mut i = at;
+    while i < end {
+        let c = chars[i];
+        if c == '"' || c == '\'' {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j] != c {
+                j += if chars[j] == '\\' { 2 } else { 1 };
+            }
+            i = j + 1;
+            continue;
+        }
+        match c {
+            '(' | '[' | '{' => others += 1,
+            ')' | ']' | '}' => {
+                others = others.checked_sub(1)?;
+            }
+            _ if others > 0 => {}
+            '<' => angles += 1,
+            '>' if chars[i - 1] != '-' => {
+                angles -= 1;
+                if angles == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 /// The balanced `( … )` after `name` from 1-based line `line`, byte
@@ -1026,5 +1093,40 @@ mod tests {
         };
         assert_eq!(NamespaceRow::decode(&row.encode()), Some(row));
         assert_eq!(row_key("a.h"), "cpp_namespace_surface:a.h");
+    }
+
+    #[test]
+    fn a_comparison_or_shift_in_an_argument_opens_no_template() {
+        let split = |text: &str| split_cpp_top_level(text);
+        assert_eq!(
+            split("x < 0 ? 1 : 2, \"text\""),
+            ["x < 0 ? 1 : 2", "\"text\""]
+        );
+        assert_eq!(split("1<<20, y>>1, t"), ["1<<20", "y>>1", "t"]);
+        assert_eq!(split("x<=0, y > 0, t"), ["x<=0", "y > 0", "t"]);
+        assert_eq!(split("x<y, p->n, t"), ["x<y", "p->n", "t"]);
+        assert_eq!(split("Pick(x<1), y > 0, t"), ["Pick(x<1)", "y > 0", "t"]);
+        assert_eq!(split("Size<int, char>(), t"), ["Size<int, char>()", "t"]);
+        assert_eq!(
+            split("x<0 ? 1 : 2, y ? 3 : '>', t"),
+            ["x<0 ? 1 : 2", "y ? 3 : '>'", "t"]
+        );
+        assert_eq!(
+            split("std::map<A<B>, C> m, int n"),
+            ["std::map<A<B>, C> m", "int n"]
+        );
+    }
+
+    #[test]
+    fn a_template_list_is_looked_for_within_its_budget() {
+        // A `<` the budget's worth of text never closes is a comparison: the
+        // split stays linear per `<`.
+        let long = format!("a<{}, b", "x, ".repeat(TEMPLATE_ARGUMENTS_BUDGET));
+        assert_eq!(
+            split_cpp_top_level(&long).last().map(String::as_str),
+            Some("b")
+        );
+        let unclosed = "f<a, b<c, d<e, g".repeat(200);
+        assert!(split_cpp_top_level(&unclosed).len() > 100);
     }
 }

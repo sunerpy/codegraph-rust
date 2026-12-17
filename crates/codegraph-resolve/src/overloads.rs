@@ -838,44 +838,12 @@ fn swift_labels_fit(labels: &[String], param_list: &str) -> bool {
 }
 
 /// Split `a, f(b, c), d<e, f>` at its top-level commas (upstream
-/// `splitCppTopLevel`): a quoted string is one unit, `(`, `[`, `{` and `<`
-/// nest, and `->` closes nothing.
+/// `splitCppTopLevel`): a quoted string is one unit, `(`, `[` and `{` nest,
+/// and a `<` nests only when it opens template arguments, so a comparison or
+/// shift in an argument opens nothing (upstream #2553; every language that
+/// counts arguments here reads it so, as upstream does).
 pub(crate) fn split_top_level(text: &str) -> Vec<String> {
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = Vec::new();
-    let mut depth = 0usize;
-    let mut current = String::new();
-    let mut at = 0;
-    while at < chars.len() {
-        let ch = chars[at];
-        if ch == '"' || ch == '\'' {
-            let mut end = at + 1;
-            while end < chars.len() && chars[end] != ch {
-                end += if chars[end] == '\\' { 2 } else { 1 };
-            }
-            let stop = (end + 1).min(chars.len());
-            current.extend(&chars[at..stop]);
-            at = end + 1;
-            continue;
-        }
-        match ch {
-            '(' | '[' | '{' | '<' => depth += 1,
-            ')' | ']' | '}' => depth = depth.saturating_sub(1),
-            '>' if at == 0 || chars[at - 1] != '-' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-        if ch == ',' && depth == 0 {
-            out.push(current.trim().to_string());
-            current.clear();
-        } else {
-            current.push(ch);
-        }
-        at += 1;
-    }
-    if !current.trim().is_empty() {
-        out.push(current.trim().to_string());
-    }
-    out
+    crate::cpp_namespaces::split_at_top_level_commas(text)
 }
 
 /// The balanced `( … )` after `name`, from `line` / `column` of `file`

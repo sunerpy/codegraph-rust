@@ -461,14 +461,97 @@ fn declared_type_tail(head: &str) -> Option<String> {
         let cv = r"(?-u:\b)(?:const|volatile|__restrict__|__restrict)(?-u:\b)";
         let annotation = r"(?-u:\b)(?:absl_nonnull|absl_nullable|absl_nullability_unknown|_Nonnull|_Nullable|_Null_unspecified|[A-Z][A-Z0-9]*_[A-Z0-9_]*)(?-u:\b)";
         let space = r"[\t\n\x0B\x0C\r ]";
+        // Paired template arguments (upstream #2553 `CPP_TEMPLATE_ARGUMENTS`).
+        let free = r"[^<>;=(){}]";
+        let arguments = format!("<(?:{free}|<(?:{free}|<{free}*>)*>)*>");
         Regex::new(&format!(
-            r"([A-Za-z_][0-9A-Za-z_:]*(?:{space}*<[^;=(){{}}]+>)?(?:{space}*(?:{cv}|[*&]+(?:{space}*{annotation})*))*){space}*$"
+            r"([A-Za-z_][0-9A-Za-z_:]*(?:{space}*{arguments})?(?:{space}*(?:{cv}|[*&]+(?:{space}*{annotation})*))*){space}*$"
         ))
         .expect("declared type tail")
     });
     tail.captures(head)
         .and_then(|caps| caps.get(1))
         .map(|found| crate::name_matcher::cpp_declarator_type(found.as_str()))
+}
+
+/// Does `line` (code) end a declaration of `receiver` begun on an earlier
+/// line: a templated type whose `>`s outnumber its `<`s before the name
+/// (upstream #2553 `cppEndsDeclarationBegunAbove`)? rocksdb's
+/// `std::unique_ptr<BlobContents>>>& blob_reqs` under `autovector<std::pair<
+/// BlobReadRequest*,`: the declarator reads no type there, since its template
+/// arguments pair their brackets. (`this->blob_reqs` and `in >> blob_reqs`
+/// declare nothing.) Read by hand, linear in the line for each place it
+/// writes the name.
+pub(crate) fn cpp_ends_declaration_begun_above(line: &str, receiver: &str) -> bool {
+    if receiver.is_empty() || !line.contains('>') {
+        return false;
+    }
+    let bytes = line.as_bytes();
+    let mut from = 0usize;
+    while let Some(found) = line.get(from..).and_then(|rest| rest.find(receiver)) {
+        let at = from + found;
+        from = at + receiver.len();
+        let ends_word = bytes
+            .get(at + receiver.len())
+            .is_none_or(|&byte| !is_word_byte(byte));
+        if (at > 0 && is_word_byte(bytes[at - 1])) || !ends_word {
+            continue;
+        }
+        // Back over what may stand between the type and the name: white
+        // space, `*`, `&`, `const`, `volatile`.
+        let mut cursor = at;
+        loop {
+            while cursor > 0
+                && (bytes[cursor - 1].is_ascii_whitespace()
+                    || matches!(bytes[cursor - 1], b'*' | b'&'))
+            {
+                cursor -= 1;
+            }
+            let word = line[..cursor]
+                .rsplit(|c: char| !(c == '_' || c.is_ascii_alphanumeric()))
+                .next()
+                .unwrap_or("");
+            if matches!(word, "const" | "volatile")
+                && (cursor == word.len() || !is_word_byte(bytes[cursor - word.len() - 1]))
+            {
+                cursor -= word.len();
+                continue;
+            }
+            break;
+        }
+        if cursor == 0 || bytes[cursor - 1] != b'>' {
+            continue;
+        }
+        // The text the type may span: back to a character no declaration's
+        // template arguments hold.
+        let mut start = cursor - 1;
+        while start > 0 && !matches!(bytes[start - 1], b';' | b'=' | b'(' | b')' | b'{' | b'}') {
+            start -= 1;
+        }
+        // Its leftmost name followed by `<`, not after a word or `::`.
+        let mut k = start;
+        while k < cursor {
+            let begins = (bytes[k] == b'_' || bytes[k].is_ascii_alphabetic())
+                && (k == 0 || !(is_word_byte(bytes[k - 1]) || bytes[k - 1] == b':'));
+            if !begins {
+                k += 1;
+                continue;
+            }
+            let mut end = k + 1;
+            while end < cursor && (is_word_byte(bytes[end]) || bytes[end] == b':') {
+                end += 1;
+            }
+            let mut open = end;
+            while open < cursor && bytes[open].is_ascii_whitespace() {
+                open += 1;
+            }
+            if open + 1 < cursor && bytes[open] == b'<' {
+                return crate::name_matcher::cpp_type_began_above(&line[k..cursor]);
+            }
+            k = end;
+        }
+    }
+    false
 }
 
 /// Where the C or C++ string or character literal opening at `bytes[start]`
@@ -2267,5 +2350,30 @@ mod tests {
         assert_eq!(lines[2], "   ");
         assert_eq!(lines[4], "    *reinterpret_cast<Foo*>(h);");
         assert_eq!(lines[5], "int x;               Baz* z;");
+    }
+
+    #[test]
+    fn a_line_ending_a_declaration_begun_above_declares_its_name() {
+        assert!(cpp_ends_declaration_begun_above(
+            "                         CachableEntry<BlobContents>>>& blob_reqs) {",
+            "blob_reqs"
+        ));
+        assert!(cpp_ends_declaration_begun_above(
+            "    std::unique_ptr<Blob>>> const& reqs,",
+            "reqs"
+        ));
+        assert!(!cpp_ends_declaration_begun_above(
+            "  this->blob_reqs.size();",
+            "blob_reqs"
+        ));
+        assert!(!cpp_ends_declaration_begun_above(
+            "  in >> blob_reqs;",
+            "blob_reqs"
+        ));
+        assert!(!cpp_ends_declaration_begun_above(
+            "  std::vector<int> reqs;",
+            "reqs"
+        ));
+        assert!(!cpp_ends_declaration_begun_above("  é<a>> reqs;", "reqs"));
     }
 }
