@@ -635,15 +635,16 @@ fn pr3391_a_class_method_group_reads_the_class_and_its_base_classes() {
 /// An explicit interface implementation (`void IFoo.Stop()`) is no member
 /// of its class by its name: the method group `x.Stop`, the call
 /// `x.Stop()` and `this.Stop()` on the class reach the `Stop` its base
-/// class declares, and `this.Stop()` in a class declaring both reaches its
-/// public `Stop` alone.
+/// class declares, also when the interface's name sorts before the base
+/// class's (`Late : Zed, IFoo`), and `this.Stop()` in a class declaring
+/// both reaches its public `Stop` alone.
 #[test]
 fn pr3391_an_explicit_interface_implementation_is_no_member_by_its_name() {
     let project = Project::new()
         .file("App.csproj", CSPROJ)
         .file(
             "src/Explicit.cs",
-            "namespace Ex;\n\npublic interface IFoo\n{\n    void Stop();\n}\n\npublic class Base\n{\n    public void Stop() { }\n}\n\npublic class Explicit : Base, IFoo\n{\n    void IFoo.Stop() { }\n\n    public void Self() { this.Stop(); }\n}\n\npublic class Both : IFoo\n{\n    void IFoo.Stop() { }\n\n    public void Stop() { }\n\n    public void Self() { this.Stop(); }\n}\n\npublic class User\n{\n    public object Group(Explicit x) { System.Action a = x.Stop; return a; }\n\n    public void Call(Explicit x) { x.Stop(); }\n}\n",
+            "namespace Ex;\n\npublic interface IFoo\n{\n    void Stop();\n}\n\npublic class Base\n{\n    public void Stop() { }\n}\n\npublic class Explicit : Base, IFoo\n{\n    void IFoo.Stop() { }\n\n    public void Self() { this.Stop(); }\n}\n\npublic class Both : IFoo\n{\n    void IFoo.Stop() { }\n\n    public void Stop() { }\n\n    public void Self() { this.Stop(); }\n}\n\npublic class Zed\n{\n    public void Stop() { }\n}\n\npublic class Late : Zed, IFoo\n{\n    void IFoo.Stop() { }\n}\n\npublic class LateUser\n{\n    public object Group(Late l) { System.Action a = l.Stop; return a; }\n\n    public void Call(Late l) { l.Stop(); }\n}\n\npublic class User\n{\n    public object Group(Explicit x) { System.Action a = x.Stop; return a; }\n\n    public void Call(Explicit x) { x.Stop(); }\n}\n",
         )
         .index();
     let graph = project.graph();
@@ -660,6 +661,16 @@ fn pr3391_an_explicit_interface_implementation_is_no_member_by_its_name() {
             vec!["Ex::Base::Stop".to_string()],
         );
     }
+    checks.eq(
+        "past an explicit Stop the base class's, not the interface's",
+        method_references(graph, "Ex::LateUser"),
+        vec!["Group -> Ex::Zed::Stop".to_string()],
+    );
+    checks.eq(
+        "a call past an explicit Stop",
+        targets(graph, "Ex::LateUser::Call", "calls"),
+        vec!["Ex::Zed::Stop".to_string()],
+    );
     checks.eq(
         "this.Stop() beside an explicit Stop links the public one alone",
         links(graph, "Ex::Both::Self", "calls"),
