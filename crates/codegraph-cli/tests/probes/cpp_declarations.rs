@@ -541,6 +541,60 @@ void DBImpl::Recover() {
         expect.done();
     }
 
+    /// The case above with the member in the caller's same-named header, which
+    /// the header fallback reads today: the annotation call after the name
+    /// (`GUARDED_BY(mutex_)`) is read past, so the call reaches the declared
+    /// class, not a namesake's `LogNumber`.
+    #[test]
+    fn reads_a_member_with_an_annotation_after_its_name_in_the_same_named_header() {
+        let project = index(&[&[
+            (
+                "db/version_set.h",
+                r#"namespace leveldb {
+class VersionSet {
+ public:
+  int LogNumber() const { return 0; }
+};
+class VersionEdit {
+ public:
+  int LogNumber() const { return 0; }
+};
+}  // namespace leveldb
+"#,
+            ),
+            (
+                "db/db_impl.h",
+                r#"#include "db/version_set.h"
+#define GUARDED_BY(x)
+namespace leveldb {
+class DBImpl {
+ public:
+  void Recover();
+ private:
+  VersionSet* const versions_ GUARDED_BY(mutex_);
+};
+}  // namespace leveldb
+"#,
+            ),
+            (
+                "db/db_impl.cc",
+                r#"#include "db/db_impl.h"
+namespace leveldb {
+void DBImpl::Recover() {
+  versions_->LogNumber();
+}
+}  // namespace leveldb
+"#,
+            ),
+        ]]);
+        let mut expect = Expect::new(&project);
+        expect.typed(
+            "leveldb::DBImpl::Recover",
+            &["leveldb::VersionSet::LogNumber @0.9"],
+        );
+        expect.done();
+    }
+
     /// Upstream `cpp-qualified-declarator-receiver`: reads `auto* const` and smart-pointer locals, and range-for variables.
     #[test]
     fn reads_auto_const_and_smart_pointer_locals_and_range_for_variables() {
