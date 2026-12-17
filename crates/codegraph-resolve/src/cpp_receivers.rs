@@ -463,7 +463,9 @@ fn declared_type_tail(head: &str) -> Option<String> {
         let space = r"[\t\n\x0B\x0C\r ]";
         // Paired template arguments (upstream #2553 `CPP_TEMPLATE_ARGUMENTS`).
         let free = r"[^<>;=(){}]";
-        let arguments = format!("<(?:{free}|<(?:{free}|<{free}*>)*>)*>");
+        let arguments = format!(
+            r"<(?:{free}|<(?:{free}|<{free}*>)*>)*>(?:{space}*::{space}*[A-Za-z_][0-9A-Za-z_:]*)?"
+        );
         Regex::new(&format!(
             r"([A-Za-z_][0-9A-Za-z_:]*(?:{space}*{arguments})?(?:{space}*(?:{cv}|[*&]+(?:{space}*{annotation})*))*){space}*$"
         ))

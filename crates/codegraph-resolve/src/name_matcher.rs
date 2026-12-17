@@ -5253,8 +5253,12 @@ fn declarator_type_pattern(word: &str, space: &str, boundary: &str, free: &str) 
     // `const std::vector<A*>& a, const std::vector<B>& b` the list read for
     // `b` is `<B>`.
     let arguments = format!("<(?:{free}|<(?:{free}|<{free}*>)*>)*>");
+    // The class template a member type is written in (upstream #2573):
+    // `SkipList<Key, Comparator>::Iterator iter` is SkipList's `Iterator`,
+    // which read from its `Iterator` alone was the namespace's own.
+    let member = format!(r"(?:{space}*::{space}*[A-Za-z_][{word}:]*)?");
     format!(
-        r"[A-Za-z_][{word}:]*(?:{space}*{arguments})?(?:{space}*(?:{cv}|[*&]+(?:{space}*{annotation})*))*"
+        r"[A-Za-z_][{word}:]*(?:{space}*{arguments}{member})?(?:{space}*(?:{cv}|[*&]+(?:{space}*{annotation})*))*"
     )
 }
 
@@ -5825,7 +5829,8 @@ pub(crate) fn cpp_types_named(name: &str, context: &dyn ResolutionContext) -> Ve
 /// earlier line. A `_t` name has no members of its own: a scalar
 /// (`std::size_t`, so the declaration is another variable's), a tag, or a
 /// trait naming another type (rocksdb's `std::conditional_t<kIsDigested,
-/// void*, Slice> dict`).
+/// void*, Slice> dict`). So is a member of a template's specialization other
+/// than an iterator: `std::vector<Slice>::value_type` is a `Slice`.
 pub(crate) fn is_cpp_library_type(raw: &str, context: &dyn ResolutionContext) -> bool {
     if raw.matches('<').count() != raw.matches('>').count() {
         return false;
@@ -5838,6 +5843,12 @@ pub(crate) fn is_cpp_library_type(raw: &str, context: &dyn ResolutionContext) ->
         return false;
     };
     if !name.starts_with(|c: char| c.is_ascii_lowercase()) || name.ends_with("_t") {
+        return false;
+    }
+    // A member of a template's specialization other than an iterator names
+    // another type (upstream #2573): `std::vector<Slice>::value_type` is a
+    // `Slice`.
+    if !is_cpp_iterator_name(name) && is_cpp_specialization_member(raw) {
         return false;
     }
     if qualifiers
@@ -5855,6 +5866,37 @@ pub(crate) fn is_cpp_library_type(raw: &str, context: &dyn ResolutionContext) ->
     !declared
         .iter()
         .any(|node| node.qualified_name == spelled || node.qualified_name.ends_with(&tail))
+}
+
+/// A container's iterator type (upstream #2573 `CPP_ITERATOR_NAME`):
+/// `iterator`, `const_reverse_iterator`, `local_iterator`.
+fn is_cpp_iterator_name(name: &str) -> bool {
+    let name = name.strip_prefix("const_").unwrap_or(name);
+    let name = name
+        .strip_prefix("reverse_")
+        .or_else(|| name.strip_prefix("local_"))
+        .unwrap_or(name);
+    name == "iterator"
+}
+
+/// Is a C++ type written as a member of a template's specialization
+/// (upstream #2573 `isCppSpecializationMember`): `std::vector<int>::iterator`,
+/// `SkipList<Key, Comparator>::Iterator`?
+fn is_cpp_specialization_member(raw: &str) -> bool {
+    let mut depth = 0i64;
+    for (at, c) in raw.char_indices() {
+        match c {
+            '<' => depth += 1,
+            '>' => {
+                depth -= 1;
+                if depth == 0 && raw[at + 1..].trim_start().starts_with("::") {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Record the C++ declaration receiver inference settles on (upstream #2413
