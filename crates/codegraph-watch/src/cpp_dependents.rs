@@ -650,25 +650,196 @@ fn declared_type_reads(
     out
 }
 
+/// Bytes that end or open a statement, or close a template argument list:
+/// inside a literal they are text, so a literal's are blanked.
+fn is_structural(byte: u8) -> bool {
+    matches!(byte, b';' | b'{' | b'}' | b'>')
+}
+
+/// The raw string literal whose `R"` opens at `bytes[quote - 1..]`, read as
+/// C++ reads one (`R"delim(` … `)delim"`, a delimiter of at most 16
+/// characters): the closing sequence to look for, or `None` when `R` is part
+/// of a longer name or the delimiter is no delimiter.
+fn raw_string_close(bytes: &[u8], quote: usize) -> Option<Vec<u8>> {
+    // `R`, `u8R`, `uR`, `UR` or `LR`, starting a token.
+    let mut start = quote - 1;
+    while start > 0 && (bytes[start - 1] == b'_' || bytes[start - 1].is_ascii_alphanumeric()) {
+        start -= 1;
+    }
+    if !matches!(&bytes[start..quote], b"R" | b"u8R" | b"uR" | b"UR" | b"LR") {
+        return None;
+    }
+    let open = bytes[quote + 1..]
+        .iter()
+        .take(17)
+        .position(|&byte| byte == b'(')?;
+    let delimiter = &bytes[quote + 1..quote + 1 + open];
+    if delimiter
+        .iter()
+        .any(|&byte| byte.is_ascii_whitespace() || matches!(byte, b'\\' | b')' | b'"'))
+    {
+        return None;
+    }
+    let mut close = vec![b')'];
+    close.extend_from_slice(delimiter);
+    close.push(b'"');
+    Some(close)
+}
+
+/// Each line of a C or C++ `text` as code, byte for byte: comments blanked
+/// (a block comment across lines, a line comment to its line's end), and in
+/// string, character and raw string literals the bytes that end or open a
+/// statement or close a template argument list ([`is_structural`]) and the
+/// comment markers lose their meaning. A literal's names stay: a misread
+/// literal can only leave more names, more open `<`s and fewer statement
+/// ends than the code has, never fewer names or `<`s. Linear in the text.
+pub(crate) fn code_lines(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut out = bytes.to_vec();
+    let blank = |out: &mut Vec<u8>, from: usize, to: usize| {
+        for byte in &mut out[from..to] {
+            if *byte != b'\n' {
+                *byte = b' ';
+            }
+        }
+    };
+    let literal = |out: &mut Vec<u8>, from: usize, to: usize| {
+        for byte in &mut out[from..to] {
+            if is_structural(*byte) || matches!(*byte, b'/' | b'*') {
+                *byte = b' ';
+            }
+        }
+    };
+    let mut at = 0usize;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'/' if bytes.get(at + 1) == Some(&b'/') => {
+                let end = bytes[at..]
+                    .iter()
+                    .position(|&byte| byte == b'\n')
+                    .map_or(bytes.len(), |offset| at + offset);
+                blank(&mut out, at, end);
+                at = end;
+            }
+            b'/' if bytes.get(at + 1) == Some(&b'*') => {
+                let end = bytes[at + 2..]
+                    .windows(2)
+                    .position(|pair| pair == b"*/")
+                    .map_or(bytes.len(), |offset| at + 2 + offset + 2);
+                blank(&mut out, at, end);
+                at = end;
+            }
+            b'"' => {
+                if at > 0
+                    && bytes[at - 1] == b'R'
+                    && let Some(close) = raw_string_close(bytes, at)
+                {
+                    let contents_end = bytes[at + 1..]
+                        .windows(close.len())
+                        .position(|window| window == close.as_slice())
+                        .map_or(bytes.len(), |offset| at + 1 + offset);
+                    literal(&mut out, at + 1, contents_end);
+                    at = (contents_end + close.len()).min(bytes.len());
+                    continue;
+                }
+                at = literal_end(bytes, at, b'"', &mut out);
+            }
+            // A `'` after a digit or a name separates digits (`1'000`), past
+            // a character literal's prefix (`u8'x'`, `L'x'`).
+            b'\'' => {
+                let mut start = at;
+                while start > 0
+                    && (bytes[start - 1] == b'_' || bytes[start - 1].is_ascii_alphanumeric())
+                {
+                    start -= 1;
+                }
+                if start == at || matches!(&bytes[start..at], b"u8" | b"u" | b"U" | b"L") {
+                    at = literal_end(bytes, at, b'\'', &mut out);
+                } else {
+                    at += 1;
+                }
+            }
+            _ => at += 1,
+        }
+    }
+    // Only ASCII bytes were blanked: the text stays UTF-8.
+    String::from_utf8(out)
+        .unwrap_or_else(|_| text.to_string())
+        .split('\n')
+        .map(str::to_string)
+        .collect()
+}
+
+/// Past the string or character literal whose `quote` opens at
+/// `bytes[open]`: the byte after its closing quote, or its line's end.
+/// Its contents lose their structure in `out` ([`code_lines`]).
+fn literal_end(bytes: &[u8], open: usize, quote: u8, out: &mut [u8]) -> usize {
+    let mut at = open + 1;
+    while at < bytes.len() && bytes[at] != quote && bytes[at] != b'\n' {
+        if bytes[at] == b'\\' && at + 1 < bytes.len() && bytes[at + 1] != b'\n' {
+            out[at + 1] = if is_structural(bytes[at + 1]) || matches!(bytes[at + 1], b'/' | b'*')
+            {
+                b' '
+            } else {
+                bytes[at + 1]
+            };
+            at += 2;
+            continue;
+        }
+        if is_structural(bytes[at]) || matches!(bytes[at], b'/' | b'*') {
+            out[at] = b' ';
+        }
+        at += 1;
+    }
+    if at < bytes.len() && bytes[at] == quote {
+        at + 1
+    } else {
+        at
+    }
+}
+
+/// The `<`s a declaration's template argument lists leave open after
+/// `line` (code), counted on from `open`, those of the lines before since
+/// the last `;`, `{` or `}`: every `<` opens one (a comparison or shift
+/// included), a `>` closes one unless it is half of `->` or `>=`.
+fn open_template_arguments(line: &str, mut open: usize) -> usize {
+    let bytes = line.as_bytes();
+    for (at, &byte) in bytes.iter().enumerate() {
+        match byte {
+            b';' | b'{' | b'}' => open = 0,
+            b'<' => open += 1,
+            b'>' if !(at > 0 && bytes[at - 1] == b'-') && bytes.get(at + 1) != Some(&b'=') => {
+                open = open.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    open
+}
+
 /// The names in `texts` a reference may read a type named in `seeds`
-/// through, an over-approximation: every identifier from the first one of
-/// them on a line that writes one (every identifier of an `auto` line), of
-/// the line after it when it ends no statement (a type written alone above
-/// its name, upstream #2555) and, when it leaves a template argument list
-/// open, of the lines a declaration begun there runs on to;
-/// then every identifier of a range-`for` line whose range (read on to
+/// through, an over-approximation read from the texts' code
+/// ([`code_lines`]): every identifier from the first one of them on a line
+/// that writes one (every identifier of an `auto` line), of the line after
+/// it when it ends no statement (a type written alone above its name,
+/// upstream #2555) and, when a template argument list is open after it (one
+/// it opens or one opened on a line above, since the last `;`, `{` or `}`),
+/// of the [`DECLARATION_LINES`] lines a declaration begun there may run on
+/// to; then every identifier of a range-`for` line whose range (read on to
 /// [`RANGE_LINES`] lines while its parentheses stay open) names one of
 /// those, and of an `auto` line that does, until none is added: the loop's
 /// variable has its range's element type (upstream #2492), the local its
 /// initializer's. Linear in the texts.
 fn receivers_reading(texts: &[&str], seeds: &HashSet<String>) -> BTreeSet<String> {
     let mut receivers: BTreeSet<String> = BTreeSet::new();
+    let code: Vec<Vec<String>> = texts.iter().map(|text| code_lines(text)).collect();
     // (identifiers a line gives a type to, identifiers it reads one from)
     let mut flows: Vec<(Vec<&str>, Vec<&str>)> = Vec::new();
-    for text in texts {
-        let lines: Vec<&str> = text.split('\n').collect();
+    for lines in &code {
         let mut reach = 0usize;
+        let mut open = 0usize;
         for (index, line) in lines.iter().enumerate() {
+            open = open_template_arguments(line, open);
             let all: Vec<&str> = identifiers(line).collect();
             let is_for = all.contains(&"for");
             let is_auto = all.contains(&"auto");
@@ -697,14 +868,9 @@ fn receivers_reading(texts: &[&str], seeds: &HashSet<String>) -> BTreeSet<String
                 } else {
                     index + 2
                 });
-                let mut open = 0usize;
-                for byte in line.bytes() {
-                    match byte {
-                        b'<' => open += 1,
-                        b'>' => open = open.saturating_sub(1),
-                        _ => {}
-                    }
-                }
+                // The receiver's own line is read with at most six above
+                // (`cpp_declaration_begun_above`), so it is at most six
+                // below a type line inside an open list.
                 if open > 0 {
                     reach = reach.max(index + 1 + DECLARATION_LINES);
                 }
@@ -712,9 +878,9 @@ fn receivers_reading(texts: &[&str], seeds: &HashSet<String>) -> BTreeSet<String
             if is_for {
                 // The range runs on past the line only while the header's
                 // parentheses stay open.
-                let open = line.bytes().filter(|&byte| byte == b'(').count()
+                let parens_open = line.bytes().filter(|&byte| byte == b'(').count()
                     > line.bytes().filter(|&byte| byte == b')').count();
-                let lines_read = if open { RANGE_LINES } else { 1 };
+                let lines_read = if parens_open { RANGE_LINES } else { 1 };
                 let range = lines[index..lines.len().min(index + lines_read)]
                     .iter()
                     .flat_map(|line| identifiers(line))
@@ -876,6 +1042,74 @@ pub(crate) mod tests {
         let receivers = receivers_reading(&[source, header], &seeds);
         assert!(receivers.contains("member_") && receivers.contains("m"));
         assert!(receivers_reading(&[source], &seeds).is_empty());
+    }
+
+    #[test]
+    fn a_line_as_code_keeps_its_bytes_and_drops_comments_and_literal_structure() {
+        let text = "Foo* a;  // b; c<d\nx = \"//; not a comment\"; /* e;\n f< */ g<h;\nR\"q(/* ; > )\" )q\"; '\"'; 1'000; u8'>';\n// é; ü\n";
+        let lines = code_lines(text);
+        assert_eq!(
+            lines,
+            [
+                "Foo* a;           ",
+                "x = \"    not a comment\";      ",
+                "       g<h;",
+                "R\"q(       )\" )q\"; '\"'; 1'000; u8' ';",
+                "         ",
+                "",
+            ]
+        );
+        for (line, code) in text.split('\n').zip(&lines) {
+            assert_eq!(line.len(), code.len(), "{line:?}");
+        }
+        // An unclosed raw string or block comment runs to the end.
+        assert_eq!(code_lines("a R\"(x;\ny;"), ["a R\"(x ", "y "]);
+        assert_eq!(code_lines("a /* x;\ny;"), ["a      ", "  "]);
+        // `R` ending a longer name opens an ordinary string.
+        assert_eq!(code_lines("BAR\"(;\"x;"), ["BAR\"( \"x;"]);
+    }
+
+    #[test]
+    fn open_template_arguments_carry_over_lines_until_a_statement_ends() {
+        assert_eq!(open_template_arguments("std::vector<", 0), 1);
+        assert_eq!(open_template_arguments("  Iterator*,", 1), 1);
+        assert_eq!(open_template_arguments("  PoolAlloc<", 1), 2);
+        assert_eq!(open_template_arguments("  int>> its;", 2), 0);
+        assert_eq!(open_template_arguments("a->b >= c > d", 2), 1);
+        assert_eq!(open_template_arguments("x; y<", 3), 1);
+        assert_eq!(open_template_arguments("} z", 3), 0);
+    }
+
+    #[test]
+    fn a_declaration_over_lines_reaches_its_name() {
+        let seeds: HashSet<String> = ["Iterator".to_string()].into();
+        for (text, name) in [
+            // A list opened above the type, the name two lines below it.
+            (
+                "void W() {\n  std::vector<\n      Iterator*,\n      PoolAlloc<\n          int>> its;\n  for (auto* it : its) it->Next();\n}\n",
+                "it",
+            ),
+            // A type alone on its line before a comment holding a `;`.
+            (
+                "void W() {\n  Iterator*  // borrowed; may be null\n      it = Get();\n}\n",
+                "it",
+            ),
+            (
+                "void W() {\n  std::unique_ptr<Iterator>  /* owned; */\n      it = Make();\n}\n",
+                "it",
+            ),
+            // A list over four lines, one of them a comment.
+            (
+                "void W() {\n  std::unique_ptr<\n      Iterator,\n      // the deleter; or none\n      Deleter> it;\n}\n",
+                "it",
+            ),
+        ] {
+            let receivers = receivers_reading(&[text], &seeds);
+            assert!(receivers.contains(name), "{name} in {receivers:?} of {text:?}");
+        }
+        // A type written only in a comment declares nothing.
+        let receivers = receivers_reading(&["void W() {\n  // Iterator* it;\n  it->Next();\n}\n"], &seeds);
+        assert!(receivers.is_empty(), "{receivers:?}");
     }
 
     #[test]
