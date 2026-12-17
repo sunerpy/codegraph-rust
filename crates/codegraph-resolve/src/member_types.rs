@@ -511,14 +511,81 @@ pub(crate) fn class_member_type(
     if let Some(hit) = memo_get(&tables.member_types, &key) {
         return hit;
     }
-    let found = member_type_in_lines_with(
-        &class_member_lines(class, context),
-        name,
-        class.language,
-        |pattern| context.compiled_regex(pattern),
-    );
+    // A class whose text writes the name nowhere a member line can declare
+    // it declares no such member: its lines are not read for the name.
+    let found = class_text_may_declare(class, name, context)
+        .then(|| {
+            member_type_in_lines_with(
+                &class_member_lines(class, context),
+                name,
+                class.language,
+                |pattern| context.compiled_regex(pattern),
+            )
+        })
+        .flatten();
     memo_set(&tables.member_types, key, found.clone());
     found
+}
+
+/// Whether the text of `class`, the lines [`member_lines_of`] reads,
+/// writes `name` where one of those lines can declare it
+/// ([`may_write_member_name`]).
+fn class_text_may_declare(class: &Node, name: &str, context: &dyn ResolutionContext) -> bool {
+    let Some(facts) = context.source_facts(&class.file_path) else {
+        return false;
+    };
+    let start = usize::try_from(class.start_line).unwrap_or(1).max(1);
+    let end = usize::try_from(class.end_line)
+        .unwrap_or(0)
+        .min(facts.line_count());
+    if start > end {
+        return false;
+    }
+    let source = facts.source();
+    let lines = facts.lines();
+    let from = lines.raw_line_start(start - 1).unwrap_or(source.len());
+    let to = lines.raw_line_start(end).unwrap_or(source.len());
+    let kotlin = matches!(class.language, Language::Kotlin | Language::Swift);
+    may_write_member_name(&source[from..to], name, kotlin)
+}
+
+/// Whether raw source `text` could become a member line that
+/// [`writes_member_name`]: [`member_lines_of`] only drops what a line's
+/// strings hold, its comments and what a comment covers, putting a space
+/// where a block comment was. So the whitespace before `name` there is
+/// whitespace in `text` or a block comment's closing `/`, and what follows
+/// it past whitespace is what it would be there, or a comment's `/`. A
+/// necessary condition only: a line break counts as whitespace here.
+fn may_write_member_name(text: &str, name: &str, kotlin: bool) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let mut from = 0;
+    while let Some(found) = text[from..].find(name) {
+        let at = from + found;
+        from = at + name.chars().next().map_or(1, char::len_utf8);
+        if !text[..at]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_whitespace() || c == '/')
+        {
+            continue;
+        }
+        let next = text[at + name.len()..]
+            .trim_start_matches(char::is_whitespace)
+            .chars()
+            .next();
+        let fits = next == Some('/')
+            || if kotlin {
+                next == Some(':')
+            } else {
+                matches!(next, Some('=' | ';' | ',' | ')' | '{'))
+            };
+        if fits {
+            return true;
+        }
+    }
+    false
 }
 
 /// The type the member-level `lines` of a class of `language` declare a
@@ -984,6 +1051,115 @@ mod tests {
             .filter(|(_, depth)| *depth <= 1)
             .collect::<Vec<_>>()
         );
+    }
+
+    /// A class whose text writes a name nowhere a member line can declare
+    /// it ([`may_write_member_name`]) declares no member of that name: over
+    /// lines around the name with strings, line and block comments, a
+    /// comment open across lines and a parameter list, whenever the member
+    /// lines declare it, the text could.
+    #[test]
+    fn a_class_text_writing_a_name_nowhere_a_member_line_can_declare_it_declares_none() {
+        let prefixes = [
+            "    ",
+            "    private ",
+            "    void M(",
+            "    /* open\n    still */",
+            "    var s = \"a\"; ",
+            "    x */ ",
+            "    // ",
+        ];
+        let befores = [
+            "",
+            " ",
+            "Foo ",
+            "Foo<int> ",
+            "Foo? ",
+            "(Foo ",
+            ", Foo ",
+            "Foo/* c */",
+            "Foo /* c */ ",
+            "Foo\"s\"",
+            "\"s\" ",
+            "Foo\t",
+            "*/",
+            "x.",
+            "val ",
+            "var ",
+            "Foo\n    ",
+        ];
+        let afters = [
+            ";",
+            " ;",
+            " = 1;",
+            "/* c */;",
+            " /* c */ = 2;",
+            " { get; }",
+            "{",
+            ")",
+            ",",
+            ".Run;",
+            "(",
+            " // c ;",
+            "\"s\";",
+            ": Int",
+            " : Int",
+            "/* x */: Int",
+            "/* open",
+            "\n;",
+        ];
+        let mut declared = 0;
+        for language in [Language::CSharp, Language::Kotlin] {
+            let kotlin = language == Language::Kotlin;
+            for prefix in prefixes {
+                for before in befores {
+                    for after in afters {
+                        let body = format!("{prefix}{before}Nm{after}");
+                        let source = format!("class C\n{{\n{body}\n}}\n");
+                        let facts =
+                            crate::source_facts::SourceFacts::new(Arc::from(source.as_str()));
+                        let mut class = test_node("C");
+                        class.language = language;
+                        class.end_line = i64::try_from(facts.line_count()).unwrap_or(0);
+                        let found =
+                            member_type_in_lines(&member_lines_of(&facts, &class), "Nm", language);
+                        if found.is_some() {
+                            declared += 1;
+                            assert!(
+                                may_write_member_name(&source, "Nm", kotlin),
+                                "{language:?} {source:?} declares Nm as {found:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(declared > 100, "only {declared} texts declare the name");
+        for written in [
+            "CultureInfo.InvariantCulture",
+            "new CultureInfo(\"en\")",
+            "(CultureInfo)x",
+            "CultureInfo culture = null;",
+            "\"CultureInfo;\"",
+        ] {
+            let source = format!("class C\n{{\n    void M() {{ var x = {written} }}\n}}\n");
+            let facts = crate::source_facts::SourceFacts::new(Arc::from(source.as_str()));
+            let mut class = test_node("C");
+            class.end_line = 4;
+            assert_eq!(
+                member_type_in_lines(
+                    &member_lines_of(&facts, &class),
+                    "CultureInfo",
+                    Language::CSharp
+                ),
+                None,
+                "{written}"
+            );
+            assert!(
+                !may_write_member_name(&source, "CultureInfo", false),
+                "{written}"
+            );
+        }
     }
 
     fn test_node(name: &str) -> Node {
