@@ -408,17 +408,27 @@ fn reached<'r>(bases: &HashMap<&'r str, BTreeSet<&'r str>>, name: &'r str) -> BT
     seen
 }
 
-/// The member names a parked C# reference through a type of `closure` can
-/// come to resolve to as the heads change: the methods of a type the
-/// closure's types newly reach through their bases, and the properties,
-/// fields, constants and events of a type they no longer reach, which can
-/// have hidden a method further up. `stored` are the unchanged files' rows.
+/// The member names a parked C# reference through a type of a closure can
+/// come to resolve to as the heads change ([`reach_seeds`]).
+#[derive(Debug, Default)]
+struct ReachSeeds {
+    /// The methods of a type the closure's types newly reach through their
+    /// bases.
+    methods: BTreeSet<String>,
+    /// The properties, fields, constants and events of a type they no
+    /// longer reach, which can have hidden a method further up from a
+    /// method group.
+    values: BTreeSet<String>,
+}
+
+/// The [`ReachSeeds`] of the heads' change for the types of `closure`.
+/// `stored` are the unchanged files' rows.
 fn reach_seeds(
     store: &Store,
     stored: &[CsharpSurface],
     changes: &CsharpChanges,
     closure: &BTreeSet<String>,
-) -> Result<BTreeSet<String>> {
+) -> Result<ReachSeeds> {
     let old_rows: Vec<&CsharpSurface> = stored
         .iter()
         .chain(
@@ -445,7 +455,7 @@ fn reach_seeds(
         came.extend(now.difference(&was));
         left.extend(was.difference(&now));
     }
-    let mut out = BTreeSet::new();
+    let mut out = ReachSeeds::default();
     let mut files: HashMap<String, Vec<Node>> = HashMap::new();
     for name in came {
         for node in store.nodes_by_name(name)? {
@@ -462,7 +472,7 @@ fn reach_seeds(
                     && csharp_owner_name(&member.qualified_name)
                         == Some(node.qualified_name.as_str())
                 {
-                    out.insert(member.name.clone());
+                    out.methods.insert(member.name.clone());
                 }
             }
         }
@@ -473,7 +483,7 @@ fn reach_seeds(
                 continue;
             };
             if left.contains(owner.rsplit("::").next().unwrap_or(owner)) {
-                out.insert(
+                out.values.insert(
                     qualified
                         .rsplit("::")
                         .next()
@@ -534,14 +544,16 @@ pub(crate) fn csharp_refresh(
     // A C# call waiting for a method by its name (`this.Ping`,
     // `_maybe.Send`, `worker.Run`, `Make().Send`) is retried by the name
     // lane only up to a per-tail ceiling: the ones parked in unchanged files
-    // on a method that came, went or changed what it returns, or on a name
-    // a property, field, constant or event stopped hiding, are retried at
-    // their sites instead, however many there are, and nothing else of
-    // their files. A value member that only comes hides, so it touches its
+    // on a method that came, went or changed what it returns, and the
+    // method groups (`worker.Run`) parked on a name a property, field,
+    // constant or event stopped hiding, are retried at their sites instead,
+    // however many there are, and nothing else of their files. A value
+    // member moves no call (none resolves to a property, field, constant or
+    // event, nor past one). One that only comes hides, so it touches its
     // name (for the edges it takes away) and retries nothing.
     refresh.names.extend(value_seeds(changes));
     let mut members = method_seeds(changes);
-    members.extend(left_value_seeds(changes));
+    let mut values = left_value_seeds(changes);
     // Heads that came, went or changed seed a closure over every head
     // naming one, whose files re-resolve whole below; a reference parked
     // in another file on one of its types waits for a member the new bases
@@ -571,11 +583,14 @@ pub(crate) fn csharp_refresh(
             ),
             seeds,
         );
-        members.extend(reach_seeds(store, &stored, changes, &closure_types)?);
+        let reach = reach_seeds(store, &stored, changes, &closure_types)?;
+        members.extend(reach.methods);
+        values.extend(reach.values);
     }
     let members: Vec<String> = members.into_iter().collect();
-    if !members.is_empty() {
-        for (language, reference) in store.unresolved_ref_sites_by_name_tails(&members)? {
+    let values: Vec<String> = values.into_iter().collect();
+    if !members.is_empty() || !values.is_empty() {
+        for (language, reference) in store.unresolved_ref_sites_by_name_tails(&members, &values)? {
             if language == Language::CSharp && unchanged(&reference.file_path) {
                 refresh.sites.extend(reference.site);
             }

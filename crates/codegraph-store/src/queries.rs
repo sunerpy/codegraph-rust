@@ -2819,20 +2819,22 @@ impl Store {
 
     /// The language and site of each reference
     /// [`Self::unresolved_refs_by_name_tails`] reads for `names` with no
-    /// ceiling, in the same id order. Only the id and the name of each row
-    /// written with a `.` or `:` are scanned, from the covering
-    /// `idx_unresolved_name`; the columns a site needs are read for a name
-    /// that can end in one of `names` (the tail is told from the name alone
-    /// unless it holds a `/`), and the tail is checked again with the row's
-    /// kind.
+    /// ceiling, and of each function value it reads for `value_names`, in
+    /// the same id order. Only the id and the name of each row written with
+    /// a `.` or `:` are scanned, from the covering `idx_unresolved_name`;
+    /// the columns a site needs are read for a name that can end in one of
+    /// the names (the tail is told from the name alone unless it holds a
+    /// `/`), and the tail is checked again with the row's kind.
     pub fn unresolved_ref_sites_by_name_tails(
         &self,
         names: &[String],
+        value_names: &[String],
     ) -> rusqlite::Result<Vec<(Language, FileReferenceSite)>> {
-        if names.is_empty() {
+        if names.is_empty() && value_names.is_empty() {
             return Ok(Vec::new());
         }
         let names: HashSet<&str> = names.iter().map(String::as_str).collect();
+        let value_names: HashSet<&str> = value_names.iter().map(String::as_str).collect();
         let mut stmt = self.conn.prepare_cached(
             "SELECT id, reference_name FROM unresolved_refs \
              WHERE instr(reference_name, '.') > 0 OR instr(reference_name, ':') > 0",
@@ -2844,7 +2846,7 @@ impl Store {
             let name = row.get_ref(1)?.as_str()?;
             let base = strip_erlang_arity(name);
             let tail = base.rfind(['.', ':']).map_or(base, |at| &base[at + 1..]);
-            if name.contains('/') || names.contains(tail) {
+            if name.contains('/') || names.contains(tail) || value_names.contains(tail) {
                 ids.push(row.get::<_, i64>(0)?);
             }
         }
@@ -2856,9 +2858,10 @@ impl Store {
         )?;
         let mut out = Vec::new();
         for id in ids {
-            let (name, kind, language, site) = by_id.query_row([id], |row| {
+            let (name, kind, function_value, language, site) = by_id.query_row([id], |row| {
                 let raw_kind = row.get::<_, String>(1)?;
-                let kind = if raw_kind == "function_ref" {
+                let function_value = raw_kind == "function_ref";
+                let kind = if function_value {
                     EdgeKind::References
                 } else {
                     parse_edge_kind(raw_kind)?
@@ -2866,6 +2869,7 @@ impl Store {
                 Ok((
                     row.get::<_, String>(0)?,
                     kind,
+                    function_value,
                     parse_language(row.get::<_, String>(2)?)?,
                     FileReferenceSite {
                         file_path: row.get(3)?,
@@ -2878,7 +2882,9 @@ impl Store {
                 ))
             })?;
             let tail = reference_name_tail_of(&name, kind);
-            if tail != name && names.contains(tail) {
+            if tail != name
+                && (names.contains(tail) || (function_value && value_names.contains(tail)))
+            {
                 out.push((language, site));
             }
         }
@@ -9900,7 +9906,7 @@ mod tests {
             |list: &[&str]| -> Vec<String> { list.iter().map(|n| (*n).to_string()).collect() };
         let read = |list: &[&str]| {
             store
-                .unresolved_ref_sites_by_name_tails(&names(list))
+                .unresolved_ref_sites_by_name_tails(&names(list), &[])
                 .unwrap()
         };
         for list in [
@@ -9941,6 +9947,18 @@ mod tests {
         };
         assert_eq!(lines(&["take"]), [1, 2, 4, 5, 6, 14]);
         assert_eq!(lines(&["Run"]), [8, 9, 10, 11]);
+        // A value name reads the function values of its tail alone.
+        let values = |list: &[&str], value_list: &[&str]| -> Vec<i64> {
+            store
+                .unresolved_ref_sites_by_name_tails(&names(list), &names(value_list))
+                .unwrap()
+                .into_iter()
+                .map(|(_, site)| site.site.unwrap().line)
+                .collect()
+        };
+        assert_eq!(values(&[], &["Run", "Count"]), [8, 13]);
+        assert_eq!(values(&["take"], &["Run"]), [1, 2, 4, 5, 6, 8, 14]);
+        assert_eq!(values(&["Run"], &["Run"]), [8, 9, 10, 11]);
     }
 
     /// The one-symbol answer's tail lookup reads the rows the two retry
