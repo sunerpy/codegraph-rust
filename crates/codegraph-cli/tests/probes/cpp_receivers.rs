@@ -895,6 +895,12 @@ bool HasMarks() {
 }  // namespace toku
 "#,
         ),
+        // A class template whose specialization may declare what the call
+        // names, and a plain class that lacks it (not upstream's).
+        (
+            "util/cursor.h",
+            "#include <memory>\nnamespace toku {\ntemplate <typename T>\nclass Cursor {\n public:\n  void Reset() {}\n};\nclass Seeker {\n public:\n  void Seek() {}\n};\nvoid Probe() {\n  std::unique_ptr<Cursor<int>> seeker;\n  seeker->Seek();\n}\nclass Plain {\n public:\n  void Reset() {}\n};\nvoid Lacking() {\n  std::unique_ptr<Plain> seeker;\n  seeker->Seek();\n}\n}  // namespace toku\n",
+        ),
         // protobuf's FlatAllocator derives from a `decltype(…)` that names
         // FlatAllocatorImpl.
         (
@@ -927,7 +933,11 @@ void PlanAllocationSize(std::unique_ptr<internal::FlatAllocator>& allocator) {
         "google::protobuf::SpaceUsed",
         &["google::protobuf::Message::SpaceUsedLong"],
     );
-    // A class template's specialization.
+    // A class template's specialization may declare a member the template
+    // doesn't. Upstream's specialization is a class named `omt_node`, whose
+    // `get_marked` the call reaches; here a partial specialization is
+    // indexed unnamed (`toku::<anonymous>`), and the call stays unresolved,
+    // as it was.
     let marks = callable_ids(graph, "toku::HasMarks");
     let names: Vec<String> = graph
         .edges
@@ -936,7 +946,13 @@ void PlanAllocationSize(std::unique_ptr<internal::FlatAllocator>& allocator) {
         .filter_map(|edge| graph.node(&edge.target))
         .map(|node| node.name.clone())
         .collect();
-    expect.same("toku::HasMarks (names)", names, &["get_marked"]);
+    expect.same("toku::HasMarks (names)", names, &[]);
+    // So the call through a class template that lacks the method goes on to
+    // the guess by the receiver's name, as it did.
+    expect.calls("toku::Probe", &["toku::Seeker::Seek"]);
+    // A class that is no template, has every base linked and lacks the
+    // method calls none: not the class the receiver's name points at.
+    expect.calls("toku::Lacking", &[]);
     // A held class with a base the index does not link, which may declare
     // the method. (The receiver is `allocator`, not upstream's `alloc`: the
     // guess the call goes on to reads a receiver word the class's name holds
