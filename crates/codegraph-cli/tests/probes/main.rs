@@ -10,6 +10,7 @@
 
 mod aspnet_routes;
 mod c_preparse;
+mod cpp_receivers;
 mod csharp_calls;
 mod dart_names;
 mod enclosing_members;

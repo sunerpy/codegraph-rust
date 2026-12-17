@@ -5544,6 +5544,93 @@ pub fn cpp_nested_template_member_type_moves_an_unchanged_receiver() -> Case {
         )
 }
 
+/// Upstream #2440: the alias a held type is written with is retargeted in a
+/// header, so the unchanged caller's `it->Next()` on a `std::unique_ptr<
+/// Iter>` reaches the class the alias now names, as on a fresh index.
+pub fn cpp_held_type_alias_retarget_moves_an_unchanged_receiver() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Cpp])
+        .file(
+            "db/iters.h",
+            "namespace rocksdb {\nclass IterA {\n public:\n  void Next() {}\n};\nclass IterB {\n public:\n  void Next() {}\n};\nusing Iter = IterA;\n}  // namespace rocksdb\n",
+        )
+        .file(
+            "db/scan.cc",
+            "#include <memory>\n#include \"db/iters.h\"\nnamespace rocksdb {\nvoid Scan() {\n  std::unique_ptr<Iter> it;\n  it->Next();\n}\n}  // namespace rocksdb\n",
+        )
+        .write(
+            "db/iters.h",
+            "namespace rocksdb {\nclass IterA {\n public:\n  void Next() {}\n};\nclass IterB {\n public:\n  void Next() {}\n};\nusing Iter = IterB;\n}  // namespace rocksdb\n",
+        )
+        .edge_before("function rocksdb::Scan", "calls", "method rocksdb::IterA::Next")
+        .edge_after("function rocksdb::Scan", "calls", "method rocksdb::IterB::Next")
+        .no_edge_after("function rocksdb::Scan", "calls", "method rocksdb::IterA::Next")
+}
+
+/// Upstream #2440: the type a member smart pointer holds changes in the
+/// class's header, so the unchanged method's `table_->Sync()` reaches the
+/// new held class's method.
+pub fn cpp_held_type_of_a_header_member_moves_an_unchanged_receiver() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cpp])
+        .file(
+            "db/tables.h",
+            "namespace rocksdb {\nclass TableA {\n public:\n  void Sync() {}\n};\nclass TableB {\n public:\n  void Sync() {}\n};\n}  // namespace rocksdb\n",
+        )
+        .file(
+            "db/db_impl.h",
+            "#include <memory>\n#include \"db/tables.h\"\nnamespace rocksdb {\nclass DBImpl {\n public:\n  void Flush();\n private:\n  std::unique_ptr<TableA> table_;\n};\n}  // namespace rocksdb\n",
+        )
+        .file(
+            "db/db_impl.cc",
+            "#include \"db/db_impl.h\"\nnamespace rocksdb {\nvoid DBImpl::Flush() {\n  table_->Sync();\n}\n}  // namespace rocksdb\n",
+        )
+        .write(
+            "db/db_impl.h",
+            "#include <memory>\n#include \"db/tables.h\"\nnamespace rocksdb {\nclass DBImpl {\n public:\n  void Flush();\n private:\n  std::unique_ptr<TableB> table_;\n};\n}  // namespace rocksdb\n",
+        )
+        .edge_before(
+            "method rocksdb::DBImpl::Flush @db/db_impl.cc",
+            "calls",
+            "method rocksdb::TableA::Sync",
+        )
+        .edge_after(
+            "method rocksdb::DBImpl::Flush @db/db_impl.cc",
+            "calls",
+            "method rocksdb::TableB::Sync",
+        )
+        .no_edge_after(
+            "method rocksdb::DBImpl::Flush @db/db_impl.cc",
+            "calls",
+            "method rocksdb::TableA::Sync",
+        )
+}
+
+/// Upstream #2493 and #2530: a declared class that lacks the method, with
+/// every base linked, gets no edge; once its base gains the method, the
+/// unchanged caller's `flusher->Flush()` reaches the inherited one, and
+/// never the namesake its receiver's name points a guess at.
+pub fn cpp_base_gains_the_method_a_declared_receiver_calls() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cpp])
+        .file(
+            "db/base.h",
+            "namespace rocksdb {\nclass Base {\n public:\n  void Other() {}\n};\n}  // namespace rocksdb\n",
+        )
+        .file(
+            "db/derived.h",
+            "#include \"db/base.h\"\nnamespace rocksdb {\nclass Derived : public Base {};\nclass Flusher {\n public:\n  void Flush() {}\n};\n}  // namespace rocksdb\n",
+        )
+        .file(
+            "db/use.cc",
+            "#include \"db/derived.h\"\nnamespace rocksdb {\nvoid Use(Derived* flusher) {\n  flusher->Flush();\n}\n}  // namespace rocksdb\n",
+        )
+        .write(
+            "db/base.h",
+            "namespace rocksdb {\nclass Base {\n public:\n  void Flush() {}\n  void Other() {}\n};\n}  // namespace rocksdb\n",
+        )
+        .no_edge_before("function rocksdb::Use", "calls", "method rocksdb::Flusher::Flush")
+        .edge_after("function rocksdb::Use", "calls", "method rocksdb::Base::Flush")
+        .no_edge_after("function rocksdb::Use", "calls", "method rocksdb::Flusher::Flush")
+}
+
 /// Upstream #2176 (W4-CPP-07): a namespace alias another header writes
 /// moves, so the unchanged caller's `py::print("hi")` reaches the other
 /// namespace's `print`.
