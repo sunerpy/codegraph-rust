@@ -6676,29 +6676,25 @@ fn csharp_keyword_local_type(
     reference: &RefView,
     context: &dyn ResolutionContext,
 ) -> Option<String> {
-    let source = context.read_file(&reference.file_path)?;
-    let lines: Vec<&str> = source
-        .split('\n')
-        .map(|l| l.trim_end_matches('\r'))
-        .collect();
-    if lines.is_empty() {
-        return None;
-    }
-    let call_idx = ((reference.line - 1).max(0) as usize).min(lines.len() - 1);
+    // The file's `split('\n')` segments, a `\r` before each newline dropped,
+    // read through its line index rather than collected for each call.
+    let facts = context.source_facts(&reference.file_path)?;
+    let count = facts.lines().raw_line_count();
+    let line = |i: usize| facts.raw_line(i).unwrap_or("").trim_end_matches('\r');
+    let call_idx = ((reference.line - 1).max(0) as usize).min(count - 1);
     let start_idx = (enclosing_scope_start_line(reference, context) - 1).max(0) as usize;
     // The pattern writes the receiver followed, past whitespace, by `=`, `;`,
     // `,` or `)`: only such a line can match, and most calls have none.
     let mut candidates = (start_idx..=call_idx)
         .rev()
-        .filter(|&i| lines[i].len() <= 10_000 && writes_before_terminator(lines[i], receiver_name))
+        .filter(|&i| line(i).len() <= 10_000 && writes_before_terminator(line(i), receiver_name))
         .peekable();
     candidates.peek()?;
-    let pattern = Regex::new(&format!(
+    let pattern = context.compiled_regex(&format!(
         r"(?-u:\b)(string|object|int|long|short|byte|bool|char|double|float|decimal|uint|ulong|ushort|sbyte)\??\s+{}(?-u:\b)\s*[=;,)]",
         regex_escape(receiver_name)
-    ))
-    .ok()?;
-    candidates.find_map(|i| pattern.captures(lines[i]).map(|caps| caps[1].to_string()))
+    ))?;
+    candidates.find_map(|i| pattern.captures(line(i)).map(|caps| caps[1].to_string()))
 }
 
 /// Span end of `node`, falling back to its start when `end_line` was not

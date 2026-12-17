@@ -279,10 +279,12 @@ fn binds_name_itself(function: &Node, name: &str, context: &dyn ResolutionContex
     let body = joined_lines(function, end, "\n", context);
     let r = regex::escape(name);
     let w = "[A-Za-z0-9_]";
-    let binds = Regex::new(&format!(
-        r"(?-u:\b)(?:var|val|let|out\s+[{w}.<>?]+|foreach\s*\(\s*[{w}.<>?,\s]+?)\s+{r}(?-u:\b)|(?-u:\b)for\s*\([^;)]*\s{r}\s*:|(?-u:\b){r}\s*=>|[(,]\s*{r}\s*(?:,[^()]*)?\)\s*=>|(?-u:\b){r}\s*(?:,[^{{}}]*)?->"
-    ))
-    .is_ok_and(|binds| binds.is_match(&body));
+    // Compiled once per pass for a name, whatever function binds it.
+    let binds = context
+        .compiled_regex(&format!(
+            r"(?-u:\b)(?:var|val|let|out\s+[{w}.<>?]+|foreach\s*\(\s*[{w}.<>?,\s]+?)\s+{r}(?-u:\b)|(?-u:\b)for\s*\([^;)]*\s{r}\s*:|(?-u:\b){r}\s*=>|[(,]\s*{r}\s*(?:,[^()]*)?\)\s*=>|(?-u:\b){r}\s*(?:,[^{{}}]*)?->"
+        ))
+        .is_some_and(|binds| binds.is_match(&body));
     memo_set(&tables.shadows, key, binds);
     binds
 }
@@ -462,7 +464,7 @@ fn class_type_parameters_in(facts: &crate::source_facts::SourceFacts, decl: &Nod
 /// (upstream `headTypeArguments`, nine lines of its head).
 fn head_type_arguments(class: &Node, sup: &str, context: &dyn ResolutionContext) -> Vec<String> {
     let head = head_before_brace(class, 9, context);
-    let Ok(at) = Regex::new(&format!(
+    let Some(at) = context.compiled_regex(&format!(
         r"(?:[:,]|(?-u:\b)extends|(?-u:\b)implements)\s*(?:[A-Za-z0-9_.]+\.)?{}\s*<",
         regex::escape(sup)
     )) else {
@@ -499,7 +501,12 @@ pub(crate) fn class_member_type(
     if let Some(hit) = memo_get(&tables.member_types, &key) {
         return hit;
     }
-    let found = member_type_in_lines(&class_member_lines(class, context), name, class.language);
+    let found = member_type_in_lines_with(
+        &class_member_lines(class, context),
+        name,
+        class.language,
+        |pattern| context.compiled_regex(pattern),
+    );
     memo_set(&tables.member_types, key, found.clone());
     found
 }
@@ -513,21 +520,40 @@ pub fn member_type_in_lines(
     name: &str,
     language: Language,
 ) -> Option<String> {
-    // Both patterns write the name: lines without it match neither.
-    if !lines.iter().any(|(text, _)| text.contains(name)) {
+    member_type_in_lines_with(lines, name, language, |pattern| {
+        Regex::new(pattern).ok()
+    })
+}
+
+/// [`member_type_in_lines`] with its pattern compiled by `compile` (a
+/// pass's cache of compiled patterns).
+fn member_type_in_lines_with(
+    lines: &[(String, usize)],
+    name: &str,
+    language: Language,
+    compile: impl FnOnce(&str) -> Option<Regex>,
+) -> Option<String> {
+    // Both patterns write the name after whitespace, then past whitespace
+    // the declaration's next token: a line holding no such occurrence
+    // matches neither, and most classes hold none, so nothing is compiled.
+    let kotlin = matches!(language, Language::Kotlin | Language::Swift);
+    if !lines
+        .iter()
+        .any(|(text, _)| writes_member_name(text, name, kotlin))
+    {
         return None;
     }
     let r = regex::escape(name);
-    let pattern = if matches!(language, Language::Kotlin | Language::Swift) {
-        Regex::new(&format!(
+    let pattern = if kotlin {
+        compile(&format!(
             r"(?-u:\b)(?:val|var|let)\s+{r}\s*:\s*([A-Z][A-Za-z0-9_.]*)"
         ))
     } else {
-        Regex::new(&format!(
+        compile(&format!(
             r"(?:^|[\s(,])([A-Za-z_][A-Za-z0-9_.]*)\s*{TYPE_ARGS}\??\s+{r}\s*(?:[=;,)]|\{{)"
         ))
     };
-    let pattern = pattern.ok()?;
+    let pattern = pattern?;
     for (text, depth) in lines {
         if !text.contains(name) {
             continue;
@@ -544,6 +570,37 @@ pub fn member_type_in_lines(
         }
     }
     None
+}
+
+/// Whether `text` writes `name` where [`member_type_in_lines`]'s pattern
+/// can match it: after whitespace (`\s+`), and followed, past whitespace,
+/// by `:` (Kotlin and Swift) or by `=`, `;`, `,`, `)` or `{`. A necessary
+/// condition only: the pattern also reads what comes before.
+fn writes_member_name(text: &str, name: &str, kotlin: bool) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let mut from = 0;
+    while let Some(found) = text[from..].find(name) {
+        let at = from + found;
+        from = at + name.chars().next().map_or(1, char::len_utf8);
+        if !text[..at].chars().next_back().is_some_and(char::is_whitespace) {
+            continue;
+        }
+        let next = text[at + name.len()..]
+            .trim_start_matches(char::is_whitespace)
+            .chars()
+            .next();
+        let fits = if kotlin {
+            next == Some(':')
+        } else {
+            matches!(next, Some('=' | ';' | ',' | ')' | '{'))
+        };
+        if fits {
+            return true;
+        }
+    }
+    false
 }
 
 /// A class's own member-declaration lines with their brace depth: those at
@@ -595,9 +652,23 @@ pub(crate) fn member_lines_of(
             raw = &raw[close + 2..];
             in_comment = false;
         }
-        let text = strings.replace_all(raw, "\"\"");
-        let text = block.replace_all(&text, " ");
-        let mut text = line_comment.replace(&text, "").into_owned();
+        // Each pattern writes a quote, `/*` or `//`: a line without one is
+        // left as it is, unsearched.
+        let text = if raw.contains(['"', '\'']) {
+            strings.replace_all(raw, "\"\"")
+        } else {
+            std::borrow::Cow::Borrowed(raw)
+        };
+        let text = if text.contains("/*") {
+            std::borrow::Cow::Owned(block.replace_all(&text, " ").into_owned())
+        } else {
+            text
+        };
+        let mut text = if text.contains("//") {
+            line_comment.replace(&text, "").into_owned()
+        } else {
+            text.into_owned()
+        };
         if let Some(open) = text.find("/*") {
             text.truncate(open);
             in_comment = true;
