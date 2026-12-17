@@ -4129,9 +4129,15 @@ pub(crate) fn match_by_exact_name_as(
     // `81559dcc`). The copies are those `find_best_match` weighs, where a
     // namesake in another language never wins while one in the reference's
     // own exists; the caller's own copy being the caller is no evidence, as
-    // for a same-file match. Any other pick scores by how near it is.
+    // for a same-file match. Any other pick scores by how near it is. A C#
+    // `this.` or `base.` call whose overload is in doubt is scored among the
+    // overloads of the declaring type and its bases, wherever they are
+    // declared: its own file settles no pick, since the bases' overloads in
+    // another file are candidates too.
     let weighed = csharp_doubt.unwrap_or(&candidates);
-    let confidence = if is_decisive_same_file_match(best, reference, weighed, context) {
+    let confidence = if csharp_doubt.is_none()
+        && is_decisive_same_file_match(best, reference, weighed, context)
+    {
         0.9
     } else if best.id != reference.from_node_id && is_closest_copy(best, reference, weighed) {
         0.8

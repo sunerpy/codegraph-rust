@@ -18,7 +18,8 @@
 //! overload on that type and its bases, or no overload of that type takes
 //! the call's argument count, the method left is no proof of the overload:
 //! the exact-name ranking picks it and scores it among the overloads of the
-//! type and its bases, never as a lone candidate.
+//! type and its bases, wherever they are declared, never as a lone
+//! candidate or as the one candidate of the call's own file.
 //!
 //! A method group through a receiver arrives as a function value that kept
 //! it, `worker.Run` (upstream #3391). It is a use of the method of the
@@ -98,7 +99,8 @@ impl SelfCallOwners {
 
     /// The methods of the name the exact-name ranking scores the pick
     /// against when the overload is in doubt, which then links no lone
-    /// candidate as one; `None` when it is not.
+    /// candidate as one, nor the one candidate of the call's own file;
+    /// `None` when it is not.
     pub(crate) fn in_doubt(&self) -> Option<&[Arc<Node>]> {
         self.in_doubt.as_deref()
     }
