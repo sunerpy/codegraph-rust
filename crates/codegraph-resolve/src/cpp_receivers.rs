@@ -102,6 +102,249 @@ pub(crate) fn class_written(
     })
 }
 
+/// The column ranges a C or C++ file's raw string literals take on each
+/// line, their quotes and delimiters included (upstream #2531
+/// `cppRawStringLines`): text that can span lines and hold anything,
+/// declarations included. upb's generator writes `upb_MiniTableField field =
+/// $field_init$;` inside one, above calls on its own `upb::FieldDefPtr field`
+/// parameter. Found by reading the file once as the compiler does: comments,
+/// ordinary string and character literals, and raw strings with their
+/// delimiters. An ordinary string can't span lines, so its contents are
+/// blanked on the line being read ([`cpp_literals_blanked`]).
+///
+/// Linear in the file: each byte is read once, a raw string's delimiter is
+/// looked for in the 17 bytes after its quote, and every search for a
+/// closing mark moves the read past what it searched.
+#[derive(Debug, Default)]
+pub(crate) struct CppNonCode {
+    /// `(0-based line, start byte, end byte)`, in order.
+    ranges: Vec<(usize, usize, usize)>,
+}
+
+/// Is `byte` one of upstream's word characters, `[A-Za-z0-9_$]`?
+fn is_literal_word_byte(byte: u8) -> bool {
+    is_word_byte(byte) || byte == b'$'
+}
+
+impl CppNonCode {
+    /// The ranges of `source`.
+    pub(crate) fn read(source: &str) -> Self {
+        let text = source.as_bytes();
+        let mut ranges = Vec::new();
+        if !source.contains("R\"") {
+            return Self { ranges };
+        }
+        let n = text.len();
+        let mut line = 0usize;
+        let mut column = 0usize;
+        let mut i = 0usize;
+        // Mark `text[from..to]`, which may span lines, from the byte at line
+        // `line`, column `column`.
+        let mark = |ranges: &mut Vec<(usize, usize, usize)>,
+                    from: usize,
+                    to: usize,
+                    line: usize,
+                    column: usize| {
+            let (mut l, mut start, mut c) = (line, column, column);
+            for &byte in &text[from..to.min(n)] {
+                if byte == b'\n' {
+                    if c > start {
+                        ranges.push((l, start, c));
+                    }
+                    l += 1;
+                    start = 0;
+                    c = 0;
+                } else {
+                    c += 1;
+                }
+            }
+            if c > start {
+                ranges.push((l, start, c));
+            }
+        };
+        while i < n {
+            let c = text[i];
+            let next = text.get(i + 1).copied();
+            let to = if c == b'/' && next == Some(b'/') {
+                memchr_from(text, b'\n', i).unwrap_or(n)
+            } else if c == b'/' && next == Some(b'*') {
+                find_from(text, b"*/", i + 2).map_or(n, |end| end + 2)
+            } else if c == b'"' {
+                match raw_string_delimiter(text, i) {
+                    Some((open, delimiter)) => {
+                        let mut close = Vec::with_capacity(delimiter.len() + 2);
+                        close.push(b')');
+                        close.extend_from_slice(delimiter);
+                        close.push(b'"');
+                        let end =
+                            find_from(text, &close, open + 1).map_or(n, |at| at + close.len());
+                        mark(&mut ranges, i, end, line, column);
+                        end
+                    }
+                    None => literal_end(text, i),
+                }
+            } else if c == b'\'' && !(i > 0 && is_literal_word_byte(text[i - 1])) {
+                // A character literal (`'"'`); after a digit it is a digit
+                // separator (`1'000`).
+                literal_end(text, i)
+            } else {
+                i + 1
+            };
+            // Advance to `to`, keeping the line and column.
+            for &byte in &text[i..to.min(n)] {
+                if byte == b'\n' {
+                    line += 1;
+                    column = 0;
+                } else {
+                    column += 1;
+                }
+            }
+            i = to.max(i + 1);
+        }
+        Self { ranges }
+    }
+
+    /// The ranges on 0-based line `line`.
+    fn on_line(&self, line: usize) -> &[(usize, usize, usize)] {
+        let start = self.ranges.partition_point(|&(l, _, _)| l < line);
+        let end = self.ranges.partition_point(|&(l, _, _)| l <= line);
+        &self.ranges[start..end]
+    }
+}
+
+/// The first `byte` at or past `from`.
+fn memchr_from(text: &[u8], byte: u8, from: usize) -> Option<usize> {
+    text.get(from..)?
+        .iter()
+        .position(|&b| b == byte)
+        .map(|at| from + at)
+}
+
+/// The first `needle` at or past `from`.
+fn find_from(text: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if needle.is_empty() || from > text.len() {
+        return None;
+    }
+    text[from..]
+        .windows(needle.len())
+        .position(|window| window == needle)
+        .map(|at| from + at)
+}
+
+/// The `(` and the delimiter of a raw string whose quote is `text[quote]`:
+/// `R"`, `u8R"`, `uR"`, `UR"` or `LR"`, not part of a longer name, the
+/// delimiter at most 16 bytes of no white space, parenthesis or backslash.
+fn raw_string_delimiter(text: &[u8], quote: usize) -> Option<(usize, &[u8])> {
+    if quote == 0 || text[quote - 1] != b'R' {
+        return None;
+    }
+    let prefix = if quote >= 3 && &text[quote - 3..quote - 1] == b"u8" {
+        3
+    } else if quote >= 2 && matches!(text[quote - 2], b'u' | b'U' | b'L') {
+        2
+    } else {
+        1
+    };
+    if quote > prefix && is_literal_word_byte(text[quote - prefix - 1]) {
+        return None;
+    }
+    let window = text.get(quote + 1..(quote + 18).min(text.len()))?;
+    let open = quote + 1 + window.iter().position(|&b| b == b'(')?;
+    let delimiter = &text[quote + 1..open];
+    (delimiter.len() <= 16
+        && delimiter
+            .iter()
+            .all(|&b| !b.is_ascii_whitespace() && !matches!(b, b'(' | b')' | b'\\')))
+    .then_some((open, delimiter))
+}
+
+/// Past the ordinary string or character literal whose quote is
+/// `text[quote]`: its closing quote, or the end of its line.
+fn literal_end(text: &[u8], quote: usize) -> usize {
+    let mark = text[quote];
+    let mut k = quote + 1;
+    while k < text.len() && text[k] != mark && text[k] != b'\n' {
+        k += if text[k] == b'\\' { 2 } else { 1 };
+    }
+    if text.get(k) == Some(&mark) {
+        k + 1
+    } else {
+        k.min(text.len())
+    }
+}
+
+/// Line `line` (0-based) of a C or C++ file, `text`, with the contents of its
+/// string and character literals blanked, raw strings included, byte columns
+/// kept (upstream #2531 `cppLiteralsBlanked`). A comment's quotes are no
+/// string's, and a character literal holding a quote (`'"'`) or a digit
+/// separator (`1'000`) hides nothing after it. Only ASCII bytes delimit what
+/// is blanked, so every multi-byte character is blanked whole or kept.
+pub(crate) fn cpp_literals_blanked<'t>(
+    text: &'t str,
+    line: usize,
+    non_code: &CppNonCode,
+) -> std::borrow::Cow<'t, str> {
+    let raw = non_code.on_line(line);
+    let has_quotes = text.contains(['"', '\'']);
+    if raw.is_empty() && !has_quotes {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let bytes = text.as_bytes();
+    let mut out = bytes.to_vec();
+    for &(_, start, end) in raw {
+        for byte in out.iter_mut().take(end.min(bytes.len())).skip(start) {
+            *byte = b' ';
+        }
+    }
+    if has_quotes {
+        // The ranges are in order and `k` only grows, so one pointer walks
+        // them: linear in the line.
+        let mut next_raw = 0usize;
+        let mut k = 0usize;
+        while k < bytes.len() {
+            while next_raw < raw.len() && raw[next_raw].2 <= k {
+                next_raw += 1;
+            }
+            if let Some(&(_, start, end)) = raw.get(next_raw)
+                && k >= start
+            {
+                k = end;
+                continue;
+            }
+            let c = bytes[k];
+            if c == b'/' && bytes.get(k + 1) == Some(&b'/') {
+                break;
+            }
+            if c == b'/' && bytes.get(k + 1) == Some(&b'*') {
+                // A comment's quotes are no string's.
+                match find_from(bytes, b"*/", k + 2) {
+                    Some(close) => {
+                        k = close + 2;
+                        continue;
+                    }
+                    None => break,
+                }
+            }
+            if c != b'"' && !(c == b'\'' && !(k > 0 && is_literal_word_byte(bytes[k - 1]))) {
+                k += 1;
+                continue;
+            }
+            let mut end = k + 1;
+            while end < bytes.len() && bytes[end] != c {
+                end += if bytes[end] == b'\\' { 2 } else { 1 };
+            }
+            for byte in out.iter_mut().take(end.min(bytes.len())).skip(k + 1) {
+                *byte = b' ';
+            }
+            k = end + 1;
+        }
+    }
+    match String::from_utf8(out) {
+        Ok(blanked) => std::borrow::Cow::Owned(blanked),
+        Err(_) => std::borrow::Cow::Borrowed(text),
+    }
+}
+
 /// What a range-based `for` declares its variable with: `for
 /// (ConformanceTestSuite *suite : suites)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1925,6 +2168,76 @@ mod tests {
         assert_eq!(
             cpp_without_nullability("const FieldDescriptor* const absl_nonnull"),
             "const FieldDescriptor* const"
+        );
+    }
+
+    /// Each line of `source` as the receiver scan reads it.
+    fn blanked_lines(source: &str) -> Vec<String> {
+        let non_code = CppNonCode::read(source);
+        source
+            .split('\n')
+            .map(|line| line.trim_end_matches('\r'))
+            .enumerate()
+            .map(|(index, line)| cpp_literals_blanked(line, index, &non_code).into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn a_raw_string_is_blanked_across_lines_with_its_delimiters() {
+        // From its opening quote through the closing one: the prefix stays.
+        let source =
+            "Emit(R\"cc(\n  Foo field = $1;\n  // \"a quote\" and ) here\n)cc\"); field.x();\n";
+        assert_eq!(
+            blanked_lines(source),
+            [
+                "Emit(R    ",
+                "                 ",
+                "                         ",
+                "    ); field.x();",
+                "",
+            ]
+        );
+    }
+
+    #[test]
+    fn literals_keep_their_quotes_and_every_byte_column() {
+        let lines = blanked_lines(
+            "Log(\"x WriteBatch handler;\"); handler->Run();\r\nchar q = '\"'; int n = 1'000; Runner* r;\n",
+        );
+        assert_eq!(lines[0], "Log(\"                     \"); handler->Run();");
+        assert_eq!(lines[1], "char q = ' '; int n = 1'000; Runner* r;");
+        // A multi-byte character in a literal is blanked byte for byte.
+        let lines = blanked_lines("s = \"é\"; Foo* x;\n");
+        assert_eq!(lines[0], "s = \"  \"; Foo* x;");
+        assert_eq!(lines[0].len(), "s = \"é\"; Foo* x;".len());
+    }
+
+    #[test]
+    fn a_comment_holding_a_raw_string_prefix_hides_nothing() {
+        let lines =
+            blanked_lines("/* R\"( not a raw string */ Runner* runner = Make();\nrunner->Run();\n");
+        assert_eq!(
+            lines[0],
+            "/* R\"( not a raw string */ Runner* runner = Make();"
+        );
+        assert_eq!(lines[1], "runner->Run();");
+        // `uR"` and `u8R"` open raw strings; `FooR"` does not.
+        assert_eq!(blanked_lines("a = u8R\"(x)\"; b;\n")[0], "a = u8R     ; b;");
+        assert_eq!(
+            blanked_lines("a = FooR\"(x)\"; b;\n")[0],
+            "a = FooR\"   \"; b;"
+        );
+    }
+
+    #[test]
+    fn an_unclosed_raw_string_runs_to_the_end_of_the_file() {
+        let lines = blanked_lines("a = R\"x(\nFoo* f;\n");
+        assert_eq!(lines, ["a = R   ", "       ", ""]);
+        // A delimiter longer than 16 bytes, or holding a space, is none.
+        let long = "a = R\"abcdefghijklmnopq(x)abcdefghijklmnopq\"; b;\n";
+        assert_eq!(
+            blanked_lines(long)[0],
+            "a = R\"                                     \"; b;"
         );
     }
 }

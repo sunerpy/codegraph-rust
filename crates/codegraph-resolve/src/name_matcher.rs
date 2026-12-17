@@ -5766,13 +5766,23 @@ pub(crate) fn infer_cpp_receiver_type(
         }
     };
     let mut rebinding: Option<Option<CppRebinding>> = None;
+    // A declaration in a string literal is text (upstream #2531): protobuf's
+    // upb generator writes `upb_MiniTableField field = $field_init$;` in the
+    // raw string it emits, above calls on its own `upb::FieldDefPtr field`
+    // parameter.
+    let non_code = context
+        .source_facts(&reference.file_path)
+        .map(|facts| facts.cpp_non_code())
+        .unwrap_or_default();
 
     for i in (0..=call_line_index).rev() {
         let text = lines[i];
         if text.is_empty() || !writes_word(text, receiver_name) {
             continue;
         }
-        let Some(line) = cpp_code_of(text) else {
+        let Some(line) = cpp_code_of(&crate::cpp_receivers::cpp_literals_blanked(
+            text, i, &non_code,
+        )) else {
             continue;
         };
         if !writes_word(&line, receiver_name) {
@@ -5925,6 +5935,10 @@ pub(crate) fn infer_cpp_receiver_type(
         let Some(header_source) = context.read_file(&header_path) else {
             continue;
         };
+        let header_non_code = context
+            .source_facts(&header_path)
+            .map(|facts| facts.cpp_non_code())
+            .unwrap_or_default();
         for (i, text) in header_source
             .split('\n')
             .map(|l| l.trim_end_matches('\r'))
@@ -5933,7 +5947,11 @@ pub(crate) fn infer_cpp_receiver_type(
             if !writes_word(text, receiver_name) {
                 continue;
             }
-            let Some(line) = cpp_code_of(text) else {
+            let Some(line) = cpp_code_of(&crate::cpp_receivers::cpp_literals_blanked(
+                text,
+                i,
+                &header_non_code,
+            )) else {
                 continue;
             };
             if !may_declare_cpp_receiver(&line, receiver_name) {
