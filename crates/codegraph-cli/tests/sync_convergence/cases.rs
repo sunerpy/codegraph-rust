@@ -6041,6 +6041,110 @@ pub fn cpp_held_type_in_a_list_with_a_comment_line_loses_a_nearer_class() -> Cas
     cpp_declaration_over_lines_loses_a_nearer_class(CPP_WALK_HELD_IN_A_LIST_WITH_A_COMMENT)
 }
 
+/// More unresolved `….Next` calls than one tail retries in a sync (the
+/// ceiling counts every language's), through Python receivers nothing
+/// types.
+static UNTYPED_PYTHON_NEXT_CALLS: LazyLock<String> = LazyLock::new(|| {
+    let mut text = String::from("def noise():\n");
+    for index in 0..501 {
+        text.push_str(&format!("    n{index}.Next()\n"));
+    }
+    text
+});
+
+const CPP_FOO_LACKS_NEXT: &str =
+    "namespace ns {\nclass Foo {\n public:\n  void Prev() {}\n};\n}  // namespace ns\n";
+const CPP_FOO_HAS_NEXT: &str = "namespace ns {\nclass Foo {\n public:\n  void Prev() {}\n  void Next() {}\n};\n}  // namespace ns\n";
+const CPP_OTHER_NEXT: &str =
+    "namespace ns {\nclass Other {\n public:\n  void Next() {}\n};\n}  // namespace ns\n";
+const CPP_WALK_HELD_FOO: &str = "#include <memory>\n#include \"foo.h\"\nnamespace ns {\nvoid Walk() {\n  std::unique_ptr<Foo> other;\n  other->Next();\n}\n}  // namespace ns\n";
+const CPP_WALK_LOOP_FOO: &str = "#include <vector>\n#include \"foo.h\"\nnamespace ns {\nvoid Walk(const std::vector<Foo*>& all) {\n  for (Foo* other : all) other->Next();\n}\n}  // namespace ns\n";
+const CPP_WALK_DECLARED_FOO: &str = "#include \"foo.h\"\nnamespace ns {\nvoid Walk(Foo* other) {\n  other->Next();\n}\n}  // namespace ns\n";
+
+/// Upstream #2530: an unchanged walker's receiver is typed `ns::Foo`, which
+/// lacks `Next`, so `other->Next()` waits unresolved; `foo.h` gives `Foo` a
+/// `Next`, and the call reaches it however many parked calls share the
+/// method's tail, as on a fresh index.
+fn cpp_class_gains_a_method_past_the_tail_ceiling(walk: &'static str) -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cpp, Language::Python])
+        .file("foo.h", CPP_FOO_LACKS_NEXT)
+        .file("other.h", CPP_OTHER_NEXT)
+        .file("walk.cc", walk)
+        .file("noise.py", UNTYPED_PYTHON_NEXT_CALLS.as_str())
+        .write("foo.h", CPP_FOO_HAS_NEXT)
+        .no_edge_before("function ns::Walk", "calls", "method ns::Other::Next")
+        .edge_after("function ns::Walk", "calls", "method ns::Foo::Next")
+}
+
+/// [`cpp_class_gains_a_method_past_the_tail_ceiling`] the other way: `Foo`
+/// loses `Next`, and the call has no edge (no guess at `Other::Next` by the
+/// receiver's name either), as on a fresh index.
+fn cpp_class_loses_a_method_past_the_tail_ceiling(walk: &'static str) -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cpp, Language::Python])
+        .file("foo.h", CPP_FOO_HAS_NEXT)
+        .file("other.h", CPP_OTHER_NEXT)
+        .file("walk.cc", walk)
+        .file("noise.py", UNTYPED_PYTHON_NEXT_CALLS.as_str())
+        .write("foo.h", CPP_FOO_LACKS_NEXT)
+        .edge_before("function ns::Walk", "calls", "method ns::Foo::Next")
+        .no_edge_after("function ns::Walk", "calls", "method ns::Other::Next")
+}
+
+/// The receiver is a `std::unique_ptr<Foo>`.
+pub fn cpp_held_class_gains_a_method_past_the_tail_ceiling() -> Case {
+    cpp_class_gains_a_method_past_the_tail_ceiling(CPP_WALK_HELD_FOO)
+}
+
+/// [`cpp_held_class_gains_a_method_past_the_tail_ceiling`] the other way.
+pub fn cpp_held_class_loses_a_method_past_the_tail_ceiling() -> Case {
+    cpp_class_loses_a_method_past_the_tail_ceiling(CPP_WALK_HELD_FOO)
+}
+
+/// The receiver is a range-`for` loop's `Foo*` variable.
+pub fn cpp_loop_class_gains_a_method_past_the_tail_ceiling() -> Case {
+    cpp_class_gains_a_method_past_the_tail_ceiling(CPP_WALK_LOOP_FOO)
+}
+
+/// [`cpp_loop_class_gains_a_method_past_the_tail_ceiling`] the other way.
+pub fn cpp_loop_class_loses_a_method_past_the_tail_ceiling() -> Case {
+    cpp_class_loses_a_method_past_the_tail_ceiling(CPP_WALK_LOOP_FOO)
+}
+
+/// The receiver is a `Foo*` parameter.
+pub fn cpp_declared_class_gains_a_method_past_the_tail_ceiling() -> Case {
+    cpp_class_gains_a_method_past_the_tail_ceiling(CPP_WALK_DECLARED_FOO)
+}
+
+/// [`cpp_declared_class_gains_a_method_past_the_tail_ceiling`] the other way.
+pub fn cpp_declared_class_loses_a_method_past_the_tail_ceiling() -> Case {
+    cpp_class_loses_a_method_past_the_tail_ceiling(CPP_WALK_DECLARED_FOO)
+}
+
+/// Upstream #2530: the held class derives from `ns::Base`, which gains
+/// `Next` in its own header; neither the class's header nor the walker
+/// changes, and `other->Next()` reaches the base's method however many
+/// parked calls share the method's tail, as on a fresh index.
+pub fn cpp_base_of_a_held_class_gains_a_method_past_the_tail_ceiling() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cpp, Language::Python])
+        .file(
+            "base.h",
+            "namespace ns {\nclass Base {\n public:\n  void Prev() {}\n};\n}  // namespace ns\n",
+        )
+        .file(
+            "foo.h",
+            "#include \"base.h\"\nnamespace ns {\nclass Foo : public Base {\n public:\n  void Stop() {}\n};\n}  // namespace ns\n",
+        )
+        .file("other.h", CPP_OTHER_NEXT)
+        .file("walk.cc", CPP_WALK_HELD_FOO)
+        .file("noise.py", UNTYPED_PYTHON_NEXT_CALLS.as_str())
+        .write(
+            "base.h",
+            "namespace ns {\nclass Base {\n public:\n  void Prev() {}\n  void Next() {}\n};\n}  // namespace ns\n",
+        )
+        .no_edge_before("function ns::Walk", "calls", "method ns::Other::Next")
+        .edge_after("function ns::Walk", "calls", "method ns::Base::Next")
+}
+
 /// Upstream #2176 (W4-CPP-07): a namespace alias another header writes
 /// moves, so the unchanged caller's `py::print("hi")` reaches the other
 /// namespace's `print`.
