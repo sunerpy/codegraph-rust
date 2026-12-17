@@ -983,6 +983,11 @@ fn receivers_reading(texts: &[&str], seeds: &HashSet<String>) -> BTreeSet<String
     for lines in &code {
         let mut reach = 0usize;
         let mut open = 0usize;
+        // The aliases the text declares of a seed (`typedef Iterator It;`,
+        // `using It = Iterator;`), which receiver inference follows from the
+        // calling function's own lines and no node holds: seeds from there
+        // on.
+        let mut local: HashSet<&str> = HashSet::new();
         for (index, line) in lines.iter().enumerate() {
             open = open_template_arguments(line, open);
             let all: Vec<&str> = identifiers(line).collect();
@@ -995,7 +1000,20 @@ fn receivers_reading(texts: &[&str], seeds: &HashSet<String>) -> BTreeSet<String
             // A line a declaration begun above runs on to names its
             // variables anywhere; on the line a type is written, they come
             // after it, unless an `auto` initializer names the type.
-            let seeded = words.iter().position(|word| seeds.contains(*word));
+            let seeded = words
+                .iter()
+                .position(|word| seeds.contains(*word) || local.contains(word));
+            if let Some(seed) = seeded {
+                if let Some(alias) = words.iter().position(|word| *word == "using")
+                    && line.contains('=')
+                    && let Some(name) = words.get(alias + 1)
+                {
+                    local.insert(*name);
+                }
+                if words.contains(&"typedef") {
+                    local.extend(words[seed + 1..].iter().copied());
+                }
+            }
             let first = if index < reach {
                 Some(0)
             } else if is_auto {
@@ -1273,6 +1291,14 @@ pub(crate) mod tests {
                 receivers.contains(name),
                 "{name} in {receivers:?} of {text:?}"
             );
+        }
+        // An alias the walker writes itself names the type on.
+        for text in [
+            "void W() {\n  typedef Iterator It;\n  It* it = nullptr;\n  it->Next();\n}\n",
+            "void W() {\n  using It = Iterator;\n  It* it = nullptr;\n  it->Next();\n}\n",
+        ] {
+            let receivers = receivers_reading(&[text], &seeds);
+            assert!(receivers.contains("it"), "{receivers:?} of {text:?}");
         }
         // A type written only in a comment declares nothing.
         let receivers = receivers_reading(
