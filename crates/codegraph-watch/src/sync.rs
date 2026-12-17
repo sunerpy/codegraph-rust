@@ -15697,6 +15697,63 @@ pub(crate) mod tests {
         assert_eq!(stored_refs_marker(&db), marker, "the marker is back");
     }
 
+    const CPP_DB_ITERATOR: (&str, &str) = (
+        "db/iterator.h",
+        "namespace db {\nclass Iterator {\n public:\n  void Next() {}\n  void Seek() {}\n};\n}  // namespace db\n",
+    );
+    const CPP_DB_SCAN: (&str, &str) = (
+        "db/scan.cc",
+        "#include \"db/iterator.h\"\nnamespace db {\nvoid Scan(Iterator* it) {\n  it->Next();\n}\nvoid Count(int n) {\n  Scan(nullptr);\n}\n}  // namespace db\n",
+    );
+    const CPP_DB_SEEK: (&str, &str) = (
+        "db/table/seek.cc",
+        "#include \"db/iterator.h\"\nnamespace db {\nnamespace table {\nvoid Seek(Iterator* iter) {\n  iter->Seek();\n}\n}  // namespace table\n}  // namespace db\n",
+    );
+    const CPP_DB_LOG: (&str, &str) = (
+        "util/log.cc",
+        "// Logs each Iterator step.\nvoid Flush() {}\nvoid Log() {\n  Flush();\n}\n",
+    );
+    const CPP_DB_TABLE_ITERATOR: (&str, &str) = (
+        "db/table/iterator.h",
+        "namespace db {\nnamespace table {\nclass Iterator {\n public:\n  void Prev() {}\n};\n}  // namespace table\n}  // namespace db\n",
+    );
+
+    /// A class added under a type name unchanged C/C++ files write
+    /// re-resolves, in each of them, the calls through a receiver declared
+    /// with that name, at their sites, read from the stored references: a
+    /// file that writes the name only in a comment, or calls nothing through
+    /// such a receiver, is left alone, and no file goes whole.
+    #[test]
+    fn a_class_added_under_a_written_type_name_re_resolves_its_receivers_at_their_sites() {
+        let files = [CPP_DB_ITERATOR, CPP_DB_SCAN, CPP_DB_SEEK, CPP_DB_LOG];
+        let (dir, db) = fully_indexed("cpp-declared-sites", &files);
+        take_dependent_refreshes();
+
+        write_files(dir.path(), &[CPP_DB_TABLE_ITERATOR]);
+        sync_changed_paths(dir.path(), &db, ["db/table/iterator.h"]).unwrap();
+
+        assert_eq!(
+            take_dependent_refreshes(),
+            [
+                refresh("db/scan.cc", true, false),
+                refresh("db/table/seek.cc", true, false)
+            ]
+        );
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges(
+                "cpp-declared-sites-fresh",
+                &[
+                    CPP_DB_ITERATOR,
+                    CPP_DB_SCAN,
+                    CPP_DB_SEEK,
+                    CPP_DB_LOG,
+                    CPP_DB_TABLE_ITERATOR
+                ]
+            )
+        );
+    }
+
     /// W5-09e: with no marker, or one a full index did not write for these
     /// inputs, a dependent is extracted as before, and the sync leaves the
     /// marker away.

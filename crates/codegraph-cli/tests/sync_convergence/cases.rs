@@ -5732,6 +5732,123 @@ pub fn cpp_header_raw_string_gains_a_declaration_text() -> Case {
         )
 }
 
+const CPP_OUTER_ITERATOR: &str =
+    "namespace ns {\nclass Iterator {\n public:\n  void Next() {}\n};\n}  // namespace ns\n";
+const CPP_INNER_WALK: &str = "#include \"ns/iter.h\"\nnamespace ns {\nnamespace inner {\nvoid Walk(Iterator* it) {\n  it->Next();\n}\n}  // namespace inner\n}  // namespace ns\n";
+const CPP_INNER_ITERATOR: &str = "namespace ns {\nnamespace inner {\nclass Iterator {\n public:\n  void Prev() {}\n};\n}  // namespace inner\n}  // namespace ns\n";
+
+/// Upstream #2493: a header gains a class of the name an unchanged caller's
+/// parameter type writes, nearer the caller than the class it named; that
+/// class lacks the method, so the caller's `it->Next()` has no edge, as on a
+/// fresh index.
+pub fn cpp_declared_type_gains_a_nearer_class() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("ns/iter.h", CPP_OUTER_ITERATOR)
+        .file("ns/inner/walk.cc", CPP_INNER_WALK)
+        .write("ns/inner/iter2.h", CPP_INNER_ITERATOR)
+        .edge_before(
+            "function ns::inner::Walk",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+        .no_edge_after(
+            "function ns::inner::Walk",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+}
+
+/// Upstream #2493: the nearer class goes, and the unchanged caller's
+/// `it->Next()` reaches the outer class's method, as on a fresh index.
+pub fn cpp_declared_type_loses_a_nearer_class() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("ns/iter.h", CPP_OUTER_ITERATOR)
+        .file("ns/inner/walk.cc", CPP_INNER_WALK)
+        .file("ns/inner/iter2.h", CPP_INNER_ITERATOR)
+        .remove("ns/inner/iter2.h")
+        .no_edge_before(
+            "function ns::inner::Walk",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+        .edge_after(
+            "function ns::inner::Walk",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+}
+
+const CPP_UNDEFINED_BASE: &str = "// B is defined elsewhere.\n";
+const CPP_DEFINED_BASE: &str = "class B {\n public:\n  void Wait() {}\n};\n";
+const CPP_DERIVED: &str =
+    "#include \"b.h\"\nclass D : public B {\n public:\n  void Stop() {}\n};\n";
+const CPP_OTHER_RUN: &str = "class Other {\n public:\n  void Run() {}\n};\n";
+const CPP_CALL_ON_DERIVED: &str =
+    "#include \"d.h\"\n#include \"other.h\"\nvoid F(D* other) {\n  other->Run();\n}\n";
+
+/// Upstream #2530: an unchanged class's base, unlinked before, is defined,
+/// so every base of the class an unchanged caller declares is known and
+/// none has the method: `other->Run()` keeps no guess by its receiver's
+/// name, as on a fresh index.
+pub fn cpp_declared_class_base_gains_its_definition() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Cpp])
+        .file("b.h", CPP_UNDEFINED_BASE)
+        .file("d.h", CPP_DERIVED)
+        .file("other.h", CPP_OTHER_RUN)
+        .file("f.cc", CPP_CALL_ON_DERIVED)
+        .write("b.h", CPP_DEFINED_BASE)
+        .edge_before("function F", "calls", "method Other::Run")
+        .no_edge_after("function F", "calls", "method Other::Run")
+}
+
+/// Upstream #2530: the base's definition goes, the base no longer is known,
+/// and the unchanged caller's `other->Run()` goes on to the guess by its
+/// receiver's name, as on a fresh index.
+pub fn cpp_declared_class_base_loses_its_definition() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Cpp])
+        .file("b.h", CPP_DEFINED_BASE)
+        .file("d.h", CPP_DERIVED)
+        .file("other.h", CPP_OTHER_RUN)
+        .file("f.cc", CPP_CALL_ON_DERIVED)
+        .write("b.h", CPP_UNDEFINED_BASE)
+        .no_edge_before("function F", "calls", "method Other::Run")
+        .edge_after("function F", "calls", "method Other::Run")
+}
+
+/// Upstream #2493: a class is added under the type name the most files of a
+/// project write, in one of the namespaces that write it; only the call
+/// whose receiver's type now names the new class (which lacks the method)
+/// loses its edge, and the other files' calls keep theirs.
+pub fn cpp_common_type_name_gains_a_namesake() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file(
+            "db/iterator.h",
+            "namespace db {\nclass Iterator {\n public:\n  void Next() {}\n  void Seek() {}\n};\n}  // namespace db\n",
+        )
+        .file(
+            "db/scan.cc",
+            "#include \"db/iterator.h\"\nnamespace db {\nvoid Scan(Iterator* it) {\n  it->Next();\n}\n}  // namespace db\n",
+        )
+        .file(
+            "db/merge.cc",
+            "#include \"db/iterator.h\"\nnamespace db {\n// Each Iterator is merged in turn.\nvoid Merge(Iterator* a, Iterator* b) {\n  a->Next();\n  b->Seek();\n}\n}  // namespace db\n",
+        )
+        .file(
+            "db/table/seek.cc",
+            "#include \"db/iterator.h\"\nnamespace db {\nnamespace table {\nvoid Seek(Iterator* iter) {\n  iter->Seek();\n}\n}  // namespace table\n}  // namespace db\n",
+        )
+        .file("util/log.cc", "// Logs each Iterator step.\nvoid Log() {}\n")
+        .write(
+            "db/table/iterator.h",
+            "namespace db {\nnamespace table {\nclass Iterator {\n public:\n  void Prev() {}\n};\n}  // namespace table\n}  // namespace db\n",
+        )
+        .edge_before("function db::table::Seek", "calls", "method db::Iterator::Seek")
+        .no_edge_after("function db::table::Seek", "calls", "method db::Iterator::Seek")
+        .edge_after("function db::Scan", "calls", "method db::Iterator::Next")
+        .edge_after("function db::Merge", "calls", "method db::Iterator::Next")
+        .edge_after("function db::Merge", "calls", "method db::Iterator::Seek")
+}
+
 /// Upstream #2176 (W4-CPP-07): a namespace alias another header writes
 /// moves, so the unchanged caller's `py::print("hi")` reaches the other
 /// namespace's `print`.
