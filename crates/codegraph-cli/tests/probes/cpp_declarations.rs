@@ -2135,10 +2135,8 @@ mod deep_template_arguments {
     /// A project class template with arguments four lists deep.
     #[test]
     fn a_project_template_four_lists_deep_calls_its_own_method() {
-        let source = format!(
-            "#include <map>\n#include <set>\n#include <utility>\n#include <vector>\nnamespace proj {{\ntemplate <typename K, typename V>\nclass MyMap {{\n public:\n  void Lookup() {{}}\n}};\nclass Foo {{}};\nvoid Use() {{\n  MyMap<int, std::vector<std::pair<int, std::set<Foo>>>> mm;\n  mm.Lookup();\n}}\nvoid Param(const MyMap<int, std::vector<std::pair<int, std::set<Foo>>>>& mm) {{\n  mm.Lookup();\n}}\n}}  // namespace proj\n"
-        );
-        let project = index(&[&[("deep.cc", source.as_str())]]);
+        let source = "#include <map>\n#include <set>\n#include <utility>\n#include <vector>\nnamespace proj {\ntemplate <typename K, typename V>\nclass MyMap {\n public:\n  void Lookup() {}\n};\nclass Foo {};\nvoid Use() {\n  MyMap<int, std::vector<std::pair<int, std::set<Foo>>>> mm;\n  mm.Lookup();\n}\nvoid Param(const MyMap<int, std::vector<std::pair<int, std::set<Foo>>>>& mm) {\n  mm.Lookup();\n}\n}  // namespace proj\n";
+        let project = index(&[&[("deep.cc", source)]]);
         let mut expect = Expect::new(&project);
         expect.typed("proj::Use", &["proj::MyMap::Lookup @0.9"]);
         expect.typed("proj::Param", &["proj::MyMap::Lookup @0.9"]);
