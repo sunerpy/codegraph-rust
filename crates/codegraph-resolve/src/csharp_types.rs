@@ -209,6 +209,10 @@ pub struct CsharpTables {
     /// Each method's declared parameters, by node id
     /// ([`csharp_parameters`]).
     parameters: Mutex<HashMap<String, Option<Arc<CsharpParameters>>>>,
+    /// What each method asks of a call as an extension method, by node id
+    /// ([`crate::csharp_extensions`]).
+    pub(crate) extension_shapes:
+        Mutex<HashMap<String, Option<Arc<crate::csharp_extensions::ExtensionShape>>>>,
 }
 
 /// The events one file's C# types declare: each as its type's node id and

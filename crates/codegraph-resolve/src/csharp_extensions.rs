@@ -37,8 +37,6 @@ pub(crate) fn extension_method_target(
     let receiver_type = simple_type_name(type_name)?;
     let call_facts = context.source_facts(&reference.file_path)?;
     let call_offset = offset_of(&call_facts, reference.line, reference.column)?;
-    let call_scopes = call_facts.csharp_scopes();
-    let call_namespace = call_scopes.namespace_at(call_offset);
     let arguments = paren_list_after(
         &reference.file_path,
         reference.line,
@@ -51,6 +49,9 @@ pub(crate) fn extension_method_target(
     } else {
         split_top_level(&arguments).len()
     };
+    // The call's scopes are read for a candidate that fits only: most calls
+    // of a name have none, and reading a file's scopes walks all of it.
+    let call_scopes = std::cell::OnceCell::new();
     let fitting: Vec<Arc<Node>> = context
         .get_nodes_by_name_shared(method_name)
         .into_iter()
@@ -59,8 +60,13 @@ pub(crate) fn extension_method_target(
                 && candidate.language == Language::CSharp
                 && extension_fits(candidate, &receiver_type, argument_count, context)
                 && namespace_of(candidate, context).is_some_and(|namespace| {
+                    let (call_scopes, call_namespace) = call_scopes.get_or_init(|| {
+                        let scopes = call_facts.csharp_scopes();
+                        let namespace = scopes.namespace_at(call_offset);
+                        (scopes, namespace)
+                    });
                     namespace.is_empty()
-                        || call_namespace == namespace
+                        || *call_namespace == namespace
                         || call_namespace.starts_with(&format!("{namespace}."))
                         || call_scopes.imports_at(call_offset, &namespace)
                 })
@@ -108,29 +114,71 @@ fn extension_fits(
     argument_count: usize,
     context: &dyn ResolutionContext,
 ) -> bool {
-    let Some(list) = paren_list_after(
+    extension_shape(method, context).is_some_and(|shape| {
+        shape.this_type == receiver_type
+            && argument_count >= shape.min
+            && (shape.variadic || argument_count <= shape.max)
+    })
+}
+
+/// What a C# extension method's declaration asks of an instance-style
+/// call: the simple name of its `this` parameter's type, which is none of
+/// the method's own type parameters, and the arguments it takes besides it.
+#[derive(Debug)]
+pub(crate) struct ExtensionShape {
+    this_type: String,
+    /// The parameters after `this` without a default or `params`.
+    min: usize,
+    /// The parameters after `this`.
+    max: usize,
+    /// Whether one of them is `params`.
+    variadic: bool,
+}
+
+/// The [`ExtensionShape`] of `method`, read from its declaration once per
+/// pass (the call's argument count is all a call adds), or `None` for a
+/// method that is no extension method of a simple, non-generic `this`
+/// type.
+fn extension_shape(method: &Node, context: &dyn ResolutionContext) -> Option<Arc<ExtensionShape>> {
+    let tables = context.csharp_tables();
+    if let Some(hit) = tables
+        .extension_shapes
+        .lock()
+        .ok()
+        .and_then(|memo| memo.get(&method.id).cloned())
+    {
+        return hit;
+    }
+    let shape = read_extension_shape(method, context).map(Arc::new);
+    if let Ok(mut memo) = tables.extension_shapes.lock() {
+        memo.insert(method.id.clone(), shape.clone());
+    }
+    shape
+}
+
+fn read_extension_shape(method: &Node, context: &dyn ResolutionContext) -> Option<ExtensionShape> {
+    let list = paren_list_after(
         &method.file_path,
         method.start_line,
         0,
         &method.name,
         context,
-    ) else {
-        return false;
-    };
+    )?;
     let params = split_top_level(&list);
-    let Some(this_type) = params.first().and_then(|first| this_parameter_type(first)) else {
-        return false;
-    };
-    if this_type != receiver_type || is_own_type_parameter(method, &this_type, context) {
-        return false;
+    let this_type = params.first().and_then(|first| this_parameter_type(first))?;
+    if is_own_type_parameter(method, &this_type, context) {
+        return None;
     }
     let rest = &params[1..];
-    let min = rest
-        .iter()
-        .filter(|p| !p.contains('=') && !is_pack(p))
-        .count();
-    let variadic = rest.iter().any(|p| is_pack(p));
-    argument_count >= min && (variadic || argument_count <= rest.len())
+    Some(ExtensionShape {
+        this_type,
+        min: rest
+            .iter()
+            .filter(|p| !p.contains('=') && !is_pack(p))
+            .count(),
+        max: rest.len(),
+        variadic: rest.iter().any(|p| is_pack(p)),
+    })
 }
 
 /// The type of a `this` parameter (`this Type type`, `[NotNull] this
