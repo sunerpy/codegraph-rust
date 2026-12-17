@@ -573,6 +573,50 @@ fn g28_several_overloads_leave_the_overload_to_the_exact_name_ranking() {
     checks.finish();
 }
 
+/// G28: a `this.` or `base.` call whose overload is in doubt is scored
+/// among the overloads of the declaring type and its bases wherever they
+/// are declared, never as the one candidate its own file settles: with
+/// `A1x`'s `M(int)` and `M(string)` in another file than `B1x`'s override
+/// of `M(int)`, `this.M("s")` in `B1x` itself; with `WBase`'s `W(int)` in
+/// another file, `this.W(1, 2)` in `W2`, whose one `W` overrides it and
+/// takes one argument; and `this.L(1, 2)` in `Lone`, whose one `L` takes
+/// one argument and has no base.
+#[test]
+fn g28_overloads_in_doubt_in_other_files_leave_no_same_file_pick() {
+    let project = Project::new()
+        .file("App.csproj", CSPROJ)
+        .file(
+            "src/A1x.cs",
+            "namespace Ox;\n\npublic class A1x\n{\n    public virtual void M(int i) { }\n\n    public virtual void M(string s) { }\n}\n\npublic class WBase\n{\n    public virtual void W(int i) { }\n}\n",
+        )
+        .file(
+            "src/B1x.cs",
+            "namespace Ox;\n\npublic class B1x : A1x\n{\n    public override void M(int i) { }\n\n    public void Own() { this.M(\"s\"); }\n}\n\npublic class C1x : B1x\n{\n    public void ViaThis() { this.M(\"s\"); }\n\n    public void ViaBase() { base.M(\"s\"); }\n}\n",
+        )
+        .file(
+            "src/W2.cs",
+            "namespace Ox;\n\npublic class W2 : WBase\n{\n    public override void W(int i) { }\n\n    public void One() { this.W(1); }\n\n    public void Two() { this.W(1, 2); }\n}\n\npublic class Lone\n{\n    public void L(int i) { }\n\n    public void Two() { this.L(1, 2); }\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    let mut checks = Checks::new(graph);
+    for (caller, want) in [
+        ("Ox::B1x::Own", "Ox::B1x::M (exact-match 0.4)"),
+        ("Ox::C1x::ViaThis", "Ox::B1x::M (exact-match 0.4)"),
+        ("Ox::C1x::ViaBase", "Ox::B1x::M (exact-match 0.4)"),
+        ("Ox::W2::One", "Ox::W2::W (exact-match 0.9)"),
+        ("Ox::W2::Two", "Ox::W2::W (exact-match 0.4)"),
+        ("Ox::Lone::Two", "Ox::Lone::L (exact-match 0.4)"),
+    ] {
+        checks.eq(
+            caller,
+            links(graph, caller, "calls"),
+            vec![want.to_string()],
+        );
+    }
+    checks.finish();
+}
+
 /// An event hides its bases' methods of its name from a method group
 /// wherever its declaration starts on its line: after another member
 /// (`B`), inside a type body written on one line (`P`), and as a C# 14
