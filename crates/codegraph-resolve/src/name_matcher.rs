@@ -836,6 +836,9 @@ type Memo<K, V> = std::sync::RwLock<HashMap<K, V>>;
 /// A name's candidates, each with its [`CandidateReach`].
 type NamedCandidates = Vec<(Arc<Node>, CandidateReach)>;
 
+/// The start and end lines of a file's functions and methods.
+type FunctionSpans = Arc<Vec<(i64, i64)>>;
+
 /// The name matcher's memos for one resolution pass (W5-08): what a call
 /// through a class name inherits, by the reference's language, the class
 /// name and the method name. The nodes do not change during a pass, so the
@@ -869,7 +872,7 @@ pub struct NameMatcherTables {
     owner_words: Memo<String, Arc<crate::kotlin_scope::OwnerWords>>,
     /// The start and end lines of a file's functions and methods of a
     /// language ([`enclosing_scope_start_line`]).
-    function_spans: Memo<(Language, String), Arc<Vec<(i64, i64)>>>,
+    function_spans: Memo<(Language, String), FunctionSpans>,
 }
 
 /// Constants and variables by the path each is reached by, each path's in
@@ -1568,7 +1571,7 @@ impl NameMatcherTables {
         language: Language,
         file: &str,
         compute: impl FnOnce() -> Vec<(i64, i64)>,
-    ) -> Arc<Vec<(i64, i64)>> {
+    ) -> FunctionSpans {
         memo_or(&self.function_spans, (language, file.to_string()), || {
             Arc::new(compute())
         })
