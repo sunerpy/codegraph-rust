@@ -3979,7 +3979,7 @@ pub(crate) fn match_by_exact_name_as(
         .filter(|n| {
             !csharp_bare
                 || match csharp_self {
-                    Some(owners) => owners.admits(n),
+                    Some(owners) => owners.admits(n, context),
                     None => crate::csharp_types::is_csharp_member_in_scope(n, reference, context),
                 }
         })
@@ -4506,6 +4506,11 @@ fn method_on_type(
                 && same_language_family(m.language, reference.language)
                 && (m.qualified_name == want || m.qualified_name.ends_with(&format!("::{want}")))
                 && callable_on_a_value(m, reference, context)
+                // A C# explicit interface implementation (`void IFoo.Stop()`)
+                // is no member of its class by its name: the class's call or
+                // method group reaches what its bases declare (KEEP-RUST).
+                && !(m.language == Language::CSharp
+                    && crate::csharp_types::csharp_member_head(m, context).explicit)
         })
         .collect();
 

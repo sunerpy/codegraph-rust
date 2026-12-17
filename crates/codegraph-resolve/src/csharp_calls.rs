@@ -81,13 +81,15 @@ pub(crate) struct SelfCallOwners {
 }
 
 impl SelfCallOwners {
-    /// Whether `n` is a method of one of the types.
-    pub(crate) fn admits(&self, n: &Node) -> bool {
+    /// Whether `n` is a method of one of the types, by its name: an
+    /// explicit interface implementation (`void IFoo.Stop()`) is none.
+    pub(crate) fn admits(&self, n: &Node, context: &dyn ResolutionContext) -> bool {
         n.kind == NodeKind::Method
             && self
                 .owners
                 .as_ref()
                 .is_none_or(|owners| member_owner(n).is_some_and(|owner| owners.contains(owner)))
+            && !csharp_member_head(n, context).explicit
     }
 
     fn admits_none(&self) -> bool {
@@ -117,7 +119,8 @@ fn is_interface_only(name: &str, context: &dyn ResolutionContext) -> bool {
 /// level by level through every partial declaration's bases by name, at
 /// most 40 types. A type's override of `M` declares `M` there: it is the
 /// method a call through `this.` or `base.` runs, as the bare call's
-/// lookup has it. Interfaces declare no method a class's `this.` or
+/// lookup has it; its explicit interface implementation does not.
+/// Interfaces declare no method a class's `this.` or
 /// `base.` call runs, so they are passed through; from an interface's own
 /// default method, `this.` reaches the interface and its base interfaces.
 fn nearest_declaring_owners(
@@ -132,10 +135,13 @@ fn nearest_declaring_owners(
             in_doubt: None,
         };
     };
+    // An explicit interface implementation is no member of its type by its
+    // name, so it declares nothing a `this.` or `base.` call reaches.
     let methods: Vec<Arc<Node>> = context
         .get_nodes_by_name_shared(member)
         .into_iter()
         .filter(|n| n.language == Language::CSharp && n.kind == NodeKind::Method)
+        .filter(|n| !csharp_member_head(n, context).explicit)
         .collect();
     let declaring: HashSet<String> = methods
         .iter()
