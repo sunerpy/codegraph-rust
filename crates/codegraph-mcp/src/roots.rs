@@ -470,7 +470,10 @@ fn find_nearest_indexed_root(start: &Path) -> Option<PathBuf> {
 
 /// The nearest of `start` and its lexical ancestors that `probe` finds
 /// indexed. The walk goes up the path as spelled: it never resolves a link
-/// to carry on from where the link leads.
+/// to carry on from where the link leads. It stops at a folder spelled with
+/// `.` or `..` as its last component, which callers fold away before: `..`
+/// above `../..` would be read against the current folder as a folder below
+/// it.
 fn find_nearest_indexed_root_with(
     start: &Path,
     probe: &dyn Fn(&Path) -> RootStatus,
@@ -478,6 +481,12 @@ fn find_nearest_indexed_root_with(
     start
         .ancestors()
         .filter(|ancestor| !ancestor.as_os_str().is_empty())
+        .take_while(|ancestor| {
+            !matches!(
+                ancestor.components().next_back(),
+                Some(std::path::Component::CurDir | std::path::Component::ParentDir)
+            )
+        })
         .find(|ancestor| matches!(probe(ancestor), RootStatus::Indexed))
         .map(Path::to_path_buf)
 }
@@ -802,7 +811,8 @@ impl ProjectArg {
 
 /// Resolve a caller's `projectPath` to an INDEXED project dir, in the SAME
 /// candidate order both server front-ends use: absolute raw → cwd-join → bare
-/// raw → default-by-basename; `None` raw → the default project. A candidate
+/// raw, made absolute against this process's current folder →
+/// default-by-basename; `None` raw → the default project. A candidate
 /// that is a regular file stands for the folder holding it. An INDEXED
 /// candidate wins immediately (a valid configured root is honored even if an
 /// earlier candidate carried a bad config). When none is indexed, each one,
@@ -884,24 +894,27 @@ fn resolve_project_arg_with(
         return ProjectArg::Refused(refused);
     }
     let raw_path = PathBuf::from(raw);
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if raw_path.is_absolute() {
-        candidates.push(raw_path.clone());
-    } else {
-        if let Some(cwd) = cwd {
-            candidates.push(cwd.join(&raw_path));
+    // `.` and `..` are folded before anything else, as the CLI and upstream
+    // (`path.resolve`) fold them: `proj/../other` names `other`, so neither
+    // the exact pass nor the walk starts inside `proj`.
+    let mut candidates: Vec<PathBuf> = named_candidate(&raw_path, cwd).into_iter().collect();
+    if !raw_path.is_absolute() {
+        // The path as given is read against this process's current folder,
+        // as `path.resolve` reads it, and made absolute before it is folded:
+        // a leading `..` then names the folder it reads as, and the walk
+        // goes up absolute folders only. It is the first candidate again
+        // when the working directory is this process's, as it is outside
+        // tests, and is not asked twice.
+        let here = folded(&absolute_search_path(&raw_path));
+        if !candidates.contains(&here) {
+            candidates.push(here);
         }
-        candidates.push(raw_path.clone());
     }
     if let Some(default) = default_project
         && raw_path.file_name() == default.file_name()
     {
-        candidates.push(default.to_path_buf());
+        candidates.push(folded(default));
     }
-    // `.` and `..` are folded before anything else, as the CLI and upstream
-    // (`path.resolve`) fold them: `proj/../other` names `other`, so neither
-    // the exact pass nor the walk starts inside `proj`.
-    let candidates: Vec<PathBuf> = candidates.iter().map(|path| folded(path)).collect();
 
     let mut first_invalid: Option<String> = None;
     let mut starts: Vec<PathBuf> = Vec::with_capacity(candidates.len());
@@ -961,6 +974,20 @@ fn resolve_project_arg_with(
     match first_invalid {
         Some(detail) => ProjectArg::InvalidConfig(detail),
         None => ProjectArg::NotIndexed,
+    }
+}
+
+/// The folder a `projectPath` of `raw` names first: `raw` itself when it is
+/// absolute, else `raw` joined to `cwd`, the server's working directory;
+/// `.` and `..` folded ([`folded`]). `None` for a relative `raw` without a
+/// working directory. It is the first candidate
+/// [`resolve_project_arg`] tries, and the folder automatic initialization
+/// compares with the launch folder, so both read a path the same way.
+pub(crate) fn named_candidate(raw: &Path, cwd: Option<&Path>) -> Option<PathBuf> {
+    if raw.is_absolute() {
+        Some(folded(raw))
+    } else {
+        cwd.map(|cwd| folded(&cwd.join(raw)))
     }
 }
 
