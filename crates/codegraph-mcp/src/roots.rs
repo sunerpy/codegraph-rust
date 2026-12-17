@@ -852,6 +852,59 @@ pub fn resolve_project_arg(
     )
 }
 
+/// The folder a session reads a relative `projectPath` against, and whether
+/// a folder inside an index root, read that way, is answered by it.
+#[derive(Clone, Copy, Debug)]
+pub enum RelativeBase<'a> {
+    /// The folder the session runs in, which is its client's (a direct stdio
+    /// session): the path is joined to `cwd`, then to this process's current
+    /// folder, and a folder inside an index root is answered by it.
+    WorkingDirectory(Option<&'a Path>),
+    /// The folder a session proxied to a daemon started in, from its client
+    /// hello. The daemon runs in the folder of whichever process started it,
+    /// so the path is joined to the start only; a folder inside an index root
+    /// is answered by it.
+    SessionStart(&'a Path),
+    /// No folder of the session's is known (a daemon session whose client
+    /// hello gave none, a streamable-HTTP session): the path is joined to
+    /// `cwd`, the server's own folder, then to this process's current folder,
+    /// as before the walk, and used only when it names an index root itself.
+    ServerFolder(Option<&'a Path>),
+}
+
+impl<'a> RelativeBase<'a> {
+    /// The folder a relative path is joined to first.
+    pub fn folder(self) -> Option<&'a Path> {
+        match self {
+            Self::WorkingDirectory(cwd) | Self::ServerFolder(cwd) => cwd,
+            Self::SessionStart(start) => Some(start),
+        }
+    }
+}
+
+/// What a not-indexed answer to a relative `projectPath` adds in a session
+/// that uses one only when it names an index root
+/// ([`RelativeBase::ServerFolder`]).
+pub(crate) const RELATIVE_AS_INDEX_ROOT_ONLY: &str = "This server does not know the folder the session started in: a relative projectPath is read against the server's own folder and used only when it names an index root itself.";
+
+/// [`resolve_project_arg`] for a session that reads a relative `projectPath`
+/// as `base` says.
+pub fn resolve_project_arg_from(
+    raw: Option<&str>,
+    base: RelativeBase<'_>,
+    default_project: Option<&Path>,
+    default_refusal: Option<&Refused>,
+) -> ProjectArg {
+    resolve_project_arg_from_with(
+        raw,
+        base,
+        default_project,
+        default_refusal,
+        &probe_root,
+        root_guard::sensitive_refusal,
+    )
+}
+
 /// [`resolve_project_arg`] with the per-candidate classifier and the
 /// sensitive-folder check injected, so the candidate ORDER and the
 /// indexed/absent/invalid/refused decision are unit-tested without mutating
@@ -861,6 +914,26 @@ pub fn resolve_project_arg(
 fn resolve_project_arg_with(
     raw: Option<&str>,
     cwd: Option<&Path>,
+    default_project: Option<&Path>,
+    default_refusal: Option<&Refused>,
+    probe: &dyn Fn(&Path) -> RootStatus,
+    guard: Guard,
+) -> ProjectArg {
+    resolve_project_arg_from_with(
+        raw,
+        RelativeBase::WorkingDirectory(cwd),
+        default_project,
+        default_refusal,
+        probe,
+        guard,
+    )
+}
+
+/// [`resolve_project_arg_with`] for a session that reads a relative
+/// `projectPath` as `base` says ([`resolve_project_arg_from`]).
+fn resolve_project_arg_from_with(
+    raw: Option<&str>,
+    base: RelativeBase<'_>,
     default_project: Option<&Path>,
     default_refusal: Option<&Refused>,
     probe: &dyn Fn(&Path) -> RootStatus,
@@ -894,11 +967,16 @@ fn resolve_project_arg_with(
         return ProjectArg::Refused(refused);
     }
     let raw_path = PathBuf::from(raw);
+    let relative = !raw_path.is_absolute();
     // `.` and `..` are folded before anything else, as the CLI and upstream
     // (`path.resolve`) fold them: `proj/../other` names `other`, so neither
     // the exact pass nor the walk starts inside `proj`.
-    let mut candidates: Vec<PathBuf> = named_candidate(&raw_path, cwd).into_iter().collect();
-    if !raw_path.is_absolute() {
+    let mut candidates: Vec<PathBuf> = named_candidate(&raw_path, base.folder())
+        .into_iter()
+        .collect();
+    // A proxied session's path is read against its start only: this
+    // process's current folder is the daemon's.
+    if relative && !matches!(base, RelativeBase::SessionStart(_)) {
         // The path as given is read against this process's current folder,
         // as `path.resolve` reads it, and made absolute before it is folded:
         // a leading `..` then names the folder it reads as, and the walk
@@ -915,6 +993,11 @@ fn resolve_project_arg_with(
     {
         candidates.push(folded(default));
     }
+    // Read against a folder that is not the session's, a relative path is
+    // used only when it names an index root, as before the walk: the project
+    // holding the server's folder would otherwise answer for a folder, or a
+    // file's folder, the session never meant.
+    let index_root_only = relative && matches!(base, RelativeBase::ServerFolder(_));
 
     let mut first_invalid: Option<String> = None;
     let mut starts: Vec<PathBuf> = Vec::with_capacity(candidates.len());
@@ -929,7 +1012,12 @@ fn resolve_project_arg_with(
         }
         // A file names the folder holding it, which is checked in turn:
         // `/etc/hosts` gets the answer `/etc` gets.
-        let start = match folder_of_file(candidate) {
+        let file_folder = if index_root_only {
+            None
+        } else {
+            folder_of_file(candidate)
+        };
+        let start = match file_folder {
             Some(folder) => {
                 if let Some(refused) = guard(&folder) {
                     return ProjectArg::Refused(refused);
@@ -957,7 +1045,7 @@ fn resolve_project_arg_with(
     // it. Only the folders above each start, as folded, are asked, and the
     // root the walk lands on is checked as a candidate is (`/etc/x` walks up
     // into an index of `/etc`).
-    for start in &starts {
+    for start in starts.iter().filter(|_| !index_root_only) {
         let Some(above) = start.parent() else {
             continue;
         };
@@ -3044,6 +3132,90 @@ mod tests {
             never_refused,
         );
         assert_eq!(resolved.resolved(), Some(named.as_path()), "{resolved:?}");
+    }
+
+    /// Which folders a relative `projectPath` makes resolution ask, as each
+    /// kind of session reads it. A proxied session's path is read against
+    /// its start only, never against this process's current folder, which
+    /// is the daemon's, and walked up from. In a session that knows no folder
+    /// of its own the path is asked about as an index root only: no file's
+    /// folder, no walk. An absolute path is read the same way in every
+    /// session.
+    #[test]
+    fn a_relative_project_path_is_read_as_the_session_reads_it() {
+        let here = std::env::current_dir().unwrap();
+        let base = PathBuf::from(if cfg!(windows) {
+            r"C:\work\cg-rel"
+        } else {
+            "/work/cg-rel"
+        });
+        let project = base.join("proj");
+        let start = project.join("src");
+        let server = base.join("elsewhere");
+        let indexed = [project.clone()];
+        let probed = std::cell::RefCell::new(Vec::new());
+        let probe = recording_probe(&indexed, &probed);
+        let resolve = |raw: &str, relative: RelativeBase<'_>| {
+            probed.borrow_mut().clear();
+            let resolved = resolve_project_arg_from_with(
+                Some(raw),
+                relative,
+                None,
+                None,
+                &probe,
+                never_refused,
+            );
+            (resolved, probed.borrow().clone())
+        };
+
+        // Proxied: `x` is `proj/src/x`, answered by `proj`; nothing under
+        // this process's current folder is asked.
+        let (resolved, asked) = resolve("x", RelativeBase::SessionStart(&start));
+        match resolved {
+            ProjectArg::Walked { root, start: from } => {
+                assert_eq!(root, project);
+                assert_eq!(from, start.join("x"));
+            }
+            other => panic!("`x` from the start: {other:?}"),
+        }
+        assert_eq!(asked.first(), Some(&start.join("x")), "{asked:?}");
+        assert!(
+            asked.iter().all(|path| !path.starts_with(&here)),
+            "{asked:?}"
+        );
+        let (resolved, asked) = resolve("..", RelativeBase::SessionStart(&start));
+        assert_eq!(resolved.resolved(), Some(project.as_path()), "{resolved:?}");
+        assert_eq!(asked, vec![project.clone()]);
+
+        // No folder of the session's: the server's folder and this
+        // process's current folder are asked, as index roots, and nothing
+        // else.
+        let (resolved, asked) = resolve("x", RelativeBase::ServerFolder(Some(&server)));
+        assert!(matches!(resolved, ProjectArg::NotIndexed), "{resolved:?}");
+        assert_eq!(asked, vec![server.join("x"), folded(&here.join("x"))]);
+        let (resolved, _) = resolve("../proj", RelativeBase::ServerFolder(Some(&server)));
+        assert_eq!(resolved.resolved(), Some(project.as_path()), "{resolved:?}");
+
+        // The working directory: walked up from, this process's current
+        // folder asked too.
+        let (resolved, asked) = resolve("x", RelativeBase::WorkingDirectory(Some(&start)));
+        assert_eq!(resolved.resolved(), Some(project.as_path()), "{resolved:?}");
+        assert!(asked.contains(&folded(&here.join("x"))), "{asked:?}");
+
+        let inside = start.join("x");
+        let absolute = inside.to_str().unwrap();
+        for relative in [
+            RelativeBase::SessionStart(&start),
+            RelativeBase::ServerFolder(Some(&server)),
+            RelativeBase::WorkingDirectory(Some(&server)),
+        ] {
+            let (resolved, _) = resolve(absolute, relative);
+            assert_eq!(
+                resolved.resolved(),
+                Some(project.as_path()),
+                "{relative:?}: {resolved:?}"
+            );
+        }
     }
 
     /// The walk goes up absolute folders only. Were a path spelled with `.`

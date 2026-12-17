@@ -152,6 +152,21 @@ enum AutoInitCall {
     Resolve(Option<String>),
 }
 
+/// How a session reads a relative `projectPath`
+/// ([`crate::roots::RelativeBase`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelativePaths {
+    /// Against the session's working directory, its client's: a direct
+    /// session.
+    WorkingDirectory,
+    /// Against the folder a proxied session started in; as an index root
+    /// only when the session gave none.
+    SessionStart,
+    /// As an index root only, against the server's own folder: a
+    /// streamable-HTTP session.
+    ServerFolder,
+}
+
 /// rmcp handler state: the default project / cwd used to resolve a per-call
 /// `projectPath`. `no_roots` mirrors the
 /// [`crate::McpServer::http`] pin — when set, roots adoption is OFF (HTTP /
@@ -178,6 +193,8 @@ pub struct CodeGraphHandler {
     /// resolved from ([`Self::started_in`]): a call without `projectPath`
     /// whose answer comes from another git worktree's index says so.
     start_path: Option<PathBuf>,
+    /// What a relative `projectPath` is read against ([`Self::relative_base`]).
+    relative_paths: RelativePaths,
     roots_exchange: watch::Sender<RootsExchange>,
     /// What a test holds each tool call with after the call resolved its
     /// project ([`Self::hold_calls_after_resolution`]).
@@ -207,6 +224,7 @@ impl CodeGraphHandler {
             own_index: None,
             boundaries: Arc::default(),
             start_path: None,
+            relative_paths: RelativePaths::WorkingDirectory,
             roots_exchange: watch::Sender::new(RootsExchange::Pending),
             #[cfg(test)]
             resolution_gate: None,
@@ -236,20 +254,73 @@ impl CodeGraphHandler {
         self
     }
 
+    /// This handler, for a session a proxy attached to the daemon. The
+    /// daemon runs in the folder of whichever process started it, which need
+    /// not be the session's, so a relative `projectPath` is read against the
+    /// folder the session started in ([`Self::started_in`]); in a session
+    /// that gave none, it is used only when it names an index root.
+    pub(crate) fn proxied(mut self) -> Self {
+        self.relative_paths = RelativePaths::SessionStart;
+        self
+    }
+
+    /// This handler, for a streamable-HTTP session: the server's folder is
+    /// not its clients', so a relative `projectPath` is used only when it
+    /// names an index root.
+    fn over_http(mut self) -> Self {
+        self.relative_paths = RelativePaths::ServerFolder;
+        self
+    }
+
+    /// What a relative `projectPath` of this session is read against.
+    fn relative_base(&self) -> crate::roots::RelativeBase<'_> {
+        use crate::roots::RelativeBase;
+        match (self.relative_paths, self.start_path.as_deref()) {
+            (RelativePaths::WorkingDirectory, _) => {
+                RelativeBase::WorkingDirectory(self.cwd.as_deref())
+            }
+            (RelativePaths::SessionStart, Some(start)) => RelativeBase::SessionStart(start),
+            (RelativePaths::SessionStart, None) | (RelativePaths::ServerFolder, _) => {
+                RelativeBase::ServerFolder(self.cwd.as_deref())
+            }
+        }
+    }
+
+    /// What a not-indexed answer to `raw_project` notes besides
+    /// `auto_init_note`: a relative path in a session that uses one only when
+    /// it names an index root says so.
+    fn not_indexed_note(
+        &self,
+        raw_project: Option<&str>,
+        auto_init_note: Option<&str>,
+    ) -> Option<String> {
+        let index_root_only = raw_project.is_some_and(|raw| !Path::new(raw).is_absolute())
+            && matches!(
+                self.relative_base(),
+                crate::roots::RelativeBase::ServerFolder(_)
+            );
+        let relative = crate::roots::RELATIVE_AS_INDEX_ROOT_ONLY;
+        match (index_root_only, auto_init_note) {
+            (false, note) => note.map(str::to_owned),
+            (true, None) => Some(relative.to_owned()),
+            (true, Some(note)) => Some(format!("{relative} {note}")),
+        }
+    }
+
     /// Streamable-HTTP constructor: the project is PINNED via
     /// `--path` and roots adoption is OFF (`no_roots`), mirroring
     /// [`crate::McpServer::http`]. Identical state to [`Self::new`] with the
     /// default project set; named separately to make the no_roots/pinned intent
     /// explicit at the HTTP serve site.
     pub fn http(project: PathBuf) -> Self {
-        Self::new(Some(project))
+        Self::new(Some(project)).over_http()
     }
 
     pub fn http_with_project_services(
         project: PathBuf,
         project_services: Option<ProjectServiceBroker>,
     ) -> Self {
-        Self::new_with_project_services(Some(project), project_services)
+        Self::new_with_project_services(Some(project), project_services).over_http()
     }
 
     /// Non-pinned stdio constructor: `no_roots = false`, so
@@ -378,6 +449,7 @@ impl CodeGraphHandler {
             own_index: None,
             boundaries: Arc::default(),
             start_path: None,
+            relative_paths: RelativePaths::WorkingDirectory,
             roots_exchange: watch::Sender::new(RootsExchange::Pending),
             #[cfg(test)]
             resolution_gate: None,
@@ -439,6 +511,7 @@ impl CodeGraphHandler {
             own_index: None,
             boundaries: Arc::default(),
             start_path: None,
+            relative_paths: RelativePaths::WorkingDirectory,
             roots_exchange: watch::Sender::new(RootsExchange::Pending),
             #[cfg(test)]
             resolution_gate: None,
@@ -533,9 +606,9 @@ impl CodeGraphHandler {
                 .default_refusal()
                 .cloned()
         });
-        crate::roots::resolve_project_arg(
+        crate::roots::resolve_project_arg_from(
             raw,
-            self.cwd.as_deref(),
+            self.relative_base(),
             default_project,
             default_refusal.as_ref(),
         )
@@ -696,10 +769,11 @@ impl CodeGraphHandler {
         // against, not the one now: the roots exchange may have adopted the
         // client's root since. Else the first `resolve_project_arg`
         // candidate, read as resolution reads it: the path itself when it is
-        // absolute, else joined to the cwd, `.` and `..` folded.
+        // absolute, else joined to the session's folder, `.` and `..`
+        // folded.
         let target = match raw_project.map(Path::new) {
             None => default_project.map(Path::to_path_buf),
-            Some(raw) => crate::roots::named_candidate(raw, self.cwd.as_deref()),
+            Some(raw) => crate::roots::named_candidate(raw, self.relative_base().folder()),
         };
         // A call that cannot start a build whatever the client's roots are
         // does not wait for them.
@@ -1216,11 +1290,9 @@ impl ServerHandler for CodeGraphHandler {
                 .into());
             }
             crate::roots::ProjectArg::NotIndexed => {
-                let result = not_indexed_answer(
-                    raw_project,
-                    &self.discovery_snapshot(),
-                    auto_init_note.as_deref(),
-                );
+                let note = self.not_indexed_note(raw_project, auto_init_note.as_deref());
+                let result =
+                    not_indexed_answer(raw_project, &self.discovery_snapshot(), note.as_deref());
                 return Ok(tool_result_to_call_result(&result).into());
             }
             crate::roots::ProjectArg::Refused(refused) => {
@@ -1721,7 +1793,8 @@ pub fn serve_http_with_project_services(
                     Ok(CodeGraphHandler::new_with_project_services(
                         handler_default.clone(),
                         handler_project_services.clone(),
-                    ))
+                    )
+                    .over_http())
                 },
                 Arc::new(LocalSessionManager::default()),
                 build_http_config(addr, guard),
