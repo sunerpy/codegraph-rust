@@ -650,9 +650,12 @@ fn as_win32_reads_it(path: &Path) -> Cow<'_, Path> {
 
 /// `path` with `.` dropped and `..` folded lexically, without asking the file
 /// system; `..` at the root stays at the root. A relative path keeps a
-/// leading `..`, and one that folds away entirely is empty. This is the
-/// lexical form the checks compare, so a caller that folds a path before it
-/// asks a check checks the path it goes on to use.
+/// leading `..`, and one that folds away entirely is empty. On Windows a
+/// drive with no root after it stays drive-relative, as `PathBuf::push` and
+/// Win32 read it: `C:x` is a folder below that drive's current folder, and
+/// `C:..\x` keeps its `..`. This is the lexical form the checks compare, so
+/// a caller that folds a path before it asks a check checks the path it goes
+/// on to use.
 #[must_use]
 pub fn fold_dots(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
@@ -663,7 +666,8 @@ pub fn fold_dots(path: &Path) -> PathBuf {
                 Some(Component::Normal(_)) => {
                     out.pop();
                 }
-                Some(Component::RootDir | Component::Prefix(_)) => {}
+                Some(Component::RootDir) => {}
+                Some(Component::Prefix(_)) if !is_bare_drive(&out) => {}
                 _ => push_name(&mut out, component.as_os_str()),
             },
             Component::Normal(name) => push_name(&mut out, name),
@@ -673,14 +677,28 @@ pub fn fold_dots(path: &Path) -> PathBuf {
     out
 }
 
+/// Whether `path` is a drive and nothing else, no root after it (`C:` on
+/// Windows): a path that goes on from that drive's current folder.
+fn is_bare_drive(path: &Path) -> bool {
+    let mut components = path.components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(Component::Prefix(prefix)), None)
+            if matches!(prefix.kind(), std::path::Prefix::Disk(_))
+    )
+}
+
 /// `out` with `name` appended as one more component, even a name that
-/// `PathBuf::push` would take for a new root (`D:` on Windows).
+/// `PathBuf::push` would take for a new root (`D:` on Windows). After a
+/// drive with no root, as `PathBuf::push` does, no separator comes first.
 fn push_name(out: &mut PathBuf, name: &std::ffi::OsStr) {
+    let separate = !is_bare_drive(out);
     let mut path = std::mem::take(out).into_os_string();
-    if path
-        .as_encoded_bytes()
-        .last()
-        .is_some_and(|last| *last != b'/' && !(cfg!(windows) && *last == b'\\'))
+    if separate
+        && path
+            .as_encoded_bytes()
+            .last()
+            .is_some_and(|last| *last != b'/' && !(cfg!(windows) && *last == b'\\'))
     {
         path.push(std::path::MAIN_SEPARATOR_STR);
     }
