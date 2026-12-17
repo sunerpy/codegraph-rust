@@ -5181,7 +5181,7 @@ fn is_erlang_macro_use(reference: &RefView, context: &dyn ResolutionContext) -> 
 
 /// Last `::`-separated segment of a C++ name (`cppLastSegment`,
 /// `name-matcher.ts:572-575`).
-fn cpp_last_segment(name: &str) -> &str {
+pub(crate) fn cpp_last_segment(name: &str) -> &str {
     name.split("::")
         .filter(|s| !s.is_empty())
         .last()
@@ -5218,7 +5218,7 @@ pub(crate) fn regex_escape(s: &str) -> String {
 /// requiring a declarator terminator after the receiver (`buildDeclaratorRegex`,
 /// `name-matcher.ts:506-510`). The terminator is matched manually (the regex
 /// crate has no lookahead), so this captures up to and through the receiver word.
-fn build_declarator_regex(escaped_receiver: &str) -> Regex {
+pub(crate) fn build_declarator_regex(escaped_receiver: &str) -> Regex {
     Regex::new(&format!(
         r"([A-Za-z_][\w:]*(?:\s*<[^;=(){{}}]+>)?(?:\s*[*&]+)?)\s*\b{escaped_receiver}\b"
     ))
@@ -5231,7 +5231,7 @@ fn build_declarator_regex(escaped_receiver: &str) -> Regex {
 /// compiles to (`\w`, `\s`, a negated class), which made the pattern a
 /// leveldb index compiled for most member calls cost most of its memory
 /// over v0.54.0 at 32 threads (W4d end).
-fn build_ascii_declarator_regex(escaped_receiver: &str) -> Regex {
+pub(crate) fn build_ascii_declarator_regex(escaped_receiver: &str) -> Regex {
     // `\s` is `[\x09-\x0D\x20]` on ASCII, `\w` `[0-9A-Za-z_]`, and
     // `[^;=(){}]` every other ASCII character.
     Regex::new(&format!(
@@ -5244,7 +5244,7 @@ fn build_ascii_declarator_regex(escaped_receiver: &str) -> Regex {
 /// `receiver`; never false where it does. The pattern writes the receiver as
 /// a word right after a type, past whitespace, and a type ends in a word
 /// character, `:`, `>`, `*` or `&`.
-fn may_declare_cpp_receiver(line: &str, receiver: &str) -> bool {
+pub(crate) fn may_declare_cpp_receiver(line: &str, receiver: &str) -> bool {
     receiver.is_empty()
         || word_occurrences(line, receiver).any(|at| {
             line[..at]
@@ -5301,7 +5301,7 @@ fn cpp_type_began_above(type_name: &str) -> bool {
 /// `leveldb::g_env = leveldb::Env::Default();` declares nothing, and the scan
 /// goes on to `leveldb::Env* g_env` (upstream reads the type `leveldb` there;
 /// this scan never has).
-fn normalize_cpp_type_name(raw: &str) -> Option<String> {
+pub(crate) fn normalize_cpp_type_name(raw: &str) -> Option<String> {
     if cpp_type_began_above(raw) {
         return None;
     }
@@ -5325,7 +5325,7 @@ fn normalize_cpp_type_name(raw: &str) -> Option<String> {
 /// line with its comments blanked, columns kept. Receiver inference read
 /// leveldb's `// … non-null imm_` as a declaration of `imm_` with the type
 /// `null`.
-fn cpp_code_of(line: &str) -> Option<String> {
+pub(crate) fn cpp_code_of(line: &str) -> Option<String> {
     static COMMENT_LINE: OnceLock<Regex> = OnceLock::new();
     static BLOCK: OnceLock<Regex> = OnceLock::new();
     let comment_line =
@@ -5386,26 +5386,30 @@ impl CppRebinding {
 /// The char following the receiver word must be a declarator terminator
 /// (`;=,)[{(` or end-of-line) — mirrors the upstream lookahead `(?=[;=,)\[{(]|$)`
 /// (`name-matcher.ts:508`), which the regex crate cannot express directly.
-fn declarator_terminator_ok(line: &str, match_end: usize) -> bool {
+pub(crate) fn declarator_terminator_ok(line: &str, match_end: usize) -> bool {
     match line[match_end..].chars().find(|c| !c.is_whitespace()) {
         None => true,
         Some(c) => matches!(c, ';' | '=' | ',' | ')' | '[' | '{' | '('),
     }
 }
 
-/// Infer the type of an `auto`-declared local from its initializer on the
-/// declaration line (`inferCppAutoInitializerType`, `name-matcher.ts:675-695`).
+/// The initializer of `auto receiver_name = …;` on `line`, when the line
+/// holds it (upstream #2492 `cppAutoInitializer`).
+fn cpp_auto_initializer(line: &str, receiver_name: &str) -> Option<String> {
+    let escaped = regex_escape(receiver_name);
+    let assign = Regex::new(&format!(r"\b{escaped}\b\s*=\s*([^;]+)")).ok()?;
+    let init = assign.captures(line)?.get(1)?.as_str().trim();
+    (!init.is_empty()).then(|| init.to_string())
+}
+
+/// Infer the type of an `auto`-declared local from its initializer `init` on
+/// the declaration line (`inferCppAutoInitializerType`, `name-matcher.ts:675-695`).
 fn infer_cpp_auto_initializer_type(
-    line: &str,
-    receiver_name: &str,
+    init: &str,
     reference: &RefView,
     context: &dyn ResolutionContext,
     depth: u32,
 ) -> Option<String> {
-    let escaped = regex_escape(receiver_name);
-    let assign = Regex::new(&format!(r"\b{escaped}\b\s*=\s*([^;]+)")).ok()?;
-    let init = assign.captures(line)?.get(1)?.as_str().trim();
-
     static NEW_RE: OnceLock<Regex> = OnceLock::new();
     let new_re = NEW_RE.get_or_init(|| Regex::new(r"^new\s+([A-Za-z_][\w:]*)").expect("new re"));
     if let Some(caps) = new_re.captures(init) {
@@ -5476,31 +5480,39 @@ fn resolve_cpp_call_result_type(
 /// What C++ receiver inference made of a receiver's declared type (upstream
 /// #2399 `CppReceiverDeclaration`).
 #[derive(Debug, Default)]
-struct CppReceiverDeclaration {
+pub(crate) struct CppReceiverDeclaration {
     /// The declared type is an alias, followed to the type it names or naming
     /// no particular class (a template parameter's type, `typename
     /// Traits::Field`, a `decltype(…)`).
-    aliased: bool,
+    pub(crate) aliased: bool,
     /// The type as written in the declaration, read the way upstream's
     /// `normalizeCppTypeName` reads it, without following an alias (`Table`).
-    written: String,
+    pub(crate) written: String,
     /// The type is reached through a pointer (`Table* t`, `using Field =
     /// const FieldDescriptor*;`).
-    pointer: bool,
+    pub(crate) pointer: bool,
     /// The type is one of the project's class templates, whose
     /// specializations may add members.
-    class_template: bool,
+    pub(crate) class_template: bool,
     /// The declared type as written (`std::vector<Slice>*`).
-    raw: String,
+    pub(crate) raw: String,
     /// The declaration is the calling function's own, or a member of its
     /// class ([`is_cpp_callers_declaration`]).
-    callers: bool,
+    pub(crate) callers: bool,
     /// On its way back to the declaration the scan passed one of the
     /// receiver it could not read a type from (`auto x = Make();`, `for
     /// (Foo& x : xs)`, `auto [x, y] = …`, the end of a declaration begun on an
     /// earlier line), so the declaration it found may be an earlier
     /// variable's.
-    shadowed: bool,
+    pub(crate) shadowed: bool,
+    /// The receiver is an `auto` range-for's variable, and this is the
+    /// element type of its range as written where the range's type is
+    /// declared (`raw` is its text; upstream #2492).
+    pub(crate) element: Option<crate::cpp_receivers::CppWrittenType>,
+    /// The first declaration the scan met is an `auto` local's, on this
+    /// 1-based line, with this initializer: `vstorage->GetBlobFiles()` in
+    /// `const auto& blob_files = vstorage->GetBlobFiles();`.
+    pub(crate) initializer: Option<(i64, String)>,
 }
 
 /// A declared C++ type as receiver inference reads it: as the declaration
@@ -5550,7 +5562,7 @@ fn cpp_declared_type(
 /// header, a class nested in the caller's: rocksdb's
 /// `MultiScan::MultiScanIterator` has a `scan_opts_` of its own) may be
 /// another variable of the same name. The scan has blanked comments.
-fn is_cpp_callers_declaration(
+pub(crate) fn is_cpp_callers_declaration(
     file: &str,
     line: i64,
     reference: &RefView,
@@ -5635,7 +5647,7 @@ fn is_cpp_dot_call(receiver: &str, reference: &RefView, context: &dyn Resolution
 
 /// The C and C++ types the project declares under `name` (upstream #2413
 /// `cppTypesNamed`).
-fn cpp_types_named(name: &str, context: &dyn ResolutionContext) -> Vec<Arc<Node>> {
+pub(crate) fn cpp_types_named(name: &str, context: &dyn ResolutionContext) -> Vec<Arc<Node>> {
     nodes_named(context, name)
         .into_iter()
         .filter(|node| {
@@ -5719,7 +5731,7 @@ fn note_cpp_declaration(found: Option<&mut CppReceiverDeclaration>, raw: &str, c
 /// the type the alias names (upstream #2399), and `found` records what the
 /// declaration said and whether a re-declaration the scan could not read
 /// passed on the way.
-fn infer_cpp_receiver_type(
+pub(crate) fn infer_cpp_receiver_type(
     receiver_name: &str,
     reference: &RefView,
     context: &dyn ResolutionContext,
@@ -5775,13 +5787,17 @@ fn infer_cpp_receiver_type(
                 Some(normalized) if normalized == "auto" => {
                     // `auto x = Foo::instance();` — recover the type from the
                     // initializer (call return type / construction).
-                    if let Some(init_type) = infer_cpp_auto_initializer_type(
-                        &line,
-                        receiver_name,
-                        reference,
-                        context,
-                        depth,
-                    ) {
+                    let init = cpp_auto_initializer(&line, receiver_name);
+                    if let Some(init) = &init
+                        && let Some(found) = found.as_deref_mut()
+                        && !found.shadowed
+                        && found.initializer.is_none()
+                    {
+                        found.initializer = Some((i as i64 + 1, init.clone()));
+                    }
+                    if let Some(init_type) = init.as_deref().and_then(|init| {
+                        infer_cpp_auto_initializer_type(init, reference, context, depth)
+                    }) {
                         return Some(init_type);
                     }
                     // No usable initializer on this line: keep scanning
@@ -5821,8 +5837,9 @@ fn infer_cpp_receiver_type(
         } else {
             // `for (ConformanceTestSuite *suite : suites)`, when the call is in
             // the loop's body (upstream #2439). A loop over `auto` elements has
-            // no initializer to read, so the scan goes on as for an `auto`
-            // local whose initializer is unreadable.
+            // the element type of its range, when that can be read (#2492);
+            // when it can't, the scan goes on as for an `auto` local whose
+            // initializer is unreadable.
             if let Some(loop_variable) =
                 crate::cpp_receivers::cpp_range_for_declaration(&line, receiver_name)
                 && crate::cpp_receivers::cpp_for_body_encloses(
@@ -5832,28 +5849,48 @@ fn infer_cpp_receiver_type(
                     call_line_index,
                     usize::try_from(reference.column).unwrap_or(0),
                 )
-                && let Some(normalized) = normalize_cpp_type_name(&loop_variable.type_text)
-                    .filter(|normalized| normalized != "auto")
             {
-                let in_caller_scope = is_cpp_callers_declaration(
-                    &reference.file_path,
-                    i as i64 + 1,
-                    reference,
-                    context,
-                );
-                note_cpp_declaration(
-                    found.as_deref_mut(),
-                    &loop_variable.type_text,
-                    in_caller_scope,
-                );
-                return cpp_declared_type(
-                    &loop_variable.type_text,
-                    normalized,
-                    in_caller_scope,
-                    reference,
-                    context,
-                    found,
-                );
+                let normalized = normalize_cpp_type_name(&loop_variable.type_text);
+                if let Some(normalized) = normalized.clone().filter(|n| n != "auto") {
+                    let in_caller_scope = is_cpp_callers_declaration(
+                        &reference.file_path,
+                        i as i64 + 1,
+                        reference,
+                        context,
+                    );
+                    note_cpp_declaration(
+                        found.as_deref_mut(),
+                        &loop_variable.type_text,
+                        in_caller_scope,
+                    );
+                    return cpp_declared_type(
+                        &loop_variable.type_text,
+                        normalized,
+                        in_caller_scope,
+                        reference,
+                        context,
+                        found,
+                    );
+                }
+                if normalized.as_deref() == Some("auto")
+                    && let Some(element) = crate::cpp_receivers::cpp_auto_loop_element(
+                        &lines,
+                        i,
+                        loop_variable.colon,
+                        reference,
+                        context,
+                        depth,
+                    )
+                    && let Some(element_type) =
+                        normalize_cpp_type_name(&element.text).filter(|n| n != "auto")
+                {
+                    let text = element.text.clone();
+                    note_cpp_declaration(found.as_deref_mut(), &text, true);
+                    if let Some(found) = found.as_deref_mut() {
+                        found.element = Some(element);
+                    }
+                    return cpp_declared_type(&text, element_type, true, reference, context, found);
+                }
             }
             if let Some(found) = found.as_deref_mut()
                 && may_rebind_cpp_receiver(&line, receiver_name)
@@ -6918,7 +6955,7 @@ fn word_occurrences<'t>(text: &'t str, word: &'t str) -> impl Iterator<Item = us
 
 /// Whether `text` matches `\b{word}\b` for a literal `word`, read without
 /// compiling the pattern.
-fn writes_word(text: &str, word: &str) -> bool {
+pub(crate) fn writes_word(text: &str, word: &str) -> bool {
     if word.is_empty() {
         // `\b\b` is any boundary, which a word character makes.
         return text.chars().any(is_regex_word_char);

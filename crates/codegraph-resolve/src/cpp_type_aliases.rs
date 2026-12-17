@@ -851,6 +851,55 @@ pub(crate) fn resolve_cpp_aliased_type(
     }
 }
 
+/// What [`cpp_aliased_type_written`] reads of an alias.
+#[derive(Debug, Clone)]
+pub(crate) enum CppAliasText {
+    /// The name is no alias the lookup finds.
+    NotAnAlias,
+    /// An alias whose type can't be read: one each `#if` arm declares
+    /// differently, a member of the aliased type (`Table::Iterator`), an
+    /// alias template, or a `decltype(…)` or `typename …` type.
+    Unreadable,
+    /// The type the alias names, as its declaration writes it, and the alias.
+    Written { text: String, alias: Arc<Node> },
+}
+
+/// The type the C++ alias written as `written` names, as the alias's
+/// declaration writes it, template arguments and all (upstream #2492
+/// `cppAliasedTypeWritten`): `std::vector<std::shared_ptr<BlobFileMetaData>>`
+/// for rocksdb's `BlobFiles` under `using BlobFiles = std::vector<…>;`. The
+/// alias is looked up from `scopes` (innermost first), as [`cpp_class_named`]
+/// looks a name up, and only its own text is read: what that names is the
+/// caller's to look up in turn, from where the alias is declared.
+pub(crate) fn cpp_aliased_type_written(
+    written: &str,
+    scopes: &[String],
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> CppAliasText {
+    let Some(name) = cpp_type_name(written) else {
+        return CppAliasText::NotAnAlias;
+    };
+    let (found, next) = lookup_segments(&name, scopes, reference, context, None);
+    let alias = match found {
+        None | Some(Declared::Class(_)) | Some(Declared::Other) => {
+            return CppAliasText::NotAnAlias;
+        }
+        Some(Declared::Ambiguous(_)) => return CppAliasText::Unreadable,
+        Some(Declared::Alias(alias)) => alias,
+    };
+    if next != name.names.len() || is_alias_template(&alias, context) {
+        return CppAliasText::Unreadable;
+    }
+    static OPAQUE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let opaque =
+        OPAQUE.get_or_init(|| Regex::new(r"\b(?:typename|decltype)\b").expect("opaque type"));
+    match declaration_text(&alias, context).and_then(|text| aliased_type_in(&text, &alias.name)) {
+        Some(text) if !opaque.is_match(&text) => CppAliasText::Written { text, alias },
+        _ => CppAliasText::Unreadable,
+    }
+}
+
 /// The name receiver inference gives a type resolved through aliases: the
 /// aliased type's last segment (`SkipList`), as for any declared type, with
 /// the nested part of a name reached through the alias kept on it
