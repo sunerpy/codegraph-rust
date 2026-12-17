@@ -856,11 +856,13 @@ mod tests {
                 Ok(held)
             }
         };
+        // Named as a message shows them: the layout's real paths are `\\?\`
+        // paths on Windows, which `plain` drops.
         assert_eq!(
             borrowed_worktree(&boundary, &root, holds(false)),
             Some(WorktreeIndexMismatch {
-                worktree_root: wt.clone(),
-                index_root: root.clone(),
+                worktree_root: plain(wt.clone()),
+                index_root: plain(root.clone()),
             })
         );
         assert_eq!(asked.borrow().as_slice(), ["wt"]);
