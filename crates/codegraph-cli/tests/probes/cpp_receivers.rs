@@ -15,11 +15,11 @@
 
 use super::support::{Graph, Indexed, Project};
 
-type Files<'a> = &'a [(&'a str, &'a str)];
+pub(super) type Files<'a> = &'a [(&'a str, &'a str)];
 
 /// Index the union of `sets` as one project.
 #[track_caller]
-fn index(sets: &[Files<'_>]) -> Indexed {
+pub(super) fn index(sets: &[Files<'_>]) -> Indexed {
     let mut project = Project::new();
     for set in sets {
         for (path, source) in *set {
@@ -31,7 +31,7 @@ fn index(sets: &[Files<'_>]) -> Indexed {
 
 /// The ids of the functions and methods named `qualified`.
 #[track_caller]
-fn callable_ids<'g>(graph: &'g Graph, qualified: &str) -> Vec<&'g str> {
+pub(super) fn callable_ids<'g>(graph: &'g Graph, qualified: &str) -> Vec<&'g str> {
     let ids: Vec<&str> = graph
         .nodes
         .iter()
@@ -44,23 +44,46 @@ fn callable_ids<'g>(graph: &'g Graph, qualified: &str) -> Vec<&'g str> {
     ids
 }
 
-/// The `calls` callees of `caller`, one per edge, as `qualified` or, with
-/// `confidence`, `qualified @confidence` (upstream `calls`), sorted.
-fn callees(graph: &Graph, caller: &str, confidence: bool) -> Vec<String> {
+/// How a callee is written in an expectation, after the upstream tests'
+/// helpers.
+#[derive(Clone, Copy)]
+pub(super) enum Shape {
+    /// `qualified`.
+    Name,
+    /// `qualified @confidence`.
+    Confidence,
+    /// `qualified resolvedBy@confidence`.
+    ResolvedAt,
+    /// `qualified @confidence resolvedBy`.
+    ConfidenceBy,
+    /// `qualified:startLine @confidence`, for the calls made on one line.
+    LineAt(i64),
+}
+
+/// The `calls` callees of `caller`, one per edge, written as `shape`, sorted.
+pub(super) fn callees_shaped(graph: &Graph, caller: &str, shape: Shape) -> Vec<String> {
     let ids = callable_ids(graph, caller);
     let mut out: Vec<String> = graph
         .edges
         .iter()
         .filter(|edge| edge.kind == "calls" && ids.contains(&edge.source.as_str()))
+        .filter(|edge| match shape {
+            Shape::LineAt(line) => edge.line == Some(line),
+            _ => true,
+        })
         .filter_map(|edge| {
             let target = graph.node(&edge.target)?;
-            Some(if confidence {
-                let at = edge
-                    .confidence()
-                    .map_or_else(|| "?".to_string(), |c| c.to_string());
-                format!("{} @{at}", target.qualified_name)
-            } else {
-                target.qualified_name.clone()
+            let at = edge
+                .confidence()
+                .map_or_else(|| "?".to_string(), |c| c.to_string());
+            let by = edge.resolved_by().unwrap_or("?");
+            let name = &target.qualified_name;
+            Some(match shape {
+                Shape::Name => name.clone(),
+                Shape::Confidence => format!("{name} @{at}"),
+                Shape::ResolvedAt => format!("{name} {by}@{at}"),
+                Shape::ConfidenceBy => format!("{name} @{at} {by}"),
+                Shape::LineAt(_) => format!("{name}:{} @{at}", target.start_line),
             })
         })
         .collect();
@@ -68,22 +91,36 @@ fn callees(graph: &Graph, caller: &str, confidence: bool) -> Vec<String> {
     out
 }
 
+/// The `calls` callees of `caller`, one per edge, as `qualified` or, with
+/// `confidence`, `qualified @confidence` (upstream `calls`), sorted.
+fn callees(graph: &Graph, caller: &str, confidence: bool) -> Vec<String> {
+    callees_shaped(
+        graph,
+        caller,
+        if confidence {
+            Shape::Confidence
+        } else {
+            Shape::Name
+        },
+    )
+}
+
 /// Collects every expectation of a project that does not hold, so one run
 /// reports them all.
-struct Expect<'g> {
-    graph: &'g Graph,
+pub(super) struct Expect<'g> {
+    pub(super) graph: &'g Graph,
     failures: Vec<String>,
 }
 
 impl<'g> Expect<'g> {
-    fn new(indexed: &'g Indexed) -> Self {
+    pub(super) fn new(indexed: &'g Indexed) -> Self {
         Self {
             graph: indexed.graph(),
             failures: Vec::new(),
         }
     }
 
-    fn same(&mut self, what: &str, actual: Vec<String>, expected: &[&str]) {
+    pub(super) fn same(&mut self, what: &str, actual: Vec<String>, expected: &[&str]) {
         if actual != expected {
             self.failures.push(format!(
                 "{what}\n    expected {expected:?}\n    actual   {actual:?}"
@@ -91,20 +128,24 @@ impl<'g> Expect<'g> {
         }
     }
 
-    /// `caller`'s callees (upstream `calls` without confidence).
-    fn calls(&mut self, caller: &str, expected: &[&str]) {
-        let actual = callees(self.graph, caller, false);
+    /// `caller`'s callees written as `shape`.
+    pub(super) fn shaped(&mut self, caller: &str, shape: Shape, expected: &[&str]) {
+        let actual = callees_shaped(self.graph, caller, shape);
         self.same(caller, actual, expected);
+    }
+
+    /// `caller`'s callees (upstream `calls` without confidence).
+    pub(super) fn calls(&mut self, caller: &str, expected: &[&str]) {
+        self.shaped(caller, Shape::Name, expected);
     }
 
     /// `caller`'s callees with the confidence of each edge.
-    fn typed(&mut self, caller: &str, expected: &[&str]) {
-        let actual = callees(self.graph, caller, true);
-        self.same(caller, actual, expected);
+    pub(super) fn typed(&mut self, caller: &str, expected: &[&str]) {
+        self.shaped(caller, Shape::Confidence, expected);
     }
 
     #[track_caller]
-    fn done(self) {
+    pub(super) fn done(self) {
         assert!(
             self.failures.is_empty(),
             "{} expectation(s) failed:\n{}\n{}",

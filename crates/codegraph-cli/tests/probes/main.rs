@@ -10,6 +10,7 @@
 
 mod aspnet_routes;
 mod c_preparse;
+mod cpp_declarations;
 mod cpp_receivers;
 mod csharp_calls;
 mod dart_names;
@@ -6662,10 +6663,10 @@ class basic_json
         );
     }
 
-    /// Upstream #2443: the end of a declaration begun on the line above
-    /// names no type, not even its template argument's
-    /// (`CachableEntry<BlobContents>>>& blob_reqs` under
-    /// `autovector<std::pair<…,`).
+    /// Upstream #2443, as #2555 changed it: the end of a declaration begun on
+    /// the line above is read with that line, not as its template argument's
+    /// type (`CachableEntry<BlobContents>>>& blob_reqs` under
+    /// `autovector<std::pair<…,` declares an `autovector`).
     #[test]
     fn pr2443_a_declaration_tail_from_the_line_above_names_no_type() {
         let project = nested_template_project(&[
@@ -6700,8 +6701,8 @@ class basic_json
         ]);
         let graph = project.graph();
         assert_eq!(
-            callees(graph, "rocksdb::MultiGetBlob"),
-            Vec::<String>::new(),
+            resolved_callees(graph, "rocksdb::MultiGetBlob"),
+            ["rocksdb::autovector::size instance-method@0.9"],
             "{}",
             graph.report()
         );
