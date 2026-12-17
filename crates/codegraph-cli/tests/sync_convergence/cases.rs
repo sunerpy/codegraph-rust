@@ -5918,6 +5918,129 @@ pub fn cpp_auto_loop_element_gains_a_nearer_class() -> Case {
         )
 }
 
+/// A walker in `ns::inner` whose body is `body`, after `extra` (declarations
+/// it reads), including the header of the outer `ns::Iterator`.
+macro_rules! cpp_inner_walk {
+    ($extra:expr, $body:expr) => {
+        concat!(
+            "#include \"ns/iter.h\"\n",
+            $extra,
+            "namespace ns {\nnamespace inner {\nvoid Walk() {\n",
+            $body,
+            "}\n}  // namespace inner\n}  // namespace ns\n"
+        )
+    };
+}
+
+/// An `auto` loop over a vector whose template argument list opens on the
+/// line above the element type and names the vector two lines below it.
+const CPP_WALK_LIST_OPENED_ABOVE: &str = cpp_inner_walk!(
+    "#include <vector>\ntemplate <typename T>\nclass PoolAlloc {};\n",
+    "  std::vector<\n      Iterator*,\n      PoolAlloc<\n          int>> its;\n  for (auto* it : its) {\n    it->Next();\n  }\n"
+);
+/// A held type alone on its line, whose comment holds a `;`.
+const CPP_WALK_HELD_ABOVE_A_COMMENT: &str = cpp_inner_walk!(
+    "#include <memory>\nstd::unique_ptr<ns::Iterator> Make();\n",
+    "  std::unique_ptr<Iterator>  // owned; never null\n      it = Make();\n  it->Next();\n"
+);
+/// A declared type alone on its line, whose comment holds a `;`.
+const CPP_WALK_DECLARED_ABOVE_A_COMMENT: &str = cpp_inner_walk!(
+    "ns::Iterator* Get();\n",
+    "  Iterator*  // borrowed; may be null\n      it = Get();\n  it->Next();\n"
+);
+/// A held type in a list over four lines, one of them a comment.
+const CPP_WALK_HELD_IN_A_LIST_WITH_A_COMMENT: &str = cpp_inner_walk!(
+    "#include <memory>\nstruct Deleter {};\n",
+    "  std::unique_ptr<\n      Iterator,\n      // the deleter\n      Deleter> it;\n  it->Next();\n"
+);
+
+/// Upstream #2493: `walk` declares its receiver's type over several lines;
+/// a header gains a class of the type's name nearer the walker than the
+/// class it named, which lacks the method, so `it->Next()` has no edge, as
+/// on a fresh index.
+fn cpp_declaration_over_lines_gains_a_nearer_class(walk: &'static str) -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("ns/iter.h", CPP_OUTER_ITERATOR)
+        .file("ns/inner/walk.cc", walk)
+        .write("ns/inner/iter2.h", CPP_INNER_ITERATOR)
+        .edge_before(
+            "function ns::inner::Walk",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+        .no_edge_after(
+            "function ns::inner::Walk",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+}
+
+/// [`cpp_declaration_over_lines_gains_a_nearer_class`] the other way: the
+/// nearer class goes, and `it->Next()` reaches the outer class's method.
+fn cpp_declaration_over_lines_loses_a_nearer_class(walk: &'static str) -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("ns/iter.h", CPP_OUTER_ITERATOR)
+        .file("ns/inner/walk.cc", walk)
+        .file("ns/inner/iter2.h", CPP_INNER_ITERATOR)
+        .remove("ns/inner/iter2.h")
+        .no_edge_before(
+            "function ns::inner::Walk",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+        .edge_after(
+            "function ns::inner::Walk",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+}
+
+/// The element type of an `auto` loop's vector is written on the line after
+/// the one opening its template arguments, and the vector's name two lines
+/// further down.
+pub fn cpp_list_opened_above_a_declared_type_gains_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_gains_a_nearer_class(CPP_WALK_LIST_OPENED_ABOVE)
+}
+
+/// [`cpp_list_opened_above_a_declared_type_gains_a_nearer_class`] the other way.
+pub fn cpp_list_opened_above_a_declared_type_loses_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_loses_a_nearer_class(CPP_WALK_LIST_OPENED_ABOVE)
+}
+
+/// A held type is written alone on its line, before a comment holding a
+/// `;`, and the variable on the next line (upstream #2555).
+pub fn cpp_held_type_above_a_comment_with_a_semicolon_gains_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_gains_a_nearer_class(CPP_WALK_HELD_ABOVE_A_COMMENT)
+}
+
+/// [`cpp_held_type_above_a_comment_with_a_semicolon_gains_a_nearer_class`] the other way.
+pub fn cpp_held_type_above_a_comment_with_a_semicolon_loses_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_loses_a_nearer_class(CPP_WALK_HELD_ABOVE_A_COMMENT)
+}
+
+/// A declared type is written alone on its line, before a comment holding a
+/// `;`, and the variable on the next line (upstream #2555).
+pub fn cpp_declared_type_above_a_comment_with_a_semicolon_gains_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_gains_a_nearer_class(CPP_WALK_DECLARED_ABOVE_A_COMMENT)
+}
+
+/// [`cpp_declared_type_above_a_comment_with_a_semicolon_gains_a_nearer_class`] the other
+/// way.
+pub fn cpp_declared_type_above_a_comment_with_a_semicolon_loses_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_loses_a_nearer_class(CPP_WALK_DECLARED_ABOVE_A_COMMENT)
+}
+
+/// A held type's template arguments run over four lines, one of them a
+/// comment, and the variable follows the last.
+pub fn cpp_held_type_in_a_list_with_a_comment_line_gains_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_gains_a_nearer_class(CPP_WALK_HELD_IN_A_LIST_WITH_A_COMMENT)
+}
+
+/// [`cpp_held_type_in_a_list_with_a_comment_line_gains_a_nearer_class`] the other way.
+pub fn cpp_held_type_in_a_list_with_a_comment_line_loses_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_loses_a_nearer_class(CPP_WALK_HELD_IN_A_LIST_WITH_A_COMMENT)
+}
+
 /// Upstream #2176 (W4-CPP-07): a namespace alias another header writes
 /// moves, so the unchanged caller's `py::print("hi")` reaches the other
 /// namespace's `print`.
