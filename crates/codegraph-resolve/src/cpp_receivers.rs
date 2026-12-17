@@ -79,7 +79,60 @@ pub(crate) struct CppReceiverTables {
     data_members: Memo<(String, String), Option<CppWrittenType>>,
     /// [`cpp_base_specifiers`] by the class declaration's id.
     base_specifiers: Memo<String, Arc<Vec<String>>>,
+    /// The declarator patterns last compiled for a receiver name, ASCII or
+    /// Unicode, the latest first ([`kept_declarator`]).
+    declarators: std::sync::Mutex<Vec<KeptDeclarator>>,
 }
+
+/// How many compiled declarator patterns a pass keeps, the latest used: one
+/// takes about 60 KB and 0.6 ms to compile, and the calls on one receiver
+/// name come together. Kept patterns hold their search caches for every
+/// thread that used them, which a full index's peak memory pays for (eight
+/// took 3 to 4 MB more on a leveldb index at 32 threads).
+const DECLARATOR_PATTERNS_KEPT: usize = 4;
+
+/// The declarator pattern for the receiver `escaped` (a regex-escaped name):
+/// [`crate::name_matcher::build_ascii_declarator_regex`] for an ASCII line,
+/// else [`crate::name_matcher::build_declarator_regex`], one of the last
+/// few the pass compiled when it has it. A pattern depends on the name
+/// alone, so keeping it changes no answer; compiled for every member call,
+/// the patterns made most of a sync's resolution.
+pub(crate) fn kept_declarator(
+    escaped: &str,
+    ascii: bool,
+    context: &dyn ResolutionContext,
+) -> Arc<Regex> {
+    let tables = context.name_matcher_tables();
+    let kept = &tables.cpp_receivers().declarators;
+    let hit = |kept: &mut Vec<KeptDeclarator>| {
+        let at = kept
+            .iter()
+            .position(|(key, _)| key.0 == ascii && key.1 == escaped)?;
+        let found = kept.remove(at);
+        let pattern = Arc::clone(&found.1);
+        kept.insert(0, found);
+        Some(pattern)
+    };
+    if let Some(pattern) = hit(&mut kept.lock().unwrap_or_else(|poisoned| poisoned.into_inner())) {
+        return pattern;
+    }
+    let pattern = Arc::new(if ascii {
+        crate::name_matcher::build_ascii_declarator_regex(escaped)
+    } else {
+        crate::name_matcher::build_declarator_regex(escaped)
+    });
+    let mut kept = kept.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(found) = hit(&mut kept) {
+        return found;
+    }
+    kept.insert(0, ((ascii, escaped.to_string()), Arc::clone(&pattern)));
+    kept.truncate(DECLARATOR_PATTERNS_KEPT);
+    pattern
+}
+
+/// A kept declarator pattern: `(ASCII, the escaped receiver)` and the
+/// pattern.
+type KeptDeclarator = ((bool, String), Arc<Regex>);
 
 /// [`cpp_class_written`], kept for the pass.
 pub(crate) fn class_written(
@@ -1948,13 +2001,12 @@ fn data_member_type(
     context: &dyn ResolutionContext,
 ) -> Option<CppWrittenType> {
     use crate::name_matcher::{
-        build_ascii_declarator_regex, build_declarator_regex, cpp_code_of,
-        declarator_terminator_ok, may_declare_cpp_receiver, normalize_cpp_type_name, regex_escape,
-        writes_word,
+        cpp_code_of, declarator_terminator_ok, may_declare_cpp_receiver, normalize_cpp_type_name,
+        regex_escape, writes_word,
     };
     let escaped = regex_escape(name);
-    let unicode: std::cell::OnceCell<Regex> = std::cell::OnceCell::new();
-    let ascii: std::cell::OnceCell<Regex> = std::cell::OnceCell::new();
+    let unicode: std::cell::OnceCell<Arc<Regex>> = std::cell::OnceCell::new();
+    let ascii: std::cell::OnceCell<Arc<Regex>> = std::cell::OnceCell::new();
     for declaration in context.get_nodes_by_qualified_name_shared(class) {
         if !is_c_family(&declaration) || !is_class_kind(declaration.kind) {
             continue;
@@ -2018,9 +2070,9 @@ fn data_member_type(
                 continue;
             }
             let pattern = if code.is_ascii() {
-                ascii.get_or_init(|| build_ascii_declarator_regex(&escaped))
+                ascii.get_or_init(|| kept_declarator(&escaped, true, context))
             } else {
-                unicode.get_or_init(|| build_declarator_regex(&escaped))
+                unicode.get_or_init(|| kept_declarator(&escaped, false, context))
             };
             // `Table *index_, *data_;` declares both members (upstream #2698).
             let declared = crate::name_matcher::cpp_declarator_captures(pattern, &code)

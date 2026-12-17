@@ -6014,14 +6014,17 @@ pub(crate) fn infer_cpp_receiver_type(
     // The receiver's word is read without a pattern ([`writes_word`]), and
     // the declarator and rebinding patterns compile only once a line could
     // match them: compiled for every member call, the three made most of a
-    // leveldb index.
-    let declarator_regex: OnceCell<Regex> = OnceCell::new();
-    let ascii_declarator_regex: OnceCell<Regex> = OnceCell::new();
-    let declarator = |line: &str| {
+    // leveldb index. A pass keeps the declarator patterns it compiled last
+    // ([`crate::cpp_receivers::kept_declarator`]).
+    let declarator_regex: OnceCell<Arc<Regex>> = OnceCell::new();
+    let ascii_declarator_regex: OnceCell<Arc<Regex>> = OnceCell::new();
+    let declarator = |line: &str| -> &Regex {
         if line.is_ascii() {
-            ascii_declarator_regex.get_or_init(|| build_ascii_declarator_regex(&escaped))
+            ascii_declarator_regex
+                .get_or_init(|| crate::cpp_receivers::kept_declarator(&escaped, true, context))
         } else {
-            declarator_regex.get_or_init(|| build_declarator_regex(&escaped))
+            declarator_regex
+                .get_or_init(|| crate::cpp_receivers::kept_declarator(&escaped, false, context))
         }
     };
     // The pattern for a text, by its own reading: kept apart from the scan's
