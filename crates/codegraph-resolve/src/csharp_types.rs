@@ -1319,8 +1319,9 @@ pub struct CsharpMemberHead {
 
 /// What `n`'s declaration writes before its name, read from `facts` at its
 /// start: its attributes skipped, at most eight lines, up to the first
-/// occurrence of its name followed by `(`, `<`, `{`, `=` or `;`. Nothing
-/// when no such occurrence is found.
+/// occurrence of its name followed by `(`, `<`, `{`, `=` or `;` ahead of
+/// the first `{`, `;` or `=>` outside parentheses and brackets, where a
+/// declaration's head ends. Nothing when no such occurrence is found.
 pub fn csharp_member_head_in(
     facts: &crate::source_facts::SourceFacts,
     n: &Node,
@@ -1375,9 +1376,33 @@ pub fn csharp_member_head_in(
         rest = &inner[end..];
     }
     let word = |c: char| c.is_alphanumeric() || c == '_' || c == '@';
+    let head_end = {
+        let bytes = rest.as_bytes();
+        let mut depth = 0usize;
+        let mut end = rest.len();
+        for (at, &b) in bytes.iter().enumerate() {
+            match b {
+                b'(' | b'[' => depth += 1,
+                b')' | b']' => depth = depth.saturating_sub(1),
+                b'{' | b';' if depth == 0 => {
+                    end = at;
+                    break;
+                }
+                b'=' if depth == 0 && bytes.get(at + 1) == Some(&b'>') => {
+                    end = at;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        end
+    };
     let mut from = 0;
     while let Some(found) = rest[from..].find(n.name.as_str()) {
         let at = from + found;
+        if at >= head_end {
+            break;
+        }
         let end = at + n.name.len();
         from = at + n.name.chars().next().map_or(1, char::len_utf8);
         if rest[..at].chars().next_back().is_some_and(word)
