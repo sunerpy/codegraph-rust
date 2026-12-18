@@ -7261,6 +7261,52 @@ pub fn cpp_construction_through_an_alias_loses_a_rival_owner() -> Case {
     )
 }
 
+/// More unresolved `….Make` calls than one tail retries in a sync, through
+/// Python receivers nothing types.
+static UNTYPED_PYTHON_MAKE_CALLS: LazyLock<String> = LazyLock::new(|| {
+    let mut text = String::from("def noise():\n");
+    for index in 0..501 {
+        text.push_str(&format!("    n{index}.Make()\n"));
+    }
+    text
+});
+const CPP_INNER_ITERATOR_WITH_MAKE: &str = "namespace ns {\nnamespace inner {\nclass Iterator {\n public:\n  static void Make() {}\n};\n}  // namespace inner\n}  // namespace ns\n";
+const CPP_INNER_HOLDER_FOR_MAKE: &str = "namespace ns {\nnamespace inner {\nclass Holder {};\n}  // namespace inner\n}  // namespace ns\n";
+const CPP_WALK_QUALIFIED_MAKE: &str = "#include \"ns/holder.h\"\nnamespace ns {\nvoid Walk() {\n  inner::Iterator::Make();\n}\n}  // namespace ns\n";
+
+/// A class comes with a member a name qualified past it reaches, a call
+/// waiting unresolved until then, while more calls share the member's name
+/// than the sync retries by its tail: the call reaches the member, as on a
+/// fresh index.
+pub fn cpp_name_qualified_past_a_class_that_comes_reaches_its_member() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp, Language::Python])
+        .file("ns/holder.h", CPP_INNER_HOLDER_FOR_MAKE)
+        .file("walk.cc", CPP_WALK_QUALIFIED_MAKE)
+        .file("noise.py", UNTYPED_PYTHON_MAKE_CALLS.as_str())
+        .write("ns/inner/iter2.h", CPP_INNER_ITERATOR_WITH_MAKE)
+        .edge_after(
+            "function ns::Walk",
+            "calls",
+            "method ns::inner::Iterator::Make",
+        )
+}
+
+/// [`cpp_name_qualified_past_a_class_that_comes_reaches_its_member`] the
+/// other way.
+pub fn cpp_name_qualified_past_a_class_that_goes_loses_its_member() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp, Language::Python])
+        .file("ns/holder.h", CPP_INNER_HOLDER_FOR_MAKE)
+        .file("walk.cc", CPP_WALK_QUALIFIED_MAKE)
+        .file("noise.py", UNTYPED_PYTHON_MAKE_CALLS.as_str())
+        .file("ns/inner/iter2.h", CPP_INNER_ITERATOR_WITH_MAKE)
+        .remove("ns/inner/iter2.h")
+        .edge_before(
+            "function ns::Walk",
+            "calls",
+            "method ns::inner::Iterator::Make",
+        )
+}
+
 /// More classes than one SQLite expression may test a reference's name
 /// against (its depth limit is 1000), all in one header.
 static CPP_MANY_CLASSES: LazyLock<String> = LazyLock::new(|| {
