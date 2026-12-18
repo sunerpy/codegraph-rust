@@ -81,7 +81,7 @@ struct TypeName {
 }
 
 /// `SkipList<const char*, Cmp<int>>::Iterator` → `SkipList::Iterator`.
-pub(crate) fn strip_template_arguments(text: &str) -> String {
+pub fn strip_template_arguments(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut depth = 0usize;
     for c in text.chars() {
@@ -160,7 +160,7 @@ pub(crate) fn is_cpp_pointer_type(raw: &str) -> bool {
 /// The `::` segments of a written type: `const ns::Foo<T>&` → `["ns", "Foo"]`.
 /// `None` when what is written is not a plain (possibly qualified) type name:
 /// `unsigned int`, `decltype(…)`, a function type.
-pub(crate) fn cpp_type_segments(raw: &str) -> Option<Vec<String>> {
+pub fn cpp_type_segments(raw: &str) -> Option<Vec<String>> {
     cpp_type_name(raw).map(|name| name.names)
 }
 
@@ -218,7 +218,7 @@ pub(crate) fn is_class_kind(kind: NodeKind) -> bool {
 
 /// Scopes visible from inside the scope `qualified`, innermost first, ending
 /// with the global scope.
-pub(crate) fn scopes_within(qualified: &str) -> Vec<String> {
+pub fn scopes_within(qualified: &str) -> Vec<String> {
     let parts: Vec<&str> = if qualified.is_empty() {
         Vec::new()
     } else {
@@ -232,7 +232,7 @@ pub(crate) fn scopes_within(qualified: &str) -> Vec<String> {
 
 /// The scope a declaration sits in: `leveldb::MemTable` for
 /// `leveldb::MemTable::Table`.
-pub(crate) fn parent_scope(qualified: &str) -> &str {
+pub fn parent_scope(qualified: &str) -> &str {
     qualified.rsplit_once("::").map_or("", |(scope, _)| scope)
 }
 
@@ -335,7 +335,7 @@ fn split_top_level(text: &str) -> Vec<&str> {
 /// char*, KeyComparator>` for `typedef SkipList<const char*, KeyComparator>
 /// Table;` and for `using Table = SkipList<const char*, KeyComparator>;`.
 /// `None` when `text` declares no alias of that name.
-fn aliased_type_in(text: &str, name: &str) -> Option<String> {
+pub fn aliased_type_in(text: &str, name: &str) -> Option<String> {
     let escaped = regex::escape(name);
     // Each pattern compiles only when `text` writes what it needs.
     if let Some(using) = (text.contains("using") && text.contains(name))

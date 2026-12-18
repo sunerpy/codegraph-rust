@@ -73,7 +73,7 @@ pub(crate) fn is_cpp_supertype_ref(reference: &RefView) -> bool {
 
 /// A C or C++ source file, whose definitions belong to its own translation
 /// unit.
-fn is_source_file(path: &str) -> bool {
+pub fn is_source_file(path: &str) -> bool {
     path.rsplit_once('.').is_some_and(|(_, extension)| {
         ["c", "cc", "cpp", "cxx", "c++", "cu", "metal"]
             .iter()

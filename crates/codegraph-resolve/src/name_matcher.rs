@@ -5986,6 +5986,70 @@ fn note_cpp_declaration(found: Option<&mut CppReceiverDeclaration>, raw: &str, c
     }
 }
 
+/// Each line of a C or C++ `source` as code, as receiver inference reads a
+/// line for a declaration ([`infer_cpp_receiver_type`]): split at `\n` with
+/// a `\r` dropped from its end, its literals blanked
+/// ([`crate::cpp_receivers::cpp_literals_blanked`], raw strings and block
+/// comments over lines included) and its comments dropped
+/// ([`cpp_code_of`]); `None` for a `// …` line. Shared with the sync's C/C++
+/// lanes, whose own reading of a text's code is checked against it.
+pub fn cpp_code_lines(source: &str) -> Vec<Option<String>> {
+    let non_code = crate::cpp_receivers::CppNonCode::read(source);
+    source
+        .split('\n')
+        .enumerate()
+        .map(|(index, line)| {
+            let line = line.trim_end_matches('\r');
+            cpp_code_of(&crate::cpp_receivers::cpp_literals_blanked(
+                line, index, &non_code,
+            ))
+        })
+        .collect()
+}
+
+/// The type receiver inference reads a declaration of `receiver` with on
+/// `line`, one line of C or C++ code ([`cpp_code_lines`]), before it looks
+/// the type up ([`infer_cpp_receiver_type`]): the declarator pattern's type
+/// or a later name's of a declaration's list, else a range-`for`
+/// variable's, normalized ([`normalize_cpp_type_name`]: `auto` for an
+/// `auto` one). `None` when the line declares no such receiver. Shared with
+/// the sync's C/C++ lanes, whose own reading of declarations is checked
+/// against it; the declarator patterns of the last receiver are kept per
+/// thread.
+pub fn cpp_declared_type_on_line(line: &str, receiver: &str) -> Option<String> {
+    thread_local! {
+        static PATTERNS: std::cell::RefCell<Option<(String, Arc<Regex>, Arc<Regex>)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    if line.is_empty() || !writes_word(line, receiver) {
+        return None;
+    }
+    let pattern = PATTERNS.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        if kept.as_ref().is_none_or(|(name, _, _)| name != receiver) {
+            let escaped = regex_escape(receiver);
+            *kept = Some((
+                receiver.to_string(),
+                Arc::new(build_ascii_declarator_regex(&escaped)),
+                Arc::new(build_declarator_regex(&escaped)),
+            ));
+        }
+        let (_, ascii, unicode) = kept.as_ref().expect("kept patterns");
+        Arc::clone(if line.is_ascii() { ascii } else { unicode })
+    });
+    let declared = may_declare_cpp_receiver(line, receiver)
+        .then(|| cpp_declarator_captures(&pattern, line))
+        .flatten()
+        .filter(|(_, end)| declarator_terminator_ok(line, *end))
+        .map(|(declared, _)| declared)
+        .or_else(|| crate::cpp_receivers::cpp_listed_declarator(line, receiver));
+    match declared {
+        Some(raw) => normalize_cpp_type_name(&raw),
+        None => crate::cpp_receivers::cpp_range_for_declaration(line, receiver)
+            .and_then(|variable| normalize_cpp_type_name(&variable.type_text)),
+    }
+}
+
 /// Infer a C++ receiver's declared type by scanning the source backwards from
 /// the call line for its declarator (`inferCppReceiverType`,
 /// `name-matcher.ts:512-567`). Handles `Foo x;`, `auto x = Foo::make();`, and a
@@ -7293,7 +7357,7 @@ pub(crate) fn word_occurrences<'t>(
 
 /// Whether `text` matches `\b{word}\b` for a literal `word`, read without
 /// compiling the pattern.
-pub(crate) fn writes_word(text: &str, word: &str) -> bool {
+pub fn writes_word(text: &str, word: &str) -> bool {
     if word.is_empty() {
         // `\b\b` is any boundary, which a word character makes.
         return text.chars().any(is_regex_word_char);
