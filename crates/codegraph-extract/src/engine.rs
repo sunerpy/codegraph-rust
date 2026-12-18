@@ -1165,10 +1165,10 @@ impl ScanWalk<'_> {
             // (#935). A broken one, or one to anything but a file or a
             // directory, is skipped.
             let (is_dir, is_link) = if file_type.is_symlink() {
-                match fs::metadata(&path) {
-                    Ok(target) if target.is_dir() => (true, true),
-                    Ok(target) if target.is_file() => (false, true),
-                    _ => continue,
+                match crate::links::link_kind(&path) {
+                    Some(LinkKind::Dir) => (true, true),
+                    Some(LinkKind::File) => (false, true),
+                    None => continue,
                 }
             } else if file_type.is_dir() {
                 (true, false)

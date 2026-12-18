@@ -21,6 +21,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::engine::LinkKind;
+
 /// The pseudo filesystems no link may lead into: their files are process and
 /// kernel state (`/proc/self/environ`), not source. One that holds the project
 /// root itself is left out, or nothing under the root could be scanned. Those
@@ -41,6 +43,54 @@ pub(crate) fn pseudo_filesystems_beside(root: &Path) -> Vec<PathBuf> {
                 .is_some_and(|root| root.starts_with(&prefix))
         })
         .collect()
+}
+
+/// What the symlink at `path` leads to, as the scan reads it before any of
+/// its path rules (#935): a directory it can canonicalize and list that is
+/// neither `canonical_root` nor one of its ancestors, or a file it can
+/// canonicalize, with the canonical target. `None` for a broken link, a link
+/// to anything else, and a target that cannot be canonicalized or listed.
+///
+/// The scan takes these very steps for every link it meets ([`link_kind`],
+/// then [`dir_link_target`] or [`file_link_target`]); the rules it applies
+/// afterwards (ignore patterns, blocked prefixes, a directory already scanned
+/// under another path) depend on nothing but the logical path and this
+/// target. So a link whose answer has not changed is one the scan judges as
+/// before; the watcher rechecks the links it knows with it (IDX-D2).
+pub fn resolve_link(canonical_root: &Path, path: &Path) -> Option<(LinkKind, PathBuf)> {
+    match link_kind(path)? {
+        LinkKind::Dir => {
+            dir_link_target(canonical_root, path).map(|target| (LinkKind::Dir, target))
+        }
+        LinkKind::File => file_link_target(path).map(|target| (LinkKind::File, target)),
+    }
+}
+
+/// Whether the symlink at `path` resolves to a directory or a regular file;
+/// `None` for a broken link or one to anything else.
+pub(crate) fn link_kind(path: &Path) -> Option<LinkKind> {
+    match fs::metadata(path) {
+        Ok(target) if target.is_dir() => Some(LinkKind::Dir),
+        Ok(target) if target.is_file() => Some(LinkKind::File),
+        _ => None,
+    }
+}
+
+/// The canonical directory the directory link at `path` leads to, unless it
+/// cannot be canonicalized, is `canonical_root` or one of its ancestors, or
+/// cannot be listed.
+pub(crate) fn dir_link_target(canonical_root: &Path, path: &Path) -> Option<PathBuf> {
+    let canonical = fs::canonicalize(path).ok()?;
+    if canonical_root.starts_with(&canonical) || fs::read_dir(path).is_err() {
+        return None;
+    }
+    Some(canonical)
+}
+
+/// The canonical file the file link at `path` leads to, unless it cannot be
+/// canonicalized.
+pub(crate) fn file_link_target(path: &Path) -> Option<PathBuf> {
+    fs::canonicalize(path).ok()
 }
 
 /// A symlinked directory to scan next, already recorded as scanned.
@@ -106,12 +156,9 @@ impl<T> LinkWalk<T> {
     pub(crate) fn next(&mut self) -> Option<LinkedDir<T>> {
         let root = self.canonical_root.clone()?;
         while let Some(((hops, relative), (path, state))) = self.queue.pop_first() {
-            let Ok(canonical) = fs::canonicalize(&path) else {
+            let Some(canonical) = dir_link_target(&root, &path) else {
                 continue;
             };
-            if root.starts_with(&canonical) || fs::read_dir(&path).is_err() {
-                continue;
-            }
             if !self.enter(canonical.clone(), &relative) {
                 continue;
             }
@@ -130,7 +177,7 @@ impl<T> LinkWalk<T> {
     /// lies in a blocked prefix.
     pub(crate) fn file_target(&self, path: &Path) -> Option<PathBuf> {
         self.canonical_root.as_ref()?;
-        let canonical = fs::canonicalize(path).ok()?;
+        let canonical = file_link_target(path)?;
         (!self.is_blocked(&canonical)).then_some(canonical)
     }
 

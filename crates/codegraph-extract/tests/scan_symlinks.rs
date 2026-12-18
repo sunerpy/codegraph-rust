@@ -514,3 +514,90 @@ fn tempfile_in(parent: &Path) -> std::io::Result<PathBuf> {
     fs::create_dir(&dir)?;
     Ok(dir)
 }
+
+/// The watcher rechecks each link it knows with `resolve_link`. For every
+/// link that its own resolution alone decides, it answers exactly what the
+/// scan follows: the kind and the canonical target of a followed link, and
+/// `None` for a broken link, a link to the project root or an ancestor, and
+/// (on Unix) a link through a directory without its search bit or to one
+/// that cannot be listed.
+#[test]
+fn resolve_link_answers_what_the_scan_follows() {
+    let base = sandbox("resolve");
+    let project = base.join("proj");
+    touch(&project, "a.ts", "export const a = 1;\n");
+    touch(&base, "out/lib/x.ts", "export const x = 1;\n");
+    touch(&base, "out/y.ts", "export const y = 1;\n");
+    let mut names = Vec::new();
+    for (name, target, dir) in [
+        ("dir", base.join("out/lib"), true),
+        ("file.ts", base.join("out/y.ts"), false),
+        ("dangling", base.join("out/none"), true),
+        ("dangling.ts", base.join("out/none.ts"), false),
+        ("up", base.clone(), true),
+        ("root", project.clone(), true),
+    ] {
+        if !link(&target, &project.join(name), dir) {
+            return;
+        }
+        names.push(name);
+    }
+    #[cfg(unix)]
+    let locked = {
+        use std::os::unix::fs::PermissionsExt as _;
+        touch(&base, "locked/lib/z.ts", "export const z = 1;\n");
+        touch(&base, "shut/w.ts", "export const w = 1;\n");
+        assert!(link_dir(&base.join("locked/lib"), &project.join("locked")));
+        assert!(link_dir(&base.join("shut"), &project.join("shut")));
+        names.extend(["locked", "shut"]);
+        fs::set_permissions(base.join("locked"), fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(base.join("shut"), fs::Permissions::from_mode(0o000)).unwrap();
+        [base.join("locked"), base.join("shut")]
+    };
+
+    let result = scan(&project);
+    let canonical_root = fs::canonicalize(&project).unwrap();
+    let answers = names
+        .iter()
+        .map(|name| {
+            let followed = result
+                .links
+                .iter()
+                .find(|link| link.relative == *name)
+                .map(|link| (link.kind, link.canonical.clone()));
+            let resolved = codegraph_extract::resolve_link(&canonical_root, &project.join(name));
+            (*name, resolved, followed)
+        })
+        .collect::<Vec<_>>();
+    #[cfg(unix)]
+    for dir in locked {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let _ = fs::remove_dir_all(&base);
+    for (name, resolved, followed) in &answers {
+        assert_eq!(resolved, followed, "{name}: resolve_link and the scan");
+    }
+    let followed = answers
+        .iter()
+        .filter(|(_, _, followed)| followed.is_some())
+        .map(|(name, _, _)| *name)
+        .collect::<Vec<_>>();
+    // No mode keeps root out, so as root the scan follows those two as well.
+    #[cfg(unix)]
+    let root = {
+        use std::os::unix::fs::MetadataExt as _;
+        let probe = sandbox("resolve-owner");
+        let uid = fs::metadata(&probe).unwrap().uid();
+        let _ = fs::remove_dir_all(&probe);
+        uid == 0
+    };
+    #[cfg(not(unix))]
+    let root = false;
+    let expected: &[&str] = if root {
+        &["dir", "file.ts", "locked", "shut"]
+    } else {
+        &["dir", "file.ts"]
+    };
+    assert_eq!(followed, expected, "the links the scan follows");
+}
