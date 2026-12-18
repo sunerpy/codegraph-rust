@@ -772,12 +772,13 @@ pub struct ScanProjectResult {
     /// For each file link whose target sits in a scanned directory: the
     /// target's logical path → the link paths that alias it, sorted.
     pub file_aliases: BTreeMap<String, Vec<String>>,
-    /// Logical path of every symlink the scan met and did not follow, sorted:
+    /// Every symlink the scan met and did not follow, sorted by logical path:
     /// it read what the link leads to and skipped it (broken, to anything but
     /// a file or a directory, ignored, a directory scanned already, blocked,
-    /// or not source). A link pruned by its name ([`NamePrune`]) is never met.
-    /// Kept in memory for the watcher's link recheck; nothing stores it.
-    pub unfollowed_links: Vec<String>,
+    /// or not source), with what it read ([`UnfollowedLink`]). A link pruned
+    /// by its name ([`NamePrune`]) is never met. Kept in memory for the
+    /// watcher's link recheck; nothing stores it.
+    pub unfollowed_links: Vec<UnfollowedLink>,
     /// Root-relative path of every entry skipped because its name cannot be
     /// stored exactly (a backslash, or not valid Unicode), sorted. Nothing
     /// at or below such an entry is scanned; the list is only reported.
@@ -818,6 +819,17 @@ pub struct FollowedLink {
     pub relative: String,
     pub canonical: PathBuf,
     pub kind: LinkKind,
+}
+
+/// A symlink the scan met and did not follow: its logical path, and what the
+/// scan read it to lead to, a file or a directory, or `None` when it found
+/// the link broken, leading to anything else, or (a directory link it went
+/// on to follow) to a directory it could not resolve or list. Only that kind
+/// is kept, no target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnfollowedLink {
+    pub relative: String,
+    pub kind: Option<LinkKind>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1196,8 +1208,9 @@ struct ScanWalk<'a> {
     files: Vec<String>,
     unsupported_by_extension: BTreeMap<String, usize>,
     followed: Vec<FollowedLink>,
-    /// Logical path of every symlink met, followed or not.
-    met_links: Vec<String>,
+    /// Every symlink met, followed or not: its logical path and the kind it
+    /// read when it met it.
+    met_links: Vec<(String, Option<LinkKind>)>,
     linked_dirs: Vec<String>,
     /// Indexed file links: logical path → canonical target.
     file_links: Vec<(String, PathBuf)>,
@@ -1243,8 +1256,9 @@ impl ScanWalk<'_> {
             // (#935). A broken one, or one to anything but a file or a
             // directory, is skipped.
             let (is_dir, is_link) = if file_type.is_symlink() {
-                self.met_links.push(relative.clone());
-                match crate::links::link_kind(&path) {
+                let kind = crate::links::link_kind(&path);
+                self.met_links.push((relative.clone(), kind));
+                match kind {
                     Some(LinkKind::Dir) => (true, true),
                     Some(LinkKind::File) => (false, true),
                     None => continue,
@@ -1311,12 +1325,26 @@ impl ScanWalk<'_> {
             .iter()
             .map(|link| link.relative.as_str())
             .collect::<HashSet<_>>();
+        let unresolved = self
+            .links
+            .unresolved()
+            .iter()
+            .map(String::as_str)
+            .collect::<HashSet<_>>();
         let mut unfollowed_links = self
             .met_links
             .into_iter()
-            .filter(|relative| !followed.contains(relative.as_str()))
+            .filter(|(relative, _)| !followed.contains(relative.as_str()))
+            .map(|(relative, kind)| UnfollowedLink {
+                kind: if unresolved.contains(relative.as_str()) {
+                    None
+                } else {
+                    kind
+                },
+                relative,
+            })
             .collect::<Vec<_>>();
-        unfollowed_links.sort();
+        unfollowed_links.sort_by(|left, right| left.relative.cmp(&right.relative));
         // A file link aliases its target's logical path when the target sits
         // in a scanned directory, so an edit there can re-index the link too.
         let mut file_aliases = BTreeMap::<String, Vec<String>>::new();

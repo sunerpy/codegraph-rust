@@ -603,7 +603,9 @@ fn resolve_link_answers_what_the_scan_follows() {
 }
 
 /// The scan lists every link it meets and does not follow, below a followed
-/// link as well, and never meets a link it prunes by its name: `NamePrune`
+/// link as well, with the kind it read: none for a broken link, or for a
+/// directory link it went on to follow and could not (`up`, to an ancestor
+/// of the project). It never meets a link it prunes by its name: `NamePrune`
 /// answers exactly which of the tree's links the scan never meets, a JVM
 /// package `build` that leads to a directory kept.
 #[test]
@@ -622,6 +624,7 @@ fn the_scan_lists_the_links_it_meets_without_following_them() {
         (project.join("lib"), base.join("out/lib"), true),
         (project.join("zagain"), base.join("out/lib"), true),
         (project.join("dangling"), base.join("out/none"), true),
+        (project.join("up"), base.clone(), true),
         (project.join("skipped"), base.join("out/deps"), true),
         (project.join("notes.txt"), base.join("out/notes.txt"), false),
         (project.join("node_modules"), base.join("out/deps"), true),
@@ -662,6 +665,7 @@ fn the_scan_lists_the_links_it_meets_without_following_them() {
         "skipped",
         "src/main/java/com/build",
         "src/main/java/org/build",
+        "up",
         "zagain",
     ];
     let pruned = logical
@@ -678,13 +682,27 @@ fn the_scan_lists_the_links_it_meets_without_following_them() {
         "the links followed"
     );
     assert_eq!(
-        result.unfollowed_links,
-        strings(&["dangling", "lib/gone", "notes.txt", "skipped", "zagain"]),
-        "the links met and not followed"
+        result
+            .unfollowed_links
+            .iter()
+            .map(|link| (link.relative.as_str(), link.kind))
+            .collect::<Vec<_>>(),
+        vec![
+            ("dangling", None),
+            ("lib/gone", None),
+            ("notes.txt", Some(LinkKind::File)),
+            ("skipped", Some(LinkKind::Dir)),
+            ("up", None),
+            ("zagain", Some(LinkKind::Dir)),
+        ],
+        "the links met and not followed, with the kind the scan read"
     );
     for (relative, pruned) in pruned {
         let met = result.links.iter().any(|link| link.relative == relative)
-            || result.unfollowed_links.iter().any(|link| link == relative);
+            || result
+                .unfollowed_links
+                .iter()
+                .any(|link| link.relative == relative);
         assert_eq!(pruned, !met, "{relative}: pruned by name, and never met");
     }
 }

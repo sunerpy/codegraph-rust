@@ -109,6 +109,9 @@ pub(crate) struct LinkWalk<T> {
     /// scanned under.
     scanned: HashMap<PathBuf, String>,
     queue: BTreeMap<(usize, String), (PathBuf, T)>,
+    /// Logical path of every queued directory link whose target could not be
+    /// resolved or listed when its turn came ([`dir_link_target`]).
+    unresolved: Vec<String>,
 }
 
 impl<T> LinkWalk<T> {
@@ -123,6 +126,7 @@ impl<T> LinkWalk<T> {
                 .collect(),
             scanned: HashMap::new(),
             queue: BTreeMap::new(),
+            unresolved: Vec::new(),
         }
     }
 
@@ -157,6 +161,7 @@ impl<T> LinkWalk<T> {
         let root = self.canonical_root.clone()?;
         while let Some(((hops, relative), (path, state))) = self.queue.pop_first() {
             let Some(canonical) = dir_link_target(&root, &path) else {
+                self.unresolved.push(relative);
                 continue;
             };
             if !self.enter(canonical.clone(), &relative) {
@@ -179,6 +184,12 @@ impl<T> LinkWalk<T> {
         self.canonical_root.as_ref()?;
         let canonical = file_link_target(path)?;
         (!self.is_blocked(&canonical)).then_some(canonical)
+    }
+
+    /// The queued directory links [`next`](Self::next) could not resolve or
+    /// list, by logical path.
+    pub(crate) fn unresolved(&self) -> &[String] {
+        &self.unresolved
     }
 
     /// The logical path a canonical directory was scanned under.

@@ -879,12 +879,16 @@ fn reload_links(
 /// 2. After the scan, each link it met that step 1 did not read, such as one
 ///    below a followed link that resolves now ([`settle_reads`]). A change to
 ///    one of these between the scan's visit and the read would pass for what
-///    the scan found, so the read of each followed link is compared with the
-///    scan's own (kind and canonical target, no system call): when they
-///    differ, the link changed while the scan ran, the recheck compares with
-///    what the scan found, and the next recheck is due at once. The scan
-///    keeps no reading of a link it did not follow, so for such a link read
-///    only after the scan that window stays.
+///    the scan found, so each read is compared with the scan's own, with no
+///    system call: for a followed link its kind and canonical target, for a
+///    link it did not follow the kind it read, if any. When they differ, the
+///    link changed while the scan ran, the recheck compares with what the
+///    scan found (for a link it did not follow, nothing it followed), and the
+///    next recheck is due at once. The scan keeps no target of a link it did
+///    not follow, so for such a link read only after the scan one window
+///    stays: a change to another target of the same kind, which matters for
+///    a link the scan skipped for its target (a directory scanned already,
+///    or one no link may lead into).
 ///
 /// No link the scan prunes by its name is read; without the project's scan
 /// options, which say which those are, no link is read at all.
@@ -952,8 +956,8 @@ fn read_before_scan(
 
 /// Step 2 of [`load_links`]: what the next recheck compares with, for every
 /// link the scan met and every link `walked` met, the read `before` the scan
-/// where there is one, and whether a followed link reads otherwise than the
-/// scan found it.
+/// where there is one, and whether a link reads otherwise than the scan found
+/// it.
 fn settle_reads(
     reader: &LinkReader<'_>,
     before: &LinkRecheck,
@@ -964,7 +968,11 @@ fn settle_reads(
         .iter()
         .cloned()
         .chain(scan.links.iter().map(|link| link.relative.clone()))
-        .chain(scan.unfollowed_links.iter().cloned())
+        .chain(
+            scan.unfollowed_links
+                .iter()
+                .map(|link| link.relative.clone()),
+        )
         .collect::<Vec<_>>();
     kept.sort();
     kept.dedup();
@@ -996,6 +1004,29 @@ fn settle_reads(
             // the next recheck compares with what the scan found instead.
             *read = Some((link.kind, link.canonical.clone(), None));
         }
+    }
+    // A link the scan met and did not follow, read after the scan only, that
+    // now resolves, and not to the kind the scan read (it led nowhere then,
+    // or to the other kind), changed after the scan's visit: the scan might
+    // follow it now. The next recheck compares with what the scan followed
+    // of it, nothing, so it finds the change. One that leads nowhere now
+    // agrees with the scan not following it.
+    for link in &scan.unfollowed_links {
+        if before.get(&link.relative).is_some() {
+            continue;
+        }
+        let Ok(at) = reads.binary_search_by(|(known, _)| known.as_str().cmp(&link.relative)) else {
+            continue;
+        };
+        let read = &mut reads[at].1;
+        let Some((kind, ..)) = read else {
+            continue;
+        };
+        if Some(*kind) == link.kind {
+            continue;
+        }
+        unsettled = true;
+        *read = None;
     }
     (LinkRecheck { reads }, unsettled)
 }
@@ -11768,6 +11799,79 @@ mod tests {
         assert!(
             unsettled,
             "ext/notes.txt leads to a directory, though the scan found a file"
+        );
+        assert_eq!(
+            project.changed(&recheck),
+            Some(vec!["ext/notes.txt".to_string()])
+        );
+    }
+
+    /// `ext/locked`, below `ext`, leads to a directory the scan cannot list
+    /// (mode 0000) when it comes to follow it, so it does not; the directory
+    /// gets its bits back between the scan and the read after it. The scan
+    /// found the link leading nowhere it could follow, so the next recheck
+    /// finds the change, and it is due at once.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_unfollowed_link_whose_target_can_be_listed_after_the_scan_is_due_at_once() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let Some(project) = ReadsAroundTheScan::new("reads-unfollowed-locked") else {
+            return;
+        };
+        if !modes_apply(project.dir.path()) {
+            return;
+        }
+        let locked = project.outside.0.join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::write(locked.join("l.ts"), "export {};\n").unwrap();
+        assert!(symlink_at(
+            &locked,
+            &project.outside.0.join("lib/locked"),
+            true
+        ));
+        let mode = |mode| fs::set_permissions(&locked, fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o000);
+        let (recheck, unsettled) = project.load(|| (), || mode(0o755));
+        assert!(
+            unsettled,
+            "ext/locked can be followed, though the scan could not list its target"
+        );
+        assert_eq!(
+            project.changed(&recheck),
+            Some(vec!["ext/locked".to_string()])
+        );
+    }
+
+    /// Guard: `ext/notes.txt`, a link below `ext` the scan does not follow,
+    /// was read by the last recheck, so it is read before the scan; its
+    /// target is removed before the scan meets it. The scan judged the link
+    /// as it is now, so nothing is due at once, and the read from before the
+    /// scan is kept: the next recheck finds the change.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_unfollowed_link_read_before_the_scan_keeps_that_read() {
+        let Some(project) = ReadsAroundTheScan::new("reads-unfollowed-known") else {
+            return;
+        };
+        let target = project.outside.0.join("n.txt");
+        fs::write(&target, "notes\n").unwrap();
+        assert!(symlink_at(
+            &target,
+            &project.outside.0.join("lib/notes.txt"),
+            false
+        ));
+        let (previous, unsettled) = project.load(|| (), || ());
+        assert!(!unsettled);
+        let (recheck, unsettled) =
+            project.load_after(&previous, || fs::remove_file(&target).unwrap(), || ());
+        assert!(!unsettled, "the scan met ext/notes.txt as it is now");
+        assert_eq!(
+            recheck
+                .get("ext/notes.txt")
+                .cloned()
+                .flatten()
+                .map(|read| read.0),
+            Some(LinkKind::File)
         );
         assert_eq!(
             project.changed(&recheck),
