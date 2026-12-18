@@ -10297,6 +10297,19 @@ mod tests {
         Dir,
         /// `src/x.ts`, a file link to `priv/x.ts`.
         File,
+        /// `src/lib` as in [`Dir`](Self::Dir), and in `priv/lib` the link
+        /// `deep` to `q/deep`, which holds `b.ts`: the scan reaches it as
+        /// `src/lib/deep`, and the watch walk never meets it.
+        NestedDir,
+        /// `src/lib` as in [`Dir`](Self::Dir); in `priv/lib` the link `mid`
+        /// to `pm/mid`, which holds `c.ts`, and in `pm/mid` the link `deep`
+        /// to `q/deep`, which holds `b.ts`: `src/lib/mid/deep`, two links
+        /// below the followed one.
+        NestedTwice,
+        /// `src/x.ts`, a file link to the link `priv/cur.ts`, which leads to
+        /// `priv/v1.ts`, the file that defines `shared`; `priv/v2.ts` defines
+        /// another function.
+        FileChain,
     }
 
     /// A change to the directories beside a [`LinkedProject`], by their
@@ -10306,6 +10319,8 @@ mod tests {
     enum OutsideChange {
         Mode(&'static str, u32),
         Rename(&'static str, &'static str),
+        /// The link at the first name made again, to lead to the second.
+        Retarget(&'static str, &'static str),
     }
 
     /// A project whose `app.ts` imports a file behind a link to `priv/`, a
@@ -10320,28 +10335,53 @@ mod tests {
     #[cfg(target_os = "linux")]
     impl LinkedProject {
         const SHARED: &'static str = "export function shared(): number {\n  return 2;\n}\n";
+        const OTHER: &'static str = "export function other(): number {\n  return 3;\n}\n";
 
         /// `None` when no symlink can be made here.
         fn new(name: &str, link: OutsideLink) -> Option<Self> {
             let dir = crate::sync::tests::TestDir::new(name);
             let outside = LinkTarget::new(name);
-            fs::create_dir_all(outside.0.join("priv/lib")).unwrap();
-            fs::write(outside.0.join("priv/lib/shared.ts"), Self::SHARED).unwrap();
-            fs::write(outside.0.join("priv/x.ts"), Self::SHARED).unwrap();
+            for (file, text) in [
+                ("priv/lib/shared.ts", Self::SHARED),
+                ("priv/x.ts", Self::SHARED),
+                ("priv/v1.ts", Self::SHARED),
+                ("priv/v2.ts", Self::OTHER),
+                ("pm/mid/c.ts", Self::OTHER),
+                ("q/deep/b.ts", Self::OTHER),
+            ] {
+                let file = outside.0.join(file);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, text).unwrap();
+            }
             fs::create_dir_all(dir.path().join("src")).unwrap();
             let (target, at, import) = match link {
-                OutsideLink::Dir => ("priv/lib", "src/lib", "./src/lib/shared"),
+                OutsideLink::Dir | OutsideLink::NestedDir | OutsideLink::NestedTwice => {
+                    ("priv/lib", "src/lib", "./src/lib/shared")
+                }
                 OutsideLink::File => ("priv/x.ts", "src/x.ts", "./src/x"),
+                OutsideLink::FileChain => ("priv/cur.ts", "src/x.ts", "./src/x"),
+            };
+            // The links beside the project: (target, link, to a directory).
+            let beside: &[(&str, &str, bool)] = match link {
+                OutsideLink::Dir | OutsideLink::File => &[],
+                OutsideLink::NestedDir => &[("q/deep", "priv/lib/deep", true)],
+                OutsideLink::NestedTwice => &[
+                    ("pm/mid", "priv/lib/mid", true),
+                    ("q/deep", "pm/mid/deep", true),
+                ],
+                OutsideLink::FileChain => &[("priv/v1.ts", "priv/cur.ts", false)],
             };
             fs::write(
                 dir.path().join("app.ts"),
                 format!("import {{ shared }} from '{import}';\nexport const app = shared();\n"),
             )
             .unwrap();
-            let linked = symlink_at(
+            let linked = beside.iter().all(|&(target, at, is_dir)| {
+                symlink_at(&outside.0.join(target), &outside.0.join(at), is_dir)
+            }) && symlink_at(
                 &outside.0.join(target),
                 &dir.path().join(at),
-                matches!(link, OutsideLink::Dir),
+                !matches!(link, OutsideLink::File | OutsideLink::FileChain),
             );
             linked.then_some(Self { dir, outside })
         }
@@ -10362,6 +10402,11 @@ mod tests {
                     OutsideChange::Rename(from, to) => {
                         fs::rename(self.outside.0.join(from), self.outside.0.join(to)).unwrap();
                     }
+                    OutsideChange::Retarget(link, to) => {
+                        let link = self.outside.0.join(link);
+                        fs::remove_file(&link).unwrap();
+                        assert!(symlink_at(&self.outside.0.join(to), &link, false));
+                    }
                 }
             }
         }
@@ -10371,7 +10416,7 @@ mod tests {
     impl Drop for LinkedProject {
         fn drop(&mut self) {
             use std::os::unix::fs::PermissionsExt as _;
-            for name in ["priv", "priv0", "priv2", "priv/lib"] {
+            for name in ["priv", "priv0", "priv2", "priv/lib", "pm", "q"] {
                 let _ = fs::set_permissions(
                     self.outside.0.join(name),
                     fs::Permissions::from_mode(0o755),
@@ -10567,6 +10612,82 @@ mod tests {
             OutsideLink::File,
             &[],
             &[OutsideChange::Mode("priv", 0o644)],
+            rechecking(),
+        );
+    }
+
+    /// `q`, the directory above the target of `priv/lib/deep`, a link below
+    /// the followed directory link `src/lib`, had no search bit when the index
+    /// was built and the watcher started, so the scan did not follow
+    /// `src/lib/deep`; it gets the bit back, and a fresh index holds
+    /// `src/lib/deep/b.ts`. The watch walk never meets that link, and no event
+    /// reports the change.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_nested_whose_target_parent_gets_its_search_bit_back_returns_under_a_live_watcher() {
+        let _env = crate::test_env::env_guard();
+        link_case(
+            "nested-restored",
+            OutsideLink::NestedDir,
+            &[OutsideChange::Mode("q", 0o644)],
+            &[OutsideChange::Mode("q", 0o755)],
+            rechecking(),
+        );
+    }
+
+    /// The same two links further down: `src/lib/mid` is followed, and
+    /// `src/lib/mid/deep`, below it, did not resolve when the watcher started
+    /// (`q` had no search bit); `q` gets the bit back.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_nested_twice_whose_target_parent_gets_its_bit_back_returns_under_a_live_watcher() {
+        let _env = crate::test_env::env_guard();
+        link_case(
+            "nested-twice-restored",
+            OutsideLink::NestedTwice,
+            &[OutsideChange::Mode("q", 0o644)],
+            &[OutsideChange::Mode("q", 0o755)],
+            rechecking(),
+        );
+    }
+
+    /// Guard: the link below the followed one resolved when the watcher
+    /// started; `q` loses its search bit, so `src/lib/deep` no longer
+    /// resolves.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_nested_whose_target_parent_loses_its_search_bit_leaves_under_a_live_watcher() {
+        let _env = crate::test_env::env_guard();
+        link_case(
+            "nested-left",
+            OutsideLink::NestedDir,
+            &[],
+            &[OutsideChange::Mode("q", 0o644)],
+            rechecking(),
+        );
+    }
+
+    /// The file link `src/x.ts` leads through `priv/cur.ts`, a link beside the
+    /// project, to the file the index holds as `src/x.ts`. `priv/cur.ts` is
+    /// made again to lead to another file, one way and then, in a case of its
+    /// own, back: `src/x.ts` is still a followed file link, but it holds
+    /// another file. No event reports it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_file_link_whose_outside_chain_is_retargeted_follows_it_under_a_live_watcher() {
+        let _env = crate::test_env::env_guard();
+        link_case(
+            "file-chain-away",
+            OutsideLink::FileChain,
+            &[],
+            &[OutsideChange::Retarget("priv/cur.ts", "priv/v2.ts")],
+            rechecking(),
+        );
+        link_case(
+            "file-chain-back",
+            OutsideLink::FileChain,
+            &[OutsideChange::Retarget("priv/cur.ts", "priv/v2.ts")],
+            &[OutsideChange::Retarget("priv/cur.ts", "priv/v1.ts")],
             rechecking(),
         );
     }
