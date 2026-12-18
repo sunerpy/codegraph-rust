@@ -10488,10 +10488,13 @@ mod tests {
 
     /// The rows that make up an index's graph, each table's rows sorted:
     /// nodes, edges, unresolved references and files, without timestamps or
-    /// row ids. Read under a shared lease, so a live watcher's sync is never
-    /// read half done.
+    /// row ids, then the record of the links the index was built through
+    /// ([`FOLLOWED_LINKS_KEY`](crate::link_state::FOLLOWED_LINKS_KEY)), each
+    /// target under `beside` written as `<beside>/…`, so that two projects
+    /// beside directories of their own compare. Read under a shared lease, so
+    /// a live watcher's sync is never read half done.
     #[cfg(target_os = "linux")]
-    fn graph_rows(root: &Path) -> Vec<String> {
+    fn graph_rows(root: &Path, beside: &Path) -> Vec<String> {
         let paths = crate::sync::index_paths(root).unwrap();
         let store = codegraph_store::Store::open_for_read(
             &paths,
@@ -10536,6 +10539,27 @@ mod tests {
             table_rows.sort();
             rows.extend(table_rows);
         }
+        let beside = fs::canonicalize(beside).unwrap();
+        let record = store
+            .get_project_metadata(crate::link_state::FOLLOWED_LINKS_KEY)
+            .unwrap()
+            .map(|record| {
+                serde_json::from_str::<Vec<(String, String, String)>>(&record)
+                    .unwrap()
+                    .into_iter()
+                    .map(|(relative, canonical, kind)| {
+                        let canonical = match Path::new(&canonical).strip_prefix(&beside) {
+                            Ok(rest) => format!("<beside>/{}", rest.display()),
+                            Err(_) => canonical,
+                        };
+                        (relative, canonical, kind)
+                    })
+                    .collect::<Vec<_>>()
+            });
+        rows.push(format!(
+            "project_metadata {} {record:?}",
+            crate::link_state::FOLLOWED_LINKS_KEY
+        ));
         rows
     }
 
@@ -10707,8 +10731,9 @@ mod tests {
     /// A live watcher (inotify) over a [`LinkedProject`]: `before` is applied
     /// before the index is built and the watcher starts, `change` once the
     /// watcher has handled its setup. Within [`LINK_CASE_WITHIN`] of the
-    /// change, the watched index must equal a fresh index of the changed disk;
-    /// the wait ends as soon as a sync the watcher ran leaves it so.
+    /// change, the watched index must equal a fresh index of the changed disk,
+    /// its graph and its record of the links it follows ([`graph_rows`]); the
+    /// wait ends as soon as a sync the watcher ran leaves it so.
     #[cfg(target_os = "linux")]
     fn link_case(
         case: &str,
@@ -10755,9 +10780,9 @@ mod tests {
         fresh.change(before);
         fresh.change(change);
         crate::sync::sync_project_once(fresh.root()).expect("index the fresh project");
-        let fresh = graph_rows(fresh.root());
+        let fresh = graph_rows(fresh.root(), &fresh.outside.0);
         assert_ne!(
-            graph_rows(watch.root()),
+            graph_rows(watch.root(), &watch.outside.0),
             fresh,
             "[{case}] the change is one the index must follow"
         );
@@ -10770,7 +10795,7 @@ mod tests {
             let syncs = completed.lock().unwrap().len();
             if syncs > checked {
                 checked = syncs;
-                if graph_rows(watch.root()) == fresh {
+                if graph_rows(watch.root(), &watch.outside.0) == fresh {
                     break true;
                 }
             }
@@ -10782,7 +10807,7 @@ mod tests {
         let syncs = completed.lock().unwrap().clone();
         watcher.stop();
         if !converged {
-            let rows = graph_rows(watch.root());
+            let rows = graph_rows(watch.root(), &watch.outside.0);
             let watch_only = rows
                 .iter()
                 .filter(|row| !fresh.contains(row))
@@ -10934,9 +10959,10 @@ mod tests {
 
     /// The file link `src/x.ts` leads through `priv/cur.ts`, a link beside the
     /// project, to the file the index holds as `src/x.ts`. `priv/cur.ts` is
-    /// made again to lead to another file, one way and then, in a case of its
-    /// own, back: `src/x.ts` is still a followed file link, but it holds
-    /// another file. No event reports it.
+    /// made again to lead to another file: `src/x.ts` is still a followed file
+    /// link, but it holds another file, and the index's record of the links
+    /// it follows names that file as a fresh index's does. No event reports
+    /// it.
     #[cfg(target_os = "linux")]
     #[test]
     fn symlink_file_link_whose_outside_chain_is_retargeted_follows_it_under_a_live_watcher() {
@@ -10948,6 +10974,15 @@ mod tests {
             &[OutsideChange::Retarget("priv/cur.ts", "priv/v2.ts")],
             rechecking(),
         );
+    }
+
+    /// The same chain the other way: `priv/cur.ts` led to `priv/v2.ts` when
+    /// the index was built and the watcher started, and is made again to lead
+    /// back to `priv/v1.ts`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_file_link_whose_outside_chain_is_retargeted_back_follows_it_under_a_live_watcher() {
+        let _env = crate::test_env::env_guard();
         link_case(
             "file-chain-back",
             OutsideLink::FileChain,
