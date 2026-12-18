@@ -918,6 +918,14 @@ impl CppChanges {
             // The texts of the files mentioning a declared type's name, for
             // the declared-type lane.
             let mut mentioning: BTreeMap<String, String> = BTreeMap::new();
+            // Many names are read in one pass over a text's names.
+            let writes_declared = |text: &str| {
+                if declared_names.len() <= SCOPES_COMPARED {
+                    declared_names.iter().any(|name| writes_name(text, name))
+                } else {
+                    mentions(text, &declared_names)
+                }
+            };
             if !names.is_empty() || !declared_names.is_empty() {
                 for file in &files {
                     if !(is_c_family(file.language) || is_header_path(&file.path))
@@ -941,7 +949,7 @@ impl CppChanges {
                                     .cloned(),
                             );
                         }
-                    } else if declared_names.iter().any(|name| writes_name(&text, name)) {
+                    } else if writes_declared(&text) {
                         mentioning.insert(file.path.clone(), text);
                     }
                 }
@@ -1345,13 +1353,19 @@ impl Seeds {
             .map(|path| nodes.get(*path).map_or(&[][..], Vec::as_slice))
             .collect();
         let mut through = false;
-        for (name, test) in tests {
-            // Where each text writes the name, read once for every test.
-            let offsets: Vec<Vec<usize>> = texts
-                .iter()
-                .map(|text| name_offsets(text, name).collect())
+        // Where each text writes each name, read in one pass over the text
+        // for every test.
+        let names: Vec<&str> = tests.keys().copied().collect();
+        let mut by_text: Vec<Vec<Vec<usize>>> = texts
+            .iter()
+            .map(|text| offsets_of_names(text, &names))
+            .collect();
+        for (index, name) in names.iter().enumerate() {
+            let test = &tests[name];
+            let offsets: Vec<Vec<usize>> = by_text
+                .iter_mut()
+                .map(|text| std::mem::take(&mut text[index]))
                 .collect();
-            step!(offsets.iter().map(Vec::len).sum::<usize>());
             if offsets.iter().all(Vec::is_empty) {
                 continue;
             }
@@ -1800,6 +1814,33 @@ fn from_node_of(node: &codegraph_store::queries::NodeNamesSpan) -> FromNode {
 /// Whether `text` writes the name `name` as a whole word.
 fn writes_name(text: &str, name: &str) -> bool {
     !name.is_empty() && text.contains(name) && writes_path(text, name)
+}
+
+/// [`name_offsets`] of each of `names` in `text`, in one pass over its
+/// names: a few compared one by one, more looked up.
+fn offsets_of_names(text: &str, names: &[&str]) -> Vec<Vec<usize>> {
+    let mut out = vec![Vec::new(); names.len()];
+    if names.is_empty() {
+        return out;
+    }
+    let by_name: Option<HashMap<&str, usize>> = (names.len() > SCOPES_COMPARED).then(|| {
+        names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| (*name, index))
+            .collect()
+    });
+    for word in identifiers(text) {
+        step!(1);
+        let index = match &by_name {
+            Some(by_name) => by_name.get(word).copied(),
+            None => names.iter().position(|name| *name == word),
+        };
+        if let Some(index) = index {
+            out[index].push(word.as_ptr() as usize - text.as_ptr() as usize);
+        }
+    }
+    out
 }
 
 /// Each whole-word occurrence of `name` in `text`, with its byte offset.
