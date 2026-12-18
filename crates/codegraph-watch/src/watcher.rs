@@ -9897,4 +9897,366 @@ mod tests {
             "a new ignored config/ hands on the marker it already holds"
         );
     }
+
+    // ---- a followed link that stops or starts resolving (IDX-D2) ------------
+
+    /// The rows that make up an index's graph, each table's rows sorted:
+    /// nodes, edges, unresolved references and files, without timestamps or
+    /// row ids. Read under a shared lease, so a live watcher's sync is never
+    /// read half done.
+    #[cfg(target_os = "linux")]
+    fn graph_rows(root: &Path) -> Vec<String> {
+        let paths = crate::sync::index_paths(root).unwrap();
+        let store = codegraph_store::Store::open_for_read(
+            &paths,
+            Instant::now() + Duration::from_secs(30),
+            || false,
+        )
+        .expect("open the index for reading");
+        let connection = store.connection();
+        let mut rows = Vec::new();
+        for (table, query) in [
+            (
+                "nodes",
+                "SELECT id, kind, name, qualified_name, file_path, language, start_line, end_line, \
+                 start_column, end_column, docstring, signature, visibility, is_exported, is_async, \
+                 is_static, is_abstract, decorators, type_parameters, return_type FROM nodes",
+            ),
+            (
+                "edges",
+                "SELECT source, target, kind, metadata, line, col, provenance FROM edges",
+            ),
+            (
+                "unresolved_refs",
+                "SELECT from_node_id, reference_name, reference_kind, line, col, candidates, \
+                 file_path, language, reference_subkind FROM unresolved_refs",
+            ),
+            (
+                "files",
+                "SELECT path, content_hash, language, size, node_count, errors, generated FROM files",
+            ),
+        ] {
+            let mut statement = connection.prepare(query).unwrap();
+            let columns = statement.column_count();
+            let mut table_rows = statement
+                .query_map([], |row| {
+                    (0..columns)
+                        .map(|column| row.get::<_, rusqlite::types::Value>(column))
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .unwrap()
+                .map(|row| format!("{table} {:?}", row.unwrap()))
+                .collect::<Vec<_>>();
+            table_rows.sort();
+            rows.extend(table_rows);
+        }
+        rows
+    }
+
+    /// Whether a directory's mode can keep this process out of it: not when
+    /// its effective user, the owner of a file it creates, is root.
+    #[cfg(target_os = "linux")]
+    fn modes_apply(dir: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+        let probe = dir.join("owner-probe");
+        fs::write(&probe, "").unwrap();
+        let root = fs::metadata(&probe).unwrap().uid() == 0;
+        fs::remove_file(&probe).unwrap();
+        if root {
+            eprintln!("running as root, whom no directory mode keeps out: the mode cases skip");
+        }
+        !root
+    }
+
+    /// Which link of a [`LinkedProject`] leads outside it.
+    #[cfg(target_os = "linux")]
+    #[derive(Debug, Clone, Copy)]
+    enum OutsideLink {
+        /// `src/lib`, a directory link to `priv/lib`, which holds `shared.ts`.
+        Dir,
+        /// `src/x.ts`, a file link to `priv/x.ts`.
+        File,
+    }
+
+    /// A change to the directories beside a [`LinkedProject`], by their
+    /// names there.
+    #[cfg(target_os = "linux")]
+    #[derive(Debug, Clone, Copy)]
+    enum OutsideChange {
+        Mode(&'static str, u32),
+        Rename(&'static str, &'static str),
+    }
+
+    /// A project whose `app.ts` imports a file behind a link to `priv/`, a
+    /// directory beside the project ([`OutsideLink`]). Puts the directories
+    /// beside it back to 0755 on drop, so they can be removed.
+    #[cfg(target_os = "linux")]
+    struct LinkedProject {
+        dir: crate::sync::tests::TestDir,
+        outside: LinkTarget,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl LinkedProject {
+        const SHARED: &'static str = "export function shared(): number {\n  return 2;\n}\n";
+
+        /// `None` when no symlink can be made here.
+        fn new(name: &str, link: OutsideLink) -> Option<Self> {
+            let dir = crate::sync::tests::TestDir::new(name);
+            let outside = LinkTarget::new(name);
+            fs::create_dir_all(outside.0.join("priv/lib")).unwrap();
+            fs::write(outside.0.join("priv/lib/shared.ts"), Self::SHARED).unwrap();
+            fs::write(outside.0.join("priv/x.ts"), Self::SHARED).unwrap();
+            fs::create_dir_all(dir.path().join("src")).unwrap();
+            let (target, at, import) = match link {
+                OutsideLink::Dir => ("priv/lib", "src/lib", "./src/lib/shared"),
+                OutsideLink::File => ("priv/x.ts", "src/x.ts", "./src/x"),
+            };
+            fs::write(
+                dir.path().join("app.ts"),
+                format!("import {{ shared }} from '{import}';\nexport const app = shared();\n"),
+            )
+            .unwrap();
+            let linked = symlink_at(
+                &outside.0.join(target),
+                &dir.path().join(at),
+                matches!(link, OutsideLink::Dir),
+            );
+            linked.then_some(Self { dir, outside })
+        }
+
+        fn root(&self) -> &Path {
+            self.dir.path()
+        }
+
+        fn change(&self, changes: &[OutsideChange]) {
+            use std::os::unix::fs::PermissionsExt as _;
+            for change in changes {
+                match *change {
+                    OutsideChange::Mode(name, mode) => fs::set_permissions(
+                        self.outside.0.join(name),
+                        fs::Permissions::from_mode(mode),
+                    )
+                    .unwrap(),
+                    OutsideChange::Rename(from, to) => {
+                        fs::rename(self.outside.0.join(from), self.outside.0.join(to)).unwrap();
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for LinkedProject {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt as _;
+            for name in ["priv", "priv0", "priv2", "priv/lib"] {
+                let _ = fs::set_permissions(
+                    self.outside.0.join(name),
+                    fs::Permissions::from_mode(0o755),
+                );
+            }
+        }
+    }
+
+    /// How long a live watcher may take, after a link case's change, to bring
+    /// its index level with a fresh index of the changed disk.
+    #[cfg(target_os = "linux")]
+    const LINK_CASE_WITHIN: Duration = Duration::from_secs(5);
+
+    /// A live watcher (inotify) over a [`LinkedProject`]: `before` is applied
+    /// before the index is built and the watcher starts, `change` once the
+    /// watcher has handled its setup. Within [`LINK_CASE_WITHIN`] of the
+    /// change, the watched index must equal a fresh index of the changed disk;
+    /// the wait ends as soon as a sync the watcher ran leaves it so.
+    #[cfg(target_os = "linux")]
+    fn link_case(
+        case: &str,
+        link: OutsideLink,
+        before: &[OutsideChange],
+        change: &[OutsideChange],
+        options: WatchOptions,
+    ) {
+        let Some(watch) = LinkedProject::new(&format!("link-{case}-watch"), link) else {
+            return;
+        };
+        let modes = before
+            .iter()
+            .chain(change)
+            .any(|change| matches!(change, OutsideChange::Mode(..)));
+        if modes && !modes_apply(watch.root()) {
+            return;
+        }
+        watch.change(before);
+        crate::sync::sync_project_once(watch.root()).expect("index the watched project");
+        let (completed, on_sync_complete) = sync_completions();
+        let watcher = ProjectWatcher::start(
+            watch.root(),
+            WatchOptions {
+                debounce: Duration::from_millis(50),
+                // No periodic full reconcile: the case is what the watcher
+                // notices of the change itself.
+                drift_sentinel: None,
+                on_sync_complete: Some(on_sync_complete),
+                ..options
+            },
+        )
+        .unwrap()
+        .unwrap();
+        fence_setup_events(watch.root(), &completed);
+
+        let fresh = LinkedProject::new(&format!("link-{case}-fresh"), link)
+            .expect("the watched project's links could be made");
+        fs::copy(
+            watch.root().join(SETUP_FENCE),
+            fresh.root().join(SETUP_FENCE),
+        )
+        .unwrap();
+        fresh.change(before);
+        fresh.change(change);
+        crate::sync::sync_project_once(fresh.root()).expect("index the fresh project");
+        let fresh = graph_rows(fresh.root());
+        assert_ne!(
+            graph_rows(watch.root()),
+            fresh,
+            "[{case}] the change is one the index must follow"
+        );
+
+        completed.lock().unwrap().clear();
+        watch.change(change);
+        let deadline = Instant::now() + LINK_CASE_WITHIN;
+        let mut checked = 0;
+        let converged = loop {
+            let syncs = completed.lock().unwrap().len();
+            if syncs > checked {
+                checked = syncs;
+                if graph_rows(watch.root()) == fresh {
+                    break true;
+                }
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let syncs = completed.lock().unwrap().clone();
+        watcher.stop();
+        if !converged {
+            let rows = graph_rows(watch.root());
+            let watch_only = rows
+                .iter()
+                .filter(|row| !fresh.contains(row))
+                .collect::<Vec<_>>();
+            let fresh_only = fresh
+                .iter()
+                .filter(|row| !rows.contains(row))
+                .collect::<Vec<_>>();
+            panic!(
+                "[{case}] {LINK_CASE_WITHIN:?} after the change the watched index is not a fresh \
+                 index of the disk; syncs run: {syncs:?}; watch-only rows: {watch_only:#?}; \
+                 fresh-only rows: {fresh_only:#?}"
+            );
+        }
+    }
+
+    /// `priv`, the directory above the target of the followed directory link
+    /// `src/lib`, loses its search bit (0644, then in a case of its own 0000):
+    /// the link no longer resolves, so a fresh index holds nothing behind it.
+    /// `priv` is in no watch, so no event reports the change.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_whose_target_parent_loses_its_search_bit_leaves_under_a_live_watcher() {
+        let _env = crate::test_env::env_guard();
+        for mode in [0o644, 0o000] {
+            link_case(
+                &format!("parent-{mode:04o}"),
+                OutsideLink::Dir,
+                &[],
+                &[OutsideChange::Mode("priv", mode)],
+                WatchOptions::default(),
+            );
+        }
+    }
+
+    /// `priv`, above the target of the followed directory link `src/lib`, is
+    /// renamed: the link dangles. No event reports it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_whose_target_parent_is_renamed_leaves_under_a_live_watcher() {
+        let _env = crate::test_env::env_guard();
+        link_case(
+            "parent-renamed",
+            OutsideLink::Dir,
+            &[],
+            &[OutsideChange::Rename("priv", "priv2")],
+            WatchOptions::default(),
+        );
+    }
+
+    /// `priv` had no search bit when the index was built and the watcher
+    /// started, so the scan did not follow `src/lib`; it gets the bit back,
+    /// and a fresh index holds `src/lib/shared.ts`. No event reports it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_whose_target_parent_gets_its_search_bit_back_returns_under_a_live_watcher() {
+        let _env = crate::test_env::env_guard();
+        link_case(
+            "parent-restored",
+            OutsideLink::Dir,
+            &[OutsideChange::Mode("priv", 0o644)],
+            &[OutsideChange::Mode("priv", 0o755)],
+            WatchOptions::default(),
+        );
+    }
+
+    /// `priv` was renamed away when the index was built, so `src/lib`
+    /// dangled; it is renamed back, and the link resolves again. No event
+    /// reports it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_whose_target_parent_is_renamed_back_returns_under_a_live_watcher() {
+        let _env = crate::test_env::env_guard();
+        link_case(
+            "parent-renamed-back",
+            OutsideLink::Dir,
+            &[OutsideChange::Rename("priv", "priv0")],
+            &[OutsideChange::Rename("priv0", "priv")],
+            WatchOptions::default(),
+        );
+    }
+
+    /// The file link `src/x.ts` leads to `priv/x.ts`, in a directory no index
+    /// path covers; `priv` loses its search bit, so the link no longer
+    /// resolves. No event reports it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_file_link_whose_target_parent_loses_its_search_bit_leaves_under_a_live_watcher() {
+        let _env = crate::test_env::env_guard();
+        link_case(
+            "file-parent-0644",
+            OutsideLink::File,
+            &[],
+            &[OutsideChange::Mode("priv", 0o644)],
+            WatchOptions::default(),
+        );
+    }
+
+    /// Guard: `priv/lib`, the followed link's target directory itself, loses
+    /// its search bit (0644) or every bit (0000). It is watched, so its mode
+    /// change is reported and runs the full reconcile a watched directory's
+    /// mode change runs.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_target_directory_whose_mode_changes_converges_under_a_live_watcher() {
+        let _env = crate::test_env::env_guard();
+        for mode in [0o644, 0o000] {
+            link_case(
+                &format!("target-{mode:04o}"),
+                OutsideLink::Dir,
+                &[],
+                &[OutsideChange::Mode("priv/lib", mode)],
+                WatchOptions::default(),
+            );
+        }
+    }
 }
