@@ -2201,14 +2201,14 @@ fn parent_scope(qualified: &str) -> &str {
     qualified.rsplit_once("::").map_or("", |(scope, _)| scope)
 }
 
+/// [`members_of_file`]: a file's methods, then the members of its nodes.
+type FileMembers = (BTreeSet<(String, String)>, Vec<(String, String)>);
+
 /// What a changed C/C++ file holds for the site lanes, as the store holds
 /// it: `(owner's qualified name, method name)` of each method it declares
 /// or defines, and `(owner's qualified name, name)` of each node inside
 /// another, the members a qualified name past a class may reach.
-fn members_of_file(
-    store: &Store,
-    path: &str,
-) -> Result<(BTreeSet<(String, String)>, Vec<(String, String)>)> {
+fn members_of_file(store: &Store, path: &str) -> Result<FileMembers> {
     let mut methods = BTreeSet::new();
     let mut members = Vec::new();
     for node in store.nodes_by_file_path(path)? {
