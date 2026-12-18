@@ -83,6 +83,9 @@ fn strip_cr(line: &[u8]) -> &[u8] {
 /// JavaScript's `String.prototype.trim` over ASCII and the Unicode spaces
 /// [`str::trim`] knows.
 fn trim(line: &[u8]) -> &[u8] {
+    if line.is_ascii() {
+        return line.trim_ascii();
+    }
     match std::str::from_utf8(line) {
         Ok(text) => text.trim().as_bytes(),
         Err(_) => line.trim_ascii(),
@@ -181,7 +184,7 @@ fn damaged_ends(first: &[u8], last: &[u8]) -> bool {
 /// replaced; each line is blanked at most once (`next_unblanked` skips the
 /// blanked ones).
 pub(crate) fn blank_c_unbalanced_conditional_branches(source: &str) -> String {
-    if !source.contains('#') {
+    if !has_if_directive(source.as_bytes()) {
         return source.to_string();
     }
     let bytes = source.as_bytes();
@@ -368,6 +371,23 @@ pub(crate) fn blank_c_unbalanced_conditional_branches(source: &str) -> String {
         Some(out) => String::from_utf8(out).unwrap_or_else(|_| source.to_string()),
         None => source.to_string(),
     }
+}
+
+/// Whether `source` holds a `#` followed, past blanks, by `if`: without one
+/// no group opens, so the pass has nothing to read.
+fn has_if_directive(source: &[u8]) -> bool {
+    let mut from = 0;
+    while let Some(offset) = source[from..].iter().position(|&byte| byte == b'#') {
+        let mut at = from + offset + 1;
+        while matches!(source.get(at), Some(b' ' | b'\t')) {
+            at += 1;
+        }
+        if source[at..].starts_with(b"if") {
+            return true;
+        }
+        from = at;
+    }
+    false
 }
 
 /// `\\\s*$` over a line already stripped of its `\r`: the line without its

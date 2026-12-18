@@ -150,7 +150,10 @@ pub(crate) fn raw_string_spans(src: &[u8]) -> Vec<(usize, usize)> {
             at = block_comment_end(src, at + 2);
             continue;
         }
-        if let Some(end) = raw_string_end(src, at) {
+        // Only these bytes can start a raw string or a literal.
+        if matches!(byte, b'R' | b'u' | b'L' | b'U')
+            && let Some(end) = raw_string_end(src, at)
+        {
             spans.push((at, end));
             at = end;
             continue;
@@ -159,7 +162,9 @@ pub(crate) fn raw_string_spans(src: &[u8]) -> Vec<(usize, usize)> {
             at = quoted_end(src, at, b'"');
             continue;
         }
-        if let Some(quote) = char_literal_quote(src, at) {
+        if matches!(byte, b'\'' | b'u' | b'L' | b'U')
+            && let Some(quote) = char_literal_quote(src, at)
+        {
             at = quoted_end(src, quote, b'\'');
             continue;
         }
@@ -277,7 +282,9 @@ fn scan_comments_and_literals(src: &[u8], mut mark: impl FnMut(usize, usize, Lex
             at = end;
             continue;
         }
-        if let Some(quote) = char_literal_quote(src, at) {
+        if matches!(byte, b'\'' | b'u' | b'L' | b'U')
+            && let Some(quote) = char_literal_quote(src, at)
+        {
             let end = quoted_end(src, quote, b'\'');
             mark(at, end, Lexeme::Literal);
             at = end;

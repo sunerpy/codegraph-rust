@@ -3,10 +3,6 @@
 //! capitals (`cbd9817f`), and the macro's name kept as a statement where one
 //! can stand (#3172 `cStatementLines`).
 
-use std::sync::OnceLock;
-
-use regex::Regex;
-
 use super::c_mask;
 
 /// Words that lead a control statement, never a macro.
@@ -208,12 +204,41 @@ pub(crate) fn blank_c_statement_macro_calls(source: &str) -> String {
     c_mask::with_raw_strings_masked(source, blank_statement_macro_calls)
 }
 
+/// The name and `(` of a statement macro's head on `line` (upstream
+/// `^[ \t]+([a-z_][a-z0-9_]*|[A-Z_][A-Z0-9_]*)[ \t]*\(`): indentation, a
+/// name all lowercase or all capitals (digits and `_` aside, never starting
+/// with a digit), blanks, then `(`. The name is the whole word, since a
+/// shorter prefix of it is followed by a word character, not a blank or `(`.
+fn statement_head(line: &[u8]) -> Option<(std::ops::Range<usize>, usize)> {
+    let mut at = 0;
+    while matches!(line.get(at), Some(b' ' | b'\t')) {
+        at += 1;
+    }
+    let start = at;
+    if at == 0
+        || !line
+            .get(at)
+            .is_some_and(|&b| b.is_ascii_alphabetic() || b == b'_')
+    {
+        return None;
+    }
+    while line.get(at).copied().is_some_and(c_mask::is_word) {
+        at += 1;
+    }
+    let name = &line[start..at];
+    let lower = !name.iter().any(u8::is_ascii_uppercase);
+    let upper = !name.iter().any(u8::is_ascii_lowercase);
+    if !(lower || upper) {
+        return None;
+    }
+    let mut open = at;
+    while matches!(line.get(open), Some(b' ' | b'\t')) {
+        open += 1;
+    }
+    (line.get(open) == Some(&b'(')).then_some((start..at, open))
+}
+
 fn blank_statement_macro_calls(source: &str) -> String {
-    static HEAD: OnceLock<Regex> = OnceLock::new();
-    let head = HEAD.get_or_init(|| {
-        Regex::new(r"^[ \t]+([a-z_][a-z0-9_]*|[A-Z_][A-Z0-9_]*)[ \t]*\(")
-            .expect("C statement macro head")
-    });
     let bytes = source.as_bytes();
     let mut line_starts = vec![0usize];
     line_starts.extend(
@@ -244,16 +269,14 @@ fn blank_statement_macro_calls(source: &str) -> String {
     while index < line_count {
         c_mask::step(1);
         let line = line_text(index);
-        let Some(found) = head.captures(line) else {
+        let Some((name, open)) = statement_head(line.as_bytes()) else {
             index += 1;
             continue;
         };
-        let name = found.get(1).expect("macro name");
-        if C_STMT_MACRO_KEYWORDS.contains(&name.as_str()) {
+        if C_STMT_MACRO_KEYWORDS.contains(&&line[name.clone()]) {
             index += 1;
             continue;
         }
-        let open = found.get(0).expect("head").end() - 1;
         let line_bytes = line.as_bytes();
         let (close, end_line) = match scan_close(line_bytes, open, 0, false) {
             Close::At(close) => (close, index),
@@ -315,7 +338,7 @@ fn blank_statement_macro_calls(source: &str) -> String {
             index += 1;
             continue;
         }
-        let ident_start = name.start();
+        let ident_start = name.start;
         // The only blanked bytes code can follow on their line are the
         // call's last line's: spaces for a character other than ASCII there
         // would move the `{`'s UTF-16 column.
@@ -331,7 +354,7 @@ fn blank_statement_macro_calls(source: &str) -> String {
         let statements =
             statement_lines.get_or_insert_with(|| c_statement_lines(&c_mask::code(bytes)));
         let kept: &[u8] = if statements.get(index).copied().unwrap_or(false) {
-            &bytes[line_starts[index] + name.start()..line_starts[index] + name.end()]
+            &bytes[line_starts[index] + name.start..line_starts[index] + name.end]
         } else {
             b""
         };
@@ -461,6 +484,30 @@ mod tests {
             "{out:?}"
         );
         assert!(out.contains("        busy = true;"), "{out:?}");
+    }
+
+    /// The head matcher answers as upstream's pattern does.
+    #[test]
+    fn statement_head_reads_as_upstreams_pattern() {
+        let pattern = regex::Regex::new(r"^[ \t]+([a-z_][a-z0-9_]*|[A-Z_][A-Z0-9_]*)[ \t]*\(")
+            .expect("pattern");
+        let heads = ["", " ", "\t", "  "];
+        let names = [
+            "foo", "FOO", "Foo", "_foo", "_FOO", "_Foo", "f9", "F_9", "_", "fooBar", "9a", "a$",
+        ];
+        let tails = ["(", " (", "\t(", "  x(", "", ";", "_("];
+        for head in heads {
+            for name in names {
+                for tail in tails {
+                    let line = format!("{head}{name}{tail}");
+                    let want = pattern.captures(&line).map(|c| {
+                        let name = c.get(1).expect("name");
+                        (name.range(), c.get(0).expect("head").end() - 1)
+                    });
+                    assert_eq!(statement_head(line.as_bytes()), want, "{line:?}");
+                }
+            }
+        }
     }
 
     /// A text of heads whose calls never close reads each line at most six
