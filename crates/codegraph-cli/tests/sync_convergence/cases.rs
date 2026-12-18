@@ -7822,6 +7822,87 @@ pub fn go_defined_type_reaches_a_type_its_package_gains() -> Case {
         )
 }
 
+/// Upstream #2655: a struct references the type its field is declared
+/// with, so the reference moves with a field retyped to another type of
+/// the package.
+pub fn go_struct_field_reference_follows_a_field_type_change() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.24\n")
+        .file(
+            "store/types.go",
+            "package store\n\ntype Index struct{}\n\ntype Cache struct{}\n",
+        )
+        .file(
+            "store/store.go",
+            "package store\n\ntype Store struct {\n\tidx *Index\n}\n",
+        )
+        .write(
+            "store/store.go",
+            "package store\n\ntype Store struct {\n\tidx *Cache\n}\n",
+        )
+        .edge_before("struct Store", "references", "struct Index")
+        .edge_after("struct Store", "references", "struct Cache")
+        .no_edge_after("struct Store", "references", "struct Index")
+}
+
+/// Upstream #2655: a field's type declared in a file of the package that
+/// appears after the index is the one the struct references, never another
+/// package's namesake.
+pub fn go_struct_field_reaches_a_type_its_package_gains() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.24\n")
+        .file("alpha/names.go", "package alpha\n\ntype Index struct{}\n")
+        .file(
+            "store/store.go",
+            "package store\n\ntype Store struct {\n\tidx *Index\n}\n",
+        )
+        .write("store/index.go", "package store\n\ntype Index struct{}\n")
+        .edge_after("struct Store", "references", "struct Index @store/index.go")
+        .no_edge_after("struct Store", "references", "struct Index @alpha/names.go")
+}
+
+/// Upstream #3043: another package's call through a variable reaches it
+/// while its name is exported, and none once a rename unexports it.
+pub fn go_package_variable_call_unlinks_once_its_name_is_unexported() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.21\n")
+        .file(
+            "a/a.go",
+            "package a\n\nvar Hook = func() int { return 1 }\n",
+        )
+        .file(
+            "b/b.go",
+            "package b\n\nimport \"example.com/app/a\"\n\nfunc Use() int {\n\treturn a.Hook() + a.hOOK()\n}\n",
+        )
+        .write(
+            "a/a.go",
+            "package a\n\nvar hOOK = func() int { return 1 }\n",
+        )
+        .edge_before("function Use", "calls", "variable Hook")
+        .no_edge_after("function Use", "calls", "variable hOOK")
+}
+
+/// Upstream #2678: a blank line inserted between a doc comment and its
+/// declaration leaves the declaration undocumented, as a fresh index reads
+/// it, and the call into it keeps its target.
+pub fn go_doc_comment_detached_by_a_blank_line() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.21\n")
+        .file(
+            "shapes/area.go",
+            "package shapes\n\n// Area is documented right above.\nfunc Area() int { return 0 }\n",
+        )
+        .file(
+            "shapes/use.go",
+            "package shapes\n\nfunc Use() int { return Area() }\n",
+        )
+        .write(
+            "shapes/area.go",
+            "package shapes\n\n// Area is documented right above.\n\nfunc Area() int { return 0 }\n",
+        )
+        .edge_after("function Use", "calls", "function Area")
+}
+
 /// Upstream #2233 (W4-GO-02): a name written through a package from
 /// outside the project's modules never reaches a namesake that appears.
 pub fn go_external_qualified_reference_never_reaches_a_namesake_that_appears() -> Case {

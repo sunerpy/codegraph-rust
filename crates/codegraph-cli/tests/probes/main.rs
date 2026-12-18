@@ -12,6 +12,7 @@ mod aspnet_routes;
 mod c_preparse;
 mod csharp_calls;
 mod exact_name_confidence;
+mod go_decls;
 mod grammar_upgrades;
 mod java_records;
 mod jest_manual_mocks;
@@ -11662,6 +11663,8 @@ mod go {
                     "Ptr WatchResponse",
                     "Slice WatchResponse",
                     "WatchChan WatchResponse",
+                    // #2655: a struct references its fields' types.
+                    "WatchResponse Event",
                 ],
                 "{label}\n{report}"
             );
@@ -11870,6 +11873,8 @@ mod go {
             assert_eq!(
                 type_refs(graph, "gin.go"),
                 [
+                    // #2655: a struct references its fields' types.
+                    "Context HandlersChain",
                     "Generic List",
                     "Grid Cell",
                     "HandlerFunc Context",
