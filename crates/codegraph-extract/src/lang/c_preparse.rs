@@ -835,18 +835,24 @@ mod tests {
 
     /// Candidates whose parameter lists never close each read to the end;
     /// past a budget in proportion to the text the pass leaves the text as
-    /// written, and its steps stay within that budget.
+    /// written, markup it would blank above them included, and its steps
+    /// stay within that budget.
     #[test]
     fn the_return_type_reading_stays_within_a_budget_in_proportion_to_the_text() {
-        let open = "A(int) f(\n".repeat(5_000);
-        crate::lang::c_mask::take_steps();
-        assert_eq!(annotations(&open), open);
-        let steps = crate::lang::c_mask::take_steps();
-        assert!(
-            steps <= 4 * open.len() + 4097,
-            "{steps} steps for {} bytes",
-            open.len()
-        );
+        let open = "ABC(int) f(\n".repeat(5_000);
+        let markup = "ATTR_FORMAT(1, 2)\nint log_it(const char *fmt, ...);\n";
+        assert!(!annotations(markup).contains("ATTR_FORMAT"));
+        for source in [format!("{markup}{open}"), open] {
+            crate::lang::c_mask::take_steps();
+            assert_eq!(annotations(&source), source);
+            let steps = crate::lang::c_mask::take_steps();
+            let budget = 4 * source.len() + 4096;
+            assert!(
+                steps > budget && steps <= budget + 1,
+                "{steps} steps for {} bytes",
+                source.len()
+            );
+        }
         // A file of ordinary definitions reads well within it.
         let mut many = String::new();
         for at in 0..2_000 {
