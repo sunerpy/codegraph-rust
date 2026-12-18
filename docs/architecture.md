@@ -1332,13 +1332,14 @@ Objective-C files with unresolved messages written with a receiver ending in
 one down the whole-file lane however many there are, since a message to `self`
 or `super`, an untyped receiver and a typed local read a hierarchy from the
 heads' text; the `objc_heads_version` marker is withdrawn and restored with the
-others; a Go file whose head row moved (a type declaration came or went or its
-text changed) touches the methods of every type its old and new declarations
-mention and of the types those embed, before the change and after it, sending
-the unchanged Go files with unresolved calls written with a receiver ending in
-one down the whole-file lane however many there are, since a receiver's
-embeddings, an alias's target and a field chain's field type are read from the
-declarations' text; the `go_heads_version` marker is withdrawn and restored with the others;
+others; a Go file whose head row moved (a type declaration or a package-level
+variable or constant came or went, or its text changed) touches the methods of
+every type its old and new declarations mention and of the types those embed,
+before the change and after it, sending the unchanged Go files with unresolved
+calls written with a receiver ending in one down the whole-file lane however
+many there are, since a receiver's embeddings, an alias's target, a field
+chain's field type and the type of a package-level value a call goes through
+are read from the declarations' text; the `go_heads_version` marker is withdrawn and restored with the others;
 a PHP file whose head row moved (a type came, went or changed kind, or its `extends` or
 trait `use`s name other types, read through its file's imports) touches the names of the
 methods of every type a changed type's ancestry gained or lost and of a type that changed kind,

@@ -528,17 +528,21 @@ has no row. They are written, withdrawn and checked like the head rows under
 re-resolves every Objective-C file and rebuilds the rows. Neither is a
 canonical surface.
 
-Go head rows record what a Go call reads of a file's type declarations:
-`go_heads:<path>` holds the JSON `{"entries": [{"name", "embeds", "mentions",
-"digest", "imports"}]}`, one entry per struct, interface and type alias (a defined type `type A B` or an
-alias `type A = B`), sorted, with the names of the types its declaration embeds, every name its
-declaration's text mentions, a 64-bit FNV-1a digest of that text (comments
-stripped), and the import path each package qualifier the declaration writes
-binds in its file (`dep=example.com/app/store1`). A file
-with no type declaration has no row. They are written, withdrawn and checked
-like the head rows under `go_heads_version` (1); a sync that finds it missing
-or at another version re-resolves every Go file and rebuilds the rows. Neither
-is a canonical surface.
+Go head rows record what a Go call reads of a file's type declarations and
+package-level values: `go_heads:<path>` holds the JSON `{"entries": [{"name",
+"embeds", "mentions", "digest", "imports"}]}`, one entry per struct, interface
+and type alias (a defined type `type A B` or an alias `type A = B`) and per
+package-level variable and constant, sorted, with the names of the types a type
+declaration embeds (none for a value), every name its text mentions, a 64-bit
+FNV-1a digest of that text (comments stripped; a value's text is the lines its
+type is read from, its spec's line or for a constant alone in its group the
+lines up to the spec it repeats, digested with the file's `package` clause),
+and the import path each package qualifier that text writes binds in its file
+(`dep=example.com/app/store1`). A file with no type declaration and no
+package-level value has no row. They are written, withdrawn and checked like
+the head rows under `go_heads_version` (2); a sync that finds it missing or at
+another version re-resolves every Go file and rebuilds the rows. Neither is a
+canonical surface.
 
 PHP head rows record what a PHP call reads of a file's types: `php_heads:<path>`
 holds the JSON `{"entries": [{"qualified_name", "kind", "supers"}]}`, one entry
