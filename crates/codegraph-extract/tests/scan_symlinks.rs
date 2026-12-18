@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::SystemTime;
 
 use codegraph_extract::ExtractOptions;
-use codegraph_extract::engine::{LinkKind, ScanProjectResult, scan_project_with_stats};
+use codegraph_extract::engine::{LinkKind, NamePrune, ScanProjectResult, scan_project_with_stats};
 
 fn sandbox(tag: &str) -> PathBuf {
     static COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -600,4 +600,91 @@ fn resolve_link_answers_what_the_scan_follows() {
         &["dir", "file.ts"]
     };
     assert_eq!(followed, expected, "the links the scan follows");
+}
+
+/// The scan lists every link it meets and does not follow, below a followed
+/// link as well, and never meets a link it prunes by its name: `NamePrune`
+/// answers exactly which of the tree's links the scan never meets, a JVM
+/// package `build` that leads to a directory kept.
+#[test]
+fn the_scan_lists_the_links_it_meets_without_following_them() {
+    let base = sandbox("unfollowed");
+    let project = base.join("proj");
+    touch(&project, "a.ts", "export const a = 1;\n");
+    touch(&project, ".gitignore", "skipped/\n");
+    fs::create_dir_all(project.join("src/main/java/com")).unwrap();
+    fs::create_dir_all(project.join("src/main/java/org")).unwrap();
+    touch(&base, "out/lib/x.ts", "export const x = 1;\n");
+    touch(&base, "out/notes.txt", "notes\n");
+    touch(&base, "out/deps/pkg/index.ts", "export {};\n");
+    touch(&base, "out/jvm/A.java", "class A {}\n");
+    for (at, target, dir) in [
+        (project.join("lib"), base.join("out/lib"), true),
+        (project.join("zagain"), base.join("out/lib"), true),
+        (project.join("dangling"), base.join("out/none"), true),
+        (project.join("skipped"), base.join("out/deps"), true),
+        (project.join("notes.txt"), base.join("out/notes.txt"), false),
+        (project.join("node_modules"), base.join("out/deps"), true),
+        (project.join("build"), base.join("out/deps"), true),
+        (base.join("out/lib/gone"), base.join("out/none"), true),
+        (
+            base.join("out/lib/node_modules"),
+            base.join("out/deps"),
+            true,
+        ),
+        (
+            project.join("src/main/java/com/build"),
+            base.join("out/jvm"),
+            true,
+        ),
+        (
+            project.join("src/main/java/org/build"),
+            base.join("out/notes.txt"),
+            false,
+        ),
+    ] {
+        if !link(&target, &at, dir) {
+            let _ = fs::remove_dir_all(&base);
+            return;
+        }
+    }
+    let options = ExtractOptions::default();
+    let result = scan_project_with_stats(&project, &options).expect("scan");
+    let prune = NamePrune::new(&project, &options);
+    let logical = [
+        "build",
+        "dangling",
+        "lib",
+        "lib/gone",
+        "lib/node_modules",
+        "node_modules",
+        "notes.txt",
+        "skipped",
+        "src/main/java/com/build",
+        "src/main/java/org/build",
+        "zagain",
+    ];
+    let pruned = logical
+        .iter()
+        .map(|relative| (*relative, prune.prunes(relative)))
+        .collect::<Vec<_>>();
+    let _ = fs::remove_dir_all(&base);
+    assert_eq!(
+        link_summary(&result),
+        vec![
+            ("lib".to_string(), LinkKind::Dir),
+            ("src/main/java/com/build".to_string(), LinkKind::Dir),
+        ],
+        "the links followed"
+    );
+    assert_eq!(
+        result.unfollowed_links,
+        strings(&["dangling", "lib/gone", "notes.txt", "skipped", "zagain"]),
+        "the links met and not followed"
+    );
+    for (relative, pruned) in pruned {
+        let met = result.links.iter().any(|link| link.relative == relative)
+            || result.unfollowed_links.iter().any(|link| link == relative);
+        assert_eq!(pruned, !met, "{relative}: pruned by name, and never met");
+    }
 }
