@@ -6021,9 +6021,10 @@ pub fn cpp_code_lines(source: &str) -> Vec<Option<String>> {
 /// against it; the declarator patterns of the last receiver are kept per
 /// thread.
 pub fn cpp_declared_type_on_line(line: &str, receiver: &str) -> Option<String> {
+    /// The receiver's name, then its ASCII and Unicode declarator patterns.
+    type Kept = Option<(String, Arc<Regex>, Arc<Regex>)>;
     thread_local! {
-        static PATTERNS: std::cell::RefCell<Option<(String, Arc<Regex>, Arc<Regex>)>> =
-            const { std::cell::RefCell::new(None) };
+        static PATTERNS: std::cell::RefCell<Kept> = const { std::cell::RefCell::new(None) };
     }
     if line.is_empty() || !writes_word(line, receiver) {
         return None;
