@@ -461,6 +461,27 @@ fn base_written_at(text: &str, line: i64, col: i64) -> Option<String> {
         while next < bytes.len() && bytes[next].is_ascii_whitespace() {
             next += 1;
         }
+        // A template's member (`Base<T>::Inner`): none told here.
+        if rest[next..].starts_with('<') {
+            let mut depth = 0usize;
+            for (offset, byte) in rest[next..].bytes().enumerate() {
+                match byte {
+                    b'<' => depth += 1,
+                    b'>' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            let past = rest[next + offset + 1..].trim_start();
+                            if past.starts_with("::") {
+                                return None;
+                            }
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            break;
+        }
         if !rest[next..].starts_with("::") {
             break;
         }
@@ -793,7 +814,11 @@ impl CppChanges {
             let Some(text) = text_of(&base.file) else {
                 return true;
             };
-            let Some(written) = base_written_at(&text, base.line, base.col) else {
+            // What the text writes at the base's column, when it names the
+            // base the store holds (a parser's recovery may name another).
+            let Some(written) = base_written_at(&text, base.line, base.col)
+                .filter(|written| base_name(written) == base.base_name)
+            else {
                 return true;
             };
             lookups.may_find(
@@ -1355,6 +1380,7 @@ impl Seeds {
             code: std::cell::OnceCell::new(),
             resolver_code: std::cell::OnceCell::new(),
             usings: std::cell::OnceCell::new(),
+            balanced: std::cell::OnceCell::new(),
         }
     }
 
@@ -1404,9 +1430,11 @@ impl Seeds {
                     return FileTest::Unchanged;
                 };
                 let code = own.code(names, &self.open);
+                let balanced = own.balanced(names, &self.open);
                 let through = names.iter().enumerate().any(|(index, name)| {
                     tests.get(name).is_some_and(|test| {
                         writes_seed_through(&code.text, name, &test.members, &code.offsets[index])
+                            || (!balanced && !code.offsets[index].is_empty())
                     })
                 });
                 if through {
@@ -1493,9 +1521,14 @@ impl Seeds {
             ) {
                 return FileTest::MayChange;
             }
-            through |= views
-                .first()
-                .is_some_and(|own| writes_seed_through(own, name, &test.members, offsets[0]));
+            // A parser's recovery from an unclosed bracket may join a seed to
+            // a member access the text writes apart: then a reference the
+            // own text makes through it may be any, and its stored
+            // references tell.
+            through |= views.first().is_some_and(|own| {
+                writes_seed_through(own, name, &test.members, offsets[0])
+                    || (!offsets[0].is_empty() && !texts[0].balanced(names, &self.open))
+            });
         }
         if through {
             FileTest::ReadRefs
@@ -1704,6 +1737,30 @@ fn writes_seed_through(
     })
 }
 
+/// Whether every `(`, `[` and `{` of `code` (a text's code, [`code_text`])
+/// closes in order: none the extractor's parser recovers from. Linear in
+/// the text.
+fn brackets_balance(code: &str) -> bool {
+    let mut open: Vec<u8> = Vec::new();
+    for byte in code.bytes() {
+        match byte {
+            b'(' | b'[' | b'{' => open.push(byte),
+            b')' | b']' | b'}' => {
+                let want = match byte {
+                    b')' => b'(',
+                    b']' => b'[',
+                    _ => b'{',
+                };
+                if open.pop() != Some(want) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    open.is_empty()
+}
+
 /// What the usings of a C/C++ text bring in for a class lookup, and the
 /// names their paths end in: the resolver's own reading of the text's
 /// usings ([`codegraph_resolve::cpp_usings_of_source`], which
@@ -1760,6 +1817,7 @@ struct TestText<'t> {
     code: std::cell::OnceCell<CodeText>,
     resolver_code: std::cell::OnceCell<CodeText>,
     usings: std::cell::OnceCell<UsingReading>,
+    balanced: std::cell::OnceCell<bool>,
 }
 
 /// A text's code ([`code_text`]), with where it writes each name (where
@@ -1825,6 +1883,18 @@ impl<'t> TestText<'t> {
             offsets,
             open,
         }
+    }
+
+    /// Whether its code's brackets balance ([`brackets_balance`]): told
+    /// from the text's counts of each when they agree, which a comment's or
+    /// a literal's brackets seldom make up for.
+    fn balanced(&self, names: &[&str], open: &HashSet<String>) -> bool {
+        *self.balanced.get_or_init(|| {
+            step!(self.text.len());
+            let count = |byte: u8| self.text.bytes().filter(|&b| b == byte).count();
+            (count(b'(') == count(b')') && count(b'[') == count(b']') && count(b'{') == count(b'}'))
+                || brackets_balance(&self.code(names, open).text)
+        })
     }
 
     fn usings(&self) -> &UsingReading {
@@ -3546,13 +3616,17 @@ fn code_text(text: &str) -> String {
                 blank(&mut out, at, end);
                 at = end;
             }
+            // A block comment never closed is code to the extractor's
+            // parser, which reads past its `/*` on error.
             b'/' if bytes.get(at + 1) == Some(&b'*') => {
-                let end = bytes[at + 2..]
-                    .windows(2)
-                    .position(|pair| pair == b"*/")
-                    .map_or(bytes.len(), |offset| at + 2 + offset + 2);
-                blank(&mut out, at, end);
-                at = end;
+                match bytes[at + 2..].windows(2).position(|pair| pair == b"*/") {
+                    Some(offset) => {
+                        let end = at + 2 + offset + 2;
+                        blank(&mut out, at, end);
+                        at = end;
+                    }
+                    None => at += 2,
+                }
             }
             b'"' => {
                 if at > 0
@@ -4238,7 +4312,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_base_reads_as_its_last_segment_strip_template_arguments() {
+    fn a_base_reads_as_its_last_segment_without_template_arguments() {
         assert_eq!(base_name("ns::Base<T, U<V>>"), "Base");
         assert_eq!(base_name("::Base"), "Base");
         assert_eq!(base_name("Base"), "Base");
@@ -4285,7 +4359,9 @@ pub(crate) mod tests {
         }
         // An unclosed raw string or block comment runs to the end.
         assert_eq!(code_lines("a R\"(x;\ny;"), ["a R\"(x ", "y "]);
-        assert_eq!(code_lines("a /* x;\ny;"), ["a      ", "  "]);
+        // A block comment never closed is code to the extractor's parser.
+        assert_eq!(code_lines("a /* x;\ny;"), ["a /* x;", "y;"]);
+        assert_eq!(code_lines("a /* x;\ny; */ z"), ["a      ", "      z"]);
         // `R` ending a longer name opens an ordinary string.
         assert_eq!(code_lines("BAR\"(;\"x;"), ["BAR\"( \"x;"]);
     }
@@ -5201,11 +5277,13 @@ pub(crate) mod tests {
                         continue;
                     }
                     through += 1;
-                    // The own text, and its code, write it so.
+                    // The own text, and its code, write it so, or leave a
+                    // bracket unclosed, past which the parser reads on.
                     for view in [text.as_str(), code_view.as_str()] {
                         let offsets: Vec<usize> = name_offsets(view, "Slice").collect();
                         assert!(
-                            writes_seed_through(view, "Slice", &members, &offsets),
+                            writes_seed_through(view, "Slice", &members, &offsets)
+                                || (!offsets.is_empty() && !brackets_balance(&code_view)),
                             "{text:?} {name}"
                         );
                     }
@@ -5329,7 +5407,9 @@ pub(crate) mod tests {
             whole <= half * 5 / 2,
             "{half} steps for 200, {whole} for 400"
         );
-        assert!(whole <= 400 * 64, "{whole} steps for 400");
+        // Each file's text is counted once more for its brackets (its
+        // length, some 90 bytes).
+        assert!(whole <= 400 * 160, "{whole} steps for 400");
     }
 
     #[test]
