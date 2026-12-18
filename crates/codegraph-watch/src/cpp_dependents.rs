@@ -1573,6 +1573,7 @@ fn writes_seed_through(
 /// ([`skip_code_space`], [`back_code_space`]; one that can't be told back
 /// past may).
 fn may_bring_in(text: &str, name: &str) -> bool {
+    step!(text.len());
     let bytes = text.as_bytes();
     name_offsets(text, name).any(|at| {
         let after = skip_code_space(bytes, at + name.len());
@@ -4413,6 +4414,149 @@ pub(crate) mod tests {
             FileTest::Unchanged
         );
         assert_eq!(test("x = it.\n  Slice::Make;\n"), FileTest::ReadRefs);
+    }
+
+    #[test]
+    fn a_using_a_literal_holds_is_one_the_file_test_reads() {
+        let mut seeds = Seeds::default();
+        seeds
+            .targets
+            .entry("Iterator".to_string())
+            .or_default()
+            .push(target("ns::inner::Iterator", "ns/inner/iter2.h"));
+        let lookups = lookups(&[("Iterator", "glob.h")]);
+        let tests = seeds.name_tests(&lookups);
+        let walker = |using: &str| {
+            format!("#include \"glob.h\"\n{using}void Walk(Iterator* it) {{\n  it->Next();\n}}\n")
+        };
+        let test = |using: &str| {
+            let text = walker(using);
+            let last = i64::try_from(text.lines().count()).unwrap_or(i64::MAX);
+            let span = |id: &str, kind: NodeKind, name: &str, lines: (i64, i64)| {
+                codegraph_store::queries::NodeNamesSpan {
+                    id: id.to_string(),
+                    kind,
+                    name: name.to_string(),
+                    qualified_name: name.to_string(),
+                    start_line: lines.0,
+                    end_line: lines.1,
+                }
+            };
+            let nodes: HashMap<String, Vec<codegraph_store::queries::NodeNamesSpan>> = [(
+                "walk.cc".to_string(),
+                vec![
+                    span("file:walk.cc", NodeKind::File, "walk.cc", (1, last)),
+                    span("function:w", NodeKind::Function, "Walk", (last - 2, last)),
+                ],
+            )]
+            .into();
+            seeds.file_test(&lookups, &tests, &["walk.cc"], &[text.as_str()], &nodes)
+        };
+        // The resolver reads a using out of a literal, and one past a `'"'`
+        // (its `"` opens a literal to the line's end), never one a comment
+        // holds.
+        for using in [
+            "static const char* kU = \"using namespace ns::inner;\";\n",
+            "static const char* kR = R\"(using namespace ns::inner;)\";\n",
+            "static const char* kS = R\"cpp(\nusing namespace ns::inner;\n)cpp\";\n",
+            "static const char kQ = '\"';  // using namespace ns::inner;\n",
+            "static const char* kD = \"using ns::inner::Iterator;\";\n",
+        ] {
+            assert_eq!(test(using), FileTest::MayChange, "{using}");
+        }
+        for using in [
+            "// using namespace ns::inner;\n",
+            "/* using namespace ns::inner; */\n",
+            "static const char kQ = '\\'';  // using namespace ns::inner;\n",
+        ] {
+            assert_eq!(test(using), FileTest::Unchanged, "{using}");
+        }
+    }
+
+    /// Steps of the file-level test over one walker in `zzz` that writes `n`
+    /// names qualified through `n` namespaces `a{i}`, each holding an
+    /// unchanged `Iterator` a header declares, when `ns::inner::Iterator`
+    /// came: the file is left alone. With `refs`, the steps of reading its
+    /// stored references `a{i}::Iterator::Make` instead.
+    fn qualifier_steps(n: usize, refs: bool) -> usize {
+        let mut seeds = Seeds::default();
+        seeds
+            .targets
+            .entry("Iterator".to_string())
+            .or_default()
+            .push(target("ns::inner::Iterator", "ns/inner/iter2.h"));
+        let namesakes: Vec<String> = (0..n).map(|i| format!("a{i}::Iterator")).collect();
+        let namesakes: Vec<(&str, &str)> = namesakes
+            .iter()
+            .map(|qualified| (qualified.as_str(), "h/a.h"))
+            .collect();
+        let lookups = lookups(&namesakes);
+        let mut text = String::from("#include \"h/a.h\"\nnamespace zzz {\nvoid Walk() {\n");
+        for i in 0..n {
+            if refs {
+                text.push_str(&format!("  a{i}::Iterator::Make();\n"));
+            } else {
+                text.push_str(&format!("  a{i}::Iterator* p{i} = nullptr;\n"));
+            }
+        }
+        text.push_str("}\n}  // namespace zzz\n");
+        let last = i64::try_from(n).unwrap_or(i64::MAX) + 5;
+        let span = |id: &str, kind: NodeKind, name: &str, qualified: &str, lines: (i64, i64)| {
+            codegraph_store::queries::NodeNamesSpan {
+                id: id.to_string(),
+                kind,
+                name: name.to_string(),
+                qualified_name: qualified.to_string(),
+                start_line: lines.0,
+                end_line: lines.1,
+            }
+        };
+        let own = vec![
+            span("file:w.cc", NodeKind::File, "w.cc", "w.cc", (1, last)),
+            span(
+                "function:w",
+                NodeKind::Function,
+                "Walk",
+                "zzz::Walk",
+                (3, last - 1),
+            ),
+        ];
+        STEPS.with(|steps| steps.set(0));
+        if refs {
+            let stored: Vec<codegraph_store::queries::StoredRefName> = (0..n)
+                .map(|i| codegraph_store::queries::StoredRefName {
+                    site: codegraph_store::queries::ReferenceSite {
+                        from_node_id: "function:w".to_string(),
+                        line: i64::try_from(i).unwrap_or(i64::MAX) + 4,
+                        col: 2,
+                    },
+                    reference_name: format!("a{i}::Iterator::Make"),
+                    reference_kind: EdgeKind::Calls,
+                })
+                .collect();
+            assert!(!seeds.refs_may_change(&lookups, "w.cc", &[text.as_str()], &own, &stored));
+        } else {
+            let tests = seeds.name_tests(&lookups);
+            let nodes: HashMap<String, Vec<codegraph_store::queries::NodeNamesSpan>> =
+                [("w.cc".to_string(), own)].into();
+            assert_eq!(
+                seeds.file_test(&lookups, &tests, &["w.cc"], &[text.as_str()], &nodes),
+                FileTest::Unchanged
+            );
+        }
+        STEPS.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn a_text_is_read_once_for_the_qualifiers_it_writes() {
+        for refs in [false, true] {
+            let (half, whole) = (qualifier_steps(500, refs), qualifier_steps(1000, refs));
+            // Twice the qualifiers: about twice the steps.
+            assert!(
+                whole <= half * 5 / 2,
+                "{half} steps for 500 qualifiers, {whole} for 1000 (stored references: {refs})"
+            );
+        }
     }
 
     #[test]
