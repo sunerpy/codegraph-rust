@@ -847,6 +847,30 @@ mod tests {
         assert_eq!(decl.from.as_deref(), Some("clocktesting"));
     }
 
+    /// Upstream #2597: a name declared in a case clause's body ends with the
+    /// clause, as a header's does, and a parameter list inside a func-typed
+    /// result (`func(run int) int`, `*func(…)`, `chan<- func(…)`) declares
+    /// none of the function's locals.
+    #[test]
+    fn a_case_body_name_ends_at_its_clause_and_a_func_result_declares_no_local() {
+        let source = "package p\n\nfunc use(x int, ch chan int) int {\n\tswitch x {\n\tcase 1:\n\t\trun := pick()\n\t\trun.First()\n\tcase 2:\n\t\trun.Second()\n\t}\n\tselect {\n\tcase <-ch:\n\t\tsel := pick()\n\t\tsel.Third()\n\tdefault:\n\t\tsel.Fourth()\n\t}\n\treturn 0\n}\n\nfunc a() func(run int) int {\n\trun.Fifth()\n\treturn nil\n}\n\nfunc b() *func(run int) int {\n\trun.Sixth()\n\treturn nil\n}\n\nfunc c() chan<- func(run int) {\n\trun.Seventh()\n\treturn nil\n}\n";
+        let index = GoScopeIndex::read(source);
+        let (line, column) = at(&index, "run.First()");
+        assert!(index.local_decl("run", line, column).is_some());
+        for (name, needle) in [
+            ("run", "run.Second()"),
+            ("sel", "sel.Fourth()"),
+            ("run", "run.Fifth()"),
+            ("run", "run.Sixth()"),
+            ("run", "run.Seventh()"),
+        ] {
+            let (line, column) = at(&index, needle);
+            assert!(index.local_decl(name, line, column).is_none(), "{needle}");
+        }
+        let (line, column) = at(&index, "sel.Third()");
+        assert!(index.local_decl("sel", line, column).is_some());
+    }
+
     #[test]
     fn comments_and_strings_are_blanked_in_place() {
         let code = blank_go_code("a := \"x := 1\" // y := 2\nb := `z\n:= 3`\n");

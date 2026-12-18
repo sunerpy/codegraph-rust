@@ -7903,6 +7903,142 @@ pub fn go_doc_comment_detached_by_a_blank_line() -> Case {
         .edge_after("function Use", "calls", "function Area")
 }
 
+const GO_PRINTERS: &str = "package etcdutl\n\ntype printer interface {\n\tPrint()\n}\n\ntype simplePrinter struct{}\n\nfunc (s *simplePrinter) Print() {}\n\ntype jsonPrinter struct{}\n\nfunc (j *jsonPrinter) Print() {}\n";
+
+/// Upstream #2667: a call through a package-level variable another file of
+/// the package declares follows the variable retyped there.
+pub fn go_package_value_call_follows_a_retyped_variable_in_another_file() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("etcdutl/printer.go", GO_PRINTERS)
+        .file(
+            "etcdutl/vars.go",
+            "package etcdutl\n\nvar display printer = &simplePrinter{}\n",
+        )
+        .file(
+            "etcdutl/show.go",
+            "package etcdutl\n\nfunc show() {\n\tdisplay.Print()\n}\n",
+        )
+        .write(
+            "etcdutl/vars.go",
+            "package etcdutl\n\nvar display = &jsonPrinter{}\n",
+        )
+        .edge_before("function show", "calls", "method printer::Print")
+        .edge_after("function show", "calls", "method jsonPrinter::Print")
+        .no_edge_after("function show", "calls", "method printer::Print")
+}
+
+/// Upstream #2667: a package-level variable that leaves its package, or
+/// comes to be declared as a type from outside the project, types no call
+/// through it any more.
+pub fn go_package_value_call_unlinks_once_the_variable_leaves() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("etcdutl/printer.go", GO_PRINTERS)
+        .file(
+            "etcdutl/vars.go",
+            "package etcdutl\n\nimport \"log\"\n\nvar display printer = &simplePrinter{}\n\nvar other *log.Logger\n",
+        )
+        .file(
+            "etcdutl/show.go",
+            "package etcdutl\n\nfunc show() {\n\tdisplay.Print()\n}\n",
+        )
+        .write(
+            "etcdutl/vars.go",
+            "package etcdutl\n\nimport \"log\"\n\nvar display *log.Logger\n\nvar other printer = &simplePrinter{}\n",
+        )
+        .edge_before("function show", "calls", "method printer::Print")
+        .no_edge_after("function show", "calls", "method printer::Print")
+}
+
+/// 501 untyped `n.Print()` calls, past the tail ceiling of a sync's name
+/// lane.
+static UNTYPED_PRINT_CALLS: LazyLock<String> = LazyLock::new(|| {
+    let mut text = String::from("package noise\n\nfunc noise() {\n");
+    for index in 0..501 {
+        text.push_str(&format!("\tn{index}.Print()\n"));
+    }
+    text.push_str("}\n");
+    text
+});
+
+/// Upstream #2667: a parked call through a package-level variable settles
+/// once another file of the package declares the variable's type, however
+/// many parked calls share the tail.
+pub fn go_package_value_call_settles_past_the_tail_ceiling() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("etcdutl/printer.go", GO_PRINTERS)
+        .file(
+            "etcdutl/vars.go",
+            "package etcdutl\n\nimport \"log\"\n\nvar display *log.Logger\n",
+        )
+        .file(
+            "etcdutl/show.go",
+            "package etcdutl\n\nfunc show() {\n\tdisplay.Print()\n}\n",
+        )
+        .file("noise/noise.go", UNTYPED_PRINT_CALLS.as_str())
+        .write(
+            "etcdutl/vars.go",
+            "package etcdutl\n\nvar display printer = &simplePrinter{}\n",
+        )
+        .no_edge_before("function show", "calls", "method printer::Print")
+        .edge_after("function show", "calls", "method printer::Print")
+}
+
+const GO_PROJECT_ERRORS: &str = "package errors\n\ntype Error struct{ Code string }\n\nfunc New(msg string) *Error { return &Error{Code: msg} }\n";
+
+/// Upstream `16f2d357`: a call through an import of a project package named
+/// like a standard-library one links once the package appears.
+pub fn go_stdlib_named_project_package_appears() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file(
+            "svc/create.go",
+            "package svc\n\nimport \"example.com/app/lib/errors\"\n\nfunc Create() error {\n\treturn errors.New(\"x\")\n}\n",
+        )
+        .write("lib/errors/errors.go", GO_PROJECT_ERRORS)
+        .edge_after("function Create", "calls", "function New")
+}
+
+/// Upstream `16f2d357`: a call through an import of a project package named
+/// like a standard-library one unlinks once the package leaves.
+pub fn go_stdlib_named_project_package_leaves() -> Case {
+    Case::new(Change::DeleteImportedModule, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("lib/errors/errors.go", GO_PROJECT_ERRORS)
+        .file(
+            "svc/create.go",
+            "package svc\n\nimport \"example.com/app/lib/errors\"\n\nfunc Create() error {\n\treturn errors.New(\"x\")\n}\n",
+        )
+        .remove("lib/errors/errors.go")
+        .edge_before("function Create", "calls", "function New")
+}
+
+/// Upstream `16f2d357`: a file that comes to import the standard library's
+/// `errors` in place of the project's drops the call into the project
+/// package, and the project's other importers keep theirs.
+pub fn go_stdlib_named_import_switches_to_the_standard_library() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("lib/errors/errors.go", GO_PROJECT_ERRORS)
+        .file(
+            "svc/create.go",
+            "package svc\n\nimport \"example.com/app/lib/errors\"\n\nfunc Create() error {\n\treturn errors.New(\"x\")\n}\n",
+        )
+        .file(
+            "svc/other.go",
+            "package svc\n\nimport \"example.com/app/lib/errors\"\n\nfunc Other() error {\n\treturn errors.New(\"y\")\n}\n",
+        )
+        .write(
+            "svc/create.go",
+            "package svc\n\nimport \"errors\"\n\nfunc Create() error {\n\treturn errors.New(\"x\")\n}\n",
+        )
+        .edge_before("function Create", "calls", "function New")
+        .no_edge_after("function Create", "calls", "function New")
+        .edge_after("function Other", "calls", "function New")
+}
+
 /// Upstream #2233 (W4-GO-02): a name written through a package from
 /// outside the project's modules never reaches a namesake that appears.
 pub fn go_external_qualified_reference_never_reaches_a_namesake_that_appears() -> Case {
