@@ -71,7 +71,12 @@ use std::path::Path;
 use anyhow::Result;
 use codegraph_core::source_file::{SourceText, read_stored_source};
 use codegraph_core::types::{EdgeKind, Language, Node, NodeKind};
-use codegraph_resolve::{CppUsing, UsingKind, cpp_usings_of_source};
+use codegraph_resolve::cpp_type_aliases::{
+    aliased_type_in, cpp_type_segments, parent_scope, scopes_within, strip_template_arguments,
+};
+use codegraph_resolve::{
+    CppUsing, UsingKind, cpp_usings_of_source, is_cpp_source_file as is_source_file,
+};
 use codegraph_store::Store;
 use codegraph_store::queries::ReferenceSite;
 
@@ -1348,6 +1353,7 @@ impl Seeds {
             offsets,
             open,
             code: std::cell::OnceCell::new(),
+            resolver_code: std::cell::OnceCell::new(),
             usings: std::cell::OnceCell::new(),
         }
     }
@@ -1363,15 +1369,32 @@ impl Seeds {
         texts: &[&TestText<'_>],
         nodes: &HashMap<String, Vec<codegraph_store::queries::NodeNamesSpan>>,
     ) -> FileTest {
-        // Told again from the texts' code ([`code_text`]): a name or a mark
-        // a comment holds is none the resolver reads, and the code reads at
-        // most what the text does, so only a file the text may change is
-        // read for it. The usings are the texts' either way: the code blanks
-        // a literal's `;`, which the resolver's usings read.
-        match self.file_test_of(lookups, tests, names, paths, texts, nodes, false) {
+        // Told again from the texts' code: a name or a mark a comment holds
+        // is none the resolver reads, and the code reads at most what the
+        // text does, so only a file the text may change is read for it. Two
+        // codes: the texts' as a C++ lexer reads them ([`code_text`], what
+        // the extracted references come from), and as receiver inference
+        // reads each line ([`View::ResolverCode`]); the file may change by
+        // either. The usings are the texts' either way: the code blanks a
+        // literal's `;`, which the resolver's usings read.
+        match self.file_test_of(lookups, tests, names, paths, texts, nodes, View::Text) {
             FileTest::Unchanged => FileTest::Unchanged,
             FileTest::MayChange => {
-                self.file_test_of(lookups, tests, names, paths, texts, nodes, true)
+                match self.file_test_of(lookups, tests, names, paths, texts, nodes, View::Code) {
+                    FileTest::MayChange => FileTest::MayChange,
+                    lexed => match self.file_test_of(
+                        lookups,
+                        tests,
+                        names,
+                        paths,
+                        texts,
+                        nodes,
+                        View::ResolverCode,
+                    ) {
+                        FileTest::Unchanged => lexed,
+                        read => read,
+                    },
+                }
             }
             // No reference of the file's may change by the text, so none by
             // its code: only whether its own code writes a seed through
@@ -1395,8 +1418,8 @@ impl Seeds {
         }
     }
 
-    /// [`Self::file_test`] over the texts as they are, or (`code`) over
-    /// their code.
+    /// [`Self::file_test`] over the texts as they are, or over a code of
+    /// theirs ([`View`]).
     #[allow(clippy::too_many_arguments)]
     fn file_test_of(
         &self,
@@ -1406,15 +1429,19 @@ impl Seeds {
         paths: &[&str],
         texts: &[&TestText<'_>],
         nodes: &HashMap<String, Vec<codegraph_store::queries::NodeNamesSpan>>,
-        code: bool,
+        view: View,
     ) -> FileTest {
-        let codes: Vec<&CodeText> = if code {
-            texts
+        let code = view != View::Text;
+        let codes: Vec<&CodeText> = match view {
+            View::Text => Vec::new(),
+            View::Code => texts
                 .iter()
                 .map(|text| text.code(names, &self.open))
-                .collect()
-        } else {
-            Vec::new()
+                .collect(),
+            View::ResolverCode => texts
+                .iter()
+                .map(|text| text.resolver_code(names, &self.open))
+                .collect(),
         };
         let open = if code {
             codes.iter().any(|code| code.open)
@@ -1548,6 +1575,18 @@ impl Seeds {
     }
 }
 
+/// What the file-level test reads a file's texts as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum View {
+    /// As they are.
+    Text,
+    /// Their code as a C++ lexer reads it ([`code_text`]).
+    Code,
+    /// Their code as receiver inference reads each line
+    /// ([`resolver_code_lines`]), each line's bytes kept in place.
+    ResolverCode,
+}
+
 /// What the file-level test makes of a file ([`Seeds::file_test`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FileTest {
@@ -1573,17 +1612,17 @@ fn writes_seed_through(
     offsets: &[usize],
 ) -> bool {
     let bytes = text.as_bytes();
-    let skip = |mut at: usize| {
-        while at < bytes.len() && bytes[at].is_ascii_whitespace() {
-            at += 1;
-        }
-        at
-    };
+    let skip = |at: usize| skip_space(text, at);
     let back = |mut at: usize| {
-        while at > 0 && bytes[at - 1].is_ascii_whitespace() {
-            at -= 1;
+        // Past line breaks too: a member access may span lines.
+        loop {
+            let past = back_space(text, at);
+            if past > 0 && bytes[past - 1] == b'\n' {
+                at = past - 1;
+            } else {
+                return past;
+            }
         }
-        at
     };
     // The name past a `::` at `at`, when it is none of the members.
     let past_no_member = |at: usize| {
@@ -1719,6 +1758,7 @@ struct TestText<'t> {
     offsets: Vec<Vec<usize>>,
     open: bool,
     code: std::cell::OnceCell<CodeText>,
+    resolver_code: std::cell::OnceCell<CodeText>,
     usings: std::cell::OnceCell<UsingReading>,
 }
 
@@ -1734,29 +1774,57 @@ struct CodeText {
 
 impl<'t> TestText<'t> {
     fn code(&self, names: &[&str], open: &HashSet<String>) -> &CodeText {
-        self.code.get_or_init(|| {
-            let text = code_text(self.text);
-            step!(text.len());
-            let bytes = text.as_bytes();
-            let offsets = self
-                .offsets
-                .iter()
-                .zip(names)
-                .map(|(offsets, name)| {
-                    offsets
-                        .iter()
-                        .copied()
-                        .filter(|&at| bytes[at..].starts_with(name.as_bytes()))
-                        .collect()
-                })
-                .collect();
-            let open = self.open && open.iter().any(|name| writes_name(&text, name));
-            CodeText {
-                text,
-                offsets,
-                open,
+        self.code
+            .get_or_init(|| self.code_of(code_text(self.text), names, open))
+    }
+
+    fn resolver_code(&self, names: &[&str], open: &HashSet<String>) -> &CodeText {
+        self.resolver_code.get_or_init(|| {
+            let lines = resolver_code_lines(self.text);
+            let mut text = String::with_capacity(self.text.len());
+            for (index, (line, raw)) in lines.iter().zip(self.text.split('\n')).enumerate() {
+                if index > 0 {
+                    text.push('\n');
+                }
+                text.push_str(line);
+                // Each line keeps its bytes' places: a line the resolver
+                // cut short (at a comment, a `\r`) is padded.
+                text.extend(std::iter::repeat_n(
+                    ' ',
+                    raw.len().saturating_sub(line.len()),
+                ));
             }
+            self.code_of(text, names, open)
         })
+    }
+
+    /// [`CodeText`] of `text`, a code of this text that keeps its bytes'
+    /// places.
+    fn code_of(&self, text: String, names: &[&str], open: &HashSet<String>) -> CodeText {
+        step!(text.len());
+        let bytes = text.as_bytes();
+        let offsets = self
+            .offsets
+            .iter()
+            .zip(names)
+            .map(|(offsets, name)| {
+                offsets
+                    .iter()
+                    .copied()
+                    .filter(|&at| {
+                        bytes
+                            .get(at..)
+                            .is_some_and(|rest| rest.starts_with(name.as_bytes()))
+                    })
+                    .collect()
+            })
+            .collect();
+        let open = self.open && open.iter().any(|name| writes_name(&text, name));
+        CodeText {
+            text,
+            offsets,
+            open,
+        }
     }
 
     fn usings(&self) -> &UsingReading {
@@ -1829,9 +1897,18 @@ struct NameTest<'s> {
 /// prefix before a `::`, then the global scope (`a::b`: `a::b`, `a`, ``).
 fn scopes_around(scope: &str) -> impl Iterator<Item = &str> {
     let bytes = scope.as_bytes();
+    // Where `split("::")` cuts (`scopes_within`): every `::` unless three
+    // colons run together, when only those it finds from the left.
+    let left: Vec<usize> = if scope.contains(":::") {
+        scope.match_indices("::").map(|(at, _)| at).collect()
+    } else {
+        Vec::new()
+    };
+    let every = left.is_empty();
     let cuts = (0..bytes.len().saturating_sub(1))
         .rev()
-        .filter(move |&at| bytes[at] == b':' && bytes[at + 1] == b':');
+        .filter(move |&at| every && bytes[at] == b':' && bytes[at + 1] == b':')
+        .chain(left.into_iter().rev());
     std::iter::once(scope)
         .chain(cuts.map(move |at| &scope[..at]))
         .chain((!scope.is_empty()).then_some(""))
@@ -1950,16 +2027,7 @@ fn name_may_change_file<'u>(
         let alone: Vec<usize> = offsets
             .iter()
             .copied()
-            .filter(|&at| {
-                let mut before = at;
-                while before > 0
-                    && bytes[before - 1] != b'\n'
-                    && bytes[before - 1].is_ascii_whitespace()
-                {
-                    before -= 1;
-                }
-                !(before >= 2 && &bytes[before - 2..before] == b"::")
-            })
+            .filter(|&at| written_alone(bytes, at))
             .collect();
         let mut lines: Option<Vec<i64>> = None;
         for node in nodes.iter().filter(|node| SCOPE_KINDS.contains(&node.kind)) {
@@ -1993,6 +2061,16 @@ fn name_may_change_file<'u>(
         }
     }
     false
+}
+
+/// Whether the name at `bytes[at..]` may be read alone: no name and `::`
+/// right before it. Receiver inference's declarator pattern reads a type's
+/// qualifiers only written with no white space around their `::`s, and no
+/// leading `::` (`[A-Za-z_][\w:]*`), so `a :: Name` and `::Name` are `Name`
+/// alone to it.
+fn written_alone(bytes: &[u8], at: usize) -> bool {
+    let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
+    !(at >= 3 && &bytes[at - 2..at] == b"::" && is_name(bytes[at - 3]))
 }
 
 /// [`FromNode`] of a node as the store holds it.
@@ -2090,22 +2168,21 @@ struct NamespaceWriting {
 
 /// Whether `text` writes a path through the namespace whose last segment is
 /// `last` to the class `name` (`blob_db::Slice`, the segment after a
-/// namespace's last being the class's own name in any path to it), past
-/// white space and comments ([`skip_code_space`]), which the resolver
-/// blanks; and whether a `;` follows `last` past white space (as `\s`
-/// reads it) and comments, where a using's path may end in it
-/// ([`UsingReading::ends`] tells).
+/// namespace's last being the class's own name in any path to it), and
+/// whether a `;` follows `last`, where a using's path may end in it
+/// ([`UsingReading::ends`] tells): past white space as `\s` reads it and
+/// comments, which the resolver blanks ([`skip_using_space`]).
 fn writes_namespace_path(text: &str, last: &str, name: &str) -> NamespaceWriting {
     let bytes = text.as_bytes();
     let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
     let mut out = NamespaceWriting::default();
     for at in name_offsets(text, last) {
-        let after = skip_code_space(bytes, at + last.len());
+        let after = skip_using_space(text, at + last.len());
         if !bytes[after..].starts_with(b"::") {
-            out.may_end |= bytes[skip_using_space(text, after)..].starts_with(b";");
+            out.may_end |= bytes[after..].starts_with(b";");
             continue;
         }
-        let rest = &bytes[skip_code_space(bytes, after + 2)..];
+        let rest = &bytes[skip_using_space(text, after + 2)..];
         out.path |= rest.starts_with(name.as_bytes())
             && rest.get(name.len()).is_none_or(|&byte| !is_name(byte));
     }
@@ -2127,6 +2204,30 @@ fn skip_using_space(text: &str, mut at: usize) -> usize {
             _ => return at,
         }
     }
+}
+
+/// Back from `at` in `text` past white space as the resolver's `\s` reads
+/// it (Unicode `White_Space`), short of a line break.
+fn back_space(text: &str, mut at: usize) -> usize {
+    while let Some(c) = text[..at].chars().next_back() {
+        if c == '\n' || !c.is_whitespace() {
+            break;
+        }
+        at -= c.len_utf8();
+    }
+    at
+}
+
+/// Past white space from `at` in `text` as the resolver's `\s` reads it
+/// (Unicode `White_Space`), line breaks included.
+fn skip_space(text: &str, mut at: usize) -> usize {
+    while let Some(c) = text[at..].chars().next() {
+        if !c.is_whitespace() {
+            break;
+        }
+        at += c.len_utf8();
+    }
+    at
 }
 
 /// Past white space and comments from `at` on: a line comment to its
@@ -2167,18 +2268,21 @@ fn skip_code_space(bytes: &[u8], mut at: usize) -> usize {
 fn qualified_writing<'t>(text: &'t str, offsets: &[usize]) -> Option<BTreeSet<&'t str>> {
     let bytes = text.as_bytes();
     let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
-    let back = |mut at: usize| {
-        while at > 0 && bytes[at - 1] != b'\n' && bytes[at - 1].is_ascii_whitespace() {
-            at -= 1;
-        }
-        at
-    };
+    let back = |at: usize| back_space(text, at);
     let mut firsts = BTreeSet::new();
     // A block comment ending right before may hide a `::`.
     let comment_ends = |at: usize| at >= 2 && &bytes[at - 2..at] == b"*/";
     for &at in offsets {
         let mut cursor = back(at);
         let mut first: Option<&str> = None;
+        // A reading may begin at any `::` white space parts from the name
+        // before it: receiver inference's declarator pattern reads
+        // qualifiers written with no white space around their `::`s
+        // (`[A-Za-z_][\w:]*`, so `b` begins `a :: b::name`), and a name
+        // white space parts from a `::` may be a keyword before a global
+        // one (`struct ::name`). Each such reading's first segment counts.
+        // Where the segment right of the next `::` begins.
+        let mut right = at;
         loop {
             if comment_ends(cursor) {
                 return None;
@@ -2190,16 +2294,27 @@ fn qualified_writing<'t>(text: &'t str, offsets: &[usize]) -> Option<BTreeSet<&'
             if comment_ends(before) || (before > 0 && bytes[before - 1] == b'>') {
                 return None;
             }
-            if before == 0 || !is_name(bytes[before - 1]) {
-                // `::name` reads by its tail; `::a::name` only through `a`.
-                first?;
-                break;
+            let named = before > 0 && is_name(bytes[before - 1]);
+            let spaced_left = before != cursor - 2;
+            if !named || spaced_left || cursor != right {
+                match first {
+                    Some(first) => {
+                        firsts.insert(first);
+                    }
+                    // `::name` reads by its tail; `name` past `:: ` alone.
+                    None if !named || spaced_left => return None,
+                    None => {}
+                }
+                if !named {
+                    break;
+                }
             }
             let mut start = before;
             while start > 0 && is_name(bytes[start - 1]) {
                 start -= 1;
             }
             first = Some(&text[start..before]);
+            right = start;
             cursor = back(start);
         }
         firsts.extend(first);
@@ -2245,10 +2360,11 @@ fn alias_may_name(target: &str, alias: &str, declaration: &str) -> bool {
 /// scope: the only class of that spelling, else the deepest of those around
 /// the alias. The target matters when it has the spelling and no scope
 /// around the alias holds an unchanged C++ class of it, which the choice
-/// takes whether the target is there or not. A declaration whose type is no
-/// plain path may, as may a typedef whose type can't be told
-/// ([`typedef_written`]); a typedef the resolver reads no type of for the
-/// alias (its first declarator is no name ending in the alias's) can't.
+/// takes whether the target is there or not. The alias's type is read by
+/// the resolver's own reading (`aliased_type_in`, `cpp_type_segments`): a
+/// declaration whose type is no plain path may; one the resolver reads no
+/// type of for the alias (a typedef whose first declarator is no name ending
+/// in the alias's) can't.
 fn alias_may_own(
     lookups: &Lookups,
     target: &str,
@@ -2256,60 +2372,20 @@ fn alias_may_own(
     name: &str,
     declaration: &str,
 ) -> bool {
-    let text = declaration.trim().trim_end_matches(';').trim_end();
-    let written = if let Some(rest) = text.strip_prefix("using") {
-        rest.split_once('=').map(|(_, written)| written)
-    } else {
-        let Some(written) = typedef_written(text, name) else {
-            return true;
-        };
-        written
-    };
-    // A typedef whose first declarator is no name ending in the alias's
-    // (`typedef R (*F)(…)`, an array's, `typedef T* P, A;` for `A`) is none
-    // the resolver follows (`aliased_type_in`).
-    let Some(written) = written else {
+    // The type the alias declares, as the resolver reads it
+    // (`aliased_type_in`): none for a typedef whose first declarator is no
+    // name ending in the alias's (`typedef R (*F)(…)`, an array's, `typedef
+    // T* P, A;` for `A`), which no construction follows.
+    let Some(written) = aliased_type_in(declaration, name) else {
         return false;
     };
-    // The class the type names, as `cpp_type_name` reads it: past its
+    // The class the type names, as `cpp_type_name` reads it (past its
     // template arguments, cv-qualifiers, `typename`, an elaborated keyword,
-    // pointers, references and array bounds.
-    let mut bare = String::new();
-    let mut bounds = 0usize;
-    for c in without_template_arguments(written).chars() {
-        match c {
-            '[' => bounds += 1,
-            ']' => bounds = bounds.saturating_sub(1),
-            '*' | '&' if bounds == 0 => bare.push(' '),
-            _ if bounds == 0 => bare.push(c),
-            _ => {}
-        }
-    }
-    let bare: String = bare
-        .split_whitespace()
-        .filter(|word| {
-            !matches!(
-                *word,
-                "const" | "volatile" | "typename" | "struct" | "class" | "union" | "enum"
-            )
-        })
-        .collect();
-    let segments: Vec<&str> = bare.split("::").collect();
-    let plain = segments.iter().enumerate().all(|(at, segment)| {
-        (at == 0 && segment.is_empty() && segments.len() > 1) || {
-            let mut words = identifiers(segment);
-            words.next() == Some(*segment) && words.next().is_none()
-        }
-    });
-    if !plain {
+    // pointers and references); one that is no plain path may.
+    let Some(segments) = cpp_type_segments(&written) else {
         return true;
-    }
-    let spelled = segments
-        .iter()
-        .filter(|segment| !segment.is_empty())
-        .copied()
-        .collect::<Vec<_>>()
-        .join("::");
+    };
+    let spelled = segments.join("::");
     let last = spelled.rsplit("::").next().unwrap_or(&spelled);
     let matches = |qualified: &str| {
         if spelled.contains("::") {
@@ -2340,57 +2416,6 @@ fn alias_may_own(
     })
 }
 
-/// The type a typedef `declaration` gives the alias `name`, as
-/// `cpp_type_aliases::aliased_type_in` reads it: past the first `typedef`
-/// word to the first `;`, the first declarator (commas outside `<>`, `()`,
-/// `[]` and `{}` part them) when it ends in `name` as a word, what comes
-/// before it. `Some(None)` when the resolver reads none, `None` when a
-/// non-ASCII character next to a word leaves its boundary (`\b`) untold.
-fn typedef_written<'t>(declaration: &'t str, name: &str) -> Option<Option<&'t str>> {
-    let bytes = declaration.as_bytes();
-    let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
-    // Whether a word may begin or end next to the byte, `None` when it is
-    // no ASCII one.
-    let apart = |at: Option<&u8>| match at {
-        None => Some(true),
-        Some(&byte) if byte.is_ascii() => Some(!is_name(byte)),
-        Some(_) => None,
-    };
-    for (at, _) in declaration.match_indices("typedef") {
-        let before = if at == 0 { None } else { bytes.get(at - 1) };
-        if !(apart(before)? && apart(bytes.get(at + 7))?) {
-            continue;
-        }
-        let body = declaration[at + 7..].split(';').next().unwrap_or_default();
-        if body.is_empty() {
-            continue;
-        }
-        // `split_top_level`'s first part.
-        let mut depth = 0usize;
-        let mut first = body;
-        for (offset, c) in body.char_indices() {
-            match c {
-                '<' | '(' | '[' | '{' => depth += 1,
-                '>' | ')' | ']' | '}' => depth = depth.saturating_sub(1),
-                ',' if depth == 0 => {
-                    first = &body[..offset];
-                    break;
-                }
-                _ => {}
-            }
-        }
-        let Some(written) = first.trim_end().strip_suffix(name) else {
-            return Some(None);
-        };
-        if !apart(written.as_bytes().last())? {
-            return Some(None);
-        }
-        let written = written.trim();
-        return Some((!written.is_empty()).then_some(written));
-    }
-    Some(None)
-}
-
 /// Whether `text` writes `path` (`a::b`) with no name character on either
 /// side.
 fn writes_path(text: &str, path: &str) -> bool {
@@ -2402,25 +2427,6 @@ fn writes_path(text: &str, path: &str) -> bool {
                 .get(at + path.len())
                 .is_none_or(|&byte| !is_name(byte))
     })
-}
-
-/// The scopes visible from inside the scope `qualified`, innermost first,
-/// ending with the global one (`cpp_type_aliases::scopes_within`).
-fn scopes_within(qualified: &str) -> Vec<String> {
-    let parts: Vec<&str> = if qualified.is_empty() {
-        Vec::new()
-    } else {
-        qualified.split("::").collect()
-    };
-    (0..=parts.len())
-        .rev()
-        .map(|end| parts[..end].join("::"))
-        .collect()
-}
-
-/// `ns::Foo` of `ns::Foo::Bar`, `` of `Bar`.
-fn parent_scope(qualified: &str) -> &str {
-    qualified.rsplit_once("::").map_or("", |(scope, _)| scope)
 }
 
 /// [`members_of_file`]: a file's methods, then the members of its nodes.
@@ -2459,16 +2465,6 @@ pub(crate) struct Lookups {
     /// Every namespace alias's name the project's rows and the changed
     /// files record.
     namespace_aliases: HashSet<String>,
-}
-
-/// A file the resolver reads as a translation unit of its own, whose
-/// declarations only it sees (`cpp_supertypes::is_source_file`).
-fn is_source_file(path: &str) -> bool {
-    path.rsplit_once('.').is_some_and(|(_, extension)| {
-        ["c", "cc", "cpp", "cxx", "c++", "cu", "metal"]
-            .iter()
-            .any(|known| extension.eq_ignore_ascii_case(known))
-    })
 }
 
 /// Whether qualified name `long` is `short` or ends in `::short`.
@@ -3031,21 +3027,6 @@ fn constructor_spelling(reference_name: &str) -> Option<&str> {
         .map(|(spelled, _)| spelled)
 }
 
-/// `written` without its template argument lists.
-fn without_template_arguments(written: &str) -> String {
-    let mut bare = String::with_capacity(written.len());
-    let mut depth = 0usize;
-    for c in written.chars() {
-        match c {
-            '<' => depth += 1,
-            '>' => depth = depth.saturating_sub(1),
-            _ if depth == 0 => bare.push(c),
-            _ => {}
-        }
-    }
-    bare
-}
-
 /// Whether the reference `reference_name` (of `kind`) in `file`, made from
 /// `from`, may resolve otherwise once `seeds` came, went or gained a
 /// method, as the site lanes read it:
@@ -3120,7 +3101,7 @@ fn site_may_change(
             return true;
         };
         return written_may_change(
-            &without_template_arguments(reference_name),
+            &strip_template_arguments(reference_name),
             parent_scope(&from.qualified),
             Some(&from.qualified),
         );
@@ -3137,7 +3118,7 @@ fn site_may_change(
         if reference_name.contains('.') || reference_name.contains("->") {
             return true;
         }
-        let segments: Vec<&str> = without_template_arguments(reference_name)
+        let segments: Vec<&str> = strip_template_arguments(reference_name)
             .split("::")
             .map(str::trim)
             .filter(|segment| !segment.is_empty())
@@ -3519,12 +3500,24 @@ fn raw_string_close(bytes: &[u8], quote: usize) -> Option<Vec<u8>> {
 /// comment markers lose their meaning. A literal's names stay: a misread
 /// literal can only leave more names, more open `<`s and fewer statement
 /// ends than the code has, never fewer names or `<`s. Linear in the text.
-pub(crate) fn code_lines(text: &str) -> Vec<String> {
+#[cfg(test)]
+fn code_lines(text: &str) -> Vec<String> {
     code_text(text).split('\n').map(str::to_string).collect()
 }
 
-/// `text` as [`code_lines`] reads it, as one text of the same bytes and
-/// lines.
+/// Each line of a C or C++ `text` as receiver inference reads it for a
+/// declaration: the resolver's own reading
+/// ([`codegraph_resolve::name_matcher::cpp_code_lines`]), a `// …` line
+/// empty.
+fn resolver_code_lines(text: &str) -> Vec<String> {
+    codegraph_resolve::name_matcher::cpp_code_lines(text)
+        .into_iter()
+        .map(Option::unwrap_or_default)
+        .collect()
+}
+
+/// `text` as a C++ lexer reads it, as one text of the same bytes and lines:
+/// each line as [`code_lines`] reads it.
 fn code_text(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = bytes.to_vec();
@@ -3738,6 +3731,24 @@ fn gained_method_sites(
     Ok(out)
 }
 
+/// The path receiver inference's declarator pattern reads a type written
+/// with around the name at `line[start..end]`: its qualifiers written with
+/// no white space around their `::`s, past no leading `::`
+/// (`[A-Za-z_][\w:]*`). [`written_path`] reads past white space too, as a
+/// range-`for`'s type and the extracted references are read.
+fn contiguous_path(line: &str, start: usize, end: usize) -> String {
+    let bytes = line.as_bytes();
+    let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
+    let mut begin = start;
+    while begin >= 3 && &bytes[begin - 2..begin] == b"::" && is_name(bytes[begin - 3]) {
+        begin -= 2;
+        while begin > 0 && is_name(bytes[begin - 1]) {
+            begin -= 1;
+        }
+    }
+    line[begin..end].to_string()
+}
+
 /// The path a type is written with around the name at `line[start..end]`,
 /// its qualifiers included, through the name (`leveldb::Slice` of
 /// `const leveldb::Slice&`, `Outer::Inner` of `Outer::Inner::Deep` for
@@ -3748,17 +3759,11 @@ fn written_path(line: &str, start: usize, end: usize) -> Option<String> {
     let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
     let mut begin = start;
     loop {
-        let mut at = begin;
-        while at > 0 && bytes[at - 1].is_ascii_whitespace() {
-            at -= 1;
-        }
+        let at = back_space(line, begin);
         if at < 2 || &bytes[at - 2..at] != b"::" {
             break;
         }
-        let mut before = at - 2;
-        while before > 0 && bytes[before - 1].is_ascii_whitespace() {
-            before -= 1;
-        }
+        let mut before = back_space(line, at - 2);
         if before > 0 && is_name(bytes[before - 1]) {
             while before > 0 && is_name(bytes[before - 1]) {
                 before -= 1;
@@ -3792,7 +3797,8 @@ struct Flow<'t> {
 
 /// The names in `texts` a reference may read a type named in `seeds`
 /// through, with how their declarations write it ([`Readings`]), an
-/// over-approximation read from the texts' code ([`code_lines`]): every
+/// over-approximation read from each line as receiver inference reads it
+/// ([`resolver_code_lines`]): every
 /// identifier from the first seed on a line that writes one but the
 /// variables right after an `auto` ([`auto_variables`]), which only carry
 /// their initializers' types, of the line after it when it ends no
@@ -3826,7 +3832,7 @@ fn receivers_reading(texts: &[&str], seeds: &Seeds) -> HashMap<String, Vec<Given
                 });
         }
     };
-    let code: Vec<Vec<String>> = texts.iter().map(|text| code_lines(text)).collect();
+    let code: Vec<Vec<String>> = texts.iter().map(|text| resolver_code_lines(text)).collect();
     let mut flows: Vec<Flow> = Vec::new();
     // The names an `auto` gives a type to: receiver inference types them
     // from their initializers, by no class lookup, but a range-`for` over
@@ -3870,6 +3876,11 @@ fn receivers_reading(texts: &[&str], seeds: &Seeds) -> HashMap<String, Vec<Given
                     match written_path(line, start, start + word.len()) {
                         Some(path) => {
                             written.non_element |= !in_sequence_argument(line, start);
+                            written.written.insert(contiguous_path(
+                                line,
+                                start,
+                                start + word.len(),
+                            ));
                             written.written.insert(path);
                         }
                         None => written.any = true,
@@ -4227,7 +4238,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_base_reads_as_its_last_segment_without_template_arguments() {
+    fn a_base_reads_as_its_last_segment_strip_template_arguments() {
         assert_eq!(base_name("ns::Base<T, U<V>>"), "Base");
         assert_eq!(base_name("::Base"), "Base");
         assert_eq!(base_name("Base"), "Base");
@@ -4941,6 +4952,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_text_s_resolver_code_is_each_line_as_receiver_inference_reads_it_in_place() {
+        let code = [
+            "it", "Iterator", "x", " ", ";", "=", "(", ")", "{", "}", "<", ">", "*",
+        ];
+        let seeds = open_seeds(&["Iterator"]);
+        let mut texts = RandomTexts(0xbb67_ae85_84ca_a73b);
+        for _ in 0..DIFFERENTIAL_CASES {
+            let text = texts.text(&code, &NOISE, 18);
+            let read = seeds.test_text(&text, &["Iterator"]);
+            let ours = &read.resolver_code(&["Iterator"], &seeds.open).text;
+            assert_eq!(ours.len(), text.len(), "{text:?}");
+            let theirs = codegraph_resolve::name_matcher::cpp_code_lines(&text);
+            let lines: Vec<&str> = ours.split('\n').collect();
+            assert_eq!(lines.len(), theirs.len(), "{text:?}");
+            for (line, theirs) in lines.iter().zip(&theirs) {
+                let theirs = theirs.as_deref().unwrap_or_default();
+                assert!(line.starts_with(theirs), "{text:?}");
+                assert!(
+                    line[theirs.len()..].bytes().all(|byte| byte == b' '),
+                    "{text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_receiver_is_given_every_declared_type_receiver_inference_reads() {
         // A declaration's parts, each with noise around it; any part may be
         // left out, and other code may come before or after.
@@ -5023,9 +5060,7 @@ pub(crate) mod tests {
             else {
                 continue;
             };
-            let Some(segments) =
-                codegraph_resolve::cpp_type_aliases::cpp_type_segments(&normalized)
-            else {
+            let Some(segments) = cpp_type_segments(&normalized) else {
                 continue;
             };
             if segments.last().map(String::as_str) != Some("Iterator") {
@@ -5040,13 +5075,42 @@ pub(crate) mod tests {
                         && given.line == 1
                         && (given.readings.any
                             || given.readings.written.iter().any(|written| {
-                                codegraph_resolve::cpp_type_aliases::cpp_type_segments(written)
-                                    .as_ref()
-                                    == Some(&segments)
+                                cpp_type_segments(written).as_ref() == Some(&segments)
                             }))
                 })
             });
             assert!(given, "{line:?}: {normalized:?} {receivers:?}");
+            // The file-level test reads the lookup there, from the text and
+            // from its code as receiver inference reads it.
+            let global = normalized.trim_start().starts_with("::");
+            let read = seeds.test_text(&line, &["Iterator"]);
+            let resolver_code = &read.resolver_code(&["Iterator"], &seeds.open).text;
+            for view in [line.as_str(), resolver_code.as_str()] {
+                let offsets: Vec<usize> = name_offsets(view, "Iterator").collect();
+                let firsts = qualified_writing(view, &offsets);
+                if segments.len() >= 2 && segments[segments.len() - 2] == "inner" {
+                    assert!(
+                        writes_namespace_path(view, "inner", "Iterator").path,
+                        "{line:?}: {normalized:?}"
+                    );
+                }
+                // `::name` reads by its tail, `::a::name` through `a`.
+                if global && segments.len() == 1 {
+                    assert!(firsts.is_none(), "{line:?}: {normalized:?}");
+                } else if segments.len() >= 2 {
+                    assert!(
+                        firsts
+                            .as_ref()
+                            .is_none_or(|firsts| firsts.contains(segments[0].as_str())),
+                        "{line:?}: {normalized:?} {firsts:?}"
+                    );
+                } else if firsts.is_some() {
+                    assert!(
+                        offsets.iter().any(|&at| written_alone(view.as_bytes(), at)),
+                        "{line:?}: {normalized:?}"
+                    );
+                }
+            }
         }
         assert!(declared > 5_000, "{declared} declared");
     }
@@ -5502,18 +5566,13 @@ pub(crate) mod tests {
         assert!(!owns(&none, "typedef Iterator MyIt", "It"));
         assert!(!owns(&none, "typedef It", "It"));
         assert!(!owns(&around, "typedef Iterator It, *ItPtr", "It"));
-        assert_eq!(
-            typedef_written("typedef std::map<int, Iterator> It, *P", "It"),
-            Some(Some("std::map<int, Iterator>"))
-        );
-        assert_eq!(typedef_written("mytypedef Iterator It", "It"), Some(None));
-        // A word boundary a non-ASCII character leaves untold may.
-        assert_eq!(
-            typedef_written("typedef Iteratoré It", "It"),
-            Some(Some("Iteratoré"))
-        );
-        assert_eq!(typedef_written("typedef Iterator éIt", "It"), None);
-        assert!(owns(&none, "étypedef Iterator It", "It"));
+        // As the resolver reads the type (`\b` and `\w` Unicode): a type
+        // that is no plain path may, no type can't.
+        assert!(!owns(&none, "typedef std::map<int, Iterator> It, *P", "It"));
+        assert!(!owns(&none, "mytypedef Iterator It", "It"));
+        assert!(owns(&none, "typedef Iteratoré It", "It"));
+        assert!(!owns(&none, "typedef Iterator éIt", "It"));
+        assert!(!owns(&none, "étypedef Iterator It", "It"));
     }
 
     #[test]
