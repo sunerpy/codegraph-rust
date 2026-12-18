@@ -1358,16 +1358,36 @@ impl Seeds {
         texts: &[&TestText<'_>],
         nodes: &HashMap<String, Vec<codegraph_store::queries::NodeNamesSpan>>,
     ) -> FileTest {
-        let raw = self.file_test_of(lookups, tests, names, paths, texts, nodes, false);
-        if raw == FileTest::Unchanged {
-            return raw;
-        }
         // Told again from the texts' code ([`code_text`]): a name or a mark
         // a comment holds is none the resolver reads, and the code reads at
         // most what the text does, so only a file the text may change is
         // read for it. The usings are the texts' either way: the code blanks
         // a literal's `;`, which the resolver's usings read.
-        self.file_test_of(lookups, tests, names, paths, texts, nodes, true)
+        match self.file_test_of(lookups, tests, names, paths, texts, nodes, false) {
+            FileTest::Unchanged => FileTest::Unchanged,
+            FileTest::MayChange => {
+                self.file_test_of(lookups, tests, names, paths, texts, nodes, true)
+            }
+            // No reference of the file's may change by the text, so none by
+            // its code: only whether its own code writes a seed through
+            // another name is told again.
+            FileTest::ReadRefs => {
+                let Some(own) = texts.first() else {
+                    return FileTest::Unchanged;
+                };
+                let code = own.code(names, &self.open);
+                let through = names.iter().enumerate().any(|(index, name)| {
+                    tests.get(name).is_some_and(|test| {
+                        writes_seed_through(&code.text, name, &test.members, &code.offsets[index])
+                    })
+                });
+                if through {
+                    FileTest::ReadRefs
+                } else {
+                    FileTest::Unchanged
+                }
+            }
+        }
     }
 
     /// [`Self::file_test`] over the texts as they are, or (`code`) over
