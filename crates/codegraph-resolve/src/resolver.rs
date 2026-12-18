@@ -2683,16 +2683,18 @@ impl ReferenceResolver {
             return None;
         }
         // A Go type embedded through a package (`yaml.Node`) is that
-        // package's, and so is the type a Go alias names: when the package is
-        // none of the file's imports as indexed, the type found by its bare
-        // name is another package's namesake, or the alias itself (upstream
-        // #2397, #2417).
+        // package's, and so is the type a Go type declaration names — an
+        // alias, a defined type, a struct's fields: when the package is none
+        // of the file's imports as indexed, the type found by its bare name
+        // is another package's namesake, or the declaration itself (`op
+        // clientv3.Op` beside the file's own `Op`; upstream #2397, #2417,
+        // #2655).
         if reference.language == Language::Go
             && (crate::types::is_inheritance_ref(reference.reference_kind)
                 || (reference.reference_kind == EdgeKind::References
                     && context
                         .get_node_by_id_shared(&reference.from_node_id)
-                        .is_some_and(|from| from.kind == NodeKind::TypeAlias)))
+                        .is_some_and(|from| crate::go_packages::is_go_type_kind(from.kind))))
             && crate::go_packages::is_go_unknown_qualified(reference, context)
         {
             return None;

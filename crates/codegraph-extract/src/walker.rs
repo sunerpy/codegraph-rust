@@ -4973,6 +4973,16 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                 if let Some(type_child) = child_by_field(node, "type") {
                     self.extract_inheritance(type_child, &type_alias_node.id);
                 }
+                // #2655 — a Go struct references the types its fields are
+                // declared with, as the struct: Go fields mint no nodes, and
+                // impact never climbs from a member to its container (Dart's
+                // fields are the same, #2327).
+                if self.spec.language() == Language::Go && alias_kind == NodeKind::Struct {
+                    for name_node in go_struct_field_type_names(node, self.source) {
+                        let name = node_text(name_node, self.source);
+                        self.push_ref(&type_alias_node.id, &name, EdgeKind::References, name_node);
+                    }
+                }
                 self.node_stack.push(type_alias_node.id.clone());
                 if self.spec.language() == Language::Go && alias_kind == NodeKind::Interface {
                     if let Some(type_child) = child_by_field(node, "type") {
@@ -10935,6 +10945,61 @@ fn follows_code_on_its_line(node: SyntaxNode<'_>, source: &str) -> bool {
     at > 0 && !matches!(bytes[at - 1], b'\n' | b'\r')
 }
 
+/// The names a type name written bare inside a Go type declaration can mean
+/// without naming another type (upstream `goDeclaredNames`): the
+/// declaration's own type parameters, and its own name, which in a recursive
+/// type is the declaration itself.
+fn go_declared_names(decl: SyntaxNode<'_>, source: &str) -> HashSet<String> {
+    let mut names = go_type_parameter_names(decl, source);
+    if let Some(name) = child_by_field(decl, "name") {
+        names.insert(node_text(name, source));
+    }
+    names
+}
+
+/// The type parameters a Go type declaration declares: `T` and `K` in `type
+/// Store[T any, K comparable] …` (upstream `goTypeParameterNames`).
+fn go_type_parameter_names(decl: SyntaxNode<'_>, source: &str) -> HashSet<String> {
+    let mut names = HashSet::new();
+    if let Some(list) = child_by_field(decl, "type_parameters") {
+        for declaration in list.named_children(&mut list.walk()) {
+            for child in declaration.named_children(&mut declaration.walk()) {
+                if child.kind() == "identifier" {
+                    names.insert(node_text(child, source));
+                }
+            }
+        }
+    }
+    names
+}
+
+/// Push onto `out`, in source order, the name nodes of the types `ty` names
+/// (upstream `collectGoTypeNames`): every `type_identifier` in it but Go's
+/// predeclared types and, written bare, the `declared` names of the
+/// declaration it is written in. The name of a `pkg.Name` is that package's,
+/// whatever this one declares. One visit per node of `ty`, on an explicit
+/// stack: a type nested however deep costs its size and no call depth.
+fn collect_go_type_names<'tree>(
+    ty: SyntaxNode<'tree>,
+    declared: &HashSet<String>,
+    source: &str,
+    out: &mut Vec<SyntaxNode<'tree>>,
+) {
+    let mut stack = vec![(ty, false)];
+    while let Some((node, qualified)) = stack.pop() {
+        if node.kind() == "type_identifier" {
+            let text = node_text(node, source);
+            if !is_go_predeclared_type(&text) && (qualified || !declared.contains(&text)) {
+                out.push(node);
+            }
+            continue;
+        }
+        let qualified = node.kind() == "qualified_type";
+        let children: Vec<_> = node.named_children(&mut node.walk()).collect();
+        stack.extend(children.into_iter().rev().map(|child| (child, qualified)));
+    }
+}
+
 /// The name nodes of the types a Go `type_spec` or `type_alias` names on its
 /// right-hand side, in source order (upstream `goAliasTypeNames`, #2417 and
 /// #2441): an alias's (`Event` in `type Event = mvccpb.Event`) and a defined
@@ -10948,41 +11013,52 @@ fn go_alias_type_names<'tree>(node: SyntaxNode<'tree>, source: &str) -> Vec<Synt
     let Some(ty) = child_by_field(node, "type") else {
         return Vec::new();
     };
-    let own = child_by_field(node, "name").map(|name| node_text(name, source));
-    let mut params: HashSet<String> = HashSet::new();
-    if let Some(list) = child_by_field(node, "type_parameters") {
-        for declaration in list.named_children(&mut list.walk()) {
-            for child in declaration.named_children(&mut declaration.walk()) {
-                if child.kind() == "identifier" {
-                    params.insert(node_text(child, source));
-                }
-            }
-        }
-    }
-    fn walk<'tree>(
-        node: SyntaxNode<'tree>,
-        qualified: bool,
-        source: &str,
-        own: Option<&str>,
-        params: &HashSet<String>,
-        out: &mut Vec<SyntaxNode<'tree>>,
-    ) {
-        if node.kind() == "type_identifier" {
-            let text = node_text(node, source);
-            if !is_go_predeclared_type(&text)
-                && (qualified || (!params.contains(&text) && own != Some(text.as_str())))
-            {
-                out.push(node);
-            }
-            return;
-        }
-        let qualified = node.kind() == "qualified_type";
-        for child in node.named_children(&mut node.walk()) {
-            walk(child, qualified, source, own, params, out);
-        }
-    }
     let mut names = Vec::new();
-    walk(ty, false, source, own.as_deref(), &params, &mut names);
+    collect_go_type_names(ty, &go_declared_names(node, source), source, &mut names);
+    names
+}
+
+/// The name nodes of the types a Go struct's fields are declared with, in
+/// source order (upstream `goStructFieldTypeNames`, #2655): `ResponseHeader`
+/// in etcd's `Header *ResponseHeader`, `HandlersChain` in gin's `handlers
+/// HandlersChain`, and every type a field's function, map, channel or
+/// anonymous struct type names. `node` declares the struct (a `type_spec`,
+/// or a `type_alias` of a struct literal). An embedded field's type is a
+/// supertype ([`go_embedded_type_name`]), but the types it is instantiated
+/// with are not: `Pod` in client-go's `listers.ResourceIndexer[*v1.Pod]`.
+/// Skipped as in [`go_alias_type_names`]: the struct's own type parameters,
+/// the predeclared types, and its own name written bare, which a linked
+/// list's `next *node` names.
+fn go_struct_field_type_names<'tree>(
+    node: SyntaxNode<'tree>,
+    source: &str,
+) -> Vec<SyntaxNode<'tree>> {
+    let mut names = Vec::new();
+    let Some(fields) = child_by_field(node, "type").and_then(|ty| {
+        ty.named_children(&mut ty.walk())
+            .find(|child| child.kind() == "field_declaration_list")
+    }) else {
+        return names;
+    };
+    let declared = go_declared_names(node, source);
+    for field in fields.named_children(&mut fields.walk()) {
+        if field.kind() != "field_declaration" {
+            continue;
+        }
+        let mut ty = child_by_field(field, "type");
+        // Embedded: no field name (extract_inheritance's test).
+        if !field
+            .named_children(&mut field.walk())
+            .any(|child| child.kind() == "field_identifier")
+        {
+            ty = ty
+                .filter(|ty| ty.kind() == "generic_type")
+                .and_then(|ty| child_by_field(ty, "type_arguments"));
+        }
+        if let Some(ty) = ty {
+            collect_go_type_names(ty, &declared, source, &mut names);
+        }
+    }
     names
 }
 

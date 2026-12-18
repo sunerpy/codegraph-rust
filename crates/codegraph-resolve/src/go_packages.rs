@@ -743,7 +743,7 @@ pub(crate) fn is_in_go_qualifier_package(
 }
 
 /// The node kinds a Go `type` declaration produces (upstream `GO_TYPE_KINDS`).
-fn is_go_type_kind(kind: NodeKind) -> bool {
+pub(crate) fn is_go_type_kind(kind: NodeKind) -> bool {
     matches!(
         kind,
         NodeKind::Struct | NodeKind::Interface | NodeKind::TypeAlias
