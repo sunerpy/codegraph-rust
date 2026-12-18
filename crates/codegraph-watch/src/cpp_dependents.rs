@@ -2841,7 +2841,10 @@ impl Lookups {
         }
         // In a scope around the site.
         if !enclosing.is_empty()
-            && (scope == enclosing || scope.starts_with(&format!("{enclosing}::")))
+            && (scope == enclosing
+                || scope
+                    .strip_prefix(enclosing)
+                    .is_some_and(|rest| rest.starts_with("::")))
         {
             return true;
         }
@@ -2855,22 +2858,31 @@ impl Lookups {
             return true;
         }
         // Another declaration of the name a scope around the site holds (or
-        // of `spelled` there), which the lookup finds first.
-        let held_spelled = |at: &str, spelled: &str| {
-            let candidate = if at.is_empty() {
-                spelled.to_string()
-            } else {
-                format!("{at}::{spelled}")
-            };
-            candidate != qualified
+        // of `spelled` there), which the lookup finds first. The candidate's
+        // name is spelled into one buffer for every lookup.
+        let candidate = std::cell::RefCell::new(String::new());
+        let held_spelled = |at: &str, spelled: &[&str]| {
+            let mut candidate = candidate.borrow_mut();
+            candidate.clear();
+            for part in std::iter::once(at).chain(spelled.iter().copied()) {
+                if part.is_empty() {
+                    continue;
+                }
+                if !candidate.is_empty() {
+                    candidate.push_str("::");
+                }
+                candidate.push_str(part);
+            }
+            candidate.as_str() != qualified
                 && exclude != Some(candidate.as_str())
                 && self
                     .unchanged
-                    .get(&candidate)
+                    .get(candidate.as_str())
                     .is_some_and(|declarations| declarations.iter().any(|d| visible(&d.file)))
         };
-        let held_at = |at: &str| held_spelled(at, name);
-        let scopes = scopes_within(scope);
+        let held_at = |at: &str| held_spelled(at, &[name]);
+        // Innermost first, the global scope last (`scopes_within`).
+        let scopes: Vec<&str> = scopes_around(scope).collect();
         // Or one a using the file surely writes before the site spells.
         let held_through_usings = || {
             usings
@@ -2880,18 +2892,18 @@ impl Lookups {
                 .any(|(_, directive, path)| {
                     let global = path.starts_with("::");
                     let path = path.trim_start_matches("::");
-                    let spelled = if *directive {
-                        format!("{path}::{name}")
+                    let spelled: &[&str] = if *directive {
+                        &[path, name]
                     } else if path.rsplit("::").next() == Some(name) {
-                        path.to_string()
+                        &[path]
                     } else {
                         return false;
                     };
-                    let from: &[String] = if global { &[] } else { &scopes };
-                    held_spelled("", &spelled)
+                    let from: &[&str] = if global { &[] } else { &scopes };
+                    held_spelled("", spelled)
                         || from
                             .iter()
-                            .any(|at| !at.is_empty() && held_spelled(at, &spelled))
+                            .any(|at| !at.is_empty() && held_spelled(at, spelled))
                 })
         };
         if enclosing.is_empty() {
