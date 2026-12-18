@@ -53,8 +53,8 @@
 //!   method waits unresolved (#2530), and the sync's retry by a name's tail
 //!   takes at most a ceiling of such calls. A method a class (or a base of
 //!   it) gains re-resolves every parked C/C++ call of its name whose
-//!   receiver the same reading may type with the class, at its site
-//!   ([`gained_method_sites`]).
+//!   receiver the same reading may type with the class, or whose name is
+//!   qualified past the class, at its site ([`gained_method_sites`]).
 //!
 //! The surfaces before the change come from one snapshot of the store taken
 //! before the sync first changes a C/C++ file, so a file changed earlier in
