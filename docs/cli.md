@@ -2534,11 +2534,18 @@ has started. A directory that arrives holding a link still schedules a full
 reconcile, which finds the files in it. An edit to a file that a file symlink
 points at also re-indexes the symlink. One exception is not watched: a file
 symlink whose target lies outside every indexed directory. Edits to that target
-are picked up by the next full `sync`. A change to the permissions or the name
-of a directory above a linked directory outside the project, which no watch
-covers, also waits for the next full `sync`: until then, the index keeps the
-files behind a link that the change leaves unfollowable, as when the directory
-above the link's target loses its search bit or is renamed.
+are picked up by the next full `sync`. No watch covers a directory above the
+target of a link that leads outside the project either, so a change to its
+permissions or its name sends no event, though it can make the link stop or
+start resolving: the directory above the link's target loses its search bit or
+is renamed, or gets the bit or the name back. On Linux and macOS an idle
+watcher therefore reads every link it knows again once a minute, judging each
+as indexing does, and finds such a change within one of those rechecks. When
+the links the index follows, or the directories they lead to, then differ, it
+watches the links again and runs one full reconcile; a link that reads as
+before costs a few system calls and schedules nothing, and a project without a
+symlink is not rechecked. On Windows, which runs no link recheck, such a change
+waits for the drift sentinel's next check or the next full `sync`.
 
 On macOS a followed directory link that leads out of the project needs an
 FSEvents stream root of its own, as the project root does, and the FSEvents
