@@ -1257,7 +1257,7 @@ impl Seeds {
     /// ([`Lookups::may_construct`]); a target's own namespace holds none for
     /// it, the target being no unchanged class. Linear in the targets and
     /// the unchanged classes.
-    fn name_tests(&self, lookups: &Lookups) -> HashMap<&str, NameTest<'_>> {
+    fn name_tests<'s>(&'s self, lookups: &'s Lookups) -> HashMap<&'s str, NameTest<'s>> {
         let mut out: HashMap<&str, NameTest<'_>> = HashMap::new();
         for (name, targets) in &self.targets {
             let test = out.entry(name.as_str()).or_default();
@@ -1282,7 +1282,7 @@ impl Seeds {
                     .iter()
                     .any(|d| d.cpp && d.class_like && !is_source_file(&d.file))
             {
-                test.held.insert(parent_scope(qualified).to_string());
+                test.held.insert(parent_scope(qualified));
             }
         }
         out
@@ -1587,6 +1587,41 @@ fn file_narrowable(target: &Target) -> bool {
     target.narrowable && !target.macro_prefixed && !parent_scope(&target.qualified).is_empty()
 }
 
+/// The most scopes of a set [`holders`] compares a scope with one by one,
+/// rather than looking each scope around it up.
+const SCOPES_COMPARED: usize = 8;
+
+/// How many of `set`'s scopes `scope` is inside of (itself among them, the
+/// global scope around every one), with one of them: a few compared one by
+/// one, more looked up for each scope around it (O(its depth)).
+fn holders<'s>(scope: &str, set: &HashSet<&'s str>) -> (usize, Option<&'s str>) {
+    let mut count = 0usize;
+    let mut found = None;
+    if set.len() <= SCOPES_COMPARED {
+        for &outer in set {
+            step!(1);
+            if outer.is_empty()
+                || scope == outer
+                || scope
+                    .strip_prefix(outer)
+                    .is_some_and(|rest| rest.starts_with("::"))
+            {
+                count += 1;
+                found = Some(outer);
+            }
+        }
+    } else {
+        for around in scopes_around(scope) {
+            step!(1);
+            if let Some(&outer) = set.get(around) {
+                count += 1;
+                found = Some(outer);
+            }
+        }
+    }
+    (count, found)
+}
+
 /// What the file-level test reads of the targets of one name
 /// ([`Seeds::name_tests`]).
 #[derive(Debug, Default)]
@@ -1600,7 +1635,7 @@ struct NameTest<'s> {
     lasts: BTreeSet<&'s str>,
     /// The scopes of the unchanged C++ classes of the name a header
     /// declares.
-    held: HashSet<String>,
+    held: HashSet<&'s str>,
     /// The names inside the targets ([`Target::members`]).
     members: BTreeSet<String>,
 }
@@ -1648,12 +1683,7 @@ fn name_may_change_file(
     }
     for node in nodes.iter().flat_map(|nodes| nodes.iter()) {
         step!(1);
-        if node.kind != NodeKind::File
-            && scopes_around(&node.qualified_name).any(|scope| {
-                step!(1);
-                test.enclosings.contains(scope)
-            })
-        {
+        if node.kind != NodeKind::File && holders(&node.qualified_name, &test.enclosings).0 > 0 {
             return true;
         }
     }
@@ -1730,15 +1760,10 @@ fn name_may_change_file(
             let reaches = if node.name == name {
                 None
             } else {
-                let mut holding =
-                    scopes_around(parent_scope(&node.qualified_name)).filter(|scope| {
-                        step!(1);
-                        test.held.contains(*scope)
-                    });
-                match (holding.next(), holding.next()) {
-                    (None, _) => None,
-                    (Some(scope), None) => Some(scope),
-                    (Some(_), Some(_)) => continue,
+                match holders(parent_scope(&node.qualified_name), &test.held) {
+                    (0, _) => None,
+                    (1, scope) => scope,
+                    _ => continue,
                 }
             };
             if reaches.is_some_and(|scope| !test.enclosings.contains(scope)) {
