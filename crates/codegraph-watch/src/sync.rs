@@ -13430,6 +13430,35 @@ pub(crate) mod tests {
         "package h\n\ntype spare struct {\n\tcount int\n}\n",
     );
 
+    /// The Go lane reads its marker before a sync's first change withdraws
+    /// it: an ordinary edit with the marker current re-reads only the
+    /// changed file's head row and leaves every other file's as stored,
+    /// where a bootstrap would rebuild them all (memory: a marker read after
+    /// the withdrawal bootstraps every sync, and the convergence matrix stays
+    /// green).
+    #[test]
+    fn an_ordinary_go_sync_rebuilds_no_other_files_head_row() {
+        let dir = TestDir::new("go-heads-no-bootstrap");
+        let db = default_db_path(dir.path()).unwrap();
+        let files = [GO_MOD, GO_BASE, GO_SERVER_BASE, GO_RUN, GO_SPARE];
+        write_files(dir.path(), &files);
+        sync_changed_paths(dir.path(), &db, files.iter().map(|(path, _)| *path)).unwrap();
+        assert_eq!(go_marker(&db), Some(crate::go_heads::VERSION.to_string()));
+        let planted = codegraph_resolve::go_packages::head_row_key(GO_BASE.0);
+        Store::open(&db)
+            .unwrap()
+            .set_project_metadata(&planted, "{\"entries\":[]}")
+            .unwrap();
+        write_files(dir.path(), &[GO_SPARE_EDITED]);
+        sync_changed_paths(dir.path(), &db, [GO_SPARE_EDITED.0]).unwrap();
+        let rows = go_rows(&db);
+        assert!(
+            rows.iter()
+                .any(|(key, value)| key == &planted && value == "{\"entries\":[]}"),
+            "{rows:#?}"
+        );
+    }
+
     /// W4-GO-01: a sync failing after its mutations leaves the Go marker
     /// away, so the next sync, with nothing changed or with an unrelated
     /// change, re-resolves every Go file and rebuilds the rows: the call a
