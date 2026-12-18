@@ -1220,17 +1220,31 @@ through a receiver that a line mentioning it declares (the line read as code,
 with the line after it and the lines a template argument list left open since
 the last statement end runs on to, through a typedef or using alias the file
 writes of it, and on through the range-`for` loops over `auto` elements of
-such a receiver), on a line receiver inference may read for the call (the
+such a receiver, a loop over a name taking the readings of that name's own
+declaration as the first template argument of a container, looked up from
+the calling function and from its class, and a loop over anything else any
+class), on a line receiver inference may read for the call (the
 calling function's own lines up to the call, a class body of the caller's
 class, a line in no function, or a function's own declaration line),
 when the lookup from the calling function may reach it as the resolver's C++
 name lookup does: from a scope around the call, through a using of the file,
 from the global scope, or by the only-namesake fallback when no scope around
-the call holds another declaration of the name. A type nested in a class,
-oddly named, declared under its qualified name in another unchanged file, or
-in a file that uses a namespace macro counts at every mention, since a
-receiver's declared or held type and a base are looked up by name and a
-class's bases decide whether it surely lacks a method. A method a C or C++
+the call holds another declaration of the name. Before any of that, each such
+file is told as a whole, from its text and the nodes the store holds for all
+of them at once: a file is left alone when none of its or its same-stem
+headers' nodes is in the type's namespace, no text writes a path through the
+namespace to the type or ends a using or a namespace alias with the
+namespace, no text writes the type `::`-qualified alone, as a template's
+member or after a first segment an alias or a using may bring in, and no
+function, class or alias outside every scope that holds an unchanged C++
+class of the name in a header writes the name alone on its lines; when its
+own text writes the name next to a member access or as a qualifier, its
+stored references doing so decide by their own site test. A type nested in a
+class, oddly named, declared under its qualified name in another unchanged
+file, global, or in a file that uses a namespace macro counts at every
+mention, since a receiver's declared or held type and a base are looked up
+by name and a class's bases decide whether it surely lacks a method. A
+method a C or C++
 class gains re-resolves, at their sites and however many references share
 its name's tail, the parked calls of its name through receivers the same
 reading types with the class, a class deriving from it or an alias naming
