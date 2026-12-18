@@ -2183,8 +2183,9 @@ fn alias_may_name(target: &str, alias: &str, declaration: &str) -> bool {
 /// the alias. The target matters when it has the spelling and no scope
 /// around the alias holds an unchanged C++ class of it, which the choice
 /// takes whether the target is there or not. A declaration whose type is no
-/// plain path may; a typedef the resolver reads no type of (its declarator
-/// ends in no name) can't.
+/// plain path may, as may a typedef whose type can't be told
+/// ([`typedef_written`]); a typedef the resolver reads no type of for the
+/// alias (its first declarator is no name ending in the alias's) can't.
 fn alias_may_own(
     lookups: &Lookups,
     target: &str,
@@ -2196,11 +2197,14 @@ fn alias_may_own(
     let written = if let Some(rest) = text.strip_prefix("using") {
         rest.split_once('=').map(|(_, written)| written)
     } else {
-        text.strip_prefix("typedef")
-            .and_then(|rest| rest.trim_end().strip_suffix(name))
+        let Some(written) = typedef_written(text, name) else {
+            return true;
+        };
+        written
     };
-    // A typedef whose declarator is no name at its end (`typedef R (*F)(…)`,
-    // an array's) is none the resolver follows (`aliased_type_in`).
+    // A typedef whose first declarator is no name ending in the alias's
+    // (`typedef R (*F)(…)`, an array's, `typedef T* P, A;` for `A`) is none
+    // the resolver follows (`aliased_type_in`).
     let Some(written) = written else {
         return false;
     };
@@ -2271,6 +2275,57 @@ fn alias_may_own(
                         .any(|declaration| declaration.cpp && declaration.class_like)
                 })
     })
+}
+
+/// The type a typedef `declaration` gives the alias `name`, as
+/// `cpp_type_aliases::aliased_type_in` reads it: past the first `typedef`
+/// word to the first `;`, the first declarator (commas outside `<>`, `()`,
+/// `[]` and `{}` part them) when it ends in `name` as a word, what comes
+/// before it. `Some(None)` when the resolver reads none, `None` when a
+/// non-ASCII character next to a word leaves its boundary (`\b`) untold.
+fn typedef_written<'t>(declaration: &'t str, name: &str) -> Option<Option<&'t str>> {
+    let bytes = declaration.as_bytes();
+    let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
+    // Whether a word may begin or end next to the byte, `None` when it is
+    // no ASCII one.
+    let apart = |at: Option<&u8>| match at {
+        None => Some(true),
+        Some(&byte) if byte.is_ascii() => Some(!is_name(byte)),
+        Some(_) => None,
+    };
+    for (at, _) in declaration.match_indices("typedef") {
+        let before = if at == 0 { None } else { bytes.get(at - 1) };
+        if !(apart(before)? && apart(bytes.get(at + 7))?) {
+            continue;
+        }
+        let body = declaration[at + 7..].split(';').next().unwrap_or_default();
+        if body.is_empty() {
+            continue;
+        }
+        // `split_top_level`'s first part.
+        let mut depth = 0usize;
+        let mut first = body;
+        for (offset, c) in body.char_indices() {
+            match c {
+                '<' | '(' | '[' | '{' => depth += 1,
+                '>' | ')' | ']' | '}' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => {
+                    first = &body[..offset];
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let Some(written) = first.trim_end().strip_suffix(name) else {
+            return Some(None);
+        };
+        if !apart(written.as_bytes().last())? {
+            return Some(None);
+        }
+        let written = written.trim();
+        return Some((!written.is_empty()).then_some(written));
+    }
+    Some(None)
 }
 
 /// Whether `text` writes `path` (`a::b`) with no name character on either
@@ -5117,6 +5172,27 @@ pub(crate) mod tests {
         assert!(!owns(&none, "typedef void (*It)(Iterator*)", "It"));
         // A type that is no plain path may.
         assert!(owns(&none, "using It = Iterator (*)[2]", "It"));
+        // A typedef's first declarator gives the type, as the resolver reads
+        // one; a later declarator's name gets none.
+        assert!(owns(&none, "typedef Iterator It, *ItPtr", "It"));
+        assert!(owns(&none, "typedef Iterator It , Other", "It"));
+        assert!(owns(&none, "__extension__ typedef Iterator It", "It"));
+        assert!(!owns(&none, "typedef Iterator *ItPtr, It", "It"));
+        assert!(!owns(&none, "typedef Iterator MyIt", "It"));
+        assert!(!owns(&none, "typedef It", "It"));
+        assert!(!owns(&around, "typedef Iterator It, *ItPtr", "It"));
+        assert_eq!(
+            typedef_written("typedef std::map<int, Iterator> It, *P", "It"),
+            Some(Some("std::map<int, Iterator>"))
+        );
+        assert_eq!(typedef_written("mytypedef Iterator It", "It"), Some(None));
+        // A word boundary a non-ASCII character leaves untold may.
+        assert_eq!(
+            typedef_written("typedef Iteratoré It", "It"),
+            Some(Some("Iteratoré"))
+        );
+        assert_eq!(typedef_written("typedef Iterator éIt", "It"), None);
+        assert!(owns(&none, "étypedef Iterator It", "It"));
     }
 
     #[test]
