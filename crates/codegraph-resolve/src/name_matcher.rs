@@ -7454,6 +7454,22 @@ pub fn match_method_call(
             });
     }
 
+    // A Go call through a variable or constant its package declares at the
+    // top level, in this file or another, is read by that declaration
+    // (upstream #2667).
+    if reference.language == Language::Go
+        && is_dot_call(&reference.reference_name)
+        && !object_or_class.contains('.')
+        && let Some(package_value) = crate::go_packages::match_go_package_value_call(
+            &object_or_class,
+            &method_name,
+            reference,
+            context,
+        )
+    {
+        return package_value;
+    }
+
     // Rust call through one field of the enclosing type — emitted as
     // `self.<field>.<method>`. This branch is exclusive: a missing, external,
     // generic, container, or ambiguous field type must stay unresolved rather

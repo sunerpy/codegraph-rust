@@ -28,6 +28,10 @@ use crate::types::{GoModule, ImportMapping, RefView, ResolutionContext, Resolved
 pub struct GoTables {
     embeds: Mutex<HashMap<String, Arc<Vec<GoTypeRef>>>>,
     package_dirs: Mutex<HashMap<(String, String), Option<String>>>,
+    /// Each file's `package` clause.
+    package_clauses: Mutex<HashMap<String, Option<String>>>,
+    /// Each package-level value's type, by node id.
+    value_types: Mutex<HashMap<String, Option<PackageValueType>>>,
 }
 
 impl GoTables {
@@ -856,6 +860,413 @@ pub(crate) fn is_go_outside_type(
         .is_some_and(|qualifier| {
             is_identifier(qualifier) && is_go_outside_package(qualifier, file_path, context)
         })
+}
+
+/// A Go package-level value's type as its declaration writes it (upstream
+/// `GoPackageValueType`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PackageValueType {
+    /// The type as written, with the file whose imports read its qualifier.
+    Written { written: String, file: String },
+    /// A value with no project method: what a package from outside the
+    /// project hands out, or an anonymous struct.
+    NoProjectMethod,
+}
+
+/// The lines a package-level value's spec is read from, walking up from the
+/// line the node starts on, and what that spec says past its names
+/// (upstream `goPackageValueType`'s walk): `*zap.Logger` in `var lg
+/// *zap.Logger`, `Role = "endpoints"` in `RoleEndpoint Role = "endpoints"`,
+/// and for a constant written alone in a `const ( … )` group the spec above
+/// it, which Go repeats. Returns the index of the line that decides and the
+/// text after the names there; `None` when the spec can't be read. At most
+/// 200 lines are read.
+pub(crate) fn package_value_spec(
+    line: impl Fn(usize) -> Option<String>,
+    start_line: i64,
+    name: &str,
+    constant: bool,
+) -> Option<(usize, String)> {
+    let own = usize::try_from(start_line.checked_sub(1)?).ok()?;
+    for index in (own.saturating_sub(199)..=own).rev() {
+        let raw = line(index)?;
+        // `//.*$` dropped, as upstream does.
+        let text = raw.find("//").map_or(raw.as_str(), |at| &raw[..at]);
+        let is_own = index == own;
+        let trimmed = text.trim_start();
+        if !is_own && (trimmed.is_empty() || trimmed.starts_with("/*") || trimmed.starts_with('*'))
+        {
+            continue;
+        }
+        // `^\s*(?:(?:var|const)\s*(?:\(\s*)?)?(name(?:\s*,\s*name)*)(.*)$`
+        let (names, rest) = spec_names(trimmed)?;
+        if is_own && !names.contains(&name) {
+            return None;
+        }
+        let rest = rest.trim();
+        if rest.is_empty() {
+            // A constant written alone in its group repeats the spec above
+            // it.
+            if !constant
+                || starts_with_keyword(trimmed, "var")
+                || starts_with_keyword(trimmed, "const")
+            {
+                return None;
+            }
+            continue;
+        }
+        return Some((index, rest.to_string()));
+    }
+    None
+}
+
+/// Whether `text` opens with the word `keyword`.
+fn starts_with_keyword(text: &str, keyword: &str) -> bool {
+    text.strip_prefix(keyword)
+        .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
+}
+
+/// The names a spec line declares and the text after them, upstream's
+/// `(?:(?:var|const)\s*(?:\(\s*)?)?` prefix first and then, when what
+/// follows the prefix names nothing, the line read from its start.
+fn spec_names(text: &str) -> Option<(Vec<&str>, &str)> {
+    fn names_at(text: &str) -> Option<(Vec<&str>, &str)> {
+        let bytes = text.as_bytes();
+        let mut names = Vec::new();
+        let mut i = 0;
+        loop {
+            let start = i;
+            if !bytes
+                .get(i)
+                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+            {
+                return (!names.is_empty()).then_some((names, &text[start..]));
+            }
+            while i < bytes.len() && is_word_byte(bytes[i]) {
+                i += 1;
+            }
+            names.push(&text[start..i]);
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if bytes.get(j) != Some(&b',') {
+                return Some((names, &text[i..]));
+            }
+            j += 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if !bytes
+                .get(j)
+                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+            {
+                return Some((names, &text[i..]));
+            }
+            i = j;
+        }
+    }
+    for keyword in ["var", "const"] {
+        if starts_with_keyword(text, keyword) {
+            let after = text[keyword.len()..].trim_start();
+            let after = after.strip_prefix('(').map_or(after, str::trim_start);
+            if let Some(found) = names_at(after) {
+                return Some(found);
+            }
+        }
+    }
+    names_at(text)
+}
+
+/// The type a Go package-level variable or constant `node` is declared with
+/// (upstream `goPackageValueType`, #2667): what its spec writes, or the type
+/// of a composite literal (`var r = &Registry{}`) or a conversion (`var p =
+/// Role("pod")`) it is set to. `Some(NoProjectMethod)` for a value a package
+/// from outside the project hands out (`var errX = errors.New(…)`); `None`
+/// when the spec says no type — a value a project function returns, an
+/// untyped constant — or can't be read. Read once per node and pass.
+pub(crate) fn go_package_value_type(
+    node: &Node,
+    context: &dyn ResolutionContext,
+) -> Option<PackageValueType> {
+    let tables = context.go_tables();
+    if let Some(hit) = tables
+        .value_types
+        .lock()
+        .ok()
+        .and_then(|memo| memo.get(&node.id).cloned())
+    {
+        return hit;
+    }
+    let found = read_package_value_type(node, context);
+    if let Ok(mut memo) = tables.value_types.lock() {
+        memo.insert(node.id.clone(), found.clone());
+    }
+    found
+}
+
+fn read_package_value_type(
+    node: &Node,
+    context: &dyn ResolutionContext,
+) -> Option<PackageValueType> {
+    let facts = context.source_facts(&node.file_path)?;
+    let (_, rest) = package_value_spec(
+        |index| (index < facts.line_count()).then(|| facts.line(index).to_string()),
+        node.start_line,
+        &node.name,
+        node.kind == NodeKind::Constant,
+    )?;
+    // `=(?!=)`
+    let eq = rest
+        .match_indices('=')
+        .map(|(at, _)| at)
+        .find(|&at| rest.as_bytes().get(at + 1) != Some(&b'='));
+    let written = eq.map_or(rest.as_str(), |at| &rest[..at]).trim();
+    if written.contains([':', '"', '\'', '`']) {
+        return None;
+    }
+    if !written.is_empty() {
+        return Some(PackageValueType::Written {
+            written: written.to_string(),
+            file: node.file_path.clone(),
+        });
+    }
+    go_value_type(&rest[eq? + 1..], &node.file_path, context)
+}
+
+/// The type a Go value gives a declaration that writes none (upstream
+/// `goValueType`): a composite literal's (`&Registry{…}`, `pkg.T{…}`) or a
+/// conversion's (`Role("pod")`, `pkg.T(x)`). `Some(NoProjectMethod)` for
+/// what a package from outside the project hands out, and for an anonymous
+/// struct; `None` otherwise.
+fn go_value_type(
+    value: &str,
+    file_path: &str,
+    context: &dyn ResolutionContext,
+) -> Option<PackageValueType> {
+    // `^\s*&?\s*(?:(q)\s*\.\s*)?(name)\s*(?:\[[^\]\n]*\]\s*)?([({])`
+    let word = |text: &str| -> usize {
+        let bytes = text.as_bytes();
+        if !bytes
+            .first()
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        {
+            return 0;
+        }
+        bytes.iter().take_while(|b| is_word_byte(**b)).count()
+    };
+    let rest = value.trim_start();
+    let rest = rest.strip_prefix('&').map_or(rest, str::trim_start);
+    let first = word(rest);
+    if first == 0 {
+        return None;
+    }
+    let mut qualifier = None;
+    let mut name = &rest[..first];
+    let mut after = rest[first..].trim_start();
+    if let Some(dotted) = after.strip_prefix('.') {
+        let dotted = dotted.trim_start();
+        let second = word(dotted);
+        if second == 0 {
+            return None;
+        }
+        qualifier = Some(name);
+        name = &dotted[..second];
+        after = dotted[second..].trim_start();
+    }
+    if let Some(arguments) = after.strip_prefix('[') {
+        let close = arguments.find([']', '\n'])?;
+        if arguments.as_bytes()[close] != b']' {
+            return None;
+        }
+        after = arguments[close + 1..].trim_start();
+    }
+    let open = *after.as_bytes().first()?;
+    if !matches!(open, b'(' | b'{') {
+        return None;
+    }
+    if qualifier.is_some_and(|qualifier| is_go_outside_package(qualifier, file_path, context)) {
+        return Some(PackageValueType::NoProjectMethod);
+    }
+    let written = qualifier.map_or_else(
+        || name.to_string(),
+        |qualifier| format!("{qualifier}.{name}"),
+    );
+    if open == b'{' {
+        return Some(
+            if matches!(name, "chan" | "func" | "interface" | "map" | "struct") {
+                PackageValueType::NoProjectMethod
+            } else {
+                PackageValueType::Written {
+                    written,
+                    file: file_path.to_string(),
+                }
+            },
+        );
+    }
+    // A call is a conversion when it names a type of its package.
+    let dir = match qualifier {
+        Some(qualifier) => go_qualifier_package_dir(qualifier, file_path, context).flatten(),
+        None => Some(package_dir_of(file_path)),
+    }?;
+    (!package_types(name, &dir, context).is_empty()).then(|| PackageValueType::Written {
+        written,
+        file: file_path.to_string(),
+    })
+}
+
+/// The name a Go file's `package` clause gives its package (upstream
+/// `goPackageClause`), read from its first 500 lines past block comments,
+/// once per file and pass.
+pub(crate) fn go_package_clause(
+    file_path: &str,
+    context: &dyn ResolutionContext,
+) -> Option<String> {
+    let tables = context.go_tables();
+    if let Some(hit) = tables
+        .package_clauses
+        .lock()
+        .ok()
+        .and_then(|memo| memo.get(file_path).cloned())
+    {
+        return hit;
+    }
+    let found = context.source_facts(file_path).and_then(|facts| {
+        package_clause_in((0..facts.line_count().min(500)).map(|index| facts.line(index)))
+    });
+    if let Ok(mut memo) = tables.package_clauses.lock() {
+        memo.insert(file_path.to_string(), found.clone());
+    }
+    found
+}
+
+/// [`go_package_clause`] of a file's lines.
+pub(crate) fn package_clause_in<'l>(lines: impl Iterator<Item = &'l str>) -> Option<String> {
+    let mut comment = false;
+    for line in lines {
+        if comment {
+            if line.contains("*/") {
+                comment = false;
+            }
+            continue;
+        }
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("/*") && !line.contains("*/") {
+            comment = true;
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("package")
+            && rest.starts_with(char::is_whitespace)
+        {
+            let rest = rest.trim_start();
+            let len = rest.bytes().take_while(|b| is_word_byte(*b)).count();
+            if len > 0 && !rest.as_bytes()[0].is_ascii_digit() {
+                return Some(rest[..len].to_string());
+            }
+        }
+    }
+    None
+}
+
+/// A Go call through a variable or constant its package declares at the
+/// top level, in this file or another, read by that declaration (upstream
+/// `matchGoPackageValueCall`, #2667): the method of the project type it is
+/// declared as (0.9), or nothing for a type from outside the project, a
+/// predeclared type, a type literal or a value a package from outside the
+/// project hands out. `None`, for the strategies after it, when the name is
+/// no such declaration where the call is — a local or parameter binds it,
+/// the file imports a package by it — when the declarations say no type or
+/// disagree (files for other build targets), or when no method of the
+/// project type it names is found. A `package foo_test` file in the
+/// directory is another package. The declarations are read in path order.
+pub(crate) fn match_go_package_value_call(
+    receiver: &str,
+    method: &str,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Option<Option<ResolvedRef>> {
+    let dir = package_dir_of(&reference.file_path);
+    let mut decls: Vec<Arc<Node>> = context
+        .get_nodes_by_name_shared(receiver)
+        .into_iter()
+        .filter(|node| {
+            node.language == Language::Go
+                && matches!(node.kind, NodeKind::Variable | NodeKind::Constant)
+                && package_dir_of(&node.file_path) == dir
+        })
+        .collect();
+    if decls.is_empty()
+        || context
+            .get_import_mappings(&reference.file_path, Language::Go)
+            .iter()
+            .any(|import| import.local_name == receiver)
+        || go_local_decl(receiver, reference, context).is_some()
+    {
+        return None;
+    }
+    decls.sort_by(|a, b| (&a.file_path, a.start_line).cmp(&(&b.file_path, b.start_line)));
+    let package = go_package_clause(&reference.file_path, context);
+    let squeezed = |found: &PackageValueType| match found {
+        PackageValueType::Written { written, .. } => Some(
+            written
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>(),
+        ),
+        PackageValueType::NoProjectMethod => None,
+    };
+    let mut found: Option<PackageValueType> = None;
+    for decl in &decls {
+        if go_package_clause(&decl.file_path, context) != package {
+            continue;
+        }
+        let this = go_package_value_type(decl, context)?;
+        if found
+            .as_ref()
+            .is_some_and(|before| squeezed(before) != squeezed(&this))
+        {
+            return None;
+        }
+        found = Some(this);
+    }
+    let (written, file) = match found? {
+        PackageValueType::NoProjectMethod => return Some(None),
+        PackageValueType::Written { written, file } => (written, file),
+    };
+    let Some(named) = go_named_type(&written) else {
+        return Some(None);
+    };
+    if is_go_outside_type(&named, &file, context) {
+        return Some(None);
+    }
+    let (qualifier, name) = match named.split_once('.') {
+        Some((qualifier, name)) => (Some(qualifier), name),
+        None => (None, named.as_str()),
+    };
+    if qualifier.is_none() && GO_BUILTIN_FIELD_TYPES.contains(&name) {
+        return Some(None);
+    }
+    let pkg_dir = match qualifier {
+        Some(qualifier) => go_qualifier_package_dir(qualifier, &file, context).flatten()?,
+        None => package_dir_of(&file),
+    };
+    if package_types(name, &pkg_dir, context).is_empty() {
+        return None;
+    }
+    // A project type whose methods aren't found is left to the strategies
+    // after this: a type defined over an interface has methods its node
+    // doesn't carry.
+    crate::name_matcher::resolve_method_on_type(
+        name,
+        method,
+        reference,
+        context,
+        0.9,
+        ResolvedBy::InstanceMethod,
+        Some(&pkg_dir),
+        0,
+    )
+    .map(Some)
 }
 
 /// What a Go parameter or local holds where a call goes through it, by its
@@ -1736,7 +2147,9 @@ pub struct HeadEntry {
     pub imports: Vec<String>,
 }
 
-/// A Go file's head row: every struct, interface and type alias, sorted.
+/// A Go file's head row: every struct, interface and type alias, and every
+/// package-level variable and constant (upstream #2667: a call through one
+/// is read by its spec, which another file of the package may hold), sorted.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HeadRow {
     pub entries: Vec<HeadEntry>,
@@ -1788,6 +2201,50 @@ impl HeadRow {
                 }
             })
             .collect();
+        // A package-level value's entry is the text its type is read from
+        // ([`package_value_spec`]: its spec's line, or for a constant alone
+        // in its group the lines up to the spec it repeats), with the file's
+        // package clause, which says whose calls it types.
+        let clause = package_clause_in(lines.iter().take(500).copied()).unwrap_or_default();
+        for node in nodes.iter().filter(|node| {
+            node.language == Language::Go
+                && matches!(node.kind, NodeKind::Variable | NodeKind::Constant)
+        }) {
+            let read = package_value_spec(
+                |index| lines.get(index).map(|line| (*line).to_string()),
+                node.start_line,
+                &node.name,
+                node.kind == NodeKind::Constant,
+            );
+            let own = usize::try_from(node.start_line.saturating_sub(1)).unwrap_or(0);
+            let first = read.as_ref().map_or(own, |(index, _)| *index);
+            let spec = lines
+                .get(first..=own.min(lines.len().saturating_sub(1)).max(first))
+                .unwrap_or_default()
+                .iter()
+                .map(|line| strip_go_line_comments(line))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut imports: Vec<String> = written_qualifiers(&spec)
+                .into_iter()
+                .filter_map(|qualifier| {
+                    file_imports
+                        .iter()
+                        .find(|import| import.local_name == qualifier)
+                        .map(|import| format!("{qualifier}={}", import.source))
+                })
+                .collect();
+            imports.sort();
+            imports.dedup();
+            let digest_text = format!("package {clause}\n{spec}");
+            entries.push(HeadEntry {
+                name: node.name.clone(),
+                embeds: Vec::new(),
+                mentions: mentioned_names(&spec),
+                digest: format!("{:016x}", fnv1a(digest_text.as_bytes())),
+                imports,
+            });
+        }
         entries.sort();
         Self { entries }
     }
@@ -1865,6 +2322,54 @@ mod tests {
             module_path: path.to_string(),
             dir: dir.to_string(),
         }
+    }
+
+    /// Upstream #2667's spec reading: a spec's own line, a constant alone in
+    /// its group reading the spec above it past comments and blank lines, a
+    /// `var ( … )` member, and a line that names another value.
+    #[test]
+    fn a_package_values_spec_is_read_from_its_line_or_the_spec_it_repeats() {
+        let source = "package k\n\nvar lg *zap.Logger\n\nconst (\n\tKindA Kind = iota\n\t// KindB is documented.\n\n\tKindB\n)\n\nvar (\n\tdisplay printer = &simplePrinter{}\n\tfresh = newThing()\n)\n\nconst lone = 3\n";
+        let lines: Vec<&str> = source.lines().collect();
+        let read = |line: i64, name: &str, constant: bool| {
+            package_value_spec(
+                |index| lines.get(index).map(|line| (*line).to_string()),
+                line,
+                name,
+                constant,
+            )
+            .map(|(index, rest)| (index + 1, rest))
+        };
+        assert_eq!(read(3, "lg", false), Some((3, "*zap.Logger".to_string())));
+        assert_eq!(read(9, "KindB", true), Some((6, "Kind = iota".to_string())));
+        assert_eq!(read(9, "KindB", false), None);
+        assert_eq!(
+            read(13, "display", false),
+            Some((13, "printer = &simplePrinter{}".to_string()))
+        );
+        assert_eq!(
+            read(14, "fresh", false),
+            Some((14, "= newThing()".to_string()))
+        );
+        assert_eq!(read(17, "lone", true), Some((17, "= 3".to_string())));
+        assert_eq!(read(17, "other", true), None);
+        assert_eq!(
+            package_clause_in(lines.iter().copied()).as_deref(),
+            Some("k")
+        );
+        assert_eq!(
+            package_clause_in(["/* package fake", "*/", "package real_test"].into_iter())
+                .as_deref(),
+            Some("real_test")
+        );
+        assert_eq!(go_named_type("*types.ID").as_deref(), Some("types.ID"));
+        assert_eq!(
+            go_named_type("sets.Set[string]").as_deref(),
+            Some("sets.Set")
+        );
+        assert_eq!(go_named_type("[]byte"), None);
+        assert_eq!(go_named_type("map[string]int"), None);
+        assert_eq!(go_named_type("...T"), None);
     }
 
     #[test]

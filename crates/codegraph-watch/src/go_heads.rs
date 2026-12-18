@@ -6,10 +6,13 @@
 //! package has, then those of the types its declaration embeds or, for an
 //! alias, of the type it names (W4-GO-02), read from that declaration's text;
 //! a field chain `s.db.CreateItem()` reaches the method on the type the
-//! field's declaration names (upstream #2361, #1276). The text is gone once a
-//! file changes on disk, so every full index and migration writes a row per
-//! Go file with an entry per type declaration ([`HeadRow`]: what it embeds,
-//! every name it mentions, a digest of its text). A sync compares a changed
+//! field's declaration names (upstream #2361, #1276); a call through a
+//! package-level variable or constant reaches the method of the type its
+//! spec, in any file of the package, is declared with (upstream #2667). The
+//! text is gone once a file changes on disk, so every full index and
+//! migration writes a row per Go file with an entry per type declaration and
+//! per package-level value ([`HeadRow`]: what it embeds, every name it
+//! mentions, a digest of its text). A sync compares a changed
 //! file's row with its new text: a type whose entries changed, and every name
 //! its old or new declaration mentions, seed the embedding closures above
 //! them, before the change and after it. Every method of a type of those
@@ -33,7 +36,7 @@ use codegraph_store::Store;
 /// Metadata key present when no sync left a Go dependent unrefreshed.
 pub const VERSION_KEY: &str = "go_heads_version";
 /// Value of [`VERSION_KEY`].
-pub const VERSION: &str = "1";
+pub const VERSION: &str = "2";
 
 /// `source`'s head row, `None` when it records nothing: a file that is no Go
 /// file, declares no type, or is not text.

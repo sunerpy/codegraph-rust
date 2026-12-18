@@ -1979,6 +1979,10 @@ fn pr2667_go_calls_through_a_package_level_variable_or_constant() {
             .filter(|c| c.starts_with(prefix))
             .count()
     };
+    // `lg := logx.New()` shadows the package's `lg`; upstream's name
+    // matching then takes the one `Panic`, the port's receiver words none for
+    // `lg` (KEEP-RUST): `pr2667_a_go_local_named_like_a_package_value_is_the_local`
+    // names the local after its type.
     c.eq(
         "shadow",
         count(
@@ -1986,7 +1990,7 @@ fn pr2667_go_calls_through_a_package_level_variable_or_constant() {
             "shadow",
             "logx/logger.go::Logger::Panic ",
         ),
-        1,
+        0,
     );
     c.eq(
         "parse",
@@ -2029,6 +2033,39 @@ fn calls_of(graph: &Graph, name: &str) -> Vec<String> {
         .collect();
     out.sort();
     out
+}
+
+/// The port's half of upstream's "leaves a local of the name … as they
+/// were": a local named like a package-level variable of a type from outside
+/// the project is the local, which name matching then reads by its receiver
+/// words (KEEP-RUST), so the call keeps its link.
+#[test]
+fn pr2667_a_go_local_named_like_a_package_value_is_the_local() {
+    let project = Project::new()
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file(
+            "logx/logger.go",
+            "package logx\n\ntype Logger struct{}\n\nfunc New() *Logger { return &Logger{} }\n\nfunc (l *Logger) Panic(msg string) {}\n",
+        )
+        .file(
+            "tools/vars.go",
+            "package tools\n\nimport \"go.uber.org/zap\"\n\nvar logger *zap.Logger\n",
+        )
+        .file(
+            "tools/shadow.go",
+            "package tools\n\nimport \"example.com/app/logx\"\n\nfunc shadow() {\n\tlogger := logx.New()\n\tlogger.Panic(\"local\")\n}\n\nfunc global() {\n\tlogger.Panic(\"global\")\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    let targets = |name: &str| -> Vec<String> {
+        calls_of(graph, name)
+            .into_iter()
+            .map(|call| call.split(' ').nth(1).unwrap_or_default().to_string())
+            .filter(|target| target.ends_with("::Panic"))
+            .collect()
+    };
+    assert_eq!(targets("shadow"), ["Logger::Panic"], "{}", graph.report());
+    assert!(targets("global").is_empty(), "{}", graph.report());
 }
 
 /// A package's external tests (`package tools_test`) share its directory
