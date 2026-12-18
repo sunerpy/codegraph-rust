@@ -1212,15 +1212,18 @@ bases changed, since an alias lookup reads those declarations by name across
 the project; a class-like type or enum that came or went under any name, with
 the classes deriving from it and the aliases whose declarations may name it
 or whose constructions may pick it as the only class of the type they write
-(a typedef's type read from its first declarator, as the resolver reads it),
+(the alias's type read by the resolver's own alias reading),
 re-resolves, in each unchanged C or C++ file whose text or whose same-stem
 header's text mentions one, only the references whose lookup may now find it,
 or no longer find it, at their sites: a base naming it, looked up from the
 class's scope; a construction of it, by the constructor's owner choice; a
 qualified reference through it, by its qualified tail (one past it only when
 it has a member of the reference's last name); and a member call
-through a receiver that a line mentioning it declares (the line read as code,
-a variable right after `auto` taking its initializer's type rather than one,
+through a receiver that a line mentioning it declares (the line read as
+receiver inference reads it, by the resolver's own line reading, a type's
+qualifiers read both as written and as its declarator pattern reads them, with
+no white space around their `::`s, a variable right after `auto` taking its
+initializer's type rather than one,
 with the line after it and the lines a template argument list left open since
 the last statement end runs on to, through a typedef or using alias the file
 writes of it, and on through the range-`for` loops over `auto` elements of
@@ -1232,15 +1235,17 @@ calling function's own lines up to the call, a class body of the caller's
 class, a line in no function, or a function's own declaration line),
 when the lookup from the calling function may reach it as the resolver's C++
 name lookup does: from a scope around the call, through a using of the file
-(read with its comments as white space),
+(read by the resolver's own using reading),
 from the global scope, or by the only-namesake fallback when no scope around
 the call holds another declaration of the name. Before any of that, each such
 file is told as a whole, from its text and the nodes the store holds for all
-of them at once (and, when its text may change it, again from its code, a
-name or a mark in a comment being none; its usings are read from the text
-either way, as the resolver reads them, with comments as white space and a
-literal's text kept, so a using a string or a raw string holds, or one on the
-rest of a line past `'"'`, counts): a file is left alone when none of its or its same-stem
+of them at once (and, when its text may change it, again from its code as a
+C++ lexer reads it and from each line as receiver inference reads it, the file
+left alone only when both leave it, a name or a mark in a comment being none;
+its usings are read from the text either way, by the resolver's own using
+reading, so a using a string or a raw string holds, one on the rest of a line
+past `'"'`, one past a line comment whatever it ends in, and one spaced by
+Unicode white space count): a file is left alone when none of its or its same-stem
 headers' nodes is in the type's namespace, no text writes a path through the
 namespace to the type or ends a using or a namespace alias with the
 namespace, no text writes the type `::`-qualified alone, as a template's
