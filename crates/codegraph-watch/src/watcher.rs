@@ -11966,6 +11966,217 @@ mod tests {
         assert_eq!(*heard.lock().unwrap(), Vec::new(), "no relink");
     }
 
+    /// A tree holding a link for each rule the scan prunes by name past
+    /// `ignore_dirs` itself, with the links the scan follows beside them:
+    /// pruned are `bazel-out` and `src/pkg.egg-info` (directory links a
+    /// default glob names), `wtlink` (a link to a linked worktree), `wt/inner`
+    /// (a link in a nested linked worktree), `game/addons` (a Godot project's
+    /// `addons`) and `build`; followed are `ext`, `addons` (first-party: no
+    /// `project.godot` beside it), `src/build/gen` (in a `build` below `src/`)
+    /// and `lib/src/build` (a link named `build` below `src/`); `bazel-gone`,
+    /// dangling, is no directory, so the scan meets it and does not follow
+    /// it. Returns the outside directories the pruned links lead to, or
+    /// `None` when no symlink can be made.
+    #[cfg(unix)]
+    fn name_pruned_link_tree(root: &Path, outside: &Path) -> Option<Vec<PathBuf>> {
+        fs::write(root.join("a.ts"), "export const a = 1;\n").unwrap();
+        for dir in ["src/build", "lib/src", "game", "wt/src"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::write(root.join("game/project.godot"), "config_version=5\n").unwrap();
+        fs::write(
+            root.join("wt/.git"),
+            format!("gitdir: {}/.git/worktrees/wt\n", root.display()),
+        )
+        .unwrap();
+        fs::write(root.join("wt/src/w.ts"), "export const w = 1;\n").unwrap();
+        let followed = ["lib", "firstparty", "gen", "gen2"];
+        let pruned = ["bazel", "eggs", "wt2", "inner", "plugins", "out"];
+        for target in followed.iter().chain(&pruned) {
+            fs::create_dir_all(outside.join(target)).unwrap();
+            fs::write(
+                outside.join(target).join(format!("{target}.ts")),
+                "export {};\n",
+            )
+            .unwrap();
+        }
+        fs::write(
+            outside.join("wt2/.git"),
+            format!("gitdir: {}/main/.git/worktrees/wt2\n", outside.display()),
+        )
+        .unwrap();
+        let links = [
+            ("lib", "ext"),
+            ("firstparty", "addons"),
+            ("gen", "src/build/gen"),
+            ("gen2", "lib/src/build"),
+            ("none", "bazel-gone"),
+            ("bazel", "bazel-out"),
+            ("eggs", "src/pkg.egg-info"),
+            ("wt2", "wtlink"),
+            ("inner", "wt/inner"),
+            ("plugins", "game/addons"),
+            ("out", "build"),
+        ];
+        links
+            .iter()
+            .all(|(target, at)| symlink_at(&outside.join(target), &root.join(at), true))
+            .then(|| pruned.iter().map(|target| outside.join(target)).collect())
+    }
+
+    /// The links of [`name_pruned_link_tree`] the scan prunes by name, and
+    /// those it meets.
+    #[cfg(unix)]
+    const NAME_PRUNED_LINKS: [&str; 6] = [
+        "bazel-out",
+        "build",
+        "game/addons",
+        "src/pkg.egg-info",
+        "wt/inner",
+        "wtlink",
+    ];
+    #[cfg(unix)]
+    const MET_LINKS: [&str; 5] = [
+        "addons",
+        "bazel-gone",
+        "ext",
+        "lib/src/build",
+        "src/build/gen",
+    ];
+
+    /// The scan prunes by name more than `ignore_dirs` names: a directory a
+    /// default glob names, a linked worktree, a Godot project's `addons`; and
+    /// less: a `build` below `src/`, an `addons` with no `project.godot`
+    /// beside it. The recheck reads the links as the scan prunes them: never
+    /// one it prunes, also when its target is made again, and each it meets
+    /// each round.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_recheck_never_reads_a_link_a_glob_a_worktree_or_godot_prunes() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-recheck-pruned-rules");
+        let outside = LinkTarget::new("recheck-pruned-rules");
+        let Some(pruned_targets) = name_pruned_link_tree(dir.path(), &outside.0) else {
+            return;
+        };
+        let (watcher, synced, full, counts, heard) = rechecking_watcher(dir.path());
+        let rounds = || counts.rounds.load(AtomicOrdering::SeqCst);
+        // Each target made again is another directory: a read finds it.
+        for target in &pruned_targets {
+            fs::rename(target, target.with_extension("old")).unwrap();
+            fs::create_dir_all(target).unwrap();
+        }
+        fs::write(
+            outside.0.join("wt2/.git"),
+            format!("gitdir: {}/main/.git/worktrees/wt2\n", outside.0.display()),
+        )
+        .unwrap();
+        let from = rounds();
+        let ran = wait_until(|| rounds() >= from + 5);
+        watcher.stop();
+        let reads = counts.reads.lock().unwrap().clone();
+        assert!(ran, "five rounds ran");
+        for link in NAME_PRUNED_LINKS {
+            assert_eq!(reads.get(link), None, "{link} is never read: {reads:?}");
+        }
+        for link in MET_LINKS {
+            assert!(
+                reads.get(link).is_some_and(|&reads| reads >= 5),
+                "{link} is read each round: {reads:?}"
+            );
+        }
+        assert_eq!(
+            counts.changes.load(AtomicOrdering::SeqCst),
+            0,
+            "no link read differently, so the links were not read again"
+        );
+        assert_eq!(full.load(AtomicOrdering::SeqCst), 0, "no full sync");
+        assert_eq!(syncs_past_the_fence(&synced), Vec::<Vec<String>>::new());
+        assert_eq!(*heard.lock().unwrap(), Vec::new(), "no relink");
+    }
+
+    /// The recheck's prune by name ([`NamePrune`]) is the scan's: of the
+    /// links the watch walk meets, it keeps exactly those the scan meets,
+    /// whichever rule prunes the others, and reading the links again reads
+    /// each kept link once and no other.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_recheck_keeps_a_walked_link_iff_the_scan_meets_it() {
+        let dir = crate::sync::tests::TestDir::new("watch-recheck-prune-agrees");
+        let outside = LinkTarget::new("recheck-prune-agrees");
+        if name_pruned_link_tree(dir.path(), &outside.0).is_none() {
+            return;
+        }
+        let paths = crate::sync::index_paths(dir.path()).unwrap();
+        let root = paths.project();
+        let policy = WatchPolicy::new(root);
+        let scope = ProjectScope::load(root, &paths).unwrap();
+        let scan =
+            codegraph_extract::engine::scan_project_with_stats(root, &scope.options).unwrap();
+        let met = scan
+            .links
+            .iter()
+            .map(|link| link.relative.clone())
+            .chain(
+                scan.unfollowed_links
+                    .iter()
+                    .map(|link| link.relative.clone()),
+            )
+            .collect::<BTreeSet<_>>();
+        let followed = scan
+            .links
+            .iter()
+            .map(|link| link.relative.as_str())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(met, MET_LINKS.map(String::from).into_iter().collect());
+        assert_eq!(
+            followed,
+            BTreeSet::from(["addons", "ext", "lib/src/build", "src/build/gen"])
+        );
+        let walked = collect_watch_tree(root, &policy)
+            .1
+            .iter()
+            .filter_map(|link| policy.normalize_relative(link))
+            .collect::<Vec<_>>();
+        let mut expected_walked = MET_LINKS
+            .iter()
+            .chain(&NAME_PRUNED_LINKS)
+            .filter(|link| !link.starts_with("wt/"))
+            .map(|link| link.to_string())
+            .collect::<Vec<_>>();
+        expected_walked.sort();
+        assert_eq!(
+            walked, expected_walked,
+            "the walk stays out of the worktree"
+        );
+        let prune = NamePrune::new(root, &scope.options);
+        let kept = walked
+            .iter()
+            .filter(|link| !prune.prunes(link))
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        assert_eq!(kept, met, "kept by the recheck, met by the scan");
+        let counts = LinkRecheckCounts::default();
+        let reader = LinkReader {
+            project_root: root,
+            counts: Some(&counts),
+        };
+        let loaded = reload_links(&reader, &paths, &policy, Some(&LinkRecheck::default()));
+        let rechecked = loaded
+            .recheck
+            .reads
+            .iter()
+            .map(|(link, _)| link.clone())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(rechecked, met);
+        assert_eq!(
+            *counts.reads.lock().unwrap(),
+            met.iter()
+                .map(|link| (link.clone(), 1))
+                .collect::<BTreeMap<_, _>>()
+        );
+    }
+
     /// With the recheck off, as on Windows, a watcher reads no link and walks
     /// no tree for it, at its start or when a link is made: it reads the
     /// links from the scan alone, as before the recheck. With the recheck on
