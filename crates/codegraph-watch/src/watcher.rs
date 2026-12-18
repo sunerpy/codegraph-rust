@@ -1000,6 +1000,30 @@ fn settle_reads(
     (LinkRecheck { reads }, unsettled)
 }
 
+/// The followed links of `links` that lead to another file than when
+/// `previous` read them: those `next` reads as file links, each read
+/// otherwise than in `previous`. While the links the index follows are as
+/// they were, such a link was made to lead elsewhere beside the project (a
+/// link it leads through was made again), so the file the index holds at its
+/// path is another, though no event says so. Shared by the idle recheck and
+/// a reload of the links an event runs, which both then run one full
+/// reconcile; with the recheck off nothing is read, and none is found.
+fn retargeted_file_links(
+    previous: &LinkRecheck,
+    next: &LinkRecheck,
+    links: &LinkState,
+) -> Vec<String> {
+    links
+        .link_paths
+        .iter()
+        .filter(|relative| {
+            let read = next.get(relative);
+            matches!(read, Some(Some((LinkKind::File, ..)))) && read != previous.get(relative)
+        })
+        .cloned()
+        .collect()
+}
+
 /// When the next link recheck is due: never while the watcher knows no link
 /// or the recheck is off; otherwise at once when `at_once` (a link changed
 /// while the scan read the links), else kept as `due`, or a whole interval
@@ -3151,6 +3175,34 @@ fn event_loop(ctx: EventLoopCtx) {
                         && next_links == link_state
                         && next_targets.is_some()
                         && next_targets == link_targets;
+                    if unchanged {
+                        // The links read as they were, but a followed file
+                        // link may lead to another file since the recheck
+                        // last read it (`retargeted_file_links`): the reads
+                        // below become what the next recheck compares with,
+                        // so this reload runs the full reconcile the recheck
+                        // would have run for it.
+                        let queued = epoch_millis();
+                        for relative in retargeted_file_links(&recheck, &next_recheck, &link_state)
+                        {
+                            if hands_to_sync(
+                                &runtime_scope.policy,
+                                &control_paths,
+                                &relative,
+                                false,
+                            ) {
+                                full_sync_pending = true;
+                                queue_with_aliases(
+                                    &mut pending,
+                                    &link_state,
+                                    &runtime_scope.policy,
+                                    relative,
+                                    queued,
+                                    &mut scheduled,
+                                );
+                            }
+                        }
+                    }
                     // The recheck reads the links as they are now, followed
                     // or not, whatever the watches need.
                     recheck = next_recheck;
@@ -3279,31 +3331,23 @@ fn event_loop(ctx: EventLoopCtx) {
                                 && next_targets == link_targets;
                             if unchanged {
                                 // The links are as they were, but a followed
-                                // file link that reads differently leads to
-                                // another file now (a link beside the project
-                                // was made again): the file the index holds
-                                // at its path is another, though no event
-                                // says so. As for a link retargeted in a
-                                // watched directory, that runs one full
-                                // reconcile, the sync that also records the
-                                // file the link now leads to; no watch
-                                // changes.
+                                // file link may lead to another file now
+                                // (`retargeted_file_links`). As for a link
+                                // retargeted in a watched directory, that runs
+                                // one full reconcile, the sync that also
+                                // records the file the link now leads to; no
+                                // watch changes.
                                 let mut scheduled = false;
                                 let queued = epoch_millis();
-                                for relative in changed {
-                                    let retargeted = link_state.link_paths.contains(&relative)
-                                        && matches!(
-                                            next_recheck.get(&relative),
-                                            Some(Some((LinkKind::File, ..)))
-                                        );
-                                    if retargeted
-                                        && hands_to_sync(
-                                            &runtime_scope.policy,
-                                            &control_paths,
-                                            &relative,
-                                            false,
-                                        )
-                                    {
+                                for relative in
+                                    retargeted_file_links(&recheck, &next_recheck, &link_state)
+                                {
+                                    if hands_to_sync(
+                                        &runtime_scope.policy,
+                                        &control_paths,
+                                        &relative,
+                                        false,
+                                    ) {
                                         full_sync_pending = true;
                                         queue_with_aliases(
                                             &mut pending,
@@ -11942,6 +11986,67 @@ mod tests {
         assert_eq!(full.load(AtomicOrdering::SeqCst), 0, "no full sync");
         assert_eq!(syncs_past_the_fence(&synced), Vec::<Vec<String>>::new());
         assert_eq!(*heard.lock().unwrap(), Vec::new(), "no relink");
+    }
+
+    /// The same file link, `.cache/x.ts` through `cur.ts`, retargeted before
+    /// a link is made at the root (`notes.txt`, which the scan does not
+    /// follow): the reload that link's report runs finds `.cache/x.ts` leads
+    /// to another file, and hands its path on no more than the recheck does.
+    /// The recheck is on but not due.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_reload_hands_on_no_retargeted_file_link_the_watcher_leaves_alone() {
+        use notify::event::CreateKind;
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-reload-unwatched");
+        let outside = LinkTarget::new("reload-unwatched");
+        fs::write(dir.path().join("a.ts"), "export const a = 1;\n").unwrap();
+        fs::create_dir_all(dir.path().join(".cache")).unwrap();
+        fs::create_dir_all(outside.0.join("lib")).unwrap();
+        fs::write(outside.0.join("v1.ts"), "export const v = 1;\n").unwrap();
+        fs::write(outside.0.join("v2.ts"), "export const w = 2;\n").unwrap();
+        fs::write(outside.0.join("notes.txt"), "notes\n").unwrap();
+        let cur = outside.0.join("cur.ts");
+        if !symlink_at(&outside.0.join("lib"), &dir.path().join("ext"), true)
+            || !symlink_at(&outside.0.join("v1.ts"), &cur, false)
+            || !symlink_at(&cur, &dir.path().join(".cache/x.ts"), false)
+        {
+            return;
+        }
+        let counts = Arc::new(LinkRecheckCounts::default());
+        let (watcher, log) = logging_watcher(
+            dir.path(),
+            WatchOptions {
+                link_recheck: Some(Duration::from_secs(3600)),
+                link_recheck_counts: Some(Arc::clone(&counts)),
+                ..quiet_options()
+            },
+            || Ok(()),
+        );
+        remove_symlink(&cur);
+        assert!(symlink_at(&outside.0.join("v2.ts"), &cur, false));
+        let root = w729_root(dir.path());
+        assert!(symlink_at(
+            &outside.0.join("notes.txt"),
+            &root.join("notes.txt"),
+            false
+        ));
+        watcher.ingest_notify_event_for_tests(Ok(
+            Event::new(EventKind::Create(CreateKind::File)).add_path(root.join("notes.txt"))
+        ));
+        watcher.flush_for_tests();
+        let full = log.full.recv_timeout(Duration::from_millis(300));
+        let incremental = log.incremental.lock().unwrap().clone();
+        watcher.stop();
+        assert_eq!(counts.walks.load(AtomicOrdering::SeqCst), 1, "one reload");
+        assert_eq!(counts.rounds.load(AtomicOrdering::SeqCst), 0, "no recheck");
+        assert!(full.is_err(), "no full sync");
+        assert!(
+            incremental
+                .iter()
+                .all(|paths| !paths.iter().any(|path| path == ".cache/x.ts")),
+            "no sync of .cache/x.ts: {incremental:?}"
+        );
     }
 
     /// A directory link whose target was replaced by another directory at
