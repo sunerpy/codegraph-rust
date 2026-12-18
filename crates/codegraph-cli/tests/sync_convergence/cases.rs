@@ -6695,6 +6695,185 @@ pub fn cpp_header_sibling_method_local_loses_a_nearer_class() -> Case {
     )
 }
 
+const CPP_WALK_HELD_GLOBALLY_QUALIFIED: &str = "#include <memory>\n#include \"ns/iter.h\"\nnamespace ns {\nvoid Walk() {\n  std::unique_ptr<::Iterator> it;\n  it->Next();\n}\n}  // namespace ns\n";
+
+/// Upstream #2440: a walker in `ns` holds `::Iterator`, which no global
+/// class declares, so the lookup takes the only class of the name the file
+/// sees, `ns::Iterator`; a namesake comes in another namespace, which the
+/// walker's file never names, and the held type names no class.
+pub fn cpp_global_qualified_held_type_gains_a_rival() -> Case {
+    cpp_lookup_gains_a_class(
+        &[
+            ("ns/iter.h", CPP_OUTER_ITERATOR),
+            ("ns/walk.cc", CPP_WALK_HELD_GLOBALLY_QUALIFIED),
+        ],
+        "other/iter.h",
+        CPP_OTHER_ITERATOR,
+        ("function ns::Walk", "method ns::Iterator::Next"),
+    )
+}
+
+/// [`cpp_global_qualified_held_type_gains_a_rival`] the other way.
+pub fn cpp_global_qualified_held_type_loses_a_rival() -> Case {
+    cpp_lookup_loses_a_class(
+        &[
+            ("ns/iter.h", CPP_OUTER_ITERATOR),
+            ("ns/walk.cc", CPP_WALK_HELD_GLOBALLY_QUALIFIED),
+        ],
+        "other/iter.h",
+        CPP_OTHER_ITERATOR,
+        ("function ns::Walk", "method ns::Iterator::Next"),
+    )
+}
+
+const CPP_NAMESPACE_ALIAS_OF_INNER: &str =
+    "namespace ns {\nnamespace inner {}\n}  // namespace ns\nnamespace ni = ns::inner;\n";
+const CPP_WALK_HELD_THROUGH_A_PROJECT_ALIAS: &str = "#include <memory>\n#include \"ns/iter.h\"\n#include \"ni.h\"\nnamespace ns {\nvoid Walk() {\n  std::unique_ptr<ni::Iterator> it;\n  it->Next();\n}\n}  // namespace ns\n";
+const CPP_INNER_ITERATOR_WITH_NEXT: &str = "namespace ns {\nnamespace inner {\nclass Iterator {\n public:\n  void Next() {}\n};\n}  // namespace inner\n}  // namespace ns\n";
+
+/// Upstream #2493 (W4-CPP-07): a walker in `ns` holds `ni::Iterator`, `ni`
+/// a namespace alias another header writes for `ns::inner`; the class comes
+/// there, and the walker's file names neither it nor its namespace. The
+/// held type then names it, and `it->Next()` reaches its method.
+pub fn cpp_project_namespace_alias_reaches_a_class_that_comes() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("ns/iter.h", CPP_OUTER_ITERATOR)
+        .file("ni.h", CPP_NAMESPACE_ALIAS_OF_INNER)
+        .file("ns/walk.cc", CPP_WALK_HELD_THROUGH_A_PROJECT_ALIAS)
+        .write("ns/inner/iter2.h", CPP_INNER_ITERATOR_WITH_NEXT)
+        .edge_after(
+            "function ns::Walk",
+            "calls",
+            "method ns::inner::Iterator::Next",
+        )
+}
+
+/// [`cpp_project_namespace_alias_reaches_a_class_that_comes`] the other way.
+pub fn cpp_project_namespace_alias_reaches_a_class_that_goes() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("ns/iter.h", CPP_OUTER_ITERATOR)
+        .file("ni.h", CPP_NAMESPACE_ALIAS_OF_INNER)
+        .file("ns/walk.cc", CPP_WALK_HELD_THROUGH_A_PROJECT_ALIAS)
+        .file("ns/inner/iter2.h", CPP_INNER_ITERATOR_WITH_NEXT)
+        .remove("ns/inner/iter2.h")
+        .edge_before(
+            "function ns::Walk",
+            "calls",
+            "method ns::inner::Iterator::Next",
+        )
+}
+
+const CPP_A_ITERATOR_WITH_CONSTRUCTOR: &str =
+    "namespace a {\nclass Iterator {\n public:\n  Iterator(int n) {}\n};\n}  // namespace a\n";
+const CPP_OTHER_ITERATOR_WITH_CONSTRUCTOR: &str = "namespace other {\nclass Iterator {\n public:\n  Iterator(int n) {}\n};\n}  // namespace other\n";
+const CPP_NS_ITERATOR_ENUM: &str =
+    "namespace ns {\nenum Iterator { kFirst };\n}  // namespace ns\n";
+const CPP_CONSTRUCTION_PAST_AN_ENUM: &str = "#include \"a/iter.h\"\n#include \"ns/kind.h\"\nnamespace ns {\nvoid Walk() {\n  Iterator it(1);\n}\n}  // namespace ns\n";
+
+/// A walker in `ns`, where an enum takes the name, constructs an
+/// `Iterator`: the owner is the only class of the name, `a::Iterator`,
+/// until another namespace's comes, and then neither, as neither is around
+/// the walker.
+pub fn cpp_construction_past_an_enum_namesake_gains_a_rival_owner() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("a/iter.h", CPP_A_ITERATOR_WITH_CONSTRUCTOR)
+        .file("ns/kind.h", CPP_NS_ITERATOR_ENUM)
+        .file("ns/walk.cc", CPP_CONSTRUCTION_PAST_AN_ENUM)
+        .write("other/iter.h", CPP_OTHER_ITERATOR_WITH_CONSTRUCTOR)
+        .edge_before("function ns::Walk", "calls", "method a::Iterator::Iterator")
+        .no_edge_after("function ns::Walk", "calls", "method a::Iterator::Iterator")
+}
+
+/// [`cpp_construction_past_an_enum_namesake_gains_a_rival_owner`] the other
+/// way.
+pub fn cpp_construction_past_an_enum_namesake_loses_a_rival_owner() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("a/iter.h", CPP_A_ITERATOR_WITH_CONSTRUCTOR)
+        .file("ns/kind.h", CPP_NS_ITERATOR_ENUM)
+        .file("ns/walk.cc", CPP_CONSTRUCTION_PAST_AN_ENUM)
+        .file("other/iter.h", CPP_OTHER_ITERATOR_WITH_CONSTRUCTOR)
+        .remove("other/iter.h")
+        .no_edge_before("function ns::Walk", "calls", "method a::Iterator::Iterator")
+        .edge_after("function ns::Walk", "calls", "method a::Iterator::Iterator")
+}
+
+const CPP_GLOBAL_WALKER_HOLDING_A_MEMBER: &str = "#include <memory>\n#include \"ns/iter.h\"\nclass Walker {\n public:\n  void Walk();\n private:\n  std::unique_ptr<Iterator> it_;\n};\n";
+const CPP_GLOBAL_WALKER_SOURCE: &str =
+    "#include \"walker.h\"\nvoid Walker::Walk() {\n  it_->Next();\n}\n";
+
+/// [`cpp_only_namesake_gains_a_rival`], the held type a data member's of a
+/// global class, declared in the walker's same-stem header: the method's
+/// own lines never write the type.
+pub fn cpp_only_namesake_of_a_global_class_member_gains_a_rival() -> Case {
+    cpp_lookup_gains_a_class(
+        &[
+            ("ns/iter.h", CPP_OUTER_ITERATOR),
+            ("walker.h", CPP_GLOBAL_WALKER_HOLDING_A_MEMBER),
+            ("walker.cc", CPP_GLOBAL_WALKER_SOURCE),
+        ],
+        "other/iter.h",
+        CPP_OTHER_ITERATOR,
+        (
+            "method Walker::Walk @walker.cc",
+            "method ns::Iterator::Next",
+        ),
+    )
+}
+
+/// [`cpp_only_namesake_of_a_global_class_member_gains_a_rival`] the other
+/// way.
+pub fn cpp_only_namesake_of_a_global_class_member_loses_a_rival() -> Case {
+    cpp_lookup_loses_a_class(
+        &[
+            ("ns/iter.h", CPP_OUTER_ITERATOR),
+            ("walker.h", CPP_GLOBAL_WALKER_HOLDING_A_MEMBER),
+            ("walker.cc", CPP_GLOBAL_WALKER_SOURCE),
+        ],
+        "other/iter.h",
+        CPP_OTHER_ITERATOR,
+        (
+            "method Walker::Walk @walker.cc",
+            "method ns::Iterator::Next",
+        ),
+    )
+}
+
+const CPP_ALIAS_OF_AN_INNER_ALIAS: &str = "#include \"ns/inner/alias.h\"\nnamespace ns {\nusing Ptr = inner::IterPtr;\n}  // namespace ns\n";
+const CPP_WALK_THROUGH_AN_ALIAS_OF_AN_ALIAS: &str = "#include \"ns/ptr.h\"\nnamespace ns {\nvoid Walk(Ptr it) {\n  it->Next();\n}\n}  // namespace ns\n";
+
+/// [`cpp_using_alias_of_a_declared_type_gains_a_nearer_class`], the walker
+/// in `ns` naming an alias of that alias another header writes: the
+/// walker's file names neither the class nor its namespace.
+pub fn cpp_alias_of_an_alias_of_a_declared_type_gains_a_nearer_class() -> Case {
+    cpp_lookup_gains_a_class(
+        &[
+            ("ns/iter.h", CPP_OUTER_ITERATOR),
+            ("ns/inner/alias.h", CPP_ALIAS_USING_ITERATOR),
+            ("ns/ptr.h", CPP_ALIAS_OF_AN_INNER_ALIAS),
+            ("ns/walk.cc", CPP_WALK_THROUGH_AN_ALIAS_OF_AN_ALIAS),
+        ],
+        "ns/inner/iter2.h",
+        CPP_INNER_ITERATOR,
+        ("function ns::Walk", "method ns::Iterator::Next"),
+    )
+}
+
+/// [`cpp_alias_of_an_alias_of_a_declared_type_gains_a_nearer_class`] the
+/// other way.
+pub fn cpp_alias_of_an_alias_of_a_declared_type_loses_a_nearer_class() -> Case {
+    cpp_lookup_loses_a_class(
+        &[
+            ("ns/iter.h", CPP_OUTER_ITERATOR),
+            ("ns/inner/alias.h", CPP_ALIAS_USING_ITERATOR),
+            ("ns/ptr.h", CPP_ALIAS_OF_AN_INNER_ALIAS),
+            ("ns/walk.cc", CPP_WALK_THROUGH_AN_ALIAS_OF_AN_ALIAS),
+        ],
+        "ns/inner/iter2.h",
+        CPP_INNER_ITERATOR,
+        ("function ns::Walk", "method ns::Iterator::Next"),
+    )
+}
+
 /// Upstream #2176 (W4-CPP-07): a namespace alias another header writes
 /// moves, so the unchanged caller's `py::print("hi")` reaches the other
 /// namespace's `print`.
