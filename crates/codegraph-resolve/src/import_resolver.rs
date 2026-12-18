@@ -3344,8 +3344,12 @@ fn find_go_package_member(
         .get_nodes_by_name_shared(member)
         .into_iter()
         .find(|node| {
+            // A method is no member of its package: `pkg.Infof` is the
+            // package's function, never a method `(*Logger).Infof` declared
+            // beside it (upstream `90c5dc6f`).
             node.language == Language::Go
                 && node.is_exported
+                && node.kind != NodeKind::Method
                 && crate::go_packages::package_dir_of(&node.file_path) == pkg_dir
         })
         .map(|node| ResolvedRef::new(reference.clone(), node.id.clone(), 0.9, ResolvedBy::Import))

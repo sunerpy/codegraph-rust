@@ -4717,12 +4717,19 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             }
             return;
         }
+        // A method that is a top-level declaration (Go's `func (r *T)
+        // Name()`) is exported by the rule a function is, its name's case:
+        // another package can name it. Class members keep the flag unset:
+        // their reachability is the class's (upstream `90c5dc6f`).
+        let is_exported =
+            self.spec.methods_are_top_level() && self.spec.is_exported(node, self.source);
         let method_node = self.create_node(
             NodeKind::Method,
             &name,
             node,
             NodeExtra {
                 docstring: self.docstring_for(node),
+                is_exported,
                 signature: self.spec.get_signature(node, self.signature_source()),
                 visibility: self.spec.get_visibility(node),
                 is_async: self.spec.is_async(node),
