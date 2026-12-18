@@ -4986,7 +4986,7 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                 self.node_stack.push(type_alias_node.id.clone());
                 if self.spec.language() == Language::Go && alias_kind == NodeKind::Interface {
                     if let Some(type_child) = child_by_field(node, "type") {
-                        self.extract_go_interface_methods(type_child);
+                        self.extract_go_interface_methods(type_child, node);
                     }
                 } else if let Some(type_child) = child_by_field(node, "type") {
                     let body =
@@ -5012,7 +5012,19 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
         }
     }
 
-    fn extract_go_interface_methods(&mut self, interface_type: SyntaxNode<'tree>) {
+    /// A Go interface's methods, each a node of the interface. Each method
+    /// references the types its parameters and results name (upstream
+    /// #2659), as a function does: a call through the interface reaches the
+    /// method, so impact on a type reaches its callers. `decl` declares the
+    /// interface: its own type parameters, written bare, are no types (`T` in
+    /// `type Store[T any] interface`), but its own name is (`Children()
+    /// []Node`).
+    fn extract_go_interface_methods(
+        &mut self,
+        interface_type: SyntaxNode<'tree>,
+        decl: SyntaxNode<'tree>,
+    ) {
+        let params = go_type_parameter_names(decl, self.source);
         for method in interface_type.named_children(&mut interface_type.walk()) {
             if !matches!(method.kind(), "method_elem" | "method_spec") {
                 continue;
@@ -5022,16 +5034,29 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                 continue;
             };
             let name = node_text(name_node, self.source);
-            if !name.is_empty() {
-                self.create_node(
-                    NodeKind::Method,
-                    &name,
-                    method,
-                    NodeExtra {
-                        signature: self.spec.get_signature(method, self.signature_source()),
-                        ..NodeExtra::default()
-                    },
-                );
+            if name.is_empty() {
+                continue;
+            }
+            let Some(method_node) = self.create_node(
+                NodeKind::Method,
+                &name,
+                method,
+                NodeExtra {
+                    signature: self.spec.get_signature(method, self.signature_source()),
+                    ..NodeExtra::default()
+                },
+            ) else {
+                continue;
+            };
+            let mut types = Vec::new();
+            for field in ["parameters", "result"] {
+                if let Some(part) = child_by_field(method, field) {
+                    collect_go_type_names(part, &params, self.source, &mut types);
+                }
+            }
+            for type_node in types {
+                let type_name = node_text(type_node, self.source);
+                self.push_ref(&method_node.id, &type_name, EdgeKind::References, type_node);
             }
         }
     }
