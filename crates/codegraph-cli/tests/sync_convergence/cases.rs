@@ -6901,6 +6901,210 @@ pub fn cpp_alias_of_an_alias_of_a_declared_type_loses_a_nearer_class() -> Case {
     )
 }
 
+/// A walker in `ns::inner` whose function is `function` itself, with
+/// `ns/iter.h` and `extra` included.
+macro_rules! cpp_inner_function {
+    ($extra:expr, $function:expr) => {
+        concat!(
+            "#include \"ns/iter.h\"\n",
+            $extra,
+            "namespace ns {\nnamespace inner {\n",
+            $function,
+            "}  // namespace inner\n}  // namespace ns\n"
+        )
+    };
+}
+
+/// A receiver whose type is written on a line that also writes `auto`: only
+/// the variable right after `auto` takes its type from an initializer; a
+/// lambda's parameter, a parameter of a function whose return type is
+/// `auto` or trails, and a declaration after another on the line are
+/// declared types, which the class lookup reads.
+const CPP_AUTO_LINE_LAMBDA_PARAMETER: &str = cpp_inner_walk!(
+    "",
+    "  auto f = [](Iterator* it) { it->Next(); };\n  f(nullptr);\n"
+);
+const CPP_AUTO_LINE_LAMBDA_REFERENCE_PARAMETER: &str =
+    cpp_inner_walk!("", "  auto f = [&](Iterator& it) { return it.Next(); };\n");
+const CPP_AUTO_LINE_COMPARATOR_PARAMETERS: &str = cpp_inner_walk!(
+    "",
+    "  auto less = [](Iterator* a, Iterator* b) { return a->Next() < b->Next(); };\n"
+);
+const CPP_AUTO_LINE_FUNCTION_PARAMETER: &str = cpp_inner_function!(
+    "",
+    "int Walk(Iterator* it) { auto n = it->Next(); return n; }\n"
+);
+const CPP_AUTO_LINE_SECOND_DECLARATION: &str =
+    cpp_inner_walk!("", "  auto n = 0; Iterator* it = nullptr; it->Next();\n");
+const CPP_AUTO_LINE_TYPED_LOOP: &str = cpp_inner_function!(
+    "#include <vector>\n",
+    "void Walk(std::vector<Iterator*>& its) {\n  auto n = 0; for (Iterator* it : its) it->Next();\n}\n"
+);
+const CPP_AUTO_RETURN_PARAMETER: &str = cpp_inner_function!(
+    "",
+    "auto Walk(Iterator* it) {\n  int n = 0;\n  it->Next();\n  return n;\n}\n"
+);
+const CPP_TRAILING_RETURN_PARAMETER: &str = cpp_inner_function!(
+    "",
+    "auto Walk(Iterator* it) -> int {\n  int n = 0;\n  it->Next();\n  return n;\n}\n"
+);
+const CPP_AUTO_LINE_LAMBDA_CALL_BELOW: &str = cpp_inner_walk!(
+    "",
+    "  auto check = [&](Iterator* iterator) {\n    int n = 0;\n    iterator->Next();\n    return n;\n  };\n  check(nullptr);\n"
+);
+
+/// A one-line lambda's parameter on an `auto` line.
+pub fn cpp_auto_line_lambda_parameter_gains_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_gains_a_nearer_class(CPP_AUTO_LINE_LAMBDA_PARAMETER)
+}
+
+/// [`cpp_auto_line_lambda_parameter_gains_a_nearer_class`] the other way.
+pub fn cpp_auto_line_lambda_parameter_loses_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_loses_a_nearer_class(CPP_AUTO_LINE_LAMBDA_PARAMETER)
+}
+
+/// A lambda's reference parameter on an `auto` line.
+pub fn cpp_auto_line_lambda_reference_parameter_gains_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_gains_a_nearer_class(CPP_AUTO_LINE_LAMBDA_REFERENCE_PARAMETER)
+}
+
+/// [`cpp_auto_line_lambda_reference_parameter_gains_a_nearer_class`] the
+/// other way.
+pub fn cpp_auto_line_lambda_reference_parameter_loses_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_loses_a_nearer_class(CPP_AUTO_LINE_LAMBDA_REFERENCE_PARAMETER)
+}
+
+/// A comparator lambda's two parameters on an `auto` line.
+pub fn cpp_auto_line_comparator_parameters_gain_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_gains_a_nearer_class(CPP_AUTO_LINE_COMPARATOR_PARAMETERS)
+}
+
+/// [`cpp_auto_line_comparator_parameters_gain_a_nearer_class`] the other
+/// way.
+pub fn cpp_auto_line_comparator_parameters_lose_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_loses_a_nearer_class(CPP_AUTO_LINE_COMPARATOR_PARAMETERS)
+}
+
+/// A one-line function's parameter, its body declaring an `auto` local.
+pub fn cpp_auto_line_function_parameter_gains_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_gains_a_nearer_class(CPP_AUTO_LINE_FUNCTION_PARAMETER)
+}
+
+/// [`cpp_auto_line_function_parameter_gains_a_nearer_class`] the other way.
+pub fn cpp_auto_line_function_parameter_loses_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_loses_a_nearer_class(CPP_AUTO_LINE_FUNCTION_PARAMETER)
+}
+
+/// A declaration after an `auto` local's on its line.
+pub fn cpp_auto_line_second_declaration_gains_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_gains_a_nearer_class(CPP_AUTO_LINE_SECOND_DECLARATION)
+}
+
+/// [`cpp_auto_line_second_declaration_gains_a_nearer_class`] the other way.
+pub fn cpp_auto_line_second_declaration_loses_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_loses_a_nearer_class(CPP_AUTO_LINE_SECOND_DECLARATION)
+}
+
+/// A range-`for` writing its variable's type after an `auto` local's
+/// declaration on its line.
+pub fn cpp_auto_line_typed_loop_gains_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_gains_a_nearer_class(CPP_AUTO_LINE_TYPED_LOOP)
+}
+
+/// [`cpp_auto_line_typed_loop_gains_a_nearer_class`] the other way.
+pub fn cpp_auto_line_typed_loop_loses_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_loses_a_nearer_class(CPP_AUTO_LINE_TYPED_LOOP)
+}
+
+/// A parameter of a function whose return type is `auto`, called two lines
+/// below.
+pub fn cpp_auto_return_parameter_gains_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_gains_a_nearer_class(CPP_AUTO_RETURN_PARAMETER)
+}
+
+/// [`cpp_auto_return_parameter_gains_a_nearer_class`] the other way.
+pub fn cpp_auto_return_parameter_loses_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_loses_a_nearer_class(CPP_AUTO_RETURN_PARAMETER)
+}
+
+/// A parameter of a function with a trailing return type.
+pub fn cpp_trailing_return_parameter_gains_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_gains_a_nearer_class(CPP_TRAILING_RETURN_PARAMETER)
+}
+
+/// [`cpp_trailing_return_parameter_gains_a_nearer_class`] the other way.
+pub fn cpp_trailing_return_parameter_loses_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_loses_a_nearer_class(CPP_TRAILING_RETURN_PARAMETER)
+}
+
+/// A lambda's parameter on an `auto` line, called two lines below (as in
+/// rocksdb's `auto check = [&](Iterator* iterator) {`).
+pub fn cpp_auto_line_lambda_called_below_gains_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_gains_a_nearer_class(CPP_AUTO_LINE_LAMBDA_CALL_BELOW)
+}
+
+/// [`cpp_auto_line_lambda_called_below_gains_a_nearer_class`] the other
+/// way.
+pub fn cpp_auto_line_lambda_called_below_loses_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_loses_a_nearer_class(CPP_AUTO_LINE_LAMBDA_CALL_BELOW)
+}
+
+const CPP_DECLTYPE_AUTO_LINE_LAMBDA_PARAMETER: &str = cpp_inner_walk!(
+    "",
+    "  decltype(auto) f = [](Iterator* it) { it->Next(); };\n"
+);
+
+/// A lambda's parameter on a line whose `auto` names no variable next to
+/// it (`decltype(auto)`).
+pub fn cpp_decltype_auto_line_lambda_parameter_gains_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_gains_a_nearer_class(CPP_DECLTYPE_AUTO_LINE_LAMBDA_PARAMETER)
+}
+
+/// [`cpp_decltype_auto_line_lambda_parameter_gains_a_nearer_class`] the
+/// other way.
+pub fn cpp_decltype_auto_line_lambda_parameter_loses_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_loses_a_nearer_class(CPP_DECLTYPE_AUTO_LINE_LAMBDA_PARAMETER)
+}
+
+const CPP_WALK_AUTO_LINE_LAMBDA_FOO: &str = "#include \"foo.h\"\nnamespace ns {\nvoid Walk() {\n  auto f = [](Foo* other) { other->Next(); };\n  f(nullptr);\n}\n}  // namespace ns\n";
+const CPP_WALK_AUTO_RETURN_FOO: &str = "#include \"foo.h\"\nnamespace ns {\nauto Walk(Foo* other) {\n  int n = 0;\n  other->Next();\n  return n;\n}\n}  // namespace ns\n";
+const CPP_WALK_AUTO_LINE_LAMBDA_CALLED_BELOW_FOO: &str = "#include \"foo.h\"\nnamespace ns {\nvoid Walk() {\n  auto check = [&](Foo* other) {\n    int n = 0;\n    other->Next();\n    return n;\n  };\n  check(nullptr);\n}\n}  // namespace ns\n";
+
+/// The receiver is a one-line lambda's `Foo*` parameter on an `auto` line.
+pub fn cpp_auto_line_lambda_class_gains_a_method_past_the_tail_ceiling() -> Case {
+    cpp_class_gains_a_method_past_the_tail_ceiling(CPP_WALK_AUTO_LINE_LAMBDA_FOO)
+}
+
+/// [`cpp_auto_line_lambda_class_gains_a_method_past_the_tail_ceiling`] the
+/// other way.
+pub fn cpp_auto_line_lambda_class_loses_a_method_past_the_tail_ceiling() -> Case {
+    cpp_class_loses_a_method_past_the_tail_ceiling(CPP_WALK_AUTO_LINE_LAMBDA_FOO)
+}
+
+/// The receiver is a `Foo*` parameter of a function whose return type is
+/// `auto`.
+pub fn cpp_auto_return_class_gains_a_method_past_the_tail_ceiling() -> Case {
+    cpp_class_gains_a_method_past_the_tail_ceiling(CPP_WALK_AUTO_RETURN_FOO)
+}
+
+/// [`cpp_auto_return_class_gains_a_method_past_the_tail_ceiling`] the other
+/// way.
+pub fn cpp_auto_return_class_loses_a_method_past_the_tail_ceiling() -> Case {
+    cpp_class_loses_a_method_past_the_tail_ceiling(CPP_WALK_AUTO_RETURN_FOO)
+}
+
+/// The receiver is a lambda's `Foo*` parameter on an `auto` line, called
+/// two lines below.
+pub fn cpp_auto_line_lambda_called_below_class_gains_a_method_past_the_tail_ceiling() -> Case {
+    cpp_class_gains_a_method_past_the_tail_ceiling(CPP_WALK_AUTO_LINE_LAMBDA_CALLED_BELOW_FOO)
+}
+
+/// [`cpp_auto_line_lambda_called_below_class_gains_a_method_past_the_tail_ceiling`]
+/// the other way.
+pub fn cpp_auto_line_lambda_called_below_class_loses_a_method_past_the_tail_ceiling() -> Case {
+    cpp_class_loses_a_method_past_the_tail_ceiling(CPP_WALK_AUTO_LINE_LAMBDA_CALLED_BELOW_FOO)
+}
+
 /// Upstream #2176 (W4-CPP-07): a namespace alias another header writes
 /// moves, so the unchanged caller's `py::print("hi")` reaches the other
 /// namespace's `print`.
