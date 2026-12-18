@@ -1430,7 +1430,7 @@ impl Seeds {
                     return FileTest::Unchanged;
                 };
                 let code = own.code(names, &self.open);
-                let balanced = own.balanced(names, &self.open);
+                let balanced = own.balanced();
                 let through = names.iter().enumerate().any(|(index, name)| {
                     tests.get(name).is_some_and(|test| {
                         writes_seed_through(&code.text, name, &test.members, &code.offsets[index])
@@ -1527,7 +1527,7 @@ impl Seeds {
             // references tell.
             through |= views.first().is_some_and(|own| {
                 writes_seed_through(own, name, &test.members, offsets[0])
-                    || (!offsets[0].is_empty() && !texts[0].balanced(names, &self.open))
+                    || (!offsets[0].is_empty() && !texts[0].balanced())
             });
         }
         if through {
@@ -1740,6 +1740,7 @@ fn writes_seed_through(
 /// Whether every `(`, `[` and `{` of `code` (a text's code, [`code_text`])
 /// closes in order: none the extractor's parser recovers from. Linear in
 /// the text.
+#[cfg(test)]
 fn brackets_balance(code: &str) -> bool {
     let mut open: Vec<u8> = Vec::new();
     for byte in code.bytes() {
@@ -1756,6 +1757,130 @@ fn brackets_balance(code: &str) -> bool {
                 }
             }
             _ => {}
+        }
+    }
+    open.is_empty()
+}
+
+/// [`brackets_balance`] of [`code_text`] of `text`, read in one pass
+/// without spelling the code: a comment's brackets are none, a literal's
+/// `(`, `)`, `[` and `]` count, its `{` and `}` don't (the code blanks a
+/// literal's structural bytes only). Linear in the text.
+fn code_brackets_balance(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut open: Vec<u8> = Vec::new();
+    let close = |open: &mut Vec<u8>, byte: u8| {
+        let want = match byte {
+            b')' => b'(',
+            b']' => b'[',
+            _ => b'{',
+        };
+        open.pop() == Some(want)
+    };
+    // Past a literal opened by `quote` at `at`, as [`literal_end`] reads
+    // it, counting its round and square brackets.
+    let literal = |open: &mut Vec<u8>, at: usize, quote: u8| -> Option<usize> {
+        let mut at = at + 1;
+        while at < bytes.len() && bytes[at] != quote && bytes[at] != b'\n' {
+            let byte = if bytes[at] == b'\\' && at + 1 < bytes.len() && bytes[at + 1] != b'\n' {
+                at += 1;
+                bytes[at]
+            } else {
+                bytes[at]
+            };
+            match byte {
+                b'(' | b'[' => open.push(byte),
+                b')' | b']' => {
+                    let want = if byte == b')' { b'(' } else { b'[' };
+                    if open.pop() != Some(want) {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+            at += 1;
+        }
+        Some(if at < bytes.len() && bytes[at] == quote {
+            at + 1
+        } else {
+            at
+        })
+    };
+    let mut at = 0usize;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'/' if bytes.get(at + 1) == Some(&b'/') => {
+                at = bytes[at..]
+                    .iter()
+                    .position(|&byte| byte == b'\n')
+                    .map_or(bytes.len(), |offset| at + offset);
+            }
+            b'/' if bytes.get(at + 1) == Some(&b'*') => {
+                match bytes[at + 2..].windows(2).position(|pair| pair == b"*/") {
+                    Some(offset) => at += 2 + offset + 2,
+                    None => at += 2,
+                }
+            }
+            b'"' => {
+                if at > 0
+                    && bytes[at - 1] == b'R'
+                    && let Some(raw_close) = raw_string_close(bytes, at)
+                {
+                    let contents_end = bytes[at + 1..]
+                        .windows(raw_close.len())
+                        .position(|window| window == raw_close.as_slice())
+                        .map_or(bytes.len(), |offset| at + 1 + offset);
+                    // Its contents lose their `{` and `}`; its closing
+                    // sequence is code as written.
+                    let end = (contents_end + raw_close.len()).min(bytes.len());
+                    for (offset, &byte) in bytes[at + 1..end].iter().enumerate() {
+                        let in_contents = at + 1 + offset < contents_end;
+                        match byte {
+                            b'{' | b'}' if in_contents => {}
+                            b'(' | b'[' | b'{' => open.push(byte),
+                            b')' | b']' | b'}' => {
+                                if !close(&mut open, byte) {
+                                    return false;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    at = end;
+                    continue;
+                }
+                match literal(&mut open, at, b'"') {
+                    Some(end) => at = end,
+                    None => return false,
+                }
+            }
+            b'\'' => {
+                let mut start = at;
+                while start > 0
+                    && (bytes[start - 1] == b'_' || bytes[start - 1].is_ascii_alphanumeric())
+                {
+                    start -= 1;
+                }
+                if start == at || matches!(&bytes[start..at], b"u8" | b"u" | b"U" | b"L") {
+                    match literal(&mut open, at, b'\'') {
+                        Some(end) => at = end,
+                        None => return false,
+                    }
+                } else {
+                    at += 1;
+                }
+            }
+            byte @ (b'(' | b'[' | b'{') => {
+                open.push(byte);
+                at += 1;
+            }
+            byte @ (b')' | b']' | b'}') => {
+                if !close(&mut open, byte) {
+                    return false;
+                }
+                at += 1;
+            }
+            _ => at += 1,
         }
     }
     open.is_empty()
@@ -1885,15 +2010,26 @@ impl<'t> TestText<'t> {
         }
     }
 
-    /// Whether its code's brackets balance ([`brackets_balance`]): told
+    /// Whether its code's brackets balance ([`code_brackets_balance`]): told
     /// from the text's counts of each when they agree, which a comment's or
     /// a literal's brackets seldom make up for.
-    fn balanced(&self, names: &[&str], open: &HashSet<String>) -> bool {
+    fn balanced(&self) -> bool {
         *self.balanced.get_or_init(|| {
             step!(self.text.len());
-            let count = |byte: u8| self.text.bytes().filter(|&b| b == byte).count();
-            (count(b'(') == count(b')') && count(b'[') == count(b']') && count(b'{') == count(b'}'))
-                || brackets_balance(&self.code(names, open).text)
+            // Each opening bracket counts one up, its closing one down.
+            let mut depths = [0i64; 3];
+            for byte in self.text.bytes() {
+                match byte {
+                    b'(' => depths[0] += 1,
+                    b')' => depths[0] -= 1,
+                    b'[' => depths[1] += 1,
+                    b']' => depths[1] -= 1,
+                    b'{' => depths[2] += 1,
+                    b'}' => depths[2] -= 1,
+                    _ => {}
+                }
+            }
+            depths == [0; 3] || code_brackets_balance(self.text)
         })
     }
 
@@ -5189,6 +5325,20 @@ pub(crate) mod tests {
             }
         }
         assert!(declared > 5_000, "{declared} declared");
+    }
+
+    #[test]
+    fn a_text_s_brackets_balance_as_its_code_s_do() {
+        let code = ["(", ")", "[", "]", "{", "}", "x", "Slice", "1", "u8", "L"];
+        let mut texts = RandomTexts(0x7137_4491_23ef_65cd);
+        let mut unbalanced = 0usize;
+        for _ in 0..DIFFERENTIAL_CASES {
+            let text = texts.text(&code, &NOISE, 16);
+            let balanced = brackets_balance(&code_text(&text));
+            unbalanced += usize::from(!balanced);
+            assert_eq!(code_brackets_balance(&text), balanced, "{text:?}");
+        }
+        assert!(unbalanced > 10_000, "{unbalanced} unbalanced");
     }
 
     #[test]
