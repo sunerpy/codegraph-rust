@@ -1210,13 +1210,16 @@ touched name down the same lane, the names closed over the aliases whose
 declarations mention them and over the classes deriving from a class whose
 bases changed, since an alias lookup reads those declarations by name across
 the project; a class-like type or enum that came or went under any name, with
-the classes deriving from it and the aliases whose declarations may name it,
+the classes deriving from it and the aliases whose declarations may name it
+or whose constructions may pick it as the only class of the type they write,
 re-resolves, in each unchanged C or C++ file whose text or whose same-stem
 header's text mentions one, only the references whose lookup may now find it,
 or no longer find it, at their sites: a base naming it, looked up from the
 class's scope; a construction of it, by the constructor's owner choice; a
-qualified reference through it, by its qualified tail; and a member call
+qualified reference through it, by its qualified tail (one past it only when
+it has a member of the reference's last name); and a member call
 through a receiver that a line mentioning it declares (the line read as code,
+a variable right after `auto` taking its initializer's type rather than one,
 with the line after it and the lines a template argument list left open since
 the last statement end runs on to, through a typedef or using alias the file
 writes of it, and on through the range-`for` loops over `auto` elements of
@@ -1227,18 +1230,21 @@ class), on a line receiver inference may read for the call (the
 calling function's own lines up to the call, a class body of the caller's
 class, a line in no function, or a function's own declaration line),
 when the lookup from the calling function may reach it as the resolver's C++
-name lookup does: from a scope around the call, through a using of the file,
+name lookup does: from a scope around the call, through a using of the file
+(read with its comments as white space),
 from the global scope, or by the only-namesake fallback when no scope around
 the call holds another declaration of the name. Before any of that, each such
 file is told as a whole, from its text and the nodes the store holds for all
-of them at once: a file is left alone when none of its or its same-stem
+of them at once (and, when its text may change it, again from its code, a
+name or a mark in a comment being none): a file is left alone when none of its or its same-stem
 headers' nodes is in the type's namespace, no text writes a path through the
 namespace to the type or ends a using or a namespace alias with the
 namespace, no text writes the type `::`-qualified alone, as a template's
 member or after a first segment an alias or a using may bring in, and no
 function, class or alias outside every scope that holds an unchanged C++
 class of the name in a header writes the name alone on its lines; when its
-own text writes the name next to a member access or as a qualifier, its
+own text writes the name next to a member access or as a qualifier of a name
+one of the types holds, its
 stored references doing so decide by their own site test. A type nested in a
 class, oddly named, declared under its qualified name in another unchanged
 file, global, or in a file that uses a namespace macro counts at every
