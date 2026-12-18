@@ -602,9 +602,11 @@ fn imports_its_own_built_in(reference: &RefView, context: &dyn ResolutionContext
 
 /// Whether a dotted Go reference whose first segment is named like a
 /// standard-library package (`go_stdlib_packages`) is no reference into that
-/// package where it is written: a local bound from a type assertion of a type
-/// the project can tell, named like one (grpc-go's `parser.ParseConfig(…)`
-/// after `parser, ok := b.(balancer.ConfigParser)`; upstream #2478).
+/// package where it is written: an import of a project package of the name
+/// (harbor's `errors.New(…)` through its `lib/errors`, upstream `16f2d357`),
+/// or a local bound from a type assertion of a type the project can tell,
+/// named like one (grpc-go's `parser.ParseConfig(…)` after `parser, ok :=
+/// b.(balancer.ConfigParser)`; upstream #2478).
 fn go_stdlib_named_ref_reaches_the_project(
     reference: &RefView,
     context: &dyn ResolutionContext,
@@ -617,6 +619,26 @@ fn go_stdlib_named_ref_reaches_the_project(
     };
     if pkg.is_empty() || !go_stdlib_packages().contains(pkg) {
         return false;
+    }
+    // What the file imports decides before the name does: a project package
+    // may be called `errors`, `log` or `types` too. A qualifier the file
+    // imports, by its last path segment, the name goimports assumes for an
+    // unaliased import, or an alias, from a package of one of the project's
+    // own modules is a project package (upstream `16f2d357`).
+    if context
+        .get_import_mappings(&reference.file_path, Language::Go)
+        .iter()
+        .any(|import| {
+            import.local_name == pkg
+                && crate::go_packages::go_import_package_dir(
+                    &import.source,
+                    Some(&reference.file_path),
+                    context,
+                )
+                .is_some()
+        })
+    {
+        return true;
     }
     // Nor a call on any other parameter or local of the name that can hold
     // one of the project's values: gin's `context.AbortWithError(…)` in
