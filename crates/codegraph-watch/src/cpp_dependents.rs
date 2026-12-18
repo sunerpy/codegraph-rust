@@ -1310,6 +1310,29 @@ impl Seeds {
         texts: &[&str],
         nodes: &HashMap<String, Vec<codegraph_store::queries::NodeNamesSpan>>,
     ) -> FileTest {
+        let raw = self.file_test_of(lookups, tests, paths, texts, nodes);
+        if raw == FileTest::Unchanged {
+            return raw;
+        }
+        // Told again from the texts' code ([`code_text`]): a name or a mark
+        // a comment holds is none the resolver reads, and the code reads at
+        // most what the text does, so only a file the text may change is
+        // read for it.
+        let code: Vec<String> = texts.iter().map(|text| code_text(text)).collect();
+        step!(code.iter().map(String::len).sum::<usize>());
+        let code: Vec<&str> = code.iter().map(String::as_str).collect();
+        self.file_test_of(lookups, tests, paths, &code, nodes)
+    }
+
+    /// [`Self::file_test`] over `texts` as they are.
+    fn file_test_of(
+        &self,
+        lookups: &Lookups,
+        tests: &HashMap<&str, NameTest<'_>>,
+        paths: &[&str],
+        texts: &[&str],
+        nodes: &HashMap<String, Vec<codegraph_store::queries::NodeNamesSpan>>,
+    ) -> FileTest {
         if self
             .open
             .iter()
@@ -3315,6 +3338,12 @@ fn raw_string_close(bytes: &[u8], quote: usize) -> Option<Vec<u8>> {
 /// literal can only leave more names, more open `<`s and fewer statement
 /// ends than the code has, never fewer names or `<`s. Linear in the text.
 pub(crate) fn code_lines(text: &str) -> Vec<String> {
+    code_text(text).split('\n').map(str::to_string).collect()
+}
+
+/// `text` as [`code_lines`] reads it, as one text of the same bytes and
+/// lines.
+fn code_text(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = bytes.to_vec();
     let blank = |out: &mut Vec<u8>, from: usize, to: usize| {
@@ -3384,11 +3413,7 @@ pub(crate) fn code_lines(text: &str) -> Vec<String> {
         }
     }
     // Only ASCII bytes were blanked: the text stays UTF-8.
-    String::from_utf8(out)
-        .unwrap_or_else(|_| text.to_string())
-        .split('\n')
-        .map(str::to_string)
-        .collect()
+    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
 }
 
 /// Past the string or character literal whose `quote` opens at
@@ -4298,6 +4323,26 @@ pub(crate) mod tests {
             );
         }
         STEPS.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn a_name_a_comment_holds_leaves_a_file_alone() {
+        let mut seeds = Seeds::default();
+        seeds
+            .targets
+            .entry("Slice".to_string())
+            .or_default()
+            .push(target("ns::inner::Slice", "ns/inner/slice.h"));
+        let lookups = lookups(&[("ns::Slice", "ns/slice.h")]);
+        let tests = seeds.name_tests(&lookups);
+        let nodes = HashMap::new();
+        let test = |text: &str| seeds.file_test(&lookups, &tests, &["a.cc"], &[text], &nodes);
+        // A sentence of a comment ends right before the name, or names it.
+        assert_eq!(
+            test("// in the iterator.\nSlice::Size n;\n/* a Slice. */\n"),
+            FileTest::Unchanged
+        );
+        assert_eq!(test("x = it.\n  Slice::Make;\n"), FileTest::ReadRefs);
     }
 
     #[test]
