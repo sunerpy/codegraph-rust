@@ -7282,6 +7282,425 @@ pub fn cpp_directive_after_a_quote_character_loses_a_class() -> Case {
     cpp_commented_using_loses_a_class(CPP_WALK_PAST_A_DIRECTIVE_AFTER_A_QUOTE_CHARACTER)
 }
 
+// A line comment between a using's last name and its `;` is white space to
+// the resolver whatever it ends in: trailing blanks, the `\r` of a CRLF
+// line, a character outside ASCII (`strip_comments_for_regex` blanks every
+// character of it).
+const CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_ENDING_IN_A_SPACE: &str =
+    cpp_walk_past_a_using!("using namespace ns::inner  // walkers \n    ;\n");
+const CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_ENDING_IN_A_TAB: &str =
+    cpp_walk_past_a_using!("using namespace ns::inner  // walkers\t\n    ;\n");
+const CPP_WALK_PAST_A_DIRECTIVE_WITH_AN_EMPTY_LINE_COMMENT_AND_A_SPACE: &str =
+    cpp_walk_past_a_using!("using namespace ns::inner // \n;\n");
+const CPP_WALK_PAST_A_DIRECTIVE_WITH_TWO_LINE_COMMENTS_ENDING_IN_A_SPACE: &str =
+    cpp_walk_past_a_using!("using namespace ns::inner // a\n// b \n;\n");
+const CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_IN_CHINESE: &str =
+    cpp_walk_past_a_using!("using namespace ns::inner  // 内部命名空间\n    ;\n");
+const CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_ENDING_IN_AN_ACCENT: &str =
+    cpp_walk_past_a_using!("using namespace ns::inner  // café\n    ;\n");
+const CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_ENDING_IN_AN_EMOJI: &str =
+    cpp_walk_past_a_using!("using namespace ns::inner  // ok 👍\n    ;\n");
+const CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_ENDING_IN_A_NO_BREAK_SPACE: &str =
+    cpp_walk_past_a_using!("using namespace ns::inner  // walkers\u{a0}\n    ;\n");
+const CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_IN_CHINESE_THEN_ASCII: &str =
+    cpp_walk_past_a_using!("using namespace ns::inner  // 内部 walkers\n    ;\n");
+const CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_CRLF: &str = "#include \"glob.h\"\r\n#include \"ns/holder.h\"\r\nusing namespace ns::inner  // walkers\r\n    ;\r\nvoid Walk(Iterator* it) {\r\n  it->Next();\r\n}\r\n";
+const CPP_WALK_PAST_A_DIRECTIVE_CRLF: &str = "#include \"glob.h\"\r\n#include \"ns/holder.h\"\r\nusing namespace ns::inner;\r\nvoid Walk(Iterator* it) {\r\n  it->Next();\r\n}\r\n";
+const CPP_WALK_PAST_A_DIRECTIVE_WITH_A_BLOCK_COMMENT_CRLF: &str = "#include \"glob.h\"\r\n#include \"ns/holder.h\"\r\nusing namespace ns::inner /* c */;\r\nvoid Walk(Iterator* it) {\r\n  it->Next();\r\n}\r\n";
+const CPP_WALK_PAST_A_DECLARATION_WITH_A_LINE_COMMENT_CRLF: &str = "#include \"glob.h\"\r\n#include \"ns/holder.h\"\r\nusing ns::inner::Iterator  // walkers\r\n    ;\r\nvoid Walk(Iterator* it) {\r\n  it->Next();\r\n}\r\n";
+const CPP_WALK_THROUGH_A_NAMESPACE_ALIAS_WITH_A_LINE_COMMENT_ENDING_IN_A_SPACE: &str = "#include \"glob.h\"\n#include \"ns/holder.h\"\nnamespace ni = ns::inner // c \n;\nvoid Walk(ni::Iterator* it) {\n  it->Next();\n}\n";
+const CPP_WALK_THROUGH_A_NAMESPACE_ALIAS_WITH_A_LINE_COMMENT_CRLF: &str = "#include \"glob.h\"\r\n#include \"ns/holder.h\"\r\nnamespace ni = ns::inner // c\r\n;\r\nvoid Walk(ni::Iterator* it) {\r\n  it->Next();\r\n}\r\n";
+
+/// A using-directive whose `;` comes past a line comment ending in a space.
+pub fn cpp_directive_past_a_line_comment_ending_in_a_space_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(
+        CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_ENDING_IN_A_SPACE,
+    )
+}
+
+/// [`cpp_directive_past_a_line_comment_ending_in_a_space_gains_a_class`]
+/// the other way.
+pub fn cpp_directive_past_a_line_comment_ending_in_a_space_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(
+        CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_ENDING_IN_A_SPACE,
+    )
+}
+
+/// A using-directive whose `;` comes past a line comment ending in a tab.
+pub fn cpp_directive_past_a_line_comment_ending_in_a_tab_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_ENDING_IN_A_TAB)
+}
+
+/// [`cpp_directive_past_a_line_comment_ending_in_a_tab_gains_a_class`] the
+/// other way.
+pub fn cpp_directive_past_a_line_comment_ending_in_a_tab_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_ENDING_IN_A_TAB)
+}
+
+/// A using-directive whose `;` comes past an empty line comment and a
+/// space.
+pub fn cpp_directive_past_an_empty_line_comment_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(
+        CPP_WALK_PAST_A_DIRECTIVE_WITH_AN_EMPTY_LINE_COMMENT_AND_A_SPACE,
+    )
+}
+
+/// [`cpp_directive_past_an_empty_line_comment_gains_a_class`] the other
+/// way.
+pub fn cpp_directive_past_an_empty_line_comment_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(
+        CPP_WALK_PAST_A_DIRECTIVE_WITH_AN_EMPTY_LINE_COMMENT_AND_A_SPACE,
+    )
+}
+
+/// A using-directive whose `;` comes past two line comments, the second
+/// ending in a space.
+pub fn cpp_directive_past_two_line_comments_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(
+        CPP_WALK_PAST_A_DIRECTIVE_WITH_TWO_LINE_COMMENTS_ENDING_IN_A_SPACE,
+    )
+}
+
+/// [`cpp_directive_past_two_line_comments_gains_a_class`] the other way.
+pub fn cpp_directive_past_two_line_comments_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(
+        CPP_WALK_PAST_A_DIRECTIVE_WITH_TWO_LINE_COMMENTS_ENDING_IN_A_SPACE,
+    )
+}
+
+/// A using-directive whose `;` comes past a line comment in Chinese.
+pub fn cpp_directive_past_a_line_comment_in_chinese_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_IN_CHINESE)
+}
+
+/// [`cpp_directive_past_a_line_comment_in_chinese_gains_a_class`] the other
+/// way.
+pub fn cpp_directive_past_a_line_comment_in_chinese_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_IN_CHINESE)
+}
+
+/// A using-directive whose `;` comes past a line comment ending in an
+/// accented letter.
+pub fn cpp_directive_past_a_line_comment_ending_in_an_accent_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(
+        CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_ENDING_IN_AN_ACCENT,
+    )
+}
+
+/// [`cpp_directive_past_a_line_comment_ending_in_an_accent_gains_a_class`]
+/// the other way.
+pub fn cpp_directive_past_a_line_comment_ending_in_an_accent_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(
+        CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_ENDING_IN_AN_ACCENT,
+    )
+}
+
+/// A using-directive whose `;` comes past a line comment ending in an
+/// emoji.
+pub fn cpp_directive_past_a_line_comment_ending_in_an_emoji_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(
+        CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_ENDING_IN_AN_EMOJI,
+    )
+}
+
+/// [`cpp_directive_past_a_line_comment_ending_in_an_emoji_gains_a_class`]
+/// the other way.
+pub fn cpp_directive_past_a_line_comment_ending_in_an_emoji_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(
+        CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_ENDING_IN_AN_EMOJI,
+    )
+}
+
+/// A using-directive whose `;` comes past a line comment ending in a
+/// no-break space.
+pub fn cpp_directive_past_a_line_comment_ending_in_a_no_break_space_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(
+        CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_ENDING_IN_A_NO_BREAK_SPACE,
+    )
+}
+
+/// [`cpp_directive_past_a_line_comment_ending_in_a_no_break_space_gains_a_class`]
+/// the other way.
+pub fn cpp_directive_past_a_line_comment_ending_in_a_no_break_space_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(
+        CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_ENDING_IN_A_NO_BREAK_SPACE,
+    )
+}
+
+/// A using-directive whose `;` comes past a line comment in Chinese that
+/// ends in ASCII.
+pub fn cpp_directive_past_a_line_comment_in_chinese_then_ascii_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(
+        CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_IN_CHINESE_THEN_ASCII,
+    )
+}
+
+/// [`cpp_directive_past_a_line_comment_in_chinese_then_ascii_gains_a_class`]
+/// the other way.
+pub fn cpp_directive_past_a_line_comment_in_chinese_then_ascii_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(
+        CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_IN_CHINESE_THEN_ASCII,
+    )
+}
+
+/// A using-directive whose `;` comes past a line comment, in a file whose
+/// lines end in CRLF.
+pub fn cpp_directive_past_a_line_comment_in_a_crlf_file_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_CRLF)
+}
+
+/// [`cpp_directive_past_a_line_comment_in_a_crlf_file_gains_a_class`] the
+/// other way.
+pub fn cpp_directive_past_a_line_comment_in_a_crlf_file_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_CRLF)
+}
+
+/// A using-directive in a file whose lines end in CRLF.
+pub fn cpp_directive_in_a_crlf_file_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALK_PAST_A_DIRECTIVE_CRLF)
+}
+
+/// [`cpp_directive_in_a_crlf_file_gains_a_class`] the other way.
+pub fn cpp_directive_in_a_crlf_file_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALK_PAST_A_DIRECTIVE_CRLF)
+}
+
+/// A using-directive whose `;` comes past a block comment, in a file whose
+/// lines end in CRLF.
+pub fn cpp_directive_past_a_block_comment_in_a_crlf_file_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALK_PAST_A_DIRECTIVE_WITH_A_BLOCK_COMMENT_CRLF)
+}
+
+/// [`cpp_directive_past_a_block_comment_in_a_crlf_file_gains_a_class`] the
+/// other way.
+pub fn cpp_directive_past_a_block_comment_in_a_crlf_file_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALK_PAST_A_DIRECTIVE_WITH_A_BLOCK_COMMENT_CRLF)
+}
+
+/// A using-declaration whose `;` comes past a line comment, in a file whose
+/// lines end in CRLF.
+pub fn cpp_using_declaration_past_a_line_comment_in_a_crlf_file_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALK_PAST_A_DECLARATION_WITH_A_LINE_COMMENT_CRLF)
+}
+
+/// [`cpp_using_declaration_past_a_line_comment_in_a_crlf_file_gains_a_class`]
+/// the other way.
+pub fn cpp_using_declaration_past_a_line_comment_in_a_crlf_file_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALK_PAST_A_DECLARATION_WITH_A_LINE_COMMENT_CRLF)
+}
+
+/// A class comes into `ns::inner` while `walk` writes `ni::Iterator` under
+/// a namespace alias `ni` of it whose `;` comes past a line comment: no
+/// call reaches a method either way, as on a fresh index.
+fn cpp_class_comes_past_a_commented_namespace_alias(walk: &'static str) -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("glob.h", CPP_GLOBAL_ITERATOR)
+        .file("ns/holder.h", CPP_INNER_HOLDER)
+        .file("walk.cc", walk)
+        .write("ns/inner/iter2.h", CPP_INNER_ITERATOR)
+        .no_edge_after("function Walk", "calls", "method Iterator::Next")
+}
+
+/// [`cpp_class_comes_past_a_commented_namespace_alias`] the other way.
+fn cpp_class_goes_past_a_commented_namespace_alias(walk: &'static str) -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("glob.h", CPP_GLOBAL_ITERATOR)
+        .file("ns/holder.h", CPP_INNER_HOLDER)
+        .file("walk.cc", walk)
+        .file("ns/inner/iter2.h", CPP_INNER_ITERATOR)
+        .remove("ns/inner/iter2.h")
+        .no_edge_after("function Walk", "calls", "method Iterator::Next")
+}
+
+/// A namespace alias whose `;` comes past a line comment ending in a space.
+pub fn cpp_namespace_alias_past_a_line_comment_ending_in_a_space_gains_a_class() -> Case {
+    cpp_class_comes_past_a_commented_namespace_alias(
+        CPP_WALK_THROUGH_A_NAMESPACE_ALIAS_WITH_A_LINE_COMMENT_ENDING_IN_A_SPACE,
+    )
+}
+
+/// [`cpp_namespace_alias_past_a_line_comment_ending_in_a_space_gains_a_class`]
+/// the other way.
+pub fn cpp_namespace_alias_past_a_line_comment_ending_in_a_space_loses_a_class() -> Case {
+    cpp_class_goes_past_a_commented_namespace_alias(
+        CPP_WALK_THROUGH_A_NAMESPACE_ALIAS_WITH_A_LINE_COMMENT_ENDING_IN_A_SPACE,
+    )
+}
+
+/// A namespace alias whose `;` comes past a line comment, in a file whose
+/// lines end in CRLF.
+pub fn cpp_namespace_alias_past_a_line_comment_in_a_crlf_file_gains_a_class() -> Case {
+    cpp_class_comes_past_a_commented_namespace_alias(
+        CPP_WALK_THROUGH_A_NAMESPACE_ALIAS_WITH_A_LINE_COMMENT_CRLF,
+    )
+}
+
+/// [`cpp_namespace_alias_past_a_line_comment_in_a_crlf_file_gains_a_class`]
+/// the other way.
+pub fn cpp_namespace_alias_past_a_line_comment_in_a_crlf_file_loses_a_class() -> Case {
+    cpp_class_goes_past_a_commented_namespace_alias(
+        CPP_WALK_THROUGH_A_NAMESPACE_ALIAS_WITH_A_LINE_COMMENT_CRLF,
+    )
+}
+
+// The resolver's using pattern reads `\s` as Unicode white space: a no-break
+// space, an ideographic space or a vertical tab between a using's words is
+// white space to it.
+macro_rules! cpp_walk_past_a_spaced_using {
+    ($space:literal) => {
+        [
+            cpp_walk_past_a_using!(concat!("using", $space, "namespace ns::inner;\n")),
+            cpp_walk_past_a_using!(concat!("using namespace", $space, "ns::inner;\n")),
+            cpp_walk_past_a_using!(concat!(
+                "using namespace ns",
+                $space,
+                "::",
+                $space,
+                "inner;\n"
+            )),
+            cpp_walk_past_a_using!(concat!("using namespace ns::inner", $space, ";\n")),
+        ]
+    };
+}
+const CPP_WALKS_PAST_A_USING_SPACED_BY_A_NO_BREAK_SPACE: [&str; 4] =
+    cpp_walk_past_a_spaced_using!("\u{a0}");
+const CPP_WALKS_PAST_A_USING_SPACED_BY_AN_IDEOGRAPHIC_SPACE: [&str; 4] =
+    cpp_walk_past_a_spaced_using!("\u{3000}");
+const CPP_WALKS_PAST_A_USING_SPACED_BY_A_VERTICAL_TAB: [&str; 4] =
+    cpp_walk_past_a_spaced_using!("\u{b}");
+
+/// A using-directive with a no-break space after `using`.
+pub fn cpp_directive_spaced_by_a_no_break_space_after_using_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_A_NO_BREAK_SPACE[0])
+}
+
+/// [`cpp_directive_spaced_by_a_no_break_space_after_using_gains_a_class`]
+/// the other way.
+pub fn cpp_directive_spaced_by_a_no_break_space_after_using_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_A_NO_BREAK_SPACE[0])
+}
+
+/// A using-directive with a no-break space after `namespace`.
+pub fn cpp_directive_spaced_by_a_no_break_space_after_namespace_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_A_NO_BREAK_SPACE[1])
+}
+
+/// [`cpp_directive_spaced_by_a_no_break_space_after_namespace_gains_a_class`]
+/// the other way.
+pub fn cpp_directive_spaced_by_a_no_break_space_after_namespace_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_A_NO_BREAK_SPACE[1])
+}
+
+/// A using-directive with no-break spaces around its path's `::`.
+pub fn cpp_directive_spaced_by_a_no_break_space_around_its_scope_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_A_NO_BREAK_SPACE[2])
+}
+
+/// [`cpp_directive_spaced_by_a_no_break_space_around_its_scope_gains_a_class`]
+/// the other way.
+pub fn cpp_directive_spaced_by_a_no_break_space_around_its_scope_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_A_NO_BREAK_SPACE[2])
+}
+
+/// A using-directive with a no-break space before its `;`.
+pub fn cpp_directive_spaced_by_a_no_break_space_before_its_end_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_A_NO_BREAK_SPACE[3])
+}
+
+/// [`cpp_directive_spaced_by_a_no_break_space_before_its_end_gains_a_class`]
+/// the other way.
+pub fn cpp_directive_spaced_by_a_no_break_space_before_its_end_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_A_NO_BREAK_SPACE[3])
+}
+
+/// A using-directive with an ideographic space after `using`.
+pub fn cpp_directive_spaced_by_an_ideographic_space_after_using_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_AN_IDEOGRAPHIC_SPACE[0])
+}
+
+/// [`cpp_directive_spaced_by_an_ideographic_space_after_using_gains_a_class`]
+/// the other way.
+pub fn cpp_directive_spaced_by_an_ideographic_space_after_using_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_AN_IDEOGRAPHIC_SPACE[0])
+}
+
+/// A using-directive with an ideographic space after `namespace`.
+pub fn cpp_directive_spaced_by_an_ideographic_space_after_namespace_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_AN_IDEOGRAPHIC_SPACE[1])
+}
+
+/// [`cpp_directive_spaced_by_an_ideographic_space_after_namespace_gains_a_class`]
+/// the other way.
+pub fn cpp_directive_spaced_by_an_ideographic_space_after_namespace_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_AN_IDEOGRAPHIC_SPACE[1])
+}
+
+/// A using-directive with ideographic spaces around its path's `::`.
+pub fn cpp_directive_spaced_by_an_ideographic_space_around_its_scope_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_AN_IDEOGRAPHIC_SPACE[2])
+}
+
+/// [`cpp_directive_spaced_by_an_ideographic_space_around_its_scope_gains_a_class`]
+/// the other way.
+pub fn cpp_directive_spaced_by_an_ideographic_space_around_its_scope_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_AN_IDEOGRAPHIC_SPACE[2])
+}
+
+/// A using-directive with an ideographic space before its `;`.
+pub fn cpp_directive_spaced_by_an_ideographic_space_before_its_end_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_AN_IDEOGRAPHIC_SPACE[3])
+}
+
+/// [`cpp_directive_spaced_by_an_ideographic_space_before_its_end_gains_a_class`]
+/// the other way.
+pub fn cpp_directive_spaced_by_an_ideographic_space_before_its_end_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_AN_IDEOGRAPHIC_SPACE[3])
+}
+
+/// A using-directive with a vertical tab after `using`.
+pub fn cpp_directive_spaced_by_a_vertical_tab_after_using_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_A_VERTICAL_TAB[0])
+}
+
+/// [`cpp_directive_spaced_by_a_vertical_tab_after_using_gains_a_class`] the
+/// other way.
+pub fn cpp_directive_spaced_by_a_vertical_tab_after_using_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_A_VERTICAL_TAB[0])
+}
+
+/// A using-directive with a vertical tab after `namespace`.
+pub fn cpp_directive_spaced_by_a_vertical_tab_after_namespace_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_A_VERTICAL_TAB[1])
+}
+
+/// [`cpp_directive_spaced_by_a_vertical_tab_after_namespace_gains_a_class`]
+/// the other way.
+pub fn cpp_directive_spaced_by_a_vertical_tab_after_namespace_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_A_VERTICAL_TAB[1])
+}
+
+/// A using-directive with vertical tabs around its path's `::`.
+pub fn cpp_directive_spaced_by_a_vertical_tab_around_its_scope_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_A_VERTICAL_TAB[2])
+}
+
+/// [`cpp_directive_spaced_by_a_vertical_tab_around_its_scope_gains_a_class`]
+/// the other way.
+pub fn cpp_directive_spaced_by_a_vertical_tab_around_its_scope_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_A_VERTICAL_TAB[2])
+}
+
+/// A using-directive with a vertical tab before its `;`.
+pub fn cpp_directive_spaced_by_a_vertical_tab_before_its_end_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_A_VERTICAL_TAB[3])
+}
+
+/// [`cpp_directive_spaced_by_a_vertical_tab_before_its_end_gains_a_class`]
+/// the other way.
+pub fn cpp_directive_spaced_by_a_vertical_tab_before_its_end_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_A_VERTICAL_TAB[3])
+}
+
 const CPP_ITERATOR_WITH_CONSTRUCTORS: &str = "namespace ns {\nclass Iterator {\n public:\n  Iterator() {}\n  explicit Iterator(int n) {}\n  void Next() {}\n};\n}  // namespace ns\n";
 const CPP_INNER_ITERATOR_WITH_CONSTRUCTORS: &str = "namespace ns {\nnamespace inner {\nclass Iterator {\n public:\n  Iterator() {}\n  explicit Iterator(int n) {}\n  void Prev() {}\n};\n}  // namespace inner\n}  // namespace ns\n";
 const CPP_ALIAS_IN_ANOTHER_NAMESPACE: &str = "#include \"ns/iter.h\"\nusing namespace ns;\nnamespace other {\nusing It = Iterator;\n}  // namespace other\n";

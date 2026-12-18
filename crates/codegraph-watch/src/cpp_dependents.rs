@@ -5000,6 +5000,77 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn a_using_past_any_line_comment_is_one_the_file_test_reads() {
+        let mut seeds = Seeds::default();
+        seeds
+            .targets
+            .entry("Iterator".to_string())
+            .or_default()
+            .push(target("ns::inner::Iterator", "ns/inner/iter2.h"));
+        let lookups = lookups(&[("Iterator", "glob.h")]);
+        let tests = seeds.name_tests(&lookups);
+        let test = |using: &str, line_end: &str| {
+            let text = format!(
+                "#include \"glob.h\"\n{using}void Walk(Iterator* it) {{\n  it->Next();\n}}\n"
+            )
+            .replace('\n', line_end);
+            let last = i64::try_from(text.lines().count()).unwrap_or(i64::MAX);
+            let span = |id: &str, kind: NodeKind, name: &str, lines: (i64, i64)| {
+                codegraph_store::queries::NodeNamesSpan {
+                    id: id.to_string(),
+                    kind,
+                    name: name.to_string(),
+                    qualified_name: name.to_string(),
+                    start_line: lines.0,
+                    end_line: lines.1,
+                }
+            };
+            let nodes: HashMap<String, Vec<codegraph_store::queries::NodeNamesSpan>> = [(
+                "walk.cc".to_string(),
+                vec![
+                    span("file:walk.cc", NodeKind::File, "walk.cc", (1, last)),
+                    span("function:w", NodeKind::Function, "Walk", (last - 2, last)),
+                ],
+            )]
+            .into();
+            seeds.file_test(&lookups, &tests, &["walk.cc"], &[text.as_str()], &nodes)
+        };
+        // A line comment is white space to the resolver whatever it ends
+        // in, and so is a run of block comments.
+        let runs = format!("using namespace ns::inner {};\n", "/*c*/ ".repeat(200));
+        for (using, line_end) in [
+            ("using namespace ns::inner  // walkers \n    ;\n", "\n"),
+            ("using namespace ns::inner  // walkers\t\n    ;\n", "\n"),
+            ("using namespace ns::inner // \n;\n", "\n"),
+            ("using namespace ns::inner // a\n// b \n;\n", "\n"),
+            ("using namespace ns::inner  // walkers\n    ;\n", "\r\n"),
+            ("using ns::inner::Iterator  // walkers\n    ;\n", "\r\n"),
+            ("using namespace ns::inner  // 内部命名空间\n    ;\n", "\n"),
+            ("using namespace ns::inner  // café\n    ;\n", "\n"),
+            ("using namespace ns::inner  // ok 👍\n    ;\n", "\n"),
+            ("using namespace ns::inner  // walkers\u{a0}\n    ;\n", "\n"),
+            ("using namespace ns::inner  // \u{b}\n    ;\n", "\n"),
+            (runs.as_str(), "\n"),
+        ] {
+            assert_eq!(test(using, line_end), FileTest::MayChange, "{using:?}");
+        }
+    }
+
+    #[test]
+    fn usings_spaced_by_any_white_space_are_read_as_the_resolver_reads_them() {
+        for space in ["\u{a0}", "\u{3000}", "\u{b}", "\u{c}", "\u{2028}", "\u{85}"] {
+            let usings = usings_of(&format!(
+                "using{space}namespace{space}ns{space}::{space}inner{space};\nusing{space}ns{space}::{space}Slice{space};\nnamespace{space}ni{space}={space}ns::inner;\n"
+            ));
+            assert_eq!(usings.directives, ["ns::inner"], "{space:?}");
+            assert_eq!(usings.declarations, ["ns::Slice"], "{space:?}");
+            let mut names: Vec<&str> = usings.names.iter().map(String::as_str).collect();
+            names.sort_unstable();
+            assert_eq!(names, ["Slice", "ni"], "{space:?}");
+        }
+    }
+
     /// Steps of the file-level test over one walker in `zzz` that writes `n`
     /// names qualified through `n` namespaces `a{i}`, each holding an
     /// unchanged `Iterator` a header declares, when `ns::inner::Iterator`
