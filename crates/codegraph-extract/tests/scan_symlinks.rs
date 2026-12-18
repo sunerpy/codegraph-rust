@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::SystemTime;
 
 use codegraph_extract::ExtractOptions;
-use codegraph_extract::engine::{LinkKind, ScanProjectResult, scan_project_with_stats};
+use codegraph_extract::engine::{LinkKind, NamePrune, ScanProjectResult, scan_project_with_stats};
 
 fn sandbox(tag: &str) -> PathBuf {
     static COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -513,4 +513,196 @@ fn tempfile_in(parent: &Path) -> std::io::Result<PathBuf> {
     ));
     fs::create_dir(&dir)?;
     Ok(dir)
+}
+
+/// The watcher rechecks each link it knows with `resolve_link`. For every
+/// link that its own resolution alone decides, it answers exactly what the
+/// scan follows: the kind and the canonical target of a followed link, and
+/// `None` for a broken link, a link to the project root or an ancestor, and
+/// (on Unix) a link through a directory without its search bit or to one
+/// that cannot be listed.
+#[test]
+fn resolve_link_answers_what_the_scan_follows() {
+    let base = sandbox("resolve");
+    let project = base.join("proj");
+    touch(&project, "a.ts", "export const a = 1;\n");
+    touch(&base, "out/lib/x.ts", "export const x = 1;\n");
+    touch(&base, "out/y.ts", "export const y = 1;\n");
+    let mut names = Vec::new();
+    for (name, target, dir) in [
+        ("dir", base.join("out/lib"), true),
+        ("file.ts", base.join("out/y.ts"), false),
+        ("dangling", base.join("out/none"), true),
+        ("dangling.ts", base.join("out/none.ts"), false),
+        ("up", base.clone(), true),
+        ("root", project.clone(), true),
+    ] {
+        if !link(&target, &project.join(name), dir) {
+            return;
+        }
+        names.push(name);
+    }
+    #[cfg(unix)]
+    let locked = {
+        use std::os::unix::fs::PermissionsExt as _;
+        touch(&base, "locked/lib/z.ts", "export const z = 1;\n");
+        touch(&base, "shut/w.ts", "export const w = 1;\n");
+        assert!(link_dir(&base.join("locked/lib"), &project.join("locked")));
+        assert!(link_dir(&base.join("shut"), &project.join("shut")));
+        names.extend(["locked", "shut"]);
+        fs::set_permissions(base.join("locked"), fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(base.join("shut"), fs::Permissions::from_mode(0o000)).unwrap();
+        [base.join("locked"), base.join("shut")]
+    };
+
+    let result = scan(&project);
+    let canonical_root = fs::canonicalize(&project).unwrap();
+    let answers = names
+        .iter()
+        .map(|name| {
+            let followed = result
+                .links
+                .iter()
+                .find(|link| link.relative == *name)
+                .map(|link| (link.kind, link.canonical.clone()));
+            let resolved = codegraph_extract::resolve_link(&canonical_root, &project.join(name));
+            (*name, resolved, followed)
+        })
+        .collect::<Vec<_>>();
+    #[cfg(unix)]
+    for dir in locked {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let _ = fs::remove_dir_all(&base);
+    for (name, resolved, followed) in &answers {
+        assert_eq!(resolved, followed, "{name}: resolve_link and the scan");
+    }
+    let followed = answers
+        .iter()
+        .filter(|(_, _, followed)| followed.is_some())
+        .map(|(name, _, _)| *name)
+        .collect::<Vec<_>>();
+    // No mode keeps root out, so as root the scan follows those two as well.
+    #[cfg(unix)]
+    let root = {
+        use std::os::unix::fs::MetadataExt as _;
+        let probe = sandbox("resolve-owner");
+        let uid = fs::metadata(&probe).unwrap().uid();
+        let _ = fs::remove_dir_all(&probe);
+        uid == 0
+    };
+    #[cfg(not(unix))]
+    let root = false;
+    let expected: &[&str] = if root {
+        &["dir", "file.ts", "locked", "shut"]
+    } else {
+        &["dir", "file.ts"]
+    };
+    assert_eq!(followed, expected, "the links the scan follows");
+}
+
+/// The scan lists every link it meets and does not follow, below a followed
+/// link as well, with the kind it read: none for a broken link, or for a
+/// directory link it went on to follow and could not (`up`, to an ancestor
+/// of the project). It never meets a link it prunes by its name: `NamePrune`
+/// answers exactly which of the tree's links the scan never meets, a JVM
+/// package `build` that leads to a directory kept.
+#[test]
+fn the_scan_lists_the_links_it_meets_without_following_them() {
+    let base = sandbox("unfollowed");
+    let project = base.join("proj");
+    touch(&project, "a.ts", "export const a = 1;\n");
+    touch(&project, ".gitignore", "skipped/\n");
+    fs::create_dir_all(project.join("src/main/java/com")).unwrap();
+    fs::create_dir_all(project.join("src/main/java/org")).unwrap();
+    touch(&base, "out/lib/x.ts", "export const x = 1;\n");
+    touch(&base, "out/notes.txt", "notes\n");
+    touch(&base, "out/deps/pkg/index.ts", "export {};\n");
+    touch(&base, "out/jvm/A.java", "class A {}\n");
+    for (at, target, dir) in [
+        (project.join("lib"), base.join("out/lib"), true),
+        (project.join("zagain"), base.join("out/lib"), true),
+        (project.join("dangling"), base.join("out/none"), true),
+        (project.join("up"), base.clone(), true),
+        (project.join("skipped"), base.join("out/deps"), true),
+        (project.join("notes.txt"), base.join("out/notes.txt"), false),
+        (project.join("node_modules"), base.join("out/deps"), true),
+        (project.join("build"), base.join("out/deps"), true),
+        (base.join("out/lib/gone"), base.join("out/none"), true),
+        (
+            base.join("out/lib/node_modules"),
+            base.join("out/deps"),
+            true,
+        ),
+        (
+            project.join("src/main/java/com/build"),
+            base.join("out/jvm"),
+            true,
+        ),
+        (
+            project.join("src/main/java/org/build"),
+            base.join("out/notes.txt"),
+            false,
+        ),
+    ] {
+        if !link(&target, &at, dir) {
+            let _ = fs::remove_dir_all(&base);
+            return;
+        }
+    }
+    let options = ExtractOptions::default();
+    let result = scan_project_with_stats(&project, &options).expect("scan");
+    let prune = NamePrune::new(&project, &options);
+    let logical = [
+        "build",
+        "dangling",
+        "lib",
+        "lib/gone",
+        "lib/node_modules",
+        "node_modules",
+        "notes.txt",
+        "skipped",
+        "src/main/java/com/build",
+        "src/main/java/org/build",
+        "up",
+        "zagain",
+    ];
+    let pruned = logical
+        .iter()
+        .map(|relative| (*relative, prune.prunes(relative)))
+        .collect::<Vec<_>>();
+    let _ = fs::remove_dir_all(&base);
+    assert_eq!(
+        link_summary(&result),
+        vec![
+            ("lib".to_string(), LinkKind::Dir),
+            ("src/main/java/com/build".to_string(), LinkKind::Dir),
+        ],
+        "the links followed"
+    );
+    assert_eq!(
+        result
+            .unfollowed_links
+            .iter()
+            .map(|link| (link.relative.as_str(), link.kind))
+            .collect::<Vec<_>>(),
+        vec![
+            ("dangling", None),
+            ("lib/gone", None),
+            ("notes.txt", Some(LinkKind::File)),
+            ("skipped", Some(LinkKind::Dir)),
+            ("up", None),
+            ("zagain", Some(LinkKind::Dir)),
+        ],
+        "the links met and not followed, with the kind the scan read"
+    );
+    for (relative, pruned) in pruned {
+        let met = result.links.iter().any(|link| link.relative == relative)
+            || result
+                .unfollowed_links
+                .iter()
+                .any(|link| link.relative == relative);
+        assert_eq!(pruned, !met, "{relative}: pruned by name, and never met");
+    }
 }

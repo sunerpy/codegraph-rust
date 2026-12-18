@@ -37,4 +37,5 @@ pub use engine::{
     is_extraction_warning, is_play_routes_file, unstorable_notice,
 };
 pub use ext_config::ExtensionOverrides;
+pub use links::resolve_link;
 pub use lua_loaders::LuaLoaders;
