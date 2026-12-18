@@ -7226,6 +7226,41 @@ pub fn cpp_directive_commented_in_its_path_loses_a_class() -> Case {
     cpp_commented_using_loses_a_class(CPP_WALK_PAST_A_DIRECTIVE_COMMENTED_IN_ITS_PATH)
 }
 
+const CPP_ITERATOR_WITH_CONSTRUCTORS: &str = "namespace ns {\nclass Iterator {\n public:\n  Iterator() {}\n  explicit Iterator(int n) {}\n  void Next() {}\n};\n}  // namespace ns\n";
+const CPP_INNER_ITERATOR_WITH_CONSTRUCTORS: &str = "namespace ns {\nnamespace inner {\nclass Iterator {\n public:\n  Iterator() {}\n  explicit Iterator(int n) {}\n  void Prev() {}\n};\n}  // namespace inner\n}  // namespace ns\n";
+const CPP_ALIAS_IN_ANOTHER_NAMESPACE: &str = "#include \"ns/iter.h\"\nusing namespace ns;\nnamespace other {\nusing It = Iterator;\n}  // namespace other\n";
+const CPP_CONSTRUCTION_THROUGH_AN_ALIAS: &str = "#include \"other/alias.h\"\nnamespace zzz {\nvoid Make() {\n  other::It x(1);\n  (void)x;\n}\n}  // namespace zzz\n";
+
+/// A construction through an alias whose type no scope around the alias
+/// holds a class of: the owner is the only class of the name, until another
+/// namespace's comes, and then neither, as neither is around the alias.
+pub fn cpp_construction_through_an_alias_gains_a_rival_owner() -> Case {
+    cpp_lookup_gains_a_class(
+        &[
+            ("ns/iter.h", CPP_ITERATOR_WITH_CONSTRUCTORS),
+            ("other/alias.h", CPP_ALIAS_IN_ANOTHER_NAMESPACE),
+            ("walk.cc", CPP_CONSTRUCTION_THROUGH_AN_ALIAS),
+        ],
+        "ns/inner/iter2.h",
+        CPP_INNER_ITERATOR_WITH_CONSTRUCTORS,
+        ("function zzz::Make", "method ns::Iterator::Iterator"),
+    )
+}
+
+/// [`cpp_construction_through_an_alias_gains_a_rival_owner`] the other way.
+pub fn cpp_construction_through_an_alias_loses_a_rival_owner() -> Case {
+    cpp_lookup_loses_a_class(
+        &[
+            ("ns/iter.h", CPP_ITERATOR_WITH_CONSTRUCTORS),
+            ("other/alias.h", CPP_ALIAS_IN_ANOTHER_NAMESPACE),
+            ("walk.cc", CPP_CONSTRUCTION_THROUGH_AN_ALIAS),
+        ],
+        "ns/inner/iter2.h",
+        CPP_INNER_ITERATOR_WITH_CONSTRUCTORS,
+        ("function zzz::Make", "method ns::Iterator::Iterator"),
+    )
+}
+
 /// More classes than one SQLite expression may test a reference's name
 /// against (its depth limit is 1000), all in one header.
 static CPP_MANY_CLASSES: LazyLock<String> = LazyLock::new(|| {
