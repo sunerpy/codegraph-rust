@@ -348,3 +348,55 @@ fn a_file_level_test_reads_the_spans_and_the_names_through_another_at_once() {
             .is_empty()
     );
 }
+
+#[test]
+fn names_through_more_needles_than_one_expression_holds_are_one_list() {
+    let mut store = TempStore::open("lane-many-needles");
+    store
+        .upsert_nodes(&[file_node("a.py"), file_node("b.py")])
+        .expect("nodes");
+    // More needles than SQLite's expression depth (1000) lets one statement
+    // OR together, many of them inside another (`N1` in `N10`, `N100`).
+    let needles: Vec<String> = (0..1200).map(|index| format!("N{index}")).collect();
+    let in_file = |file: &str, name: String, line: i64| UnresolvedRef {
+        line,
+        file_path: file.to_string(),
+        from_node_id: format!("file:{file}"),
+        ..parked(&name)
+    };
+    let mut refs = Vec::new();
+    for index in (0..1200).step_by(7) {
+        let line = i64::try_from(index).expect("line");
+        refs.push(in_file("a.py", format!("x.N{index}"), line));
+        refs.push(in_file("a.py", format!("N{index}"), line));
+        refs.push(in_file("b.py", format!("ns::N{index}::make"), line));
+        refs.push(in_file("b.py", format!("y->M{index}"), line));
+    }
+    store.insert_unresolved_refs(&refs).expect("park refs");
+    // More files than one statement's share of the parameters, most of them
+    // with no reference.
+    let mut files: Vec<String> = (0..700).map(|index| format!("f{index}.py")).collect();
+    files.push("b.py".to_string());
+    files.insert(350, "a.py".to_string());
+    let through = store
+        .stored_ref_names_through(&files, &needles)
+        .expect("names through every needle");
+    let through_another =
+        |name: &str| name.contains('.') || name.contains("->") || name.contains("::");
+    for file in ["a.py", "b.py"] {
+        let expected: Vec<_> = store
+            .stored_ref_names_of_file(file)
+            .expect("ref names")
+            .into_iter()
+            .filter(|reference| {
+                through_another(&reference.reference_name)
+                    && needles
+                        .iter()
+                        .any(|needle| reference.reference_name.contains(needle.as_str()))
+            })
+            .collect();
+        assert_eq!(expected.len(), 172, "{file}");
+        assert_eq!(through[file], expected, "{file}");
+    }
+    assert_eq!(through.len(), 2);
+}
