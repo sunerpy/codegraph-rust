@@ -37,9 +37,18 @@
 //!   where it is written may reach the type ([`Lookups::may_find`],
 //!   [`Lookups::may_construct`]): a class in a namespace no code around the
 //!   call is in, and no using of the file names, changes no site the
-//!   namespace's own class of that name answers. The work goes with the
-//!   sites so found, not with the files mentioning the name, of which a
-//!   common class name has many.
+//!   namespace's own class of that name answers. An `auto` range-`for`
+//!   over a name has the element its declaration writes, looked up where
+//!   that declaration is ([`element_may_change`]). A file is first told as a
+//!   whole, from its text and the store's nodes of all the files at once
+//!   ([`Seeds::file_test`]): one with no node in the type's namespace, no
+//!   path through it, no qualified writing the lookup reads past it, and no
+//!   function, class or alias the only-namesake fallback may run from
+//!   writing the name is not read at all, nor are its references; the
+//!   references naming the type through a member access or as a qualifier
+//!   are read from the store first ([`Seeds::refs_may_change`]). The work
+//!   goes with the sites and files so found, not with the files mentioning
+//!   the name, of which a common class name has many.
 //! - **Gained methods:** a typed call on a class that surely lacks the
 //!   method waits unresolved (#2530), and the sync's retry by a name's tail
 //!   takes at most a ceiling of such calls. A method a class (or a base of
@@ -804,6 +813,11 @@ impl CppChanges {
     /// file whole on `bootstrap`, otherwise the lanes of the module
     /// documentation, the name lane also taking the namespace rows'
     /// `namespace_names`. `reindexed` files resolve anyway and are left out.
+    ///
+    /// `stored_refs` says whether the declared-type lane's sites of a file
+    /// come from its stored references (`cpp_declared_type_sites`), which
+    /// the lane's file-level test then reads ([`Seeds::refs_may_change`]).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn dependent_files(
         &self,
         store: &Store,
@@ -812,6 +826,7 @@ impl CppChanges {
         reindexed: &HashSet<String>,
         bootstrap: bool,
         namespace_names: &HashSet<String>,
+        stored_refs: &dyn Fn(&str) -> bool,
     ) -> Result<CppDependents> {
         if !bootstrap
             && self.headers.is_empty()
@@ -875,7 +890,7 @@ impl CppChanges {
                     else {
                         continue;
                     };
-                    if mentions(&text, &names) {
+                    if !names.is_empty() && mentions(&text, &names) {
                         out.insert(file.path.clone());
                         if is_header_path(&file.path) {
                             out.extend(
@@ -886,7 +901,7 @@ impl CppChanges {
                                     .cloned(),
                             );
                         }
-                    } else if mentions(&text, &declared_names) {
+                    } else if declared_names.iter().any(|name| writes_name(&text, name)) {
                         mentioning.insert(file.path.clone(), text);
                     }
                 }
@@ -895,7 +910,16 @@ impl CppChanges {
                 Ok((_, SourceText::Text(text))) => Some(text),
                 _ => None,
             };
-            reads = declared_type_reads(&mentioning, &sources, &out, &declared, read);
+            reads = declared_type_reads(
+                store,
+                &mentioning,
+                &sources,
+                &out,
+                &declared,
+                &lookups,
+                stored_refs,
+                read,
+            )?;
             gained_sites = gained_method_sites(store, &touched.gained, &lookups, read)?;
         }
         out.retain(|file| !reindexed.contains(file));
@@ -1131,6 +1155,587 @@ impl Seeds {
             }
         }
     }
+}
+
+/// The kinds of the nodes whose lines a class lookup is made from, or whose
+/// scope one is made from: a calling function's (its own declarations, a
+/// range's element, a construction's owner), a class's (its base clause, a
+/// data member its methods or an `auto` loop read), a function's (the return
+/// type an `auto` loop's range reads) and an alias's (the type it names).
+const SCOPE_KINDS: [NodeKind; 6] = [
+    NodeKind::Function,
+    NodeKind::Method,
+    NodeKind::Class,
+    NodeKind::Struct,
+    NodeKind::Union,
+    NodeKind::TypeAlias,
+];
+
+/// [`SCOPE_KINDS`] and the kinds a C/C++ reference is made from besides,
+/// for the file-level test's nodes.
+const SCOPE_AND_CALLER_KINDS: [NodeKind; 7] = [
+    NodeKind::Function,
+    NodeKind::Method,
+    NodeKind::Class,
+    NodeKind::Struct,
+    NodeKind::Union,
+    NodeKind::TypeAlias,
+    NodeKind::File,
+];
+
+impl Seeds {
+    /// Whether a target may be narrowed file by file
+    /// ([`Self::file_test`]): one whose sites can be told apart, not
+    /// put behind a namespace macro's prefix, and in a namespace.
+    fn file_test_applies(&self) -> bool {
+        self.targets.values().flatten().any(file_narrowable)
+    }
+
+    /// For each target the file-level test narrows, the scopes of the
+    /// unchanged C++ classes of its name a lookup sees from any file (one a
+    /// header declares): a class lookup from inside one of them finds that
+    /// class before the only-namesake fallback, and a construction's owner
+    /// choice takes it over any other namesake ([`Lookups::may_construct`]).
+    fn held_scopes(&self, lookups: &Lookups) -> HashMap<String, Vec<String>> {
+        let mut by_name: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (qualified, declarations) in &lookups.unchanged {
+            let name = qualified.rsplit("::").next().unwrap_or(qualified);
+            if self.targets.contains_key(name)
+                && declarations
+                    .iter()
+                    .any(|d| d.cpp && d.class_like && !is_source_file(&d.file))
+            {
+                by_name.entry(name).or_default().push(qualified);
+            }
+        }
+        let mut out = HashMap::new();
+        for (name, targets) in &self.targets {
+            for target in targets.iter().filter(|target| file_narrowable(target)) {
+                let mut scopes: Vec<String> = by_name
+                    .get(name.as_str())
+                    .into_iter()
+                    .flatten()
+                    .filter(|qualified| **qualified != target.qualified)
+                    .map(|qualified| parent_scope(qualified).to_string())
+                    .collect();
+                scopes.sort_unstable();
+                scopes.dedup();
+                out.insert(target.qualified.clone(), scopes);
+            }
+        }
+        out
+    }
+
+    /// Whether a reference of `file` may resolve otherwise now that the
+    /// seeds came or went, told for the file as a whole before its texts are
+    /// read for receivers: `texts` are its own and its headers' (`paths`),
+    /// and `nodes` hold each text's nodes ([`FileTest`]).
+    ///
+    /// An open seed counts wherever it is written. For a target the lookup
+    /// can be told apart for ([`file_narrowable`]), a class lookup of its
+    /// name (`cpp_class_written`, for a receiver's declared or held type, an
+    /// `auto` loop's element, a base or a construction's owner choice) may
+    /// move from a text only where [`target_may_change_file`] says. A
+    /// reference naming a seed through a member access or as a qualifier is
+    /// one the site test reads by its name ([`site_may_change`]): the own
+    /// text writing a seed so ([`writes_seed_through`]) sends the file to
+    /// its stored references ([`Self::refs_may_change`]).
+    fn file_test(
+        &self,
+        lookups: &Lookups,
+        held: &HashMap<String, Vec<String>>,
+        paths: &[&str],
+        texts: &[&str],
+        nodes: &HashMap<String, Vec<codegraph_store::queries::NodeNamesSpan>>,
+    ) -> FileTest {
+        if self
+            .open
+            .iter()
+            .any(|name| texts.iter().any(|text| writes_name(text, name)))
+        {
+            return FileTest::MayChange;
+        }
+        let text_nodes: Vec<&[codegraph_store::queries::NodeNamesSpan]> = paths
+            .iter()
+            .map(|path| nodes.get(*path).map_or(&[][..], Vec::as_slice))
+            .collect();
+        let mut through = false;
+        for (name, targets) in &self.targets {
+            // Where each text writes the name, read once for every test.
+            let offsets: Vec<Vec<usize>> = texts
+                .iter()
+                .map(|text| name_offsets(text, name).collect())
+                .collect();
+            if offsets.iter().all(Vec::is_empty) {
+                continue;
+            }
+            for target in targets {
+                if target_may_change_file(
+                    target,
+                    name,
+                    lookups,
+                    held.get(&target.qualified).map_or(&[][..], Vec::as_slice),
+                    texts,
+                    &offsets,
+                    &text_nodes,
+                ) {
+                    return FileTest::MayChange;
+                }
+            }
+            through |= texts
+                .first()
+                .is_some_and(|own| writes_seed_through(own, name, &offsets[0]));
+        }
+        if through {
+            FileTest::ReadRefs
+        } else {
+            FileTest::Unchanged
+        }
+    }
+
+    /// Whether one of `refs`, the stored references of `file` that name a
+    /// seed through a member access or a qualifier, may resolve otherwise,
+    /// by its own site test ([`site_may_change`], made from a node of
+    /// `nodes`, the file's own), the file's texts (`texts`) read for the
+    /// names a using-declaration or a namespace alias brings in. A name no
+    /// reference to a member or a qualified name writes (a lambda's text, a
+    /// temporary's arguments: `(`, `[`, `{`, `;`, quotes or a line break
+    /// in it, an `operator` aside) is none receiver inference or a qualified
+    /// match reads: `parse_method_call` takes `[\w.]+` before a method's
+    /// name, a qualified name is names and `::`.
+    fn refs_may_change(
+        &self,
+        lookups: &Lookups,
+        file: &str,
+        texts: &[&str],
+        nodes: &[codegraph_store::queries::NodeNamesSpan],
+        refs: &[codegraph_store::queries::StoredRefName],
+    ) -> bool {
+        let refs: Vec<&codegraph_store::queries::StoredRefName> = refs
+            .iter()
+            .filter(|reference| {
+                reference.reference_name.contains("operator")
+                    || !reference
+                        .reference_name
+                        .contains(['(', ')', '[', ']', '{', '}', ';', '"', '\'', '\n'])
+            })
+            .collect();
+        if refs.is_empty() {
+            return false;
+        }
+        let from: HashMap<&str, FromNode> = nodes
+            .iter()
+            .map(|node| (node.id.as_str(), from_node_of(node)))
+            .collect();
+        let firsts: BTreeSet<&str> = refs
+            .iter()
+            .filter_map(|reference| identifiers(&reference.reference_name).next())
+            .collect();
+        let names: HashSet<String> = firsts
+            .into_iter()
+            .filter(|first| texts.iter().any(|text| may_bring_in(text, first)))
+            .map(str::to_string)
+            .collect();
+        let reads = FileReads {
+            usings: Usings {
+                names,
+                ..Usings::default()
+            },
+            ..FileReads::default()
+        };
+        refs.iter().any(|reference| {
+            site_may_change(
+                self,
+                lookups,
+                &reads,
+                &[],
+                file,
+                &reference.reference_name,
+                reference.reference_kind,
+                from.get(reference.site.from_node_id.as_str()),
+                reference.site.line,
+            )
+        })
+    }
+}
+
+/// What the file-level test makes of a file ([`Seeds::file_test`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileTest {
+    /// A reference may resolve otherwise: the file is read for receivers.
+    MayChange,
+    /// None may.
+    Unchanged,
+    /// Only one its stored references hold may.
+    ReadRefs,
+}
+
+/// Whether `text` writes the seed `name` (at each of `offsets`) as a
+/// reference reads it through another name: next to a member access (`.`,
+/// `->`), as a qualifier (`name::`, `name<T>::`), or in a qualifier's
+/// template arguments (`Box<name>::`), past white space; a block comment
+/// next to it counts.
+fn writes_seed_through(text: &str, name: &str, offsets: &[usize]) -> bool {
+    let bytes = text.as_bytes();
+    let skip = |mut at: usize| {
+        while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        at
+    };
+    let back = |mut at: usize| {
+        while at > 0 && bytes[at - 1].is_ascii_whitespace() {
+            at -= 1;
+        }
+        at
+    };
+    offsets.iter().any(|&at| {
+        let before = back(at);
+        if (before > 0 && bytes[before - 1] == b'.')
+            || (before >= 2 && matches!(&bytes[before - 2..before], b"->" | b"*/"))
+        {
+            return true;
+        }
+        let mut after = skip(at + name.len());
+        let rest = &bytes[after..];
+        if rest.starts_with(b".")
+            || rest.starts_with(b"->")
+            || rest.starts_with(b"::")
+            || rest.starts_with(b"/*")
+        {
+            return true;
+        }
+        let limit = (after + 512).min(bytes.len());
+        if rest.starts_with(b"<") {
+            // Its own template arguments (`Box<T>::Make`): past them.
+            let mut depth = 0usize;
+            while after < limit {
+                match bytes[after] {
+                    b'<' => depth += 1,
+                    b'>' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            let next = skip(after + 1);
+                            return bytes[next..].starts_with(b"::")
+                                || bytes[next..].starts_with(b"/*");
+                        }
+                    }
+                    b';' | b'{' | b'}' => return false,
+                    _ => {}
+                }
+                after += 1;
+            }
+            return false;
+        }
+        if !(rest.starts_with(b">") || rest.starts_with(b",")) {
+            return false;
+        }
+        // A template argument: on to where the lists around it close.
+        let mut depth = 0usize;
+        while after < limit {
+            match bytes[after] {
+                b'<' => depth += 1,
+                b'>' if depth > 0 => depth -= 1,
+                b'>' => {
+                    let next = skip(after + 1);
+                    let rest = &bytes[next..];
+                    if rest.starts_with(b"::") || rest.starts_with(b"/*") {
+                        return true;
+                    }
+                    if !(rest.starts_with(b">") || rest.starts_with(b",")) {
+                        return false;
+                    }
+                    after = next;
+                    continue;
+                }
+                b';' | b'{' | b'}' => return false,
+                _ => {}
+            }
+            after += 1;
+        }
+        false
+    })
+}
+
+/// Whether `text` may bring the name `name` in for a class lookup as
+/// `cpp_supertypes::usings_in` reads one: the last name of a
+/// using-declaration (`using a::name;`) or a namespace alias (`namespace
+/// name = …`), its tokens next to each other past white space.
+fn may_bring_in(text: &str, name: &str) -> bool {
+    let bytes = text.as_bytes();
+    name_offsets(text, name).any(|at| {
+        let mut before = at;
+        while before > 0 && bytes[before - 1].is_ascii_whitespace() {
+            before -= 1;
+        }
+        let mut after = at + name.len();
+        while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+            after += 1;
+        }
+        let next = bytes.get(after).copied();
+        (next == Some(b';') && before >= 2 && &bytes[before - 2..before] == b"::")
+            || (next == Some(b'=')
+                && bytes[..before].ends_with(b"namespace")
+                && (before == 9 || {
+                    let byte = bytes[before - 10];
+                    !(byte == b'_' || byte.is_ascii_alphanumeric())
+                }))
+    })
+}
+
+/// Whether the file-level test narrows `target`: one whose sites can be
+/// told apart ([`Target::narrowable`]), not put behind a namespace macro's
+/// prefix, and declared in a namespace (a global class is found from
+/// anywhere no nearer one is).
+fn file_narrowable(target: &Target) -> bool {
+    target.narrowable && !target.macro_prefixed && !parent_scope(&target.qualified).is_empty()
+}
+
+/// Whether a class lookup of `name` the `texts` write (with `nodes`, each
+/// text's) may find `target` or find it no more, as `cpp_class_written`
+/// looks a name up from where a receiver's declared or held type, an `auto`
+/// loop's element, a base or a construction is written: inside the
+/// target's namespace (a node of a text in it), through what a text writes
+/// of the namespace ([`writes_namespace_path`]: a using-directive, a
+/// using-declaration, a qualified name through it), by `::name` (the
+/// global scope's, or by its tail), as a template's member, through a first
+/// segment an alias or a using names ([`qualified_writing`]), or by the
+/// only-namesake fallback from a scope no unchanged class of the name a
+/// header declares is around (`held`), from the lines of a function, class
+/// or alias there that write the name alone. A text read as text (comments
+/// and literals included) holds at least what the lookups read.
+#[allow(clippy::too_many_arguments)]
+fn target_may_change_file(
+    target: &Target,
+    name: &str,
+    lookups: &Lookups,
+    held: &[String],
+    texts: &[&str],
+    offsets: &[Vec<usize>],
+    nodes: &[&[codegraph_store::queries::NodeNamesSpan]],
+) -> bool {
+    if !file_narrowable(target) {
+        return true;
+    }
+    let enclosing = parent_scope(&target.qualified);
+    let within = |scope: &str, outer: &str| {
+        outer.is_empty()
+            || scope == outer
+            || scope
+                .strip_prefix(outer)
+                .is_some_and(|rest| rest.starts_with("::"))
+    };
+    if nodes
+        .iter()
+        .flat_map(|nodes| nodes.iter())
+        .any(|node| node.kind != NodeKind::File && within(&node.qualified_name, enclosing))
+    {
+        return true;
+    }
+    let last = enclosing.rsplit("::").next().unwrap_or(enclosing);
+    if texts
+        .iter()
+        .any(|text| writes_namespace_path(text, last, name))
+    {
+        return true;
+    }
+    let mut firsts: BTreeSet<&str> = BTreeSet::new();
+    for (text, offsets) in texts.iter().zip(offsets) {
+        match qualified_writing(text, offsets) {
+            Some(written) => firsts.extend(written),
+            None => return true,
+        }
+    }
+    if firsts.into_iter().any(|first| {
+        lookups.namespace_aliases.contains(first)
+            || lookups.alias_names.contains(first)
+            || texts.iter().any(|text| may_bring_in(text, first))
+    }) {
+        return true;
+    }
+    // The fallback reads a name written alone (a qualified one is looked up
+    // by the rules above): where no `::` comes right before it.
+    let covered = |scope: &str| held.iter().any(|outer| within(scope, outer));
+    for ((text, offsets), nodes) in texts.iter().zip(offsets).zip(nodes) {
+        let bytes = text.as_bytes();
+        let alone: Vec<usize> = offsets
+            .iter()
+            .copied()
+            .filter(|&at| {
+                let mut before = at;
+                while before > 0
+                    && bytes[before - 1] != b'\n'
+                    && bytes[before - 1].is_ascii_whitespace()
+                {
+                    before -= 1;
+                }
+                !(before >= 2 && &bytes[before - 2..before] == b"::")
+            })
+            .collect();
+        let mut lines: Option<Vec<i64>> = None;
+        for node in nodes.iter().filter(|node| SCOPE_KINDS.contains(&node.kind)) {
+            // A class's base clause never finds the class itself.
+            if covered(parent_scope(&node.qualified_name)) && node.name != name {
+                continue;
+            }
+            let lines = lines.get_or_insert_with(|| name_lines(text, &alone));
+            let end = if node.end_line != 0 {
+                node.end_line
+            } else {
+                node.start_line
+            };
+            // A declaration begun above a line is read over six lines.
+            let start = node
+                .start_line
+                .saturating_sub(i64::try_from(DECLARATION_LINES).unwrap_or(i64::MAX));
+            if lines.iter().any(|&line| start <= line && line <= end) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// [`FromNode`] of a node as the store holds it.
+fn from_node_of(node: &codegraph_store::queries::NodeNamesSpan) -> FromNode {
+    FromNode {
+        is_file: node.kind == NodeKind::File,
+        qualified: node.qualified_name.clone(),
+        function_start: matches!(node.kind, NodeKind::Method | NodeKind::Function)
+            .then_some(node.start_line),
+    }
+}
+
+/// Whether `text` writes the name `name` as a whole word.
+fn writes_name(text: &str, name: &str) -> bool {
+    !name.is_empty() && text.contains(name) && writes_path(text, name)
+}
+
+/// Each whole-word occurrence of `name` in `text`, with its byte offset.
+fn name_offsets<'t>(text: &'t str, name: &'t str) -> impl Iterator<Item = usize> + 't {
+    let bytes = text.as_bytes();
+    let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
+    let found = !name.is_empty() && text.contains(name);
+    found
+        .then(|| text.match_indices(name))
+        .into_iter()
+        .flatten()
+        .map(|(at, _)| at)
+        .filter(move |&at| {
+            (at == 0 || !is_name(bytes[at - 1]))
+                && bytes
+                    .get(at + name.len())
+                    .is_none_or(|&byte| !is_name(byte))
+        })
+}
+
+/// The lines (1-based) of `text` the byte `offsets` (ascending) are on.
+fn name_lines(text: &str, offsets: &[usize]) -> Vec<i64> {
+    let bytes = text.as_bytes();
+    let mut lines = Vec::new();
+    let (mut line, mut counted) = (1i64, 0usize);
+    for &at in offsets {
+        line +=
+            i64::try_from(bytes[counted..at].iter().filter(|&&b| b == b'\n').count()).unwrap_or(0);
+        counted = at;
+        lines.push(line);
+    }
+    lines
+}
+
+/// Whether `text` writes a path through the namespace whose last segment is
+/// `last` to the class `name` (`blob_db::Slice`, the segment after a
+/// namespace's last being the class's own name in any path to it), or ends
+/// a statement with it (`using namespace a::blob_db;`, `namespace b =
+/// blob_db;`, the paths a using-directive or a namespace alias writes, read
+/// as `cpp_supertypes::usings_in` reads them: across lines), past white
+/// space; a block comment in between counts.
+fn writes_namespace_path(text: &str, last: &str, name: &str) -> bool {
+    let bytes = text.as_bytes();
+    let skip = |mut at: usize| {
+        while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        at
+    };
+    let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
+    name_offsets(text, last).any(|at| {
+        let after = skip(at + last.len());
+        let rest = &bytes[after..];
+        if rest.starts_with(b";") || rest.starts_with(b"/*") {
+            return true;
+        }
+        if !rest.starts_with(b"::") {
+            return false;
+        }
+        let next = skip(after + 2);
+        let rest = &bytes[next..];
+        rest.starts_with(b"/*")
+            || (rest.starts_with(name.as_bytes())
+                && rest.get(name.len()).is_none_or(|&byte| !is_name(byte)))
+    })
+}
+
+/// How `text` writes a name at each of `offsets` qualified, in a way a
+/// class lookup reads without the target's namespace written before `::`
+/// ([`written_path`] on its line): `None` when one reaches by its own
+/// writing, `::name` (by its tail, any namesake), a template's member
+/// (`Box<T>::name`, which the declared-type lane reads as any) or past a
+/// comment; otherwise the first segments of its qualified writings, of
+/// which one reaches when a namespace alias names it (the file's or the
+/// project's, which `cpp_class_written` reads for `::a::name` too), a type
+/// alias does (a construction spelled through an alias is the alias's,
+/// `resolve_cpp_constructor`) or a using of the texts may bring it in.
+fn qualified_writing<'t>(text: &'t str, offsets: &[usize]) -> Option<BTreeSet<&'t str>> {
+    let bytes = text.as_bytes();
+    let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
+    let back = |mut at: usize| {
+        while at > 0 && bytes[at - 1] != b'\n' && bytes[at - 1].is_ascii_whitespace() {
+            at -= 1;
+        }
+        at
+    };
+    let mut firsts = BTreeSet::new();
+    // A block comment ending right before may hide a `::`.
+    let comment_ends = |at: usize| at >= 2 && &bytes[at - 2..at] == b"*/";
+    for &at in offsets {
+        let mut cursor = back(at);
+        let mut first: Option<&str> = None;
+        loop {
+            if comment_ends(cursor) {
+                return None;
+            }
+            if cursor < 2 || &bytes[cursor - 2..cursor] != b"::" {
+                break;
+            }
+            let before = back(cursor - 2);
+            if comment_ends(before) || (before > 0 && bytes[before - 1] == b'>') {
+                return None;
+            }
+            if before == 0 || !is_name(bytes[before - 1]) {
+                // `::name` reads by its tail; `::a::name` only through `a`.
+                first?;
+                break;
+            }
+            let mut start = before;
+            while start > 0 && is_name(bytes[start - 1]) {
+                start -= 1;
+            }
+            first = Some(&text[start..before]);
+            cursor = back(start);
+        }
+        firsts.extend(first);
+    }
+    Some(firsts)
+}
+
+/// Whether `text` writes `name` qualified so that a class lookup may reach
+/// a target through it ([`qualified_writing`]), the first segments
+/// `named` says reach.
+#[cfg(test)]
+fn qualified_writing_may_reach(text: &str, name: &str, named: &dyn Fn(&str) -> bool) -> bool {
+    let offsets: Vec<usize> = name_offsets(text, name).collect();
+    qualified_writing(text, &offsets).is_none_or(|firsts| firsts.into_iter().any(named))
 }
 
 /// Whether an alias `alias` (qualified) declared as `declaration` may name
@@ -1532,6 +2137,11 @@ pub(crate) struct FileReads {
     usings: Usings,
     /// The headers whose texts follow the file's own, in order.
     headers: Vec<String>,
+    /// What the texts write for a class lookup, the file's and its headers'
+    /// together, none of it taken as surely read ([`Usings::sure`] empty):
+    /// for an `auto` loop's element, which is looked up where its range is
+    /// declared, in the file or in a header ([`element_may_change`]).
+    loose: Usings,
 }
 
 /// How a receiver's declarations write a seed: each written path ending in
@@ -1542,13 +2152,155 @@ pub(crate) struct FileReads {
 struct Readings {
     any: bool,
     written: BTreeSet<String>,
+    /// A written path that is no container's element: one not in the first
+    /// template argument of a sequence ([`in_sequence_argument`]).
+    non_element: bool,
+    /// The ranges whose element type this is: `(range, text, line)`, an
+    /// `auto` range-`for` on line `line` (1-based) of text `text` over the
+    /// name `range` ([`element_may_change`]).
+    elements: Vec<(String, usize, i64)>,
 }
 
 impl Readings {
     fn add(&mut self, other: &Readings) {
         self.any |= other.any;
+        self.non_element |= other.non_element;
         self.written.extend(other.written.iter().cloned());
+        for element in &other.elements {
+            if !self.elements.contains(element) {
+                self.elements.push(element.clone());
+            }
+        }
     }
+}
+
+/// The standard library's, abseil's and the widely used project containers
+/// whose element is their first template argument
+/// (`cpp_receivers::CPP_LIBRARY_SEQUENCES`, `CPP_PROJECT_SEQUENCES`).
+const SEQUENCES: &[&str] = &[
+    "vector",
+    "list",
+    "forward_list",
+    "deque",
+    "set",
+    "multiset",
+    "unordered_set",
+    "unordered_multiset",
+    "array",
+    "span",
+    "initializer_list",
+    "Span",
+    "InlinedVector",
+    "FixedArray",
+    "flat_hash_set",
+    "node_hash_set",
+    "btree_set",
+    "btree_multiset",
+    "RepeatedField",
+    "RepeatedPtrField",
+    "autovector",
+];
+
+/// Whether the type written at byte `start` of `line` (code) is in the
+/// first template argument of a sequence ([`SEQUENCES`]), through any
+/// templates around it (`std::vector<Slice*>`,
+/// `autovector<std::unique_ptr<Slice>>`): what an `auto` loop over a range
+/// of such a type has as its element, as `cpp_range_element_of` reads it,
+/// written where the range's type is. The list must open on the line.
+fn in_sequence_argument(line: &str, start: usize) -> bool {
+    let bytes = line.as_bytes();
+    let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
+    let mut depth = 0usize;
+    let mut first = true;
+    let mut at = start.min(bytes.len());
+    while at > 0 {
+        at -= 1;
+        match bytes[at] {
+            b'>' => depth += 1,
+            b'<' if depth > 0 => depth -= 1,
+            b'<' => {
+                let mut end = at;
+                while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+                    end -= 1;
+                }
+                let mut begin = end;
+                while begin > 0 && is_name(bytes[begin - 1]) {
+                    begin -= 1;
+                }
+                if first && SEQUENCES.contains(&&line[begin..end]) {
+                    return true;
+                }
+                // The template is one argument of the list around it.
+                first = true;
+                at = begin;
+            }
+            b',' if depth == 0 => first = false,
+            b';' | b'{' | b'}' | b'(' | b')' | b'=' if depth == 0 => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The name an `auto` range-`for`'s range is, when it is one
+/// (`cpp_range_expression`, then `cpp_expression_type`): `items`,
+/// `this->items`, `*items`, `(items)`, read from the loop's `:` at byte
+/// `colon` of `lines[0]` on to the header's closing `)`, over at most
+/// [`RANGE_LINES`] lines, `None` past them or at a literal.
+fn range_name(lines: &[String], colon: usize) -> Option<String> {
+    let mut depth = 1usize;
+    let mut range = String::new();
+    'lines: for (offset, line) in lines.iter().take(RANGE_LINES).enumerate() {
+        let from = if offset == 0 { colon + 1 } else { 0 };
+        for c in line.get(from..)?.chars() {
+            match c {
+                '"' | '\'' => return None,
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break 'lines;
+                    }
+                }
+                _ => {}
+            }
+            range.push(c);
+        }
+        range.push(' ');
+    }
+    if depth != 0 {
+        return None;
+    }
+    let mut text = range.trim();
+    loop {
+        if text.starts_with('(') && text.ends_with(')') {
+            let mut open = 0usize;
+            let closes_first = text.char_indices().all(|(at, c)| {
+                match c {
+                    '(' => open += 1,
+                    ')' => open -= 1,
+                    _ => {}
+                }
+                open > 0 || at == text.len() - 1
+            });
+            if closes_first {
+                text = text[1..text.len() - 1].trim();
+                continue;
+            }
+        }
+        if let Some(rest) = text.strip_prefix('*') {
+            text = rest.trim();
+            continue;
+        }
+        break;
+    }
+    let name = text
+        .strip_prefix("this")
+        .and_then(|rest| rest.trim_start().strip_prefix("->"))
+        .map_or(text, str::trim_start);
+    let mut words = identifiers(name);
+    let word = words.next()?;
+    (word == name && words.next().is_none()).then(|| word.to_string())
 }
 
 /// A line that gives a receiver [`Readings`]: line `line` (1-based) of
@@ -1576,6 +2328,85 @@ pub(crate) struct FileNodes {
     pub(crate) by_id: HashMap<String, FromNode>,
     functions: Vec<(i64, i64, String)>,
     classes: Vec<(i64, i64, String)>,
+    /// The functions and classes whose lines hold each line, built on first
+    /// use ([`FileNodes::at_line`]).
+    lines: std::cell::OnceCell<LineIndex>,
+}
+
+/// For each line (1-based) up to the last a span ends on, the indexes of the
+/// spans that hold it, as offsets into one list: line `l`'s are
+/// `spans[starts[l - 1]..starts[l]]`.
+#[derive(Debug, Default)]
+struct LineSpans {
+    starts: Vec<usize>,
+    spans: Vec<usize>,
+}
+
+impl LineSpans {
+    fn of(spans: &[(i64, i64, String)]) -> Self {
+        let last = spans.iter().map(|&(_, end, _)| end).max().unwrap_or(0);
+        let lines = usize::try_from(last.max(0)).unwrap_or(0);
+        // The lines `start <= line <= end` of a span, line 1 the first.
+        let range = |&(start, end, _): &(i64, i64, String)| {
+            let first = usize::try_from(start.max(1)).unwrap_or(1);
+            let last = usize::try_from(end.max(0)).unwrap_or(0);
+            first..=last
+        };
+        let mut counts = vec![0usize; lines + 1];
+        for span in spans {
+            for line in range(span) {
+                counts[line] += 1;
+            }
+        }
+        let mut starts = Vec::with_capacity(lines + 1);
+        let mut total = 0usize;
+        for count in counts.iter().skip(1) {
+            starts.push(total);
+            total += count;
+        }
+        starts.push(total);
+        let mut next = starts.clone();
+        let mut out = vec![0usize; total];
+        for (index, span) in spans.iter().enumerate() {
+            for line in range(span) {
+                out[next[line - 1]] = index;
+                next[line - 1] += 1;
+            }
+        }
+        Self { starts, spans: out }
+    }
+
+    fn at(&self, line: i64) -> &[usize] {
+        let Some(index) = usize::try_from(line)
+            .ok()
+            .and_then(|line| line.checked_sub(1))
+        else {
+            return &[];
+        };
+        match (self.starts.get(index), self.starts.get(index + 1)) {
+            (Some(&from), Some(&to)) => &self.spans[from..to],
+            _ => &[],
+        }
+    }
+}
+
+/// [`LineSpans`] of a file's functions and of its classes.
+#[derive(Debug, Default)]
+struct LineIndex {
+    functions: LineSpans,
+    classes: LineSpans,
+}
+
+impl FileNodes {
+    /// The functions and the classes (indexes into their lists) whose lines
+    /// hold `line`.
+    fn at_line(&self, line: i64) -> (&[usize], &[usize]) {
+        let index = self.lines.get_or_init(|| LineIndex {
+            functions: LineSpans::of(&self.functions),
+            classes: LineSpans::of(&self.classes),
+        });
+        (index.functions.at(line), index.classes.at(line))
+    }
 }
 
 /// Whether receiver inference may take `given`, which gives `word` a type,
@@ -1611,16 +2442,12 @@ fn may_read(
         return true;
     };
     let owner = parent_scope(&from.qualified);
-    let within = |&(start, end, _): &(i64, i64, String)| start <= line && line <= end;
-    let callers_class = text
-        .classes
-        .iter()
-        .any(|class| within(class) && class.2 == owner);
+    let (functions, classes) = text.at_line(line);
+    let callers_class = classes.iter().any(|&class| text.classes[class].2 == owner);
     (callers_class && (given.text != 0 || line <= at))
-        || !text
-            .functions
+        || !functions
             .iter()
-            .any(|function| within(function) && function.2 != word)
+            .any(|&function| text.functions[function].2 != word)
 }
 
 /// The constructed type a constructor reference spells
@@ -1798,6 +2625,90 @@ fn site_may_change(
             .written
             .iter()
             .any(|written| written_may_change(written, scope, None))
+        || readings
+            .elements
+            .iter()
+            .any(|element| element_may_change(seeds, lookups, reads, nodes, file, from, element, 0))
+}
+
+/// Whether the element type of the `auto` range-`for` `element` (`(range,
+/// text, line)`, [`Readings::elements`]) may come out otherwise for a call
+/// from `from`, as `cpp_auto_loop_element` reads it: the range is a name
+/// receiver inference reads back from the loop (`cpp_expression_type`), and
+/// its element the first template argument of the sequence that name's
+/// declaration writes (`cpp_range_element_of`), looked up where that
+/// declaration is: the calling function's site when it is the caller's own
+/// or of its class's body (`callers.with_text`), else the class's, its data
+/// member's (`cpp_data_member_type`). So the readings of the name's
+/// declarations the call may read ([`may_read`] from the loop's line) are
+/// looked up from the calling node and from its class, with what all the
+/// texts write ([`FileReads::loose`]); any when the call is from no
+/// function, no such declaration is read, one writes the type as no
+/// sequence's element, or nested loops run deeper than the resolver reads
+/// ranges. A loop in another text gives nothing: receiver inference reads a
+/// range-`for` only on the calling file's own lines
+/// (`infer_cpp_receiver_type`; a header's lines only for a declarator, which
+/// an `auto` loop variable is none of).
+#[allow(clippy::too_many_arguments)]
+fn element_may_change(
+    seeds: &Seeds,
+    lookups: &Lookups,
+    reads: &FileReads,
+    nodes: &[FileNodes],
+    file: &str,
+    from: &FromNode,
+    element: &(String, usize, i64),
+    depth: u32,
+) -> bool {
+    let (range, text, line) = element;
+    if *text != 0 {
+        return false;
+    }
+    if from.function_start.is_none() || depth >= 4 {
+        return true;
+    }
+    let mut declared = Readings::default();
+    let mut read = false;
+    for given in reads.receivers.get(range.as_str()).into_iter().flatten() {
+        if may_read(nodes, Some(from), range, given, *line) {
+            declared.add(&given.readings);
+            read = true;
+        }
+    }
+    if !read || declared.any || declared.non_element {
+        return true;
+    }
+    let scopes = [from.qualified.as_str(), parent_scope(&from.qualified)];
+    declared.written.iter().any(|written| {
+        let name = written
+            .rsplit("::")
+            .map(str::trim)
+            .find(|segment| !segment.is_empty())
+            .unwrap_or_default();
+        seeds.open.contains(name)
+            || seeds.targets.get(name).is_some_and(|targets| {
+                targets.iter().any(|target| {
+                    scopes.iter().any(|scope| {
+                        lookups.may_find(target, written, scope, file, *line, &reads.loose, None)
+                    })
+                })
+            })
+    }) || declared
+        .elements
+        .iter()
+        .any(|inner| element_may_change(seeds, lookups, reads, nodes, file, from, inner, depth + 1))
+}
+
+/// [`Usings`] of `texts` together, none of them surely read.
+fn loose_usings(texts: &[&str]) -> Usings {
+    let mut out = Usings::default();
+    for text in texts {
+        let usings = usings_in(text);
+        out.directives.extend(usings.directives);
+        out.declarations.extend(usings.declarations);
+        out.names.extend(usings.names);
+    }
+    out
 }
 
 /// Add to `names` every alias whose declaration mentions one of them.
@@ -1819,17 +2730,26 @@ fn close_over_aliases(names: &mut HashSet<String>, aliases: &[(String, String, S
 /// same-stem source of such a header, the names its references may read a
 /// declared type through ([`receivers_reading`]): a source reads its own
 /// text and its same-stem headers', as receiver inference does. `whole`
-/// files go whole anyway; `read` reads a source the map lacks.
+/// files go whole anyway; `read` reads a source the map lacks. A file the
+/// file-level test leaves alone ([`Seeds::file_test`], with the store's
+/// nodes of all the files at once, then the stored references of those it
+/// sends there, at once too) is not read further; one whose sites do not
+/// come from its stored references (`stored_refs`) is read whenever its
+/// references would be.
+#[allow(clippy::too_many_arguments)]
 fn declared_type_reads(
+    store: &Store,
     mentioning: &BTreeMap<String, String>,
     sources: &HashMap<&str, Vec<String>>,
     whole: &BTreeSet<String>,
     declared: &Seeds,
+    lookups: &Lookups,
+    stored_refs: &dyn Fn(&str) -> bool,
     read: impl Fn(&str) -> Option<String>,
-) -> BTreeMap<String, FileReads> {
+) -> Result<BTreeMap<String, FileReads>> {
     let mut out = BTreeMap::new();
     if declared.is_empty() || mentioning.is_empty() {
-        return out;
+        return Ok(out);
     }
     // Each source with the mentioning headers it reads.
     let mut headers_of: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
@@ -1845,10 +2765,10 @@ fn declared_type_reads(
     }
     let mut files: BTreeSet<&str> = mentioning.keys().map(String::as_str).collect();
     files.extend(headers_of.keys().copied());
+    files.retain(|file| !whole.contains(*file));
+    // Each file's own text and the headers whose texts follow it.
+    let mut texts_of: Vec<(&str, String, Vec<String>)> = Vec::new();
     for file in files {
-        if whole.contains(file) {
-            continue;
-        }
         let own = match mentioning.get(file) {
             Some(text) => Some(text.clone()),
             None => read(file),
@@ -1856,27 +2776,102 @@ fn declared_type_reads(
         let Some(own) = own else {
             continue;
         };
-        let mut texts = vec![own.as_str()];
-        let mut headers = Vec::new();
-        for header in headers_of.get(file).into_iter().flatten() {
-            if let Some(text) = mentioning.get(*header) {
-                texts.push(text.as_str());
-                headers.push((*header).to_string());
+        let headers = headers_of
+            .get(file)
+            .into_iter()
+            .flatten()
+            .filter(|header| mentioning.contains_key(**header))
+            .map(|header| (*header).to_string())
+            .collect();
+        texts_of.push((file, own, headers));
+    }
+    fn texts_with<'t>(
+        own: &'t str,
+        headers: &[String],
+        mentioning: &'t BTreeMap<String, String>,
+    ) -> Vec<&'t str> {
+        let mut texts = vec![own];
+        texts.extend(
+            headers
+                .iter()
+                .filter_map(|header| mentioning.get(header))
+                .map(String::as_str),
+        );
+        texts
+    }
+    let texts = |own, headers| texts_with(own, headers, mentioning);
+    // The file-level test, with the nodes of every file and header at once.
+    let mut keep: Vec<bool> = vec![true; texts_of.len()];
+    if declared.file_test_applies() {
+        let mut text_files: BTreeSet<&str> = BTreeSet::new();
+        for (file, _, headers) in &texts_of {
+            text_files.insert(file);
+            text_files.extend(headers.iter().map(String::as_str));
+        }
+        let text_files: Vec<String> = text_files.into_iter().map(str::to_string).collect();
+        let nodes = store.node_names_and_spans_in_files(&text_files, &SCOPE_AND_CALLER_KINDS)?;
+        let held = declared.held_scopes(lookups);
+        let mut by_refs = Vec::new();
+        for (at, (file, own, headers)) in texts_of.iter().enumerate() {
+            let mut paths = vec![*file];
+            paths.extend(headers.iter().map(String::as_str));
+            match declared.file_test(lookups, &held, &paths, &texts(own, headers), &nodes) {
+                FileTest::MayChange => {}
+                FileTest::Unchanged => keep[at] = false,
+                FileTest::ReadRefs if stored_refs(file) => by_refs.push(at),
+                FileTest::ReadRefs => {}
             }
         }
+        if !by_refs.is_empty() {
+            let ref_files: Vec<String> = by_refs
+                .iter()
+                .map(|&at| texts_of[at].0.to_string())
+                .collect();
+            let mut needles: Vec<String> = declared.targets.keys().cloned().collect();
+            needles.sort_unstable();
+            let refs = store.stored_ref_names_through(&ref_files, &needles)?;
+            for at in by_refs {
+                let (file, own, headers) = &texts_of[at];
+                let own_nodes = nodes.get(*file).map_or(&[][..], Vec::as_slice);
+                let file_refs = refs.get(*file).map_or(&[][..], Vec::as_slice);
+                keep[at] = declared.refs_may_change(
+                    lookups,
+                    file,
+                    &texts(own, headers),
+                    own_nodes,
+                    file_refs,
+                );
+            }
+        }
+    }
+    for ((file, own, headers), keep) in texts_of.iter().zip(keep) {
+        if !keep {
+            continue;
+        }
+        let texts = texts(own, headers);
         let receivers = receivers_reading(&texts, declared);
         if !receivers.is_empty() {
+            // Only an `auto` loop's element reads the texts' usings together.
+            let elements = receivers
+                .values()
+                .flatten()
+                .any(|given| !given.readings.elements.is_empty());
             out.insert(
                 file.to_string(),
                 FileReads {
                     receivers,
-                    usings: usings_of(&own),
-                    headers,
+                    usings: usings_of(own),
+                    headers: headers.clone(),
+                    loose: if elements {
+                        loose_usings(&texts)
+                    } else {
+                        Usings::default()
+                    },
                 },
             );
         }
     }
-    out
+    Ok(out)
 }
 
 /// Bytes that end or open a statement, or close a template argument list:
@@ -2101,6 +3096,7 @@ fn gained_method_sites(
             continue;
         }
         let usings = usings_of(&own);
+        let loose = loose_usings(&texts);
         let mut nodes = vec![from_nodes(store, &file)?];
         for header in &header_paths {
             nodes.push(file_nodes(store, header, false)?);
@@ -2114,6 +3110,7 @@ fn gained_method_sites(
                 receivers: receivers_reading(&texts, classes),
                 usings: usings.clone(),
                 headers: header_paths.clone(),
+                loose: loose.clone(),
             });
             if site_may_change(
                 classes,
@@ -2182,6 +3179,8 @@ struct Flow<'t> {
     reads: Vec<&'t str>,
     /// A range-`for`'s header rather than an `auto` line.
     ranged: bool,
+    /// The name the range-`for`'s range is ([`range_name`]).
+    range: Option<String>,
     /// Its text and line index.
     text: usize,
     index: usize,
@@ -2265,6 +3264,7 @@ fn receivers_reading(texts: &[&str], seeds: &Seeds) -> HashMap<String, Vec<Given
                     let start = word.as_ptr() as usize - line.as_ptr() as usize;
                     match written_path(line, start, start + word.len()) {
                         Some(path) => {
+                            written.non_element |= !in_sequence_argument(line, start);
                             written.written.insert(path);
                         }
                         None => written.any = true,
@@ -2340,6 +3340,7 @@ fn receivers_reading(texts: &[&str], seeds: &Seeds) -> HashMap<String, Vec<Given
                 let from = line.find("for").unwrap_or(0);
                 let mut variables: Vec<&str> = Vec::new();
                 let mut ranged = false;
+                let mut range = None;
                 for (offset, header_line) in header.iter().enumerate() {
                     let start = if offset == 0 { from } else { 0 };
                     let part = header_line.get(start..).unwrap_or("");
@@ -2347,13 +3348,18 @@ fn receivers_reading(texts: &[&str], seeds: &Seeds) -> HashMap<String, Vec<Given
                         Some(colon) => {
                             variables.extend(identifiers(&part[..colon]));
                             ranged = true;
+                            // Receiver inference reads a loop whose `:` is on
+                            // the line it declares its variable on.
+                            if offset == 0 {
+                                range = range_name(&lines[index..], start + colon);
+                            }
                             break;
                         }
                         None => variables.extend(identifiers(part)),
                     }
                 }
                 if ranged && variables.contains(&"auto") {
-                    let range = header
+                    let range_words = header
                         .iter()
                         .flat_map(|line| identifiers(line))
                         .filter(|word| !NOT_RECEIVERS.contains(word))
@@ -2364,8 +3370,9 @@ fn receivers_reading(texts: &[&str], seeds: &Seeds) -> HashMap<String, Vec<Given
                         .collect();
                     flows.push(Flow {
                         given,
-                        reads: range,
+                        reads: range_words,
                         ranged: true,
+                        range,
                         text,
                         index,
                     });
@@ -2376,6 +3383,7 @@ fn receivers_reading(texts: &[&str], seeds: &Seeds) -> HashMap<String, Vec<Given
                     given: words.clone(),
                     reads: words,
                     ranged: false,
+                    range: None,
                     text,
                     index,
                 });
@@ -2389,43 +3397,57 @@ fn receivers_reading(texts: &[&str], seeds: &Seeds) -> HashMap<String, Vec<Given
         }
     }
     // A range-`for`'s variable has the element type of what it reads,
-    // looked up where that is written: read as any; an `auto` line hands a
-    // type on to the loops over what it declares.
+    // looked up where that is written: the element of the name the range is
+    // (its declarations' readings, [`element_may_change`]), else read as any;
+    // an `auto` line hands a type on to the loops over what it declares.
     let mut fired = vec![false; flows.len()];
-    let mut queue: Vec<String> = receivers.keys().chain(&carriers).cloned().collect();
+    let mut typed: HashSet<String> = receivers.keys().chain(&carriers).cloned().collect();
+    let mut queue: Vec<String> = typed.iter().cloned().collect();
+    let mut loops = Vec::new();
     while let Some(word) = queue.pop() {
         for &at in by_word.get(word.as_str()).into_iter().flatten() {
             if std::mem::replace(&mut fired[at], true) {
                 continue;
             }
-            let Flow {
-                given,
-                ranged,
-                text,
-                index,
-                ..
-            } = &flows[at];
-            for given in given {
-                let new = !receivers.contains_key(*given) && !carriers.contains(*given);
-                if *ranged {
-                    give(
-                        &mut receivers,
-                        &[given],
-                        *text,
-                        *index,
-                        &Readings {
-                            any: true,
-                            written: BTreeSet::new(),
-                        },
-                    );
-                } else {
+            let flow = &flows[at];
+            if flow.ranged {
+                loops.push(at);
+            }
+            for given in &flow.given {
+                if !flow.ranged {
                     carriers.insert((*given).to_string());
                 }
-                if new {
+                if typed.insert((*given).to_string()) {
                     queue.push((*given).to_string());
                 }
             }
         }
+    }
+    // An `auto` local's type comes from its initializer, read from wherever
+    // it is written: a range over one is read as any.
+    for at in loops {
+        let Flow {
+            given,
+            range,
+            text,
+            index,
+            ..
+        } = &flows[at];
+        let readings = match range {
+            Some(range) if !carriers.contains(range) => Readings {
+                elements: vec![(
+                    range.clone(),
+                    *text,
+                    i64::try_from(index + 1).unwrap_or(i64::MAX),
+                )],
+                ..Readings::default()
+            },
+            _ => Readings {
+                any: true,
+                ..Readings::default()
+            },
+        };
+        give(&mut receivers, given, *text, *index, &readings);
     }
     receivers
 }
@@ -2685,6 +3707,7 @@ pub(crate) mod tests {
             ),
             usings: Usings::default(),
             headers: Vec::new(),
+            loose: Usings::default(),
         };
         let from = FromNode {
             qualified: "ns::F".to_string(),
@@ -2753,6 +3776,7 @@ pub(crate) mod tests {
             receivers: receivers_reading(&[own, header], &seeds),
             usings: Usings::default(),
             headers: vec!["a.h".to_string()],
+            loose: Usings::default(),
         };
         let spans = |spans: &[(i64, i64, &str)]| {
             spans
@@ -2762,14 +3786,14 @@ pub(crate) mod tests {
         };
         let nodes = [
             FileNodes {
-                by_id: HashMap::new(),
                 functions: spans(&[(1, 3, "F"), (4, 6, "G"), (8, 8, "H"), (9, 9, "I")]),
                 classes: spans(&[(7, 10, "ns::C")]),
+                ..FileNodes::default()
             },
             FileNodes {
-                by_id: HashMap::new(),
                 functions: spans(&[(3, 3, "Make"), (4, 4, "K")]),
                 classes: spans(&[(1, 5, "ns::D")]),
+                ..FileNodes::default()
             },
         ];
         let function = |qualified: &str, start: i64| FromNode {
@@ -3007,6 +4031,153 @@ pub(crate) mod tests {
             "ns::Ptr",
             "using Ptr = MySlice*"
         ));
+    }
+
+    #[test]
+    fn a_text_writes_a_seed_through_its_namespace_or_another_name() {
+        // Through the namespace's last segment, to the class or to a `;`.
+        assert!(writes_namespace_path(
+            "x = blob_db :: Slice();",
+            "blob_db",
+            "Slice"
+        ));
+        assert!(writes_namespace_path(
+            "using namespace ns::blob_db\n;",
+            "blob_db",
+            "Slice"
+        ));
+        assert!(writes_namespace_path(
+            "blob_db /* c */ ::Slice",
+            "blob_db",
+            "Slice"
+        ));
+        assert!(!writes_namespace_path(
+            "blob_db::BlobDBOptions()",
+            "blob_db",
+            "Slice"
+        ));
+        assert!(!writes_namespace_path(
+            "#include \"blob_db/x.h\"\nnamespace blob_db {",
+            "blob_db",
+            "Slice"
+        ));
+        assert!(!writes_namespace_path(
+            "blob_db::SliceX",
+            "blob_db",
+            "Slice"
+        ));
+        // `::Slice`, a template's member, past a block comment, through an alias.
+        let none = |_: &str| false;
+        let aliased = |first: &str| first == "bd";
+        assert!(qualified_writing_may_reach("f(::Slice s)", "Slice", &none));
+        assert!(qualified_writing_may_reach(
+            "typename Box<T>::Slice s",
+            "Slice",
+            &none
+        ));
+        assert!(qualified_writing_may_reach(
+            "ns:: /* x */ Slice s",
+            "Slice",
+            &none
+        ));
+        assert!(qualified_writing_may_reach(
+            "bd::Slice s",
+            "Slice",
+            &aliased
+        ));
+        assert!(qualified_writing_may_reach(
+            "::bd::Slice s",
+            "Slice",
+            &aliased
+        ));
+        assert!(!qualified_writing_may_reach(
+            "ns::Slice s; // Slice",
+            "Slice",
+            &none
+        ));
+        assert!(!qualified_writing_may_reach(
+            "::ns::Slice s",
+            "Slice",
+            &none
+        ));
+        assert!(!qualified_writing_may_reach("Slice s", "Slice", &none));
+        // Next to a member access, as a qualifier or in a qualifier's
+        // template arguments.
+        for text in [
+            "x.Slice()",
+            "x->\n  Slice()",
+            "Slice.size()",
+            "Slice::kMax",
+            "Slice<int>::Make()",
+            "Box<int, Slice>::Type t",
+            "Box<Slice> >::T",
+        ] {
+            let offsets: Vec<usize> = name_offsets(text, "Slice").collect();
+            assert!(writes_seed_through(text, "Slice", &offsets), "{text:?}");
+        }
+        for text in [
+            "ns::Slice s;",
+            "std::vector<Slice> v;",
+            "f(Slice s, int t)",
+            "Slice(a).ToString()",
+            "std::pair<Slice, int> p;",
+            "Slice<int> s;",
+        ] {
+            let offsets: Vec<usize> = name_offsets(text, "Slice").collect();
+            assert!(!writes_seed_through(text, "Slice", &offsets), "{text:?}");
+        }
+        // A using-declaration's last name, a namespace alias's own.
+        assert!(may_bring_in("using a::b ;", "b"));
+        assert!(may_bring_in("namespace\n b = a;", "b"));
+        assert!(!may_bring_in("namespace a = b;", "b"));
+        assert!(!may_bring_in("using b = a::c;", "b"));
+        assert!(!may_bring_in("mynamespace b = a;", "b"));
+    }
+
+    #[test]
+    fn an_auto_loop_over_a_name_has_its_declarations_element() {
+        let range = |text: &str| range_name(&code_lines(text), text.find(':').unwrap());
+        assert_eq!(range("for (auto* x : items_) {").as_deref(), Some("items_"));
+        assert_eq!(
+            range("for (auto& x : *this->items) {").as_deref(),
+            Some("items")
+        );
+        assert_eq!(range("for (auto& x : (items)) {").as_deref(), Some("items"));
+        assert_eq!(
+            range("for (auto& x :\n     items) {").as_deref(),
+            Some("items")
+        );
+        assert_eq!(range("for (auto& x : holder->items()) {"), None);
+        assert_eq!(range("for (auto& x : Make(\"a\")) {"), None);
+        // A container's first template argument, through templates around it.
+        let at = |line: &str, word: &str| in_sequence_argument(line, line.find(word).unwrap());
+        assert!(at("std::vector<Slice*> v;", "Slice"));
+        assert!(at("autovector<std::unique_ptr<Slice>> v;", "Slice"));
+        assert!(at("std::array<Slice, 4> a;", "Slice"));
+        assert!(!at("std::map<int, Slice> m;", "Slice"));
+        assert!(!at("std::map<Slice, int> m;", "Slice"));
+        assert!(!at("Slice* s;", "Slice"));
+        assert!(!at("MyList<Slice> l;", "Slice"));
+        // The loop variable's readings are the range's declaration's.
+        let seeds = Seeds {
+            targets: [(
+                "Iterator".to_string(),
+                vec![target("ns::inner::Iterator", "ns/inner/iter.h")],
+            )]
+            .into(),
+            open: HashSet::new(),
+        };
+        let text = "void W() {\n  std::vector<Iterator*> its;\n  for (auto* it : its) it->Next();\n  auto all = Get();\n  for (auto* a : all) a->Next();\n}\n";
+        let receivers = receivers_reading(&[text], &seeds);
+        let it: Vec<&Given> = receivers["it"].iter().collect();
+        assert_eq!(it.len(), 1);
+        assert!(!it[0].readings.any);
+        assert_eq!(it[0].readings.elements, [("its".to_string(), 0, 3)]);
+        assert!(
+            receivers
+                .get("a")
+                .is_none_or(|given| given.iter().all(|g| g.readings.any))
+        );
     }
 
     #[test]

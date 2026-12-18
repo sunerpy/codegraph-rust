@@ -1907,6 +1907,11 @@ fn sync_paths_with_store(
             &reindexed,
             cpp_bootstrap,
             &namespaces.names,
+            // As `cpp_declared_type_sites` reads a file's sites.
+            &|file: &str| {
+                stored_refs_marker.is_some()
+                    && !resolver.framework_extraction_reads_other_files(file)
+            },
         )?;
         for file in &cpp.files {
             dependent_sites.remove(file);
