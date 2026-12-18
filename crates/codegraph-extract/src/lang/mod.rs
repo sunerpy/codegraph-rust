@@ -16,6 +16,7 @@ mod cpp_preparse;
 mod csharp;
 mod dart;
 mod erlang;
+mod foundation_enums;
 mod gdscript;
 mod go;
 mod java;

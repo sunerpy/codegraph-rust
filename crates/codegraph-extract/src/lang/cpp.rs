@@ -477,8 +477,9 @@ pub(crate) fn pre_parse_cpp_source(source: &str, file_path: &str) -> String {
 
 fn try_pre_parse_cpp_source(source: &str, file_path: &str) -> Option<String> {
     use super::cpp_preparse as passes;
-    let source =
-        passes::flatten_mid_statement_conditionals(&passes::rewrite_cpp_access_macros(source));
+    let source = passes::flatten_mid_statement_conditionals(&passes::rewrite_cpp_access_macros(
+        &super::foundation_enums::rewrite_foundation_enum_macros(source),
+    ));
     let text = |bytes: Vec<u8>| String::from_utf8(bytes).ok();
     let blanked = text(blank_msvc_com_interface_keyword(source.as_bytes().to_vec()))?;
     let blanked = passes::blank_cpp_inline_macros(&passes::blank_cpp_export_macros(&blanked));

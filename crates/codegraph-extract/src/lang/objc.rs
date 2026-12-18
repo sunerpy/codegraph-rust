@@ -81,10 +81,11 @@ impl LanguageSpec for ObjCSpec {
     /// `RCT_EXTERN_C_BEGIN`, reads to the parser as the start of a
     /// declaration: it swallowed the `typedef` below it, and an `@interface`
     /// below it lost its class to error recovery. Blanked as in C++ (#2691),
-    /// by Objective-C's rules, offsets kept.
+    /// by Objective-C's rules, offsets kept. A `typedef NS_ENUM(NSInteger,
+    /// Name) {` is rewritten as `enum Name {` first (#2694).
     fn pre_parse(&self, source: &str, _file_path: &str) -> String {
         crate::lang::cpp_preparse::blank_lone_macro_lines_with(
-            source,
+            &crate::lang::foundation_enums::rewrite_foundation_enum_macros(source),
             &crate::lang::cpp_preparse::OBJC_LONE_MACROS,
         )
     }

@@ -97,6 +97,8 @@ impl LanguageSpec for CSpec {
         include_import(node, source)
     }
     fn pre_parse(&self, source: &str, _file_path: &str) -> String {
+        // `typedef NS_ENUM(NSInteger, Name) {` as `enum Name {` (#2694).
+        let source = &crate::lang::foundation_enums::rewrite_foundation_enum_macros(source);
         let blanked = blank_c_designated_macro_args(source);
         // Upstream's deferral round 2 (#1353), in its order.
         let blanked = crate::lang::c_preparse::blank_c_round_two(&blanked);
