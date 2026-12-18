@@ -772,6 +772,13 @@ pub struct ScanProjectResult {
     /// For each file link whose target sits in a scanned directory: the
     /// target's logical path → the link paths that alias it, sorted.
     pub file_aliases: BTreeMap<String, Vec<String>>,
+    /// Every symlink the scan met and did not follow, sorted by logical path:
+    /// it read what the link leads to and skipped it (broken, to anything but
+    /// a file or a directory, ignored, a directory scanned already, blocked,
+    /// or not source), with what it read ([`UnfollowedLink`]). A link pruned
+    /// by its name ([`NamePrune`]) is never met. Kept in memory for the
+    /// watcher's link recheck; nothing stores it.
+    pub unfollowed_links: Vec<UnfollowedLink>,
     /// Root-relative path of every entry skipped because its name cannot be
     /// stored exactly (a backslash, or not valid Unicode), sorted. Nothing
     /// at or below such an entry is scanned; the list is only reported.
@@ -812,6 +819,17 @@ pub struct FollowedLink {
     pub relative: String,
     pub canonical: PathBuf,
     pub kind: LinkKind,
+}
+
+/// A symlink the scan met and did not follow: its logical path, and what the
+/// scan read it to lead to, a file or a directory, or `None` when it found
+/// the link broken, leading to anything else, or (a directory link it went
+/// on to follow) to a directory it could not resolve or list. Only that kind
+/// is kept, no target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnfollowedLink {
+    pub relative: String,
+    pub kind: Option<LinkKind>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1011,6 +1029,7 @@ pub fn scan_project_with_stats(root: &Path, options: &ExtractOptions) -> Result<
         files: Vec::new(),
         unsupported_by_extension: BTreeMap::new(),
         followed: Vec::new(),
+        met_links: Vec::new(),
         linked_dirs: Vec::new(),
         file_links: Vec::new(),
         unstorable: Vec::new(),
@@ -1058,12 +1077,19 @@ enum EntryDecision {
     },
 }
 
-impl ScanRules<'_> {
+/// The part of [`ScanRules`] that prunes an entry by its name.
+struct NameRules<'a> {
+    root: &'a Path,
+    ignored_dirs: &'a HashSet<&'a str>,
+    reserved_roots: &'a std::collections::BTreeSet<PathBuf>,
+}
+
+impl NameRules<'_> {
     /// Whether the entry `name` at `path` inside `dir` is pruned before its
     /// kind is read: `.git` directly under the root, an exact reserved index
     /// root at any depth, or an `ignore_dirs` name — except a `build` that is a
     /// JVM package segment under a conventional source root (#1642).
-    fn prunes_by_name(
+    fn prunes(
         &self,
         dir: &Path,
         path: &Path,
@@ -1083,6 +1109,68 @@ impl ScanRules<'_> {
             && codegraph_core::config::is_jvm_source_build_dir(relative)
             && resolves_to_dir();
         is_reserved_root_here || (self.ignored_dirs.contains(name) && !jvm_package)
+    }
+}
+
+/// The scan's prune by name ([`NameRules::prunes`]) for one project, asked of
+/// one path at a time. The scan never meets an entry it prunes by name, so it
+/// never reads where a link of that name leads; the watcher's link recheck
+/// leaves such a link alone too.
+pub struct NamePrune<'a> {
+    root: &'a Path,
+    ignored_dirs: HashSet<&'a str>,
+    reserved_roots: std::collections::BTreeSet<PathBuf>,
+}
+
+impl<'a> NamePrune<'a> {
+    /// The prune [`scan_project_with_stats`] applies to `root` under
+    /// `options`.
+    pub fn new(root: &'a Path, options: &'a ExtractOptions) -> Self {
+        Self {
+            root,
+            ignored_dirs: options.ignore_dirs.iter().map(String::as_str).collect(),
+            reserved_roots: codegraph_core::IndexPaths::reserved_index_roots(
+                root,
+                std::env::var("CODEGRAPH_DIR").ok().as_deref(),
+            ),
+        }
+    }
+
+    /// Whether the scan prunes the entry at the stored path `relative` by its
+    /// name, wherever the walk reaches it from.
+    pub fn prunes(&self, relative: &str) -> bool {
+        let (dir, name) = match relative.rsplit_once('/') {
+            Some((parent, name)) => (self.root.join(parent), name),
+            None => (self.root.to_path_buf(), relative),
+        };
+        let path = dir.join(name);
+        NameRules {
+            root: self.root,
+            ignored_dirs: &self.ignored_dirs,
+            reserved_roots: &self.reserved_roots,
+        }
+        .prunes(&dir, &path, name, relative, || {
+            fs::metadata(&path).is_ok_and(|meta| meta.is_dir())
+        })
+    }
+}
+
+impl ScanRules<'_> {
+    /// [`NameRules::prunes`] under these rules.
+    fn prunes_by_name(
+        &self,
+        dir: &Path,
+        path: &Path,
+        name: &str,
+        relative: &str,
+        resolves_to_dir: impl FnOnce() -> bool,
+    ) -> bool {
+        NameRules {
+            root: self.root,
+            ignored_dirs: self.ignored_dirs,
+            reserved_roots: self.reserved_roots,
+        }
+        .prunes(dir, path, name, relative, resolves_to_dir)
     }
 
     fn decide(&self, relative: &str, is_dir: bool, above: GitignoreAncestry) -> EntryDecision {
@@ -1120,6 +1208,9 @@ struct ScanWalk<'a> {
     files: Vec<String>,
     unsupported_by_extension: BTreeMap<String, usize>,
     followed: Vec<FollowedLink>,
+    /// Every symlink met, followed or not: its logical path and the kind it
+    /// read when it met it.
+    met_links: Vec<(String, Option<LinkKind>)>,
     linked_dirs: Vec<String>,
     /// Indexed file links: logical path → canonical target.
     file_links: Vec<(String, PathBuf)>,
@@ -1165,10 +1256,12 @@ impl ScanWalk<'_> {
             // (#935). A broken one, or one to anything but a file or a
             // directory, is skipped.
             let (is_dir, is_link) = if file_type.is_symlink() {
-                match fs::metadata(&path) {
-                    Ok(target) if target.is_dir() => (true, true),
-                    Ok(target) if target.is_file() => (false, true),
-                    _ => continue,
+                let kind = crate::links::link_kind(&path);
+                self.met_links.push((relative.clone(), kind));
+                match kind {
+                    Some(LinkKind::Dir) => (true, true),
+                    Some(LinkKind::File) => (false, true),
+                    None => continue,
                 }
             } else if file_type.is_dir() {
                 (true, false)
@@ -1227,6 +1320,31 @@ impl ScanWalk<'_> {
             .sort_by(|left, right| left.relative.cmp(&right.relative));
         self.linked_dirs.sort();
         self.unstorable.sort();
+        let followed = self
+            .followed
+            .iter()
+            .map(|link| link.relative.as_str())
+            .collect::<HashSet<_>>();
+        let unresolved = self
+            .links
+            .unresolved()
+            .iter()
+            .map(String::as_str)
+            .collect::<HashSet<_>>();
+        let mut unfollowed_links = self
+            .met_links
+            .into_iter()
+            .filter(|(relative, _)| !followed.contains(relative.as_str()))
+            .map(|(relative, kind)| UnfollowedLink {
+                kind: if unresolved.contains(relative.as_str()) {
+                    None
+                } else {
+                    kind
+                },
+                relative,
+            })
+            .collect::<Vec<_>>();
+        unfollowed_links.sort_by(|left, right| left.relative.cmp(&right.relative));
         // A file link aliases its target's logical path when the target sits
         // in a scanned directory, so an edit there can re-index the link too.
         let mut file_aliases = BTreeMap::<String, Vec<String>>::new();
@@ -1257,6 +1375,7 @@ impl ScanWalk<'_> {
             links: self.followed,
             linked_dirs: self.linked_dirs,
             file_aliases,
+            unfollowed_links,
             unstorable: self.unstorable,
         }
     }

@@ -2,6 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -18,7 +20,7 @@ use codegraph_core::IndexPaths;
 use codegraph_core::config::Config;
 use codegraph_core::display::{escape_name, escape_path};
 use codegraph_extract::ExtensionOverrides;
-use codegraph_extract::engine::{LinkKind, ScanProjectResult};
+use codegraph_extract::engine::{LinkKind, NamePrune, ScanProjectResult};
 
 use crate::policy::{WatchPolicy, watch_disabled_reason};
 use crate::sync::{
@@ -476,13 +478,14 @@ fn collect_watch_dirs(root: &Path, policy: &WatchPolicy) -> Vec<PathBuf> {
     collect_watch_tree(root, policy).0
 }
 
-/// [`collect_watch_dirs`], also reporting whether a walked directory holds a
-/// symlink. Symlinks are never followed here: which ones the index follows,
+/// [`collect_watch_dirs`], also listing every symlink in a walked directory,
+/// sorted. Symlinks are never followed here: which ones the index follows,
 /// and under which logical path, is the scan's decision (#935), which
-/// [`LinkState::load`] reads.
-fn collect_watch_tree(root: &Path, policy: &WatchPolicy) -> (Vec<PathBuf>, bool) {
+/// [`LinkState::load`] reads. The link recheck reads each of them again
+/// ([`LinkRecheck`]).
+fn collect_watch_tree(root: &Path, policy: &WatchPolicy) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut dirs = Vec::new();
-    let mut saw_link = false;
+    let mut links = Vec::new();
     // Explicit stack DFS (no recursion) so a deep tree can't blow the stack.
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -498,7 +501,7 @@ fn collect_watch_tree(root: &Path, policy: &WatchPolicy) -> (Vec<PathBuf>, bool)
             // stat syscall via DirEntry); a symlink is only noted.
             let is_dir = match entry.file_type() {
                 Ok(ft) if ft.is_symlink() => {
-                    saw_link = true;
+                    links.push(path);
                     continue;
                 }
                 Ok(ft) => ft.is_dir(),
@@ -526,7 +529,8 @@ fn collect_watch_tree(root: &Path, policy: &WatchPolicy) -> (Vec<PathBuf>, bool)
         }
     }
     dirs.sort();
-    (dirs, saw_link)
+    links.sort();
+    (dirs, links)
 }
 
 /// What one walk of a directory the event loop was told of found.
@@ -720,6 +724,400 @@ impl LinkState {
             .iter()
             .map(|(_, target)| codegraph_core::index_paths::physical_identity_of(target))
             .collect()
+    }
+}
+
+/// How often an idle watcher on Linux or macOS reads each link it knows again
+/// ([`LinkRecheck`]). Windows runs the drift sentinel instead, whose inventory
+/// finds the files such a link adds or drops as well.
+const LINK_RECHECK_INTERVAL: Duration = Duration::from_secs(60);
+
+fn link_recheck_default() -> Option<Duration> {
+    (!cfg!(windows)).then_some(LINK_RECHECK_INTERVAL)
+}
+
+/// One link as [`codegraph_extract::resolve_link`] reads it, the scan's own
+/// judgement, with the physical identity of a directory target: a directory
+/// replaced by another at the same path is watched again, as
+/// [`LinkState::target_identities`] has it.
+type LinkRead = Option<(LinkKind, PathBuf, Option<Vec<u8>>)>;
+
+/// What the link recheck last read of each link the watcher knows, by logical
+/// path, sorted: every link the scan met, followed or not (below a followed
+/// link too), and every link the watch walk of the real tree met that the scan
+/// does not prune by its name. A link can stop or start resolving through a
+/// directory no watch covers (the one above the target of a link that leads
+/// outside the project loses its search bit, or is renamed), and no event
+/// reports that; so an idle watcher reads each link again every
+/// [`LINK_RECHECK_INTERVAL`], and re-reads the links from the scan when one
+/// reads differently. A link the scan prunes by its name, such as a
+/// `node_modules` link, is never read: the scan never reads where it leads
+/// either. Kept in memory only.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct LinkRecheck {
+    reads: Vec<(String, LinkRead)>,
+}
+
+impl LinkRecheck {
+    /// Read each link at the logical paths `relatives`.
+    fn read(reader: &LinkReader<'_>, relatives: impl IntoIterator<Item = String>) -> Self {
+        let mut relatives = relatives.into_iter().collect::<Vec<_>>();
+        relatives.sort();
+        relatives.dedup();
+        let reads = relatives
+            .into_iter()
+            .map(|relative| {
+                let read = reader.read(&relative);
+                (relative, read)
+            })
+            .collect();
+        Self { reads }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.reads.is_empty()
+    }
+
+    /// What was last read of the link at `relative`, when it was read.
+    fn get(&self, relative: &str) -> Option<&LinkRead> {
+        self.reads
+            .binary_search_by(|(known, _)| known.as_str().cmp(relative))
+            .ok()
+            .map(|at| &self.reads[at].1)
+    }
+
+    /// Each link read again: the logical paths of those that read
+    /// differently, or `None` when every one reads as before.
+    fn changed(&self, reader: &LinkReader<'_>) -> Option<Vec<String>> {
+        let changed = self
+            .reads
+            .iter()
+            .filter(|(relative, read)| reader.read(relative) != *read)
+            .map(|(relative, _)| relative.clone())
+            .collect::<Vec<_>>();
+        (!changed.is_empty()).then_some(changed)
+    }
+}
+
+/// Reads the links of one project for the recheck ([`read_link`]); in tests
+/// it counts each read.
+struct LinkReader<'a> {
+    project_root: &'a Path,
+    #[cfg(test)]
+    counts: Option<&'a LinkRecheckCounts>,
+}
+
+impl LinkReader<'_> {
+    fn read(&self, relative: &str) -> LinkRead {
+        #[cfg(test)]
+        if let Some(counts) = self.counts {
+            *counts
+                .reads
+                .lock()
+                .unwrap()
+                .entry(relative.to_string())
+                .or_default() += 1;
+        }
+        read_link(self.project_root, relative)
+    }
+}
+
+fn read_link(project_root: &Path, relative: &str) -> LinkRead {
+    let (kind, target) =
+        codegraph_extract::resolve_link(project_root, &project_root.join(relative))?;
+    let identity = match kind {
+        LinkKind::Dir => codegraph_core::index_paths::physical_identity_of(&target),
+        LinkKind::File => None,
+    };
+    Some((kind, target, identity))
+}
+
+/// What reading the links found.
+#[derive(Debug, Default)]
+struct LoadedLinks {
+    /// The links the index follows.
+    links: LinkState,
+    /// What the next recheck compares each link with.
+    recheck: LinkRecheck,
+    /// A followed link read otherwise than the scan found it: it changed
+    /// while the scan ran, so the next recheck is due at once.
+    unsettled: bool,
+}
+
+/// Read the links again, as a possible link topology change does. With the
+/// recheck on (`previous` holds what it read last), walk the real tree for
+/// the links in it and [`load_links`]; with it off (Windows), read the links
+/// from the scan alone, with no walk and no link read.
+fn reload_links(
+    reader: &LinkReader<'_>,
+    index_paths: &IndexPaths,
+    policy: &WatchPolicy,
+    previous: Option<&LinkRecheck>,
+) -> LoadedLinks {
+    let Some(previous) = previous else {
+        return LoadedLinks {
+            links: LinkState::load(reader.project_root, index_paths, policy),
+            ..LoadedLinks::default()
+        };
+    };
+    #[cfg(test)]
+    if let Some(counts) = reader.counts {
+        counts.walks.fetch_add(1, Ordering::SeqCst);
+    }
+    let (_, walked) = collect_watch_tree(reader.project_root, policy);
+    load_links(reader, index_paths, policy, &walked, previous)
+}
+
+/// The links the index follows, from the scan as [`LinkState::load`] reads
+/// them, with what the next recheck compares each link with. `walked` holds
+/// the links a walk of the real tree met, `previous` what the recheck read
+/// last. Each link is read once, in this order:
+///
+/// 1. Before the scan, the links `walked` met and those `previous` read
+///    ([`read_before_scan`]): a link that changes from then on reads
+///    differently at a later recheck, whatever the scan found.
+/// 2. After the scan, each link it met that step 1 did not read, such as one
+///    below a followed link that resolves now ([`settle_reads`]). A change to
+///    one of these between the scan's visit and the read would pass for what
+///    the scan found, so each read is compared with the scan's own, with no
+///    system call: for a followed link its kind and canonical target, for a
+///    link it did not follow the kind it read, if any. When they differ, the
+///    link changed while the scan ran, the recheck compares with what the
+///    scan found (for a link it did not follow, nothing it followed), and the
+///    next recheck is due at once. The scan keeps no target of a link it did
+///    not follow, so for such a link read only after the scan one window
+///    stays: a change to another target of the same kind, which matters for
+///    a link the scan skipped for its target (a directory scanned already,
+///    or one no link may lead into).
+///
+/// No link the scan prunes by its name is read; without the project's scan
+/// options, which say which those are, no link is read at all.
+fn load_links(
+    reader: &LinkReader<'_>,
+    index_paths: &IndexPaths,
+    policy: &WatchPolicy,
+    walked: &[PathBuf],
+    previous: &LinkRecheck,
+) -> LoadedLinks {
+    let project_root = reader.project_root;
+    let Ok(scope) = ProjectScope::load(project_root, index_paths) else {
+        return LoadedLinks::default();
+    };
+    let prune = NamePrune::new(project_root, &scope.options);
+    let walked = walked
+        .iter()
+        .filter_map(|link| policy.normalize_relative(link))
+        .filter(|relative| !prune.prunes(relative))
+        .collect::<Vec<_>>();
+    let before = read_before_scan(reader, &prune, &walked, previous);
+    match codegraph_extract::engine::scan_project_with_stats(project_root, &scope.options) {
+        Ok(scan) => {
+            #[cfg(test)]
+            if let Some(counts) = reader.counts {
+                counts.after_scan.run();
+            }
+            let (recheck, unsettled) = settle_reads(reader, &before, &walked, &scan);
+            LoadedLinks {
+                links: LinkState::from_scan(&scan, policy),
+                recheck,
+                unsettled,
+            }
+        }
+        // No link is followed, as `LinkState::load` has it; the walked links
+        // stay read, so a later change to one reads the links again.
+        Err(_) => LoadedLinks {
+            recheck: LinkRecheck {
+                reads: before
+                    .reads
+                    .into_iter()
+                    .filter(|(relative, _)| walked.contains(relative))
+                    .collect(),
+            },
+            ..LoadedLinks::default()
+        },
+    }
+}
+
+/// Step 1 of [`load_links`]: read, before the scan, the links `walked` met
+/// and those `previous` read, none the scan prunes by its name.
+fn read_before_scan(
+    reader: &LinkReader<'_>,
+    prune: &NamePrune<'_>,
+    walked: &[String],
+    previous: &LinkRecheck,
+) -> LinkRecheck {
+    let known = previous
+        .reads
+        .iter()
+        .map(|(relative, _)| relative.clone())
+        .filter(|relative| !prune.prunes(relative));
+    LinkRecheck::read(reader, walked.iter().cloned().chain(known))
+}
+
+/// Step 2 of [`load_links`]: what the next recheck compares with, for every
+/// link the scan met and every link `walked` met, the read `before` the scan
+/// where there is one, and whether a link reads otherwise than the scan found
+/// it.
+fn settle_reads(
+    reader: &LinkReader<'_>,
+    before: &LinkRecheck,
+    walked: &[String],
+    scan: &ScanProjectResult,
+) -> (LinkRecheck, bool) {
+    let mut kept = walked
+        .iter()
+        .cloned()
+        .chain(scan.links.iter().map(|link| link.relative.clone()))
+        .chain(
+            scan.unfollowed_links
+                .iter()
+                .map(|link| link.relative.clone()),
+        )
+        .collect::<Vec<_>>();
+    kept.sort();
+    kept.dedup();
+    let mut reads = kept
+        .into_iter()
+        .map(|relative| {
+            let read = match before.get(&relative) {
+                Some(read) => read.clone(),
+                None => reader.read(&relative),
+            };
+            (relative, read)
+        })
+        .collect::<Vec<_>>();
+    let mut unsettled = false;
+    for link in &scan.links {
+        let Ok(at) = reads.binary_search_by(|(known, _)| known.as_str().cmp(&link.relative)) else {
+            continue;
+        };
+        let read = &mut reads[at].1;
+        let as_scanned = read
+            .as_ref()
+            .is_some_and(|(kind, target, _)| *kind == link.kind && *target == link.canonical);
+        if as_scanned {
+            continue;
+        }
+        unsettled = true;
+        if before.get(&link.relative).is_none() {
+            // Read after the scan only, the read may hold the change already:
+            // the next recheck compares with what the scan found instead.
+            *read = Some((link.kind, link.canonical.clone(), None));
+        }
+    }
+    // A link the scan met and did not follow, read after the scan only, that
+    // now resolves, and not to the kind the scan read (it led nowhere then,
+    // or to the other kind), changed after the scan's visit: the scan might
+    // follow it now. The next recheck compares with what the scan followed
+    // of it, nothing, so it finds the change. One that leads nowhere now
+    // agrees with the scan not following it.
+    for link in &scan.unfollowed_links {
+        if before.get(&link.relative).is_some() {
+            continue;
+        }
+        let Ok(at) = reads.binary_search_by(|(known, _)| known.as_str().cmp(&link.relative)) else {
+            continue;
+        };
+        let read = &mut reads[at].1;
+        let Some((kind, ..)) = read else {
+            continue;
+        };
+        if Some(*kind) == link.kind {
+            continue;
+        }
+        unsettled = true;
+        *read = None;
+    }
+    (LinkRecheck { reads }, unsettled)
+}
+
+/// The followed links of `links` that lead to another file than when
+/// `previous` read them: those `next` reads as file links, each read
+/// otherwise than in `previous`. While the links the index follows are as
+/// they were, such a link was made to lead elsewhere beside the project (a
+/// link it leads through was made again), so the file the index holds at its
+/// path is another, though no event says so. Shared by the idle recheck and
+/// a reload of the links an event runs, which both then run one full
+/// reconcile; with the recheck off nothing is read, and none is found.
+fn retargeted_file_links(
+    previous: &LinkRecheck,
+    next: &LinkRecheck,
+    links: &LinkState,
+) -> Vec<String> {
+    links
+        .link_paths
+        .iter()
+        .filter(|relative| {
+            let read = next.get(relative);
+            matches!(read, Some(Some((LinkKind::File, ..)))) && read != previous.get(relative)
+        })
+        .cloned()
+        .collect()
+}
+
+/// When the next link recheck is due: never while the watcher knows no link
+/// or the recheck is off; otherwise at once when `at_once` (a link changed
+/// while the scan read the links), else kept as `due`, or a whole interval
+/// from now when the watcher starts to know a link.
+fn link_recheck_due(
+    due: Option<Instant>,
+    every: Option<Duration>,
+    recheck: &LinkRecheck,
+    at_once: bool,
+) -> Option<Instant> {
+    match every {
+        Some(_) if !recheck.is_empty() && at_once => Some(Instant::now()),
+        Some(every) if !recheck.is_empty() => Some(due.unwrap_or_else(|| Instant::now() + every)),
+        _ => None,
+    }
+}
+
+/// Tests: what the link recheck did.
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct LinkRecheckCounts {
+    /// Whether a recheck is due: the watcher knows a link.
+    armed: AtomicBool,
+    /// Rounds that read every link again.
+    rounds: AtomicUsize,
+    /// Rounds in which a link read differently, so the links were read from
+    /// the scan again.
+    changes: AtomicUsize,
+    /// Every read of a link, by logical path.
+    reads: Mutex<BTreeMap<String, usize>>,
+    /// Walks of the real tree that reading the links again made.
+    walks: AtomicUsize,
+    /// Run once, the first time the links are read from a scan, between the
+    /// scan and the reads after it: a change made while the scan runs.
+    after_scan: AfterScan,
+}
+
+/// Tests: a change [`load_links`] makes between its scan and the reads after
+/// it, once.
+#[cfg(test)]
+#[derive(Default)]
+struct AfterScan(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+#[cfg(test)]
+impl AfterScan {
+    /// Only the Linux live case sets one.
+    #[cfg(target_os = "linux")]
+    fn set(&self, change: impl FnOnce() + Send + 'static) {
+        *self.0.lock().unwrap() = Some(Box::new(change));
+    }
+
+    fn run(&self) {
+        let change = self.0.lock().unwrap().take();
+        if let Some(change) = change {
+            change();
+        }
+    }
+}
+
+#[cfg(test)]
+impl std::fmt::Debug for AfterScan {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("AfterScan")
     }
 }
 
@@ -918,6 +1316,62 @@ fn reconcile_watch_dirs(
         }
     }
     *known_dirs = desired;
+    true
+}
+
+/// [`LinkState::target_identities`] of the links a watcher watches.
+type TargetIdentities = Option<Vec<Vec<u8>>>;
+
+/// Watch the links again as `next` reads them, and make them the loop's: the
+/// link-reached watches are registered again ([`relink`]), and the known
+/// directories, the targets' identities and the supplemental watches follow.
+/// `false` when the relink stopped the watcher. The caller owes the full sync
+/// that applies the links.
+#[cfg_attr(test, allow(clippy::too_many_arguments))]
+fn adopt_links(
+    watcher: &SharedWatcher,
+    project_root: &Path,
+    (link_state, link_targets, supplemental): (
+        &mut LinkState,
+        &mut TargetIdentities,
+        &mut Vec<(String, PathBuf)>,
+    ),
+    (next_links, next_targets): (LinkState, TargetIdentities),
+    known_dirs: &mut BTreeSet<String>,
+    supplemental_cap_warned: &mut bool,
+    (degraded, on_degraded, on_sync_error): (
+        &Arc<DegradedState>,
+        &Option<NoticeCallback>,
+        &Option<NoticeCallback>,
+    ),
+    #[cfg(test)] watch_calls: Option<&WatchCallFn>,
+    #[cfg(test)] faults: (Option<&WatchFaultFn>, Option<&WatchFaultFn>),
+) -> bool {
+    let Some((next_supplemental, truncated)) = relink(
+        watcher,
+        project_root,
+        (&*link_state, supplemental.as_slice()),
+        &next_links,
+        degraded,
+        on_degraded,
+        on_sync_error,
+        #[cfg(test)]
+        watch_calls,
+        #[cfg(test)]
+        faults,
+    ) else {
+        return false;
+    };
+    if let Some(warning) = supplemental_cap_warning(truncated, supplemental_cap_warned)
+        && let Some(callback) = on_sync_error
+    {
+        callback(warning);
+    }
+    known_dirs.retain(|dir| !link_state.watched_dirs.contains(dir));
+    known_dirs.extend(next_links.watched_dirs.iter().cloned());
+    *link_state = next_links;
+    *link_targets = next_targets;
+    *supplemental = next_supplemental;
     true
 }
 
@@ -1290,6 +1744,13 @@ pub struct WatchOptions {
     /// in place of the backend.
     #[cfg(test)]
     unwatch_fault: Option<WatchFaultFn>,
+    /// Tests: how often an idle watcher reads each link it knows again, in
+    /// place of [`LINK_RECHECK_INTERVAL`]; `None` turns the recheck off.
+    #[cfg(test)]
+    link_recheck: Option<Duration>,
+    /// Tests: counts what the link recheck does.
+    #[cfg(test)]
+    link_recheck_counts: Option<Arc<LinkRecheckCounts>>,
 }
 
 /// How often a watcher paused by lock contention retries its full reconcile,
@@ -1399,6 +1860,10 @@ impl Default for WatchOptions {
             watch_calls: None,
             #[cfg(test)]
             unwatch_fault: None,
+            #[cfg(test)]
+            link_recheck: link_recheck_default(),
+            #[cfg(test)]
+            link_recheck_counts: None,
         }
     }
 }
@@ -1575,14 +2040,49 @@ impl ProjectWatcher {
         // `RemoveKind::Any` after deletion, so this pre-event snapshot is the only
         // deterministic way to distinguish a known directory from an extensionless
         // file without inspecting a path that no longer exists.
-        let (real_dirs, saw_link) = collect_watch_tree(&project_root, &policy);
-        // The links the index follows, as the scan chose them (#770). A tree
-        // without a single symlink never pays for that second walk.
-        let link_state = if saw_link {
-            LinkState::load(&project_root, &index_paths, &policy)
+        let (real_dirs, walked_links) = collect_watch_tree(&project_root, &policy);
+        #[cfg(test)]
+        let link_recheck = options.link_recheck;
+        #[cfg(not(test))]
+        let link_recheck = link_recheck_default();
+        #[cfg(test)]
+        let link_recheck_counts = options.link_recheck_counts.clone();
+        // The links the index follows, as the scan chose them (#770), and,
+        // with the recheck on, each link read for it (see `load_links`). A
+        // tree without a single symlink never pays for that second walk, and
+        // with the recheck off no link is read.
+        let LoadedLinks {
+            links: link_state,
+            recheck,
+            unsettled: recheck_at_once,
+        } = if walked_links.is_empty() {
+            LoadedLinks::default()
+        } else if link_recheck.is_none() {
+            LoadedLinks {
+                links: LinkState::load(&project_root, &index_paths, &policy),
+                ..LoadedLinks::default()
+            }
         } else {
-            LinkState::default()
+            let reader = LinkReader {
+                project_root: &project_root,
+                #[cfg(test)]
+                counts: link_recheck_counts.as_deref(),
+            };
+            load_links(
+                &reader,
+                &index_paths,
+                &policy,
+                &walked_links,
+                &LinkRecheck::default(),
+            )
         };
+        #[cfg(test)]
+        if let Some(counts) = &link_recheck_counts {
+            counts.armed.store(
+                link_recheck_due(None, link_recheck, &recheck, false).is_some(),
+                Ordering::SeqCst,
+            );
+        }
         // The directories the links lead to, as the watches below are added.
         let link_targets = link_state.target_identities();
         let mut known_dirs = real_dirs
@@ -1771,6 +2271,9 @@ impl ProjectWatcher {
                 link_targets,
                 supplemental,
                 supplemental_cap_warned,
+                recheck,
+                recheck_at_once,
+                link_recheck,
                 lock_contention_budget,
                 lock_recovery_interval,
                 drift_sentinel,
@@ -1783,6 +2286,8 @@ impl ProjectWatcher {
                 watch_fault,
                 #[cfg(test)]
                 unwatch_fault,
+                #[cfg(test)]
+                link_recheck_counts,
             });
             loop_finished.store(true, Ordering::SeqCst);
         });
@@ -2230,6 +2735,14 @@ struct EventLoopCtx {
     link_targets: Option<Vec<Vec<u8>>>,
     supplemental: Vec<(String, PathBuf)>,
     supplemental_cap_warned: bool,
+    /// What the link recheck last read of each link the watcher knows.
+    recheck: LinkRecheck,
+    /// A link changed while the watcher read the links at its start: the
+    /// first recheck is due at once.
+    recheck_at_once: bool,
+    /// How often an idle watcher reads each link again; `None` turns the
+    /// recheck off.
+    link_recheck: Option<Duration>,
     lock_contention_budget: Duration,
     lock_recovery_interval: Duration,
     drift_sentinel: Option<Duration>,
@@ -2247,6 +2760,9 @@ struct EventLoopCtx {
     /// [`WatchOptions::unwatch_fault`].
     #[cfg(test)]
     unwatch_fault: Option<WatchFaultFn>,
+    /// [`WatchOptions::link_recheck_counts`].
+    #[cfg(test)]
+    link_recheck_counts: Option<Arc<LinkRecheckCounts>>,
 }
 
 fn event_loop(ctx: EventLoopCtx) {
@@ -2269,6 +2785,9 @@ fn event_loop(ctx: EventLoopCtx) {
         mut link_targets,
         mut supplemental,
         mut supplemental_cap_warned,
+        mut recheck,
+        recheck_at_once,
+        link_recheck,
         lock_contention_budget,
         lock_recovery_interval,
         drift_sentinel,
@@ -2281,6 +2800,8 @@ fn event_loop(ctx: EventLoopCtx) {
         watch_fault,
         #[cfg(test)]
         unwatch_fault,
+        #[cfg(test)]
+        link_recheck_counts,
     } = ctx;
     let mut pending = BTreeMap::<String, PendingInfo>::new();
     let mut deadline = None::<Instant>;
@@ -2294,8 +2815,19 @@ fn event_loop(ctx: EventLoopCtx) {
     // pending; every sync pushes it a whole interval out.
     let mut sentinel_due = drift_sentinel.map(|every| Instant::now() + every);
     let mut drift_error_reported = false;
+    // When an idle watcher next reads each link it knows again. Only
+    // consulted while nothing is pending, and only while it knows a link.
+    let mut recheck_due = link_recheck_due(None, link_recheck, &recheck, recheck_at_once);
+    let reader = LinkReader {
+        project_root: &project_root,
+        #[cfg(test)]
+        counts: link_recheck_counts.as_deref(),
+    };
     loop {
-        let wake = deadline.or(sentinel_due);
+        let wake = deadline.or(match (sentinel_due, recheck_due) {
+            (Some(sentinel), Some(recheck)) => Some(sentinel.min(recheck)),
+            (sentinel, recheck) => sentinel.or(recheck),
+        });
         let message = match wake {
             Some(when) => match rx.recv_timeout(when.saturating_duration_since(Instant::now())) {
                 Ok(message) => Some(message),
@@ -2522,7 +3054,7 @@ fn event_loop(ctx: EventLoopCtx) {
                             let mut walks = Vec::new();
                             if known_dirs.contains(&relative) {
                                 register_new_dirs(&watcher, &runtime_scope.policy, &path);
-                                let (dirs, saw_link) =
+                                let (dirs, links) =
                                     collect_watch_tree(&path, &runtime_scope.policy);
                                 // A directory this walk finds that the watcher
                                 // does not know arrived before its own event was
@@ -2545,7 +3077,7 @@ fn event_loop(ctx: EventLoopCtx) {
                                 // A link below a known directory may be new, or
                                 // reach another target; reading the links again
                                 // says whether it changed them.
-                                if saw_link {
+                                if !links.is_empty() {
                                     link_topology_changed = true;
                                     topology_paths.push(relative.clone());
                                 }
@@ -2660,43 +3192,76 @@ fn event_loop(ctx: EventLoopCtx) {
                     // the batch's other paths sync as usual. A scope reload, or
                     // a directory arriving with a link in it, owes the relink
                     // and the full sync whatever the links read.
-                    let next_links =
-                        LinkState::load(&project_root, &index_paths, &runtime_scope.policy);
+                    let LoadedLinks {
+                        links: next_links,
+                        recheck: next_recheck,
+                        unsettled,
+                    } = reload_links(
+                        &reader,
+                        &index_paths,
+                        &runtime_scope.policy,
+                        link_recheck.is_some().then_some(&recheck),
+                    );
                     let next_targets = next_links.target_identities();
                     let unchanged = !relink_owed
                         && creates_or_modifies
                         && next_links == link_state
                         && next_targets.is_some()
                         && next_targets == link_targets;
+                    if unchanged {
+                        // The links read as they were, but a followed file
+                        // link may lead to another file since the recheck
+                        // last read it (`retargeted_file_links`): the reads
+                        // below become what the next recheck compares with,
+                        // so this reload runs the full reconcile the recheck
+                        // would have run for it.
+                        let queued = epoch_millis();
+                        for relative in retargeted_file_links(&recheck, &next_recheck, &link_state)
+                        {
+                            if hands_to_sync(
+                                &runtime_scope.policy,
+                                &control_paths,
+                                &relative,
+                                false,
+                            ) {
+                                full_sync_pending = true;
+                                queue_with_aliases(
+                                    &mut pending,
+                                    &link_state,
+                                    &runtime_scope.policy,
+                                    relative,
+                                    queued,
+                                    &mut scheduled,
+                                );
+                            }
+                        }
+                    }
+                    // The recheck reads the links as they are now, followed
+                    // or not, whatever the watches need.
+                    recheck = next_recheck;
+                    recheck_due = link_recheck_due(recheck_due, link_recheck, &recheck, unsettled);
+                    #[cfg(test)]
+                    if let Some(counts) = &link_recheck_counts {
+                        counts.armed.store(recheck_due.is_some(), Ordering::SeqCst);
+                    }
                     if !unchanged {
                         // Re-register every link-reached watch, and let one
                         // full sync apply the links.
-                        let Some((next_supplemental, truncated)) = relink(
+                        if !adopt_links(
                             &watcher,
                             &project_root,
-                            (&link_state, &supplemental),
-                            &next_links,
-                            &degraded,
-                            &on_degraded,
-                            &on_sync_error,
+                            (&mut link_state, &mut link_targets, &mut supplemental),
+                            (next_links, next_targets),
+                            &mut known_dirs,
+                            &mut supplemental_cap_warned,
+                            (&degraded, &on_degraded, &on_sync_error),
                             #[cfg(test)]
                             watch_calls.as_ref(),
                             #[cfg(test)]
                             (watch_fault.as_ref(), unwatch_fault.as_ref()),
-                        ) else {
+                        ) {
                             break;
-                        };
-                        if let Some(warning) =
-                            supplemental_cap_warning(truncated, &mut supplemental_cap_warned)
-                            && let Some(callback) = &on_sync_error
-                        {
-                            callback(warning);
                         }
-                        known_dirs.retain(|dir| !link_state.watched_dirs.contains(dir));
-                        known_dirs.extend(next_links.watched_dirs.iter().cloned());
-                        link_state = next_links;
-                        link_targets = next_targets;
-                        supplemental = next_supplemental;
                         full_sync_pending = true;
                         let now = epoch_millis();
                         for relative in topology_paths {
@@ -2756,8 +3321,134 @@ fn event_loop(ctx: EventLoopCtx) {
             }
             Some(LoopMessage::Stop) => break,
             None if deadline.is_none() => {
-                // The drift sentinel's idle tick. A recovery already owes a full
-                // reconcile, and a disabled scope syncs nothing.
+                // An idle tick: the link recheck's, the drift sentinel's, or
+                // both. A recovery already owes a full reconcile, and a
+                // disabled scope syncs nothing.
+                let now = Instant::now();
+                if recheck_due.is_some_and(|due| due <= now) {
+                    recheck_due = link_recheck.map(|every| now + every);
+                    let mut at_once = false;
+                    if !degraded.is_recovering() && runtime_scope.enabled {
+                        #[cfg(test)]
+                        if let Some(counts) = &link_recheck_counts {
+                            counts.rounds.fetch_add(1, Ordering::SeqCst);
+                        }
+                        // A link that reads differently may have changed
+                        // which links the index follows, though no watched
+                        // directory changed: read the links from the scan
+                        // again and, when they or the directories they lead
+                        // to differ, watch them again and run the full sync
+                        // that applies them, as a link topology change does.
+                        // Links that read as before change nothing. Each
+                        // costs about a dozen system calls, more the deeper
+                        // its path: resolving it reads each directory on the
+                        // way as a possible link.
+                        if let Some(changed) = recheck.changed(&reader) {
+                            #[cfg(test)]
+                            if let Some(counts) = &link_recheck_counts {
+                                counts.changes.fetch_add(1, Ordering::SeqCst);
+                            }
+                            let LoadedLinks {
+                                links: next_links,
+                                recheck: next_recheck,
+                                unsettled,
+                            } = reload_links(
+                                &reader,
+                                &index_paths,
+                                &runtime_scope.policy,
+                                Some(&recheck),
+                            );
+                            let next_targets = next_links.target_identities();
+                            let unchanged = next_links == link_state
+                                && next_targets.is_some()
+                                && next_targets == link_targets;
+                            if unchanged {
+                                // The links are as they were, but a followed
+                                // file link may lead to another file now
+                                // (`retargeted_file_links`). As for a link
+                                // retargeted in a watched directory, that runs
+                                // one full reconcile, the sync that also
+                                // records the file the link now leads to; no
+                                // watch changes.
+                                let mut scheduled = false;
+                                let queued = epoch_millis();
+                                for relative in
+                                    retargeted_file_links(&recheck, &next_recheck, &link_state)
+                                {
+                                    if hands_to_sync(
+                                        &runtime_scope.policy,
+                                        &control_paths,
+                                        &relative,
+                                        false,
+                                    ) {
+                                        full_sync_pending = true;
+                                        queue_with_aliases(
+                                            &mut pending,
+                                            &link_state,
+                                            &runtime_scope.policy,
+                                            relative,
+                                            queued,
+                                            &mut scheduled,
+                                        );
+                                    }
+                                }
+                                if scheduled {
+                                    deadline = Some(
+                                        Instant::now()
+                                            + quiet_window(
+                                                pending.len(),
+                                                full_sync_pending,
+                                                runtime_scope.debounce,
+                                                quick_window,
+                                            ),
+                                    );
+                                }
+                            } else {
+                                if !adopt_links(
+                                    &watcher,
+                                    &project_root,
+                                    (&mut link_state, &mut link_targets, &mut supplemental),
+                                    (next_links, next_targets),
+                                    &mut known_dirs,
+                                    &mut supplemental_cap_warned,
+                                    (&degraded, &on_degraded, &on_sync_error),
+                                    #[cfg(test)]
+                                    watch_calls.as_ref(),
+                                    #[cfg(test)]
+                                    (watch_fault.as_ref(), unwatch_fault.as_ref()),
+                                ) {
+                                    break;
+                                }
+                                full_sync_pending = true;
+                                let mut scheduled = false;
+                                let queued = epoch_millis();
+                                for relative in changed {
+                                    queue_path(&mut pending, relative, queued, &mut scheduled);
+                                }
+                                deadline = Some(
+                                    Instant::now()
+                                        + quiet_window(
+                                            pending.len(),
+                                            full_sync_pending,
+                                            runtime_scope.debounce,
+                                            quick_window,
+                                        ),
+                                );
+                            }
+                            recheck = next_recheck;
+                            at_once = unsettled;
+                        }
+                    }
+                    recheck_due = link_recheck_due(recheck_due, link_recheck, &recheck, at_once);
+                    #[cfg(test)]
+                    if let Some(counts) = &link_recheck_counts {
+                        counts.armed.store(recheck_due.is_some(), Ordering::SeqCst);
+                    }
+                }
+                if !sentinel_due.is_some_and(|due| due <= now) {
+                    continue;
+                }
+                // The drift sentinel's idle tick.
                 sentinel_due = drift_sentinel.map(|every| Instant::now() + every);
                 if degraded.is_recovering() || !runtime_scope.enabled {
                     continue;
@@ -7477,10 +8168,20 @@ mod tests {
         );
 
         let walk = collect_arrived_tree(&goods, &policy, |_| {}, gate, SCOPED_SYNC_MAX_PENDING);
+        let (dirs, links) = collect_watch_tree(&goods, &policy);
         assert_eq!(
             (walk.dirs.clone(), walk.saw_link),
-            collect_watch_tree(&goods, &policy),
+            (dirs, !links.is_empty()),
             "the same directories, pruned the same way"
+        );
+        assert_eq!(
+            links,
+            if linked {
+                vec![goods.join("nested").join("link.ts")]
+            } else {
+                Vec::new()
+            },
+            "the walk lists the link it met"
         );
         assert!(walk.dirs.contains(&goods.join("config")));
         assert_eq!(walk.saw_link, linked);
@@ -7504,9 +8205,10 @@ mod tests {
         ) {
             let walk =
                 collect_arrived_tree(&marked, &policy, |_| {}, gate, SCOPED_SYNC_MAX_PENDING);
+            let (dirs, links) = collect_watch_tree(&marked, &policy);
             assert_eq!(
                 (walk.dirs.clone(), walk.saw_link),
-                collect_watch_tree(&marked, &policy)
+                (dirs, !links.is_empty())
             );
             assert!(!walk.saw_link, "a marker folder's link is not noted");
             assert_eq!(walk.files, vec!["src/marked/config/settings_schema.json"]);
@@ -9896,5 +10598,1707 @@ mod tests {
             vec![vec!["config/settings_schema.json".to_string()]],
             "a new ignored config/ hands on the marker it already holds"
         );
+    }
+
+    // ---- a followed link that stops or starts resolving (IDX-D2) ------------
+
+    /// The rows that make up an index's graph, each table's rows sorted:
+    /// nodes, edges, unresolved references and files, without timestamps or
+    /// row ids, then the record of the links the index was built through
+    /// ([`FOLLOWED_LINKS_KEY`](crate::link_state::FOLLOWED_LINKS_KEY)), each
+    /// target under `beside` written as `<beside>/…`, so that two projects
+    /// beside directories of their own compare. Read under a shared lease, so
+    /// a live watcher's sync is never read half done.
+    #[cfg(target_os = "linux")]
+    fn graph_rows(root: &Path, beside: &Path) -> Vec<String> {
+        let paths = crate::sync::index_paths(root).unwrap();
+        let store = codegraph_store::Store::open_for_read(
+            &paths,
+            Instant::now() + Duration::from_secs(30),
+            || false,
+        )
+        .expect("open the index for reading");
+        let connection = store.connection();
+        let mut rows = Vec::new();
+        for (table, query) in [
+            (
+                "nodes",
+                "SELECT id, kind, name, qualified_name, file_path, language, start_line, end_line, \
+                 start_column, end_column, docstring, signature, visibility, is_exported, is_async, \
+                 is_static, is_abstract, decorators, type_parameters, return_type FROM nodes",
+            ),
+            (
+                "edges",
+                "SELECT source, target, kind, metadata, line, col, provenance FROM edges",
+            ),
+            (
+                "unresolved_refs",
+                "SELECT from_node_id, reference_name, reference_kind, line, col, candidates, \
+                 file_path, language, reference_subkind FROM unresolved_refs",
+            ),
+            (
+                "files",
+                "SELECT path, content_hash, language, size, node_count, errors, generated FROM files",
+            ),
+        ] {
+            let mut statement = connection.prepare(query).unwrap();
+            let columns = statement.column_count();
+            let mut table_rows = statement
+                .query_map([], |row| {
+                    (0..columns)
+                        .map(|column| row.get::<_, rusqlite::types::Value>(column))
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .unwrap()
+                .map(|row| format!("{table} {:?}", row.unwrap()))
+                .collect::<Vec<_>>();
+            table_rows.sort();
+            rows.extend(table_rows);
+        }
+        let beside = fs::canonicalize(beside).unwrap();
+        let record = store
+            .get_project_metadata(crate::link_state::FOLLOWED_LINKS_KEY)
+            .unwrap()
+            .map(|record| {
+                serde_json::from_str::<Vec<(String, String, String)>>(&record)
+                    .unwrap()
+                    .into_iter()
+                    .map(|(relative, canonical, kind)| {
+                        let canonical = match Path::new(&canonical).strip_prefix(&beside) {
+                            Ok(rest) => format!("<beside>/{}", rest.display()),
+                            Err(_) => canonical,
+                        };
+                        (relative, canonical, kind)
+                    })
+                    .collect::<Vec<_>>()
+            });
+        rows.push(format!(
+            "project_metadata {} {record:?}",
+            crate::link_state::FOLLOWED_LINKS_KEY
+        ));
+        rows
+    }
+
+    /// Whether a directory's mode can keep this process out of it: not when
+    /// its effective user, the owner of a file it creates, is root.
+    #[cfg(target_os = "linux")]
+    fn modes_apply(dir: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+        let probe = dir.join("owner-probe");
+        fs::write(&probe, "").unwrap();
+        let root = fs::metadata(&probe).unwrap().uid() == 0;
+        fs::remove_file(&probe).unwrap();
+        if root {
+            eprintln!("running as root, whom no directory mode keeps out: the mode cases skip");
+        }
+        !root
+    }
+
+    /// Which link of a [`LinkedProject`] leads outside it.
+    #[cfg(target_os = "linux")]
+    #[derive(Debug, Clone, Copy)]
+    enum OutsideLink {
+        /// `src/lib`, a directory link to `priv/lib`, which holds `shared.ts`.
+        Dir,
+        /// `src/x.ts`, a file link to `priv/x.ts`.
+        File,
+        /// `src/lib` as in [`Dir`](Self::Dir), and in `priv/lib` the link
+        /// `deep` to `q/deep`, which holds `b.ts`: the scan reaches it as
+        /// `src/lib/deep`, and the watch walk never meets it.
+        NestedDir,
+        /// `src/lib` as in [`Dir`](Self::Dir); in `priv/lib` the link `mid`
+        /// to `pm/mid`, which holds `c.ts`, and in `pm/mid` the link `deep`
+        /// to `q/deep`, which holds `b.ts`: `src/lib/mid/deep`, two links
+        /// below the followed one.
+        NestedTwice,
+        /// `src/x.ts`, a file link to the link `priv/cur.ts`, which leads to
+        /// `priv/v1.ts`, the file that defines `shared`; `priv/v2.ts` defines
+        /// another function.
+        FileChain,
+    }
+
+    /// A change to the directories beside a [`LinkedProject`], by their
+    /// names there, or a link made in the project.
+    #[cfg(target_os = "linux")]
+    #[derive(Debug, Clone, Copy)]
+    enum OutsideChange {
+        Mode(&'static str, u32),
+        Rename(&'static str, &'static str),
+        /// The link at the first name made again, to lead to the second.
+        Retarget(&'static str, &'static str),
+        /// A link made in the project at the first name, to lead to the
+        /// second name beside it, which need not exist.
+        Link(&'static str, &'static str),
+    }
+
+    /// A project whose `app.ts` imports a file behind a link to `priv/`, a
+    /// directory beside the project ([`OutsideLink`]). Puts the directories
+    /// beside it back to 0755 on drop, so they can be removed.
+    #[cfg(target_os = "linux")]
+    struct LinkedProject {
+        dir: crate::sync::tests::TestDir,
+        outside: LinkTarget,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl LinkedProject {
+        const SHARED: &'static str = "export function shared(): number {\n  return 2;\n}\n";
+        const OTHER: &'static str = "export function other(): number {\n  return 3;\n}\n";
+
+        /// `None` when no symlink can be made here.
+        fn new(name: &str, link: OutsideLink) -> Option<Self> {
+            let dir = crate::sync::tests::TestDir::new(name);
+            let outside = LinkTarget::new(name);
+            for (file, text) in [
+                ("priv/lib/shared.ts", Self::SHARED),
+                ("priv/x.ts", Self::SHARED),
+                ("priv/v1.ts", Self::SHARED),
+                ("priv/v2.ts", Self::OTHER),
+                ("priv/notes.txt", "notes\n"),
+                ("pm/mid/c.ts", Self::OTHER),
+                ("q/deep/b.ts", Self::OTHER),
+            ] {
+                let file = outside.0.join(file);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, text).unwrap();
+            }
+            fs::create_dir_all(dir.path().join("src")).unwrap();
+            let (target, at, import) = match link {
+                OutsideLink::Dir | OutsideLink::NestedDir | OutsideLink::NestedTwice => {
+                    ("priv/lib", "src/lib", "./src/lib/shared")
+                }
+                OutsideLink::File => ("priv/x.ts", "src/x.ts", "./src/x"),
+                OutsideLink::FileChain => ("priv/cur.ts", "src/x.ts", "./src/x"),
+            };
+            // The links beside the project: (target, link, to a directory).
+            let beside: &[(&str, &str, bool)] = match link {
+                OutsideLink::Dir | OutsideLink::File => &[],
+                OutsideLink::NestedDir => &[("q/deep", "priv/lib/deep", true)],
+                OutsideLink::NestedTwice => &[
+                    ("pm/mid", "priv/lib/mid", true),
+                    ("q/deep", "pm/mid/deep", true),
+                ],
+                OutsideLink::FileChain => &[("priv/v1.ts", "priv/cur.ts", false)],
+            };
+            fs::write(
+                dir.path().join("app.ts"),
+                format!("import {{ shared }} from '{import}';\nexport const app = shared();\n"),
+            )
+            .unwrap();
+            let linked = beside.iter().all(|&(target, at, is_dir)| {
+                symlink_at(&outside.0.join(target), &outside.0.join(at), is_dir)
+            }) && symlink_at(
+                &outside.0.join(target),
+                &dir.path().join(at),
+                !matches!(link, OutsideLink::File | OutsideLink::FileChain),
+            );
+            linked.then_some(Self { dir, outside })
+        }
+
+        fn root(&self) -> &Path {
+            self.dir.path()
+        }
+
+        fn change(&self, changes: &[OutsideChange]) {
+            use std::os::unix::fs::PermissionsExt as _;
+            for change in changes {
+                match *change {
+                    OutsideChange::Mode(name, mode) => fs::set_permissions(
+                        self.outside.0.join(name),
+                        fs::Permissions::from_mode(mode),
+                    )
+                    .unwrap(),
+                    OutsideChange::Rename(from, to) => {
+                        fs::rename(self.outside.0.join(from), self.outside.0.join(to)).unwrap();
+                    }
+                    OutsideChange::Retarget(link, to) => {
+                        let link = self.outside.0.join(link);
+                        fs::remove_file(&link).unwrap();
+                        assert!(symlink_at(&self.outside.0.join(to), &link, false));
+                    }
+                    OutsideChange::Link(at, to) => {
+                        assert!(symlink_at(
+                            &self.outside.0.join(to),
+                            &self.root().join(at),
+                            false
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for LinkedProject {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt as _;
+            for name in ["priv", "priv0", "priv2", "priv/lib", "pm", "q"] {
+                let _ = fs::set_permissions(
+                    self.outside.0.join(name),
+                    fs::Permissions::from_mode(0o755),
+                );
+            }
+        }
+    }
+
+    /// How long a live watcher may take, after a link case's change, to bring
+    /// its index level with a fresh index of the changed disk.
+    #[cfg(target_os = "linux")]
+    const LINK_CASE_WITHIN: Duration = Duration::from_secs(5);
+
+    /// A link case's watcher options: the links read again every 200 ms.
+    #[cfg(target_os = "linux")]
+    fn rechecking() -> WatchOptions {
+        WatchOptions {
+            link_recheck: Some(Duration::from_millis(200)),
+            ..WatchOptions::default()
+        }
+    }
+
+    /// A live watcher (inotify) over a [`LinkedProject`]: `before` is applied
+    /// before the index is built and the watcher starts, `change` once the
+    /// watcher has handled its setup. Within [`LINK_CASE_WITHIN`] of the
+    /// change, the watched index must equal a fresh index of the changed disk,
+    /// its graph and its record of the links it follows ([`graph_rows`]); the
+    /// wait ends as soon as a sync the watcher ran leaves it so.
+    #[cfg(target_os = "linux")]
+    fn link_case(
+        case: &str,
+        link: OutsideLink,
+        before: &[OutsideChange],
+        change: &[OutsideChange],
+        options: WatchOptions,
+    ) {
+        let Some(watch) = LinkedProject::new(&format!("link-{case}-watch"), link) else {
+            return;
+        };
+        let modes = before
+            .iter()
+            .chain(change)
+            .any(|change| matches!(change, OutsideChange::Mode(..)));
+        if modes && !modes_apply(watch.root()) {
+            return;
+        }
+        watch.change(before);
+        crate::sync::sync_project_once(watch.root()).expect("index the watched project");
+        let (completed, on_sync_complete) = sync_completions();
+        let watcher = ProjectWatcher::start(
+            watch.root(),
+            WatchOptions {
+                debounce: Duration::from_millis(50),
+                // No periodic full reconcile: the case is what the watcher
+                // notices of the change itself.
+                drift_sentinel: None,
+                on_sync_complete: Some(on_sync_complete),
+                ..options
+            },
+        )
+        .unwrap()
+        .unwrap();
+        fence_setup_events(watch.root(), &completed);
+
+        let fresh = LinkedProject::new(&format!("link-{case}-fresh"), link)
+            .expect("the watched project's links could be made");
+        fs::copy(
+            watch.root().join(SETUP_FENCE),
+            fresh.root().join(SETUP_FENCE),
+        )
+        .unwrap();
+        fresh.change(before);
+        fresh.change(change);
+        crate::sync::sync_project_once(fresh.root()).expect("index the fresh project");
+        let fresh = graph_rows(fresh.root(), &fresh.outside.0);
+        assert_ne!(
+            graph_rows(watch.root(), &watch.outside.0),
+            fresh,
+            "[{case}] the change is one the index must follow"
+        );
+
+        completed.lock().unwrap().clear();
+        watch.change(change);
+        let deadline = Instant::now() + LINK_CASE_WITHIN;
+        let mut checked = 0;
+        let converged = loop {
+            let syncs = completed.lock().unwrap().len();
+            if syncs > checked {
+                checked = syncs;
+                if graph_rows(watch.root(), &watch.outside.0) == fresh {
+                    break true;
+                }
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let syncs = completed.lock().unwrap().clone();
+        watcher.stop();
+        if !converged {
+            let rows = graph_rows(watch.root(), &watch.outside.0);
+            let watch_only = rows
+                .iter()
+                .filter(|row| !fresh.contains(row))
+                .collect::<Vec<_>>();
+            let fresh_only = fresh
+                .iter()
+                .filter(|row| !rows.contains(row))
+                .collect::<Vec<_>>();
+            panic!(
+                "[{case}] {LINK_CASE_WITHIN:?} after the change the watched index is not a fresh \
+                 index of the disk; syncs run: {syncs:?}; watch-only rows: {watch_only:#?}; \
+                 fresh-only rows: {fresh_only:#?}"
+            );
+        }
+    }
+
+    /// `priv`, the directory above the target of the followed directory link
+    /// `src/lib`, loses its search bit (0644, then in a case of its own 0000):
+    /// the link no longer resolves, so a fresh index holds nothing behind it.
+    /// `priv` is in no watch, so no event reports the change.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_whose_target_parent_loses_its_search_bit_leaves_under_a_live_watcher() {
+        let _env = crate::test_env::env_guard();
+        for mode in [0o644, 0o000] {
+            link_case(
+                &format!("parent-{mode:04o}"),
+                OutsideLink::Dir,
+                &[],
+                &[OutsideChange::Mode("priv", mode)],
+                rechecking(),
+            );
+        }
+    }
+
+    /// `priv`, above the target of the followed directory link `src/lib`, is
+    /// renamed: the link dangles. No event reports it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_whose_target_parent_is_renamed_leaves_under_a_live_watcher() {
+        let _env = crate::test_env::env_guard();
+        link_case(
+            "parent-renamed",
+            OutsideLink::Dir,
+            &[],
+            &[OutsideChange::Rename("priv", "priv2")],
+            rechecking(),
+        );
+    }
+
+    /// `priv` had no search bit when the index was built and the watcher
+    /// started, so the scan did not follow `src/lib`; it gets the bit back,
+    /// and a fresh index holds `src/lib/shared.ts`. No event reports it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_whose_target_parent_gets_its_search_bit_back_returns_under_a_live_watcher() {
+        let _env = crate::test_env::env_guard();
+        link_case(
+            "parent-restored",
+            OutsideLink::Dir,
+            &[OutsideChange::Mode("priv", 0o644)],
+            &[OutsideChange::Mode("priv", 0o755)],
+            rechecking(),
+        );
+    }
+
+    /// `priv` was renamed away when the index was built, so `src/lib`
+    /// dangled; it is renamed back, and the link resolves again. No event
+    /// reports it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_whose_target_parent_is_renamed_back_returns_under_a_live_watcher() {
+        let _env = crate::test_env::env_guard();
+        link_case(
+            "parent-renamed-back",
+            OutsideLink::Dir,
+            &[OutsideChange::Rename("priv", "priv0")],
+            &[OutsideChange::Rename("priv0", "priv")],
+            rechecking(),
+        );
+    }
+
+    /// The file link `src/x.ts` leads to `priv/x.ts`, in a directory no index
+    /// path covers; `priv` loses its search bit, so the link no longer
+    /// resolves. No event reports it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_file_link_whose_target_parent_loses_its_search_bit_leaves_under_a_live_watcher() {
+        let _env = crate::test_env::env_guard();
+        link_case(
+            "file-parent-0644",
+            OutsideLink::File,
+            &[],
+            &[OutsideChange::Mode("priv", 0o644)],
+            rechecking(),
+        );
+    }
+
+    /// `q`, the directory above the target of `priv/lib/deep`, a link below
+    /// the followed directory link `src/lib`, had no search bit when the index
+    /// was built and the watcher started, so the scan did not follow
+    /// `src/lib/deep`; it gets the bit back, and a fresh index holds
+    /// `src/lib/deep/b.ts`. The watch walk never meets that link, and no event
+    /// reports the change.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_nested_whose_target_parent_gets_its_search_bit_back_returns_under_a_live_watcher() {
+        let _env = crate::test_env::env_guard();
+        link_case(
+            "nested-restored",
+            OutsideLink::NestedDir,
+            &[OutsideChange::Mode("q", 0o644)],
+            &[OutsideChange::Mode("q", 0o755)],
+            rechecking(),
+        );
+    }
+
+    /// The same two links further down: `src/lib/mid` is followed, and
+    /// `src/lib/mid/deep`, below it, did not resolve when the watcher started
+    /// (`q` had no search bit); `q` gets the bit back.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_nested_twice_whose_target_parent_gets_its_bit_back_returns_under_a_live_watcher() {
+        let _env = crate::test_env::env_guard();
+        link_case(
+            "nested-twice-restored",
+            OutsideLink::NestedTwice,
+            &[OutsideChange::Mode("q", 0o644)],
+            &[OutsideChange::Mode("q", 0o755)],
+            rechecking(),
+        );
+    }
+
+    /// Guard: the link below the followed one resolved when the watcher
+    /// started; `q` loses its search bit, so `src/lib/deep` no longer
+    /// resolves.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_nested_whose_target_parent_loses_its_search_bit_leaves_under_a_live_watcher() {
+        let _env = crate::test_env::env_guard();
+        link_case(
+            "nested-left",
+            OutsideLink::NestedDir,
+            &[],
+            &[OutsideChange::Mode("q", 0o644)],
+            rechecking(),
+        );
+    }
+
+    /// The file link `src/x.ts` leads through `priv/cur.ts`, a link beside the
+    /// project, to the file the index holds as `src/x.ts`. `priv/cur.ts` is
+    /// made again to lead to another file: `src/x.ts` is still a followed file
+    /// link, but it holds another file, and the index's record of the links
+    /// it follows names that file as a fresh index's does. No event reports
+    /// it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_file_link_whose_outside_chain_is_retargeted_follows_it_under_a_live_watcher() {
+        let _env = crate::test_env::env_guard();
+        link_case(
+            "file-chain-away",
+            OutsideLink::FileChain,
+            &[],
+            &[OutsideChange::Retarget("priv/cur.ts", "priv/v2.ts")],
+            rechecking(),
+        );
+    }
+
+    /// The same chain the other way: `priv/cur.ts` led to `priv/v2.ts` when
+    /// the index was built and the watcher started, and is made again to lead
+    /// back to `priv/v1.ts`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_file_link_whose_outside_chain_is_retargeted_back_follows_it_under_a_live_watcher() {
+        let _env = crate::test_env::env_guard();
+        link_case(
+            "file-chain-back",
+            OutsideLink::FileChain,
+            &[OutsideChange::Retarget("priv/cur.ts", "priv/v2.ts")],
+            &[OutsideChange::Retarget("priv/cur.ts", "priv/v1.ts")],
+            rechecking(),
+        );
+    }
+
+    /// A link case's watcher options with the recheck on but not due within
+    /// the case's wait: what reads the links again is a reload an event runs.
+    #[cfg(target_os = "linux")]
+    fn rechecking_late() -> WatchOptions {
+        WatchOptions {
+            link_recheck: Some(Duration::from_secs(3600)),
+            ..WatchOptions::default()
+        }
+    }
+
+    /// `priv/cur.ts`, beside the project, is made again to lead to another
+    /// file, and right after it `src/notes.txt`, a link to a text file that
+    /// the scan meets and does not follow, is made in the project. Making it
+    /// reads the links again, and they read as they were, but `src/x.ts`
+    /// leads to another file: that reload must run the full reconcile the
+    /// recheck would have run, before any recheck is due.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_file_chain_retargeted_then_a_text_link_made_follows_it_under_a_live_watcher() {
+        let _env = crate::test_env::env_guard();
+        link_case(
+            "file-chain-then-unfollowed",
+            OutsideLink::FileChain,
+            &[],
+            &[
+                OutsideChange::Retarget("priv/cur.ts", "priv/v2.ts"),
+                OutsideChange::Link("src/notes.txt", "priv/notes.txt"),
+            ],
+            rechecking_late(),
+        );
+    }
+
+    /// The same with `src/gone.ts`, a link that leads nowhere, made after the
+    /// retarget.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_file_chain_retargeted_then_a_dangling_link_made_follows_it_under_a_live_watcher() {
+        let _env = crate::test_env::env_guard();
+        link_case(
+            "file-chain-then-dangling",
+            OutsideLink::FileChain,
+            &[],
+            &[
+                OutsideChange::Retarget("priv/cur.ts", "priv/v2.ts"),
+                OutsideChange::Link("src/gone.ts", "priv/gone.ts"),
+            ],
+            rechecking_late(),
+        );
+    }
+
+    /// `src/lib/deep`, below the followed `src/lib`, leads nowhere when the
+    /// watcher starts (`q`, above its target, has no search bit), so the
+    /// start's scan meets it and does not follow it; `q` gets the bit back
+    /// between that scan and the reads after it. The watcher must not take
+    /// the read after the scan for what the scan found: within
+    /// [`LINK_CASE_WITHIN`] its index equals a fresh index of the disk, and
+    /// an edit behind the link then syncs as the watched directory's own.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_nested_link_that_resolves_during_the_start_scan_is_followed_under_a_live_watcher() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _env = crate::test_env::env_guard();
+        let Some(watch) = LinkedProject::new("link-start-scan-watch", OutsideLink::NestedDir)
+        else {
+            return;
+        };
+        if !modes_apply(watch.root()) {
+            return;
+        }
+        watch.change(&[OutsideChange::Mode("q", 0o644)]);
+        crate::sync::sync_project_once(watch.root()).expect("index the watched project");
+        let fresh_index = |edited: bool| {
+            let fresh = LinkedProject::new(
+                &format!("link-start-scan-fresh-{edited}"),
+                OutsideLink::NestedDir,
+            )
+            .expect("the watched project's links could be made");
+            if edited {
+                fs::write(fresh.outside.0.join("q/deep/b.ts"), LinkedProject::SHARED).unwrap();
+            }
+            crate::sync::sync_project_once(fresh.root()).expect("index the fresh project");
+            graph_rows(fresh.root(), &fresh.outside.0)
+        };
+        let fresh = fresh_index(false);
+        assert_ne!(
+            graph_rows(watch.root(), &watch.outside.0),
+            fresh,
+            "the change is one the index must follow"
+        );
+
+        let counts = Arc::new(LinkRecheckCounts::default());
+        let q = watch.outside.0.join("q");
+        counts.after_scan.set(move || {
+            fs::set_permissions(&q, fs::Permissions::from_mode(0o755)).unwrap();
+        });
+        let (completed, on_sync_complete) = sync_completions();
+        let watcher = ProjectWatcher::start(
+            watch.root(),
+            WatchOptions {
+                debounce: Duration::from_millis(50),
+                drift_sentinel: None,
+                on_sync_complete: Some(on_sync_complete),
+                link_recheck_counts: Some(Arc::clone(&counts)),
+                ..rechecking()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            counts.after_scan.0.lock().unwrap().is_none(),
+            "the start read the links from a scan"
+        );
+        // Whether, within LINK_CASE_WITHIN, a sync the watcher ran from the
+        // `seen`-th on leaves the watched index equal to `want`.
+        let converges = |want: &[String], seen: usize| {
+            let deadline = Instant::now() + LINK_CASE_WITHIN;
+            let mut checked = seen;
+            loop {
+                let syncs = completed.lock().unwrap().len();
+                if syncs > checked {
+                    checked = syncs;
+                    if graph_rows(watch.root(), &watch.outside.0) == want {
+                        return true;
+                    }
+                }
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        let followed = converges(&fresh, 0);
+        let syncs = completed.lock().unwrap().len();
+        fs::write(watch.outside.0.join("q/deep/b.ts"), LinkedProject::SHARED).unwrap();
+        let edited = followed && converges(&fresh_index(true), syncs);
+        let recorded = completed.lock().unwrap().clone();
+        watcher.stop();
+        assert!(
+            followed,
+            "{LINK_CASE_WITHIN:?} after the start the watched index is not a fresh index of the \
+             disk; syncs run: {recorded:?}"
+        );
+        assert!(
+            edited,
+            "an edit behind src/lib/deep left the watched index unlike a fresh one; syncs run: \
+             {recorded:?}"
+        );
+    }
+
+    /// Guard: `priv/lib`, the followed link's target directory itself, loses
+    /// its search bit (0644) or every bit (0000). It is watched, so its mode
+    /// change is reported and runs the full reconcile a watched directory's
+    /// mode change runs, with no link recheck.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_target_directory_whose_mode_changes_converges_under_a_live_watcher() {
+        let _env = crate::test_env::env_guard();
+        for mode in [0o644, 0o000] {
+            link_case(
+                &format!("target-{mode:04o}"),
+                OutsideLink::Dir,
+                &[],
+                &[OutsideChange::Mode("priv/lib", mode)],
+                // The recheck off: the mode change's own event is what syncs.
+                WatchOptions {
+                    link_recheck: None,
+                    ..WatchOptions::default()
+                },
+            );
+        }
+    }
+
+    /// A recording watcher ([`fenced_recording_watcher`]) that reads its links
+    /// again every 20 ms and counts what the recheck does, with the watch
+    /// calls its relinks make.
+    #[cfg(unix)]
+    #[allow(clippy::type_complexity)]
+    fn rechecking_watcher(
+        root: &Path,
+    ) -> (
+        ProjectWatcher,
+        Recorded,
+        Arc<AtomicUsize>,
+        Arc<LinkRecheckCounts>,
+        Arc<Mutex<Vec<(WatchCall, PathBuf)>>>,
+    ) {
+        let counts = Arc::new(LinkRecheckCounts::default());
+        let (heard, watch_calls) = heard_watch_calls();
+        let (watcher, synced, full) = fenced_recording_watcher(
+            root,
+            WatchOptions {
+                link_recheck: Some(Duration::from_millis(20)),
+                link_recheck_counts: Some(Arc::clone(&counts)),
+                watch_calls: Some(watch_calls),
+                ..WatchOptions::default()
+            },
+        );
+        heard.lock().unwrap().clear();
+        (watcher, synced, full, counts, heard)
+    }
+
+    /// The syncs a recording watcher ran other than the setup fence's own,
+    /// which can be reported a second time after the fence was cleared.
+    #[cfg(unix)]
+    fn syncs_past_the_fence(synced: &Recorded) -> Vec<Vec<String>> {
+        synced
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|paths| paths.iter().any(|path| path != SETUP_FENCE))
+            .cloned()
+            .collect()
+    }
+
+    /// The link recheck is due only while the watcher knows a link: not in a
+    /// tree without one, from when a link is made, and no more once it is
+    /// gone.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_recheck_is_due_only_while_the_watcher_knows_a_link() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-recheck-armed");
+        let outside = LinkTarget::new("recheck-armed");
+        fs::write(dir.path().join("a.ts"), "export const a = 1;\n").unwrap();
+        let (watcher, _synced, _full, counts, _heard) = rechecking_watcher(dir.path());
+        let armed = || counts.armed.load(AtomicOrdering::SeqCst);
+        let rounds = || counts.rounds.load(AtomicOrdering::SeqCst);
+        let without = (armed(), rounds());
+        if !symlink_at(&outside.0, &dir.path().join("ext"), true) {
+            watcher.stop();
+            return;
+        }
+        let made = wait_until(|| armed() && rounds() > 0);
+        let with = (armed(), rounds());
+        remove_symlink(&dir.path().join("ext"));
+        let gone = wait_until(|| !armed());
+        watcher.stop();
+        assert_eq!(
+            without,
+            (false, 0),
+            "a tree without a link is not rechecked: (armed, rounds)"
+        );
+        assert!(
+            made,
+            "a link made after the start is rechecked: (armed, rounds) {with:?}"
+        );
+        assert!(gone, "once the link is gone no recheck is due");
+    }
+
+    /// Rounds of the recheck that find every link as it was, a followed
+    /// directory link, a followed file link, a dangling link, a link to the
+    /// project root and a dangling link below the followed directory link,
+    /// run no sync, relink nothing, and never read the links from the scan
+    /// again.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_recheck_that_finds_nothing_changed_runs_no_sync_and_no_relink() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-recheck-quiet");
+        let outside = LinkTarget::new("recheck-quiet");
+        fs::create_dir_all(outside.0.join("lib")).unwrap();
+        fs::write(outside.0.join("lib/x.ts"), "export const x = 1;\n").unwrap();
+        fs::write(outside.0.join("y.ts"), "export const y = 1;\n").unwrap();
+        if !symlink_at(&outside.0.join("lib"), &dir.path().join("ext"), true)
+            || !symlink_at(&outside.0.join("y.ts"), &dir.path().join("y.ts"), false)
+            || !symlink_at(&outside.0.join("none"), &dir.path().join("gone"), true)
+            || !symlink_at(dir.path(), &dir.path().join("root"), true)
+            || !symlink_at(&outside.0.join("none"), &outside.0.join("lib/gone"), true)
+        {
+            return;
+        }
+        let (watcher, synced, full, counts, heard) = rechecking_watcher(dir.path());
+        let rounds = || counts.rounds.load(AtomicOrdering::SeqCst);
+        let from = rounds();
+        let ran = wait_until(|| rounds() >= from + 10);
+        watcher.stop();
+        assert!(ran, "ten rounds ran: {}", rounds() - from);
+        let nested = counts
+            .reads
+            .lock()
+            .unwrap()
+            .get("ext/gone")
+            .copied()
+            .unwrap_or(0);
+        assert!(
+            nested >= 10,
+            "the link below the followed one is read each round: {nested}"
+        );
+        assert_eq!(
+            counts.changes.load(AtomicOrdering::SeqCst),
+            0,
+            "every link reads as it did"
+        );
+        assert_eq!(full.load(AtomicOrdering::SeqCst), 0, "no full sync");
+        assert_eq!(syncs_past_the_fence(&synced), Vec::<Vec<String>>::new());
+        assert_eq!(*heard.lock().unwrap(), Vec::new(), "no relink");
+    }
+
+    /// `skipped` is ignored (`.gitignore`), so the scan meets the link and
+    /// never follows it. When its target appears, the link reads differently
+    /// and the links are read from the scan again, but they are as they were:
+    /// no relink and no sync, and later rounds find the link as it now is.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_recheck_that_finds_a_link_the_scan_never_follows_changed_runs_no_sync() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-recheck-unfollowed");
+        let outside = LinkTarget::new("recheck-unfollowed");
+        fs::write(dir.path().join("a.ts"), "export const a = 1;\n").unwrap();
+        fs::write(dir.path().join(".gitignore"), "skipped/\n").unwrap();
+        if !symlink_at(&outside.0.join("deps"), &dir.path().join("skipped"), true) {
+            return;
+        }
+        let (watcher, synced, full, counts, heard) = rechecking_watcher(dir.path());
+        let rounds = || counts.rounds.load(AtomicOrdering::SeqCst);
+        let changes = || counts.changes.load(AtomicOrdering::SeqCst);
+        let before = changes();
+        fs::create_dir_all(outside.0.join("deps/pkg")).unwrap();
+        fs::write(outside.0.join("deps/pkg/index.ts"), "export {};\n").unwrap();
+        let read = wait_until(|| changes() > before);
+        let from = rounds();
+        let ran = wait_until(|| rounds() >= from + 5);
+        watcher.stop();
+        assert_eq!(before, 0, "the dangling link read as it did before");
+        assert!(read, "the link that now resolves reads differently");
+        assert!(ran, "five more rounds ran");
+        assert_eq!(changes(), 1, "later rounds read the link as it now is");
+        assert_eq!(full.load(AtomicOrdering::SeqCst), 0, "no full sync");
+        assert_eq!(syncs_past_the_fence(&synced), Vec::<Vec<String>>::new());
+        assert_eq!(*heard.lock().unwrap(), Vec::new(), "no relink");
+    }
+
+    /// The scan prunes `node_modules` by name wherever it meets it, so it
+    /// never reads where a link of that name leads: neither does the recheck,
+    /// at the project root or below a followed link, when their targets
+    /// appear. The followed link `ext` is read each round.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_recheck_never_reads_a_link_the_scan_prunes_by_name() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-recheck-pruned");
+        let outside = LinkTarget::new("recheck-pruned");
+        fs::write(dir.path().join("a.ts"), "export const a = 1;\n").unwrap();
+        fs::create_dir_all(outside.0.join("lib")).unwrap();
+        fs::write(outside.0.join("lib/x.ts"), "export const x = 1;\n").unwrap();
+        if !symlink_at(&outside.0.join("lib"), &dir.path().join("ext"), true)
+            || !symlink_at(
+                &outside.0.join("deps"),
+                &dir.path().join("node_modules"),
+                true,
+            )
+            || !symlink_at(
+                &outside.0.join("deps2"),
+                &outside.0.join("lib/node_modules"),
+                true,
+            )
+        {
+            return;
+        }
+        let (watcher, synced, full, counts, heard) = rechecking_watcher(dir.path());
+        let rounds = || counts.rounds.load(AtomicOrdering::SeqCst);
+        for target in ["deps/pkg", "deps2/pkg"] {
+            fs::create_dir_all(outside.0.join(target)).unwrap();
+            fs::write(outside.0.join(target).join("index.ts"), "export {};\n").unwrap();
+        }
+        let from = rounds();
+        let ran = wait_until(|| rounds() >= from + 5);
+        watcher.stop();
+        let reads = counts.reads.lock().unwrap().clone();
+        assert!(ran, "five rounds ran");
+        assert_eq!(reads.get("node_modules"), None, "reads: {reads:?}");
+        assert_eq!(reads.get("ext/node_modules"), None, "reads: {reads:?}");
+        assert!(
+            reads.get("ext").is_some_and(|&reads| reads >= 5),
+            "the followed link is read each round: {reads:?}"
+        );
+        assert_eq!(
+            counts.changes.load(AtomicOrdering::SeqCst),
+            0,
+            "no link read differently, so the links were not read again"
+        );
+        assert_eq!(full.load(AtomicOrdering::SeqCst), 0, "no full sync");
+        assert_eq!(syncs_past_the_fence(&synced), Vec::<Vec<String>>::new());
+        assert_eq!(*heard.lock().unwrap(), Vec::new(), "no relink");
+    }
+
+    /// With the recheck off, as on Windows, a watcher reads no link and walks
+    /// no tree for it, at its start or when a link is made: it reads the
+    /// links from the scan alone, as before the recheck. With the recheck on
+    /// (and no round due in the test), it reads the links and walks the tree
+    /// when a link is made.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_watcher_without_the_recheck_reads_no_link_and_walks_no_tree() {
+        let _env = crate::test_env::env_guard();
+        for every in [None, Some(Duration::from_secs(3600))] {
+            let dir = crate::sync::tests::TestDir::new("watch-recheck-off");
+            let outside = LinkTarget::new("recheck-off");
+            fs::write(dir.path().join("a.ts"), "export const a = 1;\n").unwrap();
+            fs::create_dir_all(outside.0.join("lib")).unwrap();
+            fs::create_dir_all(outside.0.join("lib2")).unwrap();
+            fs::write(outside.0.join("lib2/y.ts"), "export const y = 1;\n").unwrap();
+            if !symlink_at(&outside.0.join("lib"), &dir.path().join("ext"), true) {
+                return;
+            }
+            let counts = Arc::new(LinkRecheckCounts::default());
+            let (watcher, _synced, full) = fenced_recording_watcher(
+                dir.path(),
+                WatchOptions {
+                    link_recheck: every,
+                    link_recheck_counts: Some(Arc::clone(&counts)),
+                    ..WatchOptions::default()
+                },
+            );
+            assert!(symlink_at(
+                &outside.0.join("lib2"),
+                &dir.path().join("ext2"),
+                true
+            ));
+            let relinked = wait_until(|| full.load(AtomicOrdering::SeqCst) > 0);
+            watcher.stop();
+            let reads = counts.reads.lock().unwrap().clone();
+            let walks = counts.walks.load(AtomicOrdering::SeqCst);
+            assert!(relinked, "[{every:?}] the new link ran a full sync");
+            assert_eq!(counts.rounds.load(AtomicOrdering::SeqCst), 0);
+            if every.is_none() {
+                assert_eq!(reads, BTreeMap::new(), "no link read");
+                assert_eq!(walks, 0, "no walk for the recheck");
+                assert!(!counts.armed.load(AtomicOrdering::SeqCst), "never due");
+            } else {
+                assert!(
+                    reads.contains_key("ext") && reads.contains_key("ext2"),
+                    "the recheck reads the links: {reads:?}"
+                );
+                assert!(walks > 0, "the new link walks the tree again");
+            }
+        }
+    }
+
+    /// `reload_links` with the recheck off reads the links from the scan
+    /// alone: no link read, no walk. With it on it walks the tree once and
+    /// reads each link once, and finds the same links.
+    #[test]
+    fn symlink_reload_without_the_recheck_reads_no_link_and_walks_no_tree() {
+        let dir = crate::sync::tests::TestDir::new("watch-reload-off");
+        let outside = LinkTarget::new("reload-off");
+        fs::create_dir_all(outside.0.join("lib")).unwrap();
+        fs::write(outside.0.join("lib/x.ts"), "export const x = 1;\n").unwrap();
+        if !symlink_at(&outside.0.join("lib"), &dir.path().join("ext"), true) {
+            return;
+        }
+        let paths = crate::sync::index_paths(dir.path()).unwrap();
+        let root = paths.project();
+        let policy = WatchPolicy::new(root);
+        let off = LinkRecheckCounts::default();
+        let reader = LinkReader {
+            project_root: root,
+            counts: Some(&off),
+        };
+        let without = reload_links(&reader, &paths, &policy, None);
+        let on = LinkRecheckCounts::default();
+        let reader = LinkReader {
+            project_root: root,
+            counts: Some(&on),
+        };
+        let with = reload_links(&reader, &paths, &policy, Some(&LinkRecheck::default()));
+        let followed =
+            |loaded: &LoadedLinks| loaded.links.link_paths.iter().cloned().collect::<Vec<_>>();
+        assert_eq!(followed(&without), vec!["ext".to_string()]);
+        assert_eq!(followed(&with), followed(&without));
+        assert_eq!(*off.reads.lock().unwrap(), BTreeMap::new());
+        assert_eq!(off.walks.load(AtomicOrdering::SeqCst), 0);
+        assert!(without.recheck.is_empty());
+        assert_eq!(
+            *on.reads.lock().unwrap(),
+            BTreeMap::from([("ext".to_string(), 1)])
+        );
+        assert_eq!(on.walks.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    /// The scan reading the links, step by step ([`load_links`]) around a
+    /// project with the directory link `ext` and, below it, the directory
+    /// link `ext/deep`, which the walk of the real tree never meets.
+    #[cfg(unix)]
+    struct ReadsAroundTheScan {
+        dir: crate::sync::tests::TestDir,
+        outside: LinkTarget,
+        options: codegraph_extract::ExtractOptions,
+    }
+
+    #[cfg(unix)]
+    impl ReadsAroundTheScan {
+        fn new(name: &str) -> Option<Self> {
+            let dir = crate::sync::tests::TestDir::new(name);
+            let outside = LinkTarget::new(name);
+            for sub in ["lib", "a", "b"] {
+                fs::create_dir_all(outside.0.join(sub)).unwrap();
+                fs::write(
+                    outside.0.join(sub).join(format!("{sub}.ts")),
+                    "export {};\n",
+                )
+                .unwrap();
+            }
+            let made = symlink_at(&outside.0.join("lib"), &dir.path().join("ext"), true)
+                && symlink_at(&outside.0.join("a"), &outside.0.join("lib/deep"), true);
+            made.then(|| Self {
+                dir,
+                outside,
+                options: codegraph_extract::ExtractOptions::default(),
+            })
+        }
+
+        fn root(&self) -> PathBuf {
+            crate::sync::index_paths(self.dir.path())
+                .unwrap()
+                .project()
+                .to_path_buf()
+        }
+
+        /// Make the link at `at`, beside the project, lead to `to` instead.
+        fn retarget(&self, at: &Path, to: &str) {
+            remove_symlink(at);
+            assert!(symlink_at(&self.outside.0.join(to), at, true));
+        }
+
+        /// Read before the scan, run `between`, scan, run `after`, read after
+        /// the scan: what the recheck compares with next, and whether a link
+        /// read otherwise than the scan found it.
+        fn load(&self, between: impl FnOnce(), after: impl FnOnce()) -> (LinkRecheck, bool) {
+            self.load_after(&LinkRecheck::default(), between, after)
+        }
+
+        /// [`load`](Self::load) after a recheck that read `previous`.
+        fn load_after(
+            &self,
+            previous: &LinkRecheck,
+            between: impl FnOnce(),
+            after: impl FnOnce(),
+        ) -> (LinkRecheck, bool) {
+            let root = self.root();
+            let reader = LinkReader {
+                project_root: &root,
+                counts: None,
+            };
+            let prune = NamePrune::new(&root, &self.options);
+            let walked = vec!["ext".to_string()];
+            let before = read_before_scan(&reader, &prune, &walked, previous);
+            between();
+            let scan =
+                codegraph_extract::engine::scan_project_with_stats(&root, &self.options).unwrap();
+            after();
+            settle_reads(&reader, &before, &walked, &scan)
+        }
+
+        fn changed(&self, recheck: &LinkRecheck) -> Option<Vec<String>> {
+            let root = self.root();
+            recheck.changed(&LinkReader {
+                project_root: &root,
+                counts: None,
+            })
+        }
+    }
+
+    /// The reads around a scan that nothing changes during compare equal to
+    /// what the scan found, and read the same at the next recheck.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_reads_around_a_scan_nothing_changes_during_are_settled() {
+        let Some(project) = ReadsAroundTheScan::new("reads-settled") else {
+            return;
+        };
+        let (recheck, unsettled) = project.load(|| (), || ());
+        assert!(!unsettled);
+        assert_eq!(
+            recheck
+                .reads
+                .iter()
+                .map(|(relative, read)| (relative.as_str(), read.is_some()))
+                .collect::<Vec<_>>(),
+            vec![("ext", true), ("ext/deep", true)]
+        );
+        assert_eq!(project.changed(&recheck), None);
+    }
+
+    /// `ext` is read before the scan and made again to lead elsewhere before
+    /// the scan reads it: the recheck keeps the read from before the scan, so
+    /// the next recheck finds the change, and it is due at once.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_read_before_the_scan_keeps_a_change_the_scan_found() {
+        let Some(project) = ReadsAroundTheScan::new("reads-before") else {
+            return;
+        };
+        let ext = project.dir.path().join("ext");
+        let (recheck, unsettled) = project.load(|| project.retarget(&ext, "b"), || ());
+        assert!(unsettled, "the scan found ext otherwise than it was read");
+        assert_eq!(project.changed(&recheck), Some(vec!["ext".to_string()]));
+    }
+
+    /// `ext/deep`, which the walk never meets, is read only after the scan;
+    /// it is made again to lead elsewhere between the scan's visit and that
+    /// read. The recheck compares with what the scan found, so the next
+    /// recheck finds the change, and it is due at once.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_read_after_the_scan_keeps_what_the_scan_found() {
+        let Some(project) = ReadsAroundTheScan::new("reads-after") else {
+            return;
+        };
+        let deep = project.outside.0.join("lib/deep");
+        let (recheck, unsettled) = project.load(|| (), || project.retarget(&deep, "b"));
+        assert!(unsettled, "ext/deep reads otherwise than the scan found it");
+        assert_eq!(
+            recheck
+                .get("ext/deep")
+                .cloned()
+                .flatten()
+                .map(|read| read.1),
+            Some(fs::canonicalize(project.outside.0.join("a")).unwrap())
+        );
+        assert_eq!(
+            project.changed(&recheck),
+            Some(vec!["ext/deep".to_string()])
+        );
+    }
+
+    /// `ext/later`, a link below the followed `ext` that the walk never
+    /// meets, leads nowhere when the scan meets it, so the scan does not
+    /// follow it; it starts to resolve between the scan's visit and the read
+    /// after the scan. The recheck compares with what the scan found, so the
+    /// next recheck finds the change, and it is due at once.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_unfollowed_link_that_resolves_after_the_scan_keeps_what_the_scan_found() {
+        let Some(project) = ReadsAroundTheScan::new("reads-unfollowed-resolves") else {
+            return;
+        };
+        let later = project.outside.0.join("lib/later");
+        assert!(symlink_at(&project.outside.0.join("c"), &later, true));
+        let (recheck, unsettled) = project.load(
+            || (),
+            || fs::create_dir_all(project.outside.0.join("c")).unwrap(),
+        );
+        assert!(
+            unsettled,
+            "ext/later resolves, though the scan found it led nowhere"
+        );
+        assert_eq!(recheck.get("ext/later"), Some(&None));
+        assert_eq!(
+            project.changed(&recheck),
+            Some(vec!["ext/later".to_string()])
+        );
+    }
+
+    /// `ext/notes.txt`, below `ext`, leads to a file when the scan meets it,
+    /// and the scan does not follow a link by that name to a file; its
+    /// target is replaced by a directory between the scan's visit and the
+    /// read after the scan. The next recheck finds the change, and it is due
+    /// at once.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_unfollowed_link_whose_kind_changes_after_the_scan_keeps_what_the_scan_found() {
+        let Some(project) = ReadsAroundTheScan::new("reads-unfollowed-kind") else {
+            return;
+        };
+        let target = project.outside.0.join("n.txt");
+        fs::write(&target, "notes\n").unwrap();
+        assert!(symlink_at(
+            &target,
+            &project.outside.0.join("lib/notes.txt"),
+            false
+        ));
+        let (recheck, unsettled) = project.load(
+            || (),
+            || {
+                fs::remove_file(&target).unwrap();
+                fs::create_dir(&target).unwrap();
+            },
+        );
+        assert!(
+            unsettled,
+            "ext/notes.txt leads to a directory, though the scan found a file"
+        );
+        assert_eq!(
+            project.changed(&recheck),
+            Some(vec!["ext/notes.txt".to_string()])
+        );
+    }
+
+    /// `ext/locked`, below `ext`, leads to a directory the scan cannot list
+    /// (mode 0000) when it comes to follow it, so it does not; the directory
+    /// gets its bits back between the scan and the read after it. The scan
+    /// found the link leading nowhere it could follow, so the next recheck
+    /// finds the change, and it is due at once.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_unfollowed_link_whose_target_can_be_listed_after_the_scan_is_due_at_once() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let Some(project) = ReadsAroundTheScan::new("reads-unfollowed-locked") else {
+            return;
+        };
+        if !modes_apply(project.dir.path()) {
+            return;
+        }
+        let locked = project.outside.0.join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::write(locked.join("l.ts"), "export {};\n").unwrap();
+        assert!(symlink_at(
+            &locked,
+            &project.outside.0.join("lib/locked"),
+            true
+        ));
+        let mode = |mode| fs::set_permissions(&locked, fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o000);
+        let (recheck, unsettled) = project.load(|| (), || mode(0o755));
+        assert!(
+            unsettled,
+            "ext/locked can be followed, though the scan could not list its target"
+        );
+        assert_eq!(
+            project.changed(&recheck),
+            Some(vec!["ext/locked".to_string()])
+        );
+    }
+
+    /// Guard: `ext/notes.txt`, a link below `ext` the scan does not follow,
+    /// was read by the last recheck, so it is read before the scan; its
+    /// target is removed before the scan meets it. The scan judged the link
+    /// as it is now, so nothing is due at once, and the read from before the
+    /// scan is kept: the next recheck finds the change.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_unfollowed_link_read_before_the_scan_keeps_that_read() {
+        let Some(project) = ReadsAroundTheScan::new("reads-unfollowed-known") else {
+            return;
+        };
+        let target = project.outside.0.join("n.txt");
+        fs::write(&target, "notes\n").unwrap();
+        assert!(symlink_at(
+            &target,
+            &project.outside.0.join("lib/notes.txt"),
+            false
+        ));
+        let (previous, unsettled) = project.load(|| (), || ());
+        assert!(!unsettled);
+        let (recheck, unsettled) =
+            project.load_after(&previous, || fs::remove_file(&target).unwrap(), || ());
+        assert!(!unsettled, "the scan met ext/notes.txt as it is now");
+        assert_eq!(
+            recheck
+                .get("ext/notes.txt")
+                .cloned()
+                .flatten()
+                .map(|read| read.0),
+            Some(LinkKind::File)
+        );
+        assert_eq!(
+            project.changed(&recheck),
+            Some(vec!["ext/notes.txt".to_string()])
+        );
+    }
+
+    /// Guard: links below `ext` that the scan meets and does not follow, read
+    /// after the scan only, are settled when they read as the scan found them
+    /// (one that leads nowhere, one to a text file) or lead nowhere by then
+    /// (one to a text file that is removed between the scan's visit and the
+    /// read): a link that resolves to nothing agrees with the scan not
+    /// following it.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_unfollowed_links_read_as_the_scan_found_them_or_leading_nowhere_are_settled() {
+        let Some(project) = ReadsAroundTheScan::new("reads-unfollowed-settled") else {
+            return;
+        };
+        for (target, at) in [
+            ("none", "lib/gone"),
+            ("n.txt", "lib/notes.txt"),
+            ("m.txt", "lib/memo.txt"),
+        ] {
+            assert!(symlink_at(
+                &project.outside.0.join(target),
+                &project.outside.0.join(at),
+                false
+            ));
+        }
+        fs::write(project.outside.0.join("n.txt"), "notes\n").unwrap();
+        fs::write(project.outside.0.join("m.txt"), "memo\n").unwrap();
+        let (recheck, unsettled) = project.load(
+            || (),
+            || fs::remove_file(project.outside.0.join("m.txt")).unwrap(),
+        );
+        assert!(!unsettled);
+        assert_eq!(
+            recheck
+                .reads
+                .iter()
+                .map(|(relative, read)| (relative.as_str(), read.as_ref().map(|read| read.0)))
+                .collect::<Vec<_>>(),
+            vec![
+                ("ext", Some(LinkKind::Dir)),
+                ("ext/deep", Some(LinkKind::Dir)),
+                ("ext/gone", None),
+                ("ext/memo.txt", None),
+                ("ext/notes.txt", Some(LinkKind::File)),
+            ]
+        );
+        assert_eq!(project.changed(&recheck), None);
+    }
+
+    /// `ext/deep`, which the walk never meets, was read by the last recheck,
+    /// so it is read before the scan; it is made again to lead elsewhere
+    /// before the scan reads it. The recheck keeps the read from before the
+    /// scan, so the next recheck finds the change, and it is due at once.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_link_the_recheck_knew_is_read_before_the_scan() {
+        let Some(project) = ReadsAroundTheScan::new("reads-known") else {
+            return;
+        };
+        let (previous, unsettled) = project.load(|| (), || ());
+        assert!(!unsettled);
+        let deep = project.outside.0.join("lib/deep");
+        let (recheck, unsettled) =
+            project.load_after(&previous, || project.retarget(&deep, "b"), || ());
+        assert!(
+            unsettled,
+            "the scan found ext/deep otherwise than it was read"
+        );
+        assert_eq!(
+            project.changed(&recheck),
+            Some(vec!["ext/deep".to_string()])
+        );
+    }
+
+    /// Before the scan no link is read that the scan prunes by its name, even
+    /// one an earlier recheck read (a configuration that changed since).
+    #[cfg(unix)]
+    #[test]
+    fn symlink_link_the_scan_prunes_by_name_is_not_read_before_the_scan() {
+        let Some(project) = ReadsAroundTheScan::new("reads-pruned") else {
+            return;
+        };
+        let root = project.root();
+        let counts = LinkRecheckCounts::default();
+        let reader = LinkReader {
+            project_root: &root,
+            counts: Some(&counts),
+        };
+        let prune = NamePrune::new(&root, &project.options);
+        let previous = LinkRecheck {
+            reads: vec![
+                ("ext".to_string(), None),
+                ("ext/node_modules".to_string(), None),
+                ("node_modules".to_string(), None),
+            ],
+        };
+        let before = read_before_scan(&reader, &prune, &[], &previous);
+        assert_eq!(
+            before
+                .reads
+                .iter()
+                .map(|(relative, _)| relative.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ext"]
+        );
+        assert_eq!(
+            *counts.reads.lock().unwrap(),
+            BTreeMap::from([("ext".to_string(), 1)])
+        );
+    }
+
+    /// After a link changed while the scan read the links, the next recheck
+    /// is due at once; otherwise it keeps its time, or starts a whole
+    /// interval out, and none is due without a link or with the recheck off.
+    #[test]
+    fn symlink_recheck_after_a_link_changed_during_the_scan_is_due_at_once() {
+        let known = LinkRecheck {
+            reads: vec![("ext".to_string(), None)],
+        };
+        let every = Some(Duration::from_secs(60));
+        let later = Instant::now() + Duration::from_secs(3600);
+        let due = link_recheck_due(Some(later), every, &known, true).unwrap();
+        assert!(due <= Instant::now(), "at once");
+        assert_eq!(
+            link_recheck_due(Some(later), every, &known, false),
+            Some(later)
+        );
+        let start = link_recheck_due(None, every, &known, false).unwrap();
+        assert!(start > Instant::now() + Duration::from_secs(50));
+        assert_eq!(
+            link_recheck_due(Some(later), every, &LinkRecheck::default(), true),
+            None
+        );
+        assert_eq!(link_recheck_due(Some(later), None, &known, true), None);
+    }
+
+    /// `leak.ts` is a file link into the project's index directory, where the
+    /// scan follows no link. When its target appears it reads differently,
+    /// but the links the index follows are as they were and the scan still
+    /// refuses it: no sync, not even of its path.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_recheck_never_syncs_a_file_link_the_scan_refuses() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-recheck-refused");
+        fs::write(dir.path().join("a.ts"), "export const a = 1;\n").unwrap();
+        let index_dir = dir
+            .path()
+            .join(codegraph_core::index_paths::DEFAULT_CURRENT_DIR);
+        if !symlink_at(
+            &index_dir.join("leak.ts"),
+            &dir.path().join("leak.ts"),
+            false,
+        ) {
+            return;
+        }
+        let (watcher, synced, full, counts, heard) = rechecking_watcher(dir.path());
+        let rounds = || counts.rounds.load(AtomicOrdering::SeqCst);
+        let changes = || counts.changes.load(AtomicOrdering::SeqCst);
+        fs::write(index_dir.join("leak.ts"), "export const leak = 1;\n").unwrap();
+        let read = wait_until(|| changes() > 0);
+        let from = rounds();
+        let ran = wait_until(|| rounds() >= from + 5);
+        watcher.stop();
+        assert!(read, "the link that now resolves reads differently");
+        assert!(ran, "five more rounds ran");
+        assert_eq!(changes(), 1);
+        assert_eq!(full.load(AtomicOrdering::SeqCst), 0, "no full sync");
+        assert_eq!(syncs_past_the_fence(&synced), Vec::<Vec<String>>::new());
+        assert_eq!(*heard.lock().unwrap(), Vec::new(), "no relink");
+    }
+
+    /// `.cache/x.ts` is a file link the scan follows (it indexes `.cache`) in
+    /// a directory the watcher never watches (a watch-only default), and it
+    /// leads through `cur.ts`, a link beside the project, which is made to
+    /// lead to another file. The links the index follows are as they were,
+    /// and the watcher hands on no path its policy leaves alone, as for an
+    /// edit event there: an incremental sync would take that path as out of
+    /// scope and drop the file the index holds.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_recheck_hands_on_no_retargeted_file_link_the_watcher_leaves_alone() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-recheck-unwatched");
+        let outside = LinkTarget::new("recheck-unwatched");
+        fs::write(dir.path().join("a.ts"), "export const a = 1;\n").unwrap();
+        fs::create_dir_all(dir.path().join(".cache")).unwrap();
+        fs::create_dir_all(outside.0.join("lib")).unwrap();
+        fs::write(outside.0.join("v1.ts"), "export const v = 1;\n").unwrap();
+        fs::write(outside.0.join("v2.ts"), "export const w = 2;\n").unwrap();
+        let cur = outside.0.join("cur.ts");
+        // `ext` is in the watched tree, so the watcher reads the links.
+        if !symlink_at(&outside.0.join("lib"), &dir.path().join("ext"), true)
+            || !symlink_at(&outside.0.join("v1.ts"), &cur, false)
+            || !symlink_at(&cur, &dir.path().join(".cache/x.ts"), false)
+        {
+            return;
+        }
+        let (watcher, synced, full, counts, heard) = rechecking_watcher(dir.path());
+        let rounds = || counts.rounds.load(AtomicOrdering::SeqCst);
+        let changes = || counts.changes.load(AtomicOrdering::SeqCst);
+        remove_symlink(&cur);
+        assert!(symlink_at(&outside.0.join("v2.ts"), &cur, false));
+        let read = wait_until(|| changes() > 0);
+        let from = rounds();
+        let ran = wait_until(|| rounds() >= from + 5);
+        watcher.stop();
+        assert!(read, "the file link reads differently");
+        assert!(ran, "five more rounds ran");
+        assert_eq!(changes(), 1);
+        assert_eq!(full.load(AtomicOrdering::SeqCst), 0, "no full sync");
+        assert_eq!(syncs_past_the_fence(&synced), Vec::<Vec<String>>::new());
+        assert_eq!(*heard.lock().unwrap(), Vec::new(), "no relink");
+    }
+
+    /// The same file link, `.cache/x.ts` through `cur.ts`, retargeted before
+    /// a link is made at the root (`notes.txt`, which the scan does not
+    /// follow): the reload that link's report runs finds `.cache/x.ts` leads
+    /// to another file, and hands its path on no more than the recheck does.
+    /// The recheck is on but not due.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_reload_hands_on_no_retargeted_file_link_the_watcher_leaves_alone() {
+        use notify::event::CreateKind;
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-reload-unwatched");
+        let outside = LinkTarget::new("reload-unwatched");
+        fs::write(dir.path().join("a.ts"), "export const a = 1;\n").unwrap();
+        fs::create_dir_all(dir.path().join(".cache")).unwrap();
+        fs::create_dir_all(outside.0.join("lib")).unwrap();
+        fs::write(outside.0.join("v1.ts"), "export const v = 1;\n").unwrap();
+        fs::write(outside.0.join("v2.ts"), "export const w = 2;\n").unwrap();
+        fs::write(outside.0.join("notes.txt"), "notes\n").unwrap();
+        let cur = outside.0.join("cur.ts");
+        if !symlink_at(&outside.0.join("lib"), &dir.path().join("ext"), true)
+            || !symlink_at(&outside.0.join("v1.ts"), &cur, false)
+            || !symlink_at(&cur, &dir.path().join(".cache/x.ts"), false)
+        {
+            return;
+        }
+        let counts = Arc::new(LinkRecheckCounts::default());
+        let (watcher, log) = logging_watcher(
+            dir.path(),
+            WatchOptions {
+                link_recheck: Some(Duration::from_secs(3600)),
+                link_recheck_counts: Some(Arc::clone(&counts)),
+                ..quiet_options()
+            },
+            || Ok(()),
+        );
+        remove_symlink(&cur);
+        assert!(symlink_at(&outside.0.join("v2.ts"), &cur, false));
+        let root = w729_root(dir.path());
+        assert!(symlink_at(
+            &outside.0.join("notes.txt"),
+            &root.join("notes.txt"),
+            false
+        ));
+        watcher.ingest_notify_event_for_tests(Ok(
+            Event::new(EventKind::Create(CreateKind::File)).add_path(root.join("notes.txt"))
+        ));
+        watcher.flush_for_tests();
+        let full = log.full.recv_timeout(Duration::from_millis(300));
+        let incremental = log.incremental.lock().unwrap().clone();
+        watcher.stop();
+        assert_eq!(counts.walks.load(AtomicOrdering::SeqCst), 1, "one reload");
+        assert_eq!(counts.rounds.load(AtomicOrdering::SeqCst), 0, "no recheck");
+        assert!(full.is_err(), "no full sync");
+        assert!(
+            incremental
+                .iter()
+                .all(|paths| !paths.iter().any(|path| path == ".cache/x.ts")),
+            "no sync of .cache/x.ts: {incremental:?}"
+        );
+    }
+
+    /// Guard: `x.ts`, a followed file link that still leads to the file it
+    /// led to, is no retargeted file link. A link made at the root that the
+    /// scan does not follow (`notes.txt`) reads the links again, and they
+    /// read as they were: no full sync, and `x.ts` is not synced. The
+    /// recheck is on but not due.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_reload_syncs_no_file_link_that_still_leads_to_its_file() {
+        use notify::event::CreateKind;
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-reload-file-kept");
+        let outside = LinkTarget::new("reload-file-kept");
+        fs::write(dir.path().join("a.ts"), "export const a = 1;\n").unwrap();
+        fs::write(outside.0.join("v1.ts"), "export const v = 1;\n").unwrap();
+        fs::write(outside.0.join("notes.txt"), "notes\n").unwrap();
+        if !symlink_at(&outside.0.join("v1.ts"), &dir.path().join("x.ts"), false) {
+            return;
+        }
+        let counts = Arc::new(LinkRecheckCounts::default());
+        let (watcher, log) = logging_watcher(
+            dir.path(),
+            WatchOptions {
+                link_recheck: Some(Duration::from_secs(3600)),
+                link_recheck_counts: Some(Arc::clone(&counts)),
+                ..quiet_options()
+            },
+            || Ok(()),
+        );
+        let root = w729_root(dir.path());
+        assert!(symlink_at(
+            &outside.0.join("notes.txt"),
+            &root.join("notes.txt"),
+            false
+        ));
+        watcher.ingest_notify_event_for_tests(Ok(
+            Event::new(EventKind::Create(CreateKind::File)).add_path(root.join("notes.txt"))
+        ));
+        watcher.flush_for_tests();
+        let full = log.full.recv_timeout(Duration::from_millis(300));
+        let incremental = log.incremental.lock().unwrap().clone();
+        watcher.stop();
+        assert_eq!(counts.walks.load(AtomicOrdering::SeqCst), 1, "one reload");
+        assert!(full.is_err(), "no full sync");
+        assert!(
+            incremental
+                .iter()
+                .all(|paths| !paths.iter().any(|path| path == "x.ts")),
+            "no sync of x.ts: {incremental:?}"
+        );
+    }
+
+    /// Guard: the same followed file link `x.ts`, beside `skipped`, an
+    /// ignored link whose target appears. The recheck reads `skipped`
+    /// differently and the links from the scan again; they are as they were,
+    /// and `x.ts` still leads to its file: no full sync and no sync.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_recheck_syncs_no_file_link_that_still_leads_to_its_file() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-recheck-file-kept");
+        let outside = LinkTarget::new("recheck-file-kept");
+        fs::write(dir.path().join("a.ts"), "export const a = 1;\n").unwrap();
+        fs::write(dir.path().join(".gitignore"), "skipped/\n").unwrap();
+        fs::write(outside.0.join("v1.ts"), "export const v = 1;\n").unwrap();
+        if !symlink_at(&outside.0.join("deps"), &dir.path().join("skipped"), true)
+            || !symlink_at(&outside.0.join("v1.ts"), &dir.path().join("x.ts"), false)
+        {
+            return;
+        }
+        let (watcher, synced, full, counts, heard) = rechecking_watcher(dir.path());
+        let rounds = || counts.rounds.load(AtomicOrdering::SeqCst);
+        let changes = || counts.changes.load(AtomicOrdering::SeqCst);
+        fs::create_dir_all(outside.0.join("deps/pkg")).unwrap();
+        fs::write(outside.0.join("deps/pkg/index.ts"), "export {};\n").unwrap();
+        let read = wait_until(|| changes() > 0);
+        let from = rounds();
+        let ran = wait_until(|| rounds() >= from + 5);
+        watcher.stop();
+        assert!(read, "the link that now resolves reads differently");
+        assert!(ran, "five more rounds ran");
+        assert_eq!(changes(), 1);
+        assert_eq!(full.load(AtomicOrdering::SeqCst), 0, "no full sync");
+        assert_eq!(syncs_past_the_fence(&synced), Vec::<Vec<String>>::new());
+        assert_eq!(*heard.lock().unwrap(), Vec::new(), "no relink");
+    }
+
+    /// A directory link whose target was replaced by another directory at
+    /// the same path reads differently: the watches stay on the directory
+    /// they were added for, so the links must be watched again.
+    #[test]
+    fn symlink_recheck_reads_a_link_whose_target_directory_was_replaced_as_changed() {
+        let dir = crate::sync::tests::TestDir::new("watch-recheck-identity");
+        let outside = LinkTarget::new("recheck-identity");
+        fs::create_dir_all(outside.0.join("lib")).unwrap();
+        if !symlink_at(&outside.0.join("lib"), &dir.path().join("ext"), true) {
+            return;
+        }
+        let paths = crate::sync::index_paths(dir.path()).unwrap();
+        let root = paths.project();
+        let policy = WatchPolicy::new(root);
+        let (_, walked) = collect_watch_tree(root, &policy);
+        let reader = LinkReader {
+            project_root: root,
+            counts: None,
+        };
+        let recheck = LinkRecheck::read(
+            &reader,
+            walked
+                .iter()
+                .filter_map(|link| policy.normalize_relative(link)),
+        );
+        assert_eq!(
+            recheck
+                .reads
+                .iter()
+                .map(|(relative, read)| (relative.as_str(), read.as_ref().map(|read| read.0)))
+                .collect::<Vec<_>>(),
+            vec![("ext", Some(LinkKind::Dir))]
+        );
+        assert_eq!(
+            recheck.changed(&reader),
+            None,
+            "read again, it reads the same"
+        );
+        // The old directory stays, so the new one cannot reuse its inode.
+        fs::rename(outside.0.join("lib"), outside.0.join("lib-old")).unwrap();
+        fs::create_dir(outside.0.join("lib")).unwrap();
+        assert_eq!(
+            recheck.changed(&reader),
+            Some(vec!["ext".to_string()]),
+            "another directory at the target's path"
+        );
+    }
+
+    /// The recheck runs every minute on Linux and macOS; Windows runs the
+    /// drift sentinel instead.
+    #[test]
+    fn symlink_recheck_runs_every_minute_except_on_windows() {
+        let expected = if cfg!(windows) {
+            None
+        } else {
+            Some(Duration::from_secs(60))
+        };
+        assert_eq!(link_recheck_default(), expected);
+        assert_eq!(WatchOptions::default().link_recheck, expected);
     }
 }
