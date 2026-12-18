@@ -769,6 +769,164 @@ pub(crate) fn go_receiver_decl(
     GoReceiverDecl::default()
 }
 
+/// What a Go parameter or local holds where a call goes through it, by its
+/// declaration in scope there (upstream `GoLocalValue`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GoLocalValue {
+    /// The project type it is written or asserted as (`func(context
+    /// *Context)`, `user *models.User`, `parser := &files{…}`).
+    Type(GoProjectType),
+    /// The directory of the project package its value comes from, when a
+    /// call says so (`trace := traceutil.Get(ctx)`, `context :=
+    /// NewSecurityContext(…)`), or `None` when nothing does (a range value).
+    Origin(Option<String>),
+}
+
+/// [`GoLocalValue`] of `local`, the declaration of `name` in scope at
+/// `reference` (upstream `goLocalValue`, #2489); `None` for a value with no
+/// method the project declares: a type from outside the project or a
+/// predeclared one, or what an outside package's function hands out
+/// (`scanner := bufio.NewScanner(f)`, `url, err := url.Parse(s)`).
+pub(crate) fn go_local_value(
+    name: &str,
+    local: &crate::go_scope::GoDecl,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Option<GoLocalValue> {
+    let written = go_asserted_local_type(name, reference, context).or(local.declared_type.clone());
+    if let Some(told) = written.and_then(|written| go_written_type(&written, reference, context)) {
+        return told.map(GoLocalValue::Type);
+    }
+    if local.callee.is_some() {
+        return Some(GoLocalValue::Origin(Some(package_dir_of(
+            &reference.file_path,
+        ))));
+    }
+    match local
+        .from
+        .as_deref()
+        .and_then(|from| go_qualifier_package_dir(from, &reference.file_path, context))
+    {
+        Some(None) => None,
+        Some(Some(dir)) => Some(GoLocalValue::Origin(Some(dir))),
+        None => Some(GoLocalValue::Origin(None)),
+    }
+}
+
+/// The declaration of the Go parameter or local `name` in scope at
+/// `reference`.
+pub(crate) fn go_local_decl(
+    name: &str,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Option<crate::go_scope::GoDecl> {
+    context
+        .source_facts(&reference.file_path)?
+        .go_scope_index()
+        .local_decl(name, reference.line, reference.column)
+}
+
+/// Whether a dotted Go call through a name taken for a standard-library
+/// package is made on a parameter or local of the function around it that
+/// may hold one of the project's values (upstream `isGoProjectLocalCall`,
+/// #2489): gin's `context.AbortWithError(…)` in `func(context *Context)`,
+/// harbor's `context.IsAuthenticated()` after `context :=
+/// NewSecurityContext(…)`.
+pub(crate) fn is_go_project_local_call(
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> bool {
+    if reference.reference_kind != EdgeKind::Calls {
+        return false;
+    }
+    let Some((name, _)) = reference.reference_name.split_once('.') else {
+        return false;
+    };
+    if name.is_empty() {
+        return false;
+    }
+    go_local_decl(name, reference, context)
+        .is_some_and(|local| go_local_value(name, &local, reference, context).is_some())
+}
+
+/// A call through a Go parameter or local named like a standard-library
+/// package, resolved by what its declaration says, never by its name
+/// (upstream `matchGoStdlibNamedLocalCall`, #2489): `plugin`, `printer`,
+/// `path` and `user` fit many of a big tree's types.
+/// - A project type calls its own method, an interface's or one embedding
+///   promotes into it, or nothing.
+/// - A value a function of the project hands out calls a method of that
+///   function's package: the one of a type named like the variable, or the
+///   only one of its name there (0.8).
+/// - Any other value, or one whose package declares no method of the name,
+///   calls only a method no other type of the project declares, and none
+///   named like one of the standard library's (0.7).
+pub(crate) fn match_go_stdlib_named_local_call(
+    receiver: &str,
+    method: &str,
+    value: &GoLocalValue,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Option<ResolvedRef> {
+    let origin = match value {
+        GoLocalValue::Type(found) => {
+            return crate::name_matcher::resolve_method_on_type(
+                &found.name,
+                method,
+                reference,
+                context,
+                0.9,
+                ResolvedBy::InstanceMethod,
+                Some(&found.dir),
+                0,
+            );
+        }
+        GoLocalValue::Origin(origin) => origin,
+    };
+    let in_test = codegraph_core::file_class::is_test_path(&reference.file_path);
+    let methods: Vec<Arc<Node>> = context
+        .get_nodes_by_name_shared(method)
+        .into_iter()
+        .filter(|node| {
+            node.kind == NodeKind::Method
+                && node.language == Language::Go
+                && node.id != reference.from_node_id
+                && (in_test || !codegraph_core::file_class::is_test_path(&node.file_path))
+        })
+        .collect();
+    let own: Vec<&Arc<Node>> = origin.as_deref().map_or_else(Vec::new, |origin| {
+        methods
+            .iter()
+            .filter(|node| package_dir_of(&node.file_path) == origin)
+            .collect()
+    });
+    if !own.is_empty() {
+        let qualified = format!("{receiver}::{method}");
+        let named: Vec<&Arc<Node>> = own
+            .iter()
+            .copied()
+            .filter(|node| node.qualified_name == qualified)
+            .collect();
+        let pool = if named.is_empty() { own } else { named };
+        return (pool.len() == 1).then(|| {
+            ResolvedRef::new(
+                reference.clone(),
+                pool[0].id.clone(),
+                0.8,
+                ResolvedBy::InstanceMethod,
+            )
+        });
+    }
+    (methods.len() == 1 && !crate::go_calls::is_go_std_method(method)).then(|| {
+        ResolvedRef::new(
+            reference.clone(),
+            methods[0].id.clone(),
+            0.7,
+            ResolvedBy::InstanceMethod,
+        )
+    })
+}
+
 /// Whether `name` at `reference` is a Go local bound from a type assertion
 /// whose type [`go_written_type`] can tell, so that the call through it is
 /// that type's to resolve (upstream `isGoAssertedLocal`): after `parser, ok

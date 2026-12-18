@@ -7423,6 +7423,26 @@ pub fn match_method_call(
         );
     }
 
+    // A Go variable named like a standard-library package resolves by its
+    // declaration alone: the resolver let it past the package list only as a
+    // parameter or local that can hold a project value (upstream #2489).
+    if reference.language == Language::Go
+        && is_dot_call(&reference.reference_name)
+        && crate::resolver::is_go_stdlib_package(&object_or_class)
+        && let Some(local) = crate::go_packages::go_local_decl(&object_or_class, reference, context)
+    {
+        return crate::go_packages::go_local_value(&object_or_class, &local, reference, context)
+            .and_then(|value| {
+                crate::go_packages::match_go_stdlib_named_local_call(
+                    &object_or_class,
+                    &method_name,
+                    &value,
+                    reference,
+                    context,
+                )
+            });
+    }
+
     // Rust call through one field of the enclosing type — emitted as
     // `self.<field>.<method>`. This branch is exclusive: a missing, external,
     // generic, container, or ambiguous field type must stay unresolved rather

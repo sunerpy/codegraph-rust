@@ -42,6 +42,9 @@ pub(crate) struct GoDecl {
     /// The package a `:=` takes its value from: `clocktesting` in `clock :=
     /// clocktesting.NewFakeClock(…)`.
     pub(crate) from: Option<String>,
+    /// The function of the file's own package a `:=` takes its value from:
+    /// `newStore` in `store := newStore(…)` (upstream #2489).
+    pub(crate) callee: Option<String>,
 }
 
 type Scope = (usize, usize, GoDecl);
@@ -72,6 +75,55 @@ pub(crate) struct GoScopeIndex {
 /// Go's type keywords: `chan`, `func`, `interface`, `map`, `struct`.
 fn is_type_keyword(word: &str) -> bool {
     matches!(word, "chan" | "func" | "interface" | "map" | "struct")
+}
+
+/// What a `:=` can call that is no function of the file's package: a type
+/// keyword, a builtin, a conversion to a predeclared type (upstream
+/// `GO_PREDECLARED_CALLS`).
+fn is_go_predeclared_call(name: &str) -> bool {
+    is_type_keyword(name)
+        || matches!(
+            name,
+            "append"
+                | "cap"
+                | "clear"
+                | "close"
+                | "complex"
+                | "copy"
+                | "delete"
+                | "imag"
+                | "len"
+                | "make"
+                | "max"
+                | "min"
+                | "new"
+                | "panic"
+                | "print"
+                | "println"
+                | "real"
+                | "recover"
+                | "any"
+                | "bool"
+                | "byte"
+                | "complex64"
+                | "complex128"
+                | "error"
+                | "float32"
+                | "float64"
+                | "int"
+                | "int8"
+                | "int16"
+                | "int32"
+                | "int64"
+                | "rune"
+                | "string"
+                | "uint"
+                | "uint8"
+                | "uint16"
+                | "uint32"
+                | "uint64"
+                | "uintptr"
+        )
 }
 
 fn is_ident_byte(byte: u8) -> bool {
@@ -455,8 +507,19 @@ fn short_variable_declarations(code: &str, add: &mut impl FnMut(&str, GoDecl)) {
         Regex::new(r"^\s*(?:\}\s*else\s+)?(?:if|for|switch)\b").expect("go header")
     });
     let case = CASE.get_or_init(|| Regex::new(r"^\s*case\b").expect("go case"));
+    static NEW: OnceLock<Regex> = OnceLock::new();
+    static CALL: OnceLock<Regex> = OnceLock::new();
     let type_re = TYPE.get_or_init(|| {
-        Regex::new(r"^[ \t]*&?[ \t]*([A-Za-z_]\w*\.[A-Za-z_]\w*)[ \t]*\{").expect("go literal type")
+        Regex::new(r"^[ \t]*&?[ \t]*((?:[A-Za-z_]\w*\.)?[A-Za-z_]\w*)[ \t]*\{")
+            .expect("go literal type")
+    });
+    let new_re = NEW.get_or_init(|| {
+        Regex::new(r"^[ \t]*new\([ \t]*((?:[A-Za-z_]\w*\.)?[A-Za-z_]\w*)[ \t]*\)")
+            .expect("go new type")
+    });
+    let call_re = CALL.get_or_init(|| {
+        Regex::new(r"^[ \t]*([A-Za-z_]\w*)[ \t]*(?:\[(?:[^\[\]\n]|\[[^\[\]\n]*\])*\][ \t]*)?\(")
+            .expect("go own call")
     });
     let from_re = FROM.get_or_init(|| {
         Regex::new(r"^[ \t]*&?[ \t]*([A-Za-z_]\w*)\.[A-Za-z_]\w*[ \t]*[({]").expect("go value from")
@@ -498,13 +561,22 @@ fn short_variable_declarations(code: &str, add: &mut impl FnMut(&str, GoDecl)) {
         } else {
             DeclKind::Local
         };
-        // `x := &pkg.T{…}` writes the type it declares; `x := pkg.New(…)`
-        // the package its value comes from.
+        // `x := &pkg.T{…}`, `x := T{…}` and `x := new(T)` write the type
+        // they declare; `x := pkg.New(…)` the package its value comes from,
+        // `x := newStore(…)` the function of its own package (upstream
+        // #2489).
         let rhs = slice_at(code, i + 2, 160);
-        let declared_type = (names.len() == 1)
-            .then(|| type_re.captures(rhs).map(|caps| caps[1].to_string()))
-            .flatten();
+        let literal = type_re
+            .captures(rhs)
+            .or_else(|| new_re.captures(rhs))
+            .map(|caps| caps[1].to_string());
+        let declared_type = literal.filter(|literal| names.len() == 1 && !is_type_keyword(literal));
         let from = from_re.captures(rhs).map(|caps| caps[1].to_string());
+        let callee = from
+            .is_none()
+            .then(|| call_re.captures(rhs).map(|caps| caps[1].to_string()))
+            .flatten()
+            .filter(|call| !is_go_predeclared_call(call));
         for (name, at) in names {
             add(
                 name,
@@ -514,6 +586,7 @@ fn short_variable_declarations(code: &str, add: &mut impl FnMut(&str, GoDecl)) {
                     body: None,
                     declared_type: declared_type.clone(),
                     from: from.clone(),
+                    callee: callee.clone(),
                 },
             );
         }
@@ -631,6 +704,7 @@ fn add_spec(code: &str, at: usize, add: &mut impl FnMut(&str, GoDecl)) {
                 body: None,
                 declared_type: declared_type.clone(),
                 from: None,
+                callee: None,
             },
         );
     }
@@ -670,6 +744,7 @@ fn function_parameters(code: &str, add: &mut impl FnMut(&str, GoDecl)) {
                         body: Some(body),
                         declared_type: Some(declared_type),
                         from: None,
+                        callee: None,
                     },
                 );
             }
@@ -981,9 +1056,10 @@ mod tests {
     }
 
     /// Upstream #2478: the type a local is asserted to, when the assertion is
-    /// its whole value and it is the first name.
+    /// its whole value and it is the first name; #2489: the type a literal
+    /// or `new` writes and the own-package function a `:=` calls.
     #[test]
-    fn a_local_records_what_its_value_asserts() {
+    fn a_local_records_what_its_value_asserts_builds_or_calls() {
         let source = "package p\n\nfunc f(v any, w W) {\n\tif f, ok := w.(http.Flusher); ok {\n\t\tf.Flush()\n\t\tok.No()\n\t}\n\twr := v.(*Wrapper)\n\twr.Flush()\n\tvar st, _ = v.(storage.Store)\n\tst.Fetch()\n\tfield := v.(T).field\n\tfield.X()\n\tpair, other := v.(T), w\n\tpair.X()\n\tswitch sw := v.(type) {\n\tcase int:\n\t\tsw.X()\n\t}\n\tq, _ := lookup(\")\").(storage.Store)\n\tq.Fetch()\n\tstore := newStore(1)\n\tstore.Put()\n\tn := len(v)\n\tn.X()\n\tlit := T{}\n\tlit.X()\n\tptr := new(pkg.T)\n\tptr.X()\n\tclock := clocktesting.New()\n\tclock.Now()\n\t_ = other\n}\n";
         let index = GoScopeIndex::read(source);
         let decl = |name: &str, needle: &str| {
@@ -1002,6 +1078,19 @@ mod tests {
         assert_eq!(asserted("pair", "pair.X()"), None);
         assert_eq!(asserted("sw", "sw.X()"), None);
         assert_eq!(asserted("q", "q.Fetch()").as_deref(), Some("storage.Store"));
+        assert_eq!(
+            decl("store", "store.Put()").callee.as_deref(),
+            Some("newStore")
+        );
+        assert_eq!(decl("n", "n.X()").callee, None);
+        assert_eq!(decl("lit", "lit.X()").declared_type.as_deref(), Some("T"));
+        assert_eq!(
+            decl("ptr", "ptr.X()").declared_type.as_deref(),
+            Some("pkg.T")
+        );
+        let clock = decl("clock", "clock.Now()");
+        assert_eq!(clock.from.as_deref(), Some("clocktesting"));
+        assert_eq!(clock.callee, None);
     }
 
     #[test]

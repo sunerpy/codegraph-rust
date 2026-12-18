@@ -618,7 +618,18 @@ fn go_stdlib_named_ref_reaches_the_project(
     if pkg.is_empty() || !go_stdlib_packages().contains(pkg) {
         return false;
     }
+    // Nor a call on any other parameter or local of the name that can hold
+    // one of the project's values: gin's `context.AbortWithError(…)` in
+    // `func(context *Context)` (upstream #2489).
     crate::go_packages::is_go_asserted_local(pkg, reference, context)
+        || crate::go_packages::is_go_project_local_call(reference, context)
+}
+
+/// Whether `name` is one of [`go_stdlib_packages`]: a dotted Go reference
+/// through it is taken for a call into that package unless the name is a
+/// parameter or local where the call is written.
+pub(crate) fn is_go_stdlib_package(name: &str) -> bool {
+    go_stdlib_packages().contains(name)
 }
 
 /// React hooks from React itself (`REACT_HOOKS`, `index.ts:75-78`).
