@@ -5548,6 +5548,10 @@ pub(crate) fn normalize_cpp_type_name(raw: &str) -> Option<String> {
 /// `*` is not one by that alone, as `*widget_;` continuing a declaration is
 /// not.
 pub(crate) fn cpp_code_of(line: &str) -> Option<String> {
+    // A line without a `/` holds no comment: it is its own code.
+    if !line.contains('/') {
+        return Some(line.to_string());
+    }
     static COMMENT_LINE: OnceLock<Regex> = OnceLock::new();
     static BLOCK: OnceLock<Regex> = OnceLock::new();
     let comment_line = COMMENT_LINE.get_or_init(|| Regex::new(r"^\s*//").expect("comment line"));
