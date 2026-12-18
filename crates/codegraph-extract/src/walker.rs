@@ -9885,6 +9885,24 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                 first += 1;
             }
         }
+        // Walk back from the declaration: the last comment must end on the
+        // line above it, and each one before joins while it ends on the line
+        // the next one starts, or the line before that (upstream #2678, Go).
+        if self.spec.docstring_skips_detached_comments() {
+            let mut start = comments.len();
+            if start > first
+                && comments[start - 1].end_position().row + 1 == anchor.start_position().row
+            {
+                start -= 1;
+                while start > first
+                    && comments[start - 1].end_position().row + 1
+                        >= comments[start].start_position().row
+                {
+                    start -= 1;
+                }
+            }
+            first = start;
+        }
         if first == comments.len() {
             return None;
         }
