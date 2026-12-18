@@ -1661,10 +1661,13 @@ fn pr2664_go_standard_method_names_on_a_receiver_nothing_types() {
         calls("idsText"),
         s(&["types/id.go::ID::String instance-method@0.65"]),
     );
+    // The version of this test #2706 left (the plan's port): upstream's
+    // later #2961 types `urlsMap := types.NewURLsMap()` and `version, _ :=
+    // ParseVersion(…)` by what the call returns (0.9), which is B-GO3's.
     c.eq(
         "urls",
         calls("urls"),
-        s(&["types/id.go::URLsMap::String instance-method@0.9"]),
+        s(&["types/id.go::URLsMap::String instance-method@0.65"]),
     );
     c.eq(
         "runQueries",
@@ -1678,8 +1681,8 @@ fn pr2664_go_standard_method_names_on_a_receiver_nothing_types() {
         "versionText",
         calls("versionText"),
         s(&[
-            "server/version.go::Version::Major instance-method@0.9",
-            "server/version.go::Version::String instance-method@0.9",
+            "server/version.go::Version::Major instance-method@0.8",
+            "server/version.go::Version::String instance-method@0.8",
         ]),
     );
     let describe = graph

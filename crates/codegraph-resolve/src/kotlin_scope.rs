@@ -1441,6 +1441,14 @@ fn flat_word(word: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// Whether a receiver's last segment is the name of an owner whose words
+/// `owner` are, case and a trailing number aside (upstream `namesOwnerType`,
+/// #2664: `id` an `ID`, `urlsMap` a `URLsMap`).
+pub(crate) fn names_owner_type(receiver: &str, owner: &OwnerWords) -> bool {
+    let receiver_last = receiver.rsplit('.').next().unwrap_or(receiver);
+    flat_word(receiver_last) == owner.last
+}
+
 /// [`shares_receiver_word`] of an owner whose words `owner` are.
 pub(crate) fn shares_owner_word(receiver: &str, owner: &OwnerWords) -> bool {
     let receiver_last = receiver.rsplit('.').next().unwrap_or(receiver);

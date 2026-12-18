@@ -769,6 +769,95 @@ pub(crate) fn go_receiver_decl(
     GoReceiverDecl::default()
 }
 
+/// The named type a Go declaration writes, as `T` or `pkg.T`, its pointer
+/// and type arguments dropped (upstream `goNamedType`, #2664): `types.ID`
+/// for `*types.ID`, `sets.Set` for `sets.Set[string]`. `None` for a type
+/// literal — a slice, map, channel, function, struct or interface — or a
+/// variadic `...T`.
+pub(crate) fn go_named_type(written: &str) -> Option<String> {
+    let text = written.trim();
+    let rest = text.strip_prefix('*').unwrap_or(text).trim_start();
+    let word = |text: &str| {
+        let bytes = text.as_bytes();
+        if !bytes
+            .first()
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        {
+            return 0;
+        }
+        bytes.iter().take_while(|b| is_word_byte(**b)).count()
+    };
+    let first_len = word(rest);
+    if first_len == 0 {
+        return None;
+    }
+    let first = &rest[..first_len];
+    if matches!(first, "chan" | "func" | "interface" | "map" | "struct") {
+        return None;
+    }
+    let mut after = rest[first_len..].trim_start();
+    let mut named = first.to_string();
+    if let Some(dotted) = after.strip_prefix('.') {
+        let dotted = dotted.trim_start();
+        let second_len = word(dotted);
+        if second_len == 0 {
+            return None;
+        }
+        named = format!("{first}.{}", &dotted[..second_len]);
+        after = dotted[second_len..].trim_start();
+    }
+    // `(?:\[.*\])?$`: type arguments, or nothing.
+    (after.is_empty() || (after.starts_with('[') && after.ends_with(']'))).then_some(named)
+}
+
+/// Whether a Go import is of a package from outside the project's modules
+/// (upstream `isGoOutsideImport`): a relative or `/internal/` path is the
+/// project's own, mapped or not, since Go lets only its own module tree
+/// import an internal package.
+fn is_go_outside_import(
+    import: &ImportMapping,
+    file_path: &str,
+    context: &dyn ResolutionContext,
+) -> bool {
+    !(import.source.starts_with('.')
+        || import.source.contains("/internal/")
+        || go_import_package_dir(&import.source, Some(file_path), context).is_some())
+}
+
+/// Whether `name` is the file's import of a package from outside the project
+/// (upstream `isGoOutsidePackage`): `context` in `context.WithTimeout(…)`.
+pub(crate) fn is_go_outside_package(
+    name: &str,
+    file_path: &str,
+    context: &dyn ResolutionContext,
+) -> bool {
+    context
+        .get_import_mappings(file_path, Language::Go)
+        .iter()
+        .find(|import| import.local_name == name)
+        .is_some_and(|import| is_go_outside_import(import, file_path, context))
+}
+
+/// Whether a Go type as a declaration writes it — `sync.Mutex`,
+/// `*testing.T` — comes through an import of a package from outside the
+/// project (upstream `isGoOutsideType`).
+pub(crate) fn is_go_outside_type(
+    written: &str,
+    file_path: &str,
+    context: &dyn ResolutionContext,
+) -> bool {
+    written_type_package(written)
+        .or_else(|| {
+            let rest =
+                written.trim_start_matches(|c: char| c == '*' || c == '&' || c.is_whitespace());
+            rest.split_once('.')
+                .map(|(qualifier, _)| qualifier.trim_end())
+        })
+        .is_some_and(|qualifier| {
+            is_identifier(qualifier) && is_go_outside_package(qualifier, file_path, context)
+        })
+}
+
 /// What a Go parameter or local holds where a call goes through it, by its
 /// declaration in scope there (upstream `GoLocalValue`).
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -2753,6 +2753,17 @@ fn is_std_method_name(language: Language, name: &str) -> bool {
 /// `receiverNamesOwner`): getx's `ext.endsWith(".avi")` on a String shares a
 /// word with `RxStringExt`, none with its `Rx<String>`.
 fn receiver_names_owner(receiver: &str, method: &Node, context: &dyn ResolutionContext) -> bool {
+    // A Go receiver must name the owner type itself, case and a trailing
+    // number aside (`id` an `ID`, `urlsMap` a `URLsMap`): a shared word is
+    // what every `err` has with an `…Err` type, every `ctx` with a `valCtx`
+    // (upstream #2664).
+    if method.language == Language::Go {
+        let Some((owner_qualified, _)) = method.qualified_name.rsplit_once("::") else {
+            return false;
+        };
+        let owner = context.name_matcher_tables().owner_words(owner_qualified);
+        return crate::kotlin_scope::names_owner_type(receiver, &owner);
+    }
     if let Some(qualified_name) = crate::dart_scope::dart_receiver_owner(method, context) {
         let on = Node {
             qualified_name,
@@ -7547,6 +7558,13 @@ pub fn match_method_call(
         // declaring it (W4-GO-01).
         let mut cfml_written: Option<String> = None;
         let mut go_written: Option<String> = None;
+        // A Go call of a standard method name — `String`, `Error`, `Len`,
+        // `Lock` — on a plain variable: a name nearly every type carries, so
+        // the call says nothing of the receiver's type.
+        let go_std = reference.language == Language::Go
+            && is_dot_call(&reference.reference_name)
+            && !object_or_class.contains('.')
+            && is_std_method_name(Language::Go, &method_name);
         let mut inferred = if reference.language == Language::Cpp {
             infer_cpp_receiver_type(
                 &object_or_class,
@@ -7619,6 +7637,32 @@ pub fn match_method_call(
         {
             inferred = normalize_inferred_type_name(&declared);
             go_written = Some(declared);
+        }
+        // A Go standard method name says nothing of its receiver, so the
+        // receiver's declaration in scope, which the scope reader finds,
+        // decides: etcd's parameter `id types.ID` makes `id.String()`
+        // `ID::String`, and a value a package from outside the project hands
+        // out (`ctx, cancel := context.WithTimeout(…)`) has no project
+        // method. It overrides the patterns above, which scan back for the
+        // name without block scope and can read another declaration of it.
+        // Only a type read here rules a call out below (upstream #2664).
+        let mut go_declared: Option<String> = None;
+        if go_std
+            && let Some(local) =
+                crate::go_packages::go_local_decl(&object_or_class, reference, context)
+        {
+            if let Some(declared_type) = &local.declared_type {
+                // A slice, map, channel, function or interface literal type
+                // has no project method.
+                let named = crate::go_packages::go_named_type(declared_type)?;
+                inferred = Some(named.rsplit('.').next().unwrap_or(&named).to_string());
+                go_written = Some(named.clone());
+                go_declared = Some(named);
+            } else if local.from.as_deref().is_some_and(|from| {
+                crate::go_packages::is_go_outside_package(from, &reference.file_path, context)
+            }) {
+                return None;
+            }
         }
         // A field or property of the class around the call, or of one it
         // inherits, is its declared type (upstream #2171): Newtonsoft's
@@ -7712,6 +7756,15 @@ pub fn match_method_call(
             } else {
                 None
             };
+            // A standard method name on a Go receiver declared as a type
+            // from a package outside the project (`var mu sync.Mutex`, `tb
+            // testing.TB`) is that type's own method, never a same-named
+            // project type's (upstream #2664).
+            if go_declared.as_deref().is_some_and(|declared| {
+                crate::go_packages::is_go_outside_type(declared, &reference.file_path, context)
+            }) {
+                return None;
+            }
             let typed = if reference.language == Language::Cfml {
                 match crate::cfml_scope::typed_receiver_call(
                     cfml_written.as_deref().unwrap_or(&inferred),
@@ -7755,6 +7808,13 @@ pub fn match_method_call(
                     return None;
                 }
                 return Some(typed);
+            }
+            // A Go standard method name the declared type lacks is no other
+            // type's: in kubernetes' `func …(err error)`, `err.Error()` is the
+            // error interface's, not `notRegisteredErr::Error` by the shared
+            // word (upstream #2664).
+            if go_declared.is_some() {
+                return None;
             }
             // The receiver's declared type is one the project doesn't declare
             // (`List<String> list`, `String s`, `path = Path("x")`), so the
@@ -8121,6 +8181,10 @@ pub fn match_method_call(
     // (name-matcher.ts:852-880), call-site file first (#1079).
     let capitalized = capitalize(&object_or_class);
     if capitalized != object_or_class {
+        let go_std = reference.language == Language::Go
+            && is_dot_call(&reference.reference_name)
+            && !object_or_class.contains('.')
+            && is_std_method_name(Language::Go, &method_name);
         for class_node in
             prefer_call_site_file(nodes_named(context, &capitalized), &reference.file_path)
         {
@@ -8132,9 +8196,15 @@ pub fn match_method_call(
                 if class_node.language != reference.language {
                     continue;
                 }
+                // A Go standard method name is the type's own, not one of
+                // another type its name is part of: kubernetes'
+                // `status.String()` is no `RuntimeStatus::String` beside a
+                // `Status` type (upstream #2664).
+                let own = format!("{}::{method_name}", class_node.name);
                 if let Some(method_node) =
                     find_method_in_class(&class_node, &method_name, context, &|method| {
                         callable_on_a_value(method, reference, context)
+                            && (!go_std || method.qualified_name == own)
                     })
                 {
                     return Some(
