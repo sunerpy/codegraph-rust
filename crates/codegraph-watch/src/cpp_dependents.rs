@@ -1309,7 +1309,9 @@ impl Seeds {
     /// reference naming a seed through a member access or as a qualifier is
     /// one the site test reads by its name ([`site_may_change`]): the own
     /// text writing a seed so ([`writes_seed_through`]) sends the file to
-    /// its stored references ([`Self::refs_may_change`]).
+    /// its stored references ([`Self::refs_may_change`]). What the texts'
+    /// usings bring in is read once, from the texts as the resolver reads
+    /// them ([`UsingReading`]).
     fn file_test(
         &self,
         lookups: &Lookups,
@@ -1318,21 +1320,24 @@ impl Seeds {
         texts: &[&str],
         nodes: &HashMap<String, Vec<codegraph_store::queries::NodeNamesSpan>>,
     ) -> FileTest {
-        let raw = self.file_test_of(lookups, tests, paths, texts, nodes);
+        let usings = UsingReadings::new(texts);
+        let raw = self.file_test_of(lookups, tests, paths, texts, nodes, &usings);
         if raw == FileTest::Unchanged {
             return raw;
         }
         // Told again from the texts' code ([`code_text`]): a name or a mark
         // a comment holds is none the resolver reads, and the code reads at
         // most what the text does, so only a file the text may change is
-        // read for it.
+        // read for it. The usings are the texts' either way: the code blanks
+        // a literal's `;`, which the resolver's usings read.
         let code: Vec<String> = texts.iter().map(|text| code_text(text)).collect();
         step!(code.iter().map(String::len).sum::<usize>());
         let code: Vec<&str> = code.iter().map(String::as_str).collect();
-        self.file_test_of(lookups, tests, paths, &code, nodes)
+        self.file_test_of(lookups, tests, paths, &code, nodes, &usings)
     }
 
-    /// [`Self::file_test`] over `texts` as they are.
+    /// [`Self::file_test`] over `texts` as they are, with `usings` read
+    /// from the texts the file holds.
     fn file_test_of(
         &self,
         lookups: &Lookups,
@@ -1340,6 +1345,7 @@ impl Seeds {
         paths: &[&str],
         texts: &[&str],
         nodes: &HashMap<String, Vec<codegraph_store::queries::NodeNamesSpan>>,
+        usings: &UsingReadings<'_>,
     ) -> FileTest {
         if self
             .open
@@ -1369,7 +1375,7 @@ impl Seeds {
             if offsets.iter().all(Vec::is_empty) {
                 continue;
             }
-            if name_may_change_file(test, name, lookups, texts, &offsets, &text_nodes) {
+            if name_may_change_file(test, name, lookups, texts, &offsets, &text_nodes, usings) {
                 return FileTest::MayChange;
             }
             through |= texts
@@ -1421,9 +1427,14 @@ impl Seeds {
             .iter()
             .filter_map(|reference| identifiers(&reference.reference_name).next())
             .collect();
+        let usings: Vec<UsingReading<'_>> = if firsts.is_empty() {
+            Vec::new()
+        } else {
+            texts.iter().map(|text| using_reading(text)).collect()
+        };
         let names: HashSet<String> = firsts
             .into_iter()
-            .filter(|first| texts.iter().any(|text| may_bring_in(text, first)))
+            .filter(|first| usings.iter().any(|using| using.brought.contains(first)))
             .map(str::to_string)
             .collect();
         let reads = FileReads {
@@ -1566,32 +1577,163 @@ fn writes_seed_through(
     })
 }
 
-/// Whether `text` may bring the name `name` in for a class lookup as
-/// `cpp_supertypes::usings_in` reads one: the last name of a
-/// using-declaration (`using a::name;`) or a namespace alias (`namespace
-/// name = …`), its tokens next to each other past white space and comments
-/// ([`skip_code_space`], [`back_code_space`]; one that can't be told back
-/// past may).
-fn may_bring_in(text: &str, name: &str) -> bool {
+/// What the usings of a C/C++ text may bring in for a class lookup, and
+/// the names their paths may end in, read in one pass over the text as
+/// `cpp_supertypes::usings_in` reads it through `strip_comments_for_regex`:
+/// a comment outside a literal is white space, a literal's text is read
+/// (a `"` one to its quote or its line's end, a `` ` `` one to its quote,
+/// an escaped character as written, never its end), and a `'` opens none.
+/// So a using a string, a raw string or the rest of a line past `'"'`
+/// holds is read, as the resolver reads it, and one a comment holds is not.
+#[derive(Debug, Default)]
+struct UsingReading<'t> {
+    /// The names a `;` follows past white space with `::` right before
+    /// them, and those `namespace` comes before and a `=` after: a
+    /// using-declaration's last name, a namespace alias's own.
+    brought: HashSet<&'t str>,
+    /// The names a `;` follows past white space: the last name of a
+    /// using-directive's, a using-declaration's or a namespace alias's path.
+    ends: HashSet<&'t str>,
+}
+
+/// [`UsingReading`] of `text`. Linear in the text.
+fn using_reading(text: &str) -> UsingReading<'_> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Token<'t> {
+        Name(&'t str),
+        Scope,
+        Other,
+    }
     step!(text.len());
     let bytes = text.as_bytes();
-    name_offsets(text, name).any(|at| {
-        let after = skip_code_space(bytes, at + name.len());
-        let next = bytes.get(after).copied();
-        if !matches!(next, Some(b';' | b'=')) {
-            return false;
-        }
-        let Some(before) = back_code_space(bytes, at) else {
-            return true;
+    let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
+    let mut out = UsingReading::default();
+    // The last two tokens, white space and comments aside.
+    let (mut last, mut before) = (Token::Other, Token::Other);
+    let mut quote: Option<u8> = None;
+    let mut at = 0usize;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        let token = match quote {
+            None if byte == b'/' && bytes.get(at + 1) == Some(&b'*') => {
+                at = bytes[at + 2..]
+                    .windows(2)
+                    .position(|pair| pair == b"*/")
+                    .map_or(bytes.len(), |offset| at + 2 + offset + 2);
+                continue;
+            }
+            None if byte == b'/' && bytes.get(at + 1) == Some(&b'/') => {
+                at = bytes[at..]
+                    .iter()
+                    .position(|&byte| byte == b'\n')
+                    .map_or(bytes.len(), |offset| at + offset);
+                continue;
+            }
+            None if byte == b'"' || byte == b'`' => {
+                quote = Some(byte);
+                at += 1;
+                Token::Other
+            }
+            Some(open) if byte == open => {
+                quote = None;
+                at += 1;
+                Token::Other
+            }
+            Some(open) if byte == b'\n' && open != b'`' => {
+                quote = None;
+                at += 1;
+                continue;
+            }
+            // The escaped character is the literal's, as written: a quote,
+            // a line break or a backslash there neither ends the literal
+            // nor escapes on; any other is read as it is.
+            Some(open) if byte == b'\\' => {
+                at += 1;
+                if bytes
+                    .get(at)
+                    .is_some_and(|&next| next == open || next == b'\n' || next == b'\\')
+                {
+                    at += 1;
+                }
+                Token::Other
+            }
+            _ if is_name(byte) => {
+                let start = at;
+                while at < bytes.len() && is_name(bytes[at]) {
+                    at += 1;
+                }
+                Token::Name(&text[start..at])
+            }
+            _ if byte == b':' && bytes.get(at + 1) == Some(&b':') => {
+                at += 2;
+                Token::Scope
+            }
+            _ if byte == b';' => {
+                if let Token::Name(name) = last {
+                    out.ends.insert(name);
+                    if before == Token::Scope {
+                        out.brought.insert(name);
+                    }
+                }
+                at += 1;
+                Token::Other
+            }
+            _ if byte == b'=' => {
+                if let Token::Name(name) = last
+                    && before == Token::Name("namespace")
+                {
+                    out.brought.insert(name);
+                }
+                at += 1;
+                Token::Other
+            }
+            // White space as the resolver's `\s` reads it.
+            _ if byte.is_ascii() => {
+                at += 1;
+                if byte.is_ascii_whitespace() || byte == 0x0b {
+                    continue;
+                }
+                Token::Other
+            }
+            _ => {
+                let c = text[at..].chars().next().unwrap_or(' ');
+                at += c.len_utf8();
+                if c.is_whitespace() {
+                    continue;
+                }
+                Token::Other
+            }
         };
-        (next == Some(b';') && before >= 2 && &bytes[before - 2..before] == b"::")
-            || (next == Some(b'=')
-                && bytes[..before].ends_with(b"namespace")
-                && (before == 9 || {
-                    let byte = bytes[before - 10];
-                    !(byte == b'_' || byte.is_ascii_alphanumeric())
-                }))
-    })
+        before = last;
+        last = token;
+    }
+    out
+}
+
+/// The [`UsingReading`] of each of a file's texts, read when first asked
+/// for: once for the file-level test's passes and names.
+struct UsingReadings<'t> {
+    texts: &'t [&'t str],
+    read: Vec<std::cell::OnceCell<UsingReading<'t>>>,
+}
+
+impl<'t> UsingReadings<'t> {
+    fn new(texts: &'t [&'t str]) -> Self {
+        Self {
+            texts,
+            read: texts.iter().map(|_| std::cell::OnceCell::new()).collect(),
+        }
+    }
+
+    fn of(&self, text: usize) -> &UsingReading<'t> {
+        self.read[text].get_or_init(|| using_reading(self.texts[text]))
+    }
+
+    /// Whether `read` is the text the usings of `text` are read from
+    /// (rather than its code).
+    fn reads(&self, text: usize, read: &str) -> bool {
+        std::ptr::eq(self.texts[text], read)
+    }
 }
 
 /// Whether the file-level test narrows `target`: one whose sites can be
@@ -1672,16 +1814,20 @@ fn scopes_around(scope: &str) -> impl Iterator<Item = &str> {
 /// as `cpp_class_written` looks a name up from where a receiver's declared
 /// or held type, an `auto` loop's element, a base or a construction is
 /// written: inside a target's namespace (a node of a text in it), through
-/// what a text writes of the namespace ([`writes_namespace_path`]: a
-/// using-directive, a using-declaration, a qualified name through it), by
+/// what a text writes of the namespace (a qualified name through it,
+/// [`writes_namespace_path`], or a using-directive, a using-declaration or
+/// a namespace alias whose path ends in it, [`UsingReading::ends`]), by
 /// `::name` (the global scope's, or by its tail), as a template's member,
 /// through a first segment an alias or a using names
-/// ([`qualified_writing`]), or by the only-namesake fallback from a scope
+/// ([`qualified_writing`], [`UsingReading::brought`]; `usings` holds the
+/// texts' as the resolver reads them), or by the only-namesake fallback
+/// from a scope
 /// no unchanged class of the name a header declares is around
 /// ([`NameTest::held`], the target's own namespace aside), from the lines
 /// of a function, class or alias there that write the name alone. Linear
 /// in the texts and their nodes (with their scopes' depths), not in the
-/// targets: each node's scopes are looked up in the sets once.
+/// targets or in the qualifiers a text writes: each node's scopes are
+/// looked up in the sets once, each text's usings read once.
 fn name_may_change_file(
     test: &NameTest<'_>,
     name: &str,
@@ -1689,6 +1835,7 @@ fn name_may_change_file(
     texts: &[&str],
     offsets: &[Vec<usize>],
     nodes: &[&[codegraph_store::queries::NodeNamesSpan]],
+    usings: &UsingReadings<'_>,
 ) -> bool {
     if test.wide {
         return true;
@@ -1702,20 +1849,28 @@ fn name_may_change_file(
             return true;
         }
     }
+    // Through a namespace a text writes: a path through it, or a using whose
+    // path the resolver reads ends in it. Only a text writing the
+    // namespace's name may hold such a using; a text's code may blank one
+    // the resolver reads (a literal's `;`, the rest of a line past `'"'`),
+    // so its usings are read whenever the code is.
+    let through = |text: usize, last: &str| {
+        let written = writes_namespace_path(texts[text], last, name);
+        written == Some(true)
+            || ((written.is_some() || !usings.reads(text, texts[text]))
+                && usings.of(text).ends.contains(last))
+    };
     // A few namespaces are searched for one by one, more in one pass over
     // each text's names.
     if test.lasts.len() <= 4 {
         for last in &test.lasts {
             step!(texts.len());
-            if texts
-                .iter()
-                .any(|text| writes_namespace_path(text, last, name))
-            {
+            if (0..texts.len()).any(|text| through(text, last)) {
                 return true;
             }
         }
     } else {
-        for text in texts {
+        for (index, text) in texts.iter().enumerate() {
             let lasts: Vec<&str> = identifiers(text)
                 .filter(|word| {
                     step!(1);
@@ -1724,9 +1879,12 @@ fn name_may_change_file(
                 .collect::<BTreeSet<&str>>()
                 .into_iter()
                 .collect();
-            if lasts
-                .iter()
-                .any(|last| writes_namespace_path(text, last, name))
+            if lasts.iter().any(|last| through(index, last))
+                || (!usings.reads(index, text)
+                    && test
+                        .lasts
+                        .iter()
+                        .any(|last| usings.of(index).ends.contains(last)))
             {
                 return true;
             }
@@ -1741,9 +1899,10 @@ fn name_may_change_file(
         }
     }
     if firsts.into_iter().any(|first| {
+        step!(1);
         lookups.namespace_aliases.contains(first)
             || lookups.alias_names.contains(first)
-            || texts.iter().any(|text| may_bring_in(text, first))
+            || (0..texts.len()).any(|text| usings.of(text).brought.contains(first))
     }) {
         return true;
     }
@@ -1879,31 +2038,34 @@ fn name_lines(text: &str, offsets: &[usize]) -> Vec<i64> {
 
 /// Whether `text` writes a path through the namespace whose last segment is
 /// `last` to the class `name` (`blob_db::Slice`, the segment after a
-/// namespace's last being the class's own name in any path to it), or ends
-/// a statement with it (`using namespace a::blob_db;`, `namespace b =
-/// blob_db;`, the paths a using-directive or a namespace alias writes, read
-/// as `cpp_supertypes::usings_in` reads them: across lines), past white
-/// space and comments ([`skip_code_space`]), which the resolver blanks.
-fn writes_namespace_path(text: &str, last: &str, name: &str) -> bool {
+/// namespace's last being the class's own name in any path to it), past
+/// white space and comments ([`skip_code_space`]), which the resolver
+/// blanks: `Some(true)`; `Some(false)` when it writes `last` otherwise
+/// (where a using's path may end in it, [`UsingReading::ends`]), `None`
+/// when it writes no `last`.
+fn writes_namespace_path(text: &str, last: &str, name: &str) -> Option<bool> {
     let bytes = text.as_bytes();
     let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
-    name_offsets(text, last).any(|at| {
+    let mut written = None;
+    for at in name_offsets(text, last) {
+        written = Some(false);
         let after = skip_code_space(bytes, at + last.len());
-        let rest = &bytes[after..];
-        if rest.starts_with(b";") {
-            return true;
-        }
-        if !rest.starts_with(b"::") {
-            return false;
+        if !bytes[after..].starts_with(b"::") {
+            continue;
         }
         let rest = &bytes[skip_code_space(bytes, after + 2)..];
-        rest.starts_with(name.as_bytes()) && rest.get(name.len()).is_none_or(|&byte| !is_name(byte))
-    })
+        if rest.starts_with(name.as_bytes())
+            && rest.get(name.len()).is_none_or(|&byte| !is_name(byte))
+        {
+            return Some(true);
+        }
+    }
+    written
 }
 
 /// Past white space and comments from `at` on: a line comment to its
-/// line's end, a block comment past its close (or to the end), as
-/// `strip_comments_for_regex` blanks them for the resolver's usings.
+/// line's end, a block comment past its close (or to the end), none of
+/// which a qualified name the resolver reads holds.
 fn skip_code_space(bytes: &[u8], mut at: usize) -> usize {
     loop {
         while at < bytes.len() && bytes[at].is_ascii_whitespace() {
@@ -1924,71 +2086,6 @@ fn skip_code_space(bytes: &[u8], mut at: usize) -> usize {
             return at;
         }
     }
-}
-
-/// Back from `at` past white space and comments: a block comment that ends
-/// there, and the line comment a line before ends in ([`line_comment_at`]).
-/// `None` when a line's comment can't be told from its own bytes (a literal
-/// or a block comment left open on it).
-fn back_code_space(bytes: &[u8], mut at: usize) -> Option<usize> {
-    loop {
-        while at > 0 && bytes[at - 1].is_ascii_whitespace() {
-            at -= 1;
-            if bytes[at] == b'\n' {
-                let start = bytes[..at]
-                    .iter()
-                    .rposition(|&byte| byte == b'\n')
-                    .map_or(0, |offset| offset + 1);
-                if let Some(comment) = line_comment_at(&bytes[start..at])? {
-                    at = start + comment;
-                }
-            }
-        }
-        if at >= 2 && &bytes[at - 2..at] == b"*/" {
-            match bytes[..at - 2].windows(2).rposition(|pair| pair == b"/*") {
-                Some(open) => at = open,
-                None => return Some(at),
-            }
-        } else {
-            return Some(at);
-        }
-    }
-}
-
-/// Where the line comment of the line `line` starts, past its literals and
-/// block comments; `Some(None)` when it has none, `None` when a literal or
-/// a block comment is still open at its end.
-fn line_comment_at(line: &[u8]) -> Option<Option<usize>> {
-    let mut at = 0usize;
-    while at < line.len() {
-        match line[at] {
-            b'/' if line.get(at + 1) == Some(&b'/') => return Some(Some(at)),
-            b'/' if line.get(at + 1) == Some(&b'*') => {
-                at += 2 + line[at + 2..].windows(2).position(|pair| pair == b"*/")? + 2;
-            }
-            quote @ (b'"' | b'\'') => {
-                // A `'` between digits or after a name separates digits.
-                if quote == b'\''
-                    && at > 0
-                    && (line[at - 1] == b'_' || line[at - 1].is_ascii_alphanumeric())
-                {
-                    at += 1;
-                    continue;
-                }
-                at += 1;
-                loop {
-                    match *line.get(at)? {
-                        b'\\' => at += 2,
-                        byte if byte == quote => break,
-                        _ => at += 1,
-                    }
-                }
-                at += 1;
-            }
-            _ => at += 1,
-        }
-    }
-    Some(None)
 }
 
 /// How `text` writes a name at each of `offsets` qualified, in a way a
@@ -4416,6 +4513,111 @@ pub(crate) mod tests {
         assert_eq!(test("x = it.\n  Slice::Make;\n"), FileTest::ReadRefs);
     }
 
+    /// [`UsingReading`] of a text the resolver's regular expressions read
+    /// as plain text (`strip_comments_for_regex` already applied): names,
+    /// `::`, `;`, `=`, white space (`\s`) and any other character.
+    fn plain_reading(text: &str) -> (BTreeSet<String>, BTreeSet<String>) {
+        #[derive(Clone, PartialEq)]
+        enum Token {
+            Name(String),
+            Scope,
+            Other,
+        }
+        let (mut brought, mut ends) = (BTreeSet::new(), BTreeSet::new());
+        let (mut last, mut before) = (Token::Other, Token::Other);
+        let chars: Vec<char> = text.chars().collect();
+        let is_name = |c: char| c == '_' || c.is_ascii_alphanumeric();
+        let mut at = 0;
+        while at < chars.len() {
+            let c = chars[at];
+            let token = if is_name(c) {
+                let start = at;
+                while at < chars.len() && is_name(chars[at]) {
+                    at += 1;
+                }
+                Token::Name(chars[start..at].iter().collect())
+            } else if c == ':' && chars.get(at + 1) == Some(&':') {
+                at += 2;
+                Token::Scope
+            } else {
+                at += 1;
+                if c.is_whitespace() {
+                    continue;
+                }
+                if let Token::Name(name) = &last {
+                    if c == ';' {
+                        ends.insert(name.clone());
+                        if before == Token::Scope {
+                            brought.insert(name.clone());
+                        }
+                    } else if c == '=' && before == Token::Name("namespace".to_string()) {
+                        brought.insert(name.clone());
+                    }
+                }
+                Token::Other
+            };
+            before = std::mem::replace(&mut last, token);
+        }
+        (brought, ends)
+    }
+
+    #[test]
+    fn a_text_s_usings_read_in_one_pass_as_the_resolver_strips_it() {
+        let mut texts: Vec<String> = [
+            "using a::b;\nnamespace c = d::e;\n",
+            "static const char* kU = \"using namespace ns::inner;\";\n",
+            "static const char* kR = R\"(using namespace ns::inner;)\";\n",
+            "static const char* kS = R\"cpp(\nusing ns::inner::It;\n)cpp\";\n",
+            "static const char kQ = '\"';  // using a::b;\n",
+            "static const char kQ = '\\'';  // using a::b;\n",
+            "x = \"a\\\nusing c::d;\";\nusing e::f;",
+            "x = \"\\\\\"; using a::b; // c::d;\n",
+            "x = `a\nusing b::c;` /* d::e; */ f::g /* h */ ;",
+            "/* open using a::b;",
+            "x = \"open using a::b;\nusing c::d;",
+            "using a::\u{a0}b\u{3000}; /* é ü */ c::d; // ß\n e::f;",
+            "a/**/::/**/b/**/;//\nnamespace/* */x=y;",
+            "x = \"\\é\"; a::b; \\\nc::d;",
+        ]
+        .iter()
+        .map(|text| (*text).to_string())
+        .collect();
+        // And every C/C++ fixture the bench indexes, and this file.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        for dir in ["cpp", "cuda", "synthesis", "objc"] {
+            let dir = root.join("../codegraph-bench/fixtures").join(dir);
+            let mut stack = vec![dir];
+            while let Some(dir) = stack.pop() {
+                for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else if let Ok(text) = std::fs::read_to_string(&path) {
+                        texts.push(text);
+                    }
+                }
+            }
+        }
+        texts.push(std::fs::read_to_string(root.join("src/cpp_dependents.rs")).unwrap());
+        assert!(texts.len() > 30, "{} texts", texts.len());
+        for text in &texts {
+            let read = using_reading(text);
+            let stripped = codegraph_resolve::strip_comments::strip_comments_for_regex(
+                text,
+                codegraph_resolve::strip_comments::CommentLang::Cpp,
+            );
+            let as_set = |set: &HashSet<&str>| -> BTreeSet<String> {
+                set.iter().map(|name| (*name).to_string()).collect()
+            };
+            assert_eq!(
+                (as_set(&read.brought), as_set(&read.ends)),
+                plain_reading(&stripped),
+                "{}",
+                &text[..text.len().min(200)]
+            );
+        }
+    }
+
     #[test]
     fn a_using_a_literal_holds_is_one_the_file_test_reads() {
         let mut seeds = Seeds::default();
@@ -4916,53 +5118,30 @@ pub(crate) mod tests {
 
     #[test]
     fn a_text_writes_a_seed_through_its_namespace_or_another_name() {
-        // Through the namespace's last segment, to the class or to a `;`.
-        assert!(writes_namespace_path(
-            "x = blob_db :: Slice();",
-            "blob_db",
-            "Slice"
-        ));
-        assert!(writes_namespace_path(
-            "using namespace ns::blob_db\n;",
-            "blob_db",
-            "Slice"
-        ));
-        assert!(writes_namespace_path(
-            "blob_db /* c */ ::Slice",
-            "blob_db",
-            "Slice"
-        ));
-        // Past comments, which the resolver reads as white space.
-        assert!(writes_namespace_path(
-            "using namespace ns::blob_db  // c\n  ;",
-            "blob_db",
-            "Slice"
-        ));
-        assert!(writes_namespace_path(
-            "blob_db:: // c\n /* d */ Slice",
-            "blob_db",
-            "Slice"
-        ));
-        assert!(!writes_namespace_path(
-            "blob_db /* c */ x",
-            "blob_db",
-            "Slice"
-        ));
-        assert!(!writes_namespace_path(
-            "blob_db::BlobDBOptions()",
-            "blob_db",
-            "Slice"
-        ));
-        assert!(!writes_namespace_path(
-            "#include \"blob_db/x.h\"\nnamespace blob_db {",
-            "blob_db",
-            "Slice"
-        ));
-        assert!(!writes_namespace_path(
-            "blob_db::SliceX",
-            "blob_db",
-            "Slice"
-        ));
+        // Through the namespace's last segment to the class, past comments,
+        // which a qualified name holds none of.
+        let path = |text: &str| writes_namespace_path(text, "blob_db", "Slice");
+        assert_eq!(path("x = blob_db :: Slice();"), Some(true));
+        assert_eq!(path("blob_db /* c */ ::Slice"), Some(true));
+        assert_eq!(path("blob_db:: // c\n /* d */ Slice"), Some(true));
+        // Written otherwise, or not at all.
+        assert_eq!(path("using namespace ns::blob_db\n;"), Some(false));
+        assert_eq!(path("blob_db /* c */ x"), Some(false));
+        assert_eq!(path("blob_db::BlobDBOptions()"), Some(false));
+        assert_eq!(
+            path("#include \"blob_db/x.h\"\nnamespace blob_db {"),
+            Some(false)
+        );
+        assert_eq!(path("blob_db::SliceX"), Some(false));
+        assert_eq!(path("blob_dbx::Slice"), None);
+        // The names a using's path ends in, past comments, which the
+        // resolver reads as white space.
+        let ends = |text: &str| using_reading(text).ends.contains("blob_db");
+        assert!(ends("using namespace ns::blob_db\n;"));
+        assert!(ends("using namespace ns::blob_db  // c\n  ;"));
+        assert!(ends("namespace bd = ns::blob_db /* c */;"));
+        assert!(!ends("blob_db /* c */ x;"));
+        assert!(!ends("// using namespace ns::blob_db;\n"));
         // `::Slice`, a template's member, past a block comment, through an alias.
         let none = |_: &str| false;
         let aliased = |first: &str| first == "bd";
@@ -5035,21 +5214,28 @@ pub(crate) mod tests {
             );
         }
         // A using-declaration's last name, a namespace alias's own.
-        assert!(may_bring_in("using a::b ;", "b"));
-        assert!(may_bring_in("namespace\n b = a;", "b"));
-        assert!(!may_bring_in("namespace a = b;", "b"));
-        assert!(!may_bring_in("using b = a::c;", "b"));
-        assert!(!may_bring_in("mynamespace b = a;", "b"));
+        let brings = |text: &str| using_reading(text).brought.contains("b");
+        assert!(brings("using a::b ;"));
+        assert!(brings("namespace\n b = a;"));
+        assert!(!brings("namespace a = b;"));
+        assert!(!brings("using b = a::c;"));
+        assert!(!brings("mynamespace b = a;"));
         // Past comments on either side.
-        assert!(may_bring_in("using a::b // c\n ;", "b"));
-        assert!(may_bring_in("using a:: /* c */ b /* d */;", "b"));
-        assert!(may_bring_in("using a:: // c\n b;", "b"));
-        assert!(may_bring_in("namespace /* c */ b = a;", "b"));
-        assert!(may_bring_in("namespace // c\n b = a;", "b"));
-        // A `//` in a literal on the line before is none.
-        assert!(!may_bring_in("x = \"a://b\";\nb;", "b"));
-        // An open literal there can't be told: it may.
-        assert!(may_bring_in("x = \"a\\\nb;", "b"));
+        assert!(brings("using a::b // c\n ;"));
+        assert!(brings("using a:: /* c */ b /* d */;"));
+        assert!(brings("using a:: // c\n b;"));
+        assert!(brings("namespace /* c */ b = a;"));
+        assert!(brings("namespace // c\n b = a;"));
+        // A `//` in a literal is none; a literal's text is read, to its
+        // quote, past an escaped line break, or to its line's end.
+        assert!(!brings("x = \"a://b\";\nb;"));
+        assert!(brings("x = \"using a::b;\";"));
+        assert!(!brings("x = \"a\\\nb;"));
+        assert!(brings("x = \"a\\\na::b;"));
+        assert!(brings("x = '\"'; // a::b;"));
+        assert!(!brings("x = '\\''; // a::b;"));
+        // White space as the resolver reads it.
+        assert!(brings("using a::\u{a0}b\u{3000};"));
     }
 
     #[test]
