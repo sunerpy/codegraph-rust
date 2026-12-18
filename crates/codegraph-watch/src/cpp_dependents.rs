@@ -1816,27 +1816,28 @@ fn writes_name(text: &str, name: &str) -> bool {
     !name.is_empty() && text.contains(name) && writes_path(text, name)
 }
 
-/// [`name_offsets`] of each of `names` in `text`, in one pass over its
-/// names: a few compared one by one, more looked up.
+/// [`name_offsets`] of each of `names` in `text`: a few searched for one by
+/// one, more found in one pass over the text's names.
 fn offsets_of_names(text: &str, names: &[&str]) -> Vec<Vec<usize>> {
-    let mut out = vec![Vec::new(); names.len()];
-    if names.is_empty() {
-        return out;
-    }
-    let by_name: Option<HashMap<&str, usize>> = (names.len() > SCOPES_COMPARED).then(|| {
-        names
+    if names.len() <= SCOPES_COMPARED {
+        return names
             .iter()
-            .enumerate()
-            .map(|(index, name)| (*name, index))
-            .collect()
-    });
+            .map(|name| {
+                let offsets: Vec<usize> = name_offsets(text, name).collect();
+                step!(offsets.len());
+                offsets
+            })
+            .collect();
+    }
+    let mut out = vec![Vec::new(); names.len()];
+    let by_name: HashMap<&str, usize> = names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| (*name, index))
+        .collect();
     for word in identifiers(text) {
         step!(1);
-        let index = match &by_name {
-            Some(by_name) => by_name.get(word).copied(),
-            None => names.iter().position(|name| *name == word),
-        };
-        if let Some(index) = index {
+        if let Some(&index) = by_name.get(word) {
             out[index].push(word.as_ptr() as usize - text.as_ptr() as usize);
         }
     }
