@@ -1566,6 +1566,14 @@ pub(crate) const CPP_LONE_MACROS: LoneMacroRules = LoneMacroRules {
     keeps_sole_statement: false,
 };
 
+/// C's (upstream `C_LONE_MACROS` after #2709): a directive ends at its line,
+/// so GLib's `G_BEGIN_DECLS` below `#include <glib/gtypes.h>` is blanked.
+pub(crate) const C_LONE_MACROS: LoneMacroRules = LoneMacroRules {
+    next_code_at: false,
+    directives_end: true,
+    keeps_sole_statement: false,
+};
+
 /// Objective-C's (upstream `OBJC_LONE_MACROS`, #2691): the code after the
 /// macro may be a directive, like the `@interface` below
 /// `NS_ASSUME_NONNULL_BEGIN`, and a macro that is a method's whole body, like
@@ -1584,8 +1592,8 @@ pub(crate) fn blank_lone_macro_lines(source: &str) -> String {
 
 /// Blank a macro that is the only token on its line, no parentheses, no
 /// semicolon (upstream #1346 `blankLoneMacroLines`): {fmt}'s
-/// `FMT_BEGIN_NAMESPACE`, Qt's `Q_OBJECT`, Objective-C's
-/// `NS_ASSUME_NONNULL_BEGIN`. A bare identifier is no statement
+/// `FMT_BEGIN_NAMESPACE`, Qt's `Q_OBJECT`, GLib's `G_BEGIN_DECLS`,
+/// Objective-C's `NS_ASSUME_NONNULL_BEGIN`. A bare identifier is no statement
 /// or declaration, so tree-sitter drops into error recovery at each one. The
 /// line holds one ALL-CAPS token (four characters or more, with an
 /// underscore) and at most a comment; the previous line of code does not end
@@ -2219,6 +2227,32 @@ mod tests {
                 source.len()
             );
         }
+    }
+
+    /// C's rules (upstream c-include-lone-macros): a directive above the
+    /// macro ends at its own line, unless a `\` goes on; C++'s read the `>`
+    /// of `#include <…>` as going on.
+    #[test]
+    fn c_rules_read_a_directive_as_ending_at_its_line() {
+        let glib = "#include <glib/gtypes.h>\n\nG_BEGIN_DECLS\n\ntypedef struct _GBytes GBytes;\n";
+        let fmt = "#include <type_traits>\r\nFMT_BEGIN_NAMESPACE\r\nclass buffer;\r\n";
+        for source in [glib, fmt] {
+            let out = blank_lone_macro_lines_with(source, &C_LONE_MACROS);
+            assert_eq!(out.len(), source.len());
+            assert!(
+                !out.contains("_DECLS") && !out.contains("_NAMESPACE"),
+                "{out:?}"
+            );
+            assert_eq!(
+                blank_lone_macro_lines_with(source, &CPP_LONE_MACROS),
+                source
+            );
+        }
+        let continued = "#define G_BEGIN_DECLS \\\n  G_EXTERN_BEGIN\nint x;\n";
+        assert_eq!(
+            blank_lone_macro_lines_with(continued, &C_LONE_MACROS),
+            continued
+        );
     }
 
     /// Objective-C's rules (upstream objc-lone-macro-lines): the code below

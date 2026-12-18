@@ -102,6 +102,11 @@ impl LanguageSpec for CSpec {
         let blanked = blank_c_designated_macro_args(source);
         // Upstream's deferral round 2 (#1353), in its order.
         let blanked = crate::lang::c_preparse::blank_c_round_two(&blanked);
+        // A macro alone on its line, by C's rules (#1346, #2709).
+        let blanked = crate::lang::cpp_preparse::blank_lone_macro_lines_with(
+            &blanked,
+            &crate::lang::cpp_preparse::C_LONE_MACROS,
+        );
         let blanked = blank_c_leading_attr_macros(&blanked);
         let blanked = if crate::lang::cpp::looks_like_cuda_source(&blanked) {
             crate::lang::cpp::blank_cuda_constructs_str(&blanked)
