@@ -11337,6 +11337,16 @@ mod tests {
         /// the scan: what the recheck compares with next, and whether a link
         /// read otherwise than the scan found it.
         fn load(&self, between: impl FnOnce(), after: impl FnOnce()) -> (LinkRecheck, bool) {
+            self.load_after(&LinkRecheck::default(), between, after)
+        }
+
+        /// [`load`](Self::load) after a recheck that read `previous`.
+        fn load_after(
+            &self,
+            previous: &LinkRecheck,
+            between: impl FnOnce(),
+            after: impl FnOnce(),
+        ) -> (LinkRecheck, bool) {
             let root = self.root();
             let reader = LinkReader {
                 project_root: &root,
@@ -11344,7 +11354,7 @@ mod tests {
             };
             let prune = NamePrune::new(&root, &self.options);
             let walked = vec!["ext".to_string()];
-            let before = read_before_scan(&reader, &prune, &walked, &LinkRecheck::default());
+            let before = read_before_scan(&reader, &prune, &walked, previous);
             between();
             let scan =
                 codegraph_extract::engine::scan_project_with_stats(&root, &self.options).unwrap();
@@ -11422,6 +11432,129 @@ mod tests {
             project.changed(&recheck),
             Some(vec!["ext/deep".to_string()])
         );
+    }
+
+    /// `ext/deep`, which the walk never meets, was read by the last recheck,
+    /// so it is read before the scan; it is made again to lead elsewhere
+    /// before the scan reads it. The recheck keeps the read from before the
+    /// scan, so the next recheck finds the change, and it is due at once.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_link_the_recheck_knew_is_read_before_the_scan() {
+        let Some(project) = ReadsAroundTheScan::new("reads-known") else {
+            return;
+        };
+        let (previous, unsettled) = project.load(|| (), || ());
+        assert!(!unsettled);
+        let deep = project.outside.0.join("lib/deep");
+        let (recheck, unsettled) =
+            project.load_after(&previous, || project.retarget(&deep, "b"), || ());
+        assert!(
+            unsettled,
+            "the scan found ext/deep otherwise than it was read"
+        );
+        assert_eq!(
+            project.changed(&recheck),
+            Some(vec!["ext/deep".to_string()])
+        );
+    }
+
+    /// Before the scan no link is read that the scan prunes by its name, even
+    /// one an earlier recheck read (a configuration that changed since).
+    #[cfg(unix)]
+    #[test]
+    fn symlink_link_the_scan_prunes_by_name_is_not_read_before_the_scan() {
+        let Some(project) = ReadsAroundTheScan::new("reads-pruned") else {
+            return;
+        };
+        let root = project.root();
+        let counts = LinkRecheckCounts::default();
+        let reader = LinkReader {
+            project_root: &root,
+            counts: Some(&counts),
+        };
+        let prune = NamePrune::new(&root, &project.options);
+        let previous = LinkRecheck {
+            reads: vec![
+                ("ext".to_string(), None),
+                ("ext/node_modules".to_string(), None),
+                ("node_modules".to_string(), None),
+            ],
+        };
+        let before = read_before_scan(&reader, &prune, &[], &previous);
+        assert_eq!(
+            before
+                .reads
+                .iter()
+                .map(|(relative, _)| relative.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ext"]
+        );
+        assert_eq!(
+            *counts.reads.lock().unwrap(),
+            BTreeMap::from([("ext".to_string(), 1)])
+        );
+    }
+
+    /// After a link changed while the scan read the links, the next recheck
+    /// is due at once; otherwise it keeps its time, or starts a whole
+    /// interval out, and none is due without a link or with the recheck off.
+    #[test]
+    fn symlink_recheck_after_a_link_changed_during_the_scan_is_due_at_once() {
+        let known = LinkRecheck {
+            reads: vec![("ext".to_string(), None)],
+        };
+        let every = Some(Duration::from_secs(60));
+        let later = Instant::now() + Duration::from_secs(3600);
+        let due = link_recheck_due(Some(later), every, &known, true).unwrap();
+        assert!(due <= Instant::now(), "at once");
+        assert_eq!(
+            link_recheck_due(Some(later), every, &known, false),
+            Some(later)
+        );
+        let start = link_recheck_due(None, every, &known, false).unwrap();
+        assert!(start > Instant::now() + Duration::from_secs(50));
+        assert_eq!(
+            link_recheck_due(Some(later), every, &LinkRecheck::default(), true),
+            None
+        );
+        assert_eq!(link_recheck_due(Some(later), None, &known, true), None);
+    }
+
+    /// `leak.ts` is a file link into the project's index directory, where the
+    /// scan follows no link. When its target appears it reads differently,
+    /// but the links the index follows are as they were and the scan still
+    /// refuses it: no sync, not even of its path.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_recheck_never_syncs_a_file_link_the_scan_refuses() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-recheck-refused");
+        fs::write(dir.path().join("a.ts"), "export const a = 1;\n").unwrap();
+        let index_dir = dir
+            .path()
+            .join(codegraph_core::index_paths::DEFAULT_CURRENT_DIR);
+        if !symlink_at(
+            &index_dir.join("leak.ts"),
+            &dir.path().join("leak.ts"),
+            false,
+        ) {
+            return;
+        }
+        let (watcher, synced, full, counts, heard) = rechecking_watcher(dir.path());
+        let rounds = || counts.rounds.load(AtomicOrdering::SeqCst);
+        let changes = || counts.changes.load(AtomicOrdering::SeqCst);
+        fs::write(index_dir.join("leak.ts"), "export const leak = 1;\n").unwrap();
+        let read = wait_until(|| changes() > 0);
+        let from = rounds();
+        let ran = wait_until(|| rounds() >= from + 5);
+        watcher.stop();
+        assert!(read, "the link that now resolves reads differently");
+        assert!(ran, "five more rounds ran");
+        assert_eq!(changes(), 1);
+        assert_eq!(full.load(AtomicOrdering::SeqCst), 0, "no full sync");
+        assert_eq!(syncs_past_the_fence(&synced), Vec::<Vec<String>>::new());
+        assert_eq!(*heard.lock().unwrap(), Vec::new(), "no relink");
     }
 
     /// A directory link whose target was replaced by another directory at
