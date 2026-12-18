@@ -2359,7 +2359,24 @@ to match.
   ending in an operator above a lone macro (`#include <…>`) still reads as
   going on into it, where colby reads every directive as ending at its line
   (#2709); the C++ blank of a macro opening a declaration takes such a macro
-  when a declaration follows. The C, C++ and Objective-C rewrites ported from
+  when a declaration follows. The lone-macro blank keeps the nearest line of
+  code above as it goes, so in C, C++ and Objective-C a run of macros alone
+  on their lines takes time in proportion to the run; colby walks back from
+  each one over the lines it has blanked, reading the run again at each, to
+  the same output. C runs the C++ blank of a line-leading macro call before a
+  declaration (#2773) with two readings that were C++'s alone before: it
+  matches a call and pairs its parentheses in code only, past comments,
+  literals and directives, where colby skips quoted text only (`ATTR(x /* )
+  */) int h(void);` loses `ATTR(…)` here and keeps it in colby); and past a
+  call that no declaration follows it goes on after the call's `)`, where
+  colby goes on inside its arguments (a line-leading `ATTR(x) int f(void);`
+  inside a `LIST(…)` call stays here and goes in colby). Both stay as C++
+  has them: one pass serves both languages, a parenthesis in a comment or
+  literal is no code tree-sitter reads, and the scan reads a call's arguments
+  once. jemalloc's tests write `TEST_BEGIN(test_x) {` at file scope; with the
+  `TEST_END` above it blanked, C reads a function named by its declarator,
+  `(test_x)`, with no reference to `TEST_BEGIN`, as colby does: no
+  difference. The C, C++ and Objective-C rewrites ported from
   colby leave a span as written where spaces for a character other than ASCII
   would move the UTF-16 column of the code after it on its line: the walker
   reads columns from the rewritten text, and colby, counting UTF-16 code
