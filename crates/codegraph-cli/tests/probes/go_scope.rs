@@ -529,6 +529,43 @@ fn pr2478_a_go_receiver_the_assertion_reader_cannot_type_is_left_to_name_matchin
     );
 }
 
+/// A method value taken through a local bound from a type assertion and
+/// named like a standard-library package is the asserted type's method, not
+/// a reference into that package: only the assertion lets it past the
+/// package list, a method value being no call (upstream #2478's exemption).
+#[test]
+fn pr2478_a_method_value_through_an_asserted_local_named_like_a_standard_package() {
+    let project = Project::new()
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file(
+            "storage/storage.go",
+            "package storage\n\ntype Store interface {\n\tFetch(key string) string\n}\n",
+        )
+        .file(
+            "use/use.go",
+            "package use\n\nimport \"example.com/app/storage\"\n\nfunc register(fn any) {}\n\nfunc Values(v any) {\n\tparser, _ := v.(storage.Store)\n\tregister(parser.Fetch)\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    let values = graph
+        .nodes
+        .iter()
+        .find(|n| n.kind == "function" && n.name == "Values")
+        .expect("Values");
+    let references: Vec<String> = graph
+        .edges
+        .iter()
+        .filter(|e| e.source == values.id && e.kind == "references")
+        .filter_map(|e| graph.node(&e.target))
+        .map(|t| t.qualified_name.clone())
+        .collect();
+    assert!(
+        references.contains(&"Store::Fetch".to_string()),
+        "{}",
+        graph.report()
+    );
+}
+
 // ----- go-stdlib-named-locals (#2489) ---------------------------------------
 
 /// Upstream `go-stdlib-named-locals.test.ts`'s `files`.
