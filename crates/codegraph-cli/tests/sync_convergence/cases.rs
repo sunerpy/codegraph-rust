@@ -7226,6 +7226,62 @@ pub fn cpp_directive_commented_in_its_path_loses_a_class() -> Case {
     cpp_commented_using_loses_a_class(CPP_WALK_PAST_A_DIRECTIVE_COMMENTED_IN_ITS_PATH)
 }
 
+// The resolver reads a file's usings from its text with the comments
+// blanked and the literals kept (`strip_comments_for_regex`): a using a
+// string or a raw string holds is one it reads, as is one past a `'"'`,
+// whose `"` opens a literal to the line's end for it.
+const CPP_WALK_PAST_A_DIRECTIVE_IN_A_STRING: &str =
+    cpp_walk_past_a_using!("static const char* kU = \"using namespace ns::inner;\";\n");
+const CPP_WALK_PAST_A_DIRECTIVE_IN_A_RAW_STRING: &str =
+    cpp_walk_past_a_using!("static const char* kR = R\"(using namespace ns::inner;)\";\n");
+const CPP_WALK_PAST_A_DIRECTIVE_IN_A_RAW_STRING_OVER_LINES: &str = cpp_walk_past_a_using!(
+    "static const char* kSnippet = R\"cpp(\nusing namespace ns::inner;\n)cpp\";\n"
+);
+const CPP_WALK_PAST_A_DIRECTIVE_AFTER_A_QUOTE_CHARACTER: &str =
+    cpp_walk_past_a_using!("static const char kQ = '\"';  // using namespace ns::inner;\n");
+
+/// A using-directive a string literal holds.
+pub fn cpp_directive_in_a_string_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALK_PAST_A_DIRECTIVE_IN_A_STRING)
+}
+
+/// [`cpp_directive_in_a_string_gains_a_class`] the other way.
+pub fn cpp_directive_in_a_string_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALK_PAST_A_DIRECTIVE_IN_A_STRING)
+}
+
+/// A using-directive a raw string literal holds on its line.
+pub fn cpp_directive_in_a_raw_string_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALK_PAST_A_DIRECTIVE_IN_A_RAW_STRING)
+}
+
+/// [`cpp_directive_in_a_raw_string_gains_a_class`] the other way.
+pub fn cpp_directive_in_a_raw_string_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALK_PAST_A_DIRECTIVE_IN_A_RAW_STRING)
+}
+
+/// A using-directive on a line of its own inside a raw string literal over
+/// lines.
+pub fn cpp_directive_in_a_raw_string_over_lines_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALK_PAST_A_DIRECTIVE_IN_A_RAW_STRING_OVER_LINES)
+}
+
+/// [`cpp_directive_in_a_raw_string_over_lines_gains_a_class`] the other
+/// way.
+pub fn cpp_directive_in_a_raw_string_over_lines_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALK_PAST_A_DIRECTIVE_IN_A_RAW_STRING_OVER_LINES)
+}
+
+/// A using-directive in a line comment past a `'"'` character literal.
+pub fn cpp_directive_after_a_quote_character_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALK_PAST_A_DIRECTIVE_AFTER_A_QUOTE_CHARACTER)
+}
+
+/// [`cpp_directive_after_a_quote_character_gains_a_class`] the other way.
+pub fn cpp_directive_after_a_quote_character_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALK_PAST_A_DIRECTIVE_AFTER_A_QUOTE_CHARACTER)
+}
+
 const CPP_ITERATOR_WITH_CONSTRUCTORS: &str = "namespace ns {\nclass Iterator {\n public:\n  Iterator() {}\n  explicit Iterator(int n) {}\n  void Next() {}\n};\n}  // namespace ns\n";
 const CPP_INNER_ITERATOR_WITH_CONSTRUCTORS: &str = "namespace ns {\nnamespace inner {\nclass Iterator {\n public:\n  Iterator() {}\n  explicit Iterator(int n) {}\n  void Prev() {}\n};\n}  // namespace inner\n}  // namespace ns\n";
 const CPP_ALIAS_IN_ANOTHER_NAMESPACE: &str = "#include \"ns/iter.h\"\nusing namespace ns;\nnamespace other {\nusing It = Iterator;\n}  // namespace other\n";
@@ -7253,6 +7309,45 @@ pub fn cpp_construction_through_an_alias_loses_a_rival_owner() -> Case {
         &[
             ("ns/iter.h", CPP_ITERATOR_WITH_CONSTRUCTORS),
             ("other/alias.h", CPP_ALIAS_IN_ANOTHER_NAMESPACE),
+            ("walk.cc", CPP_CONSTRUCTION_THROUGH_AN_ALIAS),
+        ],
+        "ns/inner/iter2.h",
+        CPP_INNER_ITERATOR_WITH_CONSTRUCTORS,
+        ("function zzz::Make", "method ns::Iterator::Iterator"),
+    )
+}
+
+const CPP_TYPEDEF_OF_TWO_DECLARATORS_IN_ANOTHER_NAMESPACE: &str = "#include \"ns/iter.h\"\nusing namespace ns;\nnamespace other {\ntypedef Iterator It, *ItPtr;\n}  // namespace other\n";
+
+/// [`cpp_construction_through_an_alias_gains_a_rival_owner`] through a
+/// typedef whose alias is its first declarator of two: the resolver reads
+/// the first declarator's type.
+pub fn cpp_construction_through_a_typedef_of_two_declarators_gains_a_rival_owner() -> Case {
+    cpp_lookup_gains_a_class(
+        &[
+            ("ns/iter.h", CPP_ITERATOR_WITH_CONSTRUCTORS),
+            (
+                "other/alias.h",
+                CPP_TYPEDEF_OF_TWO_DECLARATORS_IN_ANOTHER_NAMESPACE,
+            ),
+            ("walk.cc", CPP_CONSTRUCTION_THROUGH_AN_ALIAS),
+        ],
+        "ns/inner/iter2.h",
+        CPP_INNER_ITERATOR_WITH_CONSTRUCTORS,
+        ("function zzz::Make", "method ns::Iterator::Iterator"),
+    )
+}
+
+/// [`cpp_construction_through_a_typedef_of_two_declarators_gains_a_rival_owner`]
+/// the other way.
+pub fn cpp_construction_through_a_typedef_of_two_declarators_loses_a_rival_owner() -> Case {
+    cpp_lookup_loses_a_class(
+        &[
+            ("ns/iter.h", CPP_ITERATOR_WITH_CONSTRUCTORS),
+            (
+                "other/alias.h",
+                CPP_TYPEDEF_OF_TWO_DECLARATORS_IN_ANOTHER_NAMESPACE,
+            ),
             ("walk.cc", CPP_CONSTRUCTION_THROUGH_AN_ALIAS),
         ],
         "ns/inner/iter2.h",
@@ -7305,6 +7400,57 @@ pub fn cpp_name_qualified_past_a_class_that_goes_loses_its_member() -> Case {
             "calls",
             "method ns::inner::Iterator::Make",
         )
+}
+
+const CPP_FOO_LACKS_MAKE: &str =
+    "namespace ns {\nclass Foo {\n public:\n  void Prev() {}\n};\n}  // namespace ns\n";
+const CPP_FOO_HAS_MAKE: &str = "namespace ns {\nclass Foo {\n public:\n  void Prev() {}\n  static void Make() {}\n};\n}  // namespace ns\n";
+const CPP_WALK_FOO_MAKE: &str =
+    "#include \"foo.h\"\nnamespace ns {\nvoid Walk() {\n  Foo::Make();\n}\n}  // namespace ns\n";
+const CPP_WALK_FOO_MAKE_POINTER: &str = "#include \"foo.h\"\nnamespace ns {\nvoid Walk() {\n  auto f = &Foo::Make;\n  f();\n}\n}  // namespace ns\n";
+
+/// `ns::Foo` gains `static void Make()` while `walk`'s name qualified past
+/// the class waits unresolved, past more calls sharing the method's name
+/// than the sync retries by its tail: the call reaches the method, as on a
+/// fresh index.
+fn cpp_class_gains_a_member_a_qualified_name_reaches(walk: &'static str) -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cpp, Language::Python])
+        .file("foo.h", CPP_FOO_LACKS_MAKE)
+        .file("walk.cc", walk)
+        .file("noise.py", UNTYPED_PYTHON_MAKE_CALLS.as_str())
+        .write("foo.h", CPP_FOO_HAS_MAKE)
+        .edge_after("function ns::Walk", "calls", "method ns::Foo::Make")
+}
+
+/// [`cpp_class_gains_a_member_a_qualified_name_reaches`] the other way.
+fn cpp_class_loses_a_member_a_qualified_name_reached(walk: &'static str) -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cpp, Language::Python])
+        .file("foo.h", CPP_FOO_HAS_MAKE)
+        .file("walk.cc", walk)
+        .file("noise.py", UNTYPED_PYTHON_MAKE_CALLS.as_str())
+        .write("foo.h", CPP_FOO_LACKS_MAKE)
+        .edge_before("function ns::Walk", "calls", "method ns::Foo::Make")
+}
+
+/// A call `Foo::Make()` past a class that gains the static method.
+pub fn cpp_class_gains_a_static_method_past_the_tail_ceiling() -> Case {
+    cpp_class_gains_a_member_a_qualified_name_reaches(CPP_WALK_FOO_MAKE)
+}
+
+/// [`cpp_class_gains_a_static_method_past_the_tail_ceiling`] the other way.
+pub fn cpp_class_loses_a_static_method_past_the_tail_ceiling() -> Case {
+    cpp_class_loses_a_member_a_qualified_name_reached(CPP_WALK_FOO_MAKE)
+}
+
+/// A pointer to the method (`&Foo::Make`) called through a local.
+pub fn cpp_class_gains_a_method_its_pointer_names_past_the_tail_ceiling() -> Case {
+    cpp_class_gains_a_member_a_qualified_name_reaches(CPP_WALK_FOO_MAKE_POINTER)
+}
+
+/// [`cpp_class_gains_a_method_its_pointer_names_past_the_tail_ceiling`] the
+/// other way.
+pub fn cpp_class_loses_a_method_its_pointer_names_past_the_tail_ceiling() -> Case {
+    cpp_class_loses_a_member_a_qualified_name_reached(CPP_WALK_FOO_MAKE_POINTER)
 }
 
 /// More classes than one SQLite expression may test a reference's name
