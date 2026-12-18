@@ -12153,6 +12153,92 @@ mod tests {
         );
     }
 
+    /// Guard: `x.ts`, a followed file link that still leads to the file it
+    /// led to, is no retargeted file link. A link made at the root that the
+    /// scan does not follow (`notes.txt`) reads the links again, and they
+    /// read as they were: no full sync, and `x.ts` is not synced. The
+    /// recheck is on but not due.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_reload_syncs_no_file_link_that_still_leads_to_its_file() {
+        use notify::event::CreateKind;
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-reload-file-kept");
+        let outside = LinkTarget::new("reload-file-kept");
+        fs::write(dir.path().join("a.ts"), "export const a = 1;\n").unwrap();
+        fs::write(outside.0.join("v1.ts"), "export const v = 1;\n").unwrap();
+        fs::write(outside.0.join("notes.txt"), "notes\n").unwrap();
+        if !symlink_at(&outside.0.join("v1.ts"), &dir.path().join("x.ts"), false) {
+            return;
+        }
+        let counts = Arc::new(LinkRecheckCounts::default());
+        let (watcher, log) = logging_watcher(
+            dir.path(),
+            WatchOptions {
+                link_recheck: Some(Duration::from_secs(3600)),
+                link_recheck_counts: Some(Arc::clone(&counts)),
+                ..quiet_options()
+            },
+            || Ok(()),
+        );
+        let root = w729_root(dir.path());
+        assert!(symlink_at(
+            &outside.0.join("notes.txt"),
+            &root.join("notes.txt"),
+            false
+        ));
+        watcher.ingest_notify_event_for_tests(Ok(
+            Event::new(EventKind::Create(CreateKind::File)).add_path(root.join("notes.txt"))
+        ));
+        watcher.flush_for_tests();
+        let full = log.full.recv_timeout(Duration::from_millis(300));
+        let incremental = log.incremental.lock().unwrap().clone();
+        watcher.stop();
+        assert_eq!(counts.walks.load(AtomicOrdering::SeqCst), 1, "one reload");
+        assert!(full.is_err(), "no full sync");
+        assert!(
+            incremental
+                .iter()
+                .all(|paths| !paths.iter().any(|path| path == "x.ts")),
+            "no sync of x.ts: {incremental:?}"
+        );
+    }
+
+    /// Guard: the same followed file link `x.ts`, beside `skipped`, an
+    /// ignored link whose target appears. The recheck reads `skipped`
+    /// differently and the links from the scan again; they are as they were,
+    /// and `x.ts` still leads to its file: no full sync and no sync.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_recheck_syncs_no_file_link_that_still_leads_to_its_file() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-recheck-file-kept");
+        let outside = LinkTarget::new("recheck-file-kept");
+        fs::write(dir.path().join("a.ts"), "export const a = 1;\n").unwrap();
+        fs::write(dir.path().join(".gitignore"), "skipped/\n").unwrap();
+        fs::write(outside.0.join("v1.ts"), "export const v = 1;\n").unwrap();
+        if !symlink_at(&outside.0.join("deps"), &dir.path().join("skipped"), true)
+            || !symlink_at(&outside.0.join("v1.ts"), &dir.path().join("x.ts"), false)
+        {
+            return;
+        }
+        let (watcher, synced, full, counts, heard) = rechecking_watcher(dir.path());
+        let rounds = || counts.rounds.load(AtomicOrdering::SeqCst);
+        let changes = || counts.changes.load(AtomicOrdering::SeqCst);
+        fs::create_dir_all(outside.0.join("deps/pkg")).unwrap();
+        fs::write(outside.0.join("deps/pkg/index.ts"), "export {};\n").unwrap();
+        let read = wait_until(|| changes() > 0);
+        let from = rounds();
+        let ran = wait_until(|| rounds() >= from + 5);
+        watcher.stop();
+        assert!(read, "the link that now resolves reads differently");
+        assert!(ran, "five more rounds ran");
+        assert_eq!(changes(), 1);
+        assert_eq!(full.load(AtomicOrdering::SeqCst), 0, "no full sync");
+        assert_eq!(syncs_past_the_fence(&synced), Vec::<Vec<String>>::new());
+        assert_eq!(*heard.lock().unwrap(), Vec::new(), "no relink");
+    }
+
     /// A directory link whose target was replaced by another directory at
     /// the same path reads differently: the watches stay on the directory
     /// they were added for, so the links must be watched again.
