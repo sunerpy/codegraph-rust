@@ -1,6 +1,7 @@
 //! C macro calls in statement position: an iterator macro followed by its
-//! block (upstream #1346 `blankCStatementMacroCalls`) and a block macro in
-//! capitals (`cbd9817f`).
+//! block (upstream #1346 `blankCStatementMacroCalls`), a block macro in
+//! capitals (`cbd9817f`), and the macro's name kept as a statement where one
+//! can stand (#3172 `cStatementLines`).
 
 use std::sync::OnceLock;
 
@@ -15,6 +16,116 @@ const C_STMT_MACRO_KEYWORDS: [&str; 8] = [
 
 /// How many lines after its head a wrapped macro call may close on.
 const CONTINUATION_LINES: usize = 5;
+
+/// What an open brace holds, for [`c_statement_lines`]; a `(` or `[` is held
+/// as its offset.
+const C_BLOCK: isize = -1;
+const C_OTHER_BRACES: isize = -2;
+
+/// Can a statement follow this code byte, inside a block? (After `)`, a
+/// macro written without its `;`.)
+fn statement_follows(byte: Option<u8>) -> bool {
+    matches!(byte, Some(b';' | b'{' | b'}' | b':' | b')'))
+}
+
+/// Whether `window` ends in `if`, `for`, `while` or `switch` and blanks,
+/// the word at a boundary (upstream `\b(?:if|for|while|switch)\s*$`).
+fn ends_in_control_word(window: &[u8]) -> bool {
+    let mut end = window.len();
+    while end > 0 && matches!(window[end - 1], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+        end -= 1;
+    }
+    [&b"if"[..], b"for", b"while", b"switch"]
+        .iter()
+        .any(|word| {
+            window[..end].ends_with(word)
+                && (end == word.len() || !c_mask::is_word(window[end - word.len() - 1]))
+        })
+}
+
+/// Whether `window` ends in `else` or `do` at a boundary (upstream
+/// `(?:^|\W)(?:else|do)$`).
+fn ends_in_else_or_do(window: &[u8]) -> bool {
+    [&b"else"[..], b"do"].iter().any(|word| {
+        window.ends_with(word)
+            && (window.len() == word.len()
+                || !c_mask::is_word(window[window.len() - word.len() - 1]))
+    })
+}
+
+/// Which lines of a C file start a statement of a function body, given the
+/// file's code ([`c_mask::code`]: directives and comments are spaces)
+/// (upstream `cStatementLines`). A brace opens a block after a function or
+/// control head, or where a statement could start inside another block;
+/// `= {`, `struct s {` and `enum {` hold no statements, and neither do
+/// parentheses. A line that is the body of an `if`, a `for`, an `else` or the
+/// like is left out: a `;` there would end the body, and leave the `else` or
+/// `while` after the block with nothing to belong to.
+///
+/// Linear: each byte is read once, the two look-backs read at most ten and
+/// five bytes, and each bracket is pushed and popped once.
+fn c_statement_lines(code: &[u8]) -> Vec<bool> {
+    let mut statements = Vec::new();
+    let mut open: Vec<isize> = Vec::new();
+    let mut line = 0usize;
+    let mut at_line_start = true;
+    let mut prev: Option<usize> = None;
+    // Whether the `)` at `prev` closes a control head, whose body comes next.
+    let mut after_control_head = false;
+    let byte_at = |at: Option<usize>| at.map(|at| code[at]);
+    for (index, &byte) in code.iter().enumerate() {
+        c_mask::step(1);
+        if byte == b'\n' {
+            line += 1;
+            at_line_start = true;
+            continue;
+        }
+        if matches!(byte, b' ' | b'\t' | b'\r') {
+            continue;
+        }
+        let top = open.last().copied();
+        if at_line_start {
+            at_line_start = false;
+            if statements.len() <= line {
+                statements.resize(line + 1, false);
+            }
+            statements[line] =
+                top == Some(C_BLOCK) && !after_control_head && statement_follows(byte_at(prev));
+        }
+        after_control_head = false;
+        match byte {
+            b'(' | b'[' => open.push(index as isize),
+            b')' | b']' => {
+                if let Some(top) = top.filter(|&top| top >= 0) {
+                    open.pop();
+                    let top = top as usize;
+                    after_control_head = ends_in_control_word(&code[top.saturating_sub(10)..top]);
+                }
+            }
+            b'{' => {
+                let previous = byte_at(prev);
+                let opens_block = previous == Some(b'(')
+                    || (previous == Some(b')') && top.is_none())
+                    || (top == Some(C_BLOCK)
+                        && (statement_follows(previous)
+                            || prev.is_some_and(|prev| {
+                                ends_in_else_or_do(&code[prev.saturating_sub(4)..=prev])
+                            })));
+                open.push(if opens_block { C_BLOCK } else { C_OTHER_BRACES });
+            }
+            b'}' => {
+                while let Some(popped) = open.pop() {
+                    if popped < 0 {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+        prev = Some(index);
+    }
+    statements
+}
 
 /// Where [`scan_close`] stopped.
 enum Close {
@@ -66,25 +177,33 @@ fn scan_close(line: &[u8], from: usize, mut depth: usize, bail_on_terminators: b
 /// by its block — `ql_foreach(iter, &arena->tcache_ql, link) { … }`
 /// (jemalloc), `list_for_each_entry(pos, head, member) { … }` (the Linux
 /// kernel) — or an all-caps block macro, `ATOMIC_BLOCK(NVIC_PRIO_MAX) {`
-/// (betaflight). A call followed by a brace block
-/// is no C statement, so tree-sitter-c recovers at every use, often by
-/// reading `name(args) { … }` as a K&R function nested in the one around it.
-/// Blanking the call leaves the block as a bare compound statement.
+/// (betaflight). A call followed by a brace block is no C statement, so
+/// tree-sitter-c recovers at every use, often by reading `name(args) { … }`
+/// as a K&R function nested in the one around it. Blanking the call leaves
+/// the block as a bare compound statement.
+///
+/// A statement of a function body keeps the macro's name, as `name;`
+/// ([`c_statement_lines`]): the function still uses the macro (`TEST_CONTEXT("…")
+/// {` in redis, `XXH_ASSERT(c)` in xxhash, which writes no `;`), and that is
+/// how a change to the macro reaches it. Anywhere else (an initializer, a
+/// struct body, another macro's arguments, the body of a control statement)
+/// a `;` would be the error the blank avoids, so the whole call goes.
 ///
 /// Matched tightly (C only): the call is indented (a column-0 `name(args) {`
 /// is an implicit-int function definition); its name is lowercase or all
 /// capitals, never a control keyword, and never PascalCase (a constructor,
-/// if the file is C++); its parentheses close on its line, or within five lines with no `;`, `{` or
-/// `}` on the way (string literals skipped); after them comes `{`, or the
-/// line ends and the next line of code starts with a letter, `_` or `{`.
+/// if the file is C++); its parentheses close on its line, or within five
+/// lines with no `;`, `{` or `}` on the way (string literals skipped); after
+/// them comes `{`, or the line ends and the next line of code starts with a
+/// letter, `_` or `{`.
 ///
 /// A blank whose bytes hold a character other than ASCII before code on the
 /// same line is not made: spaces would move that code's UTF-16 column.
 ///
 /// Linear: each line is matched once, and a head's scan reads its own line
 /// and at most five more, then the blank lines up to the next line of code,
-/// so each line is read by at most six heads' scans; each blanked byte is
-/// written once.
+/// so each line is read by at most six heads' scans; the statement lines are
+/// read once per file, and each blanked byte is written once.
 pub(crate) fn blank_c_statement_macro_calls(source: &str) -> String {
     c_mask::with_raw_strings_masked(source, blank_statement_macro_calls)
 }
@@ -120,6 +239,7 @@ fn blank_statement_macro_calls(source: &str) -> String {
         )
     };
     let mut out: Option<Vec<u8>> = None;
+    let mut statement_lines: Option<Vec<bool>> = None;
     let mut index = 0usize;
     while index < line_count {
         c_mask::step(1);
@@ -208,6 +328,20 @@ fn blank_statement_macro_calls(source: &str) -> String {
             index += 1;
             continue;
         }
+        let statements =
+            statement_lines.get_or_insert_with(|| c_statement_lines(&c_mask::code(bytes)));
+        let kept: &[u8] = if statements.get(index).copied().unwrap_or(false) {
+            &bytes[line_starts[index] + name.start()..line_starts[index] + name.end()]
+        } else {
+            b""
+        };
+        let kept = if kept.is_empty() {
+            Vec::new()
+        } else {
+            let mut kept = kept.to_vec();
+            kept.push(b';');
+            kept
+        };
         let out = out.get_or_insert_with(|| bytes.to_vec());
         let start = line_starts[index] + ident_start;
         let head_end = if end_line == index {
@@ -216,6 +350,7 @@ fn blank_statement_macro_calls(source: &str) -> String {
             line_range(index).end
         };
         c_mask::blank(out, start..head_end);
+        out[start..start + kept.len()].copy_from_slice(&kept);
         if end_line != index {
             for middle in index + 1..end_line {
                 c_mask::blank(out, line_range(middle));
@@ -239,8 +374,51 @@ fn blank_statement_macro_calls(source: &str) -> String {
 mod tests {
     use super::*;
 
-    /// Upstream extraction.test.ts (#1346): an indented iterator macro goes
-    /// with its arguments and keeps its block; a real call, a column-0 K&R
+    /// Upstream c-statement-macro-names: every line and column kept, a
+    /// CRLF line end too, and the name kept where a statement stands.
+    #[test]
+    fn keeps_every_line_and_column_and_a_crlf_line_end() {
+        let source =
+            "void f(void) {\r\n    EACH(1) {\r\n    }\r\n    ASSERT(2)\r\n    g();\r\n}\r\n";
+        assert_eq!(
+            blank_c_statement_macro_calls(source),
+            "void f(void) {\r\n    EACH;   {\r\n    }\r\n    ASSERT;  \r\n    g();\r\n}\r\n"
+        );
+    }
+
+    /// Upstream cpp-raw-string-preparse-1505's C iterator case: a raw string
+    /// argument's text is no code, and the call around it goes whole but its
+    /// name.
+    #[test]
+    fn a_raw_string_argument_balances_the_call() {
+        let annotation = "for_each_item(R\"TAG(\" ) unbalanced ( \" \\\nUE_DEPRECATED(\n)TAG\")";
+        let head = "void iterate() {\n  ";
+        let tail = " {\n    visit();\n  }\n}\n";
+        let kept = "for_each_item;";
+        let blanked: String = annotation[kept.len()..]
+            .chars()
+            .map(|c| if c == '\n' || c == '\r' { c } else { ' ' })
+            .collect();
+        assert_eq!(
+            blank_c_statement_macro_calls(&format!("{head}{annotation}{tail}")),
+            format!("{head}{kept}{blanked}{tail}")
+        );
+    }
+
+    /// Which lines start a statement of a function body: after `{`, `;`,
+    /// `}`, a label's `:` or a macro's `)`, in a block, not as a control
+    /// statement's body, not in an initializer, a struct or parentheses.
+    #[test]
+    fn statement_lines_follow_blocks_and_skip_bodies_initializers_and_lists() {
+        let code = "void f(void) {\n  a();\n  if (x)\n    b();\n  else\n    c();\n  int t[] = {\n    1,\n  };\n  g(\n    2);\nout:\n  d();\n  M(x)\n  e();\n}\nstruct s {\n  int y;\n};\n";
+        let lines = c_statement_lines(code.as_bytes());
+        let starts: Vec<usize> = (0..lines.len()).filter(|&i| lines[i]).collect();
+        assert_eq!(starts, [1, 2, 4, 6, 9, 11, 12, 13, 14, 15], "{lines:?}");
+    }
+
+    /// Upstream extraction.test.ts (#1346, as #3172 left it): an indented
+    /// iterator macro goes with its arguments, its name kept as a
+    /// statement, and keeps its block; a real call, a column-0 K&R
     /// definition and a control statement stay; a wrapped head goes over its
     /// lines, and a wrapped real call or condition stays.
     #[test]
@@ -248,7 +426,8 @@ mod tests {
         let src = "static void walk(struct list *head) {\n\tlist_for_each_entry(pos, head, member) {\n\t\tuse(pos);\n\t}\n}\n";
         let out = blank_c_statement_macro_calls(src);
         assert_eq!(out.len(), src.len());
-        assert!(!out.contains("list_for_each_entry"), "{out:?}");
+        assert!(out.contains("list_for_each_entry;"), "{out:?}");
+        assert!(!out.contains("head, member"), "{out:?}");
         assert!(out.contains("use(pos);"), "{out:?}");
         for untouched in [
             "void f(void) {\n\tdo_thing(a, b);\n}\n",
@@ -264,21 +443,21 @@ mod tests {
         let out = blank_c_statement_macro_calls(wrapped);
         assert_eq!(out.len(), wrapped.len());
         assert!(
-            !out.contains("hlist_for_each_entry_rcu") && !out.contains("lockdep_is_held"),
+            out.contains("hlist_for_each_entry_rcu;") && !out.contains("lockdep_is_held"),
             "{out:?}"
         );
         assert!(out.contains("use(p);"), "{out:?}");
     }
 
     /// A block macro in capitals goes as an iterator macro does
-    /// (`cbd9817f`); PascalCase stays.
+    /// (`cbd9817f`), its name kept; PascalCase stays.
     #[test]
     fn blanks_a_block_macro_in_capitals() {
         let src = "static bool markBusy(void)\n{\n    ATOMIC_BLOCK(NVIC_PRIO_MAX) {\n        busy = true;\n    }\n    return true;\n}\n";
         let out = blank_c_statement_macro_calls(src);
         assert_eq!(out.len(), src.len());
         assert!(
-            !out.contains("ATOMIC_BLOCK") && !out.contains("NVIC_PRIO_MAX"),
+            out.contains("ATOMIC_BLOCK;") && !out.contains("NVIC_PRIO_MAX"),
             "{out:?}"
         );
         assert!(out.contains("        busy = true;"), "{out:?}");
@@ -291,7 +470,7 @@ mod tests {
         for unit in [
             "\tfoo(a,\n",
             "\tbar(x)\n\n\n",
-            "\teach(x) {\n\t\ty();\n\t}\n",
+            "\tEACH(x) {\n\t\ty();\n\t}\n",
         ] {
             let source = format!("void f(void) {{\n{}}}\n", unit.repeat(3_000));
             c_mask::take_steps();
