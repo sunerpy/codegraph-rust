@@ -731,7 +731,7 @@ impl CppChanges {
                     came: *came,
                 });
         }
-        declared.close(&bases, &aliases, &mut |target, base| {
+        declared.close(&bases, &aliases, Some(&lookups), &mut |target, base| {
             // A base whose edge reaches the type, or reaches nothing; once
             // the type comes, one that may find it instead.
             if !target.narrowable
@@ -797,7 +797,7 @@ impl CppChanges {
                     came: true,
                 });
             }
-            seeds.close(&bases, &aliases, &mut |target, base| {
+            seeds.close(&bases, &aliases, None, &mut |target, base| {
                 !target.narrowable || base.target.as_deref() == Some(target.qualified.as_str())
             });
         }
@@ -1112,11 +1112,15 @@ impl Seeds {
     /// the class C++ lookup finds from the alias's own scope (`class_named`,
     /// no file's `using` read, no namesake taken), so an alias names a
     /// narrowable target only when its declaration writes the target's
-    /// qualified name past one of the scopes around the alias.
+    /// qualified name past one of the scopes around the alias; with
+    /// `owners`, the lookups a construction's owner choice reads, also when
+    /// a construction through it may pick the target or stop picking it
+    /// ([`alias_may_own`]).
     fn close(
         &mut self,
         bases: &[&Derivation],
         aliases: &[(String, String, String)],
+        owners: Option<&Lookups>,
         base_joins: &mut dyn FnMut(&Target, &Derivation) -> bool,
     ) {
         loop {
@@ -1143,6 +1147,15 @@ impl Seeds {
                             targets.iter().any(|target| {
                                 !target.narrowable
                                     || alias_may_name(&target.qualified, qualified, declaration)
+                                    || owners.is_some_and(|lookups| {
+                                        alias_may_own(
+                                            lookups,
+                                            &target.qualified,
+                                            qualified,
+                                            name,
+                                            declaration,
+                                        )
+                                    })
                             })
                         })
                 });
@@ -1836,6 +1849,79 @@ fn alias_may_name(target: &str, alias: &str, declaration: &str) -> bool {
                 .and_then(|rest| rest.strip_prefix("::"))
         };
         rest.is_some_and(|rest| writes_path(&squashed, rest))
+    })
+}
+
+/// Whether a construction through the alias `alias` (qualified, named
+/// `name`) declared as `declaration` may pick the class `target` as its
+/// owner, or pick it no more, as `resolve_cpp_constructor` follows an alias
+/// to the type it writes and `unique_cpp_type_owner` picks from the alias's
+/// scope: the only class of that spelling, else the deepest of those around
+/// the alias. The target matters when it has the spelling and no scope
+/// around the alias holds an unchanged C++ class of it, which the choice
+/// takes whether the target is there or not. A declaration whose type is no
+/// plain path may.
+fn alias_may_own(
+    lookups: &Lookups,
+    target: &str,
+    alias: &str,
+    name: &str,
+    declaration: &str,
+) -> bool {
+    let text = declaration.trim().trim_end_matches(';').trim_end();
+    let written = if let Some(rest) = text.strip_prefix("using") {
+        rest.split_once('=').map(|(_, written)| written)
+    } else {
+        text.strip_prefix("typedef")
+            .and_then(|rest| rest.trim_end().strip_suffix(name))
+    };
+    let Some(written) = written else {
+        return true;
+    };
+    let bare = without_template_arguments(written);
+    let segments: Vec<&str> = bare.trim().split("::").map(str::trim).collect();
+    let plain = segments.iter().enumerate().all(|(at, segment)| {
+        (at == 0 && segment.is_empty() && segments.len() > 1) || {
+            let mut words = identifiers(segment);
+            words.next() == Some(*segment) && words.next().is_none()
+        }
+    });
+    if !plain {
+        return true;
+    }
+    let spelled = segments
+        .iter()
+        .filter(|segment| !segment.is_empty())
+        .copied()
+        .collect::<Vec<_>>()
+        .join("::");
+    let last = spelled.rsplit("::").next().unwrap_or(&spelled);
+    let matches = |qualified: &str| {
+        if spelled.contains("::") {
+            ends_in(qualified, &spelled)
+        } else {
+            qualified.rsplit("::").next() == Some(spelled.as_str())
+        }
+    };
+    if !matches(target) {
+        return false;
+    }
+    !scopes_within(parent_scope(alias)).iter().any(|scope| {
+        let candidate = if scope.is_empty() {
+            last.to_string()
+        } else {
+            format!("{scope}::{last}")
+        };
+        candidate != target
+            && matches(&candidate)
+            && lookups
+                .unchanged
+                .get(&candidate)
+                .is_some_and(|declarations| {
+                    declarations
+                        .iter()
+                        .any(|declaration| declaration.cpp && declaration.class_like)
+                })
     })
 }
 
@@ -4229,6 +4315,29 @@ pub(crate) mod tests {
             "ns::Ptr",
             "using Ptr = MySlice*"
         ));
+        // A construction's owner choice through it: the only class of the
+        // spelling, unless one around the alias is taken either way.
+        let none = lookups(&[]);
+        let around = lookups(&[("other::Iterator", "other/iter.h")]);
+        let elsewhere = lookups(&[("zzz::Iterator", "zzz/iter.h")]);
+        let owns = |lookups: &Lookups, declaration: &str, name: &str| {
+            alias_may_own(
+                lookups,
+                "ns::inner::Iterator",
+                "other::It",
+                name,
+                declaration,
+            )
+        };
+        assert!(owns(&none, "using It = Iterator", "It"));
+        assert!(owns(&none, "typedef Iterator It", "It"));
+        assert!(owns(&elsewhere, "using It = Iterator", "It"));
+        assert!(!owns(&around, "using It = Iterator", "It"));
+        assert!(owns(&none, "using It = inner::Iterator", "It"));
+        assert!(!owns(&none, "using It = ns::Iterator", "It"));
+        assert!(!owns(&none, "using It = std::vector<Iterator>", "It"));
+        // A type that is no plain path may.
+        assert!(owns(&none, "using It = const Iterator*", "It"));
     }
 
     #[test]
