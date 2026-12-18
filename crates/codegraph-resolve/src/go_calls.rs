@@ -273,7 +273,7 @@ const GO_CHAIN_LINES: usize = 30;
 
 /// One link of a Go expression's chain (upstream `GoChainLink`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum ChainLink {
+pub(crate) enum ChainLink {
     /// The operand: a name or a parenthesized expression.
     Operand(String),
     /// `.name`.
@@ -331,6 +331,11 @@ pub(crate) fn go_asserted_type(
 /// and index. A line break ends it, except right after a `.`, where Go
 /// inserts no semicolon (upstream `goChainLinks`).
 fn go_chain_links(text: &str, start: usize) -> Vec<ChainLink> {
+    go_chain_links_to(text, start).0
+}
+
+/// [`go_chain_links`], with the offset reading stopped at.
+pub(crate) fn go_chain_links_to(text: &str, start: usize) -> (Vec<ChainLink>, usize) {
     let bytes = text.as_bytes();
     let mut links = Vec::new();
     let mut i = start;
@@ -357,7 +362,7 @@ fn go_chain_links(text: &str, start: usize) -> Vec<ChainLink> {
         name(&mut i)
     };
     let Some(operand) = operand else {
-        return links;
+        return (links, i);
     };
     links.push(ChainLink::Operand(operand));
     loop {
@@ -401,7 +406,7 @@ fn go_chain_links(text: &str, start: usize) -> Vec<ChainLink> {
             _ => break,
         }
     }
-    links
+    (links, i)
 }
 
 /// The bracket closing the one at `open`, past Go strings, runes and

@@ -600,6 +600,27 @@ fn imports_its_own_built_in(reference: &RefView, context: &dyn ResolutionContext
             .any(|mapping| mapping.local_name == reference.reference_name)
 }
 
+/// Whether a dotted Go reference whose first segment is named like a
+/// standard-library package (`go_stdlib_packages`) is no reference into that
+/// package where it is written: a local bound from a type assertion of a type
+/// the project can tell, named like one (grpc-go's `parser.ParseConfig(…)`
+/// after `parser, ok := b.(balancer.ConfigParser)`; upstream #2478).
+fn go_stdlib_named_ref_reaches_the_project(
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> bool {
+    if reference.language != Language::Go {
+        return false;
+    }
+    let Some((pkg, _)) = reference.reference_name.split_once('.') else {
+        return false;
+    };
+    if pkg.is_empty() || !go_stdlib_packages().contains(pkg) {
+        return false;
+    }
+    crate::go_packages::is_go_asserted_local(pkg, reference, context)
+}
+
 /// React hooks from React itself (`REACT_HOOKS`, `index.ts:75-78`).
 fn react_hooks() -> &'static BTreeSet<&'static str> {
     static SET: OnceLock<BTreeSet<&'static str>> = OnceLock::new();
@@ -2813,7 +2834,9 @@ impl ReferenceResolver {
         if let Some(result) = crate::js_super_calls::match_js_super_call(reference, context) {
             return (result, None);
         }
-        if self.is_built_in_or_external(reference) && !imports_its_own_built_in(reference, context)
+        if self.is_built_in_or_external(reference)
+            && !imports_its_own_built_in(reference, context)
+            && !go_stdlib_named_ref_reaches_the_project(reference, context)
         {
             return (None, None);
         }

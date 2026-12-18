@@ -7500,6 +7500,27 @@ pub fn match_method_call(
     // is not an instance call. C++ uses its dedicated inferrer; every other
     // language uses the shared source-based inferrer.
     if is_inferable_receiver_call(&reference.reference_name, reference.language) {
+        // A Go local bound from a type assertion calls a method of the type
+        // Go finds for it, or nothing the project declares: `flusher.Flush()`
+        // after `flusher, ok := w.(http.Flusher)` went to a project type
+        // named after it (upstream #2478).
+        if reference.language == Language::Go
+            && let Some(asserted) =
+                crate::go_packages::go_receiver_decl(&object_or_class, reference, context).asserted
+        {
+            return asserted.and_then(|asserted| {
+                resolve_method_on_type(
+                    &asserted.name,
+                    &method_name,
+                    reference,
+                    context,
+                    0.9,
+                    ResolvedBy::InstanceMethod,
+                    Some(&asserted.dir),
+                    0,
+                )
+            });
+        }
         let mut cpp_declaration = CppReceiverDeclaration::default();
         // A CFML type as its declaration writes it: the component path tells
         // same-named components apart (W4-CF-02); a Go one, the package

@@ -82,6 +82,21 @@ pub(crate) fn match_member_function_ref(
                 ResolvedBy::FunctionRef,
             );
         }
+        // A local bound from a type assertion takes the asserted type's
+        // method, or none the project declares (upstream #2478).
+        if let Some(asserted) =
+            crate::go_packages::go_receiver_decl(receiver, reference, context).asserted
+        {
+            return asserted.and_then(|asserted| {
+                go_method_value(
+                    &asserted.name,
+                    member,
+                    Some(&asserted.dir),
+                    reference,
+                    context,
+                )
+            });
+        }
         if let Some((type_name, written)) =
             crate::name_matcher::infer_local_receiver_declaration(receiver, reference, context)
         {

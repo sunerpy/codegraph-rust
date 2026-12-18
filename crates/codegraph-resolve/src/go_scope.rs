@@ -61,6 +61,12 @@ pub(crate) struct GoScopeIndex {
     decls: HashMap<String, Vec<GoDecl>>,
     /// Where each declared name is bound, read on demand.
     scopes: Mutex<HashMap<String, Arc<Vec<Scope>>>>,
+    /// The offsets of the `case` and `default:` clauses of each block, by
+    /// the offset of its `{`, read once on demand.
+    clauses: OnceLock<HashMap<usize, Vec<usize>>>,
+    /// The type each declaration binds from a type assertion, by its
+    /// offset, read on demand.
+    asserted: Mutex<HashMap<usize, Option<String>>>,
 }
 
 /// Go's type keywords: `chan`, `func`, `interface`, `map`, `struct`.
@@ -134,10 +140,6 @@ impl GoScopeIndex {
         {
             return hit;
         }
-        static CLAUSE: OnceLock<Regex> = OnceLock::new();
-        let clause = CLAUSE.get_or_init(|| {
-            Regex::new(r"\n[ \t]*(?:case\b|default[ \t]*:)").expect("go case clause")
-        });
         let mut scopes: Vec<Scope> = Vec::new();
         for decl in self.decls.get(name).into_iter().flatten() {
             if decl.kind == DeclKind::Param {
@@ -159,17 +161,15 @@ impl GoScopeIndex {
             }
             let from = statement_end(&self.code, decl.at);
             let mut to = block.1;
-            if decl.kind == DeclKind::Case {
-                for found in clause.find_iter(&self.code[from.min(self.code.len())..]) {
-                    let at = from + found.start();
-                    if at >= to {
-                        break;
-                    }
-                    if self.block_at(at + 1).map(|(open, _)| open) == Some(block.0) {
-                        to = at;
-                        break;
-                    }
-                }
+            // A `case` header's names end at the next clause of its block.
+            if decl.kind == DeclKind::Case
+                && let Some(next) = self
+                    .clauses_of(block.0)
+                    .iter()
+                    .find(|&&at| at >= from)
+                    .filter(|&&at| at < to)
+            {
+                to = *next;
             }
             if from < to {
                 scopes.push((from, to, decl.clone()));
@@ -181,6 +181,113 @@ impl GoScopeIndex {
             .expect("go scopes lock")
             .insert(name.to_string(), Arc::clone(&scopes));
         scopes
+    }
+
+    /// The offsets of the `\n` before each `case` or `default:` clause whose
+    /// innermost block opens at `open`, sorted: one pass over the code, the
+    /// first time any block is asked for.
+    fn clauses_of(&self, open: usize) -> &[usize] {
+        let clauses = self.clauses.get_or_init(|| {
+            static CLAUSE: OnceLock<Regex> = OnceLock::new();
+            let clause = CLAUSE.get_or_init(|| {
+                Regex::new(r"\n[ \t]*(?:case\b|default[ \t]*:)").expect("go case clause")
+            });
+            let mut by_block: HashMap<usize, Vec<usize>> = HashMap::new();
+            for found in clause.find_iter(&self.code) {
+                if let Some((block, _)) = self.block_at(found.start() + 1) {
+                    by_block.entry(block).or_default().push(found.start());
+                }
+            }
+            by_block
+        });
+        clauses.get(&open).map_or(&[], Vec::as_slice)
+    }
+
+    /// The type a declaration binds from a type assertion, as written
+    /// (`http.Flusher`, `*Wrapper`, `storage.Store`; upstream
+    /// `goAssertedLocalType`, #2478): `f, ok := w.(http.Flusher)`, `wr :=
+    /// v.(*Wrapper)`, `var st, _ = v.(storage.Store)`. The asserted value goes
+    /// to the first name, and the assertion must be the whole value: not
+    /// `x.(T).field`, nor `a, b := x.(T), y`. `None` for a parameter, a type
+    /// switch's variable, or a declaration on a line that asserts nothing.
+    /// Read once per declaration, along its value's chain.
+    pub(crate) fn asserted_type(&self, decl: &GoDecl) -> Option<String> {
+        if decl.kind == DeclKind::Param {
+            return None;
+        }
+        if let Some(hit) = self
+            .asserted
+            .lock()
+            .expect("go asserted lock")
+            .get(&decl.at)
+        {
+            return hit.clone();
+        }
+        let found = self.read_asserted_type(decl.at);
+        self.asserted
+            .lock()
+            .expect("go asserted lock")
+            .insert(decl.at, found.clone());
+        found
+    }
+
+    fn read_asserted_type(&self, at: usize) -> Option<String> {
+        let code = &self.code;
+        let bytes = code.as_bytes();
+        let line_start = code[..at].rfind('\n').map_or(0, |i| i + 1);
+        let line_end = code[at..].find('\n').map_or(code.len(), |i| at + i);
+        // Most declarations assert nothing; a generated line is no
+        // declaration of a human's (upstream reads lines up to 10,000).
+        if line_end - line_start > 10_000 || !code[line_start..line_end].contains(".(") {
+            return None;
+        }
+        if code[line_start..at]
+            .trim_end_matches([' ', '\t'])
+            .ends_with(',')
+        {
+            return None;
+        }
+        // `name[ \t]*(?:,[ \t]*name[ \t]*)?:?=(?!=)[ \t]*`
+        let ident = |mut i: usize| -> Option<usize> {
+            if !bytes
+                .get(i)
+                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+            {
+                return None;
+            }
+            while i < bytes.len() && is_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            Some(i)
+        };
+        let spaces = |mut i: usize| {
+            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                i += 1;
+            }
+            i
+        };
+        let mut i = spaces(ident(at)?);
+        if bytes.get(i) == Some(&b',') {
+            i = spaces(ident(spaces(i + 1))?);
+        }
+        if bytes.get(i) == Some(&b':') {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b'=') || bytes.get(i + 1) == Some(&b'=') {
+            return None;
+        }
+        let (links, end) = crate::go_calls::go_chain_links_to(code, spaces(i + 1));
+        let ends = bytes
+            .get(end)
+            .is_none_or(|b| matches!(b, b';' | b'\r' | b'\n'));
+        match links.last() {
+            Some(crate::go_calls::ChainLink::Assert(asserted))
+                if links.len() >= 2 && asserted != "type" && ends =>
+            {
+                Some(asserted.clone())
+            }
+            _ => None,
+        }
     }
 
     /// The innermost `{…}` holding an offset, as `(open, close)` — `None`
@@ -333,6 +440,8 @@ fn read_go_scopes(code: String) -> GoScopeIndex {
         close,
         decls,
         scopes: Mutex::new(HashMap::new()),
+        clauses: OnceLock::new(),
+        asserted: Mutex::new(HashMap::new()),
     }
 }
 
@@ -869,6 +978,30 @@ mod tests {
         }
         let (line, column) = at(&index, "sel.Third()");
         assert!(index.local_decl("sel", line, column).is_some());
+    }
+
+    /// Upstream #2478: the type a local is asserted to, when the assertion is
+    /// its whole value and it is the first name.
+    #[test]
+    fn a_local_records_what_its_value_asserts() {
+        let source = "package p\n\nfunc f(v any, w W) {\n\tif f, ok := w.(http.Flusher); ok {\n\t\tf.Flush()\n\t\tok.No()\n\t}\n\twr := v.(*Wrapper)\n\twr.Flush()\n\tvar st, _ = v.(storage.Store)\n\tst.Fetch()\n\tfield := v.(T).field\n\tfield.X()\n\tpair, other := v.(T), w\n\tpair.X()\n\tswitch sw := v.(type) {\n\tcase int:\n\t\tsw.X()\n\t}\n\tq, _ := lookup(\")\").(storage.Store)\n\tq.Fetch()\n\tstore := newStore(1)\n\tstore.Put()\n\tn := len(v)\n\tn.X()\n\tlit := T{}\n\tlit.X()\n\tptr := new(pkg.T)\n\tptr.X()\n\tclock := clocktesting.New()\n\tclock.Now()\n\t_ = other\n}\n";
+        let index = GoScopeIndex::read(source);
+        let decl = |name: &str, needle: &str| {
+            let (line, column) = at(&index, needle);
+            index.local_decl(name, line, column).expect(needle)
+        };
+        let asserted = |name: &str, needle: &str| index.asserted_type(&decl(name, needle));
+        assert_eq!(asserted("f", "f.Flush()").as_deref(), Some("http.Flusher"));
+        assert_eq!(asserted("ok", "ok.No()"), None);
+        assert_eq!(asserted("wr", "wr.Flush()").as_deref(), Some("*Wrapper"));
+        assert_eq!(
+            asserted("st", "st.Fetch()").as_deref(),
+            Some("storage.Store")
+        );
+        assert_eq!(asserted("field", "field.X()"), None);
+        assert_eq!(asserted("pair", "pair.X()"), None);
+        assert_eq!(asserted("sw", "sw.X()"), None);
+        assert_eq!(asserted("q", "q.Fetch()").as_deref(), Some("storage.Store"));
     }
 
     #[test]

@@ -637,39 +637,150 @@ pub(crate) fn match_go_asserted_call(
         return None;
     }
     let asserted = crate::go_calls::go_asserted_type(reference, context)?;
-    let Some((qualifier, type_name)) = crate::go_calls::asserted_type_name(&asserted) else {
+    // Through a type [`go_written_type`] can't tell either, the call links
+    // nothing: a bare name gives name matching no receiver to go on.
+    let Some(Some(asserted)) = go_written_type(&asserted, reference, context) else {
         return Some(None);
     };
-    let declares = |dir: &str| !package_types(type_name, dir, context).is_empty();
-    let dir = match qualifier {
-        Some(qualifier) => {
-            go_qualifier_package_dir(qualifier, &reference.file_path, context).flatten()
-        }
-        None => std::iter::once(package_dir_of(&reference.file_path))
-            .chain(go_dot_import_dirs(&reference.file_path, context))
-            .find(|dir| declares(dir)),
-    };
-    let Some(dir) = dir.filter(|dir| declares(dir)) else {
-        return Some(None);
-    };
-    // An alias of a type from outside the project (`type Ctx =
-    // context.Context`) has that type's methods, none the project declares.
-    if package_types(type_name, &dir, context)
-        .iter()
-        .all(|declaration| matches!(alias_target(declaration, context), Some(None)))
-    {
-        return Some(None);
-    }
     Some(crate::name_matcher::resolve_method_on_type(
-        type_name,
+        &asserted.name,
         &reference.reference_name,
         reference,
         context,
         0.9,
         ResolvedBy::InstanceMethod,
-        Some(&dir),
+        Some(&asserted.dir),
         0,
     ))
+}
+
+/// A Go type the project declares, with the directory of its package
+/// (upstream `GoProjectType`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GoProjectType {
+    pub(crate) name: String,
+    pub(crate) dir: String,
+}
+
+/// The project type a Go type written at `reference` names — `KVServer`,
+/// `*pipe`, `storage.Store`, `*List[int]` — found where Go finds it: in the
+/// file's own package or a package it dot-imports for a bare name, in the
+/// imported project package for a qualified one (upstream `goWrittenType`,
+/// #2478). `Some(None)` for a type found in none — one from outside the
+/// project (`http.Flusher`), a predeclared one (`error`) or an alias of such
+/// a type: none has a method the project declares. `None` for one it can't
+/// tell: a type literal (`interface{ Flush() }`), a name no package of the
+/// project declares (a type declared inside a function, a type parameter),
+/// or a type the imported project package doesn't hold.
+pub(crate) fn go_written_type(
+    written: &str,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Option<Option<GoProjectType>> {
+    let (qualifier, name) = crate::go_calls::asserted_type_name(written)?;
+    let declares = |dir: &str| !package_types(name, dir, context).is_empty();
+    let dir = match qualifier {
+        Some(qualifier) => {
+            let Some(dir) =
+                go_qualifier_package_dir(qualifier, &reference.file_path, context).flatten()
+            else {
+                return Some(None);
+            };
+            if !declares(&dir) {
+                return None;
+            }
+            dir
+        }
+        None => {
+            let found = std::iter::once(package_dir_of(&reference.file_path))
+                .chain(go_dot_import_dirs(&reference.file_path, context))
+                .find(|dir| declares(dir));
+            match found {
+                Some(dir) => dir,
+                None if GO_BUILTIN_FIELD_TYPES.contains(&name) => return Some(None),
+                None => return None,
+            }
+        }
+    };
+    // An alias of a type from outside the project (`type Ctx =
+    // context.Context`) has that type's methods, none the project declares.
+    if package_types(name, &dir, context)
+        .iter()
+        .all(|declaration| matches!(alias_target(declaration, context), Some(None)))
+    {
+        return Some(None);
+    }
+    Some(Some(GoProjectType {
+        name: name.to_string(),
+        dir,
+    }))
+}
+
+/// What a Go receiver's declaration in scope says besides its type
+/// (upstream `GoReceiverDecl`): the type as the declaration spells it
+/// (`raw`), and for a local bound from a type assertion the type
+/// [`go_written_type`] finds for it (`asserted`, `Some(None)` for one with no
+/// method the project declares; `None` when the local is declared some other
+/// way, or its type can't be told).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct GoReceiverDecl {
+    pub(crate) raw: Option<String>,
+    pub(crate) asserted: Option<Option<GoProjectType>>,
+}
+
+/// The type the Go local `name` in scope at `reference` is asserted to, as
+/// written, when its declaration binds the value of a type assertion
+/// (upstream `goAssertedLocalType`): the scope reader says which declaration
+/// that is, so an `if` header's binding does not reach a later variable of
+/// the name, one in a block that has ended does not hide it, and a comment
+/// declares nothing.
+pub(crate) fn go_asserted_local_type(
+    name: &str,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Option<String> {
+    let facts = context.source_facts(&reference.file_path)?;
+    let index = facts.go_scope_index();
+    let decl = index.local_decl(name, reference.line, reference.column)?;
+    index.asserted_type(&decl)
+}
+
+/// What the declaration of the Go receiver `receiver` in scope at
+/// `reference` says of it (upstream `inferLocalReceiverType`'s Go head): a
+/// local bound from a type assertion has the asserted type. The receiver
+/// patterns read no assertion, and scan lines with no block scope: an `if`
+/// header's `f` would type a loop's `f` below it.
+pub(crate) fn go_receiver_decl(
+    receiver: &str,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> GoReceiverDecl {
+    if reference.language != Language::Go || !is_identifier(receiver) {
+        return GoReceiverDecl::default();
+    }
+    if let Some(written) = go_asserted_local_type(receiver, reference, context)
+        && let Some(asserted) = go_written_type(&written, reference, context)
+    {
+        return GoReceiverDecl {
+            raw: Some(written),
+            asserted: Some(asserted),
+        };
+    }
+    GoReceiverDecl::default()
+}
+
+/// Whether `name` at `reference` is a Go local bound from a type assertion
+/// whose type [`go_written_type`] can tell, so that the call through it is
+/// that type's to resolve (upstream `isGoAssertedLocal`): after `parser, ok
+/// := b.(balancer.ConfigParser)`, `parser` is not the standard library's
+/// package.
+pub(crate) fn is_go_asserted_local(
+    name: &str,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> bool {
+    go_asserted_local_type(name, reference, context)
+        .is_some_and(|written| go_written_type(&written, reference, context).is_some())
 }
 
 /// The project packages a Go file dot-imports (`import .
@@ -1263,8 +1374,18 @@ pub(crate) fn go_field_chain_call(
     confidence: f64,
     resolved_by: ResolvedBy,
 ) -> Option<ResolvedRef> {
-    let (base_type, written) =
-        crate::name_matcher::infer_local_receiver_declaration(base, reference, context)?;
+    // A base bound from a type assertion has the type Go finds for it, or
+    // one whose fields the project doesn't declare (upstream #2478).
+    let decl = go_receiver_decl(base, reference, context);
+    let asserted = match decl.asserted {
+        Some(None) => return None,
+        Some(Some(asserted)) => Some(asserted),
+        None => None,
+    };
+    let (base_type, written) = match &asserted {
+        Some(asserted) => (asserted.name.clone(), decl.raw.clone().unwrap_or_default()),
+        None => crate::name_matcher::infer_local_receiver_declaration(base, reference, context)?,
+    };
     let mut structs: Vec<Arc<Node>> = context
         .get_nodes_by_name_shared(&base_type)
         .into_iter()
@@ -1275,14 +1396,17 @@ pub(crate) fn go_field_chain_call(
     // The struct the declaring package has is the one the base's type means:
     // Go type names repeat across packages, and another package's
     // same-named struct with a same-named field is not this one (#2323).
-    if let Some(base_pkg) = go_declared_type_package(Some(&written), &reference.file_path, context)
-    {
+    let base_pkg = match &asserted {
+        Some(asserted) => Some(asserted.dir.clone()),
+        None => go_declared_type_package(Some(&written), &reference.file_path, context),
+    };
+    if let Some(base_pkg) = base_pkg {
         let declared: Vec<Arc<Node>> = structs
             .iter()
             .filter(|node| package_dir_of(&node.file_path) == base_pkg)
             .cloned()
             .collect();
-        if !declared.is_empty() {
+        if !declared.is_empty() || asserted.is_some() {
             structs = declared;
         }
     }
