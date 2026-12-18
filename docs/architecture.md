@@ -951,8 +951,8 @@ scan prunes by its name. A change to a directory above a link target outside
 the project sends no event: a link that stopped or started resolving that way
 makes the watcher read the links from the scan again, and when they differ it
 watches them again and runs one full reconcile, without RECOVERING; when they
-do not, a followed file link that now leads to another file syncs as an edit
-at its path. A watched directory that is removed or moved
+do not, a followed file link that now leads to another file runs one full
+reconcile too; no watch changes. A watched directory that is removed or moved
 away, or whose permissions or owner change, escalates to the full reconcile as
 well, without RECOVERING, because the tracked files under it may send no events
 of their own. On Linux, where inotify reports every attribute change alike, a

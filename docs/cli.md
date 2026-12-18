@@ -2547,8 +2547,9 @@ each as indexing does, and finds such a change within one of those rechecks. A
 link that indexing skips by its name, such as a link named `node_modules`, is
 never read. When the links the index follows, or the directories they lead to,
 then differ, the watcher watches the links again and runs one full reconcile;
-when they do not, a followed file symlink that now leads to another file is
-synced as an edit at its path would be. A link that reads as before schedules
+when they do not, a followed file symlink that now leads to another file runs
+one full reconcile too, as a link retargeted in a watched directory does, and
+the watches stay as they are. A link that reads as before schedules
 nothing and costs a dozen or so system calls per recheck, more the deeper its
 path, because resolving a link reads each directory on its path as a possible
 link. A project without a symlink is not rechecked. On Windows, which runs no
