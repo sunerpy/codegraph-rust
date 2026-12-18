@@ -701,9 +701,8 @@ fn n48_a_go_call_through_a_package_stays_on_its_function() {
 }
 
 /// The same, whole: the call through a parameter of the package's type is
-/// the method's (upstream's case also needs #2706, B-GO2's A 74).
+/// the method's (#2706 types the parameter).
 #[test]
-#[ignore = "B-GO2: A 74 (#2706) types a parameter declared through another package"]
 fn n48_a_go_call_through_a_package_stays_on_its_function_and_a_value_on_its_method() {
     let project = Project::new()
         .file("go.mod", "module example.com/app\n\ngo 1.22\n")

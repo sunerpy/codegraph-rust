@@ -6379,6 +6379,25 @@ pub(crate) fn infer_local_receiver_declaration(
     if !has_receiver_patterns(reference.language) {
         return None;
     }
+    // A Go local bound from a type assertion has the asserted type, and a
+    // parameter or local whose declaration in scope writes a type has that
+    // one, ahead of the patterns below, which read neither and scan lines
+    // with no block scope (upstream #2478, #2706). A type literal has no
+    // type to give.
+    if reference.language == Language::Go {
+        let decl = crate::go_packages::go_receiver_decl(scan_receiver, reference, context);
+        if decl.asserted.is_some()
+            && let Some(written) = decl.raw
+        {
+            let name = normalize_inferred_type_name(&written).unwrap_or_else(|| written.clone());
+            return Some((name, written));
+        }
+        if let Some(declared) = decl.declared {
+            let named = declared?;
+            let name = named.rsplit('.').next().unwrap_or(&named).to_string();
+            return Some((name, named));
+        }
+    }
     // A Python module-level comprehension's target or lambda's parameter is
     // a name of its own: the declaration above is the module's.
     if reference.language == Language::Python
@@ -7640,44 +7659,36 @@ pub fn match_method_call(
                 ResolvedBy::InstanceMethod,
             ));
         }
-        // A Go parameter named like an import is declared through a package
-        // as often as not (`logger logger.Interface`), which the patterns
-        // above don't read; the scope reader kept its type. Not a field's: in
-        // `metadata.Type.String()` that is the type of `metadata` (upstream
-        // #2448).
-        if inferred.is_none()
-            && reference.language == Language::Go
-            && is_dot_call(&reference.reference_name)
-            && !object_or_class.contains('.')
-            && let Some(declared) = crate::go_packages::go_ref_declared_type(reference, context)
-        {
-            inferred = normalize_inferred_type_name(&declared);
-            go_written = Some(declared);
-        }
-        // A Go standard method name says nothing of its receiver, so the
-        // receiver's declaration in scope, which the scope reader finds,
-        // decides: etcd's parameter `id types.ID` makes `id.String()`
-        // `ID::String`, and a value a package from outside the project hands
-        // out (`ctx, cancel := context.WithTimeout(…)`) has no project
-        // method. It overrides the patterns above, which scan back for the
-        // name without block scope and can read another declaration of it.
-        // Only a type read here rules a call out below (upstream #2664).
+        // A Go receiver's declaration in scope, as the scope reader finds it,
+        // decides over the patterns, which scan back for the name without
+        // block scope and can read another declaration of it (upstream
+        // #2706): a slice, map, channel, function or interface literal type
+        // has no project method, and only a type read there rules a call out
+        // below. A standard method name says nothing of its receiver, so a
+        // value a package from outside the project hands out (`ctx, cancel
+        // := context.WithTimeout(…)`) has no project method (#2664).
         let mut go_declared: Option<String> = None;
-        if go_std
-            && let Some(local) =
-                crate::go_packages::go_local_decl(&object_or_class, reference, context)
-        {
-            if let Some(declared_type) = &local.declared_type {
-                // A slice, map, channel, function or interface literal type
-                // has no project method.
-                let named = crate::go_packages::go_named_type(declared_type)?;
-                inferred = Some(named.rsplit('.').next().unwrap_or(&named).to_string());
-                go_written = Some(named.clone());
-                go_declared = Some(named);
-            } else if local.from.as_deref().is_some_and(|from| {
-                crate::go_packages::is_go_outside_package(from, &reference.file_path, context)
-            }) {
-                return None;
+        if reference.language == Language::Go && !object_or_class.contains('.') {
+            let decl = crate::go_packages::go_receiver_decl(&object_or_class, reference, context);
+            match decl.declared {
+                Some(None) => return None,
+                Some(Some(named)) => go_declared = Some(named),
+                None => {
+                    if go_std
+                        && decl.asserted.is_none()
+                        && crate::go_packages::go_local_decl(&object_or_class, reference, context)
+                            .and_then(|local| local.from)
+                            .is_some_and(|from| {
+                                crate::go_packages::is_go_outside_package(
+                                    &from,
+                                    &reference.file_path,
+                                    context,
+                                )
+                            })
+                    {
+                        return None;
+                    }
+                }
             }
         }
         // A field or property of the class around the call, or of one it
@@ -7772,12 +7783,12 @@ pub fn match_method_call(
             } else {
                 None
             };
-            // A standard method name on a Go receiver declared as a type
-            // from a package outside the project (`var mu sync.Mutex`, `tb
-            // testing.TB`) is that type's own method, never a same-named
-            // project type's (upstream #2664).
+            // A Go receiver declared as a type from a package outside the
+            // project (`var mu sync.Mutex`, `w http.ResponseWriter`), or as an
+            // alias of one, calls that type's own method, never a same-named
+            // project type's (upstream #2664, #2706).
             if go_declared.as_deref().is_some_and(|declared| {
-                crate::go_packages::is_go_outside_type(declared, &reference.file_path, context)
+                crate::go_packages::go_has_no_project_methods(declared, reference, context)
             }) {
                 return None;
             }
@@ -7828,8 +7839,11 @@ pub fn match_method_call(
             // A Go standard method name the declared type lacks is no other
             // type's: in kubernetes' `func …(err error)`, `err.Error()` is the
             // error interface's, not `notRegisteredErr::Error` by the shared
-            // word (upstream #2664).
-            if go_declared.is_some() {
+            // word (upstream #2664). Any other name the declared type lacks
+            // goes on to the strategies below, as one on a receiver of unread
+            // type does: a type defined over an interface has methods the
+            // index doesn't give it (#2706).
+            if go_std && go_declared.is_some() {
                 return None;
             }
             // The receiver's declared type is one the project doesn't declare

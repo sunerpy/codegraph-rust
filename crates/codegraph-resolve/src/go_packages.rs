@@ -417,12 +417,9 @@ pub(crate) struct GoQualification {
     /// The file's import that name is.
     pub(crate) imported: Option<ImportMapping>,
     /// For a call through a parameter or local that takes an import's name,
-    /// the type it is declared as, when its declaration writes one
-    /// (`*tokenJWT`, `clock.PassiveClock`)…
-    pub(crate) declared_type: Option<String>,
-    /// …and the import that type is written through — `clock` in a
-    /// parameter `clock clock.PassiveClock`, `atomic` in `cache :=
-    /// &atomic.Bool{}` — or its value comes from: `reflect` in `value :=
+    /// the import the type its declaration writes is written through —
+    /// `clock` in a parameter `clock clock.PassiveClock`, `atomic` in `cache
+    /// := &atomic.Bool{}` — or its value comes from: `reflect` in `value :=
     /// reflect.New(t)`.
     pub(crate) type_package: Option<ImportMapping>,
 }
@@ -475,14 +472,12 @@ pub(crate) fn go_ref_qualification(
         return GoQualification {
             written: None,
             imported: None,
-            declared_type: local.declared_type,
             type_package,
         };
     }
     GoQualification {
         written: Some(written),
         imported,
-        declared_type: None,
         type_package: None,
     }
 }
@@ -505,16 +500,6 @@ pub(crate) fn go_ref_qualifier(
     context: &dyn ResolutionContext,
 ) -> Option<ImportMapping> {
     go_ref_qualification(reference, context).imported
-}
-
-/// The type a Go call's receiver, a parameter or local named like an import,
-/// is declared as (`logger logger.Interface`), when its declaration writes
-/// one (upstream #2448).
-pub(crate) fn go_ref_declared_type(
-    reference: &RefView,
-    context: &dyn ResolutionContext,
-) -> Option<String> {
-    go_ref_qualification(reference, context).declared_type
 }
 
 /// Whether a Go reference is written through a package that is none of its
@@ -726,10 +711,15 @@ pub(crate) fn go_written_type(
 /// [`go_written_type`] finds for it (`asserted`, `Some(None)` for one with no
 /// method the project declares; `None` when the local is declared some other
 /// way, or its type can't be told).
+/// `declared` is the named type a Go parameter or local's declaration in
+/// scope writes, as the scope reader finds it (`clock.PassiveClock`,
+/// `Store`), or `Some(None)` for a type literal; `None` when that
+/// declaration writes no type (upstream #2706).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct GoReceiverDecl {
     pub(crate) raw: Option<String>,
     pub(crate) asserted: Option<Option<GoProjectType>>,
+    pub(crate) declared: Option<Option<String>>,
 }
 
 /// The type the Go local `name` in scope at `reference` is asserted to, as
@@ -768,9 +758,50 @@ pub(crate) fn go_receiver_decl(
         return GoReceiverDecl {
             raw: Some(written),
             asserted: Some(asserted),
+            declared: None,
+        };
+    }
+    // A parameter or local whose declaration in scope writes its type has
+    // that type: one declared through a package (`c clock.PassiveClock`,
+    // `pod *v1.Pod`), which the receiver patterns don't read, each name of
+    // `a, b rest.Interface`, a `var (…)` spec. The patterns scan back for
+    // the name with no block scope, so they can also read another
+    // declaration of it (upstream #2706).
+    if let Some(written) =
+        go_local_decl(receiver, reference, context).and_then(|local| local.declared_type)
+    {
+        let named = go_named_type(&written);
+        return GoReceiverDecl {
+            raw: named.clone(),
+            asserted: None,
+            declared: Some(named),
         };
     }
     GoReceiverDecl::default()
+}
+
+/// Whether a Go named type a declaration at `reference` writes
+/// ([`go_named_type`]) has none of the project's methods (upstream
+/// `goHasNoProjectMethods`, #2706): a type from outside the project
+/// (`http.ResponseWriter`), a predeclared one, or an alias of such a type
+/// (`type Ctx = context.Context`). Not one written through a qualifier none
+/// of the file's imports names as a project package, which can't be told.
+pub(crate) fn go_has_no_project_methods(
+    named: &str,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> bool {
+    if is_go_outside_type(named, &reference.file_path, context) {
+        return true;
+    }
+    if let Some((qualifier, _)) = named.split_once('.')
+        && go_qualifier_package_dir(qualifier, &reference.file_path, context)
+            .flatten()
+            .is_none()
+    {
+        return false;
+    }
+    matches!(go_written_type(named, reference, context), Some(None))
 }
 
 /// The named type a Go declaration writes, as `T` or `pkg.T`, its pointer
@@ -2040,6 +2071,14 @@ pub(crate) fn go_field_chain_call(
         Some(Some(asserted)) => Some(asserted),
         None => None,
     };
+    // As does one declared as a type from outside the project:
+    // `req.URL.Query()` on an `*http.Request` is no project `Request`'s
+    // (upstream #2706).
+    if let Some(Some(declared)) = &decl.declared
+        && go_has_no_project_methods(declared, reference, context)
+    {
+        return None;
+    }
     let (base_type, written) = match &asserted {
         Some(asserted) => (asserted.name.clone(), decl.raw.clone().unwrap_or_default()),
         None => crate::name_matcher::infer_local_receiver_declaration(base, reference, context)?,
@@ -2103,6 +2142,13 @@ pub(crate) fn go_field_chain_call(
             if !type_name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
                 || GO_BUILTIN_FIELD_TYPES.contains(&type_name)
             {
+                continue;
+            }
+            // Nor is an alias of an outside type (`ctx Ctx` with `type Ctx =
+            // context.Context`).
+            let mut at_struct = reference.clone();
+            at_struct.file_path = declaration.file_path.clone();
+            if go_has_no_project_methods(&raw_type, &at_struct, context) {
                 continue;
             }
             if let Some(resolved) = crate::name_matcher::resolve_method_on_type(
