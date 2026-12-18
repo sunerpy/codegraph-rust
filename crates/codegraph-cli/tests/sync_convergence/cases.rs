@@ -7226,6 +7226,34 @@ pub fn cpp_directive_commented_in_its_path_loses_a_class() -> Case {
     cpp_commented_using_loses_a_class(CPP_WALK_PAST_A_DIRECTIVE_COMMENTED_IN_ITS_PATH)
 }
 
+/// More classes than one SQLite expression may test a reference's name
+/// against (its depth limit is 1000), all in one header.
+static CPP_MANY_CLASSES: LazyLock<String> = LazyLock::new(|| {
+    let mut text = String::from("namespace ns {\n");
+    for index in 0..1100 {
+        text.push_str(&format!(
+            "class C{index} {{\n public:\n  void Run() {{}}\n}};\n"
+        ));
+    }
+    text.push_str("}  // namespace ns\n");
+    text
+});
+const CPP_OTHER_C5: &str =
+    "namespace other {\nclass C5 {\n public:\n  static void Make() {}\n};\n}  // namespace other\n";
+const CPP_WALK_THROUGH_OTHER_C5: &str = "#include \"other/cs.h\"\nnamespace zzz {\nvoid Walk() {\n  other::C5::Make();\n}\n}  // namespace zzz\n";
+
+/// A header brings 1,100 classes at once while an unchanged file names one
+/// of their names as a qualifier: the sync reads that file's references
+/// through every name and converges.
+pub fn cpp_many_classes_come_at_once_past_a_qualified_namesake() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("other/cs.h", CPP_OTHER_C5)
+        .file("walk.cc", CPP_WALK_THROUGH_OTHER_C5)
+        .write("ns/many.h", CPP_MANY_CLASSES.as_str())
+        .edge_before("function zzz::Walk", "calls", "method other::C5::Make")
+        .edge_after("function zzz::Walk", "calls", "method other::C5::Make")
+}
+
 /// Upstream #2176 (W4-CPP-07): a namespace alias another header writes
 /// moves, so the unchanged caller's `py::print("hi")` reaches the other
 /// namespace's `print`.

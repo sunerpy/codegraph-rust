@@ -2028,6 +2028,7 @@ matrix! {
     cpp_using_declaration_past_a_line_comment_loses_a_class,
     cpp_directive_commented_in_its_path_gains_a_class,
     cpp_directive_commented_in_its_path_loses_a_class,
+    cpp_many_classes_come_at_once_past_a_qualified_namesake,
     cpp_cross_file_namespace_alias_retarget,
     cpp_macro_opener_opens_another_namespace,
     cpp_macro_alias_moves_an_opener_it_feeds,
