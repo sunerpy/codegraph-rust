@@ -112,6 +112,14 @@ pub trait LanguageSpec: Sync {
         false
     }
 
+    /// Whether a docstring's text leaves out the comment directives Go tools
+    /// read, like `//go:embed static` or `//nolint:errcheck` (upstream
+    /// `docstringSkipsDirectives`). They still count as comments where the
+    /// other options decide where the docstring starts.
+    fn docstring_skips_directives(&self) -> bool {
+        false
+    }
+
     fn classify_class_node(&self, _node: Node<'_>) -> NodeKind {
         NodeKind::Class
     }

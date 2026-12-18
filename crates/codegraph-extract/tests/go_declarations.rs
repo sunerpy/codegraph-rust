@@ -562,10 +562,25 @@ fn node_of<'r>(
 /// name").
 #[track_caller]
 fn assert_on_their_names(result: &ExtractionResult, kind: NodeKind, source: &str) {
+    assert_on_their_names_from(result, kind, "", source);
+}
+
+/// [`assert_on_their_names`] for the nodes whose qualified name starts with
+/// `owner`: a method body's value reads are references too.
+#[track_caller]
+fn assert_on_their_names_from(
+    result: &ExtractionResult,
+    kind: NodeKind,
+    owner: &str,
+    source: &str,
+) {
     let lines: Vec<&str> = source.split('\n').collect();
     for r in &result.unresolved_references {
         let from = result.nodes.iter().find(|n| n.id == r.from_node_id);
-        if r.reference_kind != EdgeKind::References || from.map(|n| n.kind) != Some(kind) {
+        if r.reference_kind != EdgeKind::References
+            || from.map(|n| n.kind) != Some(kind)
+            || !from.is_some_and(|n| n.qualified_name.starts_with(owner))
+        {
             continue;
         }
         let line = lines[usize::try_from(r.line - 1).unwrap()];
@@ -1065,7 +1080,7 @@ fn torture_go_declaration_shapes() {
             "{label}"
         );
         assert_on_their_names(&result, NodeKind::Struct, &source);
-        assert_on_their_names(&result, NodeKind::Method, &source);
+        assert_on_their_names_from(&result, NodeKind::Method, "Repo::", &source);
         assert_eq!(doc(&result, NodeKind::Struct, "Stack"), None, "{label}");
         assert_eq!(
             doc(&result, NodeKind::Function, "TargetCb").as_deref(),

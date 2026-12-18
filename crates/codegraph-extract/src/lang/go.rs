@@ -146,6 +146,13 @@ impl LanguageSpec for GoSpec {
         true
     }
 
+    /// A directive Go tools read, like `//go:embed static` or
+    /// `//nolint:errcheck`, is no part of the doc comment go doc shows
+    /// (upstream #2679).
+    fn docstring_skips_directives(&self) -> bool {
+        true
+    }
+
     fn resolve_type_alias_kind(&self, node: Node<'_>, _source: &str) -> Option<NodeKind> {
         let type_child = child_by_field(node, "type")?;
         match type_child.kind() {

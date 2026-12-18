@@ -9903,13 +9903,20 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             }
             first = start;
         }
-        if first == comments.len() {
+        let skip_directives = self.spec.docstring_skips_directives();
+        let doc_comments: Vec<_> = comments[first..]
+            .iter()
+            .filter(|comment| {
+                !skip_directives || !is_go_comment_directive(&node_text(**comment, self.source))
+            })
+            .collect();
+        if doc_comments.is_empty() {
             return None;
         }
         Some(
-            comments[first..]
+            doc_comments
                 .iter()
-                .map(|comment| clean_comment(&node_text(*comment, self.source)))
+                .map(|comment| clean_comment(&node_text(**comment, self.source)))
                 .collect::<Vec<_>>()
                 .join("\n")
                 .trim()
@@ -10976,6 +10983,34 @@ fn go_embedded_type_name<'tree>(
     }
     let name = node_text(ty, source);
     (name == "error" || !is_go_predeclared_type(&name)).then_some(ty)
+}
+
+/// Whether a comment is a directive Go tools read, which go doc leaves out
+/// of a doc comment's text (go/ast's `isDirective`, upstream #2679): a `//`
+/// comment with no space after the slashes that is `//line `, `//extern ` or
+/// `//export ` followed by text, or that opens with a lowercase word, a colon
+/// and a lowercase letter or digit, like `//go:embed static` or
+/// `//nolint:errcheck`. Reads ASCII bytes only, at most the comment's length.
+fn is_go_comment_directive(comment: &str) -> bool {
+    let Some(text) = comment.strip_prefix("//") else {
+        return false;
+    };
+    if ["line ", "extern ", "export "]
+        .iter()
+        .any(|keyword| text.starts_with(keyword))
+    {
+        return true;
+    }
+    let bytes = text.as_bytes();
+    let word = bytes
+        .iter()
+        .take_while(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        .count();
+    word > 0
+        && bytes.get(word) == Some(&b':')
+        && bytes
+            .get(word + 1)
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
 }
 
 /// Whether code comes before `node` on the line it starts on.
