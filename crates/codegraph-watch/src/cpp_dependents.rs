@@ -1982,15 +1982,17 @@ fn name_may_change_file<'u>(
     }
     // Through a namespace a text writes: a path through it, or a using whose
     // path the resolver reads ends in it. Only a text writing the
-    // namespace's name may hold such a using; a text's code may blank one
-    // the resolver reads (a literal's `;`, the rest of a line past `'"'`),
-    // so its usings are read whenever the code is.
+    // namespace's name with a `;` after it may hold such a using; a text's
+    // code may blank one the resolver reads (a literal's `;`, the rest of a
+    // line past `'"'`), so that is told from the text.
     let through = |text: usize, last: &str| {
         let written = writes_namespace_path(texts[text], last, name);
-        let raw = std::ptr::eq(texts[text], raws[text]);
-        written == Some(true)
-            || ((written.is_some() || (!raw && writes_name(raws[text], last)))
-                && usings(text).path_ends(last))
+        let may_end = if std::ptr::eq(texts[text], raws[text]) {
+            written.may_end
+        } else {
+            writes_namespace_path(raws[text], last, name).may_end
+        };
+        written.path || (may_end && usings(text).path_ends(last))
     };
     // A few namespaces are searched for one by one, more in one pass over
     // each text's names.
@@ -2108,10 +2110,14 @@ fn writes_name(text: &str, name: &str) -> bool {
     !name.is_empty() && text.contains(name) && writes_path(text, name)
 }
 
-/// [`name_offsets`] of each of `names` in `text`: a few searched for one by
-/// one, more found in one pass over the text's names.
+/// The most names [`offsets_of_names`] searches a text for one by one.
+const NAMES_SEARCHED: usize = 2;
+
+/// [`name_offsets`] of each of `names` in `text`: one or two searched for
+/// one by one, more found in one pass over the text's name runs (up to
+/// [`SCOPES_COMPARED`] compared with each run, more looked up).
 fn offsets_of_names(text: &str, names: &[&str]) -> Vec<Vec<usize>> {
-    if names.len() <= SCOPES_COMPARED {
+    if names.len() <= NAMES_SEARCHED {
         return names
             .iter()
             .map(|name| {
@@ -2120,6 +2126,36 @@ fn offsets_of_names(text: &str, names: &[&str]) -> Vec<Vec<usize>> {
                 offsets
             })
             .collect();
+    }
+    if names.len() <= SCOPES_COMPARED {
+        // Each name run of the text against the names of its length.
+        let bytes = text.as_bytes();
+        let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
+        let lengths = names.iter().map(|name| name.len());
+        let (shortest, longest) = (
+            lengths.clone().min().unwrap_or(0),
+            lengths.max().unwrap_or(0),
+        );
+        let mut out = vec![Vec::new(); names.len()];
+        let mut at = 0usize;
+        while at < bytes.len() {
+            if !is_name(bytes[at]) {
+                at += 1;
+                continue;
+            }
+            let start = at;
+            while at < bytes.len() && is_name(bytes[at]) {
+                at += 1;
+            }
+            let word = &bytes[start..at];
+            if (shortest..=longest).contains(&word.len())
+                && let Some(index) = names.iter().position(|name| name.as_bytes() == word)
+            {
+                step!(1);
+                out[index].push(start);
+            }
+        }
+        return out;
     }
     let mut out = vec![Vec::new(); names.len()];
     let by_name: HashMap<&str, usize> = names
@@ -2168,31 +2204,54 @@ fn name_lines(text: &str, offsets: &[usize]) -> Vec<i64> {
     lines
 }
 
+/// What a text writes of a namespace's last segment ([`writes_namespace_path`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct NamespaceWriting {
+    /// A path through it to the class.
+    path: bool,
+    /// A `;` after it, where a using's path may end in it.
+    may_end: bool,
+}
+
 /// Whether `text` writes a path through the namespace whose last segment is
 /// `last` to the class `name` (`blob_db::Slice`, the segment after a
 /// namespace's last being the class's own name in any path to it), past
 /// white space and comments ([`skip_code_space`]), which the resolver
-/// blanks: `Some(true)`; `Some(false)` when it writes `last` otherwise
-/// (where a using's path may end in it, [`UsingReading::ends`]), `None`
-/// when it writes no `last`.
-fn writes_namespace_path(text: &str, last: &str, name: &str) -> Option<bool> {
+/// blanks; and whether a `;` follows `last` past white space (as `\s`
+/// reads it) and comments, where a using's path may end in it
+/// ([`UsingReading::ends`] tells).
+fn writes_namespace_path(text: &str, last: &str, name: &str) -> NamespaceWriting {
     let bytes = text.as_bytes();
     let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
-    let mut written = None;
+    let mut out = NamespaceWriting::default();
     for at in name_offsets(text, last) {
-        written = Some(false);
         let after = skip_code_space(bytes, at + last.len());
         if !bytes[after..].starts_with(b"::") {
+            out.may_end |= bytes[skip_using_space(text, after)..].starts_with(b";");
             continue;
         }
         let rest = &bytes[skip_code_space(bytes, after + 2)..];
-        if rest.starts_with(name.as_bytes())
-            && rest.get(name.len()).is_none_or(|&byte| !is_name(byte))
-        {
-            return Some(true);
+        out.path |= rest.starts_with(name.as_bytes())
+            && rest.get(name.len()).is_none_or(|&byte| !is_name(byte));
+    }
+    out
+}
+
+/// [`skip_code_space`] past white space as the resolver's `\s` reads it
+/// besides: a vertical tab, and a character outside ASCII that is.
+fn skip_using_space(text: &str, mut at: usize) -> usize {
+    let bytes = text.as_bytes();
+    loop {
+        at = skip_code_space(bytes, at);
+        match bytes.get(at) {
+            Some(0x0b) => at += 1,
+            Some(byte) if !byte.is_ascii() => match text[at..].chars().next() {
+                Some(c) if c.is_whitespace() => at += c.len_utf8(),
+                _ => return at,
+            },
+            _ => return at,
         }
     }
-    written
 }
 
 /// Past white space and comments from `at` on: a line comment to its
@@ -4838,6 +4897,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn names_found_in_one_pass_are_those_found_one_by_one() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut texts = vec![
+            "Slice s; DB* db; 1Status x; Status_ y; a::Env e; Options\nIterator\u{e9}Env Env\u{e9} DB".to_string(),
+            String::new(),
+        ];
+        texts.push(std::fs::read_to_string(root.join("src/cpp_dependents.rs")).unwrap());
+        let names = [
+            "Slice", "Status", "Options", "Iterator", "Env", "DB", "s", "x",
+        ];
+        for text in &texts {
+            for count in 1..=names.len() {
+                let names = &names[..count];
+                let one_by_one: Vec<Vec<usize>> = names
+                    .iter()
+                    .map(|name| name_offsets(text, name).collect())
+                    .collect();
+                assert_eq!(offsets_of_names(text, names), one_by_one, "{count} names");
+            }
+        }
+    }
+
+    #[test]
     fn a_using_a_literal_holds_is_one_the_file_test_reads() {
         let mut seeds = Seeds::default();
         seeds
@@ -5360,20 +5442,33 @@ pub(crate) mod tests {
     fn a_text_writes_a_seed_through_its_namespace_or_another_name() {
         // Through the namespace's last segment to the class, past comments,
         // which a qualified name holds none of.
-        let path = |text: &str| writes_namespace_path(text, "blob_db", "Slice");
-        assert_eq!(path("x = blob_db :: Slice();"), Some(true));
-        assert_eq!(path("blob_db /* c */ ::Slice"), Some(true));
-        assert_eq!(path("blob_db:: // c\n /* d */ Slice"), Some(true));
-        // Written otherwise, or not at all.
-        assert_eq!(path("using namespace ns::blob_db\n;"), Some(false));
-        assert_eq!(path("blob_db /* c */ x"), Some(false));
-        assert_eq!(path("blob_db::BlobDBOptions()"), Some(false));
+        let path = |text: &str| {
+            let written = writes_namespace_path(text, "blob_db", "Slice");
+            (written.path, written.may_end)
+        };
+        assert_eq!(path("x = blob_db :: Slice();"), (true, false));
+        assert_eq!(path("blob_db /* c */ ::Slice"), (true, false));
+        assert_eq!(path("blob_db:: // c\n /* d */ Slice"), (true, false));
+        // Written otherwise: a `;` after it, past white space and comments,
+        // where a using's path may end.
+        assert_eq!(path("using namespace ns::blob_db\n;"), (false, true));
+        assert_eq!(path("using namespace ns::blob_db /* c */ ;"), (false, true));
+        assert_eq!(
+            path("using namespace ns::blob_db\u{a0}\u{b};"),
+            (false, true)
+        );
+        assert_eq!(
+            path("x = blob_db::Slice(); using namespace blob_db;"),
+            (true, true)
+        );
+        assert_eq!(path("blob_db /* c */ x"), (false, false));
+        assert_eq!(path("blob_db::BlobDBOptions()"), (false, false));
         assert_eq!(
             path("#include \"blob_db/x.h\"\nnamespace blob_db {"),
-            Some(false)
+            (false, false)
         );
-        assert_eq!(path("blob_db::SliceX"), Some(false));
-        assert_eq!(path("blob_dbx::Slice"), None);
+        assert_eq!(path("blob_db::SliceX"), (false, false));
+        assert_eq!(path("blob_dbx::Slice;"), (false, false));
         // The names a using's path ends in, past comments, which the
         // resolver reads as white space.
         let ends = |text: &str| using_reading(text).path_ends("blob_db");
