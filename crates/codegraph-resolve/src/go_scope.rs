@@ -213,13 +213,13 @@ impl GoScopeIndex {
             }
             let from = statement_end(&self.code, decl.at);
             let mut to = block.1;
-            // A `case` header's names end at the next clause of its block.
-            if decl.kind == DeclKind::Case
-                && let Some(next) = self
-                    .clauses_of(block.0)
-                    .iter()
-                    .find(|&&at| at >= from)
-                    .filter(|&&at| at < to)
+            // A `case` clause's names, header or body, end at the next clause
+            // of its block (upstream #2597).
+            if let Some(next) = self
+                .clauses_of(block.0)
+                .iter()
+                .find(|&&at| at >= from)
+                .filter(|&&at| at < to)
             {
                 to = *next;
             }
@@ -711,13 +711,16 @@ fn add_spec(code: &str, at: usize, add: &mut impl FnMut(&str, GoDecl)) {
 }
 
 /// Each `func`'s receiver, parameters and results, bound in its body. A
-/// `[]func(…)` or `chan func(…)` is a type, whatever brace follows it.
+/// `[]func(…)` or `chan func(…)` is a type, whatever brace follows it, and
+/// so is a `func(…)` result type after a signature's `)`, a `*` or a
+/// `chan<-` (upstream #2597).
 fn function_parameters(code: &str, add: &mut impl FnMut(&str, GoDecl)) {
     static FUNC: OnceLock<Regex> = OnceLock::new();
     static FUNC_TYPE: OnceLock<Regex> = OnceLock::new();
     let func = FUNC.get_or_init(|| Regex::new(r"\bfunc\b").expect("go func"));
-    let func_type =
-        FUNC_TYPE.get_or_init(|| Regex::new(r"(?:\]|\bchan)[ \t]*$").expect("go func type"));
+    let func_type = FUNC_TYPE.get_or_init(|| {
+        Regex::new(r"(?:[\]*)]|\bchan(?:[ \t]*<-)?)[ \t]*$").expect("go func type")
+    });
     let bytes = code.as_bytes();
     for found in func.find_iter(code) {
         let at = found.start();
