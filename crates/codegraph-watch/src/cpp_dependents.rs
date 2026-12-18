@@ -4767,6 +4767,290 @@ pub(crate) mod tests {
         }
     }
 
+    /// Random texts for the differential tests: each a run of `atoms` drawn
+    /// from a fixed seed (xorshift), so a run is the same everywhere.
+    struct RandomTexts(u64);
+
+    impl RandomTexts {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        /// One to `most` atoms of `atoms`, each `code` atom drawn three
+        /// times as often as a `noise` one.
+        fn text(&mut self, code: &[&str], noise: &[&str], most: usize) -> String {
+            let len = 1 + usize::try_from(self.next()).unwrap_or(0) % most;
+            let weights = code.len() * 3 + noise.len();
+            let mut out = String::new();
+            for _ in 0..len {
+                let at = usize::try_from(self.next()).unwrap_or(0) % weights;
+                out.push_str(if at < code.len() * 3 {
+                    code[at / 3]
+                } else {
+                    noise[at - code.len() * 3]
+                });
+            }
+            out
+        }
+    }
+
+    /// What every differential test's texts are made of besides their code:
+    /// ASCII white space, a vertical tab, a form feed, a no-break, an
+    /// ideographic and a line separator space, LF, CRLF and CR line ends,
+    /// line comments ending in white space or outside ASCII, block comments
+    /// back to back, string, raw string and character literals, an escape,
+    /// and text outside ASCII (after a space, so it starts no name).
+    const NOISE: [&str; 33] = [
+        " ",
+        "\t",
+        "\u{b}",
+        "\u{c}",
+        "\u{a0}",
+        "\u{3000}",
+        "\u{2028}",
+        "\n",
+        "\r\n",
+        "\r",
+        "//",
+        "// c ",
+        "// c\t",
+        " // é",
+        " // 内部",
+        " // 👍",
+        "/*",
+        "*/",
+        "/* c */",
+        "/**//**/",
+        "\"",
+        "'",
+        "`",
+        "\\",
+        "R\"(",
+        ")\"",
+        "R\"d(",
+        ")d\"",
+        "'\"'",
+        "u8'",
+        " é",
+        " 内",
+        "\\\n",
+    ];
+
+    /// Cases per differential test: at least 100,000 each.
+    const DIFFERENTIAL_CASES: usize = 100_000;
+
+    #[test]
+    fn the_file_test_s_using_gates_pass_every_using_the_resolver_reads() {
+        let code = [
+            "using",
+            "namespace",
+            "using namespace ",
+            "ns",
+            "inner",
+            "a",
+            "::",
+            ":",
+            ";",
+            "=",
+            " ",
+            "x",
+            "\"using namespace inner;",
+        ];
+        let mut texts = RandomTexts(0x2545_f491_4f6c_dd1d);
+        let mut read = 0usize;
+        for _ in 0..DIFFERENTIAL_CASES * 2 {
+            let text = texts.text(&code, &NOISE, 16);
+            let usings = cpp_usings_of_source(&text);
+            if usings.is_empty() {
+                continue;
+            }
+            read += usings.len();
+            let reading = using_reading(&text);
+            for using in &usings {
+                let end = using.path.rsplit("::").next().unwrap_or(&using.path);
+                // `name_may_change_file` reads a using's path only past these.
+                assert!(
+                    writes_namespace_path(&text, end, "Q").may_end,
+                    "{text:?} {using:?}"
+                );
+                assert!(identifiers(&text).any(|word| word == end), "{text:?}");
+                assert!(reading.path_ends(end), "{text:?}");
+                if matches!(using.kind, UsingKind::Declaration | UsingKind::Alias) {
+                    assert!(reading.brought.contains(&using.name), "{text:?}");
+                }
+            }
+        }
+        assert!(read > 10_000, "{read} usings read");
+    }
+
+    #[test]
+    fn scopes_around_a_scope_are_those_the_resolver_reads() {
+        let code = [
+            "a",
+            "b",
+            "ns",
+            "::",
+            ":",
+            "",
+            "_",
+            "(anonymous namespace)",
+            "<T>",
+        ];
+        let mut texts = RandomTexts(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..DIFFERENTIAL_CASES {
+            let scope = texts.text(&code, &[" "], 8);
+            let around: Vec<&str> = scopes_around(&scope).collect();
+            assert_eq!(
+                around,
+                codegraph_resolve::cpp_type_aliases::scopes_within(&scope),
+                "{scope:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_is_written_wherever_the_resolver_reads_it_as_a_word() {
+        let code = [
+            "Slice", "Slice", "a::Slice", "x", "_", "1", "::", ".", "(", "é", "Sliceé", "内Slice",
+        ];
+        let mut texts = RandomTexts(0x6a09_e667_f3bc_c908);
+        let mut written = 0usize;
+        for _ in 0..DIFFERENTIAL_CASES {
+            let text = texts.text(&code, &NOISE, 10);
+            for name in ["Slice", "a::Slice"] {
+                if !codegraph_resolve::name_matcher::writes_word(&text, name) {
+                    continue;
+                }
+                written += 1;
+                assert!(writes_name(&text, name), "{text:?} {name}");
+                assert!(writes_path(&text, name), "{text:?} {name}");
+                assert!(
+                    name_offsets(&text, name).next().is_some(),
+                    "{text:?} {name}"
+                );
+                if name == "Slice" {
+                    assert!(identifiers(&text).any(|word| word == name), "{text:?}");
+                    assert!(mentions(&text, &[name.to_string()].into()), "{text:?}");
+                }
+            }
+        }
+        assert!(written > 10_000, "{written} written");
+    }
+
+    #[test]
+    fn a_receiver_is_given_every_declared_type_receiver_inference_reads() {
+        // A declaration's parts, each with noise around it; any part may be
+        // left out, and other code may come before or after.
+        let parts: [&[&str]; 8] = [
+            &[
+                "", "x; ", "for (", "void f(", "return ", "Box<", "a, ", "}", "{ ", "static ",
+                "auto ",
+            ],
+            &[
+                "",
+                "const ",
+                "struct ",
+                "typename ",
+                "unsigned ",
+                "volatile ",
+            ],
+            &[
+                "",
+                "ns::",
+                "inner::",
+                "ns::inner::",
+                "::",
+                "::ns::inner::",
+                "ns :: inner :: ",
+                "Box<int>::",
+                "std::vector<",
+            ],
+            &["Iterator", "Iterator", "Iterator", "Iterato", "Iteratorx"],
+            &[
+                "", "*", "&", " *", "* const ", "&&", ">", "> *", "<int>", "<int> ",
+            ],
+            &[" ", "", "\t", "\u{a0}"],
+            &["it", "it", "it", "x, it", "it2"],
+            &[
+                ";",
+                " = x;",
+                ",",
+                ")",
+                "{",
+                "(",
+                "[",
+                "",
+                " :",
+                " : xs)",
+                "= Make();",
+            ],
+        ];
+        let noise: Vec<&str> = NOISE
+            .iter()
+            .copied()
+            .filter(|atom| !atom.contains('\n'))
+            .collect();
+        let mut seeds = Seeds::default();
+        seeds
+            .targets
+            .entry("Iterator".to_string())
+            .or_default()
+            .push(target("ns::inner::Iterator", "ns/inner/iter2.h"));
+        let mut texts = RandomTexts(0x3c6e_f372_fe94_f82b);
+        let pick = |texts: &mut RandomTexts, atoms: &[&str]| {
+            atoms[usize::try_from(texts.next()).unwrap_or(0) % atoms.len()].to_string()
+        };
+        let mut declared = 0usize;
+        for _ in 0..DIFFERENTIAL_CASES {
+            let mut line = String::new();
+            for part in parts {
+                line.push_str(&pick(&mut texts, part));
+                if texts.next() % 4 == 0 {
+                    line.push_str(&pick(&mut texts, &noise));
+                }
+            }
+            let Some(Some(code_line)) = codegraph_resolve::name_matcher::cpp_code_lines(&line)
+                .into_iter()
+                .next()
+            else {
+                continue;
+            };
+            let Some(normalized) =
+                codegraph_resolve::name_matcher::cpp_declared_type_on_line(&code_line, "it")
+            else {
+                continue;
+            };
+            let Some(segments) =
+                codegraph_resolve::cpp_type_aliases::cpp_type_segments(&normalized)
+            else {
+                continue;
+            };
+            if segments.last().map(String::as_str) != Some("Iterator") {
+                continue;
+            }
+            declared += 1;
+            // The lane gives the receiver a reading of the type on its line.
+            let receivers = receivers_reading(&[line.as_str()], &seeds);
+            let given = receivers.get("it").is_some_and(|given| {
+                given.iter().any(|given| {
+                    given.text == 0
+                        && given.line == 1
+                        && (given.readings.any
+                            || given.readings.written.iter().any(|written| {
+                                codegraph_resolve::cpp_type_aliases::cpp_type_segments(written)
+                                    .as_ref()
+                                    == Some(&segments)
+                            }))
+                })
+            });
+            assert!(given, "{line:?}: {normalized:?} {receivers:?}");
+        }
+        assert!(declared > 5_000, "{declared} declared");
+    }
+
     /// Steps of the file-level test over one walker in `zzz` that writes `n`
     /// names qualified through `n` namespaces `a{i}`, each holding an
     /// unchanged `Iterator` a header declares, when `ns::inner::Iterator`

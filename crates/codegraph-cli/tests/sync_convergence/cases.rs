@@ -7701,6 +7701,40 @@ pub fn cpp_directive_spaced_by_a_vertical_tab_before_its_end_loses_a_class() -> 
     cpp_commented_using_loses_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_A_VERTICAL_TAB[3])
 }
 
+// Receiver inference reads a line's block comments before its line
+// comment (`cpp_code_of`): past a `//* … */` the rest of the line is code to
+// it, a declaration included.
+const CPP_WALK_PAST_A_LINE_COMMENT_OPENING_A_BLOCK_ONE: &str = "#include \"glob.h\"\n#include \"ns/holder.h\"\nusing namespace ns::inner;\nvoid Walk() {\n  int n = 0; //* old */ Iterator* it = nullptr;\n  it->Next();\n  (void)n;\n}\n";
+// Its declarator pattern reads a type's qualifiers only written with no
+// white space around their `::`s: `other:: Iterator` is `Iterator` to it.
+const CPP_WALK_THROUGH_A_SPACED_QUALIFIER: &str = "#include \"glob.h\"\n#include \"ns/holder.h\"\nusing namespace ns::inner;\nvoid Walk() {\n  other:: Iterator* it = nullptr;\n  it->Next();\n}\n";
+
+/// A declaration past a `//* … */` on its line, which receiver inference
+/// reads as code, of a receiver whose type's lookup finds the class that
+/// comes.
+pub fn cpp_declaration_past_a_line_comment_opening_a_block_one_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALK_PAST_A_LINE_COMMENT_OPENING_A_BLOCK_ONE)
+}
+
+/// [`cpp_declaration_past_a_line_comment_opening_a_block_one_gains_a_class`]
+/// the other way.
+pub fn cpp_declaration_past_a_line_comment_opening_a_block_one_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALK_PAST_A_LINE_COMMENT_OPENING_A_BLOCK_ONE)
+}
+
+/// A declaration whose type's qualifier white space parts from its `::`,
+/// which receiver inference reads as the type's name alone, looked up
+/// through a using-directive to the class that comes.
+pub fn cpp_declaration_through_a_spaced_qualifier_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALK_THROUGH_A_SPACED_QUALIFIER)
+}
+
+/// [`cpp_declaration_through_a_spaced_qualifier_gains_a_class`] the other
+/// way.
+pub fn cpp_declaration_through_a_spaced_qualifier_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALK_THROUGH_A_SPACED_QUALIFIER)
+}
+
 const CPP_ITERATOR_WITH_CONSTRUCTORS: &str = "namespace ns {\nclass Iterator {\n public:\n  Iterator() {}\n  explicit Iterator(int n) {}\n  void Next() {}\n};\n}  // namespace ns\n";
 const CPP_INNER_ITERATOR_WITH_CONSTRUCTORS: &str = "namespace ns {\nnamespace inner {\nclass Iterator {\n public:\n  Iterator() {}\n  explicit Iterator(int n) {}\n  void Prev() {}\n};\n}  // namespace inner\n}  // namespace ns\n";
 const CPP_ALIAS_IN_ANOTHER_NAMESPACE: &str = "#include \"ns/iter.h\"\nusing namespace ns;\nnamespace other {\nusing It = Iterator;\n}  // namespace other\n";
