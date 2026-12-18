@@ -1494,11 +1494,14 @@ fn writes_seed_through(text: &str, name: &str, offsets: &[usize]) -> bool {
 fn may_bring_in(text: &str, name: &str) -> bool {
     let bytes = text.as_bytes();
     name_offsets(text, name).any(|at| {
+        let after = skip_code_space(bytes, at + name.len());
+        let next = bytes.get(after).copied();
+        if !matches!(next, Some(b';' | b'=')) {
+            return false;
+        }
         let Some(before) = back_code_space(bytes, at) else {
             return true;
         };
-        let after = skip_code_space(bytes, at + name.len());
-        let next = bytes.get(after).copied();
         (next == Some(b';') && before >= 2 && &bytes[before - 2..before] == b"::")
             || (next == Some(b'=')
                 && bytes[..before].ends_with(b"namespace")
@@ -1961,8 +1964,30 @@ fn alias_may_own(
     let Some(written) = written else {
         return true;
     };
-    let bare = without_template_arguments(written);
-    let segments: Vec<&str> = bare.trim().split("::").map(str::trim).collect();
+    // The class the type names, as `cpp_type_name` reads it: past its
+    // template arguments, cv-qualifiers, `typename`, an elaborated keyword,
+    // pointers, references and array bounds.
+    let mut bare = String::new();
+    let mut bounds = 0usize;
+    for c in without_template_arguments(written).chars() {
+        match c {
+            '[' => bounds += 1,
+            ']' => bounds = bounds.saturating_sub(1),
+            '*' | '&' if bounds == 0 => bare.push(' '),
+            _ if bounds == 0 => bare.push(c),
+            _ => {}
+        }
+    }
+    let bare: String = bare
+        .split_whitespace()
+        .filter(|word| {
+            !matches!(
+                *word,
+                "const" | "volatile" | "typename" | "struct" | "class" | "union" | "enum"
+            )
+        })
+        .collect();
+    let segments: Vec<&str> = bare.split("::").collect();
     let plain = segments.iter().enumerate().all(|(at, segment)| {
         (at == 0 && segment.is_empty() && segments.len() > 1) || {
             let mut words = identifiers(segment);
@@ -4498,8 +4523,12 @@ pub(crate) mod tests {
         assert!(owns(&none, "using It = inner::Iterator", "It"));
         assert!(!owns(&none, "using It = ns::Iterator", "It"));
         assert!(!owns(&none, "using It = std::vector<Iterator>", "It"));
-        // A type that is no plain path may.
+        // Past cv-qualifiers, pointers and references, the class it names.
         assert!(owns(&none, "using It = const Iterator*", "It"));
+        assert!(!owns(&around, "using It = const Iterator&", "It"));
+        assert!(!owns(&none, "using It = const ns::Iterator*", "It"));
+        // A type that is no plain path may.
+        assert!(owns(&none, "typedef void (*It)(Iterator*)", "It"));
     }
 
     #[test]
