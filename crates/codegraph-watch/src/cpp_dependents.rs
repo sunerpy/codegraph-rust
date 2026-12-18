@@ -480,6 +480,10 @@ pub(crate) struct CppChanges {
     /// its last, as `(owner's qualified name, method name)`.
     methods_before: BTreeMap<String, BTreeSet<(String, String)>>,
     methods_after: BTreeMap<String, BTreeSet<(String, String)>>,
+    /// Each changed C/C++ file's `(owner's qualified name, name)` of every
+    /// node inside another, before its first change and after its last.
+    members_before: BTreeMap<String, Vec<(String, String)>>,
+    members_after: BTreeMap<String, Vec<(String, String)>>,
     /// The bases each changed C/C++ file's classes write after its change.
     derivations_after: BTreeMap<String, Vec<Derivation>>,
     /// What the changed files held for their namespace rows (W4-CPP-07).
@@ -502,8 +506,9 @@ impl CppChanges {
             self.snapshot = Some(Snapshot::read(store)?);
         }
         if c_family && !self.methods_before.contains_key(path) {
-            self.methods_before
-                .insert(path.to_string(), methods_of_file(store, path)?);
+            let (methods, members) = members_of_file(store, path)?;
+            self.methods_before.insert(path.to_string(), methods);
+            self.members_before.insert(path.to_string(), members);
         }
         Ok(())
     }
@@ -525,12 +530,13 @@ impl CppChanges {
                 TypeSurface::default()
             };
             self.after.insert(path.to_string(), surface);
-            let methods = if present {
-                methods_of_file(store, path)?
+            let (methods, members) = if present {
+                members_of_file(store, path)?
             } else {
-                BTreeSet::new()
+                (BTreeSet::new(), Vec::new())
             };
             self.methods_after.insert(path.to_string(), methods);
+            self.members_after.insert(path.to_string(), members);
             let derivations = if present {
                 derivations_of_file(store, path)?
             } else {
@@ -738,6 +744,19 @@ impl CppChanges {
         let mut declared = Seeds::default();
         for (qualified, name, file, came) in &changed_types {
             let (narrowable, macro_prefixed) = is_narrowable(qualified, &[file.as_str()], true)?;
+            let held = if *came {
+                &self.members_after
+            } else {
+                &self.members_before
+            };
+            let inside = format!("{qualified}::");
+            let members = held
+                .get(file)
+                .into_iter()
+                .flatten()
+                .filter(|(owner, _)| owner == qualified || owner.starts_with(&inside))
+                .map(|(_, member)| member.clone())
+                .collect();
             declared
                 .targets
                 .entry(name.clone())
@@ -748,6 +767,7 @@ impl CppChanges {
                     narrowable,
                     macro_prefixed,
                     came: *came,
+                    members,
                 });
         }
         declared.close(&bases, &aliases, Some(&lookups), &mut |target, base| {
@@ -814,6 +834,7 @@ impl CppChanges {
                     narrowable,
                     macro_prefixed,
                     came: true,
+                    members: BTreeSet::new(),
                 });
             }
             seeds.close(&bases, &aliases, None, &mut |target, base| {
@@ -1099,6 +1120,9 @@ struct Target {
     macro_prefixed: bool,
     /// It came, rather than went.
     came: bool,
+    /// The names of the nodes inside it (at any depth) in the file it came
+    /// to or went from: a qualified name past it reaches one of them only.
+    members: BTreeSet<String>,
 }
 
 /// The names a site lane follows.
@@ -2065,18 +2089,29 @@ fn parent_scope(qualified: &str) -> &str {
     qualified.rsplit_once("::").map_or("", |(scope, _)| scope)
 }
 
-/// `(owner's qualified name, method name)` of each C/C++ method `path`
-/// declares or defines, as the store holds it.
-fn methods_of_file(store: &Store, path: &str) -> Result<BTreeSet<(String, String)>> {
-    Ok(store
-        .nodes_by_file_path(path)?
-        .into_iter()
-        .filter(|node| is_c_family(node.language) && node.kind == NodeKind::Method)
-        .filter_map(|node| {
-            let (owner, _) = node.qualified_name.rsplit_once("::")?;
-            Some((owner.to_string(), node.name))
-        })
-        .collect())
+/// What a changed C/C++ file holds for the site lanes, as the store holds
+/// it: `(owner's qualified name, method name)` of each method it declares
+/// or defines, and `(owner's qualified name, name)` of each node inside
+/// another, the members a qualified name past a class may reach.
+fn members_of_file(
+    store: &Store,
+    path: &str,
+) -> Result<(BTreeSet<(String, String)>, Vec<(String, String)>)> {
+    let mut methods = BTreeSet::new();
+    let mut members = Vec::new();
+    for node in store.nodes_by_file_path(path)? {
+        if !is_c_family(node.language) || node.kind == NodeKind::File {
+            continue;
+        }
+        let Some((owner, _)) = node.qualified_name.rsplit_once("::") else {
+            continue;
+        };
+        if node.kind == NodeKind::Method {
+            methods.insert((owner.to_string(), node.name.clone()));
+        }
+        members.push((owner.to_string(), node.name));
+    }
+    Ok((methods, members))
 }
 
 /// What a site's class lookup reads besides the targets.
@@ -2859,15 +2894,22 @@ fn site_may_change(
         };
         let path = segments[..=through].join("::");
         let seed = segments[through];
+        // A name past the seed is matched among the nodes of its last name
+        // (`match_by_qualified_name`, and a namespace alias's or macro
+        // prefix's path the same way): a target reaches it only through a
+        // member of that name, which came or went with it.
+        let past = through + 1 < segments.len();
+        let last_name = segments.last().copied().unwrap_or_default();
         return seeds.open.contains(seed)
-            || reads.usings.names.contains(segments[0])
-            || lookups.namespace_aliases.contains(segments[0])
             || seeds.targets.get(seed).is_some_and(|targets| {
                 targets.iter().any(|target| {
                     !target.narrowable
-                        || target.macro_prefixed
-                        || ends_in(&target.qualified, &path)
-                        || ends_in(&path, &target.qualified)
+                        || ((!past || target.members.contains(last_name))
+                            && (target.macro_prefixed
+                                || reads.usings.names.contains(segments[0])
+                                || lookups.namespace_aliases.contains(segments[0])
+                                || ends_in(&target.qualified, &path)
+                                || ends_in(&path, &target.qualified)))
                 })
             });
     }
@@ -4026,6 +4068,7 @@ pub(crate) mod tests {
             narrowable: true,
             macro_prefixed: false,
             came: true,
+            members: ["Make".to_string()].into(),
         }
     }
 
@@ -4102,6 +4145,8 @@ pub(crate) mod tests {
             )
         };
         assert!(qualified("inner::Iterator::Make"));
+        // Past the seed, only a member of the target's reaches it.
+        assert!(!qualified("inner::Iterator::Prev"));
         assert!(!qualified("other::Iterator::Make"));
         assert!(!qualified("leveldb::Iterator"));
         assert!(qualified("Iterator.size"));
