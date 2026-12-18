@@ -524,6 +524,16 @@ mod tests {
             "static DEFINE_PER_CPU(struct cpuhp_cpu_state, cpuhp_state) = {\n\t.startup = bringup_cpu,\n};\n",
             "void f(va_list ap) {\n\tconst char *s = va_arg(ap, const char *);\n\tuse(s);\n}\n",
             "#define verbose(env, fmt, args...) log_write(env, fmt, ##args)\nint after(void) { return 7; }\n",
+            // A macro alone on its line below an `#include <…>` (#2709).
+            "#include <glib/gtypes.h>\n\nG_BEGIN_DECLS\n\ntypedef struct _GBytes GBytes;\n",
+            // Foundation's enum macro (#2694).
+            "typedef CF_ENUM(CFIndex, Mode) {\n    ModeNone = 0,\n} CF_SWIFT_NAME(M);\n",
+            // Markup between a type on the line above and the name (#2773).
+            "unsigned long\nATTR(pure)\nusable_size(const void *ptr)\n{\n    return ptr != 0;\n}\n",
+            // A damaged `#if` group (`cbd9817f`). A block or iterator macro
+            // before its block parses as a K&R function, with no error: the
+            // probes read those.
+            "void f(int id) {\n    if (id == 1) {\n        a(id);\n    }\n#ifdef USE_V\n    else if (id == 2) {\n        b(id);\n    }\n#endif\n    else {\n        c(id);\n    }\n}\n",
         ] {
             assert!(parses_with_errors(source), "already parses: {source:?}");
             let pre_parsed = spec.pre_parse(source, "src/kernel.c");

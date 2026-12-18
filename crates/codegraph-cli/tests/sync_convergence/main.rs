@@ -29,6 +29,7 @@
 #[path = "../probes/support.rs"]
 mod support;
 
+mod c_preparse_cases;
 mod cases;
 mod escalation;
 #[cfg(unix)]
@@ -2318,6 +2319,16 @@ matrix! {
     svelte_instance_script_call_edit,
     ruby_receiver_call_body_edit,
     objc_implementation_body_edit,
+    c_lone_macro_line_added_below_an_include,
+    c_lone_macro_line_removed_below_an_include,
+    c_if_group_opens_around_an_else_arm,
+    c_if_group_around_an_else_arm_goes,
+    c_statement_macro_block_body_edit,
+    objc_lone_macro_header_body_edit,
+    objc_lone_macro_lines_added_around_a_header,
+    objc_lone_macro_lines_removed_around_a_header,
+    objc_ns_enum_renamed,
+    objc_super_send_follows_the_superclass_of_a_class_an_attribute_macro_opens,
     gdscript_autoload_method_body_edit,
     typescript_rename_an_imported_function,
     javascript_rename_a_function_used_by_import_and_require,

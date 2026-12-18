@@ -5,6 +5,8 @@
 
 mod arkts;
 mod c;
+#[cfg(test)]
+mod c_family_preparse_tests;
 mod c_preparse;
 mod cfml;
 mod cpp;

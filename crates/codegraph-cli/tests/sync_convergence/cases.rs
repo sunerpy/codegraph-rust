@@ -17,6 +17,7 @@ use codegraph_core::types::Language;
 
 use crate::{Case, Change, support};
 
+pub use crate::c_preparse_cases::*;
 pub use crate::rust_cases::*;
 
 // ----- a file appears that satisfies an existing import --------------------
