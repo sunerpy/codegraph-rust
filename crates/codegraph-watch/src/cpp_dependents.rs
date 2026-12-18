@@ -1263,6 +1263,7 @@ impl Seeds {
             let test = out.entry(name.as_str()).or_default();
             for target in targets {
                 step!(1);
+                test.members.extend(target.members.iter().cloned());
                 if file_narrowable(target) {
                     let enclosing = parent_scope(&target.qualified);
                     test.enclosings.insert(enclosing);
@@ -1336,7 +1337,7 @@ impl Seeds {
             }
             through |= texts
                 .first()
-                .is_some_and(|own| writes_seed_through(own, name, &offsets[0]));
+                .is_some_and(|own| writes_seed_through(own, name, &test.members, &offsets[0]));
         }
         if through {
             FileTest::ReadRefs
@@ -1424,10 +1425,17 @@ enum FileTest {
 
 /// Whether `text` writes the seed `name` (at each of `offsets`) as a
 /// reference reads it through another name: next to a member access (`.`,
-/// `->`), as a qualifier (`name::`, `name<T>::`), or in a qualifier's
-/// template arguments (`Box<name>::`), past white space; a block comment
-/// next to it counts.
-fn writes_seed_through(text: &str, name: &str, offsets: &[usize]) -> bool {
+/// `->`), as a qualifier (`name::`, `name<T>::`) of a name one of the
+/// targets' `members` has (one past them can't reach a target,
+/// [`site_may_change`]; a name it can't read, as `~` or `operator`, counts),
+/// or in a qualifier's template arguments (`Box<name>::`), past white space;
+/// a block comment next to it counts.
+fn writes_seed_through(
+    text: &str,
+    name: &str,
+    members: &BTreeSet<String>,
+    offsets: &[usize],
+) -> bool {
     let bytes = text.as_bytes();
     let skip = |mut at: usize| {
         while at < bytes.len() && bytes[at].is_ascii_whitespace() {
@@ -1441,6 +1449,19 @@ fn writes_seed_through(text: &str, name: &str, offsets: &[usize]) -> bool {
         }
         at
     };
+    // The name past a `::` at `at`, when it is none of the members.
+    let past_no_member = |at: usize| {
+        let start = skip(at + 2);
+        let mut end = start;
+        while end < bytes.len() && (bytes[end] == b'_' || bytes[end].is_ascii_alphanumeric()) {
+            end += 1;
+        }
+        let past = &text[start..end];
+        !past.is_empty()
+            && past != "operator"
+            && !past.as_bytes()[0].is_ascii_digit()
+            && !members.contains(past)
+    };
     offsets.iter().any(|&at| {
         let before = back(at);
         if (before > 0 && bytes[before - 1] == b'.')
@@ -1450,11 +1471,10 @@ fn writes_seed_through(text: &str, name: &str, offsets: &[usize]) -> bool {
         }
         let mut after = skip(at + name.len());
         let rest = &bytes[after..];
-        if rest.starts_with(b".")
-            || rest.starts_with(b"->")
-            || rest.starts_with(b"::")
-            || rest.starts_with(b"/*")
-        {
+        if rest.starts_with(b"::") {
+            return !past_no_member(after);
+        }
+        if rest.starts_with(b".") || rest.starts_with(b"->") || rest.starts_with(b"/*") {
             return true;
         }
         let limit = (after + 512).min(bytes.len());
@@ -1468,7 +1488,7 @@ fn writes_seed_through(text: &str, name: &str, offsets: &[usize]) -> bool {
                         depth -= 1;
                         if depth == 0 {
                             let next = skip(after + 1);
-                            return bytes[next..].starts_with(b"::")
+                            return (bytes[next..].starts_with(b"::") && !past_no_member(next))
                                 || bytes[next..].starts_with(b"/*");
                         }
                     }
@@ -1558,6 +1578,8 @@ struct NameTest<'s> {
     /// The scopes of the unchanged C++ classes of the name a header
     /// declares.
     held: HashSet<String>,
+    /// The names inside the targets ([`Target::members`]).
+    members: BTreeSet<String>,
 }
 
 /// Each scope `scope` is inside of, at a `::` boundary: itself, then every
@@ -2201,16 +2223,70 @@ fn usings_in(text: &str) -> Usings {
     if !text.contains("using") && !text.contains("namespace") {
         return usings;
     }
-    let stripped = codegraph_resolve::strip_comments::strip_comments_for_regex(
-        text,
-        codegraph_resolve::strip_comments::CommentLang::Cpp,
-    );
-    let text = stripped.as_str();
     let bytes = text.as_bytes();
     let mut tokens = Vec::new();
     let mut at = 0usize;
+    // The quote of the literal `at` is in: its text is read, its comment
+    // markers are none, as `strip_comments_for_regex` keeps a C++ literal
+    // (a `"` or `` ` `` one, to its quote or its line's end) and blanks a
+    // comment outside one, which is white space here.
+    let mut quote: Option<u8> = None;
     while at < bytes.len() {
         let byte = bytes[at];
+        match quote {
+            None if byte == b'/' && bytes.get(at + 1) == Some(&b'*') => {
+                at = bytes[at + 2..]
+                    .windows(2)
+                    .position(|pair| pair == b"*/")
+                    .map_or(bytes.len(), |offset| at + 2 + offset + 2);
+                continue;
+            }
+            None if byte == b'/' && bytes.get(at + 1) == Some(&b'/') => {
+                at = bytes[at..]
+                    .iter()
+                    .position(|&byte| byte == b'\n')
+                    .map_or(bytes.len(), |offset| at + offset);
+                continue;
+            }
+            None if byte == b'"' || byte == b'`' => {
+                quote = Some(byte);
+                tokens.push(Token::Other);
+                at += 1;
+                continue;
+            }
+            Some(open) if byte == open => {
+                quote = None;
+                tokens.push(Token::Other);
+                at += 1;
+                continue;
+            }
+            Some(open) if byte == b'\n' && open != b'`' => {
+                quote = None;
+                at += 1;
+                continue;
+            }
+            // An escape's character is the literal's, even a quote.
+            Some(_) if byte == b'\\' => {
+                tokens.push(Token::Other);
+                at += 1;
+                match bytes.get(at) {
+                    Some(&next) if next == b'_' || next.is_ascii_alphanumeric() => {}
+                    Some(&next) => {
+                        if !next.is_ascii_whitespace() {
+                            tokens.push(match next {
+                                b';' => Token::End,
+                                b'=' => Token::Equals,
+                                _ => Token::Other,
+                            });
+                        }
+                        at += 1;
+                    }
+                    None => {}
+                }
+                continue;
+            }
+            _ => {}
+        }
         if byte == b'_' || byte.is_ascii_alphabetic() {
             let start = at;
             while at < bytes.len() && (bytes[at] == b'_' || bytes[at].is_ascii_alphanumeric()) {
@@ -4401,18 +4477,19 @@ pub(crate) mod tests {
     #[test]
     fn usings_are_read_wherever_they_are_written() {
         let usings = usings_of(
-            "using namespace a::b;\nnamespace {\n  using ::c::Slice;\n}\nnamespace io = d::e;\nusing Alias = Slice;\n// using namespace f;\nusing namespace g  // c\n  ;\nusing /* c */ h:: /* c */ Iter;\nconst char* s = \"using namespace k;\";\n",
+            "using namespace a::b;\nnamespace {\n  using ::c::Slice;\n}\nnamespace io = d::e;\nusing Alias = Slice;\n// using namespace f;\nusing namespace g  // c\n  ;\nusing /* c */ h:: /* c */ Iter;\nconst char* s = \"using namespace k;\";\nconst char* u = \"a//b\"; using namespace m;\n",
         );
         // As the resolver reads them: a comment is white space and a
         // commented using none; a literal's text is read.
-        assert_eq!(usings.directives, ["a::b", "g", "k"]);
+        assert_eq!(usings.directives, ["a::b", "g", "k", "m"]);
         // Only code on one line says what the resolver surely reads.
         assert_eq!(
             usings.sure,
             [
                 (1, true, "a::b".to_string()),
                 (3, false, "::c::Slice".to_string()),
-                (10, false, "h::Iter".to_string())
+                (10, false, "h::Iter".to_string()),
+                (12, true, "m".to_string())
             ]
         );
         assert_eq!(usings.declarations, ["::c::Slice", "h::Iter"]);
@@ -4660,19 +4737,25 @@ pub(crate) mod tests {
             &none
         ));
         assert!(!qualified_writing_may_reach("Slice s", "Slice", &none));
-        // Next to a member access, as a qualifier or in a qualifier's
-        // template arguments.
+        // Next to a member access, as a qualifier of a member's name (or of
+        // one it can't read) or in a qualifier's template arguments.
+        let members: BTreeSet<String> = ["kMax".to_string(), "Make".to_string()].into();
         for text in [
             "x.Slice()",
             "x->\n  Slice()",
             "Slice.size()",
             "Slice::kMax",
+            "Slice::~Slice()",
+            "Slice::operator==",
             "Slice<int>::Make()",
             "Box<int, Slice>::Type t",
             "Box<Slice> >::T",
         ] {
             let offsets: Vec<usize> = name_offsets(text, "Slice").collect();
-            assert!(writes_seed_through(text, "Slice", &offsets), "{text:?}");
+            assert!(
+                writes_seed_through(text, "Slice", &members, &offsets),
+                "{text:?}"
+            );
         }
         for text in [
             "ns::Slice s;",
@@ -4681,9 +4764,14 @@ pub(crate) mod tests {
             "Slice(a).ToString()",
             "std::pair<Slice, int> p;",
             "Slice<int> s;",
+            "Slice::kOther",
+            "Slice<int>::Other()",
         ] {
             let offsets: Vec<usize> = name_offsets(text, "Slice").collect();
-            assert!(!writes_seed_through(text, "Slice", &offsets), "{text:?}");
+            assert!(
+                !writes_seed_through(text, "Slice", &members, &offsets),
+                "{text:?}"
+            );
         }
         // A using-declaration's last name, a namespace alias's own.
         assert!(may_bring_in("using a::b ;", "b"));
