@@ -262,7 +262,43 @@ fn detach(command: &mut Command) {
 #[cfg(windows)]
 fn detach(command: &mut Command) {
     use std::os::windows::process::CommandExt as _;
+    keep_standard_handles_out_of_children();
     command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+}
+
+/// Make this process's three standard handles uninheritable, for good, before
+/// a detached child is created.
+///
+/// std creates every child with handle inheritance on, so the child receives
+/// each inheritable handle of this process. A host that starts a session with
+/// pipes for its standard streams makes them inheritable, and a detached child
+/// that inherited them kept the host's pipes open until it exited: the host saw
+/// no EOF when the session exited. Clearing the flag does not change what any
+/// child gets as its own standard streams: std hands a child duplicates made
+/// inheritable for that one spawn and never reads the flag of the originals.
+/// So the flag is never restored (restoring it would let a spawn on another
+/// thread inherit the pipes again). libuv's `uv_disable_stdio_inheritance` does
+/// the same. A failure leaves the handle as it was.
+#[cfg(windows)]
+fn keep_standard_handles_out_of_children() {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+
+    for handle in [
+        std::io::stdin().as_raw_handle(),
+        std::io::stdout().as_raw_handle(),
+        std::io::stderr().as_raw_handle(),
+    ] {
+        // std reports a missing standard handle as null.
+        if handle.is_null() {
+            continue;
+        }
+        // SAFETY: `handle` is one of this process's standard handles; only its
+        // inherit flag changes.
+        unsafe {
+            SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+        }
+    }
 }
 
 #[cfg(test)]
