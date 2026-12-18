@@ -676,6 +676,60 @@ impl Store {
         rows.collect()
     }
 
+    /// [`Self::node_names_and_spans_in_file`]'s rows of `kinds` for each of
+    /// `file_paths` at once, in chunks under SQLite's parameter limit: the
+    /// rows by file, each file's in no particular order. A path with no such
+    /// node has no entry. The `+` keeps the kind index out of the plan: the
+    /// files' own rows are fewer than a kind's.
+    pub fn node_names_and_spans_in_files(
+        &self,
+        file_paths: &[String],
+        kinds: &[NodeKind],
+    ) -> rusqlite::Result<HashMap<String, Vec<NodeNamesSpan>>> {
+        let mut out: HashMap<String, Vec<NodeNamesSpan>> = HashMap::new();
+        if kinds.is_empty() {
+            return Ok(out);
+        }
+        let mut unique = file_paths.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        let kinds: Vec<&'static str> = kinds.iter().map(|kind| kind.as_str()).collect();
+        let chunk_size = SQLITE_PARAM_CHUNK_SIZE.saturating_sub(kinds.len()).max(1);
+        for chunk in unique.chunks(chunk_size) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let kind_placeholders = std::iter::repeat_n("?", kinds.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT file_path, id, kind, name, qualified_name, start_line, end_line FROM nodes \
+                 WHERE file_path IN ({placeholders}) AND +kind IN ({kind_placeholders})"
+            );
+            let mut params = chunk.iter().map(|p| p as &dyn ToSql).collect::<Vec<_>>();
+            params.extend(kinds.iter().map(|kind| kind as &dyn ToSql));
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(params.as_slice(), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    NodeNamesSpan {
+                        id: row.get(1)?,
+                        kind: parse_node_kind(row.get::<_, String>(2)?)?,
+                        name: row.get(3)?,
+                        qualified_name: row.get(4)?,
+                        start_line: row.get(5)?,
+                        end_line: row.get(6)?,
+                    },
+                ))
+            })?;
+            for row in rows {
+                let (file, node) = row?;
+                out.entry(file).or_default().push(node);
+            }
+        }
+        Ok(out)
+    }
+
     /// Whether `file_path` holds a node of a kind not among `kinds` (W7-25
     /// cost, OD-B75): one probe of the file's own rows instead of reading
     /// them all. The `+` keeps the kind index out of the plan, as
@@ -2456,6 +2510,79 @@ impl Store {
             })
         })?;
         rows.collect()
+    }
+
+    /// [`Self::stored_ref_names_of_file`]'s rows of each of `file_paths` whose
+    /// name holds one of `needles` (`instr`, case-sensitive) and that read a
+    /// name through another: a member access or a qualifier (the name holds
+    /// `.`, `->` or `::`). At once, by file, each file's in
+    /// [`Self::stored_refs_of_file`] order. For a lane that tells from the
+    /// references naming a type through another name whether a file can be
+    /// left alone. No needle, no rows.
+    pub fn stored_ref_names_through(
+        &self,
+        file_paths: &[String],
+        needles: &[String],
+    ) -> rusqlite::Result<HashMap<String, Vec<StoredRefName>>> {
+        let mut out: HashMap<String, Vec<StoredRefName>> = HashMap::new();
+        if needles.is_empty() {
+            return Ok(out);
+        }
+        let mut unique = file_paths.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        let chunk_size = SQLITE_PARAM_CHUNK_SIZE.saturating_sub(needles.len()).max(1);
+        let names = needles
+            .iter()
+            .map(|_| "instr(reference_name, ?) > 0")
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        for chunk in unique.chunks(chunk_size) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let filter = format!(
+                "file_path IN ({placeholders}) AND ({names}) AND (instr(reference_name, '.') > 0 \
+                 OR instr(reference_name, '->') > 0 OR instr(reference_name, '::') > 0)"
+            );
+            let sql = format!(
+                "SELECT file_path, id, from_node_id, reference_name, reference_kind, line, col \
+                 FROM unresolved_refs WHERE {filter} UNION ALL SELECT file_path, id, from_node_id, \
+                 reference_name, reference_kind, line, col FROM resolved_refs WHERE {filter} \
+                 ORDER BY file_path, id"
+            );
+            let mut params: Vec<&dyn ToSql> = Vec::with_capacity(2 * (chunk.len() + needles.len()));
+            for _ in 0..2 {
+                params.extend(chunk.iter().map(|p| p as &dyn ToSql));
+                params.extend(needles.iter().map(|n| n as &dyn ToSql));
+            }
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(params.as_slice(), |row| {
+                let raw_kind = row.get::<_, String>(4)?;
+                let reference_kind = if raw_kind == "function_ref" {
+                    EdgeKind::References
+                } else {
+                    parse_edge_kind(raw_kind)?
+                };
+                Ok((
+                    row.get::<_, String>(0)?,
+                    StoredRefName {
+                        site: ReferenceSite {
+                            from_node_id: row.get(2)?,
+                            line: row.get(5)?,
+                            col: row.get(6)?,
+                        },
+                        reference_name: row.get(3)?,
+                        reference_kind,
+                    },
+                ))
+            })?;
+            for row in rows {
+                let (file, reference) = row?;
+                out.entry(file).or_default().push(reference);
+            }
+        }
+        Ok(out)
     }
 
     /// Ports `getUnresolvedReferencesByFiles` from `upstream db/queries.ts:1663-1694`.

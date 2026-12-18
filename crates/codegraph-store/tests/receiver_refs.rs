@@ -229,3 +229,122 @@ fn a_site_lane_reads_the_names_and_lines_alone() {
         ]
     );
 }
+
+#[test]
+fn a_file_level_test_reads_the_spans_and_the_names_through_another_at_once() {
+    let mut store = TempStore::open("lane-batch");
+    let node = |id: &str, kind: NodeKind, qualified: &str, file: &str, lines: (i64, i64)| Node {
+        id: id.to_string(),
+        kind,
+        name: qualified
+            .rsplit("::")
+            .next()
+            .unwrap_or(qualified)
+            .to_string(),
+        qualified_name: qualified.to_string(),
+        start_line: lines.0,
+        end_line: lines.1,
+        ..file_node(file)
+    };
+    store
+        .upsert_nodes(&[
+            file_node("a.py"),
+            file_node("b.py"),
+            node("function:f", NodeKind::Function, "ns::F", "a.py", (2, 4)),
+            node("class:c", NodeKind::Class, "ns::C", "a.py", (5, 9)),
+            node("import:i", NodeKind::Import, "ns", "a.py", (1, 1)),
+            node("function:g", NodeKind::Function, "G", "b.py", (1, 3)),
+        ])
+        .expect("nodes");
+    let spans = store
+        .node_names_and_spans_in_files(
+            &["a.py".to_string(), "c.py".to_string(), "a.py".to_string()],
+            &[NodeKind::Function, NodeKind::Class],
+        )
+        .expect("spans");
+    let mut found: Vec<(String, NodeKind, String, String, i64, i64)> = spans["a.py"]
+        .iter()
+        .map(|node| {
+            (
+                node.id.clone(),
+                node.kind,
+                node.name.clone(),
+                node.qualified_name.clone(),
+                node.start_line,
+                node.end_line,
+            )
+        })
+        .collect();
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        found,
+        [
+            (
+                "class:c".to_string(),
+                NodeKind::Class,
+                "C".to_string(),
+                "ns::C".to_string(),
+                5,
+                9
+            ),
+            (
+                "function:f".to_string(),
+                NodeKind::Function,
+                "F".to_string(),
+                "ns::F".to_string(),
+                2,
+                4
+            ),
+        ]
+    );
+    // Neither another file's nodes nor a path with none.
+    assert_eq!(spans.len(), 1);
+    assert!(
+        store
+            .node_names_and_spans_in_files(&["a.py".to_string()], &[])
+            .expect("no kinds")
+            .is_empty()
+    );
+
+    let at = |name: &str, line: i64| UnresolvedRef {
+        line,
+        ..parked(name)
+    };
+    store
+        .insert_unresolved_refs(&[
+            at("x.Slice", 3),
+            at("Slice", 4),
+            at("ns::Slice::make", 5),
+            at("it->Slice", 6),
+            at("Other.go", 7),
+            at("PinnableSlice.get", 8),
+        ])
+        .expect("park refs");
+    let through = store
+        .stored_ref_names_through(
+            &["a.py".to_string(), "b.py".to_string()],
+            &["Slice".to_string()],
+        )
+        .expect("names through");
+    let names: Vec<(&str, i64)> = through["a.py"]
+        .iter()
+        .map(|reference| (reference.reference_name.as_str(), reference.site.line))
+        .collect();
+    // By the needle's bytes: a longer name holding it comes too.
+    assert_eq!(
+        names,
+        [
+            ("x.Slice", 3),
+            ("ns::Slice::make", 5),
+            ("it->Slice", 6),
+            ("PinnableSlice.get", 8)
+        ]
+    );
+    assert_eq!(through.len(), 1);
+    assert!(
+        store
+            .stored_ref_names_through(&["a.py".to_string()], &[])
+            .expect("no needles")
+            .is_empty()
+    );
+}
