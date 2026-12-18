@@ -2082,7 +2082,8 @@ fn alias_may_name(target: &str, alias: &str, declaration: &str) -> bool {
 /// the alias. The target matters when it has the spelling and no scope
 /// around the alias holds an unchanged C++ class of it, which the choice
 /// takes whether the target is there or not. A declaration whose type is no
-/// plain path may.
+/// plain path may; a typedef the resolver reads no type of (its declarator
+/// ends in no name) can't.
 fn alias_may_own(
     lookups: &Lookups,
     target: &str,
@@ -2097,8 +2098,10 @@ fn alias_may_own(
         text.strip_prefix("typedef")
             .and_then(|rest| rest.trim_end().strip_suffix(name))
     };
+    // A typedef whose declarator is no name at its end (`typedef R (*F)(…)`,
+    // an array's) is none the resolver follows (`aliased_type_in`).
     let Some(written) = written else {
-        return true;
+        return false;
     };
     // The class the type names, as `cpp_type_name` reads it: past its
     // template arguments, cv-qualifiers, `typename`, an elaborated keyword,
@@ -4761,8 +4764,10 @@ pub(crate) mod tests {
         assert!(owns(&none, "using It = const Iterator*", "It"));
         assert!(!owns(&around, "using It = const Iterator&", "It"));
         assert!(!owns(&none, "using It = const ns::Iterator*", "It"));
+        // A typedef of a function pointer names no class it constructs.
+        assert!(!owns(&none, "typedef void (*It)(Iterator*)", "It"));
         // A type that is no plain path may.
-        assert!(owns(&none, "typedef void (*It)(Iterator*)", "It"));
+        assert!(owns(&none, "using It = Iterator (*)[2]", "It"));
     }
 
     #[test]
