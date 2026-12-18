@@ -81,6 +81,25 @@ pub const VERSION_KEY: &str = "cpp_type_surface_version";
 /// declared type or a base.
 pub const VERSION: &str = "3";
 
+#[cfg(test)]
+thread_local! {
+    /// The steps the file-level test has taken on this thread ([`step!`]).
+    static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts `$n` steps of the file-level test ([`Seeds::file_test`]), in a
+/// test build only; other builds compile nothing. A loop over a file's
+/// nodes, offsets or texts counts each item, one over a node's scopes each
+/// scope, one over the targets or namesakes of a name each of them. The
+/// tests bound the steps by the files and namesakes, so a test whose
+/// counted steps grow faster fails however loaded the machine is.
+macro_rules! step {
+    ($n:expr) => {
+        #[cfg(test)]
+        STEPS.with(|steps| steps.set(steps.get().saturating_add($n)));
+    };
+}
+
 /// The lines a declaration whose type a line opens may run on to, past that
 /// line: a declaration begun above is read over six lines at most
 /// (`cpp_receivers::cpp_declaration_begun_above`).
@@ -1204,36 +1223,41 @@ impl Seeds {
         self.targets.values().flatten().any(file_narrowable)
     }
 
-    /// For each target the file-level test narrows, the scopes of the
-    /// unchanged C++ classes of its name a lookup sees from any file (one a
-    /// header declares): a class lookup from inside one of them finds that
-    /// class before the only-namesake fallback, and a construction's owner
-    /// choice takes it over any other namesake ([`Lookups::may_construct`]).
-    fn held_scopes(&self, lookups: &Lookups) -> HashMap<String, Vec<String>> {
-        let mut by_name: HashMap<&str, Vec<&str>> = HashMap::new();
+    /// What the file-level test reads of each target name, once for every
+    /// file ([`NameTest`]): whether a target of it is narrowed at all, the
+    /// namespaces of those that are, with their last segments, and the
+    /// scopes of the unchanged C++ classes of the name a lookup sees from
+    /// any file (one a header declares). A class lookup from inside one of
+    /// those scopes finds that class before the only-namesake fallback, and
+    /// a construction's owner choice takes it over any other namesake
+    /// ([`Lookups::may_construct`]); a target's own namespace holds none for
+    /// it, the target being no unchanged class. Linear in the targets and
+    /// the unchanged classes.
+    fn name_tests(&self, lookups: &Lookups) -> HashMap<&str, NameTest<'_>> {
+        let mut out: HashMap<&str, NameTest<'_>> = HashMap::new();
+        for (name, targets) in &self.targets {
+            let test = out.entry(name.as_str()).or_default();
+            for target in targets {
+                step!(1);
+                if file_narrowable(target) {
+                    let enclosing = parent_scope(&target.qualified);
+                    test.enclosings.insert(enclosing);
+                    test.lasts
+                        .insert(enclosing.rsplit("::").next().unwrap_or(enclosing));
+                } else {
+                    test.wide = true;
+                }
+            }
+        }
         for (qualified, declarations) in &lookups.unchanged {
+            step!(1);
             let name = qualified.rsplit("::").next().unwrap_or(qualified);
-            if self.targets.contains_key(name)
+            if let Some(test) = out.get_mut(name)
                 && declarations
                     .iter()
                     .any(|d| d.cpp && d.class_like && !is_source_file(&d.file))
             {
-                by_name.entry(name).or_default().push(qualified);
-            }
-        }
-        let mut out = HashMap::new();
-        for (name, targets) in &self.targets {
-            for target in targets.iter().filter(|target| file_narrowable(target)) {
-                let mut scopes: Vec<String> = by_name
-                    .get(name.as_str())
-                    .into_iter()
-                    .flatten()
-                    .filter(|qualified| **qualified != target.qualified)
-                    .map(|qualified| parent_scope(qualified).to_string())
-                    .collect();
-                scopes.sort_unstable();
-                scopes.dedup();
-                out.insert(target.qualified.clone(), scopes);
+                test.held.insert(parent_scope(qualified).to_string());
             }
         }
         out
@@ -1248,7 +1272,7 @@ impl Seeds {
     /// can be told apart for ([`file_narrowable`]), a class lookup of its
     /// name (`cpp_class_written`, for a receiver's declared or held type, an
     /// `auto` loop's element, a base or a construction's owner choice) may
-    /// move from a text only where [`target_may_change_file`] says. A
+    /// move from a text only where [`name_may_change_file`] says. A
     /// reference naming a seed through a member access or as a qualifier is
     /// one the site test reads by its name ([`site_may_change`]): the own
     /// text writing a seed so ([`writes_seed_through`]) sends the file to
@@ -1256,7 +1280,7 @@ impl Seeds {
     fn file_test(
         &self,
         lookups: &Lookups,
-        held: &HashMap<String, Vec<String>>,
+        tests: &HashMap<&str, NameTest<'_>>,
         paths: &[&str],
         texts: &[&str],
         nodes: &HashMap<String, Vec<codegraph_store::queries::NodeNamesSpan>>,
@@ -1273,27 +1297,18 @@ impl Seeds {
             .map(|path| nodes.get(*path).map_or(&[][..], Vec::as_slice))
             .collect();
         let mut through = false;
-        for (name, targets) in &self.targets {
+        for (name, test) in tests {
             // Where each text writes the name, read once for every test.
             let offsets: Vec<Vec<usize>> = texts
                 .iter()
                 .map(|text| name_offsets(text, name).collect())
                 .collect();
+            step!(offsets.iter().map(Vec::len).sum::<usize>());
             if offsets.iter().all(Vec::is_empty) {
                 continue;
             }
-            for target in targets {
-                if target_may_change_file(
-                    target,
-                    name,
-                    lookups,
-                    held.get(&target.qualified).map_or(&[][..], Vec::as_slice),
-                    texts,
-                    &offsets,
-                    &text_nodes,
-                ) {
-                    return FileTest::MayChange;
-                }
+            if name_may_change_file(test, name, lookups, texts, &offsets, &text_nodes) {
+                return FileTest::MayChange;
             }
             through |= texts
                 .first()
@@ -1502,56 +1517,107 @@ fn file_narrowable(target: &Target) -> bool {
     target.narrowable && !target.macro_prefixed && !parent_scope(&target.qualified).is_empty()
 }
 
+/// What the file-level test reads of the targets of one name
+/// ([`Seeds::name_tests`]).
+#[derive(Debug, Default)]
+struct NameTest<'s> {
+    /// A target of the name the test can't narrow ([`file_narrowable`]):
+    /// every file writing the name may change.
+    wide: bool,
+    /// The namespaces of the narrowed targets.
+    enclosings: HashSet<&'s str>,
+    /// Their last segments.
+    lasts: BTreeSet<&'s str>,
+    /// The scopes of the unchanged C++ classes of the name a header
+    /// declares.
+    held: HashSet<String>,
+}
+
+/// Each scope `scope` is inside of, at a `::` boundary: itself, then every
+/// prefix before a `::`, then the global scope (`a::b`: `a::b`, `a`, ``).
+fn scopes_around(scope: &str) -> impl Iterator<Item = &str> {
+    let bytes = scope.as_bytes();
+    let cuts = (0..bytes.len().saturating_sub(1))
+        .rev()
+        .filter(move |&at| bytes[at] == b':' && bytes[at + 1] == b':');
+    std::iter::once(scope)
+        .chain(cuts.map(move |at| &scope[..at]))
+        .chain((!scope.is_empty()).then_some(""))
+}
+
 /// Whether a class lookup of `name` the `texts` write (with `nodes`, each
-/// text's) may find `target` or find it no more, as `cpp_class_written`
-/// looks a name up from where a receiver's declared or held type, an `auto`
-/// loop's element, a base or a construction is written: inside the
-/// target's namespace (a node of a text in it), through what a text writes
-/// of the namespace ([`writes_namespace_path`]: a using-directive, a
-/// using-declaration, a qualified name through it), by `::name` (the
-/// global scope's, or by its tail), as a template's member, through a first
-/// segment an alias or a using names ([`qualified_writing`]), or by the
-/// only-namesake fallback from a scope no unchanged class of the name a
-/// header declares is around (`held`), from the lines of a function, class
-/// or alias there that write the name alone. A text read as text (comments
-/// and literals included) holds at least what the lookups read.
-#[allow(clippy::too_many_arguments)]
-fn target_may_change_file(
-    target: &Target,
+/// text's) may find one of the targets `test` reads, or find it no more,
+/// as `cpp_class_written` looks a name up from where a receiver's declared
+/// or held type, an `auto` loop's element, a base or a construction is
+/// written: inside a target's namespace (a node of a text in it), through
+/// what a text writes of the namespace ([`writes_namespace_path`]: a
+/// using-directive, a using-declaration, a qualified name through it), by
+/// `::name` (the global scope's, or by its tail), as a template's member,
+/// through a first segment an alias or a using names
+/// ([`qualified_writing`]), or by the only-namesake fallback from a scope
+/// no unchanged class of the name a header declares is around
+/// ([`NameTest::held`], the target's own namespace aside), from the lines
+/// of a function, class or alias there that write the name alone. Linear
+/// in the texts and their nodes (with their scopes' depths), not in the
+/// targets: each node's scopes are looked up in the sets once.
+fn name_may_change_file(
+    test: &NameTest<'_>,
     name: &str,
     lookups: &Lookups,
-    held: &[String],
     texts: &[&str],
     offsets: &[Vec<usize>],
     nodes: &[&[codegraph_store::queries::NodeNamesSpan]],
 ) -> bool {
-    if !file_narrowable(target) {
+    if test.wide {
         return true;
     }
-    let enclosing = parent_scope(&target.qualified);
-    let within = |scope: &str, outer: &str| {
-        outer.is_empty()
-            || scope == outer
-            || scope
-                .strip_prefix(outer)
-                .is_some_and(|rest| rest.starts_with("::"))
-    };
-    if nodes
-        .iter()
-        .flat_map(|nodes| nodes.iter())
-        .any(|node| node.kind != NodeKind::File && within(&node.qualified_name, enclosing))
-    {
-        return true;
+    if test.enclosings.is_empty() {
+        return false;
     }
-    let last = enclosing.rsplit("::").next().unwrap_or(enclosing);
-    if texts
-        .iter()
-        .any(|text| writes_namespace_path(text, last, name))
-    {
-        return true;
+    for node in nodes.iter().flat_map(|nodes| nodes.iter()) {
+        step!(1);
+        if node.kind != NodeKind::File
+            && scopes_around(&node.qualified_name).any(|scope| {
+                step!(1);
+                test.enclosings.contains(scope)
+            })
+        {
+            return true;
+        }
+    }
+    // A few namespaces are searched for one by one, more in one pass over
+    // each text's names.
+    if test.lasts.len() <= 4 {
+        for last in &test.lasts {
+            step!(texts.len());
+            if texts
+                .iter()
+                .any(|text| writes_namespace_path(text, last, name))
+            {
+                return true;
+            }
+        }
+    } else {
+        for text in texts {
+            let lasts: Vec<&str> = identifiers(text)
+                .filter(|word| {
+                    step!(1);
+                    test.lasts.contains(word)
+                })
+                .collect::<BTreeSet<&str>>()
+                .into_iter()
+                .collect();
+            if lasts
+                .iter()
+                .any(|last| writes_namespace_path(text, last, name))
+            {
+                return true;
+            }
+        }
     }
     let mut firsts: BTreeSet<&str> = BTreeSet::new();
     for (text, offsets) in texts.iter().zip(offsets) {
+        step!(offsets.len());
         match qualified_writing(text, offsets) {
             Some(written) => firsts.extend(written),
             None => return true,
@@ -1565,8 +1631,10 @@ fn target_may_change_file(
         return true;
     }
     // The fallback reads a name written alone (a qualified one is looked up
-    // by the rules above): where no `::` comes right before it.
-    let covered = |scope: &str| held.iter().any(|outer| within(scope, outer));
+    // by the rules above): where no `::` comes right before it. A node in
+    // no scope the unchanged classes hold, or one of the name, may reach
+    // every target; one in a single such scope only a target there, which
+    // that class holds for every other.
     for ((text, offsets), nodes) in texts.iter().zip(offsets).zip(nodes) {
         let bytes = text.as_bytes();
         let alone: Vec<usize> = offsets
@@ -1585,8 +1653,23 @@ fn target_may_change_file(
             .collect();
         let mut lines: Option<Vec<i64>> = None;
         for node in nodes.iter().filter(|node| SCOPE_KINDS.contains(&node.kind)) {
+            step!(1);
             // A class's base clause never finds the class itself.
-            if covered(parent_scope(&node.qualified_name)) && node.name != name {
+            let reaches = if node.name == name {
+                None
+            } else {
+                let mut holding =
+                    scopes_around(parent_scope(&node.qualified_name)).filter(|scope| {
+                        step!(1);
+                        test.held.contains(*scope)
+                    });
+                match (holding.next(), holding.next()) {
+                    (None, _) => None,
+                    (Some(scope), None) => Some(scope),
+                    (Some(_), Some(_)) => continue,
+                }
+            };
+            if reaches.is_some_and(|scope| !test.enclosings.contains(scope)) {
                 continue;
             }
             let lines = lines.get_or_insert_with(|| name_lines(text, &alone));
@@ -2981,12 +3064,12 @@ fn declared_type_reads(
         }
         let text_files: Vec<String> = text_files.into_iter().map(str::to_string).collect();
         let nodes = store.node_names_and_spans_in_files(&text_files, &SCOPE_AND_CALLER_KINDS)?;
-        let held = declared.held_scopes(lookups);
+        let tests = declared.name_tests(lookups);
         let mut by_refs = Vec::new();
         for (at, (file, own, headers)) in texts_of.iter().enumerate() {
             let mut paths = vec![*file];
             paths.extend(headers.iter().map(String::as_str));
-            match declared.file_test(lookups, &held, &paths, &texts(own, headers), &nodes) {
+            match declared.file_test(lookups, &tests, &paths, &texts(own, headers), &nodes) {
                 FileTest::MayChange => {}
                 FileTest::Unchanged => keep[at] = false,
                 FileTest::ReadRefs if stored_refs(file) => by_refs.push(at),
@@ -4002,6 +4085,85 @@ pub(crate) mod tests {
         assert!(!changes("it"));
         // A qualifier is no receiver.
         assert!(!changes("it::Next"));
+    }
+
+    /// Steps of the file-level test over `k` walkers `ns{i}::Walk(Iterator*)`,
+    /// each in its own file in the namespace of an unchanged
+    /// `ns{i}::Iterator` a header declares, when `k` classes `nn{j}::Iterator`
+    /// came at once: every file is left alone.
+    fn file_test_steps(k: usize) -> usize {
+        let mut seeds = Seeds::default();
+        for j in 0..k {
+            seeds
+                .targets
+                .entry("Iterator".to_string())
+                .or_default()
+                .push(target(&format!("nn{j}::Iterator"), "h/new.h"));
+        }
+        let namesakes: Vec<(String, String)> = (0..k)
+            .map(|i| (format!("ns{i}::Iterator"), format!("h/ns{i}.h")))
+            .collect();
+        let namesakes: Vec<(&str, &str)> = namesakes
+            .iter()
+            .map(|(qualified, file)| (qualified.as_str(), file.as_str()))
+            .collect();
+        let lookups = lookups(&namesakes);
+        STEPS.with(|steps| steps.set(0));
+        let tests = seeds.name_tests(&lookups);
+        for i in 0..k {
+            let path = format!("w/w{i}.cc");
+            let text = format!(
+                "#include \"h/ns{i}.h\"\nnamespace ns{i} {{\nvoid Walk(Iterator* it) {{\n  it->Next();\n}}\n}}  // namespace ns{i}\n"
+            );
+            let span =
+                |id: &str, kind: NodeKind, name: &str, qualified: &str, lines: (i64, i64)| {
+                    codegraph_store::queries::NodeNamesSpan {
+                        id: id.to_string(),
+                        kind,
+                        name: name.to_string(),
+                        qualified_name: qualified.to_string(),
+                        start_line: lines.0,
+                        end_line: lines.1,
+                    }
+                };
+            let nodes: HashMap<String, Vec<codegraph_store::queries::NodeNamesSpan>> = [(
+                path.clone(),
+                vec![
+                    span(
+                        &format!("file:{path}"),
+                        NodeKind::File,
+                        &path,
+                        &path,
+                        (1, 6),
+                    ),
+                    span(
+                        "function:w",
+                        NodeKind::Function,
+                        "Walk",
+                        &format!("ns{i}::Walk"),
+                        (3, 5),
+                    ),
+                ],
+            )]
+            .into();
+            assert_eq!(
+                seeds.file_test(&lookups, &tests, &[path.as_str()], &[text.as_str()], &nodes),
+                FileTest::Unchanged
+            );
+        }
+        STEPS.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn the_file_level_test_takes_steps_in_proportion_to_its_files_and_namesakes() {
+        let (half, whole) = (file_test_steps(200), file_test_steps(400));
+        // Twice the files, targets and namesakes: about twice the steps,
+        // and a bounded number per file.
+        assert!(
+            whole <= half * 5 / 2,
+            "{half} steps for 200, {whole} for 400"
+        );
+        assert!(whole <= 400 * 64, "{whole} steps for 400");
     }
 
     #[test]
