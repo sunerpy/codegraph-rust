@@ -4,7 +4,9 @@
 //! parses. Every pass keeps every byte offset: it replaces bytes with ASCII
 //! spaces (newlines and carriage returns kept), except
 //! [`rewrite_c_prefixed_decl_macro_initializers`], which moves a type token
-//! left of a name whose column it keeps. C only.
+//! left of a name whose column it keeps. And the reading that tells a macro
+//! call wrapping a C function's return type from markup
+//! ([`is_c_return_type_macro`], #2773). C only.
 
 use std::sync::OnceLock;
 
@@ -488,6 +490,229 @@ pub(crate) fn blank_c_round_two(source: &str) -> String {
     ))
 }
 
+/// JavaScript's `\s`: the ASCII blanks and the Unicode spaces and line
+/// separators.
+pub(crate) fn is_js_space(c: char) -> bool {
+    matches!(
+        c,
+        '\t' | '\n' | '\u{0B}' | '\u{0C}' | '\r' | ' ' | '\u{A0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200A}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202F}'
+                | '\u{205F}'
+                | '\u{3000}'
+                | '\u{FEFF}'
+    )
+}
+
+/// The index past the JavaScript whitespace from `at`.
+fn skip_js_spaces(text: &str, at: usize) -> usize {
+    text[at..]
+        .char_indices()
+        .find(|&(_, c)| !is_js_space(c))
+        .map_or(text.len(), |(offset, _)| at + offset)
+}
+
+/// The scan of [`is_c_return_type_macro`] ran past its budget.
+pub(crate) struct OverBudget;
+
+/// Spend `n` steps of `budget`.
+fn spend(budget: &mut usize, n: usize) -> Result<(), OverBudget> {
+    crate::lang::c_mask::step(n);
+    *budget = budget.checked_sub(n).ok_or(OverBudget)?;
+    Ok(())
+}
+
+/// Where `(?:[^()]|\([^()]*\))*` from `at` stops: the body of a
+/// parenthesized list one level deep ends at a `)`, or at a `(` that opens a
+/// second level. `None` when the text ends first.
+fn shallow_paren_body_end(
+    bytes: &[u8],
+    mut at: usize,
+    budget: &mut usize,
+) -> Result<Option<usize>, OverBudget> {
+    while at < bytes.len() {
+        spend(budget, 1)?;
+        match bytes[at] {
+            b')' => return Ok(Some(at)),
+            b'(' => {
+                let mut inner = at + 1;
+                while inner < bytes.len() && !matches!(bytes[inner], b'(' | b')') {
+                    spend(budget, 1)?;
+                    inner += 1;
+                }
+                if bytes.get(inner) != Some(&b')') {
+                    // `[^()]` takes no `(`, so the body ends here.
+                    return Ok(Some(at));
+                }
+                at = inner + 1;
+            }
+            _ => at += 1,
+        }
+    }
+    Ok(None)
+}
+
+/// Whether what follows a function declarator's `)` at `from` is upstream's
+/// `C_DECLARATOR_TAIL_RE`: attributes (`__attribute__((format(printf, 1,
+/// 2)))`, an ALL-CAPS attribute macro, with or without arguments), then the
+/// body's `{` or a prototype's `;`.
+fn declarator_tail_ends(text: &str, from: usize, budget: &mut usize) -> Result<bool, OverBudget> {
+    let bytes = text.as_bytes();
+    let mut at = skip_js_spaces(text, from);
+    loop {
+        spend(budget, 1)?;
+        if bytes[at..].starts_with(b"__attribute__") {
+            let open = skip_js_spaces(text, at + "__attribute__".len());
+            if !bytes[open..].starts_with(b"((") {
+                return Ok(false);
+            }
+            match shallow_paren_body_end(bytes, open + 2, budget)? {
+                Some(close) if bytes[close..].starts_with(b"))") => {
+                    at = skip_js_spaces(text, close + 2);
+                    continue;
+                }
+                _ => return Ok(false),
+            }
+        }
+        if bytes.get(at).is_some_and(u8::is_ascii_uppercase) {
+            let mut end = at + 1;
+            while bytes
+                .get(end)
+                .is_some_and(|&b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            {
+                end += 1;
+            }
+            // `(?![\w$])` after the longest run: no lowercase letter or `$`.
+            if bytes
+                .get(end)
+                .is_some_and(|&b| b.is_ascii_lowercase() || b == b'$')
+            {
+                return Ok(false);
+            }
+            let open = skip_js_spaces(text, end);
+            if bytes.get(open) == Some(&b'(') {
+                // Without its arguments the macro leaves a `(` no item and
+                // no `{` or `;` can start.
+                match shallow_paren_body_end(bytes, open + 1, budget)? {
+                    Some(close) if bytes[close] == b')' => {
+                        at = skip_js_spaces(text, close + 1);
+                        continue;
+                    }
+                    _ => return Ok(false),
+                }
+            }
+            at = open;
+            continue;
+        }
+        return Ok(matches!(bytes.get(at), Some(b'{' | b';')));
+    }
+}
+
+/// Whether the line right above `line_start` leaves a declaration open
+/// (upstream `opensCDeclaration`): its code ends in a type's last token
+/// (`unsigned long`, `char *`, `size_t JEMALLOC_NOTHROW`). A blank line, a
+/// directive or a comment closes none. The line is read without its `\r`
+/// (upstream's `//.*$` keeps a CRLF line's comment, whose last word then
+/// reads as a type's).
+fn opens_c_declaration(text: &str, line_start: usize) -> bool {
+    if line_start == 0 {
+        return false;
+    }
+    let above = &text[..line_start - 1];
+    let from = above.rfind('\n').map_or(0, |at| at + 1);
+    let line = above[from..].strip_suffix('\r').unwrap_or(&above[from..]);
+    let line = line
+        .find("//")
+        .map_or(line, |comment| &line[..comment])
+        .trim();
+    !line.is_empty()
+        && !line.starts_with('#')
+        && line
+            .bytes()
+            .last()
+            .is_some_and(|last| last.is_ascii_alphanumeric() || last == b'_' || last == b'*')
+}
+
+/// Whether the column-0 macro call `MACRO(…)` starting at `line_start` (its
+/// argument list from `open` to `end`, the next code at `next`) is the
+/// return type of the function declared right after it, not markup
+/// (upstream #2773 `isCReturnTypeMacro`): cJSON's `CJSON_PUBLIC(char *)
+/// cJSON_Print(const cJSON *item)`, libgit2's `GIT_EXTERN(int)
+/// git_blob_dup(…);`, which tree-sitter-c reads as a
+/// `macro_type_specifier`.
+/// - its one argument reads as a type, so `ATTR_FORMAT(1, 2)` and
+///   `REDIS_NO_SANITIZE("bounds")` are markup;
+/// - only the function's declarator follows: a name, its parameter list,
+///   attributes, then `{` or `;`. Markup is followed by a declaration with a
+///   type of its own (`ATTR(x) void f(void);`);
+/// - the line above leaves no declaration open: jemalloc writes the type
+///   there (`size_t JEMALLOC_NOTHROW\nJEMALLOC_ATTR(pure)\nje_sallocx(…) {`),
+///   and that macro is the attribute it looks like.
+///
+/// The parameter list is read up to its `)`, or a `;`, `{` or `}` before it,
+/// so one candidate can read far; the pass gives all its candidates one
+/// budget in proportion to the text, and [`OverBudget`] stops it.
+pub(crate) fn is_c_return_type_macro(
+    text: &str,
+    line_start: usize,
+    open: usize,
+    end: usize,
+    next: usize,
+    budget: &mut usize,
+) -> Result<bool, OverBudget> {
+    let argument = &text[open + 1..end - 1];
+    spend(budget, argument.len() + 1)?;
+    let mut chars = argument.chars().skip_while(|&c| is_js_space(c));
+    let reads_as_type = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '*' || is_js_space(c));
+    if !reads_as_type {
+        return Ok(false);
+    }
+    let bytes = text.as_bytes();
+    if !bytes
+        .get(next)
+        .is_some_and(|&b| b.is_ascii_alphabetic() || b == b'_')
+    {
+        return Ok(false);
+    }
+    let mut name_end = next + 1;
+    while bytes
+        .get(name_end)
+        .is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        name_end += 1;
+    }
+    let parameters = skip_js_spaces(text, name_end);
+    if bytes.get(parameters) != Some(&b'(') {
+        return Ok(false);
+    }
+    let mut depth = 0usize;
+    let mut close = None;
+    for (at, &byte) in bytes.iter().enumerate().skip(parameters) {
+        spend(budget, 1)?;
+        match byte {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(at);
+                    break;
+                }
+            }
+            b';' | b'{' | b'}' => return Ok(false),
+            _ => {}
+        }
+    }
+    let Some(close) = close else {
+        return Ok(false);
+    };
+    Ok(declarator_tail_ends(text, close + 1, budget)? && !opens_c_declaration(text, line_start))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -540,6 +765,98 @@ mod tests {
             assert_eq!(pre_parsed.len(), source.len(), "{source:?}");
             assert!(!parses_with_errors(&pre_parsed), "{pre_parsed:?}");
         }
+    }
+
+    fn annotations(source: &str) -> String {
+        crate::lang::cpp::blank_c_annotation_macro_calls(source)
+    }
+
+    /// `text` as spaces, a space for each byte, line breaks kept.
+    fn blanked(text: &str) -> String {
+        text.bytes()
+            .map(|b| {
+                if b == b'\n' || b == b'\r' {
+                    char::from(b)
+                } else {
+                    ' '
+                }
+            })
+            .collect()
+    }
+
+    /// Upstream c-macro-return-types' blank cases: a return-type macro
+    /// stays; markup goes, with no type of its own, before a declaration
+    /// with one, under a type on the line above, or before a statement.
+    #[test]
+    fn a_return_type_macro_stays_and_markup_goes() {
+        for kept in [
+            "CJSON_PUBLIC(char *) cJSON_Print(const cJSON *item)\n{\n}\n",
+            "GIT_EXTERN(int) git_blob_dup(git_blob **out, git_blob *source);\n",
+            "GIT_INLINE(void) git_free(void *p)\n{\n}\n",
+            "EXPORT(int) checked_sum(int a, int b) __attribute__((warn_unused_result));\n",
+            "EXPORT(const char *)\nlabel_for(int id)\n{\n}\n",
+            "API(int) f(int a) NONNULL(1) WARN_UNUSED {\n}\n",
+            "// a comment\r\nEXPORT(int) after_a_comment(void);\r\n",
+        ] {
+            assert_eq!(annotations(kept), kept, "{kept:?}");
+        }
+        for (source, markup) in [
+            (
+                "ATTR_FORMAT(1, 2)\nvoid log_line(const char *fmt, ...);\n",
+                "ATTR_FORMAT(1, 2)",
+            ),
+            ("ATTR(cold) void die(void);\n", "ATTR(cold)"),
+            (
+                "size_t JEMALLOC_NOTHROW\nJEMALLOC_ATTR(pure)\nje_sallocx(const void *ptr, int flags) {\n}\n",
+                "JEMALLOC_ATTR(pure)",
+            ),
+            (
+                "void f(void) {\n    FOREACH(node) visit(node);\n}\n",
+                "FOREACH(node)",
+            ),
+            (
+                "REDIS_NO_SANITIZE(\"bounds\")\nint key_slot(const char *key);\n",
+                "REDIS_NO_SANITIZE(\"bounds\")",
+            ),
+            ("EXPORT(int) f(void) lowercase_attr;\n", "EXPORT(int)"),
+            ("ATTR(\"é\")\nvoid die(void);\n", "ATTR(\"é\")"),
+        ] {
+            assert_eq!(
+                annotations(source),
+                source.replacen(markup, &blanked(markup), 1),
+                "{source:?}"
+            );
+        }
+        // Spaces for a character other than ASCII would move the column of
+        // the declaration after it on its line.
+        let same_line = "ATTR(\"é\") void die(void);\n";
+        assert_eq!(annotations(same_line), same_line);
+    }
+
+    /// Candidates whose parameter lists never close each read to the end;
+    /// past a budget in proportion to the text the pass leaves the text as
+    /// written, and its steps stay within that budget.
+    #[test]
+    fn the_return_type_reading_stays_within_a_budget_in_proportion_to_the_text() {
+        let open = "A(int) f(\n".repeat(5_000);
+        crate::lang::c_mask::take_steps();
+        assert_eq!(annotations(&open), open);
+        let steps = crate::lang::c_mask::take_steps();
+        assert!(
+            steps <= 4 * open.len() + 4097,
+            "{steps} steps for {} bytes",
+            open.len()
+        );
+        // A file of ordinary definitions reads well within it.
+        let mut many = String::new();
+        for at in 0..2_000 {
+            many.push_str(&format!(
+                "ATTR_FORMAT(1, 2)\nEXPORT(int) f{at}(int a, int b)\n{{\n    return a;\n}}\n"
+            ));
+        }
+        let out = annotations(&many);
+        assert_eq!(out.matches("EXPORT(int)").count(), 2_000);
+        assert_eq!(out.matches("ATTR_FORMAT").count(), 0);
     }
 
     #[test]

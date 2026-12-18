@@ -102,6 +102,9 @@ impl LanguageSpec for CSpec {
         let blanked = blank_c_designated_macro_args(source);
         // Upstream's deferral round 2 (#1353), in its order.
         let blanked = crate::lang::c_preparse::blank_c_round_two(&blanked);
+        // Markup macro calls before a declaration, a macro that is the
+        // function's return type kept (#1346, #2773).
+        let blanked = crate::lang::cpp::blank_c_annotation_macro_calls(&blanked);
         // A macro alone on its line, by C's rules (#1346, #2709).
         let blanked = crate::lang::cpp_preparse::blank_lone_macro_lines_with(
             &blanked,
