@@ -2360,34 +2360,49 @@ to match.
   going on into it, where colby reads every directive as ending at its line
   (#2709); the C++ blank of a macro opening a declaration takes such a macro
   when a declaration follows. The lone-macro blank keeps the nearest line of
-  code above as it goes, so in C, C++ and Objective-C a run of macros alone
-  on their lines takes time in proportion to the run; colby walks back from
-  each one over the lines it has blanked, reading the run again at each, to
-  the same output. C runs the C++ blank of a line-leading macro call before a
-  declaration (#2773) with two readings that were C++'s alone before: it
-  matches a call and pairs its parentheses in code only, past comments,
-  literals and directives, where colby skips quoted text only (`ATTR(x /* )
-  */) int h(void);` loses `ATTR(…)` here and keeps it in colby); and past a
-  call that no declaration follows it goes on after the call's `)`, where
-  colby goes on inside its arguments (a line-leading `ATTR(x) int f(void);`
-  inside a `LIST(…)` call stays here and goes in colby). Both stay as C++
-  has them: one pass serves both languages, a parenthesis in a comment or
-  literal is no code tree-sitter reads, and the scan reads a call's arguments
-  once. jemalloc's tests write `TEST_BEGIN(test_x) {` at file scope; with the
-  `TEST_END` above it blanked, C reads a function named by its declarator,
-  `(test_x)`, with no reference to `TEST_BEGIN`, as colby does: no
-  difference. The C, C++ and Objective-C rewrites ported from
-  colby leave a span as written where spaces for a character other than ASCII
-  would move the UTF-16 column of the code after it on its line: the walker
-  reads columns from the rewritten text, and colby, counting UTF-16 code
-  units, blanks it. The C return-type macro check reads the line above
-  without its `\r` (colby's `//.*$` keeps a CRLF line's comment, whose last
-  word then reads as an open declaration) and reads at most four times the
-  text's length in all, past which the C markup blank leaves the file as
-  written. A line ended by `\r` alone breaks no line for the C passes' line
-  rules or line-leading matches, where colby's multiline `^` starts a line
-  after it (`lang/cpp.rs`, `lang/cpp_preparse.rs`, `lang/c_preparse.rs`,
-  `lang/c_statement_macros.rs`, `lang/foundation_enums.rs`).
+  code above as it goes, so in C, C++ and Objective-C that pass reads a run of
+  macros alone on their lines in time in proportion to the run; colby walks
+  back from each one over the lines it has blanked, reading the run again at
+  each, to the same output. C++'s whole pre-parse still takes time in
+  proportion to the square of a run of capitalised macro lines: its leading
+  attribute blank (`blank_cpp_leading_attribute_macros`, in place since
+  v0.55.0 and shaped as colby's `blankCppLeadingAttributeMacros`) reads the
+  rest of the run again from each line it starts at. C runs the C++ blank of a
+  line-leading macro call before a declaration (#2773) with two readings that
+  were C++'s alone before: it matches a call and pairs its parentheses in code
+  only, past comments, literals and directives, where colby skips quoted text
+  only (`ATTR(x /* ) */) int h(void);` loses `ATTR(…)` here and keeps it in
+  colby); and past a call that no declaration follows it goes on after the
+  call's `)`, where colby goes on inside its arguments (a line-leading
+  `ATTR(x) int f(void);` inside a `LIST(…)` call stays here and goes in
+  colby). Both stay as C++ has them: one pass serves both languages, a
+  parenthesis in a comment or literal is no code tree-sitter reads, and the
+  scan reads a call's arguments once. As in colby, this blank also takes an
+  indented call with no `;` in a function body when the code after it starts
+  like a declaration, with a letter: redis's `GET_NUMERIC_TYPE(x)` above an
+  `if (…)` in `config.c` goes, so the functions that write it lose their
+  reference to the macro, a loss of recall colby shares. jemalloc's tests
+  write `TEST_BEGIN(test_x) {` at file scope; with the `TEST_END` above it
+  blanked, C reads a function named by its declarator, `(test_x)`, with no
+  reference to `TEST_BEGIN`, as colby does: no difference. Opening a damaged C
+  `#if` group whose branches each balance blanks the group's own directive
+  lines only, as colby does; where that leaves `#define` or `#undef` lines
+  inside an initializer list outside any group, tree-sitter-c 0.24.2 drops the
+  whole declaration, and colby, with its tree-sitter-c 0.20 WASM grammar,
+  keeps it on the same rewritten text (betaflight's `quadSpiDefaultConfig[]`
+  table in `pg/bus_quadspi.c` and the references in it go here and stay in
+  colby). The C, C++ and Objective-C rewrites ported from colby leave a span
+  as written where spaces for a character other than ASCII would move the
+  UTF-16 column of the code after it on its line: the walker reads columns
+  from the rewritten text, and colby, counting UTF-16 code units, blanks it.
+  The C return-type macro check reads the line above without its `\r` (colby's
+  `//.*$` keeps a CRLF line's comment, whose last word then reads as an open
+  declaration) and reads at most four times the text's length in all, past
+  which the C markup blank leaves the file as written. A line ended by `\r`
+  alone breaks no line for the C passes' line rules or line-leading matches,
+  where colby's multiline `^` starts a line after it (`lang/cpp.rs`,
+  `lang/cpp_preparse.rs`, `lang/c_preparse.rs`, `lang/c_statement_macros.rs`,
+  `lang/c_conditionals.rs`, `lang/foundation_enums.rs`).
 - **CFML fragments.** A `<cfscript>` or `<cfquery>` body is walked in the
   file's own tree, so its ids and columns are the file's (colby re-parses the
   text and shifts its lines); a function re-kinded as a method gets a method's
