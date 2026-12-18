@@ -1211,7 +1211,8 @@ declarations mention them and over the classes deriving from a class whose
 bases changed, since an alias lookup reads those declarations by name across
 the project; a class-like type or enum that came or went under any name, with
 the classes deriving from it and the aliases whose declarations may name it
-or whose constructions may pick it as the only class of the type they write,
+or whose constructions may pick it as the only class of the type they write
+(a typedef's type read from its first declarator, as the resolver reads it),
 re-resolves, in each unchanged C or C++ file whose text or whose same-stem
 header's text mentions one, only the references whose lookup may now find it,
 or no longer find it, at their sites: a base naming it, looked up from the
@@ -1236,7 +1237,10 @@ from the global scope, or by the only-namesake fallback when no scope around
 the call holds another declaration of the name. Before any of that, each such
 file is told as a whole, from its text and the nodes the store holds for all
 of them at once (and, when its text may change it, again from its code, a
-name or a mark in a comment being none): a file is left alone when none of its or its same-stem
+name or a mark in a comment being none; its usings are read from the text
+either way, as the resolver reads them, with comments as white space and a
+literal's text kept, so a using a string or a raw string holds, or one on the
+rest of a line past `'"'`, counts): a file is left alone when none of its or its same-stem
 headers' nodes is in the type's namespace, no text writes a path through the
 namespace to the type or ends a using or a namespace alias with the
 namespace, no text writes the type `::`-qualified alone, as a template's
@@ -1254,8 +1258,9 @@ method a C or C++
 class gains re-resolves, at their sites and however many references share
 its name's tail, the parked calls of its name through receivers the same
 reading types with the class, a class deriving from it or an alias naming
-them, since a typed call on a class that surely lacks a method waits
-unresolved; a C or C++ file whose namespace row moved (a namespace alias or a
+them, and those qualified past such a class (`Foo::Make()`, `&Foo::Make`),
+the method it gained being the member they reach, since a typed call on a
+class that surely lacks a method waits unresolved; a C or C++ file whose namespace row moved (a namespace alias or a
 namespace macro definition that came, went or changed, with the names its body
 writes, or a changed use of an opener or closer, with the namespaces it opens,
 closed over every alias and macro whose body names a seed) sends every
