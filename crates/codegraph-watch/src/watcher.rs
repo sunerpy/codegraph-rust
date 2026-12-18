@@ -1100,6 +1100,8 @@ struct AfterScan(Mutex<Option<Box<dyn FnOnce() + Send>>>);
 
 #[cfg(test)]
 impl AfterScan {
+    /// Only the Linux live case sets one.
+    #[cfg(target_os = "linux")]
     fn set(&self, change: impl FnOnce() + Send + 'static) {
         *self.0.lock().unwrap() = Some(Box::new(change));
     }
