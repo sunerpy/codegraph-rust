@@ -803,6 +803,9 @@ impl CppChanges {
         // no method walk follows) and the aliases naming them.
         let mut gained: BTreeMap<String, Seeds> = BTreeMap::new();
         for (method, owners) in gained_methods {
+            // A name past an owner reaches a member of its last name only
+            // (`Foo::Make`): the method it gained.
+            let members: BTreeSet<String> = [method.clone()].into();
             let seeds = gained.entry(method).or_default();
             for owner in owners {
                 let mut files: Vec<String> = snapshot
@@ -834,7 +837,7 @@ impl CppChanges {
                     narrowable,
                     macro_prefixed,
                     came: true,
-                    members: BTreeSet::new(),
+                    members: members.clone(),
                 });
             }
             seeds.close(&bases, &aliases, None, &mut |target, base| {
