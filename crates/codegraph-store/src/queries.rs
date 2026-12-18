@@ -34,6 +34,13 @@ macro_rules! synthesized_edge {
 
 pub(crate) const SQLITE_PARAM_CHUNK_SIZE: usize = 500;
 
+/// The needles one statement of [`Store::stored_ref_names_through`] tests a
+/// name against: each is one `instr` term of an `OR`, whose parse tree
+/// grows a level per term, and SQLite refuses a tree deeper than 1000
+/// (`SQLITE_MAX_EXPR_DEPTH`). 200 leaves room for the rest of the filter
+/// and leaves 300 of [`SQLITE_PARAM_CHUNK_SIZE`] parameters for paths.
+pub(crate) const NEEDLES_PER_STATEMENT: usize = 200;
+
 /// Env var name (#1231): set to `1` to opt out of bulk-index WAL-checkpoint
 /// deferral and keep SQLite's default `wal_autocheckpoint` interval.
 pub const CODEGRAPH_NO_WAL_DEFER: &str = "CODEGRAPH_NO_WAL_DEFER";
@@ -2516,9 +2523,15 @@ impl Store {
     /// name holds one of `needles` (`instr`, case-sensitive) and that read a
     /// name through another: a member access or a qualifier (the name holds
     /// `.`, `->` or `::`). At once, by file, each file's in
-    /// [`Self::stored_refs_of_file`] order. For a lane that tells from the
-    /// references naming a type through another name whether a file can be
-    /// left alone. No needle, no rows.
+    /// [`Self::stored_refs_of_file`] order, a row once however many needles
+    /// it holds. For a lane that tells from the references naming a type
+    /// through another name whether a file can be left alone. No needle, no
+    /// rows.
+    ///
+    /// A statement tests at most [`NEEDLES_PER_STATEMENT`] needles, so the
+    /// `OR` of their tests stays inside SQLite's expression depth, and the
+    /// paths and needles of one fill at most [`SQLITE_PARAM_CHUNK_SIZE`]
+    /// parameters per table.
     pub fn stored_ref_names_through(
         &self,
         file_paths: &[String],
@@ -2531,6 +2544,26 @@ impl Store {
         let mut unique = file_paths.to_vec();
         unique.sort_unstable();
         unique.dedup();
+        // Each file's rows by their order key: (id, table), the unresolved
+        // table's first, as one statement's ORDER BY gives them.
+        let mut rows_of: HashMap<String, BTreeMap<(i64, u8), StoredRefName>> = HashMap::new();
+        for needles in needles.chunks(NEEDLES_PER_STATEMENT) {
+            self.stored_ref_names_through_chunk(&unique, needles, &mut rows_of)?;
+        }
+        for (file, rows) in rows_of {
+            out.insert(file, rows.into_values().collect());
+        }
+        Ok(out)
+    }
+
+    /// [`Self::stored_ref_names_through`] for at most
+    /// [`NEEDLES_PER_STATEMENT`] `needles`, into `rows_of`.
+    fn stored_ref_names_through_chunk(
+        &self,
+        unique: &[String],
+        needles: &[String],
+        rows_of: &mut HashMap<String, BTreeMap<(i64, u8), StoredRefName>>,
+    ) -> rusqlite::Result<()> {
         let chunk_size = SQLITE_PARAM_CHUNK_SIZE.saturating_sub(needles.len()).max(1);
         let names = needles
             .iter()
@@ -2546,10 +2579,9 @@ impl Store {
                  OR instr(reference_name, '->') > 0 OR instr(reference_name, '::') > 0)"
             );
             let sql = format!(
-                "SELECT file_path, id, from_node_id, reference_name, reference_kind, line, col \
+                "SELECT file_path, id, from_node_id, reference_name, reference_kind, line, col, 0 \
                  FROM unresolved_refs WHERE {filter} UNION ALL SELECT file_path, id, from_node_id, \
-                 reference_name, reference_kind, line, col FROM resolved_refs WHERE {filter} \
-                 ORDER BY file_path, id"
+                 reference_name, reference_kind, line, col, 1 FROM resolved_refs WHERE {filter}"
             );
             let mut params: Vec<&dyn ToSql> = Vec::with_capacity(2 * (chunk.len() + needles.len()));
             for _ in 0..2 {
@@ -2566,6 +2598,7 @@ impl Store {
                 };
                 Ok((
                     row.get::<_, String>(0)?,
+                    (row.get::<_, i64>(1)?, row.get::<_, u8>(7)?),
                     StoredRefName {
                         site: ReferenceSite {
                             from_node_id: row.get(2)?,
@@ -2578,11 +2611,11 @@ impl Store {
                 ))
             })?;
             for row in rows {
-                let (file, reference) = row?;
-                out.entry(file).or_default().push(reference);
+                let (file, key, reference) = row?;
+                rows_of.entry(file).or_default().insert(key, reference);
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Ports `getUnresolvedReferencesByFiles` from `upstream db/queries.ts:1663-1694`.
