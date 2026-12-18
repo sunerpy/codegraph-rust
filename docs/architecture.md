@@ -945,11 +945,14 @@ again with every watch; only a stream still stopped once a start or a link
 change has asked for every watch reports DISABLED. A directory that arrives
 whole is walked and its files join the batch; one holding more than 500
 escalates like a dropped event. On Linux and macOS an idle watcher that knows a
-symlink reads each link again once a minute, as the scan reads it, because a
-change to a directory above a link target outside the project sends no event:
-a link that stopped or started resolving that way makes the watcher read the
-links from the scan again, and when they differ it watches them again and runs
-one full reconcile, without RECOVERING. A watched directory that is removed or moved
+symlink reads each link again once a minute, as the scan reads it: each link
+the scan met, followed or not, and each in a watched directory, but none the
+scan prunes by its name. A change to a directory above a link target outside
+the project sends no event: a link that stopped or started resolving that way
+makes the watcher read the links from the scan again, and when they differ it
+watches them again and runs one full reconcile, without RECOVERING; when they
+do not, a followed file link that now leads to another file syncs as an edit
+at its path. A watched directory that is removed or moved
 away, or whose permissions or owner change, escalates to the full reconcile as
 well, without RECOVERING, because the tracked files under it may send no events
 of their own. On Linux, where inotify reports every attribute change alike, a

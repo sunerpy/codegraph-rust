@@ -2538,14 +2538,22 @@ are picked up by the next full `sync`. No watch covers a directory above the
 target of a link that leads outside the project either, so a change to its
 permissions or its name sends no event, though it can make the link stop or
 start resolving: the directory above the link's target loses its search bit or
-is renamed, or gets the bit or the name back. On Linux and macOS an idle
-watcher therefore reads every link it knows again once a minute, judging each
-as indexing does, and finds such a change within one of those rechecks. When
-the links the index follows, or the directories they lead to, then differ, it
-watches the links again and runs one full reconcile; a link that reads as
-before costs a few system calls and schedules nothing, and a project without a
-symlink is not rechecked. On Windows, which runs no link recheck, such a change
-waits for the drift sentinel's next check or the next full `sync`.
+is renamed, or gets the bit or the name back. The same goes for a link below a
+followed directory link, and for a link outside the project that a file
+symlink leads through when it is made to lead to another file. On Linux and
+macOS an idle watcher therefore reads again, once a minute, every link that
+indexing met, followed or not, and every link in a watched directory, judging
+each as indexing does, and finds such a change within one of those rechecks. A
+link that indexing skips by its name, such as a link named `node_modules`, is
+never read. When the links the index follows, or the directories they lead to,
+then differ, the watcher watches the links again and runs one full reconcile;
+when they do not, a followed file symlink that now leads to another file is
+synced as an edit at its path would be. A link that reads as before schedules
+nothing and costs a dozen or so system calls per recheck, more the deeper its
+path, because resolving a link reads each directory on its path as a possible
+link. A project without a symlink is not rechecked. On Windows, which runs no
+link recheck, such a change waits for the drift sentinel's next check or the
+next full `sync`.
 
 On macOS a followed directory link that leads out of the project needs an
 FSEvents stream root of its own, as the project root does, and the FSEvents
