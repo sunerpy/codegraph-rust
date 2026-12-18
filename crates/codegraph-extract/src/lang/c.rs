@@ -105,6 +105,8 @@ impl LanguageSpec for CSpec {
         // Markup macro calls before a declaration, a macro that is the
         // function's return type kept (#1346, #2773).
         let blanked = crate::lang::cpp::blank_c_annotation_macro_calls(&blanked);
+        // An iterator macro before its block (#1346).
+        let blanked = crate::lang::c_statement_macros::blank_c_statement_macro_calls(&blanked);
         // A macro alone on its line, by C's rules (#1346, #2709).
         let blanked = crate::lang::cpp_preparse::blank_lone_macro_lines_with(
             &blanked,

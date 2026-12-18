@@ -9,6 +9,7 @@ mod c;
 mod c_family_preparse_tests;
 mod c_mask;
 mod c_preparse;
+mod c_statement_macros;
 mod cfml;
 mod cpp;
 pub(crate) mod cpp_brace_scopes;

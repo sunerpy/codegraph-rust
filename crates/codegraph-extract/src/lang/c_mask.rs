@@ -1,7 +1,7 @@
 //! The lexical views upstream's C and Objective-C pre-parse passes read
-//! (`maskCppRawStrings`' scan and `maskCppCode` in `c-cpp.ts`), each one
-//! forward scan over the bytes, so a pass ported from upstream reads
-//! comments, literals and directives where upstream does.
+//! (`maskCppRawStrings` and `maskCppCode` in `c-cpp.ts`), each one forward
+//! scan over the bytes, so a pass ported from upstream reads comments,
+//! literals and directives where upstream does.
 //!
 //! The scans keep every byte offset: a byte they hide becomes a space, a
 //! `0x01` or a `0x00`, and a line break stays. Each byte is read a bounded
@@ -166,6 +166,66 @@ pub(crate) fn raw_string_spans(src: &[u8]) -> Vec<(usize, usize)> {
         at += 1;
     }
     spans
+}
+
+/// `source` with its raw string literals hidden from the line scans, line
+/// breaks kept (upstream `maskCppRawStrings`), and the way back.
+pub(crate) struct RawStrings {
+    spans: Vec<(usize, usize)>,
+}
+
+impl RawStrings {
+    /// The masked text, each raw string's bytes `0x00` but its line breaks,
+    /// and the spans to restore; `None` when `source` has no raw string.
+    pub(crate) fn mask(source: &str) -> Option<(String, Self)> {
+        let spans = raw_string_spans(source.as_bytes());
+        if spans.is_empty() {
+            return None;
+        }
+        let mut bytes = source.as_bytes().to_vec();
+        for &(start, end) in &spans {
+            for byte in &mut bytes[start..end] {
+                step(1);
+                if !matches!(*byte, b'\n' | b'\r') {
+                    *byte = 0;
+                }
+            }
+        }
+        let masked = String::from_utf8(bytes).ok()?;
+        Some((masked, Self { spans }))
+    }
+
+    /// `blanked` (a pass's output over the masked text) with each raw string
+    /// byte the pass left `0x00` back as `original` wrote it.
+    pub(crate) fn restore(&self, original: &str, blanked: String) -> String {
+        if blanked.len() != original.len() {
+            return original.to_string();
+        }
+        let mut bytes = blanked.into_bytes();
+        for &(start, end) in &self.spans {
+            for at in start..end {
+                step(1);
+                if bytes[at] == 0 {
+                    bytes[at] = original.as_bytes()[at];
+                }
+            }
+        }
+        String::from_utf8(bytes).unwrap_or_else(|_| original.to_string())
+    }
+}
+
+/// Run `pass` over `source` with its raw strings masked, then restore them.
+pub(crate) fn with_raw_strings_masked(source: &str, pass: impl FnOnce(&str) -> String) -> String {
+    match RawStrings::mask(source) {
+        None => pass(source),
+        Some((masked, raw)) => {
+            let out = pass(&masked);
+            if out == masked {
+                return source.to_string();
+            }
+            raw.restore(source, out)
+        }
+    }
 }
 
 /// What [`scan_comments_and_literals`] found a byte to be.
@@ -345,6 +405,13 @@ mod tests {
     fn raw_strings_are_found_past_comments_and_literals() {
         let src = "f(R\"T(a ) b\n)T\") /* R\"(x */ \"R\\\"(y\" xR\"(z)\";\n";
         assert_eq!(raw_string_spans(src.as_bytes()), vec![(2, 15)]);
+        let (masked, raw) = RawStrings::mask(src).expect("a raw string");
+        assert_eq!(masked.len(), src.len());
+        assert!(
+            masked.starts_with("f(\0\0\0\0\0\0\0\0\0\n\0\0\0)"),
+            "{masked:?}"
+        );
+        assert_eq!(raw.restore(src, masked.clone()), src);
         // A raw string left open runs to the end.
         assert_eq!(raw_string_spans(b"x = R\"(open"), vec![(4, 11)]);
     }
