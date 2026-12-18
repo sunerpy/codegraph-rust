@@ -1835,14 +1835,11 @@ fn code_brackets_balance(text: &str) -> bool {
                     let end = (contents_end + raw_close.len()).min(bytes.len());
                     for (offset, &byte) in bytes[at + 1..end].iter().enumerate() {
                         let in_contents = at + 1 + offset < contents_end;
+                        let closes = matches!(byte, b')' | b']' | b'}');
                         match byte {
                             b'{' | b'}' if in_contents => {}
                             b'(' | b'[' | b'{' => open.push(byte),
-                            b')' | b']' | b'}' => {
-                                if !close(&mut open, byte) {
-                                    return false;
-                                }
-                            }
+                            _ if closes && !close(&mut open, byte) => return false,
                             _ => {}
                         }
                     }
@@ -5257,7 +5254,7 @@ pub(crate) mod tests {
             let mut line = String::new();
             for part in parts {
                 line.push_str(&pick(&mut texts, part));
-                if texts.next() % 4 == 0 {
+                if texts.next().is_multiple_of(4) {
                     line.push_str(&pick(&mut texts, &noise));
                 }
             }
