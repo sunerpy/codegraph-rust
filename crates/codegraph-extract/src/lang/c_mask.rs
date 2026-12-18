@@ -1,7 +1,7 @@
 //! The lexical views upstream's C and Objective-C pre-parse passes read
-//! (`maskCppRawStrings` and `maskCppCode` in `c-cpp.ts`), each one forward
-//! scan over the bytes, so a pass ported from upstream reads comments,
-//! literals and directives where upstream does.
+//! (`maskCppRawStrings`, `maskCppCommentsAndLiterals` and `maskCppCode` in
+//! `c-cpp.ts`), each one forward scan over the bytes, so a pass ported from
+//! upstream reads comments, literals and directives where upstream does.
 //!
 //! The scans keep every byte offset: a byte they hide becomes a space, a
 //! `0x01` or a `0x00`, and a line break stays. Each byte is read a bounded
@@ -284,6 +284,21 @@ fn scan_comments_and_literals(src: &[u8], mut mark: impl FnMut(usize, usize, Lex
     }
 }
 
+/// `src` with comments and string or character literals as spaces, line
+/// breaks kept (upstream `maskCppCommentsAndLiterals`).
+pub(crate) fn comments_and_literals(src: &[u8]) -> Vec<u8> {
+    let mut out = src.to_vec();
+    scan_comments_and_literals(src, |start, end, _| {
+        for byte in &mut out[start..end] {
+            step(1);
+            if !matches!(*byte, b'\n' | b'\r') {
+                *byte = b' ';
+            }
+        }
+    });
+    out
+}
+
 /// Whether a line starts at `at` for a JavaScript multiline `^`: at the
 /// text's start or after `\n`, `\r`, U+2028 or U+2029.
 fn js_line_start(src: &[u8], at: usize) -> bool {
@@ -370,6 +385,20 @@ mod tests {
     }
 
     #[test]
+    fn comments_and_literals_mask_like_upstream() {
+        let src = "a /* b\n c */ d // e \\\n f\ng \"h\\\"i\" 1'000 'j' u8'k' x'l'\n";
+        assert_eq!(
+            text(comments_and_literals(src.as_bytes())),
+            "a     \n      d       \n  \ng        1'000           x'l'\n"
+        );
+        // An open literal runs to the end, past its line.
+        assert_eq!(
+            text(comments_and_literals(b"x = \"open\nint y;")),
+            "x =      \n      "
+        );
+    }
+
+    #[test]
     fn code_masks_directives_with_their_continuations() {
         let src = "#define A \\\n  b\n  # if X\nint c = \"#d\";\n";
         assert_eq!(
@@ -392,6 +421,8 @@ mod tests {
             let spans = raw_string_spans(src.as_bytes());
             assert_eq!(spans.len(), repeat);
             assert!(take_steps() <= 4 * len + 16, "raw strings over {len} bytes");
+            comments_and_literals(src.as_bytes());
+            assert!(take_steps() <= 4 * len + 16, "comments over {len} bytes");
             code(src.as_bytes());
             assert!(take_steps() <= 6 * len + 16, "code over {len} bytes");
             let open = format!("{src}R\"(never closed");

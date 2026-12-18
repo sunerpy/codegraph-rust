@@ -1,5 +1,6 @@
 //! C macro calls in statement position: an iterator macro followed by its
-//! block (upstream #1346 `blankCStatementMacroCalls`).
+//! block (upstream #1346 `blankCStatementMacroCalls`) and a block macro in
+//! capitals (`cbd9817f`).
 
 use std::sync::OnceLock;
 
@@ -61,17 +62,19 @@ fn scan_close(line: &[u8], from: usize, mut depth: usize, bail_on_terminators: b
     Close::Open(depth)
 }
 
-/// Blank a C iterator-macro call in statement position: `ql_foreach(iter,
-/// &arena->tcache_ql, link) { … }` (jemalloc), `list_for_each_entry(pos,
-/// head, member) { … }` (the Linux kernel). A call followed by a brace block
+/// Blank a C macro call in statement position: an iterator macro followed
+/// by its block — `ql_foreach(iter, &arena->tcache_ql, link) { … }`
+/// (jemalloc), `list_for_each_entry(pos, head, member) { … }` (the Linux
+/// kernel) — or an all-caps block macro, `ATOMIC_BLOCK(NVIC_PRIO_MAX) {`
+/// (betaflight). A call followed by a brace block
 /// is no C statement, so tree-sitter-c recovers at every use, often by
 /// reading `name(args) { … }` as a K&R function nested in the one around it.
 /// Blanking the call leaves the block as a bare compound statement.
 ///
 /// Matched tightly (C only): the call is indented (a column-0 `name(args) {`
-/// is an implicit-int function definition); its name is lowercase, never a
-/// control keyword (a constructor, if the file is C++, is PascalCase); its
-/// parentheses close on its line, or within five lines with no `;`, `{` or
+/// is an implicit-int function definition); its name is lowercase or all
+/// capitals, never a control keyword, and never PascalCase (a constructor,
+/// if the file is C++); its parentheses close on its line, or within five lines with no `;`, `{` or
 /// `}` on the way (string literals skipped); after them comes `{`, or the
 /// line ends and the next line of code starts with a letter, `_` or `{`.
 ///
@@ -89,7 +92,8 @@ pub(crate) fn blank_c_statement_macro_calls(source: &str) -> String {
 fn blank_statement_macro_calls(source: &str) -> String {
     static HEAD: OnceLock<Regex> = OnceLock::new();
     let head = HEAD.get_or_init(|| {
-        Regex::new(r"^[ \t]+([a-z_][a-z0-9_]*)[ \t]*\(").expect("C statement macro head")
+        Regex::new(r"^[ \t]+([a-z_][a-z0-9_]*|[A-Z_][A-Z0-9_]*)[ \t]*\(")
+            .expect("C statement macro head")
     });
     let bytes = source.as_bytes();
     let mut line_starts = vec![0usize];
@@ -252,7 +256,7 @@ mod tests {
             "void g(int x) {\n\twhile (x) {\n\t\tx--;\n\t}\n}\n",
             "void f(void) {\n\tdo_thing(a,\n\t\t b);\n}\n",
             "void g(int a) {\n\tif (check(a,\n\t\t  a)) {\n\t\tuse(a);\n\t}\n}\n",
-            "void h(void) {\n\tFOREACH(x) {\n\t\tuse(x);\n\t}\n}\n",
+            "void h(void) {\n\tForEach(x) {\n\t\tuse(x);\n\t}\n}\n",
         ] {
             assert_eq!(blank_c_statement_macro_calls(untouched), untouched);
         }
@@ -264,6 +268,20 @@ mod tests {
             "{out:?}"
         );
         assert!(out.contains("use(p);"), "{out:?}");
+    }
+
+    /// A block macro in capitals goes as an iterator macro does
+    /// (`cbd9817f`); PascalCase stays.
+    #[test]
+    fn blanks_a_block_macro_in_capitals() {
+        let src = "static bool markBusy(void)\n{\n    ATOMIC_BLOCK(NVIC_PRIO_MAX) {\n        busy = true;\n    }\n    return true;\n}\n";
+        let out = blank_c_statement_macro_calls(src);
+        assert_eq!(out.len(), src.len());
+        assert!(
+            !out.contains("ATOMIC_BLOCK") && !out.contains("NVIC_PRIO_MAX"),
+            "{out:?}"
+        );
+        assert!(out.contains("        busy = true;"), "{out:?}");
     }
 
     /// A text of heads whose calls never close reads each line at most six

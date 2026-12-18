@@ -118,10 +118,15 @@ impl LanguageSpec for CSpec {
         } else {
             blanked
         };
-        // Every directive line as written (upstream #1346), then the one pass
-        // that edits a `#define` on purpose.
-        crate::lang::c_preparse::blank_c_named_variadic_define_dots(
+        // Every directive line as written (upstream #1346), then the passes
+        // that edit directive lines on purpose: a named-variadic `#define`'s
+        // dots, and a damaged `#if` group's directives (`cbd9817f`).
+        let restored = crate::lang::c_preparse::blank_c_named_variadic_define_dots(
             &crate::lang::cpp_preparse::restore_directive_lines(source, &blanked),
+        );
+        crate::lang::c_mask::with_raw_strings_masked(
+            &restored,
+            crate::lang::c_conditionals::blank_c_unbalanced_conditional_branches,
         )
     }
 }

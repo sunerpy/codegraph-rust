@@ -5,6 +5,7 @@
 
 mod arkts;
 mod c;
+mod c_conditionals;
 #[cfg(test)]
 mod c_family_preparse_tests;
 mod c_mask;
