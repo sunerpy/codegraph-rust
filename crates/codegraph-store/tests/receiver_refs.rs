@@ -366,7 +366,7 @@ fn names_through_more_needles_than_one_expression_holds_are_one_list() {
     };
     let mut refs = Vec::new();
     for index in (0..1200).step_by(7) {
-        let line = i64::try_from(index).expect("line");
+        let line = i64::from(index);
         refs.push(in_file("a.py", format!("x.N{index}"), line));
         refs.push(in_file("a.py", format!("N{index}"), line));
         refs.push(in_file("b.py", format!("ns::N{index}::make"), line));
