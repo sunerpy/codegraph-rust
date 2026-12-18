@@ -2112,24 +2112,20 @@ fn writes_name(text: &str, name: &str) -> bool {
     !name.is_empty() && text.contains(name) && writes_path(text, name)
 }
 
-/// The most names [`names_in`] searches a text for one by one.
-const NAMES_SEARCHED: usize = 2;
-
-/// [`name_offsets`] of each of `names` in `text`, as [`names_in`] reads
-/// them.
-#[cfg(test)]
-fn offsets_of_names(text: &str, names: &[&str]) -> Vec<Vec<usize>> {
-    names_in(text, names, &[]).0
+/// [`name_offsets`] of each of `names` in `text`, and whether it writes
+/// one of `others` ([`writes_name`]).
+fn names_in(text: &str, names: &[&str], others: &[&str]) -> (Vec<Vec<usize>>, bool) {
+    (
+        offsets_of_names(text, names),
+        others.iter().any(|name| writes_name(text, name)),
+    )
 }
 
-/// [`name_offsets`] of each of `names` in `text`, and whether it writes
-/// one of `others` ([`writes_name`]): one or two names searched for one by
-/// one, more found in one pass over the text's name runs (up to
-/// [`SCOPES_COMPARED`] compared with each run of their lengths, more looked
-/// up).
-fn names_in(text: &str, names: &[&str], others: &[&str]) -> (Vec<Vec<usize>>, bool) {
-    if names.len() + others.len() <= NAMES_SEARCHED {
-        let offsets = names
+/// [`name_offsets`] of each of `names` in `text`: a few searched for one by
+/// one, more found in one pass over the text's names.
+fn offsets_of_names(text: &str, names: &[&str]) -> Vec<Vec<usize>> {
+    if names.len() <= SCOPES_COMPARED {
+        return names
             .iter()
             .map(|name| {
                 let offsets: Vec<usize> = name_offsets(text, name).collect();
@@ -2137,73 +2133,21 @@ fn names_in(text: &str, names: &[&str], others: &[&str]) -> (Vec<Vec<usize>>, bo
                 offsets
             })
             .collect();
-        return (offsets, others.iter().any(|name| writes_name(text, name)));
     }
     let mut out = vec![Vec::new(); names.len()];
-    let mut other = false;
-    let all: Vec<&str> = names.iter().chain(others).copied().collect();
-    let mut found = |index: usize, start: usize| {
+    let by_name: HashMap<&str, usize> = names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| (*name, index))
+        .collect();
+    for word in identifiers(text) {
         step!(1);
-        match out.get_mut(index) {
-            Some(offsets) => offsets.push(start),
-            None => other = true,
-        }
-    };
-    if all.len() <= SCOPES_COMPARED {
-        // Each name run of the text against the names of its length.
-        let bytes = text.as_bytes();
-        let mut lengths = 0u64;
-        for name in &all {
-            lengths |= 1u64 << name.len().min(63);
-        }
-        let mut at = 0usize;
-        while at < bytes.len() {
-            if !NAME_BYTES[usize::from(bytes[at])] {
-                at += 1;
-                continue;
-            }
-            let start = at;
-            at += 1;
-            while at < bytes.len() && NAME_BYTES[usize::from(bytes[at])] {
-                at += 1;
-            }
-            if lengths & (1u64 << (at - start).min(63)) == 0 {
-                continue;
-            }
-            let word = &bytes[start..at];
-            if let Some(index) = all.iter().position(|name| name.as_bytes() == word) {
-                found(index, start);
-            }
-        }
-    } else {
-        let by_name: HashMap<&str, usize> = all
-            .iter()
-            .enumerate()
-            .map(|(index, name)| (*name, index))
-            .collect();
-        for word in identifiers(text) {
-            step!(1);
-            if let Some(&index) = by_name.get(word) {
-                found(index, word.as_ptr() as usize - text.as_ptr() as usize);
-            }
+        if let Some(&index) = by_name.get(word) {
+            out[index].push(word.as_ptr() as usize - text.as_ptr() as usize);
         }
     }
-    (out, other)
+    out
 }
-
-/// The bytes a C/C++ name is made of (`[A-Za-z0-9_]`).
-const NAME_BYTES: [bool; 256] = {
-    let mut table = [false; 256];
-    let mut byte = 0;
-    while byte < 256 {
-        table[byte] = byte == b'_' as usize
-            || (byte >= b'0' as usize && byte <= b'9' as usize)
-            || (byte >= b'a' as usize && byte <= b'z' as usize)
-            || (byte >= b'A' as usize && byte <= b'Z' as usize);
-        byte += 1;
-    }
-    table
-};
 
 /// Each whole-word occurrence of `name` in `text`, with its byte offset.
 fn name_offsets<'t>(text: &'t str, name: &'t str) -> impl Iterator<Item = usize> + 't {
@@ -4938,7 +4882,7 @@ pub(crate) mod tests {
         ];
         texts.push(std::fs::read_to_string(root.join("src/cpp_dependents.rs")).unwrap());
         let names = [
-            "Slice", "Status", "Options", "Iterator", "Env", "DB", "s", "x",
+            "Slice", "Status", "Options", "Iterator", "Env", "DB", "s", "x", "Make", "Next",
         ];
         for text in &texts {
             for count in 1..=names.len() {
