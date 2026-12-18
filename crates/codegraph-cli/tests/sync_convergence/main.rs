@@ -2329,6 +2329,7 @@ matrix! {
     objc_lone_macro_lines_removed_around_a_header,
     objc_ns_enum_renamed,
     objc_super_send_follows_the_superclass_of_a_class_an_attribute_macro_opens,
+    objc_super_send_reaches_a_method_once_a_class_an_attribute_macro_opens_derives_its_owner,
     gdscript_autoload_method_body_edit,
     typescript_rename_an_imported_function,
     javascript_rename_a_function_used_by_import_and_require,

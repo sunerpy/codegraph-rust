@@ -180,3 +180,39 @@ pub fn objc_super_send_follows_the_superclass_of_a_class_an_attribute_macro_open
         .edge_after("method Std::validate", "calls", "method Other::validate")
         .no_edge_after("method Std::validate", "calls", "method Base::validate")
 }
+
+/// A class an attribute macro opens comes to derive from the class that
+/// declares the method its message to `super` names, where before its
+/// superclass had none: the message, unresolved before, reaches it. The
+/// change shows only in the Objective-C head row, which reads the
+/// `@interface` line too.
+pub fn objc_super_send_reaches_a_method_once_a_class_an_attribute_macro_opens_derives_its_owner()
+-> Case {
+    Case::new(Change::EditHeritage, &[Language::ObjC])
+        .file(
+            "Base.h",
+            "#import <Foundation/Foundation.h>\n\n@interface Base : NSObject\n- (BOOL)check;\n@end\n",
+        )
+        .file(
+            "Base.m",
+            "#import \"Base.h\"\n\n@implementation Base\n- (BOOL)check {\n    return YES;\n}\n@end\n",
+        )
+        .file(
+            "Plain.h",
+            "#import <Foundation/Foundation.h>\n\n@interface Plain : NSObject\n@end\n",
+        )
+        .file(
+            "Std.h",
+            "#import <Foundation/Foundation.h>\n#import \"Base.h\"\n#import \"Plain.h\"\n\nNS_SWIFT_NAME(Standard)\n@interface Std : Plain\n@end\n",
+        )
+        .file(
+            "Std.m",
+            "#import \"Std.h\"\n\n@implementation Std\n- (BOOL)validate {\n    return [super check];\n}\n@end\n",
+        )
+        .write(
+            "Std.h",
+            "#import <Foundation/Foundation.h>\n#import \"Base.h\"\n#import \"Plain.h\"\n\nNS_SWIFT_NAME(Standard)\n@interface Std : Base\n@end\n",
+        )
+        .no_edge_before("method Std::validate", "calls", "method Base::check")
+        .edge_after("method Std::validate", "calls", "method Base::check")
+}
