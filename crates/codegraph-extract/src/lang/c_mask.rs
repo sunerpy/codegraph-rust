@@ -203,10 +203,13 @@ impl RawStrings {
         }
         let mut bytes = blanked.into_bytes();
         for &(start, end) in &self.spans {
-            for at in start..end {
+            for (byte, &was) in bytes[start..end]
+                .iter_mut()
+                .zip(&original.as_bytes()[start..end])
+            {
                 step(1);
-                if bytes[at] == 0 {
-                    bytes[at] = original.as_bytes()[at];
+                if *byte == 0 {
+                    *byte = was;
                 }
             }
         }

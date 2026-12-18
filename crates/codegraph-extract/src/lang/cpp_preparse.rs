@@ -2185,9 +2185,9 @@ mod tests {
         let mut lines: Vec<String> = Vec::new();
         fn walk(lines: &mut Vec<String>, pieces: &[&str], depth: usize, count: &mut usize) {
             let table = first_code_chars_after(lines);
-            for from in 0..=lines.len() {
+            for (from, &first) in table.iter().enumerate() {
                 assert_eq!(
-                    table[from],
+                    first,
                     first_code_char_after(lines, from),
                     "{lines:?} from {from}"
                 );
