@@ -2543,18 +2543,23 @@ followed directory link, and for a link outside the project that a file
 symlink leads through when it is made to lead to another file. On Linux and
 macOS an idle watcher therefore reads again, once a minute, every link that
 indexing met, followed or not, and every link in a watched directory, judging
-each as indexing does, and finds such a change within one of those rechecks. A
-link that indexing skips by its name, such as a link named `node_modules`, is
-never read. When the links the index follows, or the directories they lead to,
-then differ, the watcher watches the links again and runs one full reconcile;
-when they do not, a followed file symlink that now leads to another file runs
-one full reconcile too, as a link retargeted in a watched directory does, and
-the watches stay as they are. A link that reads as before schedules
-nothing and costs a dozen or so system calls per recheck, more the deeper its
-path, because resolving a link reads each directory on its path as a possible
-link. A project without a symlink is not rechecked. On Windows, which runs no
-link recheck, such a change waits for the drift sentinel's next check or the
-next full `sync`.
+each as indexing does, and finds such a change within one of those rechecks,
+also one made while the watcher reads the links from indexing. One change can
+still wait for the next full `sync`: a link that indexing met and did not
+follow, made to lead to another target of the same kind, a file or a directory,
+between indexing meeting it and the watcher reading it. A link that indexing
+skips by its name, such as a link named `node_modules`, is never read. When the
+links the index follows, or the directories they lead to, then differ, the
+watcher watches the links again and runs one full reconcile; when they do not, a
+followed file symlink that now leads to another file runs one full reconcile
+too, as a link retargeted in a watched directory does, and the watches stay as
+they are. A link event in a watched directory that reads the links again before
+the next recheck finds such a file symlink the same way. A link that reads as
+before schedules nothing and costs a dozen or so system calls per recheck, more
+the deeper its path, because resolving a link reads each directory on its path
+as a possible link. A project without a symlink is not rechecked. On Windows,
+which runs no link recheck, such a change waits for the drift sentinel's next
+check or the next full `sync`.
 
 On macOS a followed directory link that leads out of the project needs an
 FSEvents stream root of its own, as the project root does, and the FSEvents
