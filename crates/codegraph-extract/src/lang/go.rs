@@ -162,6 +162,10 @@ impl LanguageSpec for GoSpec {
         }
     }
 
+    /// Exported by the case of the `name` field: a function, a method, a
+    /// type spec, and a var or const spec, whose first name is the one its
+    /// node is given (never the declaration around a spec, which has no
+    /// name).
     fn is_exported(&self, node: Node<'_>, source: &str) -> bool {
         child_by_field(node, "name")
             .and_then(|name| node_text(name, source).bytes().next())

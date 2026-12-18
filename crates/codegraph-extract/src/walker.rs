@@ -6369,6 +6369,10 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                     spec,
                     NodeExtra {
                         docstring: self.docstring_for(spec).or_else(|| docstring.clone()),
+                        // Exported by its own name's case, read from the
+                        // spec: the declaration around it has no name
+                        // (upstream #3043).
+                        is_exported: self.spec.is_exported(spec, self.source),
                         signature: utf16_value_signature(last, self.source),
                         ..NodeExtra::default()
                     },
