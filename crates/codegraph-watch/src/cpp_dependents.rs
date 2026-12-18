@@ -1336,10 +1336,12 @@ impl Seeds {
     /// What the file-level test reads of `text` for the tests' `names`, in
     /// their order ([`TestText`]).
     fn test_text<'t>(&self, text: &'t str, names: &[&str]) -> TestText<'t> {
+        let open: Vec<&str> = self.open.iter().map(String::as_str).collect();
+        let (offsets, open) = names_in(text, names, &open);
         TestText {
             text,
-            offsets: offsets_of_names(text, names),
-            open: self.open.iter().any(|name| writes_name(text, name)),
+            offsets,
+            open,
             code: std::cell::OnceCell::new(),
             usings: std::cell::OnceCell::new(),
         }
@@ -2110,15 +2112,24 @@ fn writes_name(text: &str, name: &str) -> bool {
     !name.is_empty() && text.contains(name) && writes_path(text, name)
 }
 
-/// The most names [`offsets_of_names`] searches a text for one by one.
+/// The most names [`names_in`] searches a text for one by one.
 const NAMES_SEARCHED: usize = 2;
 
-/// [`name_offsets`] of each of `names` in `text`: one or two searched for
-/// one by one, more found in one pass over the text's name runs (up to
-/// [`SCOPES_COMPARED`] compared with each run, more looked up).
+/// [`name_offsets`] of each of `names` in `text`, as [`names_in`] reads
+/// them.
+#[cfg(test)]
 fn offsets_of_names(text: &str, names: &[&str]) -> Vec<Vec<usize>> {
-    if names.len() <= NAMES_SEARCHED {
-        return names
+    names_in(text, names, &[]).0
+}
+
+/// [`name_offsets`] of each of `names` in `text`, and whether it writes
+/// one of `others` ([`writes_name`]): one or two names searched for one by
+/// one, more found in one pass over the text's name runs (up to
+/// [`SCOPES_COMPARED`] compared with each run of their lengths, more looked
+/// up).
+fn names_in(text: &str, names: &[&str], others: &[&str]) -> (Vec<Vec<usize>>, bool) {
+    if names.len() + others.len() <= NAMES_SEARCHED {
+        let offsets = names
             .iter()
             .map(|name| {
                 let offsets: Vec<usize> = name_offsets(text, name).collect();
@@ -2126,51 +2137,73 @@ fn offsets_of_names(text: &str, names: &[&str]) -> Vec<Vec<usize>> {
                 offsets
             })
             .collect();
+        return (offsets, others.iter().any(|name| writes_name(text, name)));
     }
-    if names.len() <= SCOPES_COMPARED {
+    let mut out = vec![Vec::new(); names.len()];
+    let mut other = false;
+    let all: Vec<&str> = names.iter().chain(others).copied().collect();
+    let mut found = |index: usize, start: usize| {
+        step!(1);
+        match out.get_mut(index) {
+            Some(offsets) => offsets.push(start),
+            None => other = true,
+        }
+    };
+    if all.len() <= SCOPES_COMPARED {
         // Each name run of the text against the names of its length.
         let bytes = text.as_bytes();
-        let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
-        let lengths = names.iter().map(|name| name.len());
-        let (shortest, longest) = (
-            lengths.clone().min().unwrap_or(0),
-            lengths.max().unwrap_or(0),
-        );
-        let mut out = vec![Vec::new(); names.len()];
+        let mut lengths = 0u64;
+        for name in &all {
+            lengths |= 1u64 << name.len().min(63);
+        }
         let mut at = 0usize;
         while at < bytes.len() {
-            if !is_name(bytes[at]) {
+            if !NAME_BYTES[usize::from(bytes[at])] {
                 at += 1;
                 continue;
             }
             let start = at;
-            while at < bytes.len() && is_name(bytes[at]) {
+            at += 1;
+            while at < bytes.len() && NAME_BYTES[usize::from(bytes[at])] {
                 at += 1;
             }
+            if lengths & (1u64 << (at - start).min(63)) == 0 {
+                continue;
+            }
             let word = &bytes[start..at];
-            if (shortest..=longest).contains(&word.len())
-                && let Some(index) = names.iter().position(|name| name.as_bytes() == word)
-            {
-                step!(1);
-                out[index].push(start);
+            if let Some(index) = all.iter().position(|name| name.as_bytes() == word) {
+                found(index, start);
             }
         }
-        return out;
-    }
-    let mut out = vec![Vec::new(); names.len()];
-    let by_name: HashMap<&str, usize> = names
-        .iter()
-        .enumerate()
-        .map(|(index, name)| (*name, index))
-        .collect();
-    for word in identifiers(text) {
-        step!(1);
-        if let Some(&index) = by_name.get(word) {
-            out[index].push(word.as_ptr() as usize - text.as_ptr() as usize);
+    } else {
+        let by_name: HashMap<&str, usize> = all
+            .iter()
+            .enumerate()
+            .map(|(index, name)| (*name, index))
+            .collect();
+        for word in identifiers(text) {
+            step!(1);
+            if let Some(&index) = by_name.get(word) {
+                found(index, word.as_ptr() as usize - text.as_ptr() as usize);
+            }
         }
     }
-    out
+    (out, other)
 }
+
+/// The bytes a C/C++ name is made of (`[A-Za-z0-9_]`).
+const NAME_BYTES: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        table[byte] = byte == b'_' as usize
+            || (byte >= b'0' as usize && byte <= b'9' as usize)
+            || (byte >= b'a' as usize && byte <= b'z' as usize)
+            || (byte >= b'A' as usize && byte <= b'Z' as usize);
+        byte += 1;
+    }
+    table
+};
 
 /// Each whole-word occurrence of `name` in `text`, with its byte offset.
 fn name_offsets<'t>(text: &'t str, name: &'t str) -> impl Iterator<Item = usize> + 't {
@@ -4915,6 +4948,21 @@ pub(crate) mod tests {
                     .map(|name| name_offsets(text, name).collect())
                     .collect();
                 assert_eq!(offsets_of_names(text, names), one_by_one, "{count} names");
+                for others in [&["Missing"][..], &["Missing", "Status_"], &["e", "y", "x1"]] {
+                    let others: Vec<&str> = others
+                        .iter()
+                        .copied()
+                        .filter(|other| !names.contains(other))
+                        .collect();
+                    assert_eq!(
+                        names_in(text, names, &others),
+                        (
+                            one_by_one.clone(),
+                            others.iter().any(|other| writes_name(text, other))
+                        ),
+                        "{count} names, {others:?}"
+                    );
+                }
             }
         }
     }
