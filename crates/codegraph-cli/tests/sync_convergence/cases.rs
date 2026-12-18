@@ -7105,6 +7105,127 @@ pub fn cpp_auto_line_lambda_called_below_class_loses_a_method_past_the_tail_ceil
     cpp_class_loses_a_method_past_the_tail_ceiling(CPP_WALK_AUTO_LINE_LAMBDA_CALLED_BELOW_FOO)
 }
 
+const CPP_INNER_HOLDER: &str = "namespace ns {\nnamespace inner {\nclass Holder {};\n}  // namespace inner\n}  // namespace ns\n";
+
+/// A global walker past `using` (a using-directive or a using-declaration
+/// of `ns::inner`'s `Iterator`) holding a comment, which the resolver reads
+/// as white space: the global `Iterator` answers until `ns::inner` gains
+/// one.
+macro_rules! cpp_walk_past_a_using {
+    ($using:expr) => {
+        concat!(
+            "#include \"glob.h\"\n#include \"ns/holder.h\"\n",
+            $using,
+            "void Walk(Iterator* it) {\n  it->Next();\n}\n"
+        )
+    };
+}
+
+const CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT: &str =
+    cpp_walk_past_a_using!("using namespace ns::inner  // walkers\n    ;\n");
+const CPP_WALK_PAST_A_DIRECTIVE_WITH_A_BLOCK_COMMENT: &str =
+    cpp_walk_past_a_using!("using namespace ns::inner /* walkers */;\n");
+const CPP_WALK_PAST_A_DIRECTIVE_COMMENTED_AFTER_USING: &str =
+    cpp_walk_past_a_using!("using /* c */ namespace ns::inner;\n");
+const CPP_WALK_PAST_A_DECLARATION_WITH_A_BLOCK_COMMENT: &str =
+    cpp_walk_past_a_using!("using ns::inner::Iterator /* walkers */;\n");
+const CPP_WALK_PAST_A_DECLARATION_WITH_A_LINE_COMMENT: &str =
+    cpp_walk_past_a_using!("using ns::inner::Iterator  // walkers\n    ;\n");
+const CPP_WALK_PAST_A_DIRECTIVE_COMMENTED_IN_ITS_PATH: &str =
+    cpp_walk_past_a_using!("using namespace ns:: /* c */ inner;\n");
+
+/// A class comes into `ns::inner`, which `walk` uses past a comment: the
+/// global walker's `it->Next()` stops reaching the global class's method,
+/// as on a fresh index.
+fn cpp_commented_using_gains_a_class(walk: &'static str) -> Case {
+    cpp_lookup_gains_a_class(
+        &[
+            ("glob.h", CPP_GLOBAL_ITERATOR),
+            ("ns/holder.h", CPP_INNER_HOLDER),
+            ("walk.cc", walk),
+        ],
+        "ns/inner/iter2.h",
+        CPP_INNER_ITERATOR,
+        ("function Walk", "method Iterator::Next"),
+    )
+}
+
+/// [`cpp_commented_using_gains_a_class`] the other way.
+fn cpp_commented_using_loses_a_class(walk: &'static str) -> Case {
+    cpp_lookup_loses_a_class(
+        &[
+            ("glob.h", CPP_GLOBAL_ITERATOR),
+            ("ns/holder.h", CPP_INNER_HOLDER),
+            ("walk.cc", walk),
+        ],
+        "ns/inner/iter2.h",
+        CPP_INNER_ITERATOR,
+        ("function Walk", "method Iterator::Next"),
+    )
+}
+
+/// A using-directive whose `;` comes past a line comment.
+pub fn cpp_directive_past_a_line_comment_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT)
+}
+
+/// [`cpp_directive_past_a_line_comment_gains_a_class`] the other way.
+pub fn cpp_directive_past_a_line_comment_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT)
+}
+
+/// A using-directive whose `;` comes past a block comment.
+pub fn cpp_directive_past_a_block_comment_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALK_PAST_A_DIRECTIVE_WITH_A_BLOCK_COMMENT)
+}
+
+/// [`cpp_directive_past_a_block_comment_gains_a_class`] the other way.
+pub fn cpp_directive_past_a_block_comment_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALK_PAST_A_DIRECTIVE_WITH_A_BLOCK_COMMENT)
+}
+
+/// A using-directive with a block comment after `using`.
+pub fn cpp_directive_commented_after_using_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALK_PAST_A_DIRECTIVE_COMMENTED_AFTER_USING)
+}
+
+/// [`cpp_directive_commented_after_using_gains_a_class`] the other way.
+pub fn cpp_directive_commented_after_using_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALK_PAST_A_DIRECTIVE_COMMENTED_AFTER_USING)
+}
+
+/// A using-declaration whose `;` comes past a block comment.
+pub fn cpp_using_declaration_past_a_block_comment_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALK_PAST_A_DECLARATION_WITH_A_BLOCK_COMMENT)
+}
+
+/// [`cpp_using_declaration_past_a_block_comment_gains_a_class`] the other
+/// way.
+pub fn cpp_using_declaration_past_a_block_comment_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALK_PAST_A_DECLARATION_WITH_A_BLOCK_COMMENT)
+}
+
+/// A using-declaration whose `;` comes past a line comment.
+pub fn cpp_using_declaration_past_a_line_comment_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALK_PAST_A_DECLARATION_WITH_A_LINE_COMMENT)
+}
+
+/// [`cpp_using_declaration_past_a_line_comment_gains_a_class`] the other
+/// way.
+pub fn cpp_using_declaration_past_a_line_comment_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALK_PAST_A_DECLARATION_WITH_A_LINE_COMMENT)
+}
+
+/// A using-directive with a block comment inside its path.
+pub fn cpp_directive_commented_in_its_path_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALK_PAST_A_DIRECTIVE_COMMENTED_IN_ITS_PATH)
+}
+
+/// [`cpp_directive_commented_in_its_path_gains_a_class`] the other way.
+pub fn cpp_directive_commented_in_its_path_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALK_PAST_A_DIRECTIVE_COMMENTED_IN_ITS_PATH)
+}
+
 /// Upstream #2176 (W4-CPP-07): a namespace alias another header writes
 /// moves, so the unchanged caller's `py::print("hi")` reaches the other
 /// namespace's `print`.
