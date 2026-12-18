@@ -3249,7 +3249,11 @@ fn event_loop(ctx: EventLoopCtx) {
                                 // another file now (a link beside the project
                                 // was made again): the file the index holds
                                 // at its path is another, though no event
-                                // says so. It syncs as an edit there does.
+                                // says so. As for a link retargeted in a
+                                // watched directory, that runs one full
+                                // reconcile, the sync that also records the
+                                // file the link now leads to; no watch
+                                // changes.
                                 let mut scheduled = false;
                                 let queued = epoch_millis();
                                 for relative in changed {
@@ -3266,6 +3270,7 @@ fn event_loop(ctx: EventLoopCtx) {
                                             false,
                                         )
                                     {
+                                        full_sync_pending = true;
                                         queue_with_aliases(
                                             &mut pending,
                                             &link_state,
