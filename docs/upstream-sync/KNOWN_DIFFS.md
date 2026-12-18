@@ -2355,8 +2355,22 @@ to match.
   no aliased type (`walker.rs`).
 - **C/C++ pre-parse.** In C++ the C leading attribute macro is blanked only
   with an object-like `#define` proving it; the inline-macro pass never blanks
-  inside a string literal (colby spares raw strings only); lone macro lines are
-  blanked in C++ only (`lang/cpp.rs`, `lang/cpp_preparse.rs`).
+  inside a string literal (colby spares raw strings only). In C++ a directive
+  ending in an operator above a lone macro (`#include <…>`) still reads as
+  going on into it, where colby reads every directive as ending at its line
+  (#2709); the C++ blank of a macro opening a declaration takes such a macro
+  when a declaration follows. The C, C++ and Objective-C rewrites ported from
+  colby leave a span as written where spaces for a character other than ASCII
+  would move the UTF-16 column of the code after it on its line: the walker
+  reads columns from the rewritten text, and colby, counting UTF-16 code
+  units, blanks it. The C return-type macro check reads the line above
+  without its `\r` (colby's `//.*$` keeps a CRLF line's comment, whose last
+  word then reads as an open declaration) and reads at most four times the
+  text's length in all, past which the C markup blank leaves the file as
+  written. A line ended by `\r` alone breaks no line for the C passes' line
+  rules or line-leading matches, where colby's multiline `^` starts a line
+  after it (`lang/cpp.rs`, `lang/cpp_preparse.rs`, `lang/c_preparse.rs`,
+  `lang/c_statement_macros.rs`, `lang/foundation_enums.rs`).
 - **CFML fragments.** A `<cfscript>` or `<cfquery>` body is walked in the
   file's own tree, so its ids and columns are the file's (colby re-parses the
   text and shifts its lines); a function re-kinded as a method gets a method's
