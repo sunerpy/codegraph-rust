@@ -2229,6 +2229,197 @@ mod tests {
         }
     }
 
+    /// A run of candidates, each blanked, so that the nearest line of code
+    /// above the next one lies above the whole run (or there is none), costs
+    /// steps in proportion to the text: a run twice as long takes about twice
+    /// the steps, with blank lines between the candidates, with a long line
+    /// of code above the run, and by each language's rules.
+    #[test]
+    fn a_run_of_lone_macro_lines_takes_steps_in_proportion_to_its_length() {
+        let long_line = format!("int {};\n", "x".repeat(20_000));
+        let runs: [(&str, &LoneMacroRules, &str, &str); 7] = [
+            ("C", &C_LONE_MACROS, "", "G_BEGIN_DECLS\n"),
+            ("C++", &CPP_LONE_MACROS, "", "G_BEGIN_DECLS\n"),
+            ("C", &C_LONE_MACROS, "", "G_BEGIN_DECLS\n\n"),
+            ("C++", &CPP_LONE_MACROS, "", "G_BEGIN_DECLS\n\n"),
+            ("ObjC", &OBJC_LONE_MACROS, "", "NS_ASSUME_NONNULL_BEGIN\n\n"),
+            (
+                "ObjC",
+                &OBJC_LONE_MACROS,
+                "",
+                "NS_ASSUME_NONNULL_BEGIN\n\nNS_ASSUME_NONNULL_END\n\n",
+            ),
+            ("C", &C_LONE_MACROS, &long_line, "G_BEGIN_DECLS\n"),
+        ];
+        let mut over = Vec::new();
+        for (language, rules, head, unit) in runs {
+            let steps = |count: usize| {
+                let source = format!("{head}{}", unit.repeat(count));
+                super::super::c_mask::take_steps();
+                let out = blank_lone_macro_lines_with(&source, rules);
+                let steps = super::super::c_mask::take_steps();
+                assert_eq!(out.len(), source.len());
+                assert!(out.starts_with(head), "{unit:?}");
+                assert!(
+                    out[head.len()..].trim().is_empty(),
+                    "{unit:?}: a macro stays"
+                );
+                (steps, source.len())
+            };
+            let (small, _) = steps(1_000);
+            let (large, len) = steps(2_000);
+            if 4 * large > 9 * small || large > 8 * len + 64 {
+                over.push(format!(
+                    "{language} {unit:?} below {} bytes: {small} steps for a run of \
+                     1,000, {large} for 2,000 ({len} bytes)",
+                    head.len()
+                ));
+            }
+        }
+        assert!(over.is_empty(), "{over:#?}");
+    }
+
+    /// Upstream `blankLoneMacroLines`'s reading of the line of code above a
+    /// candidate: a walk back over the lines as the pass has rewritten them
+    /// so far, past every blank one. [`blank_lone_macro_lines_with`] is
+    /// checked against it.
+    fn blank_lone_macro_lines_walking_back(source: &str, rules: &LoneMacroRules) -> String {
+        static REGEXES: OnceLock<[Regex; 5]> = OnceLock::new();
+        let [gate, line_re, continues, template, previous_comments] = REGEXES.get_or_init(|| {
+            [
+                r"(?m)^[ \t]*[A-Z][A-Z0-9_]{3,}[ \t]*\r?$",
+                r"^[ \t]*([A-Z][A-Z0-9_]{3,})[ \t]*(?://[^\n\r]*|/\*[^\n\r]*\*/[ \t]*)?\r?$",
+                r"[=+\-*/%&|^<>?:,(\\]$",
+                r"^template\s*<",
+                r"/\*.*?\*/|//.*$",
+            ]
+            .map(|pattern| Regex::new(pattern).expect("reference pattern"))
+        });
+        if !gate.is_match(source) {
+            return source.to_string();
+        }
+        let classes = cpp_code_classes(source);
+        let mut lines: Vec<String> = source.split('\n').map(str::to_string).collect();
+        let mut offsets = Vec::with_capacity(lines.len());
+        let mut offset = 0usize;
+        for line in &lines {
+            offsets.push(offset);
+            offset += line.len() + 1;
+        }
+        let content = |line: &str| line.strip_suffix('\r').unwrap_or(line).trim().to_string();
+        let first_after: Vec<Option<char>> = (0..=lines.len())
+            .map(|from| first_code_char_after(&lines, from))
+            .collect();
+        for index in 0..lines.len() {
+            let Some(captures) = line_re.captures(&lines[index]) else {
+                continue;
+            };
+            let token = captures.get(1).expect("token");
+            if !token.as_str().contains('_')
+                || classes.get(offsets[index] + token.start()) == Some(&LITERAL)
+            {
+                continue;
+            }
+            let mut previous = index as isize - 1;
+            while previous >= 0 && content(&lines[previous as usize]).is_empty() {
+                previous -= 1;
+            }
+            let previous_text = if previous >= 0 {
+                content(&lines[previous as usize])
+            } else {
+                String::new()
+            };
+            let previous_code = if previous_text.starts_with("//")
+                || previous_text.starts_with("/*")
+                || previous_text.starts_with('*')
+            {
+                String::new()
+            } else {
+                previous_comments
+                    .replace_all(&previous_text, "")
+                    .trim()
+                    .to_string()
+            };
+            let directive_ends = rules.directives_end
+                && previous_code.starts_with('#')
+                && !previous_code.ends_with('\\');
+            if !previous_code.is_empty()
+                && !directive_ends
+                && !template.is_match(&previous_code)
+                && continues.is_match(&previous_code)
+            {
+                continue;
+            }
+            let first = first_after[index + 1];
+            if let Some(first) = first
+                && !(first.is_ascii_alphabetic()
+                    || matches!(first, '_' | '#' | '{' | '}' | '~')
+                    || (rules.next_code_at && first == '@'))
+            {
+                continue;
+            }
+            if rules.keeps_sole_statement && previous_code.ends_with('{') && first == Some('}') {
+                continue;
+            }
+            let (start, end) = (token.start(), token.end());
+            lines[index].replace_range(start..end, &" ".repeat(end - start));
+        }
+        lines.join("\n")
+    }
+
+    /// The pass reads the line of code above each candidate as upstream's
+    /// walk back over the rewritten lines does, by each language's rules,
+    /// over every arrangement of up to four lines from candidates (alone,
+    /// with a comment after them, CRLF), blank lines, comments, directives,
+    /// a line that goes on, a template head, braces, `@end` and a
+    /// declaration.
+    #[test]
+    fn the_line_of_code_above_a_lone_macro_reads_as_the_walk_back_over_rewritten_lines() {
+        let pieces = [
+            "",
+            "G_BEGIN_DECLS",
+            "FOO_BAR // c",
+            "NS_ASSUME_NONNULL_END /* c */\r",
+            "/*",
+            "*/",
+            "#include <a.h>",
+            "#define A \\",
+            "int x =",
+            "template <class T>",
+            "{",
+            "}",
+            "@end",
+            "int y;",
+        ];
+        fn walk(
+            lines: &mut Vec<&'static str>,
+            pieces: &[&'static str],
+            depth: usize,
+            count: &mut usize,
+        ) {
+            let source = lines.join("\n");
+            for rules in [&CPP_LONE_MACROS, &C_LONE_MACROS, &OBJC_LONE_MACROS] {
+                assert_eq!(
+                    blank_lone_macro_lines_with(&source, rules),
+                    blank_lone_macro_lines_walking_back(&source, rules),
+                    "{source:?}"
+                );
+            }
+            *count += 1;
+            if depth == 0 {
+                return;
+            }
+            for piece in pieces {
+                lines.push(piece);
+                walk(lines, pieces, depth - 1, count);
+                lines.pop();
+            }
+        }
+        let mut count = 0usize;
+        walk(&mut Vec::new(), &pieces, 4, &mut count);
+        assert!(count > 40_000, "{count}");
+    }
+
     /// C's rules (upstream c-include-lone-macros): a directive above the
     /// macro ends at its own line, unless a `\` goes on; C++'s read the `>`
     /// of `#include <…>` as going on.
