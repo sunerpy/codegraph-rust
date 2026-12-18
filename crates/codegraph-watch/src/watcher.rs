@@ -11557,6 +11557,49 @@ mod tests {
         assert_eq!(*heard.lock().unwrap(), Vec::new(), "no relink");
     }
 
+    /// `.cache/x.ts` is a file link the scan follows (it indexes `.cache`) in
+    /// a directory the watcher never watches (a watch-only default), and it
+    /// leads through `cur.ts`, a link beside the project, which is made to
+    /// lead to another file. The links the index follows are as they were,
+    /// and the watcher hands on no path its policy leaves alone, as for an
+    /// edit event there: an incremental sync would take that path as out of
+    /// scope and drop the file the index holds.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_recheck_hands_on_no_retargeted_file_link_the_watcher_leaves_alone() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-recheck-unwatched");
+        let outside = LinkTarget::new("recheck-unwatched");
+        fs::write(dir.path().join("a.ts"), "export const a = 1;\n").unwrap();
+        fs::create_dir_all(dir.path().join(".cache")).unwrap();
+        fs::create_dir_all(outside.0.join("lib")).unwrap();
+        fs::write(outside.0.join("v1.ts"), "export const v = 1;\n").unwrap();
+        fs::write(outside.0.join("v2.ts"), "export const w = 2;\n").unwrap();
+        let cur = outside.0.join("cur.ts");
+        // `ext` is in the watched tree, so the watcher reads the links.
+        if !symlink_at(&outside.0.join("lib"), &dir.path().join("ext"), true)
+            || !symlink_at(&outside.0.join("v1.ts"), &cur, false)
+            || !symlink_at(&cur, &dir.path().join(".cache/x.ts"), false)
+        {
+            return;
+        }
+        let (watcher, synced, full, counts, heard) = rechecking_watcher(dir.path());
+        let rounds = || counts.rounds.load(AtomicOrdering::SeqCst);
+        let changes = || counts.changes.load(AtomicOrdering::SeqCst);
+        remove_symlink(&cur);
+        assert!(symlink_at(&outside.0.join("v2.ts"), &cur, false));
+        let read = wait_until(|| changes() > 0);
+        let from = rounds();
+        let ran = wait_until(|| rounds() >= from + 5);
+        watcher.stop();
+        assert!(read, "the file link reads differently");
+        assert!(ran, "five more rounds ran");
+        assert_eq!(changes(), 1);
+        assert_eq!(full.load(AtomicOrdering::SeqCst), 0, "no full sync");
+        assert_eq!(syncs_past_the_fence(&synced), Vec::<Vec<String>>::new());
+        assert_eq!(*heard.lock().unwrap(), Vec::new(), "no relink");
+    }
+
     /// A directory link whose target was replaced by another directory at
     /// the same path reads differently: the watches stay on the directory
     /// they were added for, so the links must be watched again.
