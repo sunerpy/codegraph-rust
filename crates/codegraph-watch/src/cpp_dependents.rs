@@ -4636,6 +4636,12 @@ pub(crate) mod tests {
             "using a::\u{a0}b\u{3000}; /* é ü */ c::d; // ß\n e::f;",
             "a/**/::/**/b/**/;//\nnamespace/* */x=y;",
             "x = \"\\é\"; a::b; \\\nc::d;",
+            // An escaped quote or line break leaves the literal open, so a
+            // `//` past it is the literal's.
+            "x = \"\\\" // a::b;\";\n",
+            "x = \"a\\\n// c::d;\";\n",
+            "x = `a\\` // b::c;`;\n",
+            "using a::b\u{b};\nnamespace\u{c}c\u{85}= d;",
         ]
         .iter()
         .map(|text| (*text).to_string())
