@@ -10607,7 +10607,7 @@ mod tests {
     }
 
     /// A change to the directories beside a [`LinkedProject`], by their
-    /// names there.
+    /// names there, or a link made in the project.
     #[cfg(target_os = "linux")]
     #[derive(Debug, Clone, Copy)]
     enum OutsideChange {
@@ -10615,6 +10615,9 @@ mod tests {
         Rename(&'static str, &'static str),
         /// The link at the first name made again, to lead to the second.
         Retarget(&'static str, &'static str),
+        /// A link made in the project at the first name, to lead to the
+        /// second name beside it, which need not exist.
+        Link(&'static str, &'static str),
     }
 
     /// A project whose `app.ts` imports a file behind a link to `priv/`, a
@@ -10640,6 +10643,7 @@ mod tests {
                 ("priv/x.ts", Self::SHARED),
                 ("priv/v1.ts", Self::SHARED),
                 ("priv/v2.ts", Self::OTHER),
+                ("priv/notes.txt", "notes\n"),
                 ("pm/mid/c.ts", Self::OTHER),
                 ("q/deep/b.ts", Self::OTHER),
             ] {
@@ -10700,6 +10704,13 @@ mod tests {
                         let link = self.outside.0.join(link);
                         fs::remove_file(&link).unwrap();
                         assert!(symlink_at(&self.outside.0.join(to), &link, false));
+                    }
+                    OutsideChange::Link(at, to) => {
+                        assert!(symlink_at(
+                            &self.outside.0.join(to),
+                            &self.root().join(at),
+                            false
+                        ));
                     }
                 }
             }
@@ -10994,6 +11005,56 @@ mod tests {
             &[OutsideChange::Retarget("priv/cur.ts", "priv/v2.ts")],
             &[OutsideChange::Retarget("priv/cur.ts", "priv/v1.ts")],
             rechecking(),
+        );
+    }
+
+    /// A link case's watcher options with the recheck on but not due within
+    /// the case's wait: what reads the links again is a reload an event runs.
+    #[cfg(target_os = "linux")]
+    fn rechecking_late() -> WatchOptions {
+        WatchOptions {
+            link_recheck: Some(Duration::from_secs(3600)),
+            ..WatchOptions::default()
+        }
+    }
+
+    /// `priv/cur.ts`, beside the project, is made again to lead to another
+    /// file, and right after it `src/notes.txt`, a link to a text file that
+    /// the scan meets and does not follow, is made in the project. Making it
+    /// reads the links again, and they read as they were, but `src/x.ts`
+    /// leads to another file: that reload must run the full reconcile the
+    /// recheck would have run, before any recheck is due.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_file_chain_retargeted_then_a_text_link_made_follows_it_under_a_live_watcher() {
+        let _env = crate::test_env::env_guard();
+        link_case(
+            "file-chain-then-unfollowed",
+            OutsideLink::FileChain,
+            &[],
+            &[
+                OutsideChange::Retarget("priv/cur.ts", "priv/v2.ts"),
+                OutsideChange::Link("src/notes.txt", "priv/notes.txt"),
+            ],
+            rechecking_late(),
+        );
+    }
+
+    /// The same with `src/gone.ts`, a link that leads nowhere, made after the
+    /// retarget.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_file_chain_retargeted_then_a_dangling_link_made_follows_it_under_a_live_watcher() {
+        let _env = crate::test_env::env_guard();
+        link_case(
+            "file-chain-then-dangling",
+            OutsideLink::FileChain,
+            &[],
+            &[
+                OutsideChange::Retarget("priv/cur.ts", "priv/v2.ts"),
+                OutsideChange::Link("src/gone.ts", "priv/gone.ts"),
+            ],
+            rechecking_late(),
         );
     }
 
