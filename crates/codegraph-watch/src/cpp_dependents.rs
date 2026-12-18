@@ -1460,18 +1460,16 @@ fn writes_seed_through(text: &str, name: &str, offsets: &[usize]) -> bool {
 /// Whether `text` may bring the name `name` in for a class lookup as
 /// `cpp_supertypes::usings_in` reads one: the last name of a
 /// using-declaration (`using a::name;`) or a namespace alias (`namespace
-/// name = …`), its tokens next to each other past white space.
+/// name = …`), its tokens next to each other past white space and comments
+/// ([`skip_code_space`], [`back_code_space`]; one that can't be told back
+/// past may).
 fn may_bring_in(text: &str, name: &str) -> bool {
     let bytes = text.as_bytes();
     name_offsets(text, name).any(|at| {
-        let mut before = at;
-        while before > 0 && bytes[before - 1].is_ascii_whitespace() {
-            before -= 1;
-        }
-        let mut after = at + name.len();
-        while after < bytes.len() && bytes[after].is_ascii_whitespace() {
-            after += 1;
-        }
+        let Some(before) = back_code_space(bytes, at) else {
+            return true;
+        };
+        let after = skip_code_space(bytes, at + name.len());
         let next = bytes.get(after).copied();
         (next == Some(b';') && before >= 2 && &bytes[before - 2..before] == b"::")
             || (next == Some(b'=')
@@ -1649,31 +1647,112 @@ fn name_lines(text: &str, offsets: &[usize]) -> Vec<i64> {
 /// a statement with it (`using namespace a::blob_db;`, `namespace b =
 /// blob_db;`, the paths a using-directive or a namespace alias writes, read
 /// as `cpp_supertypes::usings_in` reads them: across lines), past white
-/// space; a block comment in between counts.
+/// space and comments ([`skip_code_space`]), which the resolver blanks.
 fn writes_namespace_path(text: &str, last: &str, name: &str) -> bool {
     let bytes = text.as_bytes();
-    let skip = |mut at: usize| {
-        while at < bytes.len() && bytes[at].is_ascii_whitespace() {
-            at += 1;
-        }
-        at
-    };
     let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
     name_offsets(text, last).any(|at| {
-        let after = skip(at + last.len());
+        let after = skip_code_space(bytes, at + last.len());
         let rest = &bytes[after..];
-        if rest.starts_with(b";") || rest.starts_with(b"/*") {
+        if rest.starts_with(b";") {
             return true;
         }
         if !rest.starts_with(b"::") {
             return false;
         }
-        let next = skip(after + 2);
-        let rest = &bytes[next..];
-        rest.starts_with(b"/*")
-            || (rest.starts_with(name.as_bytes())
-                && rest.get(name.len()).is_none_or(|&byte| !is_name(byte)))
+        let rest = &bytes[skip_code_space(bytes, after + 2)..];
+        rest.starts_with(name.as_bytes()) && rest.get(name.len()).is_none_or(|&byte| !is_name(byte))
     })
+}
+
+/// Past white space and comments from `at` on: a line comment to its
+/// line's end, a block comment past its close (or to the end), as
+/// `strip_comments_for_regex` blanks them for the resolver's usings.
+fn skip_code_space(bytes: &[u8], mut at: usize) -> usize {
+    loop {
+        while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        let rest = bytes.get(at..).unwrap_or_default();
+        if rest.starts_with(b"//") {
+            at = rest
+                .iter()
+                .position(|&byte| byte == b'\n')
+                .map_or(bytes.len(), |offset| at + offset);
+        } else if rest.starts_with(b"/*") {
+            at = rest[2..]
+                .windows(2)
+                .position(|pair| pair == b"*/")
+                .map_or(bytes.len(), |offset| at + 2 + offset + 2);
+        } else {
+            return at;
+        }
+    }
+}
+
+/// Back from `at` past white space and comments: a block comment that ends
+/// there, and the line comment a line before ends in ([`line_comment_at`]).
+/// `None` when a line's comment can't be told from its own bytes (a literal
+/// or a block comment left open on it).
+fn back_code_space(bytes: &[u8], mut at: usize) -> Option<usize> {
+    loop {
+        while at > 0 && bytes[at - 1].is_ascii_whitespace() {
+            at -= 1;
+            if bytes[at] == b'\n' {
+                let start = bytes[..at]
+                    .iter()
+                    .rposition(|&byte| byte == b'\n')
+                    .map_or(0, |offset| offset + 1);
+                if let Some(comment) = line_comment_at(&bytes[start..at])? {
+                    at = start + comment;
+                }
+            }
+        }
+        if at >= 2 && &bytes[at - 2..at] == b"*/" {
+            match bytes[..at - 2].windows(2).rposition(|pair| pair == b"/*") {
+                Some(open) => at = open,
+                None => return Some(at),
+            }
+        } else {
+            return Some(at);
+        }
+    }
+}
+
+/// Where the line comment of the line `line` starts, past its literals and
+/// block comments; `Some(None)` when it has none, `None` when a literal or
+/// a block comment is still open at its end.
+fn line_comment_at(line: &[u8]) -> Option<Option<usize>> {
+    let mut at = 0usize;
+    while at < line.len() {
+        match line[at] {
+            b'/' if line.get(at + 1) == Some(&b'/') => return Some(Some(at)),
+            b'/' if line.get(at + 1) == Some(&b'*') => {
+                at += 2 + line[at + 2..].windows(2).position(|pair| pair == b"*/")? + 2;
+            }
+            quote @ (b'"' | b'\'') => {
+                // A `'` between digits or after a name separates digits.
+                if quote == b'\''
+                    && at > 0
+                    && (line[at - 1] == b'_' || line[at - 1].is_ascii_alphanumeric())
+                {
+                    at += 1;
+                    continue;
+                }
+                at += 1;
+                loop {
+                    match *line.get(at)? {
+                        b'\\' => at += 2,
+                        byte if byte == quote => break,
+                        _ => at += 1,
+                    }
+                }
+                at += 1;
+            }
+            _ => at += 1,
+        }
+    }
+    Some(None)
 }
 
 /// How `text` writes a name at each of `offsets` qualified, in a way a
@@ -1840,8 +1919,9 @@ fn ends_in(long: &str, short: &str) -> bool {
 /// What a file writes that a class lookup at a site in it reads besides
 /// the scopes (`cpp_supertypes::usings_in`): its using-directives, the
 /// paths of its using-declarations, and the names those and its namespace
-/// aliases bring in. Read from the text as it is, comments and literals
-/// included, so it holds at least what the resolver reads.
+/// aliases bring in. Read as the resolver reads them, from the text with
+/// its comments blanked (`strip_comments_for_regex`, which keeps literals):
+/// a comment inside a using is white space.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Usings {
     directives: Vec<String>,
@@ -1892,6 +1972,11 @@ fn usings_in(text: &str) -> Usings {
     if !text.contains("using") && !text.contains("namespace") {
         return usings;
     }
+    let stripped = codegraph_resolve::strip_comments::strip_comments_for_regex(
+        text,
+        codegraph_resolve::strip_comments::CommentLang::Cpp,
+    );
+    let text = stripped.as_str();
     let bytes = text.as_bytes();
     let mut tokens = Vec::new();
     let mut at = 0usize;
@@ -3998,21 +4083,24 @@ pub(crate) mod tests {
     #[test]
     fn usings_are_read_wherever_they_are_written() {
         let usings = usings_of(
-            "using namespace a::b;\nnamespace {\n  using ::c::Slice;\n}\nnamespace io = d::e;\nusing Alias = Slice;\n// using namespace f;\n",
+            "using namespace a::b;\nnamespace {\n  using ::c::Slice;\n}\nnamespace io = d::e;\nusing Alias = Slice;\n// using namespace f;\nusing namespace g  // c\n  ;\nusing /* c */ h:: /* c */ Iter;\nconst char* s = \"using namespace k;\";\n",
         );
-        assert_eq!(usings.directives, ["a::b", "f"]);
-        // Only code says what the resolver surely reads.
+        // As the resolver reads them: a comment is white space and a
+        // commented using none; a literal's text is read.
+        assert_eq!(usings.directives, ["a::b", "g", "k"]);
+        // Only code on one line says what the resolver surely reads.
         assert_eq!(
             usings.sure,
             [
                 (1, true, "a::b".to_string()),
-                (3, false, "::c::Slice".to_string())
+                (3, false, "::c::Slice".to_string()),
+                (10, false, "h::Iter".to_string())
             ]
         );
-        assert_eq!(usings.declarations, ["::c::Slice"]);
+        assert_eq!(usings.declarations, ["::c::Slice", "h::Iter"]);
         let mut names: Vec<&str> = usings.names.iter().map(String::as_str).collect();
         names.sort_unstable();
-        assert_eq!(names, ["Slice", "io"]);
+        assert_eq!(names, ["Iter", "Slice", "io"]);
     }
 
     #[test]
@@ -4161,6 +4249,22 @@ pub(crate) mod tests {
             "blob_db",
             "Slice"
         ));
+        // Past comments, which the resolver reads as white space.
+        assert!(writes_namespace_path(
+            "using namespace ns::blob_db  // c\n  ;",
+            "blob_db",
+            "Slice"
+        ));
+        assert!(writes_namespace_path(
+            "blob_db:: // c\n /* d */ Slice",
+            "blob_db",
+            "Slice"
+        ));
+        assert!(!writes_namespace_path(
+            "blob_db /* c */ x",
+            "blob_db",
+            "Slice"
+        ));
         assert!(!writes_namespace_path(
             "blob_db::BlobDBOptions()",
             "blob_db",
@@ -4242,6 +4346,16 @@ pub(crate) mod tests {
         assert!(!may_bring_in("namespace a = b;", "b"));
         assert!(!may_bring_in("using b = a::c;", "b"));
         assert!(!may_bring_in("mynamespace b = a;", "b"));
+        // Past comments on either side.
+        assert!(may_bring_in("using a::b // c\n ;", "b"));
+        assert!(may_bring_in("using a:: /* c */ b /* d */;", "b"));
+        assert!(may_bring_in("using a:: // c\n b;", "b"));
+        assert!(may_bring_in("namespace /* c */ b = a;", "b"));
+        assert!(may_bring_in("namespace // c\n b = a;", "b"));
+        // A `//` in a literal on the line before is none.
+        assert!(!may_bring_in("x = \"a://b\";\nb;", "b"));
+        // An open literal there can't be told: it may.
+        assert!(may_bring_in("x = \"a\\\nb;", "b"));
     }
 
     #[test]
