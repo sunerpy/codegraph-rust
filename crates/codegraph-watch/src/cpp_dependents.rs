@@ -5115,6 +5115,124 @@ pub(crate) mod tests {
         assert!(declared > 5_000, "{declared} declared");
     }
 
+    #[test]
+    fn the_file_test_reads_every_reference_the_extractor_makes_through_a_seed() {
+        let code = [
+            "Slice",
+            "Slice",
+            "Make",
+            "x",
+            "ns",
+            ".",
+            "->",
+            "::",
+            "(",
+            ")",
+            ";",
+            " ",
+            "{",
+            "}",
+            "<",
+            ">",
+            ",",
+            "int",
+            "Slice::Make()",
+            "x.Slice",
+            "p->Slice",
+            "Slice<int>::Make",
+            "a::Slice",
+            "class D : public ",
+            "\n",
+        ];
+        let members: BTreeSet<String> = ["Make".to_string()].into();
+        // Four runs of a quarter of the cases each, on threads of their own:
+        // a parse a case.
+        let run = |seed: u64| {
+            let mut texts = RandomTexts(seed);
+            let (mut through, mut bases) = (0usize, 0usize);
+            for _ in 0..DIFFERENTIAL_CASES / 4 {
+                let text = format!("void f() {{\n{}\n}}\n", texts.text(&code, &NOISE, 14));
+                let extracted =
+                    codegraph_extract::engine::extract_source("w.cc", &text, Some(Language::Cpp));
+                let code_view = code_text(&text);
+                for reference in &extracted.unresolved_references {
+                    let name = reference.reference_name.as_str();
+                    if !identifiers(name).any(|word| word == "Slice") {
+                        continue;
+                    }
+                    if reference.reference_kind == EdgeKind::Extends {
+                        // A base the lane reads at its column, when it names the
+                        // reference's base, is the path the reference writes.
+                        bases += 1;
+                        if let Some(written) = base_written_at(&text, reference.line, reference.col)
+                            .filter(|written| base_name(written) == base_name(name))
+                        {
+                            let squashed: String =
+                                strip_template_arguments(name).split_whitespace().collect();
+                            assert_eq!(written, squashed, "{text:?} {name}");
+                        }
+                        continue;
+                    }
+                    // Next to a member access, or a qualifier of a member's name
+                    // (or of one the site test can't read): the site test reads it
+                    // by its name, so the own text and its code write it so. A
+                    // name no member access or qualified name writes is none it
+                    // reads ([`Seeds::refs_may_change`]).
+                    if !name.contains("operator")
+                        && name.contains(['(', ')', '[', ']', '{', '}', ';', '"', '\'', '\n'])
+                    {
+                        continue;
+                    }
+                    let bytes = name.as_bytes();
+                    let read_through = name_offsets(name, "Slice").any(|at| {
+                        let after = &name[at + "Slice".len()..];
+                        let member = after.strip_prefix("::").map(|rest| {
+                            identifiers(rest).next().is_none_or(|next| {
+                                members.contains(next) || !rest.starts_with(next)
+                            })
+                        });
+                        (at > 0 && bytes[at - 1] == b'.')
+                            || name[..at].ends_with("->")
+                            || after.starts_with('.')
+                            || after.starts_with("->")
+                            || member == Some(true)
+                    });
+                    if !read_through {
+                        continue;
+                    }
+                    through += 1;
+                    // The own text, and its code, write it so.
+                    for view in [text.as_str(), code_view.as_str()] {
+                        let offsets: Vec<usize> = name_offsets(view, "Slice").collect();
+                        assert!(
+                            writes_seed_through(view, "Slice", &members, &offsets),
+                            "{text:?} {name}"
+                        );
+                    }
+                }
+            }
+            (through, bases)
+        };
+        let (through, bases) = std::thread::scope(|scope| {
+            let runs: Vec<_> = [
+                0xa54f_f53a_5f1d_36f1_u64,
+                0x510e_527f_ade6_82d1,
+                0x9b05_688c_2b3e_6c1f,
+                0x1f83_d9ab_fb41_bd6b,
+            ]
+            .into_iter()
+            .map(|seed| scope.spawn(move || run(seed)))
+            .collect();
+            runs.into_iter()
+                .map(|run| run.join().expect("differential run"))
+                .fold((0, 0), |(a, b), (c, d)| (a + c, b + d))
+        });
+        assert!(
+            through > 1_000 && bases > 50,
+            "{through} through, {bases} bases"
+        );
+    }
+
     /// Steps of the file-level test over one walker in `zzz` that writes `n`
     /// names qualified through `n` namespaces `a{i}`, each holding an
     /// unchanged `Iterator` a header declares, when `ns::inner::Iterator`
