@@ -1602,12 +1602,16 @@ pub(crate) fn blank_lone_macro_lines(source: &str) -> String {
 /// line of code starts like a declaration or scope (letter, `_`, `#`, `{`,
 /// `}`, `~`, and `@` by `rules`) or the file ends.
 ///
-/// Linear: each line is matched once, a line's code is read once for each
-/// candidate it closes (the nearest line of code above a candidate is no
-/// other candidate's), and the first code character after every line is
-/// computed for the whole file in one backward pass
-/// ([`first_code_chars_after`]), so a run of candidates in a long comment
-/// does not read the comment once per candidate.
+/// Linear: each line is matched once; the nearest line above that is not
+/// blank is kept as the pass goes, each line looked at once when the pass
+/// moves past it, and a candidate the pass blanked reads as what is left of
+/// it, as upstream's walk back over the rewritten lines reads it; that line's
+/// code is read once however many candidates it precedes; and the first code
+/// character after every line is computed for the whole file in one backward
+/// pass ([`first_code_chars_after`]), so a run of candidates in a long
+/// comment does not read the comment once per candidate. Upstream walks back
+/// from each candidate, so a run of blanked candidates is read again at each
+/// one.
 pub(crate) fn blank_lone_macro_lines_with(source: &str, rules: &LoneMacroRules) -> String {
     static GATE: OnceLock<Regex> = OnceLock::new();
     static LINE: OnceLock<Regex> = OnceLock::new();
@@ -1639,9 +1643,20 @@ pub(crate) fn blank_lone_macro_lines_with(source: &str, rules: &LoneMacroRules) 
     }
     let content = |line: &str| line.strip_suffix('\r').unwrap_or(line).trim().to_string();
     let mut first_after: Option<Vec<Option<char>>> = None;
+    // The nearest line above `index` that is not blank, as the lines read
+    // now, and the code of the last such line read, by its index.
+    let mut previous_line: Option<usize> = None;
+    let mut previous_read: Option<(usize, String)> = None;
     let mut changed = false;
     for index in 0..lines.len() {
         super::c_mask::step(1);
+        if index > 0 {
+            super::c_mask::step(1);
+            // `content` without the copy: `trim` takes a `\r` too.
+            if !lines[index - 1].trim().is_empty() {
+                previous_line = Some(index - 1);
+            }
+        }
         let Some(captures) = line_re.captures(&lines[index]) else {
             continue;
         };
@@ -1652,35 +1667,35 @@ pub(crate) fn blank_lone_macro_lines_with(source: &str, rules: &LoneMacroRules) 
         {
             continue;
         }
-        let mut previous = index as isize - 1;
-        while previous >= 0 && content(&lines[previous as usize]).is_empty() {
-            super::c_mask::step(1);
-            previous -= 1;
-        }
-        let previous_text = if previous >= 0 {
-            content(&lines[previous as usize])
-        } else {
-            String::new()
+        let previous_code = match previous_line {
+            None => "",
+            Some(previous) => {
+                if previous_read.as_ref().map(|(line, _)| *line) != Some(previous) {
+                    let previous_text = content(&lines[previous]);
+                    super::c_mask::step(previous_text.len());
+                    let code = if previous_text.starts_with("//")
+                        || previous_text.starts_with("/*")
+                        || previous_text.starts_with('*')
+                    {
+                        String::new()
+                    } else {
+                        previous_comments
+                            .replace_all(&previous_text, "")
+                            .trim()
+                            .to_string()
+                    };
+                    previous_read = Some((previous, code));
+                }
+                previous_read.as_ref().map_or("", |(_, code)| code.as_str())
+            }
         };
-        let previous_code = if previous_text.starts_with("//")
-            || previous_text.starts_with("/*")
-            || previous_text.starts_with('*')
-        {
-            String::new()
-        } else {
-            previous_comments
-                .replace_all(&previous_text, "")
-                .trim()
-                .to_string()
-        };
-        super::c_mask::step(previous_text.len());
         let directive_ends = rules.directives_end
             && previous_code.starts_with('#')
             && !previous_code.ends_with('\\');
         if !previous_code.is_empty()
             && !directive_ends
-            && !template.is_match(&previous_code)
-            && continues.is_match(&previous_code)
+            && !template.is_match(previous_code)
+            && continues.is_match(previous_code)
         {
             continue;
         }
