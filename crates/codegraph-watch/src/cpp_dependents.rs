@@ -3189,8 +3189,9 @@ struct Flow<'t> {
 /// The names in `texts` a reference may read a type named in `seeds`
 /// through, with how their declarations write it ([`Readings`]), an
 /// over-approximation read from the texts' code ([`code_lines`]): every
-/// identifier from the first seed on a line that writes one (every
-/// identifier of an `auto` line), of the line after it when it ends no
+/// identifier from the first seed on a line that writes one but the
+/// variables right after an `auto` ([`auto_variables`]), which only carry
+/// their initializers' types, of the line after it when it ends no
 /// statement (a type written alone above its name, upstream #2555) and,
 /// when a template argument list is open after it (one it opens or one
 /// opened on a line above, since the last `;`, `{` or `}`), of the
@@ -3223,9 +3224,9 @@ fn receivers_reading(texts: &[&str], seeds: &Seeds) -> HashMap<String, Vec<Given
     };
     let code: Vec<Vec<String>> = texts.iter().map(|text| code_lines(text)).collect();
     let mut flows: Vec<Flow> = Vec::new();
-    // The names an `auto` line gives a type to: receiver inference types
-    // them from their initializers, by no class lookup, but a range-`for`
-    // over one reads its element type from there (upstream #2492).
+    // The names an `auto` gives a type to: receiver inference types them
+    // from their initializers, by no class lookup, but a range-`for` over
+    // one reads its element type from there (upstream #2492).
     let mut carriers: HashSet<String> = HashSet::new();
     for (text, lines) in code.iter().enumerate() {
         let mut reach = 0usize;
@@ -3288,14 +3289,41 @@ fn receivers_reading(texts: &[&str], seeds: &Seeds) -> HashMap<String, Vec<Given
                     local.extend(words[seed + 1..].iter().copied());
                 }
             }
+            // The variables right after an `auto` take their types from their
+            // initializers, by no class lookup: carriers only. The line's
+            // other names are read as on a line without `auto` (a lambda's
+            // parameter, a parameter of a function whose return type is
+            // `auto` or trails, a declaration after another); all of them
+            // carry, and read as any, when a name after an `auto` can't be
+            // told (`decltype(auto)`).
+            let mut autos: Vec<&str> = Vec::new();
+            let mut unread_auto = false;
             if is_auto && (index < reach || seeded.is_some()) {
-                carriers.extend(words.iter().map(|word| (*word).to_string()));
-            } else if index < reach {
+                match auto_variables(line) {
+                    Some(variables) => autos = variables,
+                    None => {
+                        unread_auto = true;
+                        carriers.extend(words.iter().map(|word| (*word).to_string()));
+                    }
+                }
+                carriers.extend(autos.iter().map(|word| (*word).to_string()));
+            }
+            let declared = |from: usize| -> Vec<&str> {
+                words[from..]
+                    .iter()
+                    .copied()
+                    .filter(|word| !autos.contains(word))
+                    .collect()
+            };
+            if index < reach {
                 let mut readings = carried.clone();
                 readings.add(&written);
-                give(&mut receivers, &words, text, index, &readings);
+                readings.any |= unread_auto;
+                give(&mut receivers, &declared(0), text, index, &readings);
             } else if let Some(seed) = seeded {
-                give(&mut receivers, &words[seed..], text, index, &written);
+                let mut readings = written.clone();
+                readings.any |= unread_auto;
+                give(&mut receivers, &declared(seed), text, index, &readings);
             }
             if seeded.is_some() {
                 if index >= reach {
@@ -3450,6 +3478,46 @@ fn receivers_reading(texts: &[&str], seeds: &Seeds) -> HashMap<String, Vec<Given
         give(&mut receivers, given, *text, *index, &readings);
     }
     receivers
+}
+
+/// The variables `line` declares right after an `auto` (`auto x`, `const
+/// auto& x`, `auto* const x`, `auto [a, b]`), whose types receiver
+/// inference reads from their initializers; `None` when what follows an
+/// `auto` is no such name (`decltype(auto)`, an `auto` ending the line).
+fn auto_variables(line: &str) -> Option<Vec<&str>> {
+    let bytes = line.as_bytes();
+    let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
+    let mut variables = Vec::new();
+    for word in identifiers(line).filter(|word| *word == "auto") {
+        let mut at = word.as_ptr() as usize - line.as_ptr() as usize + word.len();
+        loop {
+            while at < bytes.len()
+                && (bytes[at].is_ascii_whitespace() || matches!(bytes[at], b'*' | b'&'))
+            {
+                at += 1;
+            }
+            match bytes.get(at) {
+                Some(&byte) if byte == b'_' || byte.is_ascii_alphabetic() => {
+                    let start = at;
+                    while at < bytes.len() && is_name(bytes[at]) {
+                        at += 1;
+                    }
+                    let name = &line[start..at];
+                    if !matches!(name, "const" | "volatile" | "__restrict" | "__restrict__") {
+                        variables.push(name);
+                        break;
+                    }
+                }
+                Some(b'[') => {
+                    let close = line[at..].find(']')? + at;
+                    variables.extend(identifiers(&line[at + 1..close]));
+                    break;
+                }
+                _ => return None,
+            }
+        }
+    }
+    Some(variables)
 }
 
 /// The items of `a` and `b` (sorted multisets) that one has more of.
@@ -3763,6 +3831,48 @@ pub(crate) mod tests {
         assert!(!changes("it"));
         // A qualifier is no receiver.
         assert!(!changes("it::Next"));
+    }
+
+    #[test]
+    fn only_the_variables_after_an_auto_carry_their_initializers() {
+        assert_eq!(auto_variables("  auto x = Make();"), Some(vec!["x"]));
+        assert_eq!(
+            auto_variables("const auto& a = f(); auto* const b = g();"),
+            Some(vec!["a", "b"])
+        );
+        assert_eq!(
+            auto_variables("auto& [key, value] = *it;"),
+            Some(vec!["key", "value"])
+        );
+        assert_eq!(
+            auto_variables("auto f = [](Iterator* it) { it->Next(); };"),
+            Some(vec!["f"])
+        );
+        assert_eq!(
+            auto_variables("auto Walk(Iterator* it) -> int {"),
+            Some(vec!["Walk"])
+        );
+        assert_eq!(auto_variables("decltype(auto) f = g();"), None);
+        assert_eq!(auto_variables("int n = 0;"), Some(Vec::new()));
+        let seeds = open_seeds(&["Iterator"]);
+        let receivers = receivers_reading(
+            &[
+                "void F() {\n  auto f = [](Iterator* it) { it->Next(); };\n  auto g = Make<Iterator>();\n  decltype(auto) h = [](Iterator* hit) {};\n}\n",
+            ],
+            &seeds,
+        );
+        let any = |name: &str| {
+            receivers
+                .get(name)
+                .map(|given| given.iter().any(|given| given.readings.any))
+        };
+        // The lambda's parameter is declared with an open seed; the
+        // variables right after `auto` carry and are read for no lookup.
+        assert_eq!(any("it"), Some(true));
+        assert_eq!(any("f"), None);
+        assert_eq!(any("g"), None);
+        // Past `decltype(auto)`, the declared names read as any.
+        assert_eq!(any("hit"), Some(true));
     }
 
     #[test]
