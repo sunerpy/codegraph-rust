@@ -1982,6 +1982,8 @@ matrix! {
     cpp_global_qualified_held_type_loses_a_rival,
     cpp_project_namespace_alias_reaches_a_class_that_comes,
     cpp_project_namespace_alias_reaches_a_class_that_goes,
+    cpp_global_walker_through_a_project_namespace_alias_reaches_a_class_that_comes,
+    cpp_global_walker_through_a_project_namespace_alias_reaches_a_class_that_goes,
     cpp_construction_past_an_enum_namesake_gains_a_rival_owner,
     cpp_construction_past_an_enum_namesake_loses_a_rival_owner,
     cpp_only_namesake_of_a_global_class_member_gains_a_rival,

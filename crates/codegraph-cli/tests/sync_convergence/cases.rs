@@ -6763,6 +6763,33 @@ pub fn cpp_project_namespace_alias_reaches_a_class_that_goes() -> Case {
         )
 }
 
+const CPP_GLOBAL_WALK_HELD_THROUGH_A_PROJECT_ALIAS: &str = "#include <memory>\n#include \"ns/iter.h\"\nvoid Walk() {\n  std::unique_ptr<ni::Iterator> it;\n  it->Next();\n}\n";
+
+/// [`cpp_project_namespace_alias_reaches_a_class_that_comes`] from a global
+/// walker: no scope around it is in `ns`, and neither its file nor a header
+/// it includes writes the class's namespace or the alias, only
+/// `ni::Iterator`.
+pub fn cpp_global_walker_through_a_project_namespace_alias_reaches_a_class_that_comes() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("ns/iter.h", CPP_OUTER_ITERATOR)
+        .file("ni.h", CPP_NAMESPACE_ALIAS_OF_INNER)
+        .file("walk.cc", CPP_GLOBAL_WALK_HELD_THROUGH_A_PROJECT_ALIAS)
+        .write("ns/inner/iter2.h", CPP_INNER_ITERATOR_WITH_NEXT)
+        .edge_after("function Walk", "calls", "method ns::inner::Iterator::Next")
+}
+
+/// [`cpp_global_walker_through_a_project_namespace_alias_reaches_a_class_that_comes`]
+/// the other way.
+pub fn cpp_global_walker_through_a_project_namespace_alias_reaches_a_class_that_goes() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("ns/iter.h", CPP_OUTER_ITERATOR)
+        .file("ni.h", CPP_NAMESPACE_ALIAS_OF_INNER)
+        .file("walk.cc", CPP_GLOBAL_WALK_HELD_THROUGH_A_PROJECT_ALIAS)
+        .file("ns/inner/iter2.h", CPP_INNER_ITERATOR_WITH_NEXT)
+        .remove("ns/inner/iter2.h")
+        .edge_before("function Walk", "calls", "method ns::inner::Iterator::Next")
+}
+
 const CPP_A_ITERATOR_WITH_CONSTRUCTOR: &str =
     "namespace a {\nclass Iterator {\n public:\n  Iterator(int n) {}\n};\n}  // namespace a\n";
 const CPP_OTHER_ITERATOR_WITH_CONSTRUCTOR: &str = "namespace other {\nclass Iterator {\n public:\n  Iterator(int n) {}\n};\n}  // namespace other\n";
