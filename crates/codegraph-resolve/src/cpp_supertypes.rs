@@ -481,7 +481,7 @@ fn named_classes(
 
 /// What a `using` line brings in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum UsingKind {
+pub enum UsingKind {
     /// `using leveldb::FilterPolicy;`
     Declaration,
     /// `using namespace rocksdb;`
@@ -493,71 +493,84 @@ pub(crate) enum UsingKind {
 /// A `using` declaration or directive, or a namespace alias, a C or C++ file
 /// writes.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CppUsing {
-    /// 1-based.
-    line: i64,
-    kind: UsingKind,
-    /// The name it brings in: the declared name, or the alias.
-    name: String,
-    /// What it names, as written: `leveldb::FilterPolicy`, `ROCKSDB_NAMESPACE`,
+pub struct CppUsing {
+    /// The line its match starts on, 1-based: a site on a later line reads
+    /// it.
+    pub line: i64,
+    /// What it brings in.
+    pub kind: UsingKind,
+    /// The name it brings in: the declared name, or the alias; empty for a
+    /// directive.
+    pub name: String,
+    /// What it names, as written with its white space dropped:
+    /// `leveldb::FilterPolicy`, `ROCKSDB_NAMESPACE`,
     /// `::google::protobuf::internal`.
-    path: String,
+    pub path: String,
 }
 
 /// The `using` declarations and directives and namespace aliases of a file,
 /// in order; read once per file.
 fn usings_in(facts: &SourceFacts) -> Arc<Vec<CppUsing>> {
-    facts.cpp_usings(|source| {
-        if !(source.contains("using") || source.contains("namespace")) {
-            return Vec::new();
+    facts.cpp_usings(cpp_usings_of_source)
+}
+
+/// The `using` declarations and directives and namespace aliases a C or C++
+/// `source` writes, in order, as the resolver reads them (what
+/// [`cpp_class_written`] looks a name up through): matched over the text
+/// with its comments blanked and its literals kept
+/// ([`strip_comments_for_regex`]), `\s` as Unicode white space. Shared with
+/// the sync's C/C++ lanes, which read a file's usings by this one reading.
+/// Linear in the text.
+pub fn cpp_usings_of_source(source: &str) -> Vec<CppUsing> {
+    if !(source.contains("using") || source.contains("namespace")) {
+        return Vec::new();
+    }
+    static USING: OnceLock<Regex> = OnceLock::new();
+    let using = USING.get_or_init(|| {
+        const PATH: &str = r"(?:::\s*)?[A-Za-z_]\w*(?:\s*::\s*[A-Za-z_]\w*)*";
+        Regex::new(&format!(
+            r"\busing\s+namespace\s+({PATH})\s*;|\busing\s+({PATH}\s*::\s*[A-Za-z_]\w*)\s*;|\bnamespace\s+([A-Za-z_]\w*)\s*=\s*({PATH})\s*;"
+        ))
+        .expect("using regex")
+    });
+    let text = strip_comments_for_regex(source, CommentLang::Cpp);
+    let squash = |text: &str| text.split_whitespace().collect::<String>();
+    let mut found = Vec::new();
+    let mut line = 1i64;
+    let mut at = 0usize;
+    for captures in using.captures_iter(&text) {
+        let start = captures.get(0).expect("match").start();
+        line += text.as_bytes()[at..start]
+            .iter()
+            .filter(|&&byte| byte == b'\n')
+            .count() as i64;
+        at = start;
+        if let Some(directive) = captures.get(1) {
+            found.push(CppUsing {
+                line,
+                kind: UsingKind::Directive,
+                name: String::new(),
+                path: squash(directive.as_str()),
+            });
+        } else if let Some(declaration) = captures.get(2) {
+            let path = squash(declaration.as_str());
+            let name = path.rsplit("::").next().unwrap_or_default().to_string();
+            found.push(CppUsing {
+                line,
+                kind: UsingKind::Declaration,
+                name,
+                path,
+            });
+        } else if let (Some(name), Some(path)) = (captures.get(3), captures.get(4)) {
+            found.push(CppUsing {
+                line,
+                kind: UsingKind::Alias,
+                name: name.as_str().to_string(),
+                path: squash(path.as_str()),
+            });
         }
-        static USING: OnceLock<Regex> = OnceLock::new();
-        let using = USING.get_or_init(|| {
-            const PATH: &str = r"(?:::\s*)?[A-Za-z_]\w*(?:\s*::\s*[A-Za-z_]\w*)*";
-            Regex::new(&format!(
-                r"\busing\s+namespace\s+({PATH})\s*;|\busing\s+({PATH}\s*::\s*[A-Za-z_]\w*)\s*;|\bnamespace\s+([A-Za-z_]\w*)\s*=\s*({PATH})\s*;"
-            ))
-            .expect("using regex")
-        });
-        let text = strip_comments_for_regex(source, CommentLang::Cpp);
-        let squash = |text: &str| text.split_whitespace().collect::<String>();
-        let mut found = Vec::new();
-        let mut line = 1i64;
-        let mut at = 0usize;
-        for captures in using.captures_iter(&text) {
-            let start = captures.get(0).expect("match").start();
-            line += text.as_bytes()[at..start]
-                .iter()
-                .filter(|&&byte| byte == b'\n')
-                .count() as i64;
-            at = start;
-            if let Some(directive) = captures.get(1) {
-                found.push(CppUsing {
-                    line,
-                    kind: UsingKind::Directive,
-                    name: String::new(),
-                    path: squash(directive.as_str()),
-                });
-            } else if let Some(declaration) = captures.get(2) {
-                let path = squash(declaration.as_str());
-                let name = path.rsplit("::").next().unwrap_or_default().to_string();
-                found.push(CppUsing {
-                    line,
-                    kind: UsingKind::Declaration,
-                    name,
-                    path,
-                });
-            } else if let (Some(name), Some(path)) = (captures.get(3), captures.get(4)) {
-                found.push(CppUsing {
-                    line,
-                    kind: UsingKind::Alias,
-                    name: name.as_str().to_string(),
-                    path: squash(path.as_str()),
-                });
-            }
-        }
-        found
-    })
+    }
+    found
 }
 
 #[cfg(test)]

@@ -29,6 +29,7 @@ mod cpp_includers;
 pub mod cpp_namespaces;
 pub(crate) mod cpp_receivers;
 mod cpp_supertypes;
+pub use cpp_supertypes::{CppUsing, UsingKind, cpp_usings_of_source};
 mod cpp_type_aliases;
 mod csharp_calls;
 mod csharp_extensions;
