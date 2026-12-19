@@ -15,7 +15,7 @@ use serde_json::json;
 
 use super::MAX_CALLBACKS_PER_CHANNEL;
 use super::dispatch::{methods_of_each, place, synthesized};
-use super::stage::{View, slice_lines, step};
+use super::stage::{LineAt, View};
 use crate::frameworks::js_scan::{JS_SPACE, js_trim};
 use crate::strip_comments::{CommentLang, strip_comments_for_regex};
 
@@ -252,7 +252,14 @@ pub(super) fn gin_middleware_chain_edges(view: &View<'_>) -> Result<Vec<Edge>> {
         if !content.contains(".handlers") {
             continue;
         }
-        if slice_lines(&content, method.start_line, method.end_line)
+        if view
+            .read_lines(
+                &method.file_path,
+                &content,
+                method.start_line,
+                method.end_line,
+                false,
+            )
             .is_some_and(|body| GIN_DISPATCH.is_match(&body))
         {
             dispatchers.push(method);
@@ -276,12 +283,15 @@ pub(super) fn gin_middleware_chain_edges(view: &View<'_>) -> Result<Vec<Edge>> {
             continue;
         }
         let safe = strip_comments_for_regex(&content, CommentLang::Go);
+        // The file's line breaks, indexed at its first registration.
+        let mut lines: Option<LineAt> = None;
         for call in GIN_REGISTRATION.find_iter(&safe) {
             let Some(args) = balanced_args(&safe, call.end() - 1) else {
                 continue;
             };
-            step!(call.start());
-            let line = safe[..call.start()].matches('\n').count() as i64 + 1;
+            let line = lines
+                .get_or_insert_with(|| LineAt::new(&safe, 1))
+                .line(call.start());
             for argument in split_args(args) {
                 if let Some(name) = handler_name(argument)
                     && names.insert(name.to_string())

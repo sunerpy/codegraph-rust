@@ -32,7 +32,7 @@ use serde_json::{Value, json};
 
 use super::context::ViewContext;
 use super::dispatch::synthesized;
-use super::stage::{LineAt, View, enclosing_fn, step};
+use super::stage::{LineAt, View, enclosing_fn};
 use crate::frameworks::expo_router::{expo_screens, normalize_href_path};
 use crate::frameworks::js_scan::{JS_SPACE, js_trim, match_bracket};
 use crate::frameworks::nextjs::next_link_routes;
@@ -855,14 +855,16 @@ fn screens_in_body(
     screen: impl Fn(&[String]) -> Option<Arc<Node>>,
 ) -> Option<Vec<HelperScreen>> {
     let text = view.text(&helper.file_path)?;
-    let lines: Vec<&str> = text
+    let start = usize::try_from(helper.start_line - 1).ok()?;
+    let end = usize::try_from(helper.end_line).ok()?;
+    // The helper's lines, each without its `\r`. A body past the text's
+    // end, or of no line, names no screen.
+    let raw = view
+        .lines_of(&helper.file_path, &text, start, end.saturating_sub(start))?
         .split('\n')
         .map(|line| line.strip_suffix('\r').unwrap_or(line))
-        .collect();
-    step!(text.len());
-    let start = usize::try_from(helper.start_line - 1).ok()?;
-    let end = usize::try_from(helper.end_line).ok()?.min(lines.len());
-    let raw = lines.get(start..end.max(start))?.join("\n");
+        .collect::<Vec<_>>()
+        .join("\n");
     let body = strip_js_comments_keeping_offsets(&raw);
     let arrow = body.find("=>");
     let brace = body.find('{');

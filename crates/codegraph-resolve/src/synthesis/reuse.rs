@@ -29,7 +29,7 @@ use codegraph_store::{ChangeSet, NodeImage};
 use super::footprint::{GateInput, PassRecordHead, Predicate, encoded_holds, keys};
 use super::inputs;
 use super::shared_store::StoreRef;
-use super::stage::{Read, View, gate_named, read_lines};
+use super::stage::{Read, View, gate_named};
 
 /// What a sync's changes move, as a step's record reads it: the keys of
 /// every changed row, the changed nodes the pattern lookups are asked of,
@@ -312,7 +312,7 @@ pub(super) fn rerun_reason(
         }
         let same = match view.read(&slice.path) {
             Read::Text(text) => {
-                read_lines(&text, slice.start, slice.end, slice.line)
+                view.read_lines(&slice.path, &text, slice.start, slice.end, slice.line)
                     .as_deref()
                     .map(hash_content)
                     == slice.hash

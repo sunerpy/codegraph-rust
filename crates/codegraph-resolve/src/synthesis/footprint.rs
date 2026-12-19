@@ -162,8 +162,9 @@ pub(super) struct Slice {
     pub(super) path: String,
     pub(super) start: i64,
     pub(super) end: i64,
-    /// One line read as `split('\n').nth(start - 1)`, rather than
-    /// [`super::stage::slice_lines`] over `start..=end`.
+    /// One line read as `split('\n').nth(start - 1)`, rather than lines
+    /// `start..=end` joined back as upstream's `sliceLines` reads them
+    /// ([`super::stage::LineIndex::read`]).
     pub(super) line: bool,
     pub(super) hash: Option<String>,
 }

@@ -1376,6 +1376,10 @@ pub(super) struct View<'a> {
     stage: &'a Stage<'a>,
     /// What this step reads.
     recorder: Arc<Recorder>,
+    /// The line index of each text this step read by line, by path: the
+    /// step's own, so steps that run at once share none, and dropped with
+    /// the view ([`Self::indexed`]).
+    line_indexes: Mutex<HashMap<String, LineIndex>>,
 }
 
 impl<'a> View<'a> {
@@ -1383,6 +1387,7 @@ impl<'a> View<'a> {
         Self {
             stage,
             recorder: Arc::new(Recorder::sharing(&stage.table_footprints)),
+            line_indexes: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1916,9 +1921,10 @@ impl<'a> View<'a> {
         }
     }
 
-    /// Lines `start..=end` of `file`'s [`Self::text`], as [`slice_lines`]
-    /// reads them. Only the lines are recorded, with their hash, so a change
-    /// elsewhere in the file keeps the step.
+    /// Lines `start..=end` of `file`'s [`Self::text`], joined back as
+    /// upstream's `sliceLines` reads them ([`LineIndex::read`]). Only the
+    /// lines are recorded, with their hash, so a change elsewhere in the
+    /// file keeps the step.
     pub(super) fn text_lines(&self, file: &str, start: i64, end: i64) -> Option<String> {
         self.lines(file, start, end, false)
     }
@@ -1932,7 +1938,7 @@ impl<'a> View<'a> {
     fn lines(&self, file: &str, start: i64, end: i64, line: bool) -> Option<String> {
         match self.read(file) {
             Read::Text(text) => {
-                let lines = read_lines(&text, start, end, line);
+                let lines = self.read_lines(file, &text, start, end, line);
                 self.recorder.slice(Slice {
                     path: file.to_string(),
                     start,
@@ -1952,6 +1958,63 @@ impl<'a> View<'a> {
                 None
             }
         }
+    }
+
+    /// `read` over the [`LineIndex`] of `text`, `file`'s text as this view
+    /// read it: the one the view keeps for `file` when it indexes `text`
+    /// itself, else a new one kept in its place, so the step finds a text's
+    /// line breaks once however many reads by line it makes (upstream
+    /// 4eb8c2a5 keeps the last file's lines). `read` runs under the view's
+    /// lock and reads only the index.
+    fn indexed<R>(&self, file: &str, text: &Arc<str>, read: impl FnOnce(&mut LineIndex) -> R) -> R {
+        let mut indexes = self
+            .line_indexes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !indexes.get(file).is_some_and(|index| index.indexes(text)) {
+            indexes.insert(file.to_string(), LineIndex::new(Arc::clone(text)));
+        }
+        read(indexes.get_mut(file).expect("the index is kept above"))
+    }
+
+    /// Lines `start..=end` of `text`, `file`'s text as this view read it,
+    /// as [`Self::text_lines`] reads them, or line `start` as
+    /// [`Self::text_line`] does (`line`), recording nothing.
+    pub(super) fn read_lines(
+        &self,
+        file: &str,
+        text: &Arc<str>,
+        start: i64,
+        end: i64,
+        line: bool,
+    ) -> Option<String> {
+        self.indexed(file, text, |index| {
+            index.read(start, end, line).map(str::to_string)
+        })
+    }
+
+    /// Lines `skip..skip + take` (0-based) of `text`, `file`'s text as this
+    /// view read it, joined by their line breaks as `split('\n')` cuts and
+    /// `join("\n")` joins them; `None` when the text has no line `skip` or
+    /// no line is asked for. Records nothing: the step recorded the text
+    /// where it read it.
+    pub(super) fn lines_of(
+        &self,
+        file: &str,
+        text: &Arc<str>,
+        skip: usize,
+        take: usize,
+    ) -> Option<String> {
+        self.indexed(file, text, |index| {
+            index.lines(skip, take).map(str::to_string)
+        })
+    }
+
+    /// The 1-based line of byte `offset` of `text`, `file`'s text as this
+    /// view read it: one more than the line breaks before it. Records
+    /// nothing.
+    pub(super) fn line_of(&self, file: &str, text: &Arc<str>, offset: usize) -> i64 {
+        self.indexed(file, text, |index| index.line(offset))
     }
 
     /// The indexed files of `gate`'s scope that `keep` keeps, by path, with
@@ -2024,23 +2087,6 @@ impl<'a> View<'a> {
             .read(|store| store.file_by_path(file))
             .ok()
             .flatten()
-    }
-}
-
-/// Lines `start..=end` of `text` as [`slice_lines`] reads them, or line
-/// `start` as `split('\n').nth(start - 1)` does (`line`).
-pub(super) fn read_lines(text: &str, start: i64, end: i64, line: bool) -> Option<String> {
-    if line {
-        let found = usize::try_from(start - 1)
-            .ok()
-            .and_then(|at| text.split('\n').nth(at));
-        // The split read through the line it gave, or the whole text.
-        step!(found.map_or(text.len(), |found| {
-            found.as_ptr() as usize + found.len() - text.as_ptr() as usize
-        }));
-        found.map(str::to_string)
-    } else {
-        slice_lines(text, start, end)
     }
 }
 
@@ -2145,7 +2191,6 @@ macro_rules! step {
         $crate::synthesis::stage::line_steps::add($bytes);
     }};
 }
-pub(super) use step;
 
 /// The bytes the line reads on this thread scanned for line breaks, as
 /// [`step`] counts them (tests only): what a pass's reads by line cost,
@@ -2276,8 +2321,98 @@ impl LineAt {
     }
 }
 
+/// A text's lines as `split('\n')` cuts it, its line breaks found only as
+/// far as the reads so far needed: a step that reads many nodes or
+/// matches of one text scans it once, and a read never scans further than
+/// splitting the text for that read alone would.
+pub(super) struct LineIndex {
+    /// The text, held so the index is read over no other.
+    text: Arc<str>,
+    /// The offset of each `\n` before `scanned`, in order.
+    newlines: Vec<usize>,
+    /// How far the text is scanned: its start, just past a `\n`, or its
+    /// end.
+    scanned: usize,
+}
+
+impl LineIndex {
+    pub(super) fn new(text: Arc<str>) -> Self {
+        Self {
+            text,
+            newlines: Vec::new(),
+            scanned: 0,
+        }
+    }
+
+    /// Whether this indexes `text` itself, the same allocation: the index
+    /// holds its text, so no other text is at that address.
+    fn indexes(&self, text: &Arc<str>) -> bool {
+        Arc::ptr_eq(&self.text, text)
+    }
+
+    /// Scans on to the next `\n`, or the end.
+    fn scan_one(&mut self) {
+        let from = self.scanned;
+        self.scanned = match self.text[from..].find('\n') {
+            Some(at) => {
+                self.newlines.push(from + at);
+                from + at + 1
+            }
+            None => self.text.len(),
+        };
+        step!(self.scanned - from);
+    }
+
+    /// The 1-based line of byte `offset`: one more than the `\n`s before
+    /// it (upstream `makeLineAt`, as [`LineAt`]).
+    pub(super) fn line(&mut self, offset: usize) -> i64 {
+        while self.scanned < offset.min(self.text.len()) {
+            self.scan_one();
+        }
+        1 + self.newlines.partition_point(|&at| at < offset) as i64
+    }
+
+    /// Lines `skip..skip + take` (0-based), as
+    /// `split('\n').skip(skip).take(take)` joined by `\n` reads them: the
+    /// text from line `skip`'s start to the last line's end. `None` when the
+    /// text has no line `skip` or `take` is 0.
+    pub(super) fn lines(&mut self, skip: usize, take: usize) -> Option<&str> {
+        if take == 0 {
+            return None;
+        }
+        // The `\n` that ends the last line asked for, or the text's end.
+        let last = skip.saturating_add(take - 1);
+        while self.newlines.len() <= last && self.scanned < self.text.len() {
+            self.scan_one();
+        }
+        let start = match skip {
+            0 => 0,
+            _ => *self.newlines.get(skip - 1)? + 1,
+        };
+        let end = self.newlines.get(last).copied().unwrap_or(self.text.len());
+        Some(&self.text[start..end])
+    }
+
+    /// Lines `start..=end` (1-based) as upstream's `sliceLines` reads them,
+    /// `None` without both; or line `start` as `split('\n').nth(start - 1)`
+    /// does (`line`).
+    pub(super) fn read(&mut self, start: i64, end: i64, line: bool) -> Option<&str> {
+        if line {
+            let at = usize::try_from(start - 1).ok()?;
+            return self.lines(at, 1);
+        }
+        if start < 1 || end < 1 {
+            return None;
+        }
+        let take = (end - start + 1).max(0) as usize;
+        Some(self.lines((start - 1) as usize, take).unwrap_or(""))
+    }
+}
+
 /// Lines `start..=end` of `content`, joined back (upstream `sliceLines`);
-/// `None` without both.
+/// `None` without both: what [`LineIndex::read`] reads, split again for
+/// each read (tests only).
+#[cfg(test)]
 pub(super) fn slice_lines(content: &str, start: i64, end: i64) -> Option<String> {
     if start < 1 || end < 1 {
         return None;
@@ -2287,13 +2422,6 @@ pub(super) fn slice_lines(content: &str, start: i64, end: i64) -> Option<String>
         .skip((start - 1) as usize)
         .take((end - start + 1).max(0) as usize)
         .collect();
-    // The split read through the last line it gave, the whole text when it
-    // ran out first, nothing when no line was asked for.
-    step!(match lines.last() {
-        Some(last) => last.as_ptr() as usize + last.len() - content.as_ptr() as usize,
-        None if end < start => 0,
-        None => content.len(),
-    });
     Some(lines.join("\n"))
 }
 
@@ -3125,6 +3253,135 @@ mod tests {
             2 * (split.len() + 2)
         );
         drop(view);
+        drop(stage);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A line index reads what splitting the text reads, in any order of
+    /// reads over one index: a byte's line as [`LineAt`] and a byte count
+    /// number it, lines as `split('\n')` skips, takes and joins them, a
+    /// node's lines as [`slice_lines`], one line as `split('\n').nth`.
+    #[test]
+    fn a_line_index_reads_what_a_split_reads_in_any_order() {
+        let texts = [
+            String::new(),
+            "a".to_string(),
+            "\n".to_string(),
+            "\n\n".to_string(),
+            "a\r\nb\r\n".to_string(),
+            "é\nü\r\n日本\nx".to_string(),
+            "a\nbb\nccc\n".to_string(),
+            numbered(40),
+        ];
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = |bound: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % bound
+        };
+        for text in &texts {
+            let split: Vec<&str> = text.split('\n').collect();
+            let lines = split.len() as u64;
+            let mut index = LineIndex::new(Arc::from(text.as_str()));
+            let at_once = LineAt::new(text, 1);
+            for _ in 0..400 {
+                match next(4) {
+                    0 => {
+                        let offset = next(text.len() as u64 + 3) as usize;
+                        let counted = 1 + text.as_bytes()[..offset.min(text.len())]
+                            .iter()
+                            .filter(|&&byte| byte == b'\n')
+                            .count() as i64;
+                        assert_eq!(index.line(offset), counted, "{text:?} at {offset}");
+                        assert_eq!(index.line(offset), at_once.line(offset));
+                    }
+                    1 => {
+                        let skip = next(lines + 3) as usize;
+                        let take = next(lines + 3) as usize;
+                        let read = (take > 0 && skip < split.len()).then(|| {
+                            split
+                                .iter()
+                                .skip(skip)
+                                .take(take)
+                                .copied()
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        });
+                        assert_eq!(
+                            index.lines(skip, take).map(str::to_string),
+                            read,
+                            "{text:?} lines {skip}+{take}"
+                        );
+                    }
+                    2 => {
+                        let start = next(lines + 4) as i64 - 1;
+                        let end = next(lines + 4) as i64 - 1;
+                        assert_eq!(
+                            index.read(start, end, false).map(str::to_string),
+                            slice_lines(text, start, end),
+                            "{text:?} slice {start}..={end}"
+                        );
+                    }
+                    _ => {
+                        let line = next(lines + 4) as i64 - 1;
+                        let nth = usize::try_from(line - 1)
+                            .ok()
+                            .and_then(|at| text.split('\n').nth(at));
+                        assert_eq!(index.read(line, 0, true), nth, "{text:?} line {line}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A view's line index of a file is used only over the very text it was
+    /// built from: a different text given for the path, of the same length,
+    /// is read by its own line breaks. Dropping the view drops its indexes
+    /// and the texts they hold.
+    #[test]
+    fn a_views_line_index_is_its_texts_own_and_goes_with_the_view() {
+        let (mut store, dir) = temp_store("line-index-identity");
+        indexed(&store, &dir, "src/one.ts", "a\nbb\nc\n");
+        test_stage!(stage, &mut store, &dir, 1 << 20);
+        let first: Arc<str> = Arc::from("a\nbb\nc\n");
+        let second: Arc<str> = Arc::from("aaa\nb\n\n");
+        assert_eq!(first.len(), second.len());
+        let view = View::new(&stage);
+        for round in 0..2 {
+            for (text, lines) in [(&first, ["a", "bb", "c"]), (&second, ["aaa", "b", ""])] {
+                for (at, line) in lines.iter().enumerate() {
+                    let at = at as i64 + 1;
+                    assert_eq!(
+                        view.read_lines("src/one.ts", text, at, at, true).as_deref(),
+                        Some(*line),
+                        "{text:?} line {at}, round {round}"
+                    );
+                    assert_eq!(view.line_of("src/one.ts", text, 0), 1);
+                }
+                assert_eq!(
+                    view.lines_of("src/one.ts", text, 1, 2),
+                    Some(lines[1..].join("\n"))
+                );
+            }
+        }
+        let held = view.text("src/one.ts").unwrap();
+        let before = Arc::strong_count(&held);
+        assert_eq!(
+            view.text_lines("src/one.ts", 1, 2).as_deref(),
+            Some("a\nbb")
+        );
+        assert_eq!(Arc::strong_count(&held), before + 1, "the view holds it");
+        drop(view);
+        assert_eq!(
+            Arc::strong_count(&held),
+            before,
+            "the view's index went with it"
+        );
+        assert_eq!(Arc::strong_count(&first), 1);
+        assert_eq!(Arc::strong_count(&second), 1);
+        drop(held);
         drop(stage);
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();

@@ -35,7 +35,7 @@ use serde_json::json;
 
 use super::dispatch::synthesized;
 use super::footprint::TextGate;
-use super::stage::{LineAt, View, enclosing_fn, step};
+use super::stage::{LineAt, View, enclosing_fn};
 use crate::frameworks::js_scan::{JS_SPACE, is_js_space, js_trim};
 use crate::strip_comments::{CommentLang, strip_comments_for_regex};
 
@@ -781,9 +781,20 @@ fn is_celery_task(view: &View<'_>, node: &Node, tasks: &mut HashMap<String, bool
         && let Some(content) = view.text(&node.file_path)
         && !content.is_empty()
     {
-        let lines: Vec<&str> = content.split('\n').collect();
-        step!(content.len());
-        task = decorated_as_task(&lines, node.start_line);
+        // Only the lines a decorator of it can be on, above its `def`: the
+        // same lines at the same distance from it.
+        let start = node.start_line;
+        let stop = (start - 1 - CELERY_DECORATOR_LOOKBACK).max(0);
+        let above = view
+            .lines_of(
+                &node.file_path,
+                &content,
+                stop as usize,
+                (start - 1 - stop).max(0) as usize,
+            )
+            .unwrap_or_default();
+        let lines: Vec<&str> = above.split('\n').collect();
+        task = decorated_as_task(&lines, start - stop);
     }
     tasks.insert(node.id.clone(), task);
     task
@@ -1213,16 +1224,14 @@ fn perform_of(
     if let Some(content) = view.text(&class.file_path)
         && !content.is_empty()
     {
-        let lines = content
-            .split('\n')
-            .skip((class.start_line - 1).max(0) as usize)
-            .take((class.end_line - class.start_line + 1).max(0) as usize)
-            .collect::<Vec<_>>();
-        // The split read through the last line it gave, or the whole text.
-        step!(lines.last().map_or(content.len(), |last| {
-            last.as_ptr() as usize + last.len() - content.as_ptr() as usize
-        }));
-        let body = lines.join("\n");
+        let body = view
+            .lines_of(
+                &class.file_path,
+                &content,
+                (class.start_line - 1).max(0) as usize,
+                (class.end_line - class.start_line + 1).max(0) as usize,
+            )
+            .unwrap_or_default();
         if SIDEKIQ_WORKER.is_match(&body) {
             perform = first_method_in(view, class, "perform")?;
         }
