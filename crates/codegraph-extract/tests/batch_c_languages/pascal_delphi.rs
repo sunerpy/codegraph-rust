@@ -754,6 +754,83 @@ end.
     assert_eq!(named, expected);
 }
 
+/// A unit declaring one class, `name = head`, with `members` on their own
+/// lines.
+fn head_unit(name: &str, head: &str, members: &[&str]) -> String {
+    let mut code = format!("unit H;\ninterface\ntype\n  {name} = {head}\n");
+    for member in members {
+        code.push_str(&format!("    {member}\n"));
+    }
+    code.push_str("  end;\nimplementation\nend.\n");
+    code
+}
+
+/// A comment or a `{$…}` directive before the error in a head is no
+/// member: the head still reads with an error and names no parent.
+#[test]
+fn g20_a_comment_or_directive_before_a_head_error_names_no_parent() {
+    let heads = [
+        ("TD1", "class { note } sealed(TBase)"),
+        ("TD2", "class // note\n    sealed(TBase)"),
+        ("TD3", "class {$IFDEF X}sealed{$ENDIF}(TBase)"),
+        ("TD4", "class {$IFNDEF FPC}sealed{$ENDIF} (TBase, IFoo)"),
+        ("TD5", "class { note } ({$IFDEF X}TA{$ELSE}TB{$ENDIF})"),
+        ("TD6", "class({$IFDEF X}TA{$ELSE}TB{$ENDIF})"),
+    ];
+    let mut named = Vec::new();
+    for (name, head) in heads {
+        let code = head_unit(name, head, &["procedure A;"]);
+        assert!(
+            parse(&pre_parse(&code)).root_node().has_error(),
+            "{name}: the head reads with an error"
+        );
+        named.push((name, parents(&extract("H.pas", &code), name)));
+    }
+    let expected: Vec<(&str, Vec<String>)> =
+        heads.iter().map(|(name, _)| (*name, Vec::new())).collect();
+    assert_eq!(named, expected);
+}
+
+/// A comment before a parent list the tree reads cleanly leaves its
+/// parents, whatever error the class body has.
+#[test]
+fn g20_a_comment_before_a_clean_parent_list_leaves_the_parents() {
+    let heads = [
+        "class(TBase, IFoo)",
+        "class { note } (TBase, IFoo)",
+        "class // note\n    (TBase, IFoo)",
+    ];
+    let bodies = [
+        "procedure Exec; safecall;",
+        "procedure Exec; safecall; deprecated;",
+        "procedure W<T: class, constructor>(A: T);",
+        "procedure Ext; external 'lib.dll' name 'Ext';",
+        "function Get: HResult; stdcall; safecall;",
+    ];
+    let mut named = Vec::new();
+    let mut expected = Vec::new();
+    for (h, head) in heads.iter().enumerate() {
+        for (b, body) in bodies.iter().enumerate() {
+            let name = format!("TP{h}{b}");
+            let code = head_unit(
+                &name,
+                head,
+                &["procedure Before;", body, "procedure After;"],
+            );
+            assert!(
+                parse(&pre_parse(&code)).root_node().has_error(),
+                "{name}: the body reads with an error"
+            );
+            named.push((name.clone(), parents(&extract("H.pas", &code), &name)));
+            expected.push((
+                name,
+                vec!["extends TBase".to_string(), "implements IFoo".to_string()],
+            ));
+        }
+    }
+    assert_eq!(named, expected);
+}
+
 // ----- #2778: an attribute on a routine parameter ----------------------------
 
 /// The issue's own unit, with its bodies calling `Self.Before`.
