@@ -2653,7 +2653,7 @@ impl Store {
     /// [`Self::unresolved_refs_of_language_by_members`]'s rows by file and
     /// name, counted, ordered by file and name: a lane that decides a name's
     /// calls in a file together reads the rows only of the groups it must
-    /// decide call by call ([`Self::unresolved_refs_of_language_in_file_named`]).
+    /// decide call by call ([`Self::unresolved_refs_of_language_in_file`]).
     pub fn unresolved_ref_groups_of_language_by_members(
         &self,
         language: Language,
@@ -2732,24 +2732,29 @@ impl Store {
         Ok(out)
     }
 
-    /// The unresolved references of `language` in `file_path` named
-    /// `reference_name`, in id order: one group of
-    /// [`Self::unresolved_ref_groups_of_language_by_members`].
-    pub fn unresolved_refs_of_language_in_file_named(
+    /// The unresolved references of `language` in `file_path` whose name
+    /// `keep` accepts, in id order: the groups of
+    /// [`Self::unresolved_ref_groups_of_language_by_members`] a lane decides
+    /// call by call in one file, read in one pass over the file's rows
+    /// however many names it keeps. A row is read whole only once its name
+    /// is kept.
+    pub fn unresolved_refs_of_language_in_file(
         &self,
         language: Language,
         file_path: &str,
-        reference_name: &str,
+        keep: impl Fn(&str) -> bool,
     ) -> rusqlite::Result<Vec<UnresolvedRef>> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT * FROM unresolved_refs \
-             WHERE file_path = ?1 AND reference_name = ?2 AND language = ?3 ORDER BY id",
-        )?;
-        let rows = stmt.query_map(
-            params![file_path, reference_name, language.as_str()],
-            row_to_unresolved_ref,
-        )?;
-        rows.collect()
+        let mut stmt = self
+            .conn
+            .prepare_cached(&unresolved_refs_of_language_in_file_sql())?;
+        let mut rows = stmt.query(params![file_path, language.as_str()])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            if keep(text_column(row, REF_NAME_COLUMN)?) {
+                out.push(row_to_unresolved_ref_columns(row)?);
+            }
+        }
+        Ok(out)
     }
 
     /// The unresolved references written in `language` through one of
@@ -5336,9 +5341,20 @@ fn edge_kind_of(raw_kind: &str) -> rusqlite::Result<EdgeKind> {
 /// The columns `unresolved_refs` and `resolved_refs` share, in table order.
 const UNRESOLVED_REF_COLUMNS: &str = "id, from_node_id, reference_name, reference_kind, line, col, \
      candidates, file_path, language, reference_subkind";
+/// Where [`UNRESOLVED_REF_COLUMNS`] puts `reference_name`.
+const REF_NAME_COLUMN: usize = 2;
 /// Where [`UNRESOLVED_REF_COLUMNS`] puts `line` and `col`.
 const REF_LINE_COLUMN: usize = 4;
 const REF_COL_COLUMN: usize = 5;
+
+/// [`Store::unresolved_refs_of_language_in_file`]'s query: a file's rows of
+/// a language, through `idx_unresolved_file_path`, in id order.
+fn unresolved_refs_of_language_in_file_sql() -> String {
+    format!(
+        "SELECT {UNRESOLVED_REF_COLUMNS} FROM unresolved_refs \
+         WHERE file_path = ?1 AND language = ?2 ORDER BY id"
+    )
+}
 
 /// [`row_to_unresolved_ref`] of a row read with [`UNRESOLVED_REF_COLUMNS`],
 /// by position.
@@ -10359,16 +10375,46 @@ mod tests {
                     .unwrap(),
                 "{members:?}"
             );
-            let mut regrouped: Vec<UnresolvedRef> = Vec::new();
+            // A file's rows of its groups' names, read once, hold each
+            // group's rows, in id order; one name's are that group's.
+            let mut by_file: BTreeMap<&str, Vec<&UnresolvedRefGroup>> = BTreeMap::new();
             for group in &groups {
+                by_file
+                    .entry(group.file_path.as_str())
+                    .or_default()
+                    .push(group);
+            }
+            let mut regrouped: Vec<UnresolvedRef> = Vec::new();
+            for (file, groups) in by_file {
+                let kept: HashSet<&str> = groups
+                    .iter()
+                    .map(|group| group.reference_name.as_str())
+                    .collect();
                 let rows = store
-                    .unresolved_refs_of_language_in_file_named(
-                        Language::Php,
-                        &group.file_path,
-                        &group.reference_name,
-                    )
+                    .unresolved_refs_of_language_in_file(Language::Php, file, |name| {
+                        kept.contains(name)
+                    })
                     .unwrap();
-                assert_eq!(rows.len(), group.rows, "{group:?}");
+                assert!(
+                    rows.windows(2).all(|pair| pair[0].id < pair[1].id),
+                    "{rows:?}"
+                );
+                for group in groups {
+                    let named = store
+                        .unresolved_refs_of_language_in_file(Language::Php, file, |name| {
+                            name == group.reference_name
+                        })
+                        .unwrap();
+                    assert_eq!(named.len(), group.rows, "{group:?}");
+                    assert_eq!(
+                        named,
+                        rows.iter()
+                            .filter(|reference| reference.reference_name == group.reference_name)
+                            .cloned()
+                            .collect::<Vec<_>>(),
+                        "{group:?}"
+                    );
+                }
                 regrouped.extend(rows);
             }
             regrouped.sort_by_key(|reference| reference.id);
@@ -10389,6 +10435,38 @@ mod tests {
         );
         assert!(names(&[]).is_empty());
         assert!(names(&["repo.save"]).is_empty());
+        // A file's rows are its language's only.
+        let in_file = |language: Language, file: &str| -> Vec<String> {
+            store
+                .unresolved_refs_of_language_in_file(language, file, |_| true)
+                .unwrap()
+                .into_iter()
+                .map(|reference| reference.reference_name)
+                .collect()
+        };
+        assert!(in_file(Language::Php, "b.rb").is_empty());
+        assert_eq!(in_file(Language::Ruby, "b.rb"), ["page.save"]);
+        assert_eq!(in_file(Language::Php, "a.php").len(), 6);
+    }
+
+    #[test]
+    fn a_files_unresolved_refs_are_read_through_the_file_index_in_id_order() {
+        let store = store("in-file-plan");
+        let plan: Vec<String> = store
+            .conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {}",
+                unresolved_refs_of_language_in_file_sql()
+            ))
+            .unwrap()
+            .query_map(["a.go", "go"], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            plan,
+            ["SEARCH unresolved_refs USING INDEX idx_unresolved_file_path (file_path=?)"]
+        );
     }
 
     #[test]

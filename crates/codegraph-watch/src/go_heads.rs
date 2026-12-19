@@ -1281,10 +1281,11 @@ fn view_of(reference: &UnresolvedRef) -> RefView {
 /// each method and depth. A file's calls of one name share all of that but
 /// what is read at a call's site, so they are tested together: their rows
 /// are read only when a site decides ([`Store::unresolved_ref_groups_of_language_by_members`]),
-/// a file only for a group the receiver's name and the calls on its way
-/// leave open, and a call's scope and qualifier only once its file would
-/// retry it, through resolution's own readers. The sites come in the
-/// waiting calls' order.
+/// a file's once for all its names a site decides
+/// ([`Store::unresolved_refs_of_language_in_file`]), a file's text only for
+/// a group the receiver's name and the calls on its way leave open, and a
+/// call's scope and qualifier only once its file would retry it, through
+/// resolution's own readers. The sites come in the waiting calls' order.
 fn waiting_sites<'r>(
     store: &Store,
     context: &StoreResolutionContext<'_>,
@@ -1309,7 +1310,8 @@ fn waiting_sites<'r>(
     let mut file_hits: HashMap<(String, &str, usize), bool> = HashMap::new();
     let mut results: HashMap<String, BTreeSet<String>> = HashMap::new();
     let mut result_hits: HashMap<(String, &str, usize), bool> = HashMap::new();
-    let mut sites: Vec<(Option<i64>, FileReferenceSite)> = Vec::new();
+    // Per file, the names whose calls a site decides, and how.
+    let mut deciding: BTreeMap<String, HashMap<String, GroupTest>> = BTreeMap::new();
     for group in groups {
         step!(group.rows);
         let Some((receiver, member)) = group.reference_name.rsplit_once('.') else {
@@ -1387,19 +1389,37 @@ fn waiting_sites<'r>(
         if !every && !named && !through_stdlib_name {
             continue;
         }
+        deciding.entry(group.file_path).or_default().insert(
+            group.reference_name,
+            GroupTest {
+                every,
+                named,
+                through_stdlib_name,
+            },
+        );
+    }
+    // A file's waiting calls are read once, for all the names it holds that
+    // a site decides.
+    let mut sites: Vec<(Option<i64>, FileReferenceSite)> = Vec::new();
+    for (file_path, tests) in deciding {
         #[cfg(test)]
         ROW_READS.with(|reads| reads.set(reads.get() + 1));
-        for reference in store.unresolved_refs_of_language_in_file_named(
-            Language::Go,
-            &group.file_path,
-            &group.reference_name,
-        )? {
-            let retry = every || {
+        for reference in
+            store.unresolved_refs_of_language_in_file(Language::Go, &file_path, |name| {
+                tests.contains_key(name)
+            })?
+        {
+            let Some(test) = tests.get(&reference.reference_name) else {
+                continue;
+            };
+            let retry = test.every || {
                 // The scopes are read only for a call through a
                 // standard-library package's name, and the call's
                 // qualifier only for a call its file would retry.
                 let view = view_of(&reference);
-                (named || (through_stdlib_name && is_go_stdlib_named_local_call_at(&view, context)))
+                (test.named
+                    || (test.through_stdlib_name
+                        && is_go_stdlib_named_local_call_at(&view, context)))
                     && !is_go_reference_through_an_outside_package(&view, context)
             };
             if retry {
@@ -1422,6 +1442,19 @@ fn waiting_sites<'r>(
     #[cfg(test)]
     WAITING_SITES.with(|count| count.set(count.get() + sites.len()));
     Ok(sites)
+}
+
+/// What the method-set retry read for a file's calls of one name before
+/// reading any of them: every call is retried, the file names a layer
+/// reaching a type of the method (a call is retried unless written through
+/// a package from outside the project), or the receiver is written through
+/// a standard-library package's name (a call is retried as read at its
+/// site).
+#[derive(Clone, Copy)]
+struct GroupTest {
+    every: bool,
+    named: bool,
+    through_stdlib_name: bool,
 }
 
 /// A waiting call's file as the method-set retry tests it for the names of
