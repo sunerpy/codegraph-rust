@@ -9552,6 +9552,507 @@ pub(crate) mod tests {
         }
     }
 
+    /// `tsconfig.json` with `TS_CONFIG_PATHS`'s alias written in ways its
+    /// readers read alike: an option they do not read added, comments and
+    /// other whitespace, CRLF line ends, and JSONC with trailing commas and
+    /// another unread option.
+    const TS_CONFIG_PATHS_READ_ALIKE: [(&str, &str); 4] = [
+        (
+            "tsconfig.json",
+            "{\"compilerOptions\":{\"baseUrl\":\".\",\"removeComments\":true,\"paths\":{\"@lib/*\":[\"src/lib/*\"]}}}\n",
+        ),
+        (
+            "tsconfig.json",
+            "// The app.\n{\n  \"compilerOptions\": {\n    /* The library. */\n    \"baseUrl\": \".\",\n    \"removeComments\": true,\n    \"paths\": { \"@lib/*\": [\"src/lib/*\"] }\n  }\n}\n",
+        ),
+        (
+            "tsconfig.json",
+            "{\r\n  \"compilerOptions\": {\r\n    \"baseUrl\": \".\",\r\n    \"removeComments\": true,\r\n    \"paths\": { \"@lib/*\": [\"src/lib/*\"] }\r\n  }\r\n}\r\n",
+        ),
+        (
+            "tsconfig.json",
+            "{\n  // Checked builds.\n  \"compilerOptions\": {\n    \"strict\": true,\n    \"baseUrl\": \".\",\n    \"paths\": { \"@lib/*\": [\"src/lib/*\",], },\n  },\n}\n",
+        ),
+    ];
+
+    /// Whether the last sync re-resolved `file` whole.
+    fn reresolved_whole(refreshes: &[DependentRefresh], file: &str) -> bool {
+        refreshes
+            .iter()
+            .any(|refresh| refresh.file == file && refresh.whole)
+    }
+
+    /// An edit to `tsconfig.json` that moves nothing its alias readers read
+    /// (an option they do not read, comments, whitespace, line ends,
+    /// trailing commas) re-resolves no file and leaves the synthesis stage
+    /// alone, in a watcher's sync of the path and in a full sync alike; the
+    /// index holds what a fresh index of the new text holds.
+    #[test]
+    fn a_tsconfig_edit_its_alias_readers_read_alike_reresolves_nothing() {
+        for watcher in [false, true] {
+            let dir = TestDir::new(&format!("control-inputs-read-alike-{watcher}"));
+            let db = default_db_path(dir.path()).unwrap();
+            let initial = [TS_CONFIG_PATHS, TS_MATH, TS_MAIN, TS_SPARE];
+            write_files(dir.path(), &initial);
+            sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+            assert!(imports_double(&db), "{:#?}", edge_projection(&db));
+            let expected = edge_projection(&db);
+            for (at, config) in TS_CONFIG_PATHS_READ_ALIKE.into_iter().enumerate() {
+                take_dependent_refreshes();
+                write_files(dir.path(), &[config]);
+                let outcome = if watcher {
+                    sync_changed_paths(dir.path(), &db, [config.0]).unwrap()
+                } else {
+                    sync_project_once(dir.path()).unwrap()
+                };
+                let refreshes = take_dependent_refreshes();
+                assert!(
+                    refreshes.is_empty(),
+                    "edit {at}, watcher {watcher}: no file re-resolves: {refreshes:?}"
+                );
+                assert!(
+                    outcome.synthesis.is_none(),
+                    "edit {at}, watcher {watcher}: the synthesis stage does not run: {:?}",
+                    outcome.synthesis
+                );
+                assert_eq!(
+                    edge_projection(&db),
+                    expected,
+                    "edit {at}, watcher {watcher}"
+                );
+                let fresh = fresh_edges(
+                    &format!("control-inputs-read-alike-fresh-{watcher}-{at}"),
+                    &[config, TS_MATH, TS_MAIN, TS_SPARE],
+                );
+                assert_eq!(expected, fresh, "edit {at}, watcher {watcher}");
+            }
+        }
+    }
+
+    /// A `tsconfig.json` chain whose readers read `@lib/*` as `src/lib/*`
+    /// (`true`) or as a folder that does not exist (`false`), by the files
+    /// that differ and the files both keep.
+    struct AliasPair {
+        name: &'static str,
+        reaching: &'static [(&'static str, &'static str)],
+        missing: &'static [(&'static str, &'static str)],
+        kept: &'static [(&'static str, &'static str)],
+    }
+
+    const TS_CONFIG_PATHS_ELSEWHERE: (&str, &str) = (
+        "tsconfig.json",
+        "{\"compilerOptions\":{\"baseUrl\":\".\",\"paths\":{\"@lib/*\":[\"src/xyz/*\"]}}}\n",
+    );
+    const TS_CONFIG_LIB_BASE: (&str, &str) = (
+        "configs/lib.json",
+        "{\"compilerOptions\":{\"baseUrl\":\"..\",\"paths\":{\"@lib/*\":[\"src/lib/*\"]}}}\n",
+    );
+    const TS_CONFIG_XYZ_BASE: (&str, &str) = (
+        "configs/xyz.json",
+        "{\"compilerOptions\":{\"baseUrl\":\"..\",\"paths\":{\"@lib/*\":[\"src/xyz/*\"]}}}\n",
+    );
+
+    const ALIAS_PAIRS: [AliasPair; 6] = [
+        AliasPair {
+            name: "paths",
+            reaching: &[TS_CONFIG_PATHS],
+            missing: &[TS_CONFIG_PATHS_ELSEWHERE],
+            kept: &[],
+        },
+        AliasPair {
+            name: "base-url",
+            reaching: &[(
+                "tsconfig.json",
+                "{\"compilerOptions\":{\"baseUrl\":\"src\",\"paths\":{\"@lib/*\":[\"lib/*\"]}}}\n",
+            )],
+            missing: &[(
+                "tsconfig.json",
+                "{\"compilerOptions\":{\"baseUrl\":\".\",\"paths\":{\"@lib/*\":[\"lib/*\"]}}}\n",
+            )],
+            kept: &[],
+        },
+        AliasPair {
+            name: "extends-target",
+            reaching: &[("tsconfig.json", "{\"extends\":\"./configs/lib.json\"}\n")],
+            missing: &[("tsconfig.json", "{\"extends\":\"./configs/xyz.json\"}\n")],
+            kept: &[TS_CONFIG_LIB_BASE, TS_CONFIG_XYZ_BASE],
+        },
+        AliasPair {
+            name: "extends-chain",
+            reaching: &[(
+                "configs/base.json",
+                "{\"compilerOptions\":{\"baseUrl\":\"..\",\"paths\":{\"@lib/*\":[\"src/lib/*\"]}}}\n",
+            )],
+            missing: &[(
+                "configs/base.json",
+                "{\"compilerOptions\":{\"baseUrl\":\"..\",\"paths\":{\"@lib/*\":[\"src/xyz/*\"]}}}\n",
+            )],
+            kept: &[(
+                "tsconfig.json",
+                "{\"extends\":\"./configs/base.json\",\"compilerOptions\":{\"strict\":true}}\n",
+            )],
+        },
+        AliasPair {
+            name: "parse",
+            reaching: &[TS_CONFIG_PATHS],
+            missing: &[(
+                "tsconfig.json",
+                "{\"compilerOptions\":{\"baseUrl\":\".\",\"paths\":{\"@lib/*\":[\"src/lib/*\"]}}\n",
+            )],
+            kept: &[],
+        },
+        AliasPair {
+            name: "byte-order-mark",
+            reaching: &[TS_CONFIG_PATHS],
+            missing: &[(
+                "tsconfig.json",
+                "\u{feff}{\"compilerOptions\":{\"baseUrl\":\".\",\"paths\":{\"@lib/*\":[\"src/lib/*\"]}}}\n",
+            )],
+            kept: &[],
+        },
+    ];
+
+    /// An edit to what the alias readers read of a `tsconfig.json` chain
+    /// (`paths`, `baseUrl`, the `extends` target, another file of the chain,
+    /// whether the file parses, a byte-order mark the parser refuses), each
+    /// way, re-resolves the JavaScript-family files whole, in a watcher's
+    /// sync of the paths and in a full sync alike, and the index holds what
+    /// a fresh index of the new tree holds.
+    #[test]
+    fn a_tsconfig_edit_its_alias_readers_read_reresolves_and_converges() {
+        for pair in &ALIAS_PAIRS {
+            for reaches in [false, true] {
+                let (from, to) = if reaches {
+                    (pair.missing, pair.reaching)
+                } else {
+                    (pair.reaching, pair.missing)
+                };
+                let tree = |configs: &[(&'static str, &'static str)]| {
+                    let mut files: Vec<(&str, &str)> = configs.to_vec();
+                    files.extend_from_slice(pair.kept);
+                    files.extend([TS_MATH, TS_MAIN]);
+                    files
+                };
+                let fresh = fresh_edges(
+                    &format!("control-inputs-alias-fresh-{}-{reaches}", pair.name),
+                    &tree(to),
+                );
+                for watcher in [false, true] {
+                    let label = format!("{} to {reaches}, watcher {watcher}", pair.name);
+                    let dir = TestDir::new(&format!(
+                        "control-inputs-alias-{}-{reaches}-{watcher}",
+                        pair.name
+                    ));
+                    let db = default_db_path(dir.path()).unwrap();
+                    let initial = tree(from);
+                    write_files(dir.path(), &initial);
+                    sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path))
+                        .unwrap();
+                    assert_eq!(imports_double(&db), !reaches, "{label}: before");
+                    take_dependent_refreshes();
+                    write_files(dir.path(), to);
+                    if watcher {
+                        sync_changed_paths(dir.path(), &db, to.iter().map(|(path, _)| *path))
+                            .unwrap();
+                    } else {
+                        sync_project_once(dir.path()).unwrap();
+                    }
+                    let refreshes = take_dependent_refreshes();
+                    assert!(
+                        reresolved_whole(&refreshes, TS_MAIN.0),
+                        "{label}: the importer re-resolves: {refreshes:?}"
+                    );
+                    assert_eq!(imports_double(&db), reaches, "{label}");
+                    assert_eq!(edge_projection(&db), fresh, "{label}");
+                }
+            }
+        }
+    }
+
+    /// A `tsconfig.json` its parser refuses, edited and still refused,
+    /// re-resolves the JavaScript-family files whole: no field of it can be
+    /// read, so any edit counts.
+    #[test]
+    fn an_unparseable_tsconfig_edit_reresolves_whole() {
+        let broken = (
+            "tsconfig.json",
+            "{\"compilerOptions\":{\"baseUrl\":\".\",\"paths\":{\"@lib/*\":[\"src/lib/*\"]}}\n",
+        );
+        let edited = (
+            "tsconfig.json",
+            "{\"compilerOptions\":{\"strict\":true,\"baseUrl\":\".\",\"paths\":{\"@lib/*\":[\"src/lib/*\"]}}\n",
+        );
+        for watcher in [false, true] {
+            let dir = TestDir::new(&format!("control-inputs-unparseable-{watcher}"));
+            let db = default_db_path(dir.path()).unwrap();
+            let initial = [broken, TS_MATH, TS_MAIN];
+            write_files(dir.path(), &initial);
+            sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+            assert!(!imports_double(&db), "{:#?}", edge_projection(&db));
+            take_dependent_refreshes();
+            write_files(dir.path(), &[edited]);
+            let outcome = if watcher {
+                sync_changed_paths(dir.path(), &db, [edited.0]).unwrap()
+            } else {
+                sync_project_once(dir.path()).unwrap()
+            };
+            let refreshes = take_dependent_refreshes();
+            assert!(
+                reresolved_whole(&refreshes, TS_MAIN.0),
+                "watcher {watcher}: {refreshes:?}"
+            );
+            assert!(outcome.synthesis.is_some(), "watcher {watcher}");
+            let fresh = fresh_edges(
+                &format!("control-inputs-unparseable-fresh-{watcher}"),
+                &[edited, TS_MATH, TS_MAIN],
+            );
+            assert_eq!(edge_projection(&db), fresh, "watcher {watcher}");
+        }
+    }
+
+    /// The `js` control row of `db`, its inputs inside the project only.
+    fn js_control_row(db: &Path) -> BTreeMap<String, Option<String>> {
+        let row =
+            metadata(db, &crate::control_inputs::ControlKind::Js.row_key()).expect("the JS row");
+        let row: BTreeMap<String, Option<String>> = serde_json::from_str(&row).unwrap();
+        row.into_iter()
+            .filter(|(input, _)| {
+                !Path::new(input.strip_prefix("dir:").unwrap_or(input)).is_absolute()
+            })
+            .collect()
+    }
+
+    /// The `js` control row a fresh index of `files` writes.
+    fn fresh_js_control_row(
+        name: &str,
+        files: &[(&str, &str)],
+    ) -> BTreeMap<String, Option<String>> {
+        let dir = TestDir::new(name);
+        write_files(dir.path(), files);
+        let db = default_db_path(dir.path()).unwrap();
+        sync_changed_paths(dir.path(), &db, files.iter().map(|(path, _)| *path)).unwrap();
+        js_control_row(&db)
+    }
+
+    /// Rewrite the `js` control row of the index at `db` as an older engine
+    /// wrote it: each file input that has a digest, by the sha256 of the
+    /// file's whole text.
+    fn write_whole_text_js_row(root: &Path, db: &Path) {
+        let key = crate::control_inputs::ControlKind::Js.row_key();
+        let store = Store::open(db).unwrap();
+        let row = store
+            .get_project_metadata(&key)
+            .unwrap()
+            .expect("the JS row");
+        let mut row: BTreeMap<String, Option<String>> = serde_json::from_str(&row).unwrap();
+        for (input, digest) in &mut row {
+            if digest.is_none() || input.starts_with("dir:") || Path::new(input).is_absolute() {
+                continue;
+            }
+            let text = fs::read(root.join(input)).unwrap();
+            *digest = Some(codegraph_core::node_id::hash_content(
+                &String::from_utf8_lossy(&text),
+            ));
+        }
+        store
+            .set_project_metadata(&key, &serde_json::to_string(&row).unwrap())
+            .unwrap();
+    }
+
+    /// An index whose `js` control row an older engine wrote, a digest of
+    /// each file's whole text: while the text is what it read, the inputs
+    /// count as unchanged, nothing re-resolves and the row is rewritten as a
+    /// fresh index writes it; once the text moved, even by an option no
+    /// reader reads, they count as changed.
+    #[test]
+    fn an_older_engines_whole_text_control_row_counts_until_the_text_moves() {
+        let unread = TS_CONFIG_PATHS_READ_ALIKE[0];
+        for watcher in [false, true] {
+            let sync = |dir: &TestDir, db: &Path, paths: &[&str]| {
+                if watcher {
+                    sync_changed_paths(dir.path(), db, paths.iter().copied()).unwrap()
+                } else {
+                    sync_project_once(dir.path()).unwrap()
+                }
+            };
+            // The text the older engine read.
+            let dir = TestDir::new(&format!("control-inputs-older-row-{watcher}"));
+            let db = default_db_path(dir.path()).unwrap();
+            let initial = [TS_CONFIG_PATHS, TS_MATH, TS_MAIN, TS_SPARE];
+            write_files(dir.path(), &initial);
+            sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+            let expected = edge_projection(&db);
+            write_whole_text_js_row(dir.path(), &db);
+            take_dependent_refreshes();
+            let outcome = sync(&dir, &db, &[TS_CONFIG_PATHS.0]);
+            let refreshes = take_dependent_refreshes();
+            assert!(refreshes.is_empty(), "watcher {watcher}: {refreshes:?}");
+            assert!(outcome.synthesis.is_none(), "watcher {watcher}");
+            assert_eq!(edge_projection(&db), expected, "watcher {watcher}");
+            assert_eq!(
+                js_control_row(&db),
+                fresh_js_control_row(
+                    &format!("control-inputs-older-row-fresh-{watcher}"),
+                    &initial,
+                ),
+                "watcher {watcher}: the row as a fresh index writes it"
+            );
+
+            // The text moved since.
+            let dir = TestDir::new(&format!("control-inputs-older-row-moved-{watcher}"));
+            let db = default_db_path(dir.path()).unwrap();
+            write_files(dir.path(), &initial);
+            sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+            write_whole_text_js_row(dir.path(), &db);
+            take_dependent_refreshes();
+            write_files(dir.path(), &[unread]);
+            sync(&dir, &db, &[unread.0]);
+            let refreshes = take_dependent_refreshes();
+            assert!(
+                reresolved_whole(&refreshes, TS_MAIN.0),
+                "watcher {watcher}: {refreshes:?}"
+            );
+            let files = [unread, TS_MATH, TS_MAIN, TS_SPARE];
+            assert_eq!(
+                edge_projection(&db),
+                fresh_edges(
+                    &format!("control-inputs-older-row-moved-fresh-{watcher}"),
+                    &files
+                ),
+                "watcher {watcher}"
+            );
+            assert_eq!(
+                js_control_row(&db),
+                fresh_js_control_row(
+                    &format!("control-inputs-older-row-moved-row-{watcher}"),
+                    &files,
+                ),
+                "watcher {watcher}: the row as a fresh index writes it"
+            );
+        }
+    }
+
+    const GO_SVC_MOD: (&str, &str) = ("svc/go.mod", "module example.com/svc\n\ngo 1.22\n");
+    const GO_SVC_MOD_REQUIRING: (&str, &str) = (
+        "svc/go.mod",
+        "module example.com/svc\n\ngo 1.22\n\nrequire golang.org/x/text v0.14.0\n",
+    );
+    const GO_SVC_MOD_RENAMED: (&str, &str) =
+        ("svc/go.mod", "module example.com/other\n\ngo 1.22\n");
+    const GO_SVC_UTIL: (&str, &str) = (
+        "svc/util/u.go",
+        "package util\n\nfunc Foo() int { return 1 }\n",
+    );
+    const GO_SVC_MAIN: (&str, &str) = (
+        "svc/main.go",
+        "package main\n\nimport \"example.com/svc/util\"\n\nfunc run() int { return util.Foo() }\n",
+    );
+
+    /// Whether `svc/main.go`'s `run` calls `svc/util/u.go`'s `Foo`.
+    fn svc_calls_foo(db: &Path) -> bool {
+        edge_projection(db).iter().any(|edge| {
+            edge.starts_with("svc/main.go:") && edge.contains(" -[calls]-> svc/util/u.go:")
+        })
+    }
+
+    /// A nested `go.mod` edit that keeps its `module` path, the one line of
+    /// it a reader reads, re-resolves no Go file and leaves the synthesis
+    /// stage alone, in a watcher's sync of the path and a full sync alike.
+    #[test]
+    fn a_nested_go_mod_edit_that_keeps_its_module_path_reresolves_nothing() {
+        for watcher in [false, true] {
+            let dir = TestDir::new(&format!("control-inputs-go-requirement-{watcher}"));
+            let db = default_db_path(dir.path()).unwrap();
+            let initial = [GO_SVC_MOD, GO_SVC_UTIL, GO_SVC_MAIN];
+            write_files(dir.path(), &initial);
+            sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+            assert!(svc_calls_foo(&db), "{:#?}", edge_projection(&db));
+            let expected = edge_projection(&db);
+            take_dependent_refreshes();
+            write_files(dir.path(), &[GO_SVC_MOD_REQUIRING]);
+            let outcome = if watcher {
+                sync_changed_paths(dir.path(), &db, [GO_SVC_MOD_REQUIRING.0]).unwrap()
+            } else {
+                sync_project_once(dir.path()).unwrap()
+            };
+            let refreshes = take_dependent_refreshes();
+            assert!(refreshes.is_empty(), "watcher {watcher}: {refreshes:?}");
+            assert!(
+                outcome.synthesis.is_none(),
+                "watcher {watcher}: {:?}",
+                outcome.synthesis
+            );
+            assert_eq!(edge_projection(&db), expected, "watcher {watcher}");
+            assert_eq!(
+                expected,
+                fresh_edges(
+                    &format!("control-inputs-go-requirement-fresh-{watcher}"),
+                    &[GO_SVC_MOD_REQUIRING, GO_SVC_UTIL, GO_SVC_MAIN],
+                ),
+                "watcher {watcher}"
+            );
+        }
+    }
+
+    /// A nested `go.mod` whose `module` path moves, each way, re-resolves
+    /// the Go files whole, and a root `go.mod` edit does whatever line it
+    /// moves, since framework detection reads the root's whole text; each
+    /// index holds what a fresh index of the new tree holds.
+    #[test]
+    fn a_go_mod_edit_a_reader_reads_reresolves_and_converges() {
+        const ROOT_REQUIRING: (&str, &str) = (
+            "go.mod",
+            "module example.com/app\n\ngo 1.22\n\nrequire golang.org/x/text v0.14.0\n",
+        );
+        let cases = [
+            ("renamed", GO_SVC_MOD, GO_SVC_MOD_RENAMED),
+            ("renamed-back", GO_SVC_MOD_RENAMED, GO_SVC_MOD),
+            ("root-requirement", GO_MOD, ROOT_REQUIRING),
+        ];
+        for (name, from, to) in cases {
+            let tree = |module: (&'static str, &'static str)| [module, GO_SVC_UTIL, GO_SVC_MAIN];
+            let fresh = fresh_edges(&format!("control-inputs-go-fresh-{name}"), &tree(to));
+            for watcher in [false, true] {
+                let dir = TestDir::new(&format!("control-inputs-go-{name}-{watcher}"));
+                let db = default_db_path(dir.path()).unwrap();
+                let initial = tree(from);
+                write_files(dir.path(), &initial);
+                sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+                take_dependent_refreshes();
+                write_files(dir.path(), &[to]);
+                if watcher {
+                    sync_changed_paths(dir.path(), &db, [to.0]).unwrap();
+                } else {
+                    sync_project_once(dir.path()).unwrap();
+                }
+                let refreshes = take_dependent_refreshes();
+                assert!(
+                    reresolved_whole(&refreshes, GO_SVC_MAIN.0),
+                    "{name}, watcher {watcher}: {refreshes:?}"
+                );
+                assert_eq!(edge_projection(&db), fresh, "{name}, watcher {watcher}");
+            }
+        }
+        // The two module paths give the importer different calls.
+        assert!(svc_calls_foo_in(
+            "control-inputs-go-live-svc",
+            &[GO_SVC_MOD, GO_SVC_UTIL, GO_SVC_MAIN]
+        ));
+        assert!(!svc_calls_foo_in(
+            "control-inputs-go-live-other",
+            &[GO_SVC_MOD_RENAMED, GO_SVC_UTIL, GO_SVC_MAIN]
+        ));
+    }
+
+    /// Whether a fresh index of `files` has `svc_calls_foo`.
+    fn svc_calls_foo_in(name: &str, files: &[(&str, &str)]) -> bool {
+        let dir = TestDir::new(name);
+        write_files(dir.path(), files);
+        let db = default_db_path(dir.path()).unwrap();
+        sync_changed_paths(dir.path(), &db, files.iter().map(|(path, _)| *path)).unwrap();
+        svc_calls_foo(&db)
+    }
+
     /// W5-06: a directory coming into a workspace glob's listing moves the
     /// listing, and so does the listed folder coming whole, though no event
     /// names a control file in either (each is moved in whole): the members'
