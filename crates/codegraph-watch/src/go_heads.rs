@@ -48,9 +48,9 @@ use codegraph_core::source_file::{SourceText, read_stored_source};
 use codegraph_core::types::{Language, Node, NodeKind, UnresolvedRef};
 use codegraph_resolve::go_packages::{
     GoOwnersWords, HEAD_ROW_KEY_PREFIX, HeadEntry, HeadRow, go_file_takes_stdlib_named_local_from,
-    go_function_first_result, head_row_key, is_go_outside_import_path, is_go_predeclared_type,
-    is_go_reference_through_an_outside_package, is_go_stdlib_named_local_call_at,
-    is_go_stdlib_package_name, package_dir_of,
+    go_function_first_result, go_text_may_bind_stdlib_named_local_from, head_row_key,
+    is_go_outside_import_path, is_go_predeclared_type, is_go_reference_through_an_outside_package,
+    is_go_stdlib_named_local_call_at, is_go_stdlib_package_name, package_dir_of,
 };
 use codegraph_resolve::{RefView, StoreResolutionContext};
 use codegraph_store::Store;
@@ -855,8 +855,9 @@ fn moved_methods(changes: &GoChanges) -> BTreeMap<String, BTreeSet<String>> {
 /// package from a call of one of `sources`, functions whose declared result
 /// changed: those whose edges led into one of them before the change, or
 /// that hold a parked call of one's name, read through the scope reader
-/// resolution uses. A file is read first for a line that may write such a
-/// binding ([`may_bind_from`]); only then are its scopes read.
+/// resolution uses. A file's text is tested first for a binding the scope
+/// reader may record ([`go_text_may_bind_stdlib_named_local_from`]); only
+/// then are its scopes read.
 fn source_dependents(
     store: &Store,
     context: &StoreResolutionContext<'_>,
@@ -884,7 +885,7 @@ fn source_dependents(
         else {
             continue;
         };
-        if !may_bind_from(facts.source(), sources) {
+        if !go_text_may_bind_stdlib_named_local_from(facts.source(), sources) {
             continue;
         }
         if go_file_takes_stdlib_named_local_from(&path, sources, context) == Some(true) {
@@ -892,31 +893,6 @@ fn source_dependents(
         }
     }
     Ok(out)
-}
-
-/// Whether a line of `text` may bind a name of a standard-library package
-/// from a call of one of `functions`: before its first `=` (`:=` or a
-/// `var` spec's, not `==`), a word that is such a package's name, and after
-/// it a word of `functions`, as every such declaration is written on one
-/// line (`log := global.GetSlogger()`, `var log, err = global.Open()`,
-/// `log = …` in a `var ( … )` group).
-fn may_bind_from(text: &str, functions: &BTreeSet<String>) -> bool {
-    fn words(part: &str) -> impl Iterator<Item = &str> {
-        part.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .filter(|word| !word.is_empty())
-    }
-    text.lines().any(|line| {
-        let bytes = line.as_bytes();
-        let Some(at) = (0..bytes.len()).find(|&at| {
-            bytes[at] == b'='
-                && bytes.get(at + 1) != Some(&b'=')
-                && (at == 0 || !matches!(bytes[at - 1], b'=' | b'!' | b'<' | b'>'))
-        }) else {
-            return false;
-        };
-        words(&line[..at]).any(is_go_stdlib_package_name)
-            && words(&line[at + 1..]).any(|word| functions.contains(word))
-    })
 }
 
 /// The type and value names whose declarations reach a type, read from the
@@ -1418,7 +1394,7 @@ mod tests {
     #[test]
     fn a_binding_is_looked_for_on_a_line_declaring_a_package_name_from_the_function() {
         let functions = BTreeSet::from(["GetSlogger".to_string(), "New".to_string()]);
-        let binds = |text: &str| may_bind_from(text, &functions);
+        let binds = |text: &str| go_text_may_bind_stdlib_named_local_from(text, &functions);
         assert!(binds("\tlog := global.GetSlogger()\n"));
         assert!(binds("\tvar log, err = global.GetSlogger()\n"));
         assert!(binds("var (\n\tlog = global.GetSlogger()\n)\n"));
@@ -1428,6 +1404,16 @@ mod tests {
         // A package's name after the `=` declares nothing of its name.
         assert!(!binds("\terr := errors.New(\"x\")\n"));
         assert!(!binds("\tif log == GetSlogger() {\n"));
+        // A binding after another `:=` or `=` of its line.
+        assert!(binds(
+            "\tcleanup := func() { log := global.GetSlogger(); log.Info(\"x\") }\n"
+        ));
+        assert!(binds(
+            "\tsrv.OnStop = func() { log := global.GetSlogger(); log.Info(\"x\") }\n"
+        ));
+        assert!(binds(
+            "var hook = func() { var log = global.GetSlogger(); log.Info(\"x\") }\n"
+        ));
     }
 
     #[test]

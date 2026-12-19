@@ -1862,6 +1862,87 @@ pub fn go_file_takes_stdlib_named_local_from(
     }))
 }
 
+/// Whether the Go source `text` may bind a parameter or local named like a
+/// standard-library package from a call of one of `functions`, read without
+/// its scopes: a test [`go_file_takes_stdlib_named_local_from`] answers
+/// `true` for no file this answers `false` for. The scope reader records such
+/// a binding at a `:=` or a `var` spec's `=`, from the names written right
+/// before it, separated by commas, to a call that starts on the same line
+/// after it, over the file's code without its comments and strings; a line
+/// may hold several (gofmt keeps a short function literal's body on its
+/// line: `cleanup := func() { log := global.GetSlogger(); … }`). So each
+/// `:=` and `=` of a line (not `==`, `!=`, `<=` or `>=`) is read: a name of a
+/// standard-library package among the names before it, and one of
+/// `functions` after it on the line.
+pub fn go_text_may_bind_stdlib_named_local_from(
+    text: &str,
+    functions: &std::collections::BTreeSet<String>,
+) -> bool {
+    // Every such binding writes the function's name.
+    if !functions
+        .iter()
+        .any(|function| text.contains(function.as_str()))
+    {
+        return false;
+    }
+    let code = crate::go_scope::blank_go_code(text);
+    code.lines()
+        .any(|line| line_may_bind_stdlib_named_local_from(line, functions))
+}
+
+fn line_may_bind_stdlib_named_local_from(
+    line: &str,
+    functions: &std::collections::BTreeSet<String>,
+) -> bool {
+    let bytes = line.as_bytes();
+    let calls_one = |from: usize| {
+        line[from..]
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|word| functions.contains(word))
+    };
+    for at in 0..bytes.len() {
+        if bytes[at] != b'='
+            || bytes.get(at + 1) == Some(&b'=')
+            || (at > 0 && matches!(bytes[at - 1], b'=' | b'!' | b'<' | b'>'))
+        {
+            continue;
+        }
+        // The names before it, right to left, as the scope reader reads
+        // them: identifiers, commas between, spaces and tabs around.
+        let mut p = if at > 0 && bytes[at - 1] == b':' {
+            at - 1
+        } else {
+            at
+        };
+        let mut std_named = false;
+        loop {
+            while p > 0 && matches!(bytes[p - 1], b' ' | b'\t') {
+                p -= 1;
+            }
+            let mut s = p;
+            while s > 0 && is_word_byte(bytes[s - 1]) {
+                s -= 1;
+            }
+            if s == p || bytes[s].is_ascii_digit() || (s > 0 && bytes[s - 1] == b'.') {
+                break;
+            }
+            std_named |= crate::resolver::is_go_stdlib_package(&line[s..p]);
+            p = s;
+            while p > 0 && matches!(bytes[p - 1], b' ' | b'\t') {
+                p -= 1;
+            }
+            if p == 0 || bytes[p - 1] != b',' {
+                break;
+            }
+            p -= 1;
+        }
+        if std_named && calls_one(at + 1) {
+            return true;
+        }
+    }
+    false
+}
+
 /// The project packages a Go file dot-imports (`import .
 /// "example.com/app/storage"`), by directory: their names it reads bare
 /// (upstream `goDotImportDirs`).
@@ -2768,6 +2849,75 @@ mod tests {
             module_path: path.to_string(),
             dir: dir.to_string(),
         }
+    }
+
+    /// The text test misses no binding the scope reader records of a local
+    /// named like a standard-library package from a call: for each such
+    /// record of each text, the test of that text with that record's
+    /// function answers `true`. The texts write several statements on a line,
+    /// nested function literals, an assignment's `=` before the binding,
+    /// `==`, `<=` and `!=` around it, `=` and `:=` in strings and comments,
+    /// a comment between the names, `var` specs alone, in groups and with
+    /// several names, a generic call, an `if` header and an own-package call.
+    #[test]
+    fn the_text_test_misses_no_binding_the_scope_reader_records() {
+        let texts = [
+            "package cmd\n\nfunc stop() {\n\tcleanup := func() { log := global.GetSlogger(); log.Info(\"stopped\") }\n\tcleanup()\n}\n",
+            "package cmd\n\nfunc wire(srv *Server) {\n\tsrv.OnStop = func() { log := global.GetSlogger(); log.Info(\"stop\") }\n}\n",
+            "package cmd\n\nvar hook = func() { var log = global.GetSlogger(); log.Info(\"hook\") }\n",
+            "package cmd\n\nfunc f() {\n\ta, b := 1, 2; if a == b { x := func() { y := func() { url, err := neturl.Parse(\"s\"); _ = err; url.Query() }; y() }; x() }\n}\n",
+            "package cmd\n\nfunc f() {\n\ts := \"a = b := c\" // d = e := f\n\tlog := global.GetSlogger() /* x := y */\n\t_ = s\n}\n",
+            "package cmd\n\nfunc f() {\n\tok := a <= b; ok = a != b; log := global.Get[int](); _ = ok\n}\n",
+            "package cmd\n\nfunc f() {\n\tlog /* the logger */, err := global.Open()\n\t_ = err\n}\n",
+            "package cmd\n\nfunc f() {\n\tvar (\n\t\tlog, err = global.Pair()\n\t\tpath = filepath.Join(\"a\")\n\t)\n\tvar context, cancel = global.WithCancel(); _ = cancel\n}\n",
+            "package cmd\n\nfunc f() {\n\tif log := newLogger(); log != nil {\n\t\tlog.Info()\n\t}\n\tfor context := range global.All() {\n\t}\n\tbytes := bufio.NewScanner(r); sort := own()\n}\n",
+            "package cmd\n\nvar (\n\tlog = global.GetSlogger()\n\ttime, errors = global.Clock(), 1\n)\n",
+        ];
+        let mut records = 0;
+        for text in texts {
+            let facts = crate::source_facts::SourceFacts::new(Arc::from(text));
+            let index = facts.go_scope_index();
+            for (name, decls) in index.declarations() {
+                if !crate::resolver::is_go_stdlib_package(name) {
+                    continue;
+                }
+                for decl in decls {
+                    let Some(call) = &decl.source_call else {
+                        continue;
+                    };
+                    records += 1;
+                    let functions = std::collections::BTreeSet::from([call.function.clone()]);
+                    assert!(
+                        go_text_may_bind_stdlib_named_local_from(text, &functions),
+                        "{name} from {} in\n{text}",
+                        call.function
+                    );
+                }
+            }
+        }
+        // The texts hold the bindings they are written for.
+        assert!(records >= 15, "{records} records");
+        // And it reads no binding where the line writes none.
+        let functions = std::collections::BTreeSet::from(["New".to_string(), "Get".to_string()]);
+        for text in [
+            "\terr := errors.New(\"x\")\n",
+            "\tif log == Get() {\n",
+            "\tlog.Info(global.Get())\n",
+            "\tlogger := global.Get()\n",
+            "\t// log := global.Get()\n",
+            "\ts := \"log := global.Get()\"\n",
+            "\tlog := global.Other()\n\tNew()\n",
+        ] {
+            assert!(
+                !go_text_may_bind_stdlib_named_local_from(text, &functions),
+                "{text}"
+            );
+        }
+        // A binding after another assignment of its line.
+        assert!(go_text_may_bind_stdlib_named_local_from(
+            "\tsrv.OnStop = func() { log := global.Get(); log.Info() }\n",
+            &functions
+        ));
     }
 
     /// A name one import is listed under binds it; of several, the one of a
