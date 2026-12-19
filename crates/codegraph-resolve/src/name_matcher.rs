@@ -7776,9 +7776,11 @@ pub fn match_method_call(
                 imported_fqn_of(&inferred, reference, context)
             } else if reference.language == Language::Go {
                 // A type whose package is known calls only that package's
-                // methods: one from outside the project, one written through
-                // a name two of the project's imports share, or one its
-                // project package doesn't declare calls none, and is not
+                // methods: one from outside the project, or one written
+                // through a name two of the project's imports share, calls
+                // none; one its project package's indexed files declare no
+                // type node of (its file over `max_file_size`, say) only a
+                // method the package declares on the name. Neither is
                 // looked up by its name elsewhere.
                 match crate::go_packages::go_declared_type_package(
                     go_written.as_deref(),
@@ -7787,6 +7789,17 @@ pub fn match_method_call(
                 ) {
                     crate::go_packages::GoDeclaredPackage::Unknown => None,
                     crate::go_packages::GoDeclaredPackage::Dir(dir) => Some(dir),
+                    crate::go_packages::GoDeclaredPackage::Untyped { dir, name } => {
+                        return crate::go_packages::go_untyped_receiver_method(
+                            &name,
+                            &method_name,
+                            &dir,
+                            reference,
+                            context,
+                            0.9,
+                            ResolvedBy::InstanceMethod,
+                        );
+                    }
                     crate::go_packages::GoDeclaredPackage::NoProjectType => return None,
                 }
             } else {

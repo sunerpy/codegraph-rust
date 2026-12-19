@@ -111,7 +111,9 @@ pub(crate) fn match_member_function_ref(
             crate::name_matcher::infer_local_receiver_declaration(receiver, reference, context)
         {
             // The package declaring the receiver's type (upstream #2323);
-            // none of the project's holds no method to take.
+            // none of the project's holds no method to take, and one whose
+            // indexed files declare no such type only the methods it
+            // declares on the name.
             let pkg_dir = match crate::go_packages::go_declared_type_package(
                 Some(&written),
                 &reference.file_path,
@@ -119,6 +121,17 @@ pub(crate) fn match_member_function_ref(
             ) {
                 crate::go_packages::GoDeclaredPackage::Unknown => None,
                 crate::go_packages::GoDeclaredPackage::Dir(dir) => Some(dir),
+                crate::go_packages::GoDeclaredPackage::Untyped { dir, name } => {
+                    return crate::go_packages::go_untyped_receiver_method(
+                        &name,
+                        member,
+                        &dir,
+                        reference,
+                        context,
+                        0.9,
+                        ResolvedBy::FunctionRef,
+                    );
+                }
                 crate::go_packages::GoDeclaredPackage::NoProjectType => return None,
             };
             return go_method_value(&type_name, member, pkg_dir.as_deref(), reference, context);

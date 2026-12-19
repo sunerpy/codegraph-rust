@@ -335,9 +335,17 @@ pub(crate) enum GoDeclaredPackage {
     /// The directory of the package declaring it: the file's own for a bare
     /// name, the imported project package for a qualified one.
     Dir(String),
+    /// An imported project package whose indexed files declare no type of
+    /// the name (`name`, its qualifier dropped), but may declare methods on
+    /// it: the type's own file may be one the index does not hold, over
+    /// `max_file_size` or excluded, beside hand-written methods
+    /// (`pb/types.pb.go` and `pb/ext.go`). Only a method the package
+    /// declares on the name is taken ([`go_untyped_receiver_method`]); with
+    /// none, nothing is, as for [`Self::NoProjectType`], and no type of the
+    /// name is looked up elsewhere.
+    Untyped { dir: String, name: String },
     /// No project package: an import of a package from outside the
-    /// project's modules, a name two of the project's imports share, or an
-    /// imported project package that declares no type of the name. No
+    /// project's modules, or a name two of the project's imports share. No
     /// method of the project is reached through it, and none is looked up
     /// by the type's name elsewhere.
     NoProjectType,
@@ -346,8 +354,8 @@ pub(crate) enum GoDeclaredPackage {
 /// The package directory that declares a Go type spelled `raw` in
 /// `file_path` (upstream `goDeclaredTypePackage`): the file's own for a bare
 /// name (`server`, `*Store`), the imported package for a qualified one
-/// (`store.Manager`) when it is a project package that declares the type
-/// ([`GoDeclaredPackage`]).
+/// (`store.Manager`) when it is a project package that declares the type, or
+/// one whose indexed files declare no such type ([`GoDeclaredPackage`]).
 pub(crate) fn go_declared_type_package(
     raw: Option<&str>,
     file_path: &str,
@@ -374,7 +382,10 @@ pub(crate) fn go_declared_type_package(
                         .position(|b| !is_word_byte(b))
                         .unwrap_or(type_name.len())];
                     if package_types(type_name, &dir, context).is_empty() {
-                        GoDeclaredPackage::NoProjectType
+                        GoDeclaredPackage::Untyped {
+                            dir,
+                            name: type_name.to_string(),
+                        }
                     } else {
                         GoDeclaredPackage::Dir(dir)
                     }
@@ -2228,16 +2239,7 @@ pub(crate) fn resolve_go_method_in_package(
         .cloned()
         .collect();
     if !own.is_empty() {
-        if reference.is_function_ref && own.len() != 1 {
-            return Some(None);
-        }
-        let ordered = crate::name_matcher::prefer_call_site_file(own, &reference.file_path);
-        return Some(Some(ResolvedRef::new(
-            reference.clone(),
-            ordered[0].id.clone(),
-            confidence,
-            resolved_by,
-        )));
+        return Some(own_package_method(own, reference, confidence, resolved_by));
     }
     let types = package_types(type_name, pkg_dir, context);
     if types.is_empty() {
@@ -2292,6 +2294,61 @@ pub(crate) fn resolve_go_method_in_package(
         return None;
     }
     Some(None)
+}
+
+/// The one of a package's methods `own` (at least one, of the name called,
+/// declared on the receiver's type) a reference takes: the call site's
+/// file's first; a method value only when there is one.
+fn own_package_method(
+    own: Vec<Arc<Node>>,
+    reference: &RefView,
+    confidence: f64,
+    resolved_by: ResolvedBy,
+) -> Option<ResolvedRef> {
+    if reference.is_function_ref && own.len() != 1 {
+        return None;
+    }
+    let ordered = crate::name_matcher::prefer_call_site_file(own, &reference.file_path);
+    Some(ResolvedRef::new(
+        reference.clone(),
+        ordered[0].id.clone(),
+        confidence,
+        resolved_by,
+    ))
+}
+
+/// The method `method_name` the project package at `pkg_dir` declares on
+/// `type_name`, a receiver's type the package's indexed files declare no
+/// type node of ([`GoDeclaredPackage::Untyped`]): read from those methods
+/// alone, as the package's own are when the type has a node
+/// ([`resolve_go_method_in_package`]). With no such method, none: nothing
+/// is promoted into a type whose declaration isn't read, and no type of the
+/// name is looked up in another package.
+pub(crate) fn go_untyped_receiver_method(
+    type_name: &str,
+    method_name: &str,
+    pkg_dir: &str,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+    confidence: f64,
+    resolved_by: ResolvedBy,
+) -> Option<ResolvedRef> {
+    let want = format!("{type_name}::{method_name}");
+    let own: Vec<Arc<Node>> = context
+        .get_nodes_by_name_shared(method_name)
+        .into_iter()
+        .filter(|method| {
+            method.kind == NodeKind::Method
+                && method.language == Language::Go
+                && (method.qualified_name == want
+                    || method.qualified_name.ends_with(&format!("::{want}")))
+                && package_dir_of(&method.file_path) == pkg_dir
+        })
+        .collect();
+    if own.is_empty() {
+        return None;
+    }
+    own_package_method(own, reference, confidence, resolved_by)
 }
 
 /// The type a Go alias names, with the directory of the package that
@@ -2587,7 +2644,9 @@ pub(crate) fn go_field_chain_call(
         None => match go_declared_type_package(Some(&written), &reference.file_path, context) {
             GoDeclaredPackage::Unknown => None,
             GoDeclaredPackage::Dir(dir) => Some(dir),
-            GoDeclaredPackage::NoProjectType => return None,
+            // A struct whose declaration the index doesn't hold has no field
+            // to read, and another package's of the name is not it.
+            GoDeclaredPackage::Untyped { .. } | GoDeclaredPackage::NoProjectType => return None,
         },
     };
     if let Some(base_pkg) = base_pkg {
