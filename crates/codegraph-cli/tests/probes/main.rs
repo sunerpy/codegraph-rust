@@ -13,6 +13,7 @@ mod c_preparse;
 mod csharp_calls;
 mod exact_name_confidence;
 mod go_decls;
+mod go_imports;
 mod go_scope;
 mod grammar_upgrades;
 mod java_records;

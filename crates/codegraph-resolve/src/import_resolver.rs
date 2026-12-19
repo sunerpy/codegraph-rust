@@ -5170,6 +5170,42 @@ const { x, y: z } = require('./other');
         );
     }
 
+    /// Upstream #2660: an import named explicitly owns its name, so an
+    /// unaliased import whose last element is that name, or a dot import's,
+    /// is listed only under the name goimports assumes for it, whichever
+    /// import comes first; a blank import owns no name.
+    #[test]
+    fn a_go_import_named_explicitly_owns_its_name() {
+        let etcd = [
+            "pb <- github.com/cheggaaa/pb/v3",
+            "v3 <- go.etcd.io/etcd/client/v3",
+        ];
+        assert_eq!(
+            go_import_names(
+                "package cmd\n\nimport (\n\t\"github.com/cheggaaa/pb/v3\"\n\n\tv3 \"go.etcd.io/etcd/client/v3\"\n)\n"
+            ),
+            etcd
+        );
+        assert_eq!(
+            go_import_names(
+                "package cmd\n\nimport (\n\tv3 \"go.etcd.io/etcd/client/v3\"\n\t\"github.com/cheggaaa/pb/v3\"\n)\n"
+            ),
+            etcd
+        );
+        assert_eq!(
+            go_import_names(
+                "package watch\n\nimport (\n\t\"math/rand/v2\"\n\n\tv2 \"example.com/app/site/v2\"\n)\n"
+            ),
+            ["rand <- math/rand/v2", "v2 <- example.com/app/site/v2"]
+        );
+        assert_eq!(
+            go_import_names(
+                "package p\n\nimport (\n\t. \"github.com/onsi/ginkgo/v2\"\n\tv2 \"example.com/app/site/v2\"\n\t_ \"example.com/app/v2\"\n)\n"
+            ),
+            ["_ <- example.com/app/v2", "v2 <- example.com/app/site/v2"]
+        );
+    }
+
     /// Upstream #2410: only the import declarations, wherever a comment or a
     /// later string spells one.
     #[test]
