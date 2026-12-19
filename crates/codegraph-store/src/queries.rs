@@ -10515,9 +10515,29 @@ mod tests {
             .filter(|id| id % 2 == 0)
             .collect();
         store.delete_resolved_unresolved_refs(&moved).unwrap();
+        // An import left in each table: `v2.M` moved, `v3.M` stays.
         store
-            .insert_unresolved_refs(&[mk("function:a", "v1.M", EdgeKind::Calls, 1, "a.go")])
+            .insert_unresolved_refs(&[
+                mk("function:a", "v1.M", EdgeKind::Calls, 1, "a.go"),
+                mk("function:a", "v3.M", EdgeKind::Imports, 108, "a.go"),
+            ])
             .unwrap();
+        assert!(
+            store
+                .all_unresolved_refs()
+                .unwrap()
+                .iter()
+                .any(|reference| reference.reference_name == "v3.M")
+        );
+        let resolved_imports: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM resolved_refs WHERE reference_name = 'v2.M'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(resolved_imports, 1);
         let by_prefix = |names: &BTreeSet<String>| -> Vec<ReferenceSite> {
             let mut stmt = store
                 .conn
@@ -10559,6 +10579,7 @@ mod tests {
             names(&["v1.x", "w"]),
             names(&["ü", ""]),
             names(&["v2", "v1.x.y", "x"]),
+            names(&["v2", "v3"]),
             names(&[]),
             all.clone(),
         ] {
