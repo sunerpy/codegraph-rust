@@ -1785,6 +1785,10 @@ fn code_brackets_balance(text: &str) -> bool {
     let literal = |open: &mut Vec<u8>, at: usize, quote: u8| -> Option<usize> {
         let mut at = at + 1;
         while at < bytes.len() && bytes[at] != quote && bytes[at] != b'\n' {
+            if bytes[at] == b'\\' && bytes.get(at + 1) == Some(&b'\n') {
+                at += 2;
+                continue;
+            }
             let byte = if bytes[at] == b'\\' && at + 1 < bytes.len() && bytes[at + 1] != b'\n' {
                 at += 1;
                 bytes[at]
@@ -3815,11 +3819,17 @@ fn code_text(text: &str) -> String {
 }
 
 /// Past the string or character literal whose `quote` opens at
-/// `bytes[open]`: the byte after its closing quote, or its line's end.
-/// Its contents lose their structure in `out` ([`code_lines`]).
+/// `bytes[open]`: the byte after its closing quote, or its line's end (a
+/// backslash ending a line splices the next one in, as the extractor's
+/// parser reads an escape). Its contents lose their structure in `out`
+/// ([`code_lines`]).
 fn literal_end(bytes: &[u8], open: usize, quote: u8, out: &mut [u8]) -> usize {
     let mut at = open + 1;
     while at < bytes.len() && bytes[at] != quote && bytes[at] != b'\n' {
+        if bytes[at] == b'\\' && bytes.get(at + 1) == Some(&b'\n') {
+            at += 2;
+            continue;
+        }
         if bytes[at] == b'\\' && at + 1 < bytes.len() && bytes[at + 1] != b'\n' {
             out[at + 1] = if is_structural(bytes[at + 1]) || matches!(bytes[at + 1], b'/' | b'*') {
                 b' '
@@ -3972,14 +3982,20 @@ fn contiguous_path(line: &str, start: usize, end: usize) -> String {
     line[begin..end].to_string()
 }
 
-/// The path a type is written with around the name at `line[start..end]`,
+/// The paths a type is written with around the name at `line[start..end]`,
 /// its qualifiers included, through the name (`leveldb::Slice` of
 /// `const leveldb::Slice&`, `Outer::Inner` of `Outer::Inner::Deep` for
-/// `Inner`, `::Slice` for a global one); `None` when a qualifier is a
-/// template's (`Box<T>::Slice`), whose lookup no file writes alone.
-fn written_path(line: &str, start: usize, end: usize) -> Option<String> {
+/// `Inner`, `::Slice` for a global one). A `::` white space parts from the
+/// name before it may follow a keyword (`static ::ns::Slice`, read
+/// `::ns::Slice`) or a qualifier (`ns ::Slice`, read `ns::Slice`), as
+/// receiver inference's list declarator reads them: both are given, the
+/// global one first. `None` when a qualifier is a template's
+/// (`Box<T>::Slice`), whose lookup no file writes alone.
+fn written_path(line: &str, start: usize, end: usize) -> Option<Vec<String>> {
     let bytes = line.as_bytes();
     let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
+    let spelled = |begin: usize| line[begin..end].split_whitespace().collect::<String>();
+    let mut paths = Vec::new();
     let mut begin = start;
     loop {
         let at = back_space(line, begin);
@@ -3988,6 +4004,9 @@ fn written_path(line: &str, start: usize, end: usize) -> Option<String> {
         }
         let mut before = back_space(line, at - 2);
         if before > 0 && is_name(bytes[before - 1]) {
+            if before != at - 2 {
+                paths.push(spelled(at - 2));
+            }
             while before > 0 && is_name(bytes[before - 1]) {
                 before -= 1;
             }
@@ -4000,7 +4019,8 @@ fn written_path(line: &str, start: usize, end: usize) -> Option<String> {
         begin = at - 2;
         break;
     }
-    Some(line[begin..end].split_whitespace().collect())
+    paths.push(spelled(begin));
+    Some(paths)
 }
 
 /// A line [`receivers_reading`] hands a type on from.
@@ -4097,14 +4117,14 @@ fn receivers_reading(texts: &[&str], seeds: &Seeds) -> HashMap<String, Vec<Given
                 } else if seeds.targets.contains_key(*word) {
                     let start = word.as_ptr() as usize - line.as_ptr() as usize;
                     match written_path(line, start, start + word.len()) {
-                        Some(path) => {
+                        Some(paths) => {
                             written.non_element |= !in_sequence_argument(line, start);
                             written.written.insert(contiguous_path(
                                 line,
                                 start,
                                 start + word.len(),
                             ));
-                            written.written.insert(path);
+                            written.written.extend(paths);
                         }
                         None => written.any = true,
                     }
@@ -5775,21 +5795,25 @@ pub(crate) mod tests {
             written_path(line, start, start + word.len())
         };
         assert_eq!(
-            path("const leveldb::Slice& key", "Slice").as_deref(),
-            Some("leveldb::Slice")
+            path("const leveldb::Slice& key", "Slice").unwrap(),
+            ["leveldb::Slice"]
         );
-        assert_eq!(path("  ::Slice s;", "Slice").as_deref(), Some("::Slice"));
+        assert_eq!(path("  ::Slice s;", "Slice").unwrap(), ["::Slice"]);
         assert_eq!(
-            path("a :: b ::Slice* s", "Slice").as_deref(),
-            Some("a::b::Slice")
-        );
-        assert_eq!(
-            path("Outer::Inner::Deep d", "Inner").as_deref(),
-            Some("Outer::Inner")
+            path("a :: b ::Slice* s", "Slice").unwrap(),
+            ["::Slice", "::b::Slice", "a::b::Slice"]
         );
         assert_eq!(
-            path("std::unique_ptr<Slice> p", "Slice").as_deref(),
-            Some("Slice")
+            path("static ::ns::Slice s", "Slice").unwrap(),
+            ["::ns::Slice", "static::ns::Slice"]
+        );
+        assert_eq!(
+            path("Outer::Inner::Deep d", "Inner").unwrap(),
+            ["Outer::Inner"]
+        );
+        assert_eq!(
+            path("std::unique_ptr<Slice> p", "Slice").unwrap(),
+            ["Slice"]
         );
         assert_eq!(path("typename Box<T>::Slice s", "Slice"), None);
     }
