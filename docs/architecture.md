@@ -815,9 +815,10 @@ A new or changed pass keeps to the same rules:
   reads.
 - It reads no other pass's output.
 - It reads a node's lines and a match's line through the view's line index
-  (`text_lines`, `text_line`, `lines_of`, `line_of`) or a `LineAt` built once
-  for a text of its own, never by splitting or counting a text from its start
-  for each node or match.
+  (`text_lines`, `text_line`, `lines_of`, `line_of`) or a line table built once
+  for a text of its own (a `LineAt`, or the C function-pointer pass's line
+  starts of a file's comment-stripped text), never by splitting or counting a
+  text from its start for each node or match.
 - It holds no lock across rayon work of its own, since a thread that waits
   inside that work may run another pass meanwhile. The Go func-field pass masks
   files in parallel this way.
