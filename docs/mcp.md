@@ -1787,8 +1787,9 @@ it steps aside and a later call checks again. A session builds an index once at
 most. The build has no time limit; the session learns how it ended when the
 process exits. On Windows the session makes its own standard handles
 uninheritable before it starts the build, so the build holds none of the pipes
-the host gave the session and a host sees them close when the session exits;
-other handles the host let the session inherit still pass to the build.
+the host gave the session for its standard streams and a host sees them close
+when the session exits; other handles the host let the session inherit still
+pass to the build.
 
 The session also hands the build the identity of the folder it checked. The
 build checks by file identity that the folder is the one the session checked,
