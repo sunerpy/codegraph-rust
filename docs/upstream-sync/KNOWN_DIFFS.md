@@ -1848,6 +1848,22 @@ to match.
   scores by its words (`fooValue`), calls an instance or extension member of
   that name, or nothing, where colby's member lookup and receiver guesses take
   the constructor (`dart_members.rs`, `name_matcher.rs`).
+- **Dart library-private names (#2832).** A function, method, class or enum
+  is private to its library when its name starts with `_`. colby reads the
+  `private` its extractor sets, which for a constructor follows the name its
+  grammar's `name` field holds, the class's (`_Impl.named` is private,
+  `Pair._` is not); here a constructor's own name decides, so `Pair._` is
+  private and `_Impl.named` is not. A call from another library to either is
+  no valid Dart (`dart_libraries.rs`, `resolver.rs`).
+- **Dart constructors called with type arguments (#3406).** This grammar
+  parses `BlocProvider<T>.value(…)`, `p.Box<T>.named(…)` and `T<A>.new(…)` as
+  a constructor invocation wherever it is written, so none of colby's reading
+  of the comparisons and split lists its grammar makes of them is needed. The
+  call is recorded by its constructor's name where the type is written, the
+  chain reader typing it by the type, and the type it is called through is
+  no reference (as the class of a `new` or `const` call is not); colby
+  records `BlocProvider.value` and references `BlocProvider`
+  (`lang/dart.rs`).
 - **Import candidates are indexed files (W7-27, OD-B31).** An import, an
   include or a module path takes the first of its candidates, in colby's
   order, that the files table holds; a file over the size limit, which the
