@@ -509,11 +509,13 @@ declarations: `swift_heads:<path>` holds the JSON `{"entries":
 [{"qualified_name", "kind", "extension", "supertypes", "inherits", "written",
 "reducer"}]}`, one entry per class, struct, enum, protocol and type alias,
 sorted, with whether the declaration is an `extension`, the last segments of
-the supertypes its head names by the two readers resolution uses, the nested
+the supertypes its own head names (up to the brace opening its body, past
+comments and strings, never a nested type's clause) by the two readers
+resolution uses, the nested
 path an extension writes (`API::PackageController` for `extension
 API.PackageController`) and whether an enum is a TCA `@Reducer`. A file with no
 type declaration has no row. They are written, withdrawn and checked like the
-head rows under `swift_heads_version` (2); a sync that finds it
+head rows under `swift_heads_version` (3); a sync that finds it
 missing or at another version re-resolves every Swift file and rebuilds the
 rows. Neither is a canonical surface.
 

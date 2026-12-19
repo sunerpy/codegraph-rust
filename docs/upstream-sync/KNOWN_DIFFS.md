@@ -2153,6 +2153,11 @@ to match.
   before #2706 linked the promoted `rawGroup::summary` by name at 0.65.
   Reading the literal's embedded fields for promoted methods is a candidate
   for a later round (`go_packages.rs`).
+- **Swift closure overloads (#3186).** A call reads which of a type's
+  overloads takes a function only when the type declares at most 64 overloads
+  of the name in the file: each call reads every overload's parameters, so a
+  larger set is left to the label check, which keeps the ranking's pick where
+  the labels fit more than one. colby reads every set (`overloads.rs`).
 
 ### Synthesis
 
