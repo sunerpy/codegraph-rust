@@ -25,10 +25,15 @@ use crate::session_harness::{
 const EOF_WITHIN: Duration = Duration::from_secs(5);
 
 /// The session started with three pipes, and the daemon it started: both are
-/// stopped when this drops, the daemon by pid since it is not our child.
+/// stopped when this drops, the daemon by pid since it is not our child,
+/// unless the test has stopped the daemon itself.
 struct Started<'a> {
     session: Child,
     project: &'a Path,
+    /// Set once the test has stopped the daemon. Its record outlives it, and
+    /// by then Windows may have given the pid the record names to another
+    /// process.
+    daemon_stopped: bool,
 }
 
 impl Drop for Started<'_> {
@@ -36,6 +41,9 @@ impl Drop for Started<'_> {
         if self.session.try_wait().ok().flatten().is_none() {
             let _ = self.session.kill();
             let _ = self.session.wait();
+        }
+        if self.daemon_stopped {
+            return;
         }
         if let Some(pid) = daemon_pid(self.project) {
             stop_daemon(pid);
@@ -95,6 +103,7 @@ fn a_host_sees_the_session_pipes_close_while_the_daemon_it_started_runs() {
     let mut started = Started {
         session: command.spawn().expect("spawn codegraph serve"),
         project: &project,
+        daemon_stopped: false,
     };
     let mut stdin = started.session.stdin.take().expect("piped stdin");
     let stdout = started.session.stdout.take().expect("piped stdout");
@@ -182,6 +191,7 @@ fn a_host_sees_the_session_pipes_close_while_the_daemon_it_started_runs() {
     // Stop the daemon before any assertion, so a failure leaves nothing
     // running and the scratch directory can be removed.
     stop_daemon(daemon);
+    started.daemon_stopped = true;
 
     assert!(
         daemon_was_alive,
