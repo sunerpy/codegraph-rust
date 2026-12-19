@@ -919,6 +919,9 @@ struct Pass<'v, 'a> {
     /// Every indexed path, which an include may name.
     indexed: HashSet<String>,
     stripped: HashMap<String, Option<Rc<str>>>,
+    /// The line starts of a file's [`Pass::src`] text ([`Lines`]), built at
+    /// the first inline struct no node holds that the file writes.
+    src_line_starts: HashMap<String, Vec<usize>>,
     includes: HashMap<String, Rc<Vec<String>>>,
     translation_units: HashMap<String, Rc<HashSet<String>>>,
     function_macros: HashMap<String, Rc<FnMacros>>,
@@ -971,6 +974,7 @@ pub(super) fn c_fn_pointer_dispatch_edges(view: &View<'_>) -> Result<Vec<Edge>> 
         files,
         indexed: all.into_iter().collect(),
         stripped: HashMap::new(),
+        src_line_starts: HashMap::new(),
         includes: HashMap::new(),
         translation_units: HashMap::new(),
         function_macros: HashMap::new(),
@@ -1573,9 +1577,14 @@ impl Pass<'_, '_> {
         let line_start = if line <= 1 {
             0
         } else {
-            let found = text.match_indices('\n').nth((line - 2) as usize);
-            step!(found.map_or(text.len(), |(at, _)| at + 1));
-            found?.0 + 1
+            let starts = self
+                .src_line_starts
+                .entry(file.to_string())
+                .or_insert_with(|| {
+                    step!(text.len());
+                    Lines::new(&text).starts
+                });
+            *starts.get((line - 1) as usize)?
         };
         let at = line_start + column;
         let found = INLINE_STRUCT.captures_at(&text, at)?;
@@ -2741,6 +2750,63 @@ mod tests {
         nodes.push(c_node("s2", NodeKind::Struct, "ops", "ops.c", 1));
         let mut store = hand_indexed(&dir, &[("ops.c", OPS_C)], &nodes);
         assert!(dispatch_links(&mut store, &dir).is_empty());
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A line's start in a [`Lines`] table is one past the newline before
+    /// it, as counting the newlines from the text's start finds it, and
+    /// there is none past the last line.
+    #[test]
+    fn a_line_start_is_one_past_the_newline_before_it() {
+        for text in [
+            "",
+            "\n",
+            "a",
+            "a\n",
+            "\n\n",
+            "a\r\nb\r\n\r\nc",
+            "é\n日本\n😀",
+            "x\ny\nz\n",
+        ] {
+            let starts = Lines::new(text).starts;
+            for line in 2..text.len() as i64 + 4 {
+                let counted = text
+                    .match_indices('\n')
+                    .nth((line - 2) as usize)
+                    .map(|(at, _)| at + 1);
+                assert_eq!(
+                    starts.get((line - 1) as usize).copied(),
+                    counted,
+                    "{text:?} line {line}"
+                );
+            }
+        }
+    }
+
+    /// Inline structs no node holds in two files whose lines differ: each
+    /// is found at its line in its own file.
+    #[test]
+    fn inline_structs_of_two_files_are_found_by_their_own_lines() {
+        const A_C: &str = concat!(
+            "\n",
+            "static struct oa { void (*ra)(void); } ta = { fa };\n",
+            "static void fa(void) {}\n",
+        );
+        const B_C: &str = concat!(
+            "static void fb(void) {}\n",
+            "/* a longer line than any line of a.c */\n",
+            "  static struct ob { void (*rb)(void); } tb = { fb };\n",
+        );
+        const GO_C: &str = "void go(void) { ta.ra(); tb.rb(); }\n";
+        let dir = temp_dir("two-files");
+        let nodes = [
+            c_node("fa", NodeKind::Function, "fa", "a.c", 3),
+            c_node("fb", NodeKind::Function, "fb", "b.c", 1),
+            c_node("go", NodeKind::Function, "go", "go.c", 1),
+        ];
+        let mut store = hand_indexed(&dir, &[("a.c", A_C), ("b.c", B_C), ("go.c", GO_C)], &nodes);
+        assert_eq!(dispatch_links(&mut store, &dir), ["go -> fa", "go -> fb"]);
         drop(store);
         std::fs::remove_dir_all(&dir).unwrap();
     }
