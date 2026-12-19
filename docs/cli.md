@@ -2621,7 +2621,7 @@ follow, made to lead to another target of the same kind, a file or a directory,
 between indexing meeting it and the watcher reading it. A link that indexing skips by
 its name alone, such as a link named `node_modules`, is never read. A link that
 indexing skips for what it leads to is one that indexing meets, also below a
-followed directory link, and is read like any other: a link named `build` in a
+followed directory link, and is read too: a link named `build` in a
 Java, Kotlin or Scala package path or below `src/`, which indexing follows only
 while it leads to a directory, a link to a directory a default ignore pattern
 such as `bazel-*` names, and a link to a linked git worktree. Each read also
