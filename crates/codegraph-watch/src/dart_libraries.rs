@@ -17,6 +17,11 @@
 //!   of those, or a Dart file that gives a package its first Dart file or
 //!   takes its last, re-resolves every Dart file: an importer of any library
 //!   on an export chain through it can see other names;
+//! - a library whose files change (a `part` or `part of` added, removed or
+//!   naming another file), with a pubspec.yaml or without one, re-resolves
+//!   every unchanged file of it before and after, and an unchanged file
+//!   whose library changed re-resolves too: a `_name` is its library's
+//!   (upstream #2832);
 //! - a change to a file's imports alone re-resolves the files whose scope
 //!   takes its imports, the parts below it (the file itself re-resolves as
 //!   every changed file does);
@@ -433,6 +438,29 @@ pub(crate) fn dart_library_refresh(
                     .filter_map(|path| after.library_of_file(path, &context)),
             )
             .collect();
+        // A `_name` is its library's, read from `part` and `part of` alone,
+        // with a pubspec.yaml or without one (upstream #2832): a library
+        // whose files changed sees other private names in them, so every
+        // unchanged file of it, before and after, re-resolves whole; so does
+        // an unchanged file whose library changed.
+        for library in &libraries {
+            let (old, new) = (
+                before.library_members(library, &context),
+                after.library_members(library, &context),
+            );
+            if old != new {
+                for path in old.iter().chain(new.iter()) {
+                    if unchanged(path) && is_dart_path(path) {
+                        refresh.files.insert(path.clone());
+                    }
+                }
+            }
+        }
+        for path in after_files.iter().filter(|path| unchanged(path)) {
+            if before.library_of_file(path, &context) != after.library_of_file(path, &context) {
+                refresh.files.insert(path.clone());
+            }
+        }
         // Each library apart: a name can leave one library's reach while
         // another brings it in.
         let mut moved: Vec<(String, Vec<NameFilter>, Vec<NameFilter>)> = Vec::new();

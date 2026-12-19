@@ -3991,6 +3991,14 @@ pub(crate) fn match_by_exact_name_as(
                     dart_prefix.as_deref(),
                 ))
         })
+        // Another library's private Dart names leave the candidates before
+        // one is picked, so the library's own declaration wins where another
+        // library's namesake would have ranked first and then been declined
+        // (upstream #2832).
+        .filter(|n| {
+            !(reference.language == Language::Dart
+                && crate::dart_libraries::is_dart_private_of_another_library(n, reference, context))
+        })
         // Ahead of the ranking, so a visible namesake wins: retrofit's tests'
         // `new Builder()` is not a wire converter test's nested
         // `CrashingPhone.Builder` (upstream #2236).

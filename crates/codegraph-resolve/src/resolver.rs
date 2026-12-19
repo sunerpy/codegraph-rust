@@ -1481,6 +1481,17 @@ pub(crate) fn target_is_visible_across_files(
     {
         return false;
     }
+    // A Dart `_name` is private to its library, the library file and the
+    // files its `part` directives name: another file of the library names
+    // it, a file of another library never does (upstream #2832).
+    if crate::dart_libraries::is_dart_library_private(target) {
+        return reference.language == Language::Dart
+            && crate::dart_libraries::dart_private_visible(
+                &reference.file_path,
+                &target.file_path,
+                context,
+            );
+    }
     if matches!(
         target.language,
         Language::Kotlin
@@ -1488,7 +1499,6 @@ pub(crate) fn target_is_visible_across_files(
             | Language::CSharp
             | Language::Swift
             | Language::Scala
-            | Language::Dart
             | Language::Php
     ) && target.visibility.as_deref() == Some("private")
     {
