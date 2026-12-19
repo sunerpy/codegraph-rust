@@ -13544,6 +13544,84 @@ pub(crate) mod tests {
         );
     }
 
+    /// A tree where type `T0` of package `h` gains a method `Describe` in one
+    /// new file, beside two files that name `T0` and park `receivers` calls
+    /// `vF_I.Describe()` each, every one through a receiver of its own name,
+    /// and one call through a parameter of `T0`: the steps the method-set
+    /// retry takes for the sync that adds the method, the reads of a file's
+    /// waiting calls it makes and the sites it gives.
+    fn go_method_set_retry_reads(receivers: usize) -> (usize, usize, usize) {
+        let dir = TestDir::new(&format!("go-mset-reads-{receivers}"));
+        let db = default_db_path(dir.path()).unwrap();
+        let mut written: Vec<(String, String)> = vec![
+            (GO_MOD.0.to_string(), GO_MOD.1.to_string()),
+            (
+                "h/types.go".to_string(),
+                "package h\n\ntype T0 struct{}\n".to_string(),
+            ),
+            (
+                "h/use.go".to_string(),
+                "package h\n\nfunc Use(t *T0) {\n\tt.Describe()\n}\n".to_string(),
+            ),
+        ];
+        for file in 0..2 {
+            let mut body = format!(
+                "package noise\n\nimport \"example.com/app/h\"\n\nvar _ h.T0\n\nfunc f{file}() {{\n"
+            );
+            for receiver in 0..receivers {
+                body.push_str(&format!("\tv{file}_{receiver}.Describe()\n"));
+            }
+            body.push_str("}\n");
+            written.push((format!("noise/n{file}.go"), body));
+        }
+        let files_ref: Vec<(&str, &str)> = written
+            .iter()
+            .map(|(path, body)| (path.as_str(), body.as_str()))
+            .collect();
+        write_files(dir.path(), &files_ref);
+        sync_changed_paths(dir.path(), &db, files_ref.iter().map(|(path, _)| *path)).unwrap();
+        write_files(
+            dir.path(),
+            &[("h/describe.go", "package h\n\nfunc (t *T0) Describe() {}\n")],
+        );
+        crate::go_heads::take_steps();
+        crate::go_heads::take_row_reads();
+        crate::go_heads::take_waiting_sites();
+        sync_changed_paths(dir.path(), &db, ["h/describe.go"]).unwrap();
+        (
+            crate::go_heads::take_steps(),
+            crate::go_heads::take_row_reads(),
+            crate::go_heads::take_waiting_sites(),
+        )
+    }
+
+    /// The method-set retry reads a file's waiting calls once, for all the
+    /// names it decides call by call: two files of calls through receivers
+    /// of as many names, all retried as their files name the type, take one
+    /// read each beside the parameter call's file, however many names they
+    /// hold, and twice the calls take about twice the steps.
+    #[test]
+    fn the_go_method_set_retry_reads_a_files_waiting_calls_once_however_many_names_they_have() {
+        let (steps, reads, sites) = go_method_set_retry_reads(150);
+        let (steps_twice, reads_twice, sites_twice) = go_method_set_retry_reads(300);
+        eprintln!(
+            "method-set retry: {steps} steps, {reads} reads for 150 names a file; \
+             {steps_twice} steps, {reads_twice} reads for 300"
+        );
+        assert_eq!(sites, 2 * 150 + 1);
+        assert_eq!(sites_twice, 2 * 300 + 1);
+        assert_eq!(reads, 3, "{reads} reads of 3 files' waiting calls");
+        assert_eq!(
+            reads_twice, 3,
+            "{reads_twice} reads of 3 files' waiting calls"
+        );
+        assert!(steps >= 300, "{steps} steps for 300 waiting calls");
+        assert!(
+            steps_twice * 10 <= steps * 21,
+            "twice the calls took {steps_twice} steps against {steps}"
+        );
+    }
+
     /// A call written through an import of a package from outside the
     /// project (testify's `assert.Equal`) never reaches a project method,
     /// so the method-set retry leaves every one of them parked, however

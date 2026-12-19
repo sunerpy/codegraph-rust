@@ -67,6 +67,9 @@ thread_local! {
     static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The sites the method-set retry has given on this thread.
     static WAITING_SITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The reads of a file's waiting calls the method-set retry has made on
+    /// this thread.
+    static ROW_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Counts `$n` steps of the method-set retry, in a test build only; other
@@ -92,6 +95,13 @@ pub(crate) fn take_steps() -> usize {
 #[cfg(test)]
 pub(crate) fn take_waiting_sites() -> usize {
     WAITING_SITES.with(|sites| sites.replace(0))
+}
+
+/// The reads of a file's waiting calls the method-set retry made on this
+/// thread since the last call, which resets them.
+#[cfg(test)]
+pub(crate) fn take_row_reads() -> usize {
+    ROW_READS.with(|reads| reads.replace(0))
 }
 
 /// [`go_refs_by_members`]'s rows by file and name, counted, ordered by file
@@ -1377,6 +1387,8 @@ fn waiting_sites<'r>(
         if !every && !named && !through_stdlib_name {
             continue;
         }
+        #[cfg(test)]
+        ROW_READS.with(|reads| reads.set(reads.get() + 1));
         for reference in store.unresolved_refs_of_language_in_file_named(
             Language::Go,
             &group.file_path,
