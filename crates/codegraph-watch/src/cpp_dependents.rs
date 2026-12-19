@@ -5779,6 +5779,14 @@ pub(crate) mod tests {
         let mut aliased = lookups(&[("leveldb::Slice", "include/slice.h")]);
         aliased.namespace_aliases.insert("cg".to_string());
         assert!(find(&aliased, "cg::Slice", "F", &none));
+        // Written globally too, as `cpp_class_written` reads `::_pbi::X`;
+        // a using-declaration's name is none it reads for one.
+        assert!(find(&aliased, "::cg::Slice", "F", &none));
+        assert!(find(&aliased, ":: cg :: Slice", "F", &none));
+        assert!(find(&held, "::cg::Slice", "F", &alias));
+        let declared = usings_of("using other::cg;\n");
+        assert!(find(&held, "cg::Slice", "F", &declared));
+        assert!(!find(&held, "::cg::Slice", "F", &declared));
         // No scope around the site holds one: the only-namesake fallback,
         // unless a using the file writes before the site spells one.
         assert!(find(&held, "Slice", "F", &none));

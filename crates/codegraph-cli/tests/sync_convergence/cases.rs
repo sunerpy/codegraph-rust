@@ -7735,6 +7735,126 @@ pub fn cpp_declaration_through_a_spaced_qualifier_loses_a_class() -> Case {
     cpp_commented_using_loses_a_class(CPP_WALK_THROUGH_A_SPACED_QUALIFIER)
 }
 
+/// More unresolved `….Iterator` calls than one tail retries in a sync (the
+/// ceiling counts every language's), through Python receivers nothing
+/// types.
+static UNTYPED_PYTHON_ITERATOR_CALLS: LazyLock<String> = LazyLock::new(|| {
+    let mut text = String::from("def noise():\n");
+    for index in 0..600 {
+        text.push_str(&format!("    n{index}.Iterator()\n"));
+    }
+    text
+});
+
+/// A header that is none of the walker's texts names `ns::inner` `ni`.
+const CPP_INNER_HOLDER_WITH_A_NAMESPACE_ALIAS: &str = "namespace ns {\nnamespace inner {\nclass Holder {};\n}  // namespace inner\n}  // namespace ns\nnamespace ni = ns::inner;\n";
+// `cpp_class_written` reads a globally qualified base through a namespace
+// alias of its first segment as it reads one written without the `::`.
+const CPP_DERIVED_THROUGH_A_GLOBAL_NAMESPACE_ALIAS: &str = "#include \"glob.h\"\n#include \"aliases.h\"\nclass D : public ::ni::Iterator {};\nvoid Walk(D* d) {\n  d->Next();\n}\n";
+// The same with white space past the alias's `::`, which leaves the base's
+// reference name a tail no retry reads.
+const CPP_DERIVED_THROUGH_A_SPACED_GLOBAL_NAMESPACE_ALIAS: &str = "#include \"glob.h\"\n#include \"aliases.h\"\nclass D : public ::ni:: Iterator {};\nvoid Walk(D* d) {\n  d->Next();\n}\n";
+// The walker's own alias, which only its file's usings read (the project's
+// table reads an alias written on one line).
+const CPP_DERIVED_THROUGH_ITS_OWN_GLOBAL_NAMESPACE_ALIAS: &str = "#include \"glob.h\"\n#include \"aliases.h\"\nnamespace ni =\n    ns::inner;\nclass D : public ::ni::Iterator {};\nvoid Walk(D* d) {\n  d->Next();\n}\n";
+
+/// A class comes into `ns::inner`, which an unchanged class's base names
+/// globally through a namespace alias `ni` (`aliases`' or the walker's):
+/// the base reaches it however many parked references share its tail, as
+/// on a fresh index, and no guess at the global `Iterator` (or its `Next`)
+/// is made before or after.
+fn cpp_base_through_a_global_namespace_alias_gains_a_class(
+    aliases: &'static str,
+    derived: &'static str,
+) -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp, Language::Python])
+        .file("glob.h", CPP_GLOBAL_ITERATOR)
+        .file("aliases.h", aliases)
+        .file("walk.cc", derived)
+        .file("noise.py", UNTYPED_PYTHON_ITERATOR_CALLS.as_str())
+        .write("ns/inner/iter2.h", CPP_INNER_ITERATOR)
+        .no_edge_before("class D", "extends", "class Iterator")
+        .no_edge_before("function Walk", "calls", "method Iterator::Next")
+        .edge_after("class D", "extends", "class ns::inner::Iterator")
+        .no_edge_after("class D", "extends", "class Iterator")
+        .no_edge_after("function Walk", "calls", "method Iterator::Next")
+}
+
+/// [`cpp_base_through_a_global_namespace_alias_gains_a_class`] the other
+/// way: the class goes, and the base is unresolved again.
+fn cpp_base_through_a_global_namespace_alias_loses_a_class(
+    aliases: &'static str,
+    derived: &'static str,
+) -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp, Language::Python])
+        .file("glob.h", CPP_GLOBAL_ITERATOR)
+        .file("aliases.h", aliases)
+        .file("walk.cc", derived)
+        .file("noise.py", UNTYPED_PYTHON_ITERATOR_CALLS.as_str())
+        .file("ns/inner/iter2.h", CPP_INNER_ITERATOR)
+        .remove("ns/inner/iter2.h")
+        .edge_before("class D", "extends", "class ns::inner::Iterator")
+        .no_edge_before("function Walk", "calls", "method Iterator::Next")
+        .no_edge_after("class D", "extends", "class Iterator")
+        .no_edge_after("function Walk", "calls", "method Iterator::Next")
+}
+
+/// A base written `::ni::Iterator`.
+pub fn cpp_base_through_a_global_namespace_alias_gains_a_class_past_the_tail_ceiling() -> Case {
+    cpp_base_through_a_global_namespace_alias_gains_a_class(
+        CPP_INNER_HOLDER_WITH_A_NAMESPACE_ALIAS,
+        CPP_DERIVED_THROUGH_A_GLOBAL_NAMESPACE_ALIAS,
+    )
+}
+
+/// [`cpp_base_through_a_global_namespace_alias_gains_a_class_past_the_tail_ceiling`]
+/// the other way.
+pub fn cpp_base_through_a_global_namespace_alias_loses_a_class_past_the_tail_ceiling() -> Case {
+    cpp_base_through_a_global_namespace_alias_loses_a_class(
+        CPP_INNER_HOLDER_WITH_A_NAMESPACE_ALIAS,
+        CPP_DERIVED_THROUGH_A_GLOBAL_NAMESPACE_ALIAS,
+    )
+}
+
+/// A base written `::ni::Iterator` through the walker's own alias,
+/// written over two lines.
+pub fn cpp_base_through_its_own_global_namespace_alias_gains_a_class_past_the_tail_ceiling() -> Case
+{
+    cpp_base_through_a_global_namespace_alias_gains_a_class(
+        CPP_INNER_HOLDER,
+        CPP_DERIVED_THROUGH_ITS_OWN_GLOBAL_NAMESPACE_ALIAS,
+    )
+}
+
+/// [`cpp_base_through_its_own_global_namespace_alias_gains_a_class_past_the_tail_ceiling`]
+/// the other way.
+pub fn cpp_base_through_its_own_global_namespace_alias_loses_a_class_past_the_tail_ceiling() -> Case
+{
+    cpp_base_through_a_global_namespace_alias_loses_a_class(
+        CPP_INNER_HOLDER,
+        CPP_DERIVED_THROUGH_ITS_OWN_GLOBAL_NAMESPACE_ALIAS,
+    )
+}
+
+/// A base written `::ni:: Iterator`.
+pub fn cpp_base_through_a_spaced_global_namespace_alias_gains_a_class_past_the_tail_ceiling() -> Case
+{
+    cpp_base_through_a_global_namespace_alias_gains_a_class(
+        CPP_INNER_HOLDER_WITH_A_NAMESPACE_ALIAS,
+        CPP_DERIVED_THROUGH_A_SPACED_GLOBAL_NAMESPACE_ALIAS,
+    )
+}
+
+/// [`cpp_base_through_a_spaced_global_namespace_alias_gains_a_class_past_the_tail_ceiling`]
+/// the other way.
+pub fn cpp_base_through_a_spaced_global_namespace_alias_loses_a_class_past_the_tail_ceiling() -> Case
+{
+    cpp_base_through_a_global_namespace_alias_loses_a_class(
+        CPP_INNER_HOLDER_WITH_A_NAMESPACE_ALIAS,
+        CPP_DERIVED_THROUGH_A_SPACED_GLOBAL_NAMESPACE_ALIAS,
+    )
+}
+
 const CPP_ITERATOR_WITH_CONSTRUCTORS: &str = "namespace ns {\nclass Iterator {\n public:\n  Iterator() {}\n  explicit Iterator(int n) {}\n  void Next() {}\n};\n}  // namespace ns\n";
 const CPP_INNER_ITERATOR_WITH_CONSTRUCTORS: &str = "namespace ns {\nnamespace inner {\nclass Iterator {\n public:\n  Iterator() {}\n  explicit Iterator(int n) {}\n  void Prev() {}\n};\n}  // namespace inner\n}  // namespace ns\n";
 const CPP_ALIAS_IN_ANOTHER_NAMESPACE: &str = "#include \"ns/iter.h\"\nusing namespace ns;\nnamespace other {\nusing It = Iterator;\n}  // namespace other\n";
