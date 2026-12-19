@@ -5863,6 +5863,47 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_declaration_begun_above_reads_the_qualifier_a_line_above_writes() {
+        // Receiver inference reads a declaration whose type a line above
+        // opens with the lines it began on (`cpp_declaration_begun_above`):
+        // `std::unique_ptr<ns::inner::` above `Iterator> it;` declares `it`
+        // a `std::unique_ptr<ns::inner::Iterator>`, whatever comment or
+        // blank line comes between, and so for a parameter or a member.
+        let mut seeds = Seeds::default();
+        seeds
+            .targets
+            .entry("Iterator".to_string())
+            .or_default()
+            .push(target("ns::inner::Iterator", "ns/inner/iter2.h"));
+        for (text, path) in [
+            (
+                "void W() {\n  std::unique_ptr<ns::inner::\n      Iterator> it;\n}\n",
+                "ns::inner::Iterator",
+            ),
+            (
+                "void W(int n, std::unique_ptr<::ni::\n                  Iterator> it) {\n}\n",
+                "::ni::Iterator",
+            ),
+            (
+                "struct B {\n  std::shared_ptr<const ns::inner::  // held\n\n      Iterator> it;\n};\n",
+                "ns::inner::Iterator",
+            ),
+            (
+                "void W() {\n  std::unique_ptr<ns::\n      inner::Iterator,\n      D> it;\n}\n",
+                "ns::inner::Iterator",
+            ),
+        ] {
+            let written: BTreeSet<String> = receivers_reading(&[text], &seeds)
+                .get("it")
+                .into_iter()
+                .flatten()
+                .flat_map(|given| given.readings.written.iter().cloned())
+                .collect();
+            assert!(written.contains(path), "{text:?}: {written:?}");
+        }
+    }
+
+    #[test]
     fn usings_are_read_wherever_they_are_written() {
         let usings = usings_of(
             "using namespace a::b;\nnamespace {\n  using ::c::Slice;\n}\nnamespace io = d::e;\nusing Alias = Slice;\n// using namespace f;\nusing namespace g  // c\n  ;\nusing /* c */ h:: /* c */ Iter;\nconst char* s = \"using namespace k;\";\nconst char* u = \"a//b\"; using namespace m;\n",
