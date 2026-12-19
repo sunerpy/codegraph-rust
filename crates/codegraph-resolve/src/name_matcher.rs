@@ -11608,6 +11608,22 @@ mod ceiling_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_swift_constructor_call_is_unchained_unless_a_member_follows() {
+        use super::swift_call_unchained;
+        assert!(swift_call_unchained("(path: \"x\"); x.store(1) }"));
+        assert!(swift_call_unchained("(config: f(g(1)))"));
+        assert!(swift_call_unchained("(host: \"i\","));
+        assert!(!swift_call_unchained("().write { Note() }"));
+        assert!(!swift_call_unchained("() ?.write()"));
+        assert!(!swift_call_unchained("()?.write()"));
+        // Three levels of parentheses inside the list: no match, as
+        // upstream's pattern nests two.
+        assert!(!swift_call_unchained("(a(b(c(d))))"));
+        // Open at the line's end, with a closed call inside: no match.
+        assert!(!swift_call_unchained("(host: f(1),"));
+    }
+
     use super::*;
     use crate::types::ImportMapping;
     use codegraph_core::types::ReferenceSubkind;
