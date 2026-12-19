@@ -12249,6 +12249,47 @@ mod tests {
         );
     }
 
+    /// `wtl` leads to the linked worktree `wtx` through `hop`, a link beside
+    /// the project, so the scan prunes it; then `hop` is made to lead to
+    /// `plain`, a directory that is no worktree, and a fresh index follows
+    /// the link.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_to_a_linked_worktree_led_to_a_plain_directory_is_followed_under_a_live_watcher() {
+        let _env = crate::test_env::env_guard();
+        target_prune_case(
+            "worktree-to-plain",
+            &[
+                TargetStep::Write("wtx/w.ts", "export const w = 1;\n"),
+                TargetStep::Write("wtx/.git", "gitdir: /nowhere/repo/.git/worktrees/wtx\n"),
+                TargetStep::Write("plain/p.ts", "export const p = 1;\n"),
+                TargetStep::Link("hop", "wtx"),
+                TargetStep::Link("proj/wtl", "hop"),
+            ],
+            &[TargetStep::Remove("hop"), TargetStep::Link("hop", "plain")],
+        );
+    }
+
+    /// `src/build`, a link named `build` below `src/`, leads to a file when
+    /// the index is built, so the scan prunes it; then the file is replaced
+    /// by a directory holding source, and a fresh index follows the link.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_src_build_link_whose_file_turns_into_a_directory_is_followed_under_a_live_watcher() {
+        let _env = crate::test_env::env_guard();
+        target_prune_case(
+            "srcbuild-file-to-dir",
+            &[
+                TargetStep::Write("sbf", "not a directory\n"),
+                TargetStep::Link("proj/src/build", "sbf"),
+            ],
+            &[
+                TargetStep::Remove("sbf"),
+                TargetStep::Write("sbf/t.ts", "export const t = 1;\n"),
+            ],
+        );
+    }
+
     /// A recording watcher ([`fenced_recording_watcher`]) that reads its links
     /// again every 20 ms and counts what the recheck does, with the watch
     /// calls its relinks make.
@@ -12586,6 +12627,116 @@ mod tests {
             counts.changes.load(AtomicOrdering::SeqCst),
             0,
             "no link read differently, so the links were not read again"
+        );
+        assert_eq!(full.load(AtomicOrdering::SeqCst), 0, "no full sync");
+        assert_eq!(syncs_past_the_fence(&synced), Vec::<Vec<String>>::new());
+        assert_eq!(*heard.lock().unwrap(), Vec::new(), "no relink");
+    }
+
+    /// A project whose links the scan prunes for what they lead to, each
+    /// leading beside the project through a link of its own there (`hop-*`),
+    /// so no event reports a change to what it leads to: `bazel-out`, a name
+    /// a default glob matches, to the empty directory `bz`; `wtl` to `wtx`, a
+    /// linked worktree; `src/build`, a `build` below `src/`, to the file
+    /// `sbf`. Beside them lie targets each could lead to instead: `bz2`, the
+    /// linked worktree `wty`, the file `sbg`, and the directories `plain` and
+    /// `plain2`. `false` when no symlink can be made.
+    #[cfg(unix)]
+    fn target_pruned_link_tree(root: &Path, outside: &Path) -> bool {
+        fs::write(root.join("a.ts"), "export const a = 1;\n").unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        for dir in ["bz", "bz2", "wtx", "wty", "plain", "plain2"] {
+            fs::create_dir_all(outside.join(dir)).unwrap();
+        }
+        for (file, text) in [
+            ("bz2/t.ts", "export const t = 1;\n"),
+            ("wtx/w.ts", "export const w = 1;\n"),
+            ("wtx/.git", "gitdir: /nowhere/repo/.git/worktrees/wtx\n"),
+            ("wty/y.ts", "export const y = 1;\n"),
+            ("wty/.git", "gitdir: /nowhere/repo/.git/worktrees/wty\n"),
+            ("sbf", "not a directory\n"),
+            ("sbg", "not a directory either\n"),
+            ("plain/p.ts", "export const p = 1;\n"),
+            ("plain2/q.ts", "export const q = 1;\n"),
+        ] {
+            fs::write(outside.join(file), text).unwrap();
+        }
+        [("bz", "hop-bz"), ("wtx", "hop-wt"), ("sbf", "hop-sb")]
+            .iter()
+            .all(|(target, at)| symlink_at(&outside.join(target), &outside.join(at), true))
+            && [
+                ("hop-bz", "bazel-out"),
+                ("hop-wt", "wtl"),
+                ("hop-sb", "src/build"),
+            ]
+            .iter()
+            .all(|(target, at)| symlink_at(&outside.join(target), &root.join(at), true))
+    }
+
+    /// The links of [`target_pruned_link_tree`].
+    #[cfg(unix)]
+    const TARGET_PRUNED_LINKS: [&str; 3] = ["bazel-out", "src/build", "wtl"];
+
+    /// Make the link at `at` lead to `to` in one step: a new link renamed
+    /// over it, so no read meets it missing.
+    #[cfg(unix)]
+    fn relink_at_once(to: &Path, at: &Path) {
+        let next = at.with_extension("next");
+        std::os::unix::fs::symlink(to, &next).unwrap();
+        fs::rename(&next, at).unwrap();
+    }
+
+    /// Guard: the scan judges a link it prunes for what it leads to by that
+    /// alone, a directory a default glob names, a linked worktree, a `build`
+    /// below `src/` that is no directory, so the recheck reads no more of it.
+    /// Under a live recheck of [`target_pruned_link_tree`], `bz` is made
+    /// again (a new empty directory renamed over it) and `sbf` too, then each
+    /// link is made to lead to another target the scan prunes alike, `bz2`,
+    /// `wty` and `sbg`, every step taken at once beside the project. Every
+    /// link reads as before: the links are not read from a walk and a scan
+    /// again, and nothing syncs or is watched again.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_recheck_reads_nothing_new_of_a_link_led_to_a_target_pruned_alike() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-recheck-pruned-alike");
+        let outside = LinkTarget::new("recheck-pruned-alike");
+        if !target_pruned_link_tree(dir.path(), &outside.0) {
+            return;
+        }
+        let (watcher, synced, full, counts, heard) = rechecking_watcher(dir.path());
+        let rounds = || counts.rounds.load(AtomicOrdering::SeqCst);
+        let from = rounds();
+        let idle = wait_until(|| rounds() >= from + 2);
+        fs::create_dir(outside.0.join("bz.next")).unwrap();
+        fs::rename(outside.0.join("bz.next"), outside.0.join("bz")).unwrap();
+        fs::write(outside.0.join("sbf.next"), "not a directory\n").unwrap();
+        fs::rename(outside.0.join("sbf.next"), outside.0.join("sbf")).unwrap();
+        let from = rounds();
+        let remade = wait_until(|| rounds() >= from + 5);
+        for (to, at) in [("bz2", "hop-bz"), ("wty", "hop-wt"), ("sbg", "hop-sb")] {
+            relink_at_once(&outside.0.join(to), &outside.0.join(at));
+        }
+        let from = rounds();
+        let retargeted = wait_until(|| rounds() >= from + 5);
+        watcher.stop();
+        assert!(idle && remade && retargeted, "the recheck ran");
+        let reads = counts.reads.lock().unwrap().clone();
+        for link in TARGET_PRUNED_LINKS {
+            assert!(
+                reads.get(link).is_some_and(|&reads| reads >= 12),
+                "{link} is read each round: {reads:?}"
+            );
+        }
+        assert_eq!(
+            counts.changes.load(AtomicOrdering::SeqCst),
+            0,
+            "every link reads as before"
+        );
+        assert_eq!(
+            counts.walks.load(AtomicOrdering::SeqCst),
+            0,
+            "the links were not read from a walk and a scan again"
         );
         assert_eq!(full.load(AtomicOrdering::SeqCst), 0, "no full sync");
         assert_eq!(syncs_past_the_fence(&synced), Vec::<Vec<String>>::new());
@@ -13769,6 +13920,97 @@ mod tests {
             Some(vec!["wtl".to_string()]),
             "wtx is a linked worktree again"
         );
+    }
+
+    /// The links of [`target_pruned_link_tree`], which the scan prunes for
+    /// what they lead to, read the same while the scan prunes them alike:
+    /// when each target is made again (the old one kept aside, so the new one
+    /// cannot reuse its inode), and when each link is made to lead to another
+    /// target pruned alike. Each reads differently once it leads to a target
+    /// the scan judges otherwise: `bazel-out` to a file, `wtl` to a directory
+    /// that is no worktree, `src/build` to a directory; reading the links
+    /// again then follows the last two.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_recheck_reads_a_target_pruned_link_the_same_while_the_scan_prunes_it_alike() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-recheck-pruned-alike-reads");
+        let outside = LinkTarget::new("recheck-pruned-alike-reads");
+        if !target_pruned_link_tree(dir.path(), &outside.0) {
+            return;
+        }
+        let paths = crate::sync::index_paths(dir.path()).unwrap();
+        let root = paths.project();
+        let policy = WatchPolicy::new(root);
+        let reader = LinkReader {
+            project_root: root,
+            counts: None,
+        };
+        let loaded = reload_links(&reader, &paths, &policy, Some(&LinkRecheck::default()));
+        assert!(
+            loaded.links.link_paths.is_empty(),
+            "the scan follows none of the links"
+        );
+        assert_eq!(
+            loaded
+                .recheck
+                .reads
+                .iter()
+                .map(|(relative, read)| (relative.as_str(), read.is_some()))
+                .collect::<Vec<_>>(),
+            TARGET_PRUNED_LINKS
+                .iter()
+                .map(|link| (*link, true))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            loaded.recheck.changed(&reader),
+            None,
+            "read again, they read the same"
+        );
+        for target in ["bz", "wtx"] {
+            fs::rename(
+                outside.0.join(target),
+                outside.0.join(format!("{target}.old")),
+            )
+            .unwrap();
+            fs::create_dir(outside.0.join(target)).unwrap();
+        }
+        fs::write(
+            outside.0.join("wtx/.git"),
+            "gitdir: /nowhere/repo/.git/worktrees/wtx\n",
+        )
+        .unwrap();
+        fs::remove_file(outside.0.join("sbf")).unwrap();
+        fs::write(outside.0.join("sbf"), "not a directory\n").unwrap();
+        assert_eq!(
+            loaded.recheck.changed(&reader),
+            None,
+            "each target made again is pruned alike"
+        );
+        for (to, at) in [("bz2", "hop-bz"), ("wty", "hop-wt"), ("sbg", "hop-sb")] {
+            relink_at_once(&outside.0.join(to), &outside.0.join(at));
+        }
+        assert_eq!(
+            loaded.recheck.changed(&reader),
+            None,
+            "each other target is pruned alike"
+        );
+        for (to, at) in [("sbf", "hop-bz"), ("plain", "hop-wt"), ("plain2", "hop-sb")] {
+            relink_at_once(&outside.0.join(to), &outside.0.join(at));
+        }
+        assert_eq!(
+            loaded.recheck.changed(&reader),
+            Some(TARGET_PRUNED_LINKS.map(String::from).to_vec()),
+            "each target is judged otherwise"
+        );
+        let next = reload_links(&reader, &paths, &policy, Some(&loaded.recheck));
+        assert_eq!(
+            next.links.link_paths,
+            BTreeSet::from(["src/build".to_string(), "wtl".to_string()]),
+            "the scan follows src/build and wtl now"
+        );
+        assert_eq!(next.recheck.changed(&reader), None);
     }
 
     /// The recheck runs every minute on Linux and macOS; Windows runs the
