@@ -230,6 +230,9 @@ pub struct Case {
     whole: bool,
     /// Whether the last sync must run no synthesis step again.
     reruns_nothing: bool,
+    /// Whether the last sync must leave the synthesis stage alone: it does
+    /// not run.
+    untouched: bool,
     /// The paths written under a literal name, `before` or by an edit.
     literal: Vec<&'static str>,
     /// Files written beside the project root, in its parent directory, for
@@ -267,6 +270,7 @@ impl Case {
             keeps: Vec::new(),
             whole: false,
             reruns_nothing: false,
+            untouched: false,
             literal: Vec::new(),
             beside: Vec::new(),
         }
@@ -314,6 +318,13 @@ impl Case {
         self
     }
 
+    /// The last sync does not run the synthesis stage: it found nothing the
+    /// stage reads moved.
+    pub fn leaves_stage(mut self) -> Self {
+        self.untouched = true;
+        self
+    }
+
     /// This case's `before` tree with a bystander beside it, and one edit
     /// that appends a comment line to the bystander alone: the sync runs the
     /// synthesis stage, and `step`, which reads no YAML file, keeps its
@@ -352,6 +363,7 @@ impl Case {
         self.keeps = vec![step];
         self.whole = false;
         self.reruns_nothing = false;
+        self.untouched = false;
         self
     }
 
@@ -1395,6 +1407,14 @@ fn cli_sync_with(project: &mut Indexed, env: &[(&str, &str)]) -> (StageRun, Stri
 
 /// The case's expectations of the last sync's synthesis stage.
 fn expect_stage(name: &str, driver: &str, case: &Case, stage: &StageRun) {
+    if case.untouched {
+        assert!(
+            stage.ran.is_none(),
+            "[{name}] the {driver} driver's last sync ran the synthesis stage: {:?}",
+            stage.ran
+        );
+        return;
+    }
     if case.reruns_nothing
         && let Some((rerun, kept)) = &stage.ran
     {
@@ -2573,6 +2593,22 @@ matrix! {
     typescript_tsconfig_overlapping_wildcard_import_appears,
     typescript_tsconfig_overlapping_wildcard_import_disappears,
     typescript_tsconfig_extends_target_appears,
+    typescript_tsconfig_gains_an_option_no_alias_reader_reads,
+    typescript_tsconfig_gains_comments_and_whitespace,
+    typescript_jsonc_tsconfig_gains_an_option_no_alias_reader_reads,
+    typescript_tsconfig_paths_come_to_reach_the_module,
+    typescript_tsconfig_paths_stop_reaching_the_module,
+    typescript_tsconfig_base_url_comes_to_reach_the_module,
+    typescript_tsconfig_base_url_stops_reaching_the_module,
+    typescript_tsconfig_extends_comes_to_name_the_reaching_config,
+    typescript_tsconfig_extends_stops_naming_the_reaching_config,
+    typescript_extended_config_paths_come_to_reach_the_module,
+    typescript_extended_config_paths_stop_reaching_the_module,
+    typescript_tsconfig_stops_parsing,
+    typescript_tsconfig_starts_parsing,
+    typescript_unparseable_tsconfig_is_edited,
+    typescript_tsconfig_gains_a_byte_order_mark,
+    typescript_tsconfig_loses_its_byte_order_mark,
     typescript_paths_retarget_moves_a_barrel_source,
     typescript_app_tsconfig_paths_appear,
     typescript_app_tsconfig_paths_retarget_to_the_root,
@@ -3813,6 +3849,10 @@ matrix! {
     go_nested_module_file_appears_and_links_its_importer,
     go_nested_module_file_deleted_unlinks_its_importer,
     go_root_module_file_deleted_unlinks_a_cross_package_call,
+    go_nested_go_mod_gains_a_requirement,
+    go_nested_go_mod_module_path_is_renamed,
+    go_nested_go_mod_module_path_comes_to_match_the_import,
+    go_root_go_mod_gains_a_requirement,
     go_func_field_wiring_appears_in_a_file_that_only_wires,
     go_func_field_wiring_removed,
     go_func_field_type_stops_being_a_func,

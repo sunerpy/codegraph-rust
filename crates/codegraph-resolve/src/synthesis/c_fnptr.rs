@@ -34,7 +34,7 @@ use codegraph_core::types::{Edge, EdgeKind, Node, NodeKind};
 use regex::{Captures, Regex, RegexBuilder};
 use serde_json::json;
 
-use super::stage::{LineAt, View, node_order};
+use super::stage::{LineAt, View, node_order, step};
 use crate::frameworks::js_scan::{JS_SPACE, is_js_space, js_trim};
 use crate::strip_comments::{CommentLang, strip_comments_for_regex};
 
@@ -919,6 +919,9 @@ struct Pass<'v, 'a> {
     /// Every indexed path, which an include may name.
     indexed: HashSet<String>,
     stripped: HashMap<String, Option<Rc<str>>>,
+    /// The line starts of a file's [`Pass::src`] text ([`Lines`]), built at
+    /// the first inline struct no node holds that the file writes.
+    src_line_starts: HashMap<String, Vec<usize>>,
     includes: HashMap<String, Rc<Vec<String>>>,
     translation_units: HashMap<String, Rc<HashSet<String>>>,
     function_macros: HashMap<String, Rc<FnMacros>>,
@@ -971,6 +974,7 @@ pub(super) fn c_fn_pointer_dispatch_edges(view: &View<'_>) -> Result<Vec<Edge>> 
         files,
         indexed: all.into_iter().collect(),
         stripped: HashMap::new(),
+        src_line_starts: HashMap::new(),
         includes: HashMap::new(),
         translation_units: HashMap::new(),
         function_macros: HashMap::new(),
@@ -1573,7 +1577,14 @@ impl Pass<'_, '_> {
         let line_start = if line <= 1 {
             0
         } else {
-            text.match_indices('\n').nth((line - 2) as usize)?.0 + 1
+            let starts = self
+                .src_line_starts
+                .entry(file.to_string())
+                .or_insert_with(|| {
+                    step!(text.len());
+                    Lines::new(&text).starts
+                });
+            *starts.get((line - 1) as usize)?
         };
         let at = line_start + column;
         let found = INLINE_STRUCT.captures_at(&text, at)?;
@@ -2741,5 +2752,142 @@ mod tests {
         assert!(dispatch_links(&mut store, &dir).is_empty());
         drop(store);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A line's start in a [`Lines`] table is one past the newline before
+    /// it, as counting the newlines from the text's start finds it, and
+    /// there is none past the last line.
+    #[test]
+    fn a_line_start_is_one_past_the_newline_before_it() {
+        for text in [
+            "",
+            "\n",
+            "a",
+            "a\n",
+            "\n\n",
+            "a\r\nb\r\n\r\nc",
+            "é\n日本\n😀",
+            "x\ny\nz\n",
+        ] {
+            let starts = Lines::new(text).starts;
+            for line in 2..text.len() as i64 + 4 {
+                let counted = text
+                    .match_indices('\n')
+                    .nth((line - 2) as usize)
+                    .map(|(at, _)| at + 1);
+                assert_eq!(
+                    starts.get((line - 1) as usize).copied(),
+                    counted,
+                    "{text:?} line {line}"
+                );
+            }
+        }
+    }
+
+    /// Inline structs no node holds in two files whose lines differ: each
+    /// is found at its line in its own file.
+    #[test]
+    fn inline_structs_of_two_files_are_found_by_their_own_lines() {
+        const A_C: &str = concat!(
+            "\n",
+            "static struct oa { void (*ra)(void); } ta = { fa };\n",
+            "static void fa(void) {}\n",
+        );
+        const B_C: &str = concat!(
+            "static void fb(void) {}\n",
+            "/* a longer line than any line of a.c */\n",
+            "  static struct ob { void (*rb)(void); } tb = { fb };\n",
+        );
+        const GO_C: &str = "void go(void) { ta.ra(); tb.rb(); }\n";
+        let dir = temp_dir("two-files");
+        let nodes = [
+            c_node("fa", NodeKind::Function, "fa", "a.c", 3),
+            c_node("fb", NodeKind::Function, "fb", "b.c", 1),
+            c_node("go", NodeKind::Function, "go", "go.c", 1),
+        ];
+        let mut store = hand_indexed(&dir, &[("a.c", A_C), ("b.c", B_C), ("go.c", GO_C)], &nodes);
+        assert_eq!(dispatch_links(&mut store, &dir), ["go -> fa", "go -> fb"]);
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Many inline structs no node holds in one file: each table's layout
+    /// is read at its own place, the place found by its line from about one
+    /// scan of the file's line breaks, not one from the file's start a site.
+    #[test]
+    fn inline_structs_of_one_file_cost_about_one_scan_of_it() {
+        use crate::synthesis::stage::{line_steps, test_project, test_stage};
+
+        let structs = 300;
+        let mut tables = String::new();
+        let mut functions = Vec::new();
+        let mut nodes = Vec::new();
+        for at in 0..structs {
+            if at % 10 == 0 {
+                tables.push_str("/* tables é\n   continued */\n");
+            }
+            let indent = if at % 2 == 0 { "" } else { "  " };
+            let end = if at % 3 == 0 { "\r\n" } else { "\n" };
+            tables.push_str(&format!(
+                "{indent}static struct ops{at} {{ void (*run{at})(void); }} t{at} = {{ f{at} }};{end}"
+            ));
+            let line = tables.matches('\n').count() as i64 + 1;
+            tables.push_str(&format!("static void f{at}(void) {{}}\n"));
+            let node = test_project::node(
+                NodeKind::Function,
+                &format!("f{at}"),
+                "tables.c",
+                Language::C,
+                (line, line),
+            );
+            functions.push(node.id.clone());
+            nodes.push(node);
+        }
+        let called: Vec<usize> = (0..structs).step_by(37).chain([structs - 1]).collect();
+        let calls: String = called
+            .iter()
+            .map(|at| format!(" t{at}.run{at}();"))
+            .collect();
+        let go = format!("void go(void) {{{calls} }}\n");
+        let caller = test_project::node(NodeKind::Function, "go", "go.c", Language::C, (1, 1));
+        let caller_id = caller.id.clone();
+        nodes.push(caller);
+        let (mut store, dir) = test_project::project(
+            "c-inline-structs",
+            &[
+                ("tables.c", Language::C, &tables),
+                ("go.c", Language::C, &go),
+            ],
+            &nodes,
+        );
+        test_stage!(stage, &mut store, &dir, 1 << 20);
+        let view = View::new(&stage);
+        line_steps::take();
+        let edges = c_fn_pointer_dispatch_edges(&view).unwrap();
+        let steps = line_steps::take();
+        let mut links: Vec<String> = edges
+            .iter()
+            .map(|edge| {
+                let via = &edge.metadata.as_ref().unwrap()["via"];
+                format!("{} -> {} via {via}", edge.source, edge.target)
+            })
+            .collect();
+        links.sort();
+        let mut expected: Vec<String> = called
+            .iter()
+            .map(|&at| format!("{caller_id} -> {} via \"ops{at}.run{at}\"", functions[at]))
+            .collect();
+        expected.sort();
+        assert_eq!(links, expected);
+        let texts = tables.len() + go.len();
+        assert!(
+            steps <= 2 * texts,
+            "{steps} bytes scanned for the line breaks of {texts} bytes of text, \
+             {structs} inline structs found by their line"
+        );
+        drop(view);
+        drop(stage);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -236,7 +236,9 @@ fn matches_where<'t>(
     out
 }
 
-/// The 1-based line of offset `at` in `text` (upstream `lineOfOffset`).
+/// The 1-based line of offset `at` in `text` (upstream `lineOfOffset`),
+/// counted byte by byte: what [`View::line_of`] reads (tests only).
+#[cfg(test)]
 fn line_of_offset(text: &str, at: usize) -> i64 {
     let end = at.min(text.len());
     1 + text.as_bytes()[..end]
@@ -348,7 +350,7 @@ fn components_in(
                 })
         } else {
             field("template")
-                .and_then(|inline| inline_template(content, inline.at, inline.text, file))
+                .and_then(|inline| inline_template(view, content, inline.at, inline.text, file))
         };
         // The class's own methods and properties (upstream filters the
         // file's nodes by qualified name in the pass).
@@ -377,7 +379,13 @@ fn components_in(
 /// comments must not touch a template's text), at its own offset. KEEP-RUST:
 /// only a string or template literal; upstream takes the value's first
 /// character, whatever it is, for the quote to search for and skip to.
-fn inline_template(content: &str, key_at: usize, value: &str, file: &str) -> Option<Template> {
+fn inline_template(
+    view: &View<'_>,
+    content: &Arc<str>,
+    key_at: usize,
+    value: &str,
+    file: &str,
+) -> Option<Template> {
     let quote = js_trim(value).chars().next().unwrap_or('`');
     if !matches!(quote, '`' | '\'' | '"') {
         return None;
@@ -388,7 +396,7 @@ fn inline_template(content: &str, key_at: usize, value: &str, file: &str) -> Opt
     (end > quote_at).then(|| Template {
         file: file.to_string(),
         text: content[quote_at + 1..end].to_string(),
-        first_line: line_of_offset(content, quote_at + 1),
+        first_line: view.line_of(file, content, quote_at + 1),
         inline: true,
     })
 }
@@ -597,12 +605,11 @@ pub(super) fn template_edges(view: &View<'_>) -> Result<Vec<Edge>> {
         // read the component every time it renders, so the hop carries no
         // trigger. At most one edge per member, so the class's own size
         // bounds them.
-        let lines: Vec<&str> = component.source.split('\n').collect();
         let mut shapes: HashMap<String, Shape> = HashMap::new();
         let mut shape = |node: &Node| -> Shape {
             *shapes
                 .entry(node.id.clone())
-                .or_insert_with(|| member_shape(&lines, node))
+                .or_insert_with(|| member_shape(view, component, node))
         };
         let mut named: HashMap<&str, Vec<&Node>> = HashMap::new();
         for node in &component.own {
@@ -648,13 +655,14 @@ pub(super) fn template_edges(view: &View<'_>) -> Result<Vec<Edge>> {
         {
             let first = usize::try_from(component.node.start_line - 1).unwrap_or(0);
             let last = usize::try_from(component.node.end_line).unwrap_or(0);
-            let body = lines
-                .iter()
-                .skip(first)
-                .take(last.saturating_sub(first))
-                .copied()
-                .collect::<Vec<_>>()
-                .join("\n");
+            let body = view
+                .lines_of(
+                    &component.file,
+                    &component.source,
+                    first,
+                    last.saturating_sub(first),
+                )
+                .unwrap_or_default();
             let body_lines = LineAt::new(&body, component.node.start_line);
             for field in matches_where(&ROUTER_LINK_FIELD, &body, |found| {
                 after_ok(&body, found.get(0).expect("field").start(), |b| {
@@ -1393,17 +1401,13 @@ fn byte_of_utf16(text: &str, units: i64) -> usize {
     text.len()
 }
 
-/// A member's shape, read from its declaration's five lines from its column
-/// (upstream `memberShape`).
-fn member_shape(lines: &[&str], member: &Node) -> Shape {
+/// A member's shape, read from its declaration's five lines of its
+/// component's source from its column (upstream `memberShape`).
+fn member_shape(view: &View<'_>, component: &Component, member: &Node) -> Shape {
     let first = usize::try_from(member.start_line - 1).unwrap_or(0);
-    let joined = lines
-        .iter()
-        .skip(first)
-        .take(5)
-        .copied()
-        .collect::<Vec<_>>()
-        .join("\n");
+    let joined = view
+        .lines_of(&component.file, &component.source, first, 5)
+        .unwrap_or_default();
     let head = &joined[byte_of_utf16(&joined, member.start_column)..];
     let name = member.name.as_str();
     let is_name_or_quote = |b: u8| is_name_byte(b) || matches!(b, b'\'' | b'"' | b'`');
@@ -2128,5 +2132,57 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The components of one file, however many there are, cost about one
+    /// scan of it for its line breaks each time the pass reads it: each
+    /// inline template's first line and each class's member lines are read
+    /// without counting or splitting the file again for each component.
+    /// Each edge keeps its line.
+    #[test]
+    fn components_of_one_file_cost_about_one_scan_of_it() {
+        use crate::synthesis::stage::{line_steps, test_stage};
+
+        let file = "src/app/many.component.ts";
+        let mut text = String::new();
+        let mut fixture = Fixture::new("component-lines");
+        let count = 150;
+        for at in 0..count {
+            let line = text.matches('\n').count() as i64 + 1;
+            text.push_str(&component(
+                &format!("app-c{at}"),
+                "<b (click)=\"go()\">{{ title() }}</b>",
+                &format!("C{at}"),
+                &["go", "title"],
+            ));
+            fixture = fixture.class(file, &format!("C{at}"), line + 1, &["go", "title"]);
+        }
+        fixture = fixture.file(file, &text);
+        let mut store = fixture.store();
+        test_stage!(stage, &mut store, &fixture.dir, 1 << 20);
+        let view = View::new(&stage);
+        line_steps::take();
+        let edges = template_edges(&view).unwrap();
+        let steps = line_steps::take();
+        let labels = fixture.labels(edges);
+        let mut expected: Vec<String> = (0..count)
+            .flat_map(|at| {
+                let line = 1 + 5 * at;
+                [
+                    format!("angular-binding C{at} -> title {{{{ }}}} line {line}"),
+                    format!("angular-event C{at} -> go (click) line {line}"),
+                ]
+            })
+            .collect();
+        expected.sort();
+        assert_eq!(labels, expected);
+        assert!(
+            steps <= 2 * text.len(),
+            "{steps} bytes scanned for the line breaks of a {}-byte file of {count} components",
+            text.len()
+        );
+        drop(view);
+        drop(stage);
+        drop(store);
     }
 }
