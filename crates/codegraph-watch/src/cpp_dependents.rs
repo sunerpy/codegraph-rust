@@ -4023,6 +4023,32 @@ fn written_path(line: &str, start: usize, end: usize) -> Option<Vec<String>> {
     Some(paths)
 }
 
+/// How `line` (code, `words` its identifiers) writes `seeds`: the paths
+/// it writes each with ([`written_path`], [`contiguous_path`]), or `any`
+/// for an alias the text declares (`local`), a seed whose every mention
+/// counts, or a template's member.
+fn seeds_written(line: &str, words: &[&str], seeds: &Seeds, local: &HashSet<&str>) -> Readings {
+    let mut written = Readings::default();
+    for word in words {
+        if local.contains(word) || seeds.open.contains(*word) {
+            written.any = true;
+        } else if seeds.targets.contains_key(*word) {
+            let start = word.as_ptr() as usize - line.as_ptr() as usize;
+            match written_path(line, start, start + word.len()) {
+                Some(paths) => {
+                    written.non_element |= !in_sequence_argument(line, start);
+                    written
+                        .written
+                        .insert(contiguous_path(line, start, start + word.len()));
+                    written.written.extend(paths);
+                }
+                None => written.any = true,
+            }
+        }
+    }
+    written
+}
+
 /// A line [`receivers_reading`] hands a type on from.
 struct Flow<'t> {
     /// The identifiers it gives a type to.
@@ -4048,7 +4074,10 @@ struct Flow<'t> {
 /// statement (a type written alone above its name, upstream #2555) and,
 /// when a template argument list is open after it (one it opens or one
 /// opened on a line above, since the last `;`, `{` or `}`), of the
-/// [`DECLARATION_LINES`] lines a declaration begun there may run on to; an
+/// [`DECLARATION_LINES`] lines a declaration begun there may run on to,
+/// each name of such a line also with what the text receiver inference
+/// joins for its declaration writes (the resolver's
+/// `cpp_declaration_text_begun_above`, a qualifier ending a line above); an
 /// alias the text declares of a seed (`typedef`, `using =`) is a seed from
 /// there on; then every variable of a range-`for` over `auto` elements whose
 /// range (read on to [`RANGE_LINES`] lines while its parentheses stay open)
@@ -4110,26 +4139,7 @@ fn receivers_reading(texts: &[&str], seeds: &Seeds) -> HashMap<String, Vec<Given
                 .filter(|word| !NOT_RECEIVERS.contains(word))
                 .collect();
             // How the line writes its seeds.
-            let mut written = Readings::default();
-            for word in &all {
-                if local.contains(word) || seeds.open.contains(*word) {
-                    written.any = true;
-                } else if seeds.targets.contains_key(*word) {
-                    let start = word.as_ptr() as usize - line.as_ptr() as usize;
-                    match written_path(line, start, start + word.len()) {
-                        Some(paths) => {
-                            written.non_element |= !in_sequence_argument(line, start);
-                            written.written.insert(contiguous_path(
-                                line,
-                                start,
-                                start + word.len(),
-                            ));
-                            written.written.extend(paths);
-                        }
-                        None => written.any = true,
-                    }
-                }
-            }
+            let written = seeds_written(line, &all, seeds, &local);
             // A line a declaration begun above runs on to names its
             // variables anywhere; on the line a type is written, they come
             // after it, unless an `auto` initializer names the type.
@@ -4173,15 +4183,51 @@ fn receivers_reading(texts: &[&str], seeds: &Seeds) -> HashMap<String, Vec<Given
                     .filter(|word| !autos.contains(word))
                     .collect()
             };
-            if index < reach {
+            let given = if index < reach {
+                let given = declared(0);
                 let mut readings = carried.clone();
                 readings.add(&written);
                 readings.any |= unread_auto;
-                give(&mut receivers, &declared(0), text, index, &readings);
+                give(&mut receivers, &given, text, index, &readings);
+                given
             } else if let Some(seed) = seeded {
+                let given = declared(seed);
                 let mut readings = written.clone();
                 readings.any |= unread_auto;
-                give(&mut receivers, &declared(seed), text, index, &readings);
+                give(&mut receivers, &given, text, index, &readings);
+                given
+            } else {
+                Vec::new()
+            };
+            // A name whose declaration's type a line above opens (a `>`
+            // before it closing a `<` written there) is also given what the
+            // text receiver inference joins for it writes, by the resolver's
+            // own joining (`cpp_declaration_text_begun_above`): a qualifier
+            // may end a line above, the type's name starting this one
+            // (`std::unique_ptr<ns::inner::` above `Iterator> it;`). A line
+            // with no `>` is joined only to a type line alone above a name
+            // starting it, whose seeds the reach already carries here.
+            if line.contains('>') {
+                let mut tried: Vec<&str> = Vec::new();
+                for &word in &given {
+                    if tried.contains(&word) {
+                        continue;
+                    }
+                    tried.push(word);
+                    let Some(joined) =
+                        codegraph_resolve::name_matcher::cpp_declaration_text_begun_above(
+                            lines, index, word,
+                        )
+                    else {
+                        continue;
+                    };
+                    let words: Vec<&str> = identifiers(&joined).collect();
+                    let mut readings = seeds_written(&joined, &words, seeds, &local);
+                    readings.any |= unread_auto;
+                    if readings.any || !readings.written.is_empty() {
+                        give(&mut receivers, &[word], text, index, &readings);
+                    }
+                }
             }
             if seeded.is_some() {
                 if index >= reach {
@@ -5407,6 +5453,124 @@ pub(crate) mod tests {
             }
         }
         assert!(declared > 5_000, "{declared} declared");
+    }
+
+    #[test]
+    fn a_receiver_begun_above_is_given_what_receiver_inference_joins_for_it() {
+        // A declaration whose type one line opens and a later one ends with
+        // the name: each part may be left out, noise (line ends included)
+        // may come after any.
+        let parts: [&[&str]; 9] = [
+            &[
+                "",
+                "x; ",
+                "void f(",
+                "static ",
+                "const ",
+                "a, ",
+                "{ ",
+                "struct B { ",
+            ],
+            &[
+                "std::unique_ptr<",
+                "std::vector<std::unique_ptr<",
+                "std::map<int, ",
+                "Box<",
+                "std::shared_ptr<const ",
+                "std::unique_ptr<\n",
+                "",
+            ],
+            &[
+                "",
+                "ns::",
+                "ns::inner::",
+                "::ns::inner::",
+                "::ni::",
+                "ni::",
+                "inner::",
+                "::",
+                "ns :: ",
+            ],
+            &["\n", "\n\n", "  // c\n", "\r\n", "\n  ", ""],
+            &["", "inner::", "::", "ns::inner::", "::inner::"],
+            &["Iterator", "Iterator", "Iterato", "Iterator,\n D"],
+            &[">", ">>", "*>", "> *", ">&", ", D>", "> const", ">\n", ""],
+            &[" ", "", "\t", "\n  "],
+            &["it;", "it = x;", "x, it;", "it)", "it,", "it {", "it2;"],
+        ];
+        let mut seeds = Seeds::default();
+        seeds
+            .targets
+            .entry("Iterator".to_string())
+            .or_default()
+            .push(target("ns::inner::Iterator", "ns/inner/iter2.h"));
+        let mut texts = RandomTexts(0x510e_527f_ade6_82d1);
+        let pick = |texts: &mut RandomTexts, atoms: &[&str]| {
+            atoms[usize::try_from(texts.next()).unwrap_or(0) % atoms.len()].to_string()
+        };
+        let mut joined_read = 0usize;
+        for _ in 0..DIFFERENTIAL_CASES {
+            let mut text = String::new();
+            for part in parts {
+                text.push_str(&pick(&mut texts, part));
+                if texts.next().is_multiple_of(4) {
+                    text.push_str(&pick(&mut texts, &NOISE));
+                }
+            }
+            let lines = resolver_code_lines(&text);
+            let mut receivers = None;
+            for (index, line) in lines.iter().enumerate() {
+                // Where receiver inference's scan reads the lines above: the
+                // line's own declarators read nothing for the name.
+                if !codegraph_resolve::name_matcher::writes_word(line, "it")
+                    || codegraph_resolve::name_matcher::cpp_declared_type_on_line(line, "it")
+                        .is_some()
+                {
+                    continue;
+                }
+                let Some(joined) =
+                    codegraph_resolve::name_matcher::cpp_declaration_text_begun_above(
+                        &lines, index, "it",
+                    )
+                else {
+                    continue;
+                };
+                if codegraph_resolve::name_matcher::cpp_declared_type_on_line(&joined, "it")
+                    .is_none()
+                {
+                    continue;
+                }
+                // What the lane reads of that text on one line, which the
+                // line differential above holds to receiver inference's
+                // reading, it reads for the name on its own line.
+                let alone: Vec<Readings> = receivers_reading(&[joined.as_str()], &seeds)
+                    .remove("it")
+                    .into_iter()
+                    .flatten()
+                    .map(|given| given.readings)
+                    .collect();
+                if alone.is_empty() {
+                    continue;
+                }
+                joined_read += 1;
+                let receivers =
+                    receivers.get_or_insert_with(|| receivers_reading(&[text.as_str()], &seeds));
+                let line_number = i64::try_from(index + 1).unwrap_or(i64::MAX);
+                let mut read = Readings::default();
+                for given in receivers.get("it").into_iter().flatten() {
+                    if given.text == 0 && given.line == line_number {
+                        read.add(&given.readings);
+                    }
+                }
+                for reading in &alone {
+                    assert!(
+                        read.any || (!reading.any && reading.written.is_subset(&read.written)),
+                        "{text:?} line {line_number}: {joined:?} {reading:?} {read:?}"
+                    );
+                }
+            }
+        }
+        assert!(joined_read > 5_000, "{joined_read} joined");
     }
 
     #[test]

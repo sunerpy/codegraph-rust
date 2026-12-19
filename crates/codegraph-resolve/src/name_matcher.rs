@@ -6055,6 +6055,31 @@ pub fn cpp_declared_type_on_line(line: &str, receiver: &str) -> Option<String> {
     }
 }
 
+/// The text receiver inference reads a declaration of `receiver` on line
+/// `index` of `lines` with when its type is written on lines above
+/// ([`crate::cpp_receivers::cpp_declaration_begun_above`], upstream #2555),
+/// which its declarator then reads: the lines joined by a space, at most six
+/// above, back to the line that pairs a `>` written before the name, or the
+/// type line alone above a line the name starts. Each line is code as
+/// [`cpp_code_lines`] reads it, a `// …` line empty. `None` when the scan
+/// reads no line above for the receiver there. Shared with the sync's C/C++
+/// lanes, which read what the joined text writes.
+pub fn cpp_declaration_text_begun_above(
+    lines: &[String],
+    index: usize,
+    receiver: &str,
+) -> Option<String> {
+    let line = lines.get(index)?;
+    let code_at = |j: usize| lines.get(j).cloned().unwrap_or_default();
+    crate::cpp_receivers::cpp_declaration_begun_above(
+        index,
+        line,
+        receiver,
+        &code_at,
+        &|text: &str| Some(text.to_string()),
+    )
+}
+
 /// Infer a C++ receiver's declared type by scanning the source backwards from
 /// the call line for its declarator (`inferCppReceiverType`,
 /// `name-matcher.ts:512-567`). Handles `Foo x;`, `auto x = Foo::make();`, and a
