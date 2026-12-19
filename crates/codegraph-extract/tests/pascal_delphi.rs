@@ -96,6 +96,26 @@ fn calls_from(result: &ExtractionResult, qualified_name: &str) -> Vec<String> {
         .collect()
 }
 
+/// The calls of the node named `qualified_name` that starts on `line`, as
+/// `Callee:line`, in order: one of several namesakes.
+fn calls_at(result: &ExtractionResult, qualified_name: &str, line: i64) -> Vec<String> {
+    let from = result
+        .nodes
+        .iter()
+        .find(|node| node.qualified_name == qualified_name && node.start_line == line)
+        .unwrap_or_else(|| panic!("no {qualified_name} on line {line}: {:#?}", result.nodes))
+        .id
+        .clone();
+    result
+        .unresolved_references
+        .iter()
+        .filter(|reference| {
+            reference.reference_kind == EdgeKind::Calls && reference.from_node_id == from
+        })
+        .map(|reference| format!("{}:{}", reference.reference_name, reference.line))
+        .collect()
+}
+
 /// Every node's qualified name.
 fn names(result: &ExtractionResult) -> Vec<String> {
     result
@@ -372,6 +392,132 @@ end.
     );
 }
 
+/// A nested routine has no declaration anywhere else: it is its own
+/// function, beside a routine of the unit and a method of a class that share
+/// its name, and each keeps its own calls.
+#[test]
+fn g19_a_nested_routine_keeps_its_own_node_beside_its_namesakes() {
+    let code = "unit N1;
+interface
+type
+  TForm1 = class
+    procedure Update;
+    procedure Click;
+  end;
+procedure Check;
+implementation
+procedure Check;
+begin
+  M1();
+end;
+procedure TForm1.Update;
+begin
+  M0();
+end;
+procedure TForm1.Click;
+  procedure Check;
+  begin
+    M2();
+  end;
+  procedure Update;
+  begin
+    M3();
+  end;
+begin
+  Check();
+  Update();
+end;
+end.
+";
+    let result = extract("N1.pas", code);
+    assert_eq!(
+        of_kind(&result, NodeKind::Function),
+        ["Check:19", "Check:8", "Update:23"]
+    );
+    assert_eq!(
+        of_kind(&result, NodeKind::Method),
+        ["TForm1::Click:6", "TForm1::Update:5"]
+    );
+    assert_eq!(calls_at(&result, "Check", 8), ["M1:12"]);
+    assert_eq!(calls_at(&result, "Check", 19), ["M2:21"]);
+    assert_eq!(calls_from(&result, "TForm1::Update"), ["M0:16"]);
+    assert_eq!(calls_at(&result, "Update", 23), ["M3:25"]);
+    assert_eq!(
+        calls_from(&result, "TForm1::Click"),
+        ["Check:28", "Update:29"]
+    );
+}
+
+/// A routine of the unit written after a nested namesake is not that
+/// nested routine: it has its own function and its own calls.
+#[test]
+fn g19_a_routine_after_a_nested_namesake_has_its_own_node() {
+    let code = "unit C5;
+interface
+procedure Outer;
+implementation
+procedure Outer;
+  procedure Inner;
+  begin
+    E1();
+  end;
+begin
+  Inner();
+end;
+procedure Inner;
+begin
+  E5();
+end;
+end.
+";
+    let result = extract("C5.pas", code);
+    assert_eq!(
+        of_kind(&result, NodeKind::Function),
+        ["Inner:13", "Inner:6", "Outer:3"]
+    );
+    assert_eq!(calls_at(&result, "Inner", 6), ["E1:8"]);
+    assert_eq!(calls_at(&result, "Inner", 13), ["E5:15"]);
+    assert_eq!(calls_from(&result, "Outer"), ["Inner:11"]);
+}
+
+/// A routine nested two deep is its own function too, beside a routine of
+/// the unit of its name.
+#[test]
+fn g19_a_routine_nested_two_deep_keeps_its_own_node() {
+    let code = "unit Deep;
+interface
+procedure Leaf;
+procedure Outer;
+implementation
+procedure Leaf;
+begin
+  L0();
+end;
+procedure Outer;
+  procedure Mid;
+    procedure Leaf;
+    begin
+      L2();
+    end;
+  begin
+    Leaf();
+  end;
+begin
+  Mid();
+end;
+end.
+";
+    let result = extract("Deep.pas", code);
+    assert_eq!(
+        of_kind(&result, NodeKind::Function),
+        ["Leaf:12", "Leaf:3", "Mid:11", "Outer:4"]
+    );
+    assert_eq!(calls_at(&result, "Leaf", 3), ["L0:8"]);
+    assert_eq!(calls_at(&result, "Leaf", 12), ["L2:14"]);
+    assert_eq!(calls_from(&result, "Mid"), ["Leaf:17"]);
+    assert_eq!(calls_from(&result, "Outer"), ["Mid:20"]);
+}
+
 /// A program's main block is the file's, and so are its routines' calls
 /// only when no routine is there to own them.
 #[test]
@@ -527,6 +673,85 @@ end.
 ";
     let result = extract("Sealed.pas", code);
     assert!(parents(&result, "TLeaf").is_empty());
+}
+
+/// A member the tree reads with an error, in a class or interface body
+/// whose head reads cleanly, leaves the head's parents named.
+#[test]
+fn g20_an_error_in_the_body_leaves_the_heads_parents() {
+    let units = [
+        (
+            "TK5",
+            "unit K5;
+interface
+type
+  TK5 = class(TBase, IFoo)
+  public
+    procedure Before;
+    procedure Exec; safecall;
+    procedure After;
+  end;
+implementation
+end.
+",
+            &["extends TBase", "implements IFoo"][..],
+        ),
+        (
+            "TK6",
+            "unit K6;
+interface
+type
+  TK6 = class(TBase, IFoo)
+  public
+    procedure Before;
+    procedure W<T: class, constructor>(A: T);
+    procedure After;
+  end;
+implementation
+end.
+",
+            &["extends TBase", "implements IFoo"][..],
+        ),
+        (
+            "IK7",
+            "unit K7;
+interface
+type
+  IK7 = interface(IBase)
+    procedure Before;
+    procedure Exec; safecall;
+    procedure After;
+  end;
+implementation
+end.
+",
+            &["extends IBase"][..],
+        ),
+    ];
+    for (name, code, _) in units {
+        assert!(
+            parse(&pre_parse(code)).root_node().has_error(),
+            "{name}: the body reads with an error"
+        );
+        let result = extract("K.pas", code);
+        assert!(
+            result
+                .nodes
+                .iter()
+                .any(|node| node.qualified_name == format!("{name}::After")),
+            "{name}: {:#?}",
+            result.nodes
+        );
+    }
+    let named: Vec<(&str, Vec<String>)> = units
+        .iter()
+        .map(|(name, code, _)| (*name, parents(&extract("K.pas", code), name)))
+        .collect();
+    let expected: Vec<(&str, Vec<String>)> = units
+        .iter()
+        .map(|(name, _, expected)| (*name, expected.iter().map(|p| p.to_string()).collect()))
+        .collect();
+    assert_eq!(named, expected);
 }
 
 // ----- #2778: an attribute on a routine parameter ----------------------------
