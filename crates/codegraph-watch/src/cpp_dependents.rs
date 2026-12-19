@@ -1576,18 +1576,21 @@ impl Seeds {
             .iter()
             .filter_map(|reference| identifiers(&reference.reference_name).next())
             .collect();
-        let names: HashSet<String> = firsts
-            .into_iter()
-            .filter(|first| {
-                texts
-                    .iter()
-                    .any(|text| text.usings().brought.contains(*first))
-            })
-            .map(str::to_string)
-            .collect();
+        let brought = |pick: fn(&UsingReading) -> &HashSet<String>| -> HashSet<String> {
+            firsts
+                .iter()
+                .filter(|first| {
+                    texts
+                        .iter()
+                        .any(|text| pick(text.usings()).contains(**first))
+                })
+                .map(|first| (*first).to_string())
+                .collect()
+        };
         let reads = FileReads {
             usings: Usings {
-                names,
+                names: brought(|usings| &usings.brought),
+                aliases: brought(|usings| &usings.aliased),
                 ..Usings::default()
             },
             ..FileReads::default()
@@ -1894,6 +1897,9 @@ struct UsingReading {
     /// The names a using-declaration (its last) or a namespace alias (its
     /// own) brings in.
     brought: HashSet<String>,
+    /// The names of its namespace aliases, which a lookup reads for a name
+    /// written with a leading `::` too.
+    aliased: HashSet<String>,
     /// The last names of the usings' paths, sorted: a using-directive's, a
     /// using-declaration's or a namespace alias's.
     ends: Vec<String>,
@@ -1906,6 +1912,9 @@ impl UsingReading {
         for using in usings {
             if matches!(using.kind, UsingKind::Declaration | UsingKind::Alias) {
                 out.brought.insert(using.name.clone());
+            }
+            if using.kind == UsingKind::Alias {
+                out.aliased.insert(using.name.clone());
             }
             let end = using.path.rsplit("::").next().unwrap_or(&using.path);
             out.ends.push(end.to_string());
@@ -2688,6 +2697,9 @@ pub(crate) struct Usings {
     directives: Vec<String>,
     declarations: Vec<String>,
     names: HashSet<String>,
+    /// The names of its namespace aliases (also in `names`), which a lookup
+    /// reads for a name written with a leading `::` too.
+    aliases: HashSet<String>,
     /// The using-directives (`true`) and using-declarations the resolver
     /// reads, with the line each starts on (1-based): the resolver reads one
     /// for a site on a later line, for telling that its lookup finds another
@@ -2722,6 +2734,7 @@ fn usings_from(usings: &[CppUsing], sure: bool) -> Usings {
             }
             UsingKind::Alias => {
                 out.names.insert(using.name.clone());
+                out.aliases.insert(using.name.clone());
             }
         }
     }
@@ -2766,15 +2779,17 @@ impl Lookups {
         let enclosing = parent_scope(qualified);
         if segments.len() > 1 || global {
             // From a scope around the site, globally, by a namesake's
-            // qualified tail, or past a macro's prefix; through a using or
-            // a namespace alias of its first segment, anything.
+            // qualified tail, or past a macro's prefix; through a namespace
+            // alias of its first segment (the file's or the project's, which
+            // `cpp_class_written` reads for `::a::name` too) or, written
+            // with no leading `::`, a using of it, anything.
             let path = segments.join("::");
             return target.macro_prefixed
                 || ends_in(qualified, &path)
                 || ends_in(&path, qualified)
-                || (!global
-                    && (usings.names.contains(segments[0])
-                        || self.namespace_aliases.contains(segments[0])));
+                || self.namespace_aliases.contains(segments[0])
+                || usings.aliases.contains(segments[0])
+                || (!global && usings.names.contains(segments[0]));
         }
         // In a scope around the site.
         if !enclosing.is_empty()
@@ -3472,6 +3487,7 @@ fn loose_usings(texts: &[&str]) -> Usings {
         out.directives.extend(usings.directives);
         out.declarations.extend(usings.declarations);
         out.names.extend(usings.names);
+        out.aliases.extend(usings.aliases);
     }
     out
 }
