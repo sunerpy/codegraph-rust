@@ -93,12 +93,14 @@ thread_local! {
     static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Counts `$n` steps of the file-level test ([`Seeds::file_test`]), in a
-/// test build only; other builds compile nothing. A loop over a file's
-/// nodes, offsets or texts counts each item, one over a node's scopes each
-/// scope, one over the targets or namesakes of a name each of them. The
-/// tests bound the steps by the files and namesakes, so a test whose
-/// counted steps grow faster fails however loaded the machine is.
+/// Counts `$n` steps of the file-level test ([`Seeds::file_test`]) and of
+/// [`receivers_reading`]'s joined reading, in a test build only; other
+/// builds compile nothing. A loop over a file's nodes, offsets or texts
+/// counts each item, one over a node's scopes each scope, one over the
+/// targets or namesakes of a name each of them, and a text read counts its
+/// bytes. The tests bound the steps by the files and namesakes, and a
+/// line's joining by its text, so a test whose counted steps grow faster
+/// fails however loaded the machine is.
 macro_rules! step {
     ($n:expr) => {
         #[cfg(test)]
@@ -4214,6 +4216,13 @@ fn receivers_reading(texts: &[&str], seeds: &Seeds) -> HashMap<String, Vec<Given
                         continue;
                     }
                     tried.push(word);
+                    // The joining reads the line and the lines above it.
+                    step!(
+                        lines[index.saturating_sub(DECLARATION_LINES)..=index]
+                            .iter()
+                            .map(String::len)
+                            .sum::<usize>()
+                    );
                     let Some(joined) =
                         codegraph_resolve::name_matcher::cpp_declaration_text_begun_above(
                             lines, index, word,
@@ -4221,6 +4230,7 @@ fn receivers_reading(texts: &[&str], seeds: &Seeds) -> HashMap<String, Vec<Given
                     else {
                         continue;
                     };
+                    step!(joined.len());
                     let words: Vec<&str> = identifiers(&joined).collect();
                     let mut readings = seeds_written(&joined, &words, seeds, &local);
                     readings.any |= unread_auto;
@@ -6066,6 +6076,87 @@ pub(crate) mod tests {
                 .flat_map(|given| given.readings.written.iter().cloned())
                 .collect();
             assert!(written.contains(path), "{text:?}: {written:?}");
+        }
+    }
+
+    /// The steps [`receivers_reading`] takes on a function under six lines
+    /// whose seeded line writes `statements` names, each one of `names`
+    /// names of one width: after a `->` (`Iterator* q = nullptr; q->Next();
+    /// v00000->Next(); …`, every name past a `>` that closes no `<` of the
+    /// lines above, so none joins them), or listed after a type a line above
+    /// opens (`std::unique_ptr<ns::inner::` above `Iterator> it, v00000, …;`,
+    /// every name joining that line).
+    fn joining_steps(listed: bool, statements: usize, names: usize) -> usize {
+        let mut seeds = Seeds::default();
+        seeds
+            .targets
+            .entry("Iterator".to_string())
+            .or_default()
+            .push(target("ns::inner::Iterator", "ns/inner/iter2.h"));
+        let name = |i: usize| format!("v{:05}", i % names);
+        let text = if listed {
+            let list: String = (0..statements).map(|i| format!(", {}", name(i))).collect();
+            format!(
+                "// one\n// two\n// three\n// four\nvoid Walk() {{\n  std::unique_ptr<ns::inner::\n      Iterator> it{list};\n}}\n"
+            )
+        } else {
+            let calls: String = (0..statements)
+                .map(|i| format!(" {}->Next();", name(i)))
+                .collect();
+            format!(
+                "#include \"glob.h\"\n// one\n// two\n// three\n// four\n// five\nvoid Walk() {{\n  Iterator* q = nullptr; q->Next();{calls}\n}}\n"
+            )
+        };
+        STEPS.with(|steps| steps.set(0));
+        let receivers = receivers_reading(&[text.as_str()], &seeds);
+        let steps = STEPS.with(std::cell::Cell::get);
+        // Every name is given its line's reading, and a listed one the
+        // joined text's too.
+        for i in [0, names - 1] {
+            let written: BTreeSet<String> = receivers
+                .get(&name(i))
+                .into_iter()
+                .flatten()
+                .flat_map(|given| given.readings.written.iter().cloned())
+                .collect();
+            assert!(written.contains("Iterator"), "{}: {written:?}", name(i));
+            assert_eq!(
+                written.contains("ns::inner::Iterator"),
+                listed,
+                "{}: {written:?}",
+                name(i)
+            );
+        }
+        // At most a bounded number of steps per byte of the text.
+        assert!(
+            steps <= text.len() * 4,
+            "{steps} steps for {} bytes, {names} names (listed: {listed})",
+            text.len()
+        );
+        steps
+    }
+
+    #[test]
+    fn a_line_s_joined_reading_takes_steps_in_proportion_to_its_text_not_its_names() {
+        for listed in [false, true] {
+            // The same line with twice the names: about the same steps.
+            let (half, whole) = (
+                joining_steps(listed, 4_000, 500),
+                joining_steps(listed, 4_000, 1_000),
+            );
+            assert!(
+                whole <= half * 5 / 4,
+                "{half} steps for 500 names, {whole} for 1000 (listed: {listed})"
+            );
+            // Twice the names on a line twice as long: about twice the steps.
+            let (half, whole) = (
+                joining_steps(listed, 1_000, 1_000),
+                joining_steps(listed, 2_000, 2_000),
+            );
+            assert!(
+                whole <= half * 5 / 2,
+                "{half} steps for 1000 names, {whole} for 2000 (listed: {listed})"
+            );
         }
     }
 
