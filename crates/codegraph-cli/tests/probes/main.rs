@@ -20,6 +20,7 @@ mod jsx_components;
 mod jvm_initializers;
 mod jvm_supertypes;
 mod kotlin_rewrites;
+mod pascal_routines;
 mod py_bases;
 mod py_globals;
 mod reference_target_kind;

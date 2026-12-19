@@ -8724,7 +8724,7 @@ pub fn pascal_call_in_another_case_reaches_a_function_that_appears() -> Case {
             "Prices.pas",
             "unit Prices;\ninterface\nimplementation\nfunction FormatPrice(Amount: Integer): Integer;\nbegin\n  Result := Amount;\nend;\nend.\n",
         )
-        .edge_after("file:View.pas", "calls", "function FormatPrice")
+        .edge_after("function Render", "calls", "function FormatPrice")
 }
 
 /// The same call leaves `FormatPrice` once a method named `formatPrice`
@@ -9650,8 +9650,8 @@ pub fn pascal_class_function_call_follows_a_base_change_in_another_file() -> Cas
             "User.pas",
             "unit User;\ninterface\nuses Base, Other;\ntype\n  TUser = class(TOther)\n  end;\nimplementation\nend.\n",
         )
-        .edge_before("file:Service.pas", "calls", "method TBase::Make")
-        .edge_after("file:Service.pas", "calls", "method TOther::Make")
+        .edge_before("function Run", "calls", "method TBase::Make")
+        .edge_after("function Run", "calls", "method TOther::Make")
 }
 
 /// Not through the walk: a TS call of a static method through an imported
@@ -11629,7 +11629,115 @@ pub fn pascal_rename_a_unit_function() -> Case {
             "Utils.pas",
             "unit Utils;\n\ninterface\n\nfunction Twice(Value: Integer): Integer;\n\nimplementation\n\nfunction Twice(Value: Integer): Integer;\nbegin\n  Result := Value * 2;\nend;\n\nend.\n",
         )
-        .edge_before("file:Main.pas", "calls", "function Double")
+        .edge_before("function Quadruple", "calls", "function Double")
+}
+
+/// G19: a call written into a routine's body comes from the routine its
+/// declaration made, in another unit's function.
+pub fn pascal_routine_body_gains_a_call() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Pascal])
+        .file("Lib.pas", PASCAL_LIB)
+        .file(
+            "Use.pas",
+            "unit Use;\n\ninterface\n\nuses Lib;\n\nprocedure Run;\n\nimplementation\n\nprocedure Run;\nbegin\n  Translate(1);\nend;\n\nend.\n",
+        )
+        .write(
+            "Use.pas",
+            "unit Use;\n\ninterface\n\nuses Lib;\n\nprocedure Run;\n\nimplementation\n\nprocedure Run;\nbegin\n  Translate(1);\n  Emit(2);\nend;\n\nend.\n",
+        )
+        .edge_before("function Run", "calls", "function Translate")
+        .edge_after("function Run", "calls", "function Emit")
+        .no_edge_after("file:Use.pas", "calls", "function Emit")
+}
+
+/// G19: a call taken out of a routine's body leaves it.
+pub fn pascal_routine_body_loses_a_call() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Pascal])
+        .file("Lib.pas", PASCAL_LIB)
+        .file(
+            "Use.pas",
+            "unit Use;\n\ninterface\n\nuses Lib;\n\nprocedure Run;\n\nimplementation\n\nprocedure Run;\nbegin\n  Translate(1);\n  Emit(2);\nend;\n\nend.\n",
+        )
+        .write(
+            "Use.pas",
+            "unit Use;\n\ninterface\n\nuses Lib;\n\nprocedure Run;\n\nimplementation\n\nprocedure Run;\nbegin\n  Translate(1);\nend;\n\nend.\n",
+        )
+        .edge_before("function Run", "calls", "function Emit")
+        .no_edge_after("function Run", "calls", "function Emit")
+        .edge_after("function Run", "calls", "function Translate")
+}
+
+/// #2816: a conditional after a routine's header changes from locals to a
+/// hint; the routine keeps its body's calls either way.
+pub fn pascal_conditional_after_a_header_changes_shape() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Pascal])
+        .file("Lib.pas", PASCAL_LIB)
+        .file(
+            "Keys.pas",
+            "unit Keys;\n\ninterface\n\nuses Lib;\n\nprocedure KeyUp;\n\nimplementation\n\nprocedure KeyUp;\n{$IFDEF LINUX}\nvar\n  Code: Byte;\n{$ENDIF}\nbegin\n  Translate(1);\nend;\n\nend.\n",
+        )
+        .write(
+            "Keys.pas",
+            "unit Keys;\n\ninterface\n\nuses Lib;\n\nprocedure KeyUp;\n\nimplementation\n\nprocedure KeyUp; {$IFDEF HASINLINE}inline;{$ENDIF}\nbegin\n  Emit(1);\nend;\n\nend.\n",
+        )
+        .edge_before("function KeyUp", "calls", "function Translate")
+        .edge_after("function KeyUp", "calls", "function Emit")
+}
+
+/// G19: the implementation of a declared routine appears, and its body's
+/// calls come from the declaration's node.
+pub fn pascal_implementation_of_a_declared_routine_appears() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Pascal])
+        .file("Lib.pas", PASCAL_LIB)
+        .file(
+            "Use.pas",
+            "unit Use;\n\ninterface\n\nuses Lib;\n\nprocedure Run;\n\nimplementation\n\nend.\n",
+        )
+        .write(
+            "Use.pas",
+            "unit Use;\n\ninterface\n\nuses Lib;\n\nprocedure Run;\n\nimplementation\n\nprocedure Run;\nbegin\n  Emit(1);\nend;\n\nend.\n",
+        )
+        .no_edge_before("function Run", "calls", "function Emit")
+        .edge_after("function Run", "calls", "function Emit")
+}
+
+/// G19: an implementation-only routine is renamed; its function and the
+/// calls of its body move with it.
+pub fn pascal_implementation_only_routine_is_renamed() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Pascal])
+        .file("Lib.pas", PASCAL_LIB)
+        .file(
+            "Use.pas",
+            "unit Use;\n\ninterface\n\nuses Lib;\n\nimplementation\n\nprocedure Helper;\nbegin\n  Emit(1);\nend;\n\nend.\n",
+        )
+        .write(
+            "Use.pas",
+            "unit Use;\n\ninterface\n\nuses Lib;\n\nimplementation\n\nprocedure Assist;\nbegin\n  Emit(1);\nend;\n\nend.\n",
+        )
+        .edge_before("function Helper", "calls", "function Emit")
+        .edge_after("function Assist", "calls", "function Emit")
+        .unnamed_after("function", "Helper")
+}
+
+/// G20: a class head's parent changes to a class of another unit; the
+/// `extends` edge follows, as the class-head row does.
+pub fn pascal_class_head_changes_its_parent() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Pascal])
+        .file(
+            "Bases.pas",
+            "unit Bases;\n\ninterface\n\ntype\n  TBase = class\n  end;\n  TOther = class\n  end;\n\nimplementation\n\nend.\n",
+        )
+        .file(
+            "User.pas",
+            "unit User;\n\ninterface\n\nuses Bases;\n\ntype\n  TUser = class(TBase)\n  end;\n\nimplementation\n\nend.\n",
+        )
+        .write(
+            "User.pas",
+            "unit User;\n\ninterface\n\nuses Bases;\n\ntype\n  TUser = class(TOther, IRunner)\n  end;\n\nimplementation\n\nend.\n",
+        )
+        .edge_before("class TUser", "extends", "class TBase")
+        .no_edge_after("class TUser", "extends", "class TBase")
+        .edge_after("class TUser", "extends", "class TOther")
 }
 
 pub fn scala_rename_a_called_method() -> Case {
@@ -24307,6 +24415,9 @@ pub fn liquid_json_template_gains_its_own_themes_section() -> Case {
 
 // ----- a `.h` header changes from C to C++ ----------------------------------
 
+/// A unit declaring and implementing `Translate` and `Emit`.
+const PASCAL_LIB: &str = "unit Lib;\n\ninterface\n\nprocedure Translate(N: Integer);\nprocedure Emit(N: Integer);\n\nimplementation\n\nprocedure Translate(N: Integer); begin end;\nprocedure Emit(N: Integer); begin end;\n\nend.\n";
+
 /// A unit calling `Helper` (W4-PAS-01).
 const PASCAL_VIEW: &str = "unit View;\ninterface\nfunction Render: Integer;\nimplementation\nfunction Render: Integer;\nbegin\n  Result := Helper(10);\nend;\nend.\n";
 /// An include declaring `Helper`, of Pascal shapes.
@@ -24320,7 +24431,7 @@ pub fn pascal_include_flips_from_php_and_its_routine_is_called() -> Case {
         .file("View.pas", PASCAL_VIEW)
         .file("routines.inc", "<?php\necho 1;\n")
         .write("routines.inc", PASCAL_HELPER_INCLUDE)
-        .edge_after("file:View.pas", "calls", "function Helper")
+        .edge_after("function Render", "calls", "function Helper")
         .file_language_after("routines.inc", "pascal")
 }
 
@@ -24331,7 +24442,7 @@ pub fn pascal_include_flips_to_php_and_its_routine_leaves() -> Case {
         .file("View.pas", PASCAL_VIEW)
         .file("routines.inc", PASCAL_HELPER_INCLUDE)
         .write("routines.inc", "<?php\necho 1;\n")
-        .edge_before("file:View.pas", "calls", "function Helper")
+        .edge_before("function Render", "calls", "function Helper")
         .file_language_after("routines.inc", "php")
 }
 
