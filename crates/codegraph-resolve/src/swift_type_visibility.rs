@@ -161,13 +161,11 @@ fn blank_swift_comments_and_strings(text: &str) -> String {
     let len = chars.len();
     let mut out = chars.clone();
     let starts = |at: usize, with: &str| {
-        let mut i = at;
-        for c in with.chars() {
+        for (i, c) in (at..).zip(with.chars()) {
             step!(1);
             if chars.get(i) != Some(&c) {
                 return false;
             }
-            i += 1;
         }
         true
     };
