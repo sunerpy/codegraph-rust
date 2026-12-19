@@ -8726,6 +8726,85 @@ pub fn go_calls_keep_the_project_package_once_a_standard_import_sharing_its_name
         )
 }
 
+/// `GetSlogger` returns the alias `ZapLogger`, declared in another file of
+/// its package; the alias names `zap.SugaredLogger`, a type with no method,
+/// whose name no type with `Info` has.
+const GO_GET_ZAP_LOGGER: &str = "package global\n\nfunc GetSlogger() *ZapLogger { return nil }\n";
+
+const GO_ZAP_ALIAS_PROJECT: &str =
+    "package global\n\nimport \"example.com/app/zap\"\n\ntype ZapLogger = zap.SugaredLogger\n";
+
+const GO_ZAP_ALIAS_OUTSIDE: &str =
+    "package global\n\nimport \"go.uber.org/zap\"\n\ntype ZapLogger = zap.SugaredLogger\n";
+
+const GO_ZAP_LOGGER_STRUCT: &str = "package global\n\ntype ZapLogger struct{}\n";
+
+/// The project's own package `zap`, whose `SugaredLogger` has no method.
+const GO_PROJECT_ZAP: &str = "package zap\n\ntype SugaredLogger struct{}\n";
+
+/// A local named like a standard-library package drops its package's method
+/// once the alias its source returns, in a third file, comes to name a type
+/// from outside the project: only the alias's file changes.
+pub fn go_stdlib_named_local_call_drops_its_method_once_its_sources_alias_names_an_outside_type()
+-> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("zap/zap.go", GO_PROJECT_ZAP)
+        .file("global/logger.go", GO_GLOBAL_LOGGER)
+        .file("global/get.go", GO_GET_ZAP_LOGGER)
+        .file("global/alias.go", GO_ZAP_ALIAS_PROJECT)
+        .file("cmd/web.go", GO_STOP_LOGGING)
+        .write("global/alias.go", GO_ZAP_ALIAS_OUTSIDE)
+        .edge_before("function stop", "calls", "method Logger::Info")
+        .no_edge_after("function stop", "calls", "method Logger::Info")
+}
+
+/// The same local reaches the method once the alias comes to name the
+/// project's type in place of an outside one.
+pub fn go_stdlib_named_local_call_reaches_its_method_once_its_sources_alias_names_a_project_type()
+-> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("zap/zap.go", GO_PROJECT_ZAP)
+        .file("global/logger.go", GO_GLOBAL_LOGGER)
+        .file("global/get.go", GO_GET_ZAP_LOGGER)
+        .file("global/alias.go", GO_ZAP_ALIAS_OUTSIDE)
+        .file("cmd/web.go", GO_STOP_LOGGING)
+        .write("global/alias.go", GO_ZAP_ALIAS_PROJECT)
+        .no_edge_before("function stop", "calls", "method Logger::Info")
+        .edge_after("function stop", "calls", "method Logger::Info")
+}
+
+/// The same local reaches the method once the alias of an outside type
+/// becomes a struct of the project.
+pub fn go_stdlib_named_local_call_reaches_its_method_once_its_sources_alias_becomes_a_struct()
+-> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("global/logger.go", GO_GLOBAL_LOGGER)
+        .file("global/get.go", GO_GET_ZAP_LOGGER)
+        .file("global/alias.go", GO_ZAP_ALIAS_OUTSIDE)
+        .file("cmd/web.go", GO_STOP_LOGGING)
+        .write("global/alias.go", GO_ZAP_LOGGER_STRUCT)
+        .no_edge_before("function stop", "calls", "method Logger::Info")
+        .edge_after("function stop", "calls", "method Logger::Info")
+}
+
+/// The same local drops the method once the struct its source returns
+/// becomes an alias of an outside type.
+pub fn go_stdlib_named_local_call_drops_its_method_once_its_sources_struct_becomes_an_outside_alias()
+-> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("global/logger.go", GO_GLOBAL_LOGGER)
+        .file("global/get.go", GO_GET_ZAP_LOGGER)
+        .file("global/alias.go", GO_ZAP_LOGGER_STRUCT)
+        .file("cmd/web.go", GO_STOP_LOGGING)
+        .write("global/alias.go", GO_ZAP_ALIAS_OUTSIDE)
+        .edge_before("function stop", "calls", "method Logger::Info")
+        .no_edge_after("function stop", "calls", "method Logger::Info")
+}
+
 /// Upstream #2150 (W4-SW-04): a message to `self` reaches the sender's
 /// hierarchy, so it follows a middle class's superclass changed in another
 /// file.
