@@ -12494,8 +12494,12 @@ mod tests {
         let (watcher, synced, full, counts, heard) = rechecking_watcher(dir.path());
         let rounds = || counts.rounds.load(AtomicOrdering::SeqCst);
         let changes = || counts.changes.load(AtomicOrdering::SeqCst);
-        remove_symlink(&cur);
-        assert!(symlink_at(&outside.0.join("v2.ts"), &cur, false));
+        // `cur.ts` leads to `v2.ts` in one step, a new link renamed over it:
+        // a round between a removal and a new link would read `.cache/x.ts`
+        // dangling, one change more.
+        let next = outside.0.join("cur.next");
+        assert!(symlink_at(&outside.0.join("v2.ts"), &next, false));
+        fs::rename(&next, &cur).unwrap();
         let read = wait_until(|| changes() > 0);
         let from = rounds();
         let ran = wait_until(|| rounds() >= from + 5);
