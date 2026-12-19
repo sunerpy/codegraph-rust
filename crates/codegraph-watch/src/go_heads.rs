@@ -26,7 +26,11 @@
 //! every one of them and retries at its site each call whose receiver
 //! resolution may read as a type that reaches the method, or as a local named
 //! like a standard-library package, which calls the project's one method of
-//! the name ([`waiting_sites`]).
+//! the name ([`waiting_sites`]). Such a local whose value a function hands
+//! out calls none of the project's methods when the function is declared to
+//! return a type from outside the project: a function whose result, or
+//! whose file's imports, changed re-resolves whole each unchanged file that
+//! binds such a local from it ([`source_dependents`]).
 //!
 //! The rows are written last, with the other rows. An index without the
 //! marker at [`VERSION`] re-resolves every Go file once and rebuilds the
@@ -110,6 +114,69 @@ struct Change {
     /// qualified name (`Store::Fetch`).
     old_methods: BTreeSet<String>,
     new_methods: BTreeSet<String>,
+    /// What the file's functions said they return before the change and say
+    /// after it.
+    old_results: Results,
+    new_results: Results,
+}
+
+/// What a Go file's functions say they return, by name (`GetSlogger` ->
+/// `SugaredLogger () *zap.SugaredLogger`), with the file's imports, which
+/// read a result's qualifier.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct Results {
+    functions: BTreeMap<String, Vec<String>>,
+    imports: BTreeSet<String>,
+}
+
+impl Results {
+    fn of(nodes: &[Node]) -> Self {
+        let mut results = Self::default();
+        for node in nodes.iter().filter(|node| node.language == Language::Go) {
+            match node.kind {
+                NodeKind::Function => results
+                    .functions
+                    .entry(node.name.clone())
+                    .or_default()
+                    .push(format!(
+                        "{} {}",
+                        node.return_type.as_deref().unwrap_or_default(),
+                        node.signature.as_deref().unwrap_or_default()
+                    )),
+                NodeKind::Import => {
+                    results.imports.insert(format!(
+                        "{} {} {}",
+                        node.name,
+                        node.qualified_name,
+                        node.signature.as_deref().unwrap_or_default()
+                    ));
+                }
+                _ => {}
+            }
+        }
+        for facts in results.functions.values_mut() {
+            facts.sort();
+        }
+        results
+    }
+
+    /// The functions whose results `self` and `other` say differently, and
+    /// when the imports differ every one whose signature writes a qualifier.
+    fn moved(&self, other: &Self) -> BTreeSet<String> {
+        let imports_moved = self.imports != other.imports;
+        let qualified = |facts: Option<&Vec<String>>| {
+            facts.is_some_and(|facts| facts.iter().any(|fact| fact.contains('.')))
+        };
+        self.functions
+            .keys()
+            .chain(other.functions.keys())
+            .filter(|name| {
+                let (before, after) = (self.functions.get(*name), other.functions.get(*name));
+                before != after || (imports_moved && (qualified(before) || qualified(after)))
+            })
+            .cloned()
+            .collect()
+    }
 }
 
 /// The qualified names of the Go methods among `nodes`.
@@ -129,6 +196,9 @@ fn go_methods(nodes: &[Node]) -> BTreeSet<String> {
 #[derive(Debug, Default)]
 pub(crate) struct GoChanges {
     changes: BTreeMap<String, Change>,
+    /// The files holding a call into a function whose result changed, read
+    /// before the change moved the call's edge.
+    calling_files: BTreeSet<String>,
 }
 
 impl GoChanges {
@@ -149,10 +219,19 @@ impl GoChanges {
         };
         let old_methods = go_methods(old_nodes);
         let new_methods = new.map_or_else(BTreeSet::new, |(_, _, nodes)| go_methods(nodes));
+        let old_results = Results::of(old_nodes);
+        let new_results = new.map_or_else(Results::default, |(_, _, nodes)| Results::of(nodes));
+        let sources: Vec<String> = old_results.moved(&new_results).into_iter().collect();
+        if !sources.is_empty() {
+            for site in store.reference_sites_of_edges_to_named_targets(&sources)? {
+                self.calling_files.insert(site.file_path);
+            }
+        }
         if old_row.is_none()
             && new_row.is_none()
             && old_methods.is_empty()
             && new_methods.is_empty()
+            && sources.is_empty()
         {
             return Ok(());
         }
@@ -164,10 +243,12 @@ impl GoChanges {
             .or_insert_with(|| Change {
                 old_row,
                 old_methods,
+                old_results,
                 ..Change::default()
             });
         change.new_row = new_row;
         change.new_methods = new_methods;
+        change.new_results = new_results;
         Ok(())
     }
 }
@@ -326,6 +407,21 @@ pub(crate) fn go_refresh(
     }
     let seeds = seeds(changes);
     let moved = moved_methods(changes);
+    let sources: BTreeSet<String> = changes
+        .changes
+        .values()
+        .flat_map(|change| change.old_results.moved(&change.new_results))
+        .collect();
+    if !sources.is_empty() {
+        refresh.files.extend(source_dependents(
+            store,
+            project_root,
+            max_file_size,
+            changes,
+            &sources,
+            &unchanged,
+        )?);
+    }
     if seeds.is_empty() && moved.is_empty() {
         return Ok(refresh);
     }
@@ -409,6 +505,45 @@ fn moved_methods(changes: &GoChanges) -> BTreeMap<String, BTreeSet<String>> {
         }
     }
     moved
+}
+
+/// The unchanged Go files that bind a local named like a standard-library
+/// package from a call of one of `sources`, functions whose declared result
+/// changed: those whose edges led into one of them before the change, or
+/// that hold a parked call of one's name, read through the scope reader
+/// resolution uses.
+fn source_dependents(
+    store: &Store,
+    project_root: &Path,
+    max_file_size: u64,
+    changes: &GoChanges,
+    sources: &BTreeSet<String>,
+    unchanged: &impl Fn(&str) -> bool,
+) -> Result<BTreeSet<String>> {
+    let names: Vec<String> = sources.iter().cloned().collect();
+    let mut candidates = changes.calling_files.clone();
+    for reference in store
+        .unresolved_refs_by_names(&names)?
+        .into_iter()
+        .chain(store.unresolved_refs_of_language_by_members(Language::Go, &names)?)
+    {
+        if reference.language == Language::Go {
+            candidates.insert(reference.file_path);
+        }
+    }
+    let mut out = BTreeSet::new();
+    for path in candidates {
+        if !unchanged(&path) || !path.ends_with(".go") {
+            continue;
+        }
+        let Some(text) = read_text(project_root, &path, max_file_size) else {
+            continue;
+        };
+        if GoFileScopes::read(&text).takes_stdlib_named_local_from(sources) {
+            out.insert(path);
+        }
+    }
+    Ok(out)
 }
 
 /// The type and value names whose declarations reach a type, read from the

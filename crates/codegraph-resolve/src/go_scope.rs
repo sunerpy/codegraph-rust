@@ -45,6 +45,11 @@ pub(crate) struct GoDecl {
     /// The function of the file's own package a `:=` takes its value from:
     /// `newStore` in `store := newStore(…)` (upstream #2489).
     pub(crate) callee: Option<String>,
+    /// The function a `:=` calls for its value, of its own package or
+    /// another, and which of its results the name gets, counted from 0:
+    /// `GetSlogger` and 0 for `log` in `log := global.GetSlogger()`, `Open`
+    /// and 1 for `err` in `log, err := global.Open()`.
+    pub(crate) source_call: Option<(String, usize)>,
 }
 
 type Scope = (usize, usize, GoDecl);
@@ -172,6 +177,13 @@ impl GoScopeIndex {
             .filter(|(from, to, _)| at > *from && at < *to)
             .max_by_key(|(from, _, _)| *from)
             .map(|(_, _, decl)| decl.clone())
+    }
+
+    /// Each declared name with its declarations, in no order.
+    pub(crate) fn declarations(&self) -> impl Iterator<Item = (&str, &[GoDecl])> {
+        self.decls
+            .iter()
+            .map(|(name, decls)| (name.as_str(), decls.as_slice()))
     }
 
     /// Where `decl` declares its name: the 1-based line and the column in
@@ -522,7 +534,8 @@ fn short_variable_declarations(code: &str, add: &mut impl FnMut(&str, GoDecl)) {
             .expect("go own call")
     });
     let from_re = FROM.get_or_init(|| {
-        Regex::new(r"^[ \t]*&?[ \t]*([A-Za-z_]\w*)\.[A-Za-z_]\w*[ \t]*[({]").expect("go value from")
+        Regex::new(r"^[ \t]*&?[ \t]*([A-Za-z_]\w*)\.([A-Za-z_]\w*)[ \t]*([({])")
+            .expect("go value from")
     });
     let bytes = code.as_bytes();
     for (i, _) in code.match_indices(":=") {
@@ -571,13 +584,23 @@ fn short_variable_declarations(code: &str, add: &mut impl FnMut(&str, GoDecl)) {
             .or_else(|| new_re.captures(rhs))
             .map(|caps| caps[1].to_string());
         let declared_type = literal.filter(|literal| names.len() == 1 && !is_type_keyword(literal));
-        let from = from_re.captures(rhs).map(|caps| caps[1].to_string());
+        let from_caps = from_re.captures(rhs);
+        let from = from_caps.as_ref().map(|caps| caps[1].to_string());
         let callee = from
             .is_none()
             .then(|| call_re.captures(rhs).map(|caps| caps[1].to_string()))
             .flatten()
             .filter(|call| !is_go_predeclared_call(call));
-        for (name, at) in names {
+        // `pkg.F(` calls a function of another package, `F(` one of its
+        // own; `pkg.T{` is a composite literal.
+        let called = from_caps
+            .as_ref()
+            .filter(|caps| &caps[3] == "(")
+            .map(|caps| caps[2].to_string())
+            .or_else(|| callee.clone());
+        // The names were read right to left.
+        let count = names.len();
+        for (index, (name, at)) in names.into_iter().enumerate() {
             add(
                 name,
                 GoDecl {
@@ -587,6 +610,7 @@ fn short_variable_declarations(code: &str, add: &mut impl FnMut(&str, GoDecl)) {
                     declared_type: declared_type.clone(),
                     from: from.clone(),
                     callee: callee.clone(),
+                    source_call: called.clone().map(|function| (function, count - 1 - index)),
                 },
             );
         }
@@ -705,6 +729,7 @@ fn add_spec(code: &str, at: usize, add: &mut impl FnMut(&str, GoDecl)) {
                 declared_type: declared_type.clone(),
                 from: None,
                 callee: None,
+                source_call: None,
             },
         );
     }
@@ -748,6 +773,7 @@ fn function_parameters(code: &str, add: &mut impl FnMut(&str, GoDecl)) {
                         declared_type: Some(declared_type),
                         from: None,
                         callee: None,
+                        source_call: None,
                     },
                 );
             }

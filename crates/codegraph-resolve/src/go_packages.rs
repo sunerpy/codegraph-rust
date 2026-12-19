@@ -1328,20 +1328,117 @@ pub(crate) fn go_local_value(
     if let Some(told) = written.and_then(|written| go_written_type(&written, reference, context)) {
         return told.map(GoLocalValue::Type);
     }
-    if local.callee.is_some() {
-        return Some(GoLocalValue::Origin(Some(package_dir_of(
-            &reference.file_path,
-        ))));
-    }
-    match local
-        .from
-        .as_deref()
-        .and_then(|from| go_qualifier_package_dir(from, &reference.file_path, context))
-    {
+    let origin = if local.callee.is_some() {
+        Some(Some(package_dir_of(&reference.file_path)))
+    } else {
+        local
+            .from
+            .as_deref()
+            .and_then(|from| go_qualifier_package_dir(from, &reference.file_path, context))
+    };
+    match origin {
         Some(None) => None,
+        // What a function of the project hands out is what its declaration
+        // says it returns: a type from outside the project or a predeclared
+        // one has none of the project's methods, however few of them bear
+        // the name called (`log := global.GetSlogger()` returning
+        // `*zap.SugaredLogger`).
+        Some(Some(dir))
+            if local
+                .source_call
+                .as_ref()
+                .is_some_and(|(function, result)| {
+                    *result == 0
+                        && go_first_result_has_no_project_methods(
+                            function, &dir, reference, context,
+                        )
+                }) =>
+        {
+            None
+        }
         Some(Some(dir)) => Some(GoLocalValue::Origin(Some(dir))),
         None => Some(GoLocalValue::Origin(None)),
     }
+}
+
+/// Whether the Go function `function` of the package in `dir` is declared
+/// to return first a type with none of the project's methods, read in its
+/// own file as [`go_has_no_project_methods`] reads a declared type: one
+/// written through an import of a package from outside the project
+/// (`*zap.SugaredLogger`, `(*zap.Logger, error)`) or a predeclared one. A
+/// declaration that says so settles it for every declaration of the name.
+fn go_first_result_has_no_project_methods(
+    function: &str,
+    dir: &str,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> bool {
+    context
+        .get_nodes_by_name_shared(function)
+        .iter()
+        .filter(|node| {
+            node.language == Language::Go
+                && node.kind == NodeKind::Function
+                && package_dir_of(&node.file_path) == dir
+        })
+        .any(|node| {
+            go_first_result_named(node).is_some_and(|named| {
+                let at = RefView {
+                    file_path: node.file_path.clone(),
+                    ..reference.clone()
+                };
+                go_has_no_project_methods(&named, &at, context)
+            })
+        })
+}
+
+/// The named type a Go function's node says it returns first, as its
+/// signature writes it: the node's return type, with the qualifier its
+/// results write before it (`zap.SugaredLogger` for `() *zap.SugaredLogger`,
+/// `zap.Logger` for `() (*zap.Logger, error)`, `Logger` for `() *Logger`).
+fn go_first_result_named(node: &Node) -> Option<String> {
+    let base = node
+        .return_type
+        .as_deref()
+        .filter(|base| is_identifier(base))?;
+    let signature = node.signature.as_deref()?;
+    // The parameters come first, in their parentheses.
+    let mut depth = 0usize;
+    let mut end = None;
+    for (at, byte) in signature.bytes().enumerate() {
+        match byte {
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    end = Some(at + 1);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let results = &signature[end?..];
+    let bytes = results.as_bytes();
+    let at = results.match_indices(base).map(|(at, _)| at).find(|&at| {
+        (at == 0 || !is_word_byte(bytes[at - 1]))
+            && bytes.get(at + base.len()).is_none_or(|b| !is_word_byte(*b))
+    })?;
+    let before = results[..at].trim_end();
+    let qualifier = before.strip_suffix('.').map(|rest| {
+        let rest = rest.trim_end();
+        let start = rest
+            .bytes()
+            .rposition(|b| !is_word_byte(b))
+            .map_or(0, |found| found + 1);
+        &rest[start..]
+    });
+    Some(
+        match qualifier.filter(|qualifier| is_identifier(qualifier)) {
+            Some(qualifier) => format!("{qualifier}.{base}"),
+            None => base.to_string(),
+        },
+    )
 }
 
 /// The declaration of the Go parameter or local `name` in scope at
@@ -1499,6 +1596,24 @@ impl GoFileScopes {
             !name.is_empty()
                 && crate::resolver::is_go_stdlib_package(name)
                 && self.index.local_decl(name, line, column).is_some()
+        })
+    }
+
+    /// Whether a parameter or local named like a standard-library package
+    /// takes its value from a call of one of `functions` (`log :=
+    /// global.GetSlogger()`): what the function is declared to return
+    /// decides whether a call through it may reach the project's methods.
+    pub fn takes_stdlib_named_local_from(
+        &self,
+        functions: &std::collections::BTreeSet<String>,
+    ) -> bool {
+        self.index.declarations().any(|(name, decls)| {
+            crate::resolver::is_go_stdlib_package(name)
+                && decls.iter().any(|decl| {
+                    decl.source_call
+                        .as_ref()
+                        .is_some_and(|(function, _)| functions.contains(function))
+                })
         })
     }
 }
