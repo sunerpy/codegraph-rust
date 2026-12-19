@@ -1970,7 +1970,7 @@ fn line_may_bind_stdlib_named_local_from(
 /// The project packages a Go file dot-imports (`import .
 /// "example.com/app/storage"`), by directory: their names it reads bare
 /// (upstream `goDotImportDirs`).
-fn go_dot_import_dirs(file_path: &str, context: &dyn ResolutionContext) -> Vec<String> {
+pub fn go_dot_import_dirs(file_path: &str, context: &dyn ResolutionContext) -> Vec<String> {
     let Some(facts) = context.source_facts(file_path) else {
         return Vec::new();
     };

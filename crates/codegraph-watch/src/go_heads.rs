@@ -48,10 +48,10 @@ use anyhow::Result;
 use codegraph_core::source_file::{SourceText, read_stored_source};
 use codegraph_core::types::{Language, Node, NodeKind, UnresolvedRef};
 use codegraph_resolve::go_packages::{
-    GoOwnersWords, HEAD_ROW_KEY_PREFIX, HeadEntry, HeadRow, go_file_takes_stdlib_named_local_from,
-    go_function_first_result, go_import_package_dir, go_qualifier_names_a_dir,
-    go_text_may_bind_stdlib_named_local_from, head_row_key, is_go_outside_import_path,
-    is_go_predeclared_type, is_go_reference_through_an_outside_package,
+    GoOwnersWords, HEAD_ROW_KEY_PREFIX, HeadEntry, HeadRow, go_dot_import_dirs,
+    go_file_takes_stdlib_named_local_from, go_function_first_result, go_import_package_dir,
+    go_qualifier_names_a_dir, go_text_may_bind_stdlib_named_local_from, head_row_key,
+    is_go_outside_import_path, is_go_predeclared_type, is_go_reference_through_an_outside_package,
     is_go_stdlib_named_local_call_at, is_go_stdlib_package_name, package_dir_of,
 };
 use codegraph_resolve::{RefView, StoreResolutionContext};
@@ -234,7 +234,9 @@ impl Results {
     }
 
     /// Each function's first results, each with the import paths the file
-    /// binds its qualifier to, as resolution reads the file's imports.
+    /// binds its qualifier to, as resolution reads the file's imports; a
+    /// bare one with the paths the file dot-imports, whose packages
+    /// resolution reads a bare name in after the file's own.
     fn facts(&self) -> BTreeMap<&str, Vec<FirstResult>> {
         let mut bindings: HashMap<String, Vec<String>> = HashMap::new();
         if !self.imports.is_empty()
@@ -254,16 +256,27 @@ impl Results {
                     .push(import.source);
             }
         }
+        let dot_imports: Vec<String> = self
+            .imports
+            .iter()
+            .filter_map(|spec| {
+                let path = spec.strip_prefix('.')?;
+                path.starts_with(char::is_whitespace)
+                    .then(|| path.trim().trim_matches('"').to_string())
+            })
+            .collect();
         self.functions
             .iter()
             .map(|(name, results)| {
                 let facts = results
                     .iter()
                     .map(|named| {
-                        let mut sources = named
-                            .split_once('.')
-                            .and_then(|(qualifier, _)| bindings.get(qualifier).cloned())
-                            .unwrap_or_default();
+                        let mut sources = match named.split_once('.') {
+                            Some((qualifier, _)) => {
+                                bindings.get(qualifier).cloned().unwrap_or_default()
+                            }
+                            None => dot_imports.clone(),
+                        };
                         sources.sort();
                         (named.clone(), sources)
                     })
@@ -908,8 +921,9 @@ fn moved_aliases(
 }
 
 /// The Go functions declared to return first an alias [`moved_aliases`]
-/// gives: by its bare name in the alias's package, or through a qualifier
-/// their file binds to that package. Read from the functions whose
+/// gives: by its bare name in the alias's package or in a package their
+/// file dot-imports (where resolution's `go_written_type` reads a bare
+/// name), or through a qualifier their file binds to that package. Read from the functions whose
 /// signature writes the name, so as many as write it; one pass over the
 /// project's Go functions when many aliases moved at once.
 fn alias_result_functions(
@@ -955,9 +969,12 @@ fn alias_result_functions(
             continue;
         };
         let returns_one = match named.split_once('.') {
-            None => aliases
-                .get(&named)
-                .is_some_and(|dirs| dirs.contains(&package_dir_of(&node.file_path))),
+            None => aliases.get(&named).is_some_and(|dirs| {
+                dirs.contains(&package_dir_of(&node.file_path))
+                    || go_dot_import_dirs(&node.file_path, context)
+                        .iter()
+                        .any(|dir| dirs.contains(dir))
+            }),
             Some((qualifier, name)) => aliases.get(name).is_some_and(|dirs| {
                 go_qualifier_names_a_dir(qualifier, &node.file_path, context, dirs)
             }),
