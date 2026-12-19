@@ -855,10 +855,8 @@ fn moved_methods(changes: &GoChanges) -> BTreeMap<String, BTreeSet<String>> {
 /// package from a call of one of `sources`, functions whose declared result
 /// changed: those whose edges led into one of them before the change, or
 /// that hold a parked call of one's name, read through the scope reader
-/// resolution uses. A file is read first for a line that holds a source's
-/// name, an `=` and a standard-library package's name, as every such
-/// binding is written (`log := global.GetSlogger()`, `var log = …`, `log =
-/// …` in a `var ( … )` group); only then are its scopes read.
+/// resolution uses. A file is read first for a line that may write such a
+/// binding ([`may_bind_from`]); only then are its scopes read.
 fn source_dependents(
     store: &Store,
     context: &StoreResolutionContext<'_>,
@@ -896,27 +894,28 @@ fn source_dependents(
     Ok(out)
 }
 
-/// Whether a line of `text` holds a word of `functions`, an `=` and a word
-/// that is a standard-library package's name: what every declaration
-/// binding such a name from a call of one is written with.
+/// Whether a line of `text` may bind a name of a standard-library package
+/// from a call of one of `functions`: before its first `=` (`:=` or a
+/// `var` spec's, not `==`), a word that is such a package's name, and after
+/// it a word of `functions`, as every such declaration is written on one
+/// line (`log := global.GetSlogger()`, `var log, err = global.Open()`,
+/// `log = …` in a `var ( … )` group).
 fn may_bind_from(text: &str, functions: &BTreeSet<String>) -> bool {
-    text.lines().any(|line| {
-        if !line.contains('=') {
-            return false;
-        }
-        let mut function = false;
-        let mut stdlib = false;
-        for word in line
-            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+    fn words(part: &str) -> impl Iterator<Item = &str> {
+        part.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
             .filter(|word| !word.is_empty())
-        {
-            function |= functions.contains(word);
-            stdlib |= is_go_stdlib_package_name(word);
-            if function && stdlib {
-                return true;
-            }
-        }
-        false
+    }
+    text.lines().any(|line| {
+        let bytes = line.as_bytes();
+        let Some(at) = (0..bytes.len()).find(|&at| {
+            bytes[at] == b'='
+                && bytes.get(at + 1) != Some(&b'=')
+                && (at == 0 || !matches!(bytes[at - 1], b'=' | b'!' | b'<' | b'>'))
+        }) else {
+            return false;
+        };
+        words(&line[..at]).any(is_go_stdlib_package_name)
+            && words(&line[at + 1..]).any(|word| functions.contains(word))
     })
 }
 
@@ -1417,25 +1416,18 @@ mod tests {
     }
 
     #[test]
-    fn a_binding_is_looked_for_on_a_line_with_the_function_an_equals_and_a_package_name() {
-        let functions = BTreeSet::from(["GetSlogger".to_string()]);
-        assert!(may_bind_from("\tlog := global.GetSlogger()\n", &functions));
-        assert!(may_bind_from(
-            "var (\n\tlog = global.GetSlogger()\n)\n",
-            &functions
-        ));
-        assert!(!may_bind_from(
-            "\tlogger := global.GetSlogger()\n",
-            &functions
-        ));
-        assert!(!may_bind_from(
-            "\tlog.Info(global.GetSlogger())\n",
-            &functions
-        ));
-        assert!(!may_bind_from(
-            "\tlog := global.Other()\n\tGetSlogger()\n",
-            &functions
-        ));
+    fn a_binding_is_looked_for_on_a_line_declaring_a_package_name_from_the_function() {
+        let functions = BTreeSet::from(["GetSlogger".to_string(), "New".to_string()]);
+        let binds = |text: &str| may_bind_from(text, &functions);
+        assert!(binds("\tlog := global.GetSlogger()\n"));
+        assert!(binds("\tvar log, err = global.GetSlogger()\n"));
+        assert!(binds("var (\n\tlog = global.GetSlogger()\n)\n"));
+        assert!(!binds("\tlogger := global.GetSlogger()\n"));
+        assert!(!binds("\tlog.Info(global.GetSlogger())\n"));
+        assert!(!binds("\tlog := global.Other()\n\tGetSlogger()\n"));
+        // A package's name after the `=` declares nothing of its name.
+        assert!(!binds("\terr := errors.New(\"x\")\n"));
+        assert!(!binds("\tif log == GetSlogger() {\n"));
     }
 
     #[test]
