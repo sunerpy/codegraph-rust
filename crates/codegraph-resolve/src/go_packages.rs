@@ -1601,19 +1601,6 @@ impl GoFileScopes {
         }
     }
 
-    /// Whether a dotted call `reference_name` written at `line` (1-based),
-    /// `column` goes through a parameter or local named like a
-    /// standard-library package ([`is_go_project_local_call`]'s first test:
-    /// `context` in `context.IsAuthenticated()` after `context :=
-    /// NewSecurityContext()`).
-    pub fn is_stdlib_named_local_call(&self, reference_name: &str, line: i64, column: i64) -> bool {
-        reference_name.split_once('.').is_some_and(|(name, _)| {
-            !name.is_empty()
-                && crate::resolver::is_go_stdlib_package(name)
-                && self.index.local_decl(name, line, column).is_some()
-        })
-    }
-
     /// Whether a parameter or local named like a standard-library package
     /// takes its value from a call of one of `functions` (`log :=
     /// global.GetSlogger()`, `var log = global.GetSlogger()`): what the
@@ -1641,13 +1628,58 @@ pub fn is_go_stdlib_package_name(name: &str) -> bool {
     crate::resolver::is_go_stdlib_package(name)
 }
 
-/// Whether a Go call written through `receiver` may be guessed by its name
-/// to be a method of the type `owner`: the receiver shares a word with the
+/// The types that came to declare a method or no longer do, for a sync's
+/// Go lane: whether a call written through a receiver may be guessed by its
+/// name to be a method of one of them, the receiver sharing a word with the
 /// type's name, the test every guess by the receiver's name makes first
-/// (`receiver_names_owner`, receiver words).
-pub fn go_receiver_may_name_type(receiver: &str, owner: &str) -> bool {
-    let owner = crate::kotlin_scope::OwnerWords::of(owner);
-    crate::kotlin_scope::shares_owner_word(receiver, &owner)
+/// (`receiver_names_owner`, receiver words). The owners' words are read
+/// once, so a receiver is tested once however many owners there are.
+#[derive(Debug, Default)]
+pub struct GoOwnersWords(crate::kotlin_scope::OwnersWords);
+
+impl GoOwnersWords {
+    pub fn of<'o>(owners: impl IntoIterator<Item = &'o str>) -> Self {
+        Self(crate::kotlin_scope::OwnersWords::of(owners))
+    }
+
+    /// Whether a call written through `receiver` may be guessed to be a
+    /// method of one of the owners.
+    pub fn may_name_one(&self, receiver: &str) -> bool {
+        self.0.shared_by(receiver)
+    }
+}
+
+/// Whether a dotted Go call `reference` goes through a parameter or local
+/// named like a standard-library package, by the scope reader resolution
+/// reads the file with ([`is_go_project_local_call`]'s first test:
+/// `context` in `context.IsAuthenticated()` after `context :=
+/// NewSecurityContext()`).
+pub fn is_go_stdlib_named_local_call_at(
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> bool {
+    reference
+        .reference_name
+        .split_once('.')
+        .is_some_and(|(name, _)| {
+            !name.is_empty()
+                && crate::resolver::is_go_stdlib_package(name)
+                && go_local_decl(name, reference, context).is_some()
+        })
+}
+
+/// Whether resolution keeps a Go reference off every Go node of the
+/// project ([`is_go_external_qualified`], which every strategy's answer
+/// passes through but a framework's): written through an import of a
+/// package from outside the project's modules (`assert.Equal(…)`) with no
+/// parameter or local of the name where it is written, or a call on one
+/// declared as such a package's type. No method a type of the project
+/// comes to declare settles it.
+pub fn is_go_reference_through_an_outside_package(
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> bool {
+    is_go_external_qualified(reference, context)
 }
 
 /// The project packages a Go file dot-imports (`import .

@@ -43,9 +43,11 @@ use anyhow::Result;
 use codegraph_core::source_file::{SourceText, read_stored_source};
 use codegraph_core::types::{Language, Node, NodeKind, UnresolvedRef};
 use codegraph_resolve::go_packages::{
-    GoFileScopes, HEAD_ROW_KEY_PREFIX, HeadEntry, HeadRow, go_receiver_may_name_type, head_row_key,
+    GoFileScopes, GoOwnersWords, HEAD_ROW_KEY_PREFIX, HeadEntry, HeadRow, head_row_key,
+    is_go_reference_through_an_outside_package, is_go_stdlib_named_local_call_at,
     is_go_stdlib_package_name, package_dir_of,
 };
+use codegraph_resolve::{RefView, StoreResolutionContext};
 use codegraph_store::Store;
 use codegraph_store::queries::{FileReferenceSite, ReferenceSite};
 
@@ -619,14 +621,13 @@ pub(crate) fn go_refresh(
                 .values()
                 .flat_map(|change| change.old_row.iter().chain(&change.new_row)),
         );
-        refresh.sites.extend(waiting_sites(
-            store,
-            project_root,
-            max_file_size,
-            rows,
-            &moved,
-            &unchanged,
-        )?);
+        // Resolution's own readers answer the retry's questions, over the
+        // store this sync has written.
+        let context = StoreResolutionContext::new(store, project_root.to_string_lossy())
+            .with_max_file_size(max_file_size);
+        refresh
+            .sites
+            .extend(waiting_sites(store, &context, rows, &moved, &unchanged)?);
     }
     if seeds.is_empty() {
         return Ok(refresh);
@@ -809,50 +810,33 @@ impl<'r> Reach<'r> {
     }
 }
 
-/// What the lane reads of a file a waiting call is written in: the words of
-/// its text and, on demand, its scopes; `None` for one it can't read.
-struct WaitingFile {
-    words: HashSet<String>,
-    text: String,
-    scopes: Option<GoFileScopes>,
-}
-
-impl WaitingFile {
-    fn of(text: String) -> Self {
-        let mut words = HashSet::new();
-        let bytes = text.as_bytes();
-        let mut at = 0;
-        while at < bytes.len() {
-            if bytes[at].is_ascii_alphabetic() || bytes[at] == b'_' {
-                let start = at;
-                while at < bytes.len() && (bytes[at].is_ascii_alphanumeric() || bytes[at] == b'_') {
-                    at += 1;
-                }
-                if start == 0 || !bytes[start - 1].is_ascii_digit() {
-                    words.insert(text[start..at].to_string());
-                }
-            } else {
+/// The words of a file a waiting call is written in.
+fn words_of(text: &str) -> HashSet<String> {
+    let mut words = HashSet::new();
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at].is_ascii_alphabetic() || bytes[at] == b'_' {
+            let start = at;
+            while at < bytes.len() && (bytes[at].is_ascii_alphanumeric() || bytes[at] == b'_') {
                 at += 1;
             }
-        }
-        Self {
-            words,
-            text,
-            scopes: None,
-        }
-    }
-
-    fn scopes(&mut self) -> &GoFileScopes {
-        self.scopes
-            .get_or_insert_with(|| GoFileScopes::read(&self.text))
-    }
-
-    fn names_any(&self, names: &BTreeSet<String>) -> bool {
-        if names.len() < self.words.len() {
-            names.iter().any(|name| self.words.contains(name))
+            if start == 0 || !bytes[start - 1].is_ascii_digit() {
+                words.insert(text[start..at].to_string());
+            }
         } else {
-            self.words.iter().any(|word| names.contains(word))
+            at += 1;
         }
+    }
+    words
+}
+
+/// Whether `words` hold one of `names`.
+fn names_any(words: &HashSet<String>, names: &BTreeSet<String>) -> bool {
+    if names.len() < words.len() {
+        names.iter().any(|name| words.contains(name))
+    } else {
+        words.iter().any(|word| names.contains(word))
     }
 }
 
@@ -873,6 +857,58 @@ fn called_names(receiver: &str) -> Vec<&str> {
     out
 }
 
+/// What the method-set retry reads once per moved method, for every call
+/// of its name: the words of the types that came to declare it or no
+/// longer do, and each layer of the names reaching one of them
+/// ([`Reach::layer`]), merged over those types.
+struct Wanted {
+    words: GoOwnersWords,
+    layers: HashMap<usize, BTreeSet<String>>,
+}
+
+impl Wanted {
+    fn of(owners: &BTreeSet<String>) -> Self {
+        step!(owners.len());
+        Self {
+            words: GoOwnersWords::of(owners.iter().map(String::as_str)),
+            layers: HashMap::new(),
+        }
+    }
+
+    fn layer(
+        &mut self,
+        reach: &mut Reach<'_>,
+        owners: &BTreeSet<String>,
+        depth: usize,
+    ) -> &BTreeSet<String> {
+        self.layers.entry(depth).or_insert_with(|| {
+            let mut merged = BTreeSet::new();
+            for owner in owners {
+                let layer = reach.layer(owner, depth);
+                step!(layer.len());
+                merged.extend(layer.iter().cloned());
+            }
+            merged
+        })
+    }
+}
+
+/// The view resolution reads a parked reference through.
+fn view_of(reference: &UnresolvedRef) -> RefView {
+    RefView {
+        row_id: reference.id,
+        from_node_id: reference.from_node_id.clone(),
+        reference_name: reference.reference_name.clone(),
+        reference_kind: reference.reference_kind,
+        line: reference.line,
+        column: reference.col,
+        file_path: reference.file_path.clone(),
+        language: reference.language,
+        is_function_ref: reference.is_function_ref,
+        reference_subkind: reference.reference_subkind,
+    }
+}
+
 /// The sites of the unresolved Go calls of a method in `moved` (by name,
 /// with the types that came to declare it or no longer do) in unchanged
 /// files that resolution may now settle otherwise, however many share the
@@ -884,21 +920,23 @@ fn called_names(receiver: &str) -> Vec<&str> {
 /// receiver shares a word with the type's name (a guess by the receiver's
 /// name); and when its receiver is a local named like a standard-library
 /// package, which calls the project's one method of the name whatever its
-/// type ([`GoFileScopes::is_stdlib_named_local_call`]). A file's text is
-/// read once and only for a call the receiver's name and the calls on its
-/// way leave open, and its scopes, with the scope reader resolution uses,
-/// only for a call through a standard-library package's name.
+/// type. Never a call resolution keeps off every Go node: one written
+/// through an import of a package from outside the project with no local
+/// of the name where it is written (`assert.Equal(…)`). The types of a
+/// method are read together, once ([`Wanted`]), so each call is tested
+/// once however many types moved the method, and a file's words once for
+/// each method and depth; a file is read only for a call the receiver's
+/// name and the calls on its way leave open, through resolution's own
+/// readers.
 fn waiting_sites<'r>(
     store: &Store,
-    project_root: &Path,
-    max_file_size: u64,
+    context: &StoreResolutionContext<'_>,
     rows: impl IntoIterator<Item = &'r HeadRow>,
     moved: &BTreeMap<String, BTreeSet<String>>,
     unchanged: &impl Fn(&str) -> bool,
 ) -> Result<Vec<FileReferenceSite>> {
-    let members: Vec<String> = moved.keys().cloned().collect();
-    let waiting: Vec<_> = store
-        .unresolved_refs_of_language_by_members(Language::Go, &members)?
+    let members: BTreeSet<String> = moved.keys().cloned().collect();
+    let waiting: Vec<_> = go_refs_by_members(store, &members)?
         .into_iter()
         .filter(|reference| unchanged(&reference.file_path))
         .collect();
@@ -907,30 +945,31 @@ fn waiting_sites<'r>(
         return Ok(sites);
     }
     let mut reach = Reach::of(rows);
-    let mut files: HashMap<String, Option<WaitingFile>> = HashMap::new();
+    let mut wanted: HashMap<&str, Wanted> = HashMap::new();
+    // Per file, its words (`None` for one that can't be read), and whether
+    // they name a layer, by method and depth.
+    let mut files: HashMap<String, Option<HashSet<String>>> = HashMap::new();
+    let mut file_hits: HashMap<(String, &str, usize), bool> = HashMap::new();
     let mut results: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let mut result_hits: HashMap<(String, &str, usize), bool> = HashMap::new();
     for reference in waiting {
         step!(1);
         let Some((receiver, member)) = reference.reference_name.rsplit_once('.') else {
             continue;
         };
-        let Some(owners) = moved.get(member) else {
+        let Some((member, owners)) = moved.get_key_value(member) else {
             continue;
         };
+        let member = member.as_str();
         // A receiver of `n` dots is declared with a type `n + 1` layers out:
         // `s` holds a type of the first layer, or is a value declared with
         // one, which is in the second.
         let depth = receiver.matches('.').count() + 1;
+        let want = wanted.entry(member).or_insert_with(|| Wanted::of(owners));
         // What needs no file text first: the receiver's name, and the
         // results of the calls on its way.
-        let mut retry = false;
-        for owner in owners {
-            step!(1);
-            if go_receiver_may_name_type(receiver, owner) {
-                retry = true;
-                break;
-            }
-            let layer = reach.layer(owner, depth);
+        let mut retry = want.words.may_name_one(receiver);
+        if !retry {
             for called in called_names(receiver) {
                 step!(1);
                 if !results.contains_key(called) {
@@ -945,43 +984,52 @@ fn waiting_sites<'r>(
                         .collect();
                     results.insert(called.to_string(), returned);
                 }
-                if results[called]
-                    .iter()
-                    .any(|returned| layer.contains(returned))
-                {
+                let key = (called.to_string(), member, depth);
+                let hit = match result_hits.get(&key) {
+                    Some(hit) => *hit,
+                    None => {
+                        let layer = want.layer(&mut reach, owners, depth);
+                        let hit = results[called]
+                            .iter()
+                            .any(|returned| layer.contains(returned));
+                        result_hits.insert(key, hit);
+                        hit
+                    }
+                };
+                if hit {
                     retry = true;
                     break;
                 }
             }
-            if retry {
-                break;
-            }
         }
         if !retry {
-            let file = files.entry(reference.file_path.clone()).or_insert_with(|| {
-                read_text(project_root, &reference.file_path, max_file_size).map(WaitingFile::of)
+            let view = view_of(&reference);
+            if is_go_reference_through_an_outside_package(&view, context) {
+                continue;
+            }
+            let words = files.entry(reference.file_path.clone()).or_insert_with(|| {
+                codegraph_resolve::types::ResolutionContext::source_facts(
+                    context,
+                    &reference.file_path,
+                )
+                .map(|facts| words_of(facts.source()))
             });
-            retry = match file.as_mut() {
+            retry = match words {
                 // A file the lane can't read is retried: resolution reads
                 // what it can of it.
                 None => true,
-                Some(file) => {
+                Some(words) => {
                     // The scopes are read only for a call through a
                     // standard-library package's name.
-                    let stdlib_named = reference
-                        .reference_name
-                        .split_once('.')
-                        .is_some_and(|(name, _)| is_go_stdlib_package_name(name));
-                    (stdlib_named
-                        && file.scopes().is_stdlib_named_local_call(
-                            &reference.reference_name,
-                            reference.line,
-                            reference.col,
-                        ))
-                        || owners.iter().any(|owner| {
-                            step!(1);
-                            file.names_any(reach.layer(owner, depth))
-                        })
+                    let stdlib_named = receiver.split_once('.').map_or(receiver, |(name, _)| name);
+                    (is_go_stdlib_package_name(stdlib_named)
+                        && is_go_stdlib_named_local_call_at(&view, context))
+                        || *file_hits
+                            .entry((reference.file_path.clone(), member, depth))
+                            .or_insert_with(|| {
+                                step!(1);
+                                names_any(words, want.layer(&mut reach, owners, depth))
+                            })
                 }
             };
         }

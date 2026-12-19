@@ -1460,6 +1460,39 @@ pub(crate) fn shares_owner_word(receiver: &str, owner: &OwnerWords) -> bool {
         .any(|word| owner.words.contains(&flat_word(word)))
 }
 
+/// The words of several owners at once, for a sync lane that asks of each
+/// receiver whether it shares a word with any of them: one test of the
+/// receiver's words, [`shares_owner_word`] of one of the owners.
+#[derive(Debug, Default)]
+pub(crate) struct OwnersWords {
+    lasts: HashSet<String>,
+    words: HashSet<String>,
+}
+
+impl OwnersWords {
+    pub(crate) fn of<'o>(owners: impl IntoIterator<Item = &'o str>) -> Self {
+        let mut out = Self::default();
+        for owner in owners {
+            let words = OwnerWords::of(owner);
+            out.lasts.insert(words.last);
+            out.words.extend(words.words);
+        }
+        out
+    }
+
+    /// Whether [`shares_owner_word`] holds of `receiver` and one of the
+    /// owners.
+    pub(crate) fn shared_by(&self, receiver: &str) -> bool {
+        let receiver_last = receiver.rsplit('.').next().unwrap_or(receiver);
+        if self.lasts.contains(&flat_word(receiver_last)) {
+            return true;
+        }
+        crate::name_matcher::split_camel_case(receiver)
+            .iter()
+            .any(|word| self.words.contains(&flat_word(word)))
+    }
+}
+
 /// Key prefix of the Kotlin surface rows (W4-JVM-03): one
 /// `project_metadata` row per Kotlin file, so that a sync can tell which of
 /// the facts other files' bare calls read a change moved once the old text

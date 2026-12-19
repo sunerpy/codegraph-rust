@@ -13531,6 +13531,7 @@ pub(crate) mod tests {
     fn the_go_method_set_retry_tests_each_waiting_call_once_however_many_types_gain_the_method() {
         let (few, few_calls) = go_method_set_retry_steps(6, 20, 30);
         let (many, many_calls) = go_method_set_retry_steps(12, 20, 30);
+        eprintln!("method-set retry steps: {few} for 6 types, {many} for 12");
         assert_eq!(
             few_calls,
             ["h/use.go:Use -[calls]-> h/describe.go:T0::Describe"]
