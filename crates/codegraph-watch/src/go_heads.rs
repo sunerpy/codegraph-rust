@@ -285,13 +285,7 @@ impl Results {
         let mut out = BTreeSet::new();
         for name in before.keys().chain(after.keys()) {
             let (old, new) = (before.get(name), after.get(name));
-            if old != new
-                && old
-                    .into_iter()
-                    .chain(new)
-                    .flatten()
-                    .any(|result| judged(result))
-            {
+            if old != new && old.into_iter().chain(new).flatten().any(&mut judged) {
                 out.insert((*name).to_string());
             }
         }
