@@ -1222,7 +1222,9 @@ it has a member of the reference's last name); and a member call
 through a receiver that a line mentioning it declares (the line read as
 receiver inference reads it, by the resolver's own line reading, a type's
 qualifiers read both as written and as its declarator pattern reads them, with
-no white space around their `::`s, a variable right after `auto` taking its
+no white space around their `::`s, a `::` that white space parts from the name
+before it read both as global (past a keyword, `static ::ns::Slice`) and through
+that name, a variable right after `auto` taking its
 initializer's type rather than one,
 with the line after it and the lines a template argument list left open since
 the last statement end runs on to, through a typedef or using alias the file
@@ -1235,7 +1237,9 @@ calling function's own lines up to the call, a class body of the caller's
 class, a line in no function, or a function's own declaration line),
 when the lookup from the calling function may reach it as the resolver's C++
 name lookup does: from a scope around the call, through a using of the file
-(read by the resolver's own using reading),
+(read by the resolver's own using reading) or a namespace alias of a qualifier's
+first segment (the file's or the project's, for a name written with a leading
+`::` too, where a using-declaration counts only without it),
 from the global scope, or by the only-namesake fallback when no scope around
 the call holds another declaration of the name. Before any of that, each such
 file is told as a whole, from its text and the nodes the store holds for all
@@ -1254,7 +1258,10 @@ function, class or alias outside every scope that holds an unchanged C++
 class of the name in a header writes the name alone on its lines; when its
 own text writes the name next to a member access or as a qualifier of a name
 one of the types holds, its
-stored references doing so decide by their own site test. A type nested in a
+stored references doing so decide by their own site test, as they do when its
+code leaves a bracket unclosed and writes the name at all, since the extractor's
+parser may join the name to a member access the text writes apart as it
+recovers. A type nested in a
 class, oddly named, declared under its qualified name in another unchanged
 file, global, or in a file that uses a namespace macro counts at every
 mention, since a receiver's declared or held type and a base are looked up
