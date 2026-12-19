@@ -1959,15 +1959,16 @@ Both sides digest a `tsconfig.json`, a `jsconfig.json` or a config an
 none of them re-resolves nothing (`80f6b505`, #2977). The port keeps the
 whole text's digest in three places where colby's takes the fields
 (`control_inputs.rs`): a config its loaders cannot parse, which colby digests
-as an empty string, so that colby's sync re-reads nothing after an edit that
-leaves it unreadable and the port's re-resolves the kind; the root `go.mod`,
+as an empty string, so that an edit that leaves it unparseable re-opens no
+import in colby's sync and re-resolves the kind in the port's; the root `go.mod`,
 because the port's framework detection reads all of it (GoFrame's
 `github.com/gogf/gf` requirement, Go's non-empty file), so a requirement
 added there re-resolves every Go file in the port and nothing in colby's;
 and a config another JavaScript reader of the port records too (an `extends`
 that names a `package.json`). The port's fields are the values its loaders
-take, where colby's are the raw values: an `extends` string and a one-string
-array, or a `baseUrl` that is no string and none at all, read alike.
+take, where colby's are the raw values, so the port reads an `extends` string
+and a one-string array alike, and a `baseUrl` that is no string and none at
+all, where colby's tells them apart.
 
 Outside import resolution, a few readers still probe or read a file the
 index does not hold, so a file that comes or goes without changing the index
