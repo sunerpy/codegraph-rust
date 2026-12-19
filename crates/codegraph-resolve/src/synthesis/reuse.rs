@@ -1033,4 +1033,83 @@ mod tests {
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
+
+    /// A sync that checks a step's recorded lines of one changed text, a
+    /// node's lines or one line each, however many, scans the text for its
+    /// line breaks about once, and keeps the step when each reads the same.
+    #[test]
+    fn a_kept_steps_lines_of_one_text_find_its_line_breaks_about_once() {
+        use std::collections::BTreeMap;
+
+        use codegraph_core::types::{Language, Node};
+
+        use super::super::footprint::{PASS_RECORD_VERSION, Slice};
+        use crate::synthesis::stage::{line_steps, test_project};
+
+        let text: String = (1..=500)
+            .map(|at| format!("    export const v{at} = {at};\n"))
+            .collect();
+        let split: Vec<&str> = text.split('\n').collect();
+        let (store, dir) = test_project::project(
+            "kept-lines",
+            &[("src/kept.ts", Language::TypeScript, &text)],
+            &[] as &[Node],
+        );
+        let mut reader = Store::open(&dir.join("index.db")).unwrap();
+        let mut slices = Vec::new();
+        for start in 1..=split.len() as i64 {
+            let line = start % 2 == 0;
+            let end = if line { start } else { start + 2 };
+            let read = split
+                .iter()
+                .skip(start as usize - 1)
+                .take((end - start + 1) as usize)
+                .copied()
+                .collect::<Vec<_>>()
+                .join("\n");
+            slices.push(Slice {
+                path: "src/kept.ts".to_string(),
+                start,
+                end,
+                line,
+                hash: Some(hash_content(&read)),
+            });
+        }
+        let record = PassRecordHead {
+            version: PASS_RECORD_VERSION,
+            reusable: true,
+            keys: String::new(),
+            predicates: Vec::new(),
+            gates: Vec::new(),
+            slices,
+            unindexed: BTreeMap::new(),
+            untracked: Vec::new(),
+            edges_bytes: 0,
+            edges_hash: String::new(),
+        };
+        let changes = ChangeSet {
+            texts: ["src/kept.ts".to_string()].into_iter().collect(),
+            ..ChangeSet::default()
+        };
+        let probe = Probe::new(&changes);
+        let options = ExtractOptions::default();
+        let now = Now::new(&store, &dir, &options);
+        test_stage!(stage, &mut reader, &dir, options.max_file_size);
+        let view = View::new(&stage);
+        line_steps::take();
+        assert_eq!(rerun_reason(&record, &probe, &now, &view).unwrap(), None);
+        let steps = line_steps::take();
+        assert!(
+            steps <= 2 * text.len(),
+            "{steps} bytes scanned for the line breaks of a {}-byte text checked at {} records",
+            text.len(),
+            record.slices.len()
+        );
+        drop(view);
+        drop(stage);
+        drop(reader);
+        drop(now);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

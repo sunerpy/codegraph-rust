@@ -35,7 +35,7 @@ use serde_json::json;
 
 use super::dispatch::synthesized;
 use super::footprint::TextGate;
-use super::stage::{LineAt, View, enclosing_fn};
+use super::stage::{LineAt, View, enclosing_fn, step};
 use crate::frameworks::js_scan::{JS_SPACE, is_js_space, js_trim};
 use crate::strip_comments::{CommentLang, strip_comments_for_regex};
 
@@ -782,6 +782,7 @@ fn is_celery_task(view: &View<'_>, node: &Node, tasks: &mut HashMap<String, bool
         && !content.is_empty()
     {
         let lines: Vec<&str> = content.split('\n').collect();
+        step!(content.len());
         task = decorated_as_task(&lines, node.start_line);
     }
     tasks.insert(node.id.clone(), task);
@@ -1212,12 +1213,16 @@ fn perform_of(
     if let Some(content) = view.text(&class.file_path)
         && !content.is_empty()
     {
-        let body = content
+        let lines = content
             .split('\n')
             .skip((class.start_line - 1).max(0) as usize)
             .take((class.end_line - class.start_line + 1).max(0) as usize)
-            .collect::<Vec<_>>()
-            .join("\n");
+            .collect::<Vec<_>>();
+        // The split read through the last line it gave, or the whole text.
+        step!(lines.last().map_or(content.len(), |last| {
+            last.as_ptr() as usize + last.len() - content.as_ptr() as usize
+        }));
+        let body = lines.join("\n");
         if SIDEKIQ_WORKER.is_match(&body) {
             perform = first_method_in(view, class, "perform")?;
         }
@@ -1596,5 +1601,208 @@ mod tests {
         assert!(!decorated_as_task(&far, 14));
         far.remove(1);
         assert!(decorated_as_task(&far, 13));
+    }
+
+    /// Telling the tasks of one file apart, however many there are, scans
+    /// the file for its line breaks about once: each task's decorators are
+    /// read from the lines above its `def`, not from the file split again
+    /// for each task.
+    #[test]
+    fn celery_tasks_of_one_file_cost_about_one_scan_of_it() {
+        use crate::synthesis::stage::{line_steps, test_project, test_stage};
+
+        let mut text = String::from("from celery import shared_task\n\n");
+        let mut tasks = Vec::new();
+        for at in 0..300 {
+            let line = text.matches('\n').count() as i64 + 1;
+            if at % 2 == 0 {
+                text.push_str("@shared_task\n");
+            } else {
+                text.push_str("# not a task\n");
+            }
+            text.push_str(&format!("def t{at}(x):\n    return x + {at}\n"));
+            tasks.push(test_project::node(
+                NodeKind::Function,
+                &format!("t{at}"),
+                "tasks.py",
+                Language::Python,
+                (line + 1, line + 2),
+            ));
+        }
+        let (mut store, dir) = test_project::project(
+            "celery-lines",
+            &[("tasks.py", Language::Python, &text)],
+            &tasks,
+        );
+        test_stage!(stage, &mut store, &dir, 1 << 20);
+        let view = View::new(&stage);
+        let mut known = HashMap::new();
+        line_steps::take();
+        for (at, task) in tasks.iter().enumerate() {
+            assert_eq!(
+                is_celery_task(&view, task, &mut known),
+                at % 2 == 0,
+                "t{at}"
+            );
+        }
+        let steps = line_steps::take();
+        assert!(
+            steps <= 2 * text.len(),
+            "{steps} bytes scanned for the line breaks of a {}-byte file of {} tasks",
+            text.len(),
+            tasks.len()
+        );
+        drop(view);
+        drop(stage);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Reading the worker classes of one file, however many there are,
+    /// scans the file for its line breaks about once.
+    #[test]
+    fn sidekiq_workers_of_one_file_cost_about_one_scan_of_it() {
+        use crate::synthesis::stage::{line_steps, test_project, test_stage};
+
+        let mut text = String::new();
+        let mut nodes = Vec::new();
+        let mut classes = Vec::new();
+        for at in 0..300 {
+            let line = text.matches('\n').count() as i64 + 1;
+            let include = if at % 2 == 0 {
+                "Sidekiq::Job"
+            } else {
+                "Comparable"
+            };
+            text.push_str(&format!(
+                "class W{at}\n  include {include}\n  def perform(id)\n    id + {at}\n  end\nend\n"
+            ));
+            let class = test_project::node(
+                NodeKind::Class,
+                &format!("W{at}"),
+                "workers.rb",
+                Language::Ruby,
+                (line, line + 5),
+            );
+            classes.push(class.clone());
+            nodes.push(class);
+            nodes.push(test_project::node(
+                NodeKind::Method,
+                "perform",
+                "workers.rb",
+                Language::Ruby,
+                (line + 2, line + 4),
+            ));
+        }
+        let (mut store, dir) = test_project::project(
+            "sidekiq-lines",
+            &[("workers.rb", Language::Ruby, &text)],
+            &nodes,
+        );
+        test_stage!(stage, &mut store, &dir, 1 << 20);
+        let view = View::new(&stage);
+        let mut performs = HashMap::new();
+        line_steps::take();
+        for (at, class) in classes.iter().enumerate() {
+            let perform = perform_of(&view, class, &mut performs).unwrap();
+            assert_eq!(
+                perform.map(|perform| perform.start_line),
+                (at % 2 == 0).then_some(class.start_line + 2),
+                "W{at}"
+            );
+        }
+        let steps = line_steps::take();
+        assert!(
+            steps <= 2 * text.len(),
+            "{steps} bytes scanned for the line breaks of a {}-byte file of {} classes",
+            text.len(),
+            classes.len()
+        );
+        drop(view);
+        drop(stage);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Two dispatching files of one length, their dispatches on other
+    /// lines, scanned in turn: each edge is numbered by its own file
+    /// (upstream 4eb8c2a5's celery test).
+    #[test]
+    fn celery_dispatches_of_two_files_of_one_length_are_numbered_by_their_own_file() {
+        use crate::synthesis::stage::test_project;
+
+        let tasks = "from celery import shared_task\n\n\n@shared_task\ndef send_email(to):\n    return to\n";
+        let a =
+            "from tasks import send_email\n\n\n\ndef first(req):\n    send_email.delay(req.addr)\n";
+        let b = "from tasks import send_email\ndef second(req):\n    send_email.delay(req.addr)\n";
+        let pad_to =
+            |text: &str, len: usize| format!("{text}#{}\n", "x".repeat(len - text.len() - 2));
+        let len = a.len().max(b.len()) + 8;
+        let (a, b) = (pad_to(a, len), pad_to(b, len));
+        assert_eq!(a.len(), b.len());
+        let nodes = [
+            test_project::node(
+                NodeKind::Function,
+                "send_email",
+                "tasks.py",
+                Language::Python,
+                (5, 6),
+            ),
+            test_project::node(
+                NodeKind::Function,
+                "first",
+                "a.py",
+                Language::Python,
+                (5, 6),
+            ),
+            test_project::node(
+                NodeKind::Function,
+                "second",
+                "b.py",
+                Language::Python,
+                (2, 3),
+            ),
+        ];
+        let (mut store, dir) = test_project::project(
+            "celery-twins",
+            &[
+                ("tasks.py", Language::Python, tasks),
+                ("a.py", Language::Python, &a),
+                ("b.py", Language::Python, &b),
+            ],
+            &nodes,
+        );
+        let mut rows: Vec<(String, Option<i64>, String)> =
+            crate::synthesis::synthesize(&mut store, &dir, 1 << 20)
+                .unwrap()
+                .into_iter()
+                .filter(|edge| {
+                    edge.metadata
+                        .as_ref()
+                        .is_some_and(|metadata| metadata["synthesizedBy"] == "celery-dispatch")
+                })
+                .map(|edge| {
+                    let source = nodes
+                        .iter()
+                        .find(|node| node.id == edge.source)
+                        .map_or("?", |node| node.name.as_str())
+                        .to_string();
+                    let at = edge.metadata.as_ref().unwrap()["registeredAt"]
+                        .as_str()
+                        .unwrap_or("?")
+                        .to_string();
+                    (source, edge.line, at)
+                })
+                .collect();
+        rows.sort();
+        assert_eq!(
+            rows,
+            [
+                ("first".to_string(), Some(6), "a.py:6".to_string()),
+                ("second".to_string(), Some(3), "b.py:3".to_string()),
+            ]
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

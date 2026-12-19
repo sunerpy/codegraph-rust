@@ -32,7 +32,7 @@ use serde_json::{Value, json};
 
 use super::context::ViewContext;
 use super::dispatch::synthesized;
-use super::stage::{LineAt, View, enclosing_fn};
+use super::stage::{LineAt, View, enclosing_fn, step};
 use crate::frameworks::expo_router::{expo_screens, normalize_href_path};
 use crate::frameworks::js_scan::{JS_SPACE, js_trim, match_bracket};
 use crate::frameworks::nextjs::next_link_routes;
@@ -859,6 +859,7 @@ fn screens_in_body(
         .split('\n')
         .map(|line| line.strip_suffix('\r').unwrap_or(line))
         .collect();
+    step!(text.len());
     let start = usize::try_from(helper.start_line - 1).ok()?;
     let end = usize::try_from(helper.end_line).ok()?.min(lines.len());
     let raw = lines.get(start..end.max(start))?.join("\n");
@@ -1656,5 +1657,71 @@ mod tests {
             fixture.links("expo-router-return"),
             ["pick -> /welcome /welcome"]
         );
+    }
+
+    /// Reading the screens of the helpers of one file, however many there
+    /// are, scans the file for its line breaks about once: each helper's
+    /// body is read from its own lines, not from the file split again for
+    /// each helper. Each screen keeps its line and column.
+    #[test]
+    fn helpers_of_one_file_cost_about_one_scan_of_it() {
+        use std::sync::Arc;
+
+        use super::super::stage::View;
+        use super::screens_in_body;
+        use crate::synthesis::stage::{line_steps, test_project, test_stage};
+
+        let mut text = String::new();
+        let mut helpers = Vec::new();
+        for at in 0..300 {
+            let line = text.matches('\n').count() as i64 + 1;
+            text.push_str(&format!(
+                "export function h{at}(): string {{\r\n  // where {at} goes\r\n  return \"/p{at}\";\r\n}}\r\n"
+            ));
+            helpers.push(function(
+                &format!("h{at}"),
+                "src/routes.ts",
+                Language::TypeScript,
+                (line, line + 3),
+            ));
+        }
+        let (mut store, dir) = test_project::project(
+            "helper-lines",
+            &[("src/routes.ts", Language::TypeScript, &text)],
+            &helpers,
+        );
+        test_stage!(stage, &mut store, &dir, 1 << 20);
+        let view = View::new(&stage);
+        let screen = |segs: &[String]| {
+            Some(Arc::new(function(
+                &segs.join("/"),
+                "app/x.tsx",
+                Language::Tsx,
+                (1, 1),
+            )))
+        };
+        line_steps::take();
+        for (at, helper) in helpers.iter().enumerate() {
+            let found = screens_in_body(&view, helper, screen).unwrap();
+            assert_eq!(
+                found
+                    .iter()
+                    .map(|screen| (screen.href.as_str(), screen.line, screen.col))
+                    .collect::<Vec<_>>(),
+                [(format!("/p{at}").as_str(), helper.start_line + 2, 9)],
+                "h{at}"
+            );
+        }
+        let steps = line_steps::take();
+        assert!(
+            steps <= 2 * text.len(),
+            "{steps} bytes scanned for the line breaks of a {}-byte file of {} helpers",
+            text.len(),
+            helpers.len()
+        );
+        drop(view);
+        drop(stage);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

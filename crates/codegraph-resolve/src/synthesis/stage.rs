@@ -2031,10 +2031,14 @@ impl<'a> View<'a> {
 /// `start` as `split('\n').nth(start - 1)` does (`line`).
 pub(super) fn read_lines(text: &str, start: i64, end: i64, line: bool) -> Option<String> {
     if line {
-        usize::try_from(start - 1)
+        let found = usize::try_from(start - 1)
             .ok()
-            .and_then(|at| text.split('\n').nth(at))
-            .map(str::to_string)
+            .and_then(|at| text.split('\n').nth(at));
+        // The split read through the line it gave, or the whole text.
+        step!(found.map_or(text.len(), |found| {
+            found.as_ptr() as usize + found.len() - text.as_ptr() as usize
+        }));
+        found.map(str::to_string)
     } else {
         slice_lines(text, start, end)
     }
@@ -2132,6 +2136,124 @@ impl Overlay {
     }
 }
 
+/// Counts `$bytes`, the bytes of a text read to find where its lines break,
+/// on the calling thread (tests only, [`line_steps`]); compiled out of every
+/// other build, `$bytes` with it.
+macro_rules! step {
+    ($bytes:expr) => {{
+        #[cfg(test)]
+        $crate::synthesis::stage::line_steps::add($bytes);
+    }};
+}
+pub(super) use step;
+
+/// The bytes the line reads on this thread scanned for line breaks, as
+/// [`step`] counts them (tests only): what a pass's reads by line cost,
+/// counted rather than timed, so a test can bound it.
+#[cfg(test)]
+pub(super) mod line_steps {
+    use std::cell::Cell;
+
+    thread_local! {
+        static STEPS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn add(bytes: usize) {
+        STEPS.with(|steps| steps.set(steps.get() + bytes));
+    }
+
+    /// The bytes counted on this thread since the last take, the count
+    /// starting again.
+    pub(crate) fn take() -> usize {
+        STEPS.with(|steps| steps.replace(0))
+    }
+}
+
+/// A project of hand-written files whose index holds exactly the nodes
+/// given, with no parser in between (tests only).
+#[cfg(test)]
+pub(super) mod test_project {
+    use std::path::PathBuf;
+    use std::time::UNIX_EPOCH;
+
+    use codegraph_core::node_id::hash_content;
+    use codegraph_core::types::{FileRecord, Language, Node, NodeKind};
+    use codegraph_store::Store;
+
+    /// A store under a new temporary directory, `files` written under it
+    /// and indexed as they are (`(path, language, text)`), `nodes` in it.
+    pub(crate) fn project(
+        name: &str,
+        files: &[(&str, Language, &str)],
+        nodes: &[Node],
+    ) -> (Store, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "cg-lines-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = Store::open(&dir.join("index.db")).unwrap();
+        store.upsert_nodes(nodes).unwrap();
+        for &(path, language, text) in files {
+            let full = dir.join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(&full, text).unwrap();
+            store
+                .upsert_file(&FileRecord {
+                    path: path.to_string(),
+                    content_hash: hash_content(text),
+                    language,
+                    size: 0,
+                    modified_at: 0,
+                    indexed_at: 0,
+                    node_count: 0,
+                    errors: Vec::new(),
+                    generated: false,
+                })
+                .unwrap();
+        }
+        (store, dir)
+    }
+
+    /// The node `name` of `kind` in `file` over `lines`, its id unique to
+    /// the four.
+    pub(crate) fn node(
+        kind: NodeKind,
+        name: &str,
+        file: &str,
+        language: Language,
+        lines: (i64, i64),
+    ) -> Node {
+        Node {
+            id: format!("{}:{file}:{name}:{}", kind.as_str(), lines.0),
+            kind,
+            name: name.to_string(),
+            qualified_name: name.to_string(),
+            file_path: file.to_string(),
+            language,
+            start_line: lines.0,
+            end_line: lines.1,
+            start_column: 0,
+            end_column: 1,
+            docstring: None,
+            signature: None,
+            visibility: None,
+            is_exported: true,
+            is_async: false,
+            is_static: false,
+            is_abstract: false,
+            decorators: Vec::new(),
+            type_parameters: Vec::new(),
+            return_type: None,
+            updated_at: 0,
+        }
+    }
+}
+
 /// The 1-based line of a byte offset into one source, its newlines indexed
 /// once (upstream `makeLineAt`).
 pub(super) struct LineAt {
@@ -2142,6 +2264,7 @@ pub(super) struct LineAt {
 impl LineAt {
     /// Lines of `source`, which starts at line `base`.
     pub(super) fn new(source: &str, base: i64) -> Self {
+        step!(source.len());
         Self {
             newlines: source.match_indices('\n').map(|(at, _)| at).collect(),
             base,
@@ -2164,6 +2287,13 @@ pub(super) fn slice_lines(content: &str, start: i64, end: i64) -> Option<String>
         .skip((start - 1) as usize)
         .take((end - start + 1).max(0) as usize)
         .collect();
+    // The split read through the last line it gave, the whole text when it
+    // ran out first, nothing when no line was asked for.
+    step!(match lines.last() {
+        Some(last) => last.as_ptr() as usize + last.len() - content.as_ptr() as usize,
+        None if end < start => 0,
+        None => content.len(),
+    });
     Some(lines.join("\n"))
 }
 
@@ -2939,6 +3069,102 @@ mod tests {
         assert_eq!(LineAt::new(source, 10).line(5), 12);
         assert_eq!(slice_lines(source, 2, 3).as_deref(), Some("bb\nccc"));
         assert_eq!(slice_lines(source, 0, 3), None);
+    }
+
+    /// A text of `lines` numbered lines, `\r\n` and multibyte characters
+    /// among them.
+    fn numbered(lines: usize) -> String {
+        (1..=lines)
+            .map(|at| match at % 3 {
+                0 => format!("line {at} é\r\n"),
+                1 => format!("    const a{at} = {at};\n"),
+                _ => "\n".to_string(),
+            })
+            .collect()
+    }
+
+    /// The lines a view reads of one text, a node's lines or one line at a
+    /// time, whatever their number, scan the text for its line breaks about
+    /// once: the work grows with the text, not with the text times the
+    /// reads (upstream 4eb8c2a5 keeps the last file's lines). Each read
+    /// gives what `split('\n')` gives.
+    #[test]
+    fn a_views_reads_by_line_find_a_texts_line_breaks_about_once() {
+        let text = numbered(600);
+        let (mut store, dir) = temp_store("line-steps");
+        indexed(&store, &dir, "src/many.ts", &text);
+        test_stage!(stage, &mut store, &dir, 1 << 20);
+        let view = View::new(&stage);
+        let split: Vec<&str> = text.split('\n').collect();
+        super::line_steps::take();
+        for start in 1..=split.len() as i64 + 2 {
+            let end = start + start % 4;
+            let lines = split
+                .iter()
+                .skip(start as usize - 1)
+                .take((end - start + 1) as usize)
+                .copied()
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(
+                view.text_lines("src/many.ts", start, end),
+                Some(lines),
+                "{start}..={end}"
+            );
+            assert_eq!(
+                view.text_line("src/many.ts", start).as_deref(),
+                split.get(start as usize - 1).copied(),
+                "{start}"
+            );
+        }
+        let steps = super::line_steps::take();
+        assert!(
+            steps <= 2 * text.len(),
+            "{steps} bytes scanned for the line breaks of a {}-byte text read {} times by line",
+            text.len(),
+            2 * (split.len() + 2)
+        );
+        drop(view);
+        drop(stage);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Two texts of one length, their line breaks elsewhere, read by line in
+    /// turn: each read gives its own text's lines (upstream 4eb8c2a5's
+    /// regression test, which fails when the lines are kept by length).
+    #[test]
+    fn two_texts_of_one_length_read_in_turn_give_their_own_lines() {
+        let first = "a\n\n\nbbbb\ncc\nd\n";
+        let second = "aaaa\nb\n\n\ncc\nd\n";
+        assert_eq!(first.len(), second.len());
+        let (mut store, dir) = temp_store("line-twins");
+        indexed(&store, &dir, "src/first.ts", first);
+        indexed(&store, &dir, "src/second.ts", second);
+        test_stage!(stage, &mut store, &dir, 1 << 20);
+        let view = View::new(&stage);
+        for round in 0..2 {
+            for (path, text) in [("src/first.ts", first), ("src/second.ts", second)] {
+                let split: Vec<&str> = text.split('\n').collect();
+                for line in 1..=split.len() as i64 {
+                    assert_eq!(
+                        view.text_line(path, line).as_deref(),
+                        Some(split[line as usize - 1]),
+                        "{path} line {line}, round {round}"
+                    );
+                    assert_eq!(
+                        view.text_lines(path, line, line + 1),
+                        slice_lines(text, line, line + 1),
+                        "{path} lines {line}..={}, round {round}",
+                        line + 1
+                    );
+                }
+            }
+        }
+        drop(view);
+        drop(stage);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The latest-starting constant or variable holding the line, a later

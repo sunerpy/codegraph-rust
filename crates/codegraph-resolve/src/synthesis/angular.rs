@@ -42,7 +42,7 @@ use serde_json::{Value, json};
 
 use super::c_fnptr::{posix_dirname, posix_normalize};
 use super::dispatch::synthesized;
-use super::stage::{LineAt, View};
+use super::stage::{LineAt, View, step};
 use crate::frameworks::angular_router::{
     LinkDestinations, angular_link_routes, plain_link_destination, static_string,
 };
@@ -239,6 +239,7 @@ fn matches_where<'t>(
 /// The 1-based line of offset `at` in `text` (upstream `lineOfOffset`).
 fn line_of_offset(text: &str, at: usize) -> i64 {
     let end = at.min(text.len());
+    step!(end);
     1 + text.as_bytes()[..end]
         .iter()
         .filter(|&&b| b == b'\n')
@@ -598,6 +599,7 @@ pub(super) fn template_edges(view: &View<'_>) -> Result<Vec<Edge>> {
         // trigger. At most one edge per member, so the class's own size
         // bounds them.
         let lines: Vec<&str> = component.source.split('\n').collect();
+        step!(component.source.len());
         let mut shapes: HashMap<String, Shape> = HashMap::new();
         let mut shape = |node: &Node| -> Shape {
             *shapes
@@ -2128,5 +2130,57 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The components of one file, however many there are, cost about one
+    /// scan of it for its line breaks each time the pass reads it: each
+    /// inline template's first line and each class's member lines are read
+    /// without counting or splitting the file again for each component.
+    /// Each edge keeps its line.
+    #[test]
+    fn components_of_one_file_cost_about_one_scan_of_it() {
+        use crate::synthesis::stage::{line_steps, test_stage};
+
+        let file = "src/app/many.component.ts";
+        let mut text = String::new();
+        let mut fixture = Fixture::new("component-lines");
+        let count = 150;
+        for at in 0..count {
+            let line = text.matches('\n').count() as i64 + 1;
+            text.push_str(&component(
+                &format!("app-c{at}"),
+                "<b (click)=\"go()\">{{ title() }}</b>",
+                &format!("C{at}"),
+                &["go", "title"],
+            ));
+            fixture = fixture.class(file, &format!("C{at}"), line + 1, &["go", "title"]);
+        }
+        fixture = fixture.file(file, &text);
+        let mut store = fixture.store();
+        test_stage!(stage, &mut store, &fixture.dir, 1 << 20);
+        let view = View::new(&stage);
+        line_steps::take();
+        let edges = template_edges(&view).unwrap();
+        let steps = line_steps::take();
+        let labels = fixture.labels(edges);
+        let mut expected: Vec<String> = (0..count)
+            .flat_map(|at| {
+                let line = 1 + 5 * at;
+                [
+                    format!("angular-binding C{at} -> title {{{{ }}}} line {line}"),
+                    format!("angular-event C{at} -> go (click) line {line}"),
+                ]
+            })
+            .collect();
+        expected.sort();
+        assert_eq!(labels, expected);
+        assert!(
+            steps <= 2 * text.len(),
+            "{steps} bytes scanned for the line breaks of a {}-byte file of {count} components",
+            text.len()
+        );
+        drop(view);
+        drop(stage);
+        drop(store);
     }
 }
