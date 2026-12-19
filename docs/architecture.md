@@ -1095,10 +1095,11 @@ reconcile too, also when a link event reads the links again before the recheck
 does; no watch changes. A link read only after the scan is compared with what
 the scan read of it, and the next recheck is due at once when they differ: a
 followed link by its kind and target and the scan's prune keeping it, a link
-the scan did not follow by its kind, once it resolves. So a link the scan did
-not follow, made to lead to another target of the same kind in between, or
-whose target gains or loses a linked worktree's `.git` in between, waits for
-the next full sync. A
+the scan did not follow by its kind, once it resolves, and one the scan left as
+a linked worktree by the prune still leaving it as one. So a link the scan did
+not follow, made to lead to another target of the same kind in between, waits
+for the next full sync; one whose target gains a linked worktree's `.git` in
+between stays unfollowed, as the scan would leave it. A
 watched directory that is removed or moved away, or whose permissions or owner
 change, escalates to the full reconcile as well, without RECOVERING, because the
 tracked files under it may send no events

@@ -907,16 +907,18 @@ fn reload_links(
 ///    one of these between the scan's visit and the read would pass for what
 ///    the scan found, so each read is compared with the scan's own, with no
 ///    system call: for a followed link its kind and canonical target, and
-///    that the prune keeps it, for a link it did not follow the kind it
-///    read, if any. When they differ, the link changed while the scan ran,
-///    the recheck compares with what the scan found (for a link it did not
+///    that the prune keeps it; for a link it did not follow the kind it
+///    read, if any, and for one it left as a linked worktree
+///    ([`ScanProjectResult::linked_worktrees`]) that the prune still leaves
+///    it as one. When they differ, the link changed while the scan ran, the
+///    recheck compares with what the scan found (for a link it did not
 ///    follow, nothing it followed), and the next recheck is due at once. The
-///    scan keeps no target of a link it did not follow, nor its prune of it,
-///    so for such a link read only after the scan one window stays: a change
-///    to another target of the same kind, which matters for a link the scan
-///    skipped for its target (a directory scanned already, or one no link
-///    may lead into), or to how the prune judges it (a directory that gains
-///    or loses a linked worktree's `.git`).
+///    scan keeps no target of a link it did not follow, so for such a link
+///    read only after the scan one window stays: a change to another target
+///    of the same kind, which matters for a link the scan skipped for its
+///    target (a directory scanned already, or one no link may lead into). A
+///    target that gains a linked worktree's `.git` in between leaves such a
+///    link unfollowed all the same.
 ///
 /// No link the scan prunes by its name alone ([`NamePrune`]) is read; without
 /// the project's scan options, which say which those are, no link is read at
@@ -1039,9 +1041,11 @@ fn settle_reads(
     // A link the scan met and did not follow, read after the scan only, that
     // now resolves, and not to the kind the scan read (it led nowhere then,
     // or to the other kind), changed after the scan's visit: the scan might
-    // follow it now. The next recheck compares with what the scan followed
-    // of it, nothing, so it finds the change. One that leads nowhere now
-    // agrees with the scan not following it.
+    // follow it now. So did one the scan left as a linked worktree
+    // (`linked_worktrees`, sorted) that the prune no longer leaves as one.
+    // The next recheck compares with what the scan followed of it, nothing,
+    // so it finds the change. One that leads nowhere now agrees with the
+    // scan not following it.
     for link in &scan.unfollowed_links {
         if before.get(&link.relative).is_some() {
             continue;
@@ -1050,10 +1054,15 @@ fn settle_reads(
             continue;
         };
         let read = &mut reads[at].1;
-        let Some((kind, ..)) = read else {
+        let Some((kind, .., pruning)) = read else {
             continue;
         };
-        if Some(*kind) == link.kind {
+        let left_as_worktree = scan.linked_worktrees.binary_search(&link.relative).is_ok();
+        let still_left = *pruning
+            == NamePruning::ByTarget {
+                linked_worktree: true,
+            };
+        if Some(*kind) == link.kind && (!left_as_worktree || still_left) {
             continue;
         }
         unsettled = true;

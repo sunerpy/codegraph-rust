@@ -2618,8 +2618,7 @@ each as indexing does, and finds such a change within one of those rechecks,
 also one made while the watcher reads the links from indexing. One change can
 still wait for the next full `sync`: a link that indexing met and did not
 follow, made to lead to another target of the same kind, a file or a directory,
-or whose target directory gains or loses a linked worktree's `.git`, between
-indexing meeting it and the watcher reading it. A link that indexing skips by
+between indexing meeting it and the watcher reading it. A link that indexing skips by
 its name alone, such as a link named `node_modules`, is never read. A link that
 indexing skips for what it leads to is one that indexing meets, also below a
 followed directory link, and is read like any other: a link named `build` in a
