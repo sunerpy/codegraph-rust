@@ -44,6 +44,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::Result;
 use codegraph_core::source_file::{SourceText, read_stored_source};
@@ -55,9 +56,10 @@ use codegraph_resolve::go_packages::{
     is_go_outside_import_path, is_go_predeclared_type, is_go_reference_through_an_outside_package,
     is_go_stdlib_named_local_call_at, is_go_stdlib_package_name, package_dir_of,
 };
+use codegraph_resolve::source_facts::SourceFacts;
 use codegraph_resolve::{RefView, StoreResolutionContext};
 use codegraph_store::Store;
-use codegraph_store::queries::{FileReferenceSite, ReferenceSite};
+use codegraph_store::queries::{FileReferenceSite, ReferenceSite, UnresolvedRefGroup};
 
 #[cfg(test)]
 thread_local! {
@@ -90,6 +92,21 @@ pub(crate) fn take_steps() -> usize {
 #[cfg(test)]
 pub(crate) fn take_waiting_sites() -> usize {
     WAITING_SITES.with(|sites| sites.replace(0))
+}
+
+/// [`go_refs_by_members`]'s rows by file and name, counted, ordered by file
+/// and name.
+fn go_ref_groups_by_members(
+    store: &Store,
+    members: &BTreeSet<String>,
+) -> Result<Vec<UnresolvedRefGroup>> {
+    const SQL_MEMBERS: usize = 32;
+    if members.len() <= SQL_MEMBERS {
+        let members: Vec<String> = members.iter().cloned().collect();
+        return Ok(store.unresolved_ref_groups_of_language_by_members(Language::Go, &members)?);
+    }
+    let members: HashSet<String> = members.iter().cloned().collect();
+    Ok(store.unresolved_ref_groups_of_language_by_member_set(Language::Go, &members)?)
 }
 
 /// The parked references a Go lane asks for by their member (the part
@@ -1251,9 +1268,13 @@ fn view_of(reference: &UnresolvedRef) -> RefView {
 /// of the name where it is written (`assert.Equal(…)`). The types of a
 /// method are read together, once ([`Wanted`]), so each call is tested
 /// once however many types moved the method, and a file's words once for
-/// each method and depth; a file is read only for a call the receiver's
-/// name and the calls on its way leave open, and a call's qualifier only
-/// once its file would retry it, through resolution's own readers.
+/// each method and depth. A file's calls of one name share all of that but
+/// what is read at a call's site, so they are tested together: their rows
+/// are read only when a site decides ([`Store::unresolved_ref_groups_of_language_by_members`]),
+/// a file only for a group the receiver's name and the calls on its way
+/// leave open, and a call's scope and qualifier only once its file would
+/// retry it, through resolution's own readers. The sites come in the
+/// waiting calls' order.
 fn waiting_sites<'r>(
     store: &Store,
     context: &StoreResolutionContext<'_>,
@@ -1262,25 +1283,26 @@ fn waiting_sites<'r>(
     unchanged: &impl Fn(&str) -> bool,
 ) -> Result<Vec<FileReferenceSite>> {
     let members: BTreeSet<String> = moved.keys().cloned().collect();
-    let waiting: Vec<_> = go_refs_by_members(store, &members)?
+    let groups: Vec<UnresolvedRefGroup> = go_ref_groups_by_members(store, &members)?
         .into_iter()
-        .filter(|reference| unchanged(&reference.file_path))
+        .filter(|group| unchanged(&group.file_path))
         .collect();
-    let mut sites = Vec::new();
-    if waiting.is_empty() {
-        return Ok(sites);
+    if groups.is_empty() {
+        return Ok(Vec::new());
     }
     let mut reach = Reach::of(rows);
     let mut wanted: HashMap<&str, Wanted> = HashMap::new();
-    // Per file, its words (`None` for one that can't be read), and whether
-    // they name a layer, by method and depth.
-    let mut files: HashMap<String, Option<HashSet<String>>> = HashMap::new();
+    // Per file, its text (`None` for one that can't be read) and, read the
+    // first time a large layer asks, its words; and whether they name a
+    // layer, by method and depth.
+    let mut files: HashMap<String, Option<FileWords>> = HashMap::new();
     let mut file_hits: HashMap<(String, &str, usize), bool> = HashMap::new();
     let mut results: HashMap<String, BTreeSet<String>> = HashMap::new();
     let mut result_hits: HashMap<(String, &str, usize), bool> = HashMap::new();
-    for reference in waiting {
-        step!(1);
-        let Some((receiver, member)) = reference.reference_name.rsplit_once('.') else {
+    let mut sites: Vec<(Option<i64>, FileReferenceSite)> = Vec::new();
+    for group in groups {
+        step!(group.rows);
+        let Some((receiver, member)) = group.reference_name.rsplit_once('.') else {
             continue;
         };
         let Some((member, owners)) = moved.get_key_value(member) else {
@@ -1294,8 +1316,8 @@ fn waiting_sites<'r>(
         let want = wanted.entry(member).or_insert_with(|| Wanted::of(owners));
         // What needs no file text first: the receiver's name, and the
         // results of the calls on its way.
-        let mut retry = want.words.may_name_one(receiver);
-        if !retry {
+        let mut every = want.words.may_name_one(receiver);
+        if !every {
             for called in called_names(receiver) {
                 step!(1);
                 if !results.contains_key(called) {
@@ -1323,56 +1345,124 @@ fn waiting_sites<'r>(
                     }
                 };
                 if hit {
-                    retry = true;
+                    every = true;
                     break;
                 }
             }
         }
-        if !retry {
-            let words = files.entry(reference.file_path.clone()).or_insert_with(|| {
-                codegraph_resolve::types::ResolutionContext::source_facts(
-                    context,
-                    &reference.file_path,
-                )
-                .map(|facts| words_of(facts.source()))
+        // Otherwise the file's text: one the lane can't read is retried
+        // whole, as resolution reads what it can of it.
+        let mut named = false;
+        if !every {
+            let words = files.entry(group.file_path.clone()).or_insert_with(|| {
+                codegraph_resolve::types::ResolutionContext::source_facts(context, &group.file_path)
+                    .map(FileWords::new)
             });
-            retry = match words {
-                // A file the lane can't read is retried: resolution reads
-                // what it can of it.
-                None => true,
+            match words {
+                None => every = true,
                 Some(words) => {
-                    let named = *file_hits
-                        .entry((reference.file_path.clone(), member, depth))
+                    named = *file_hits
+                        .entry((group.file_path.clone(), member, depth))
                         .or_insert_with(|| {
                             step!(1);
-                            names_any(words, want.layer(&mut reach, owners, depth))
+                            words.names_any(want.layer(&mut reach, owners, depth))
                         });
-                    // The scopes are read only for a call through a
-                    // standard-library package's name, and the call's
-                    // qualifier only for a call its file would retry.
-                    let stdlib_named = receiver.split_once('.').map_or(receiver, |(name, _)| name);
-                    let view = view_of(&reference);
-                    (named
-                        || (is_go_stdlib_package_name(stdlib_named)
-                            && is_go_stdlib_named_local_call_at(&view, context)))
-                        && !is_go_reference_through_an_outside_package(&view, context)
                 }
-            };
+            }
         }
-        if retry {
-            sites.push(FileReferenceSite {
-                file_path: reference.file_path,
-                site: Some(ReferenceSite {
-                    from_node_id: reference.from_node_id,
-                    line: reference.line,
-                    col: reference.col,
-                }),
-            });
+        // A call its file's words leave open is retried only through a
+        // standard-library package's name, read at its site.
+        let stdlib_named = receiver.split_once('.').map_or(receiver, |(name, _)| name);
+        let through_stdlib_name = is_go_stdlib_package_name(stdlib_named);
+        if !every && !named && !through_stdlib_name {
+            continue;
+        }
+        for reference in store.unresolved_refs_of_language_in_file_named(
+            Language::Go,
+            &group.file_path,
+            &group.reference_name,
+        )? {
+            let retry = every || {
+                // The scopes are read only for a call through a
+                // standard-library package's name, and the call's
+                // qualifier only for a call its file would retry.
+                let view = view_of(&reference);
+                (named || (through_stdlib_name && is_go_stdlib_named_local_call_at(&view, context)))
+                    && !is_go_reference_through_an_outside_package(&view, context)
+            };
+            if retry {
+                sites.push((
+                    reference.id,
+                    FileReferenceSite {
+                        file_path: reference.file_path,
+                        site: Some(ReferenceSite {
+                            from_node_id: reference.from_node_id,
+                            line: reference.line,
+                            col: reference.col,
+                        }),
+                    },
+                ));
+            }
         }
     }
+    sites.sort_by_key(|(id, _)| *id);
+    let sites: Vec<FileReferenceSite> = sites.into_iter().map(|(_, site)| site).collect();
     #[cfg(test)]
     WAITING_SITES.with(|count| count.set(count.get() + sites.len()));
     Ok(sites)
+}
+
+/// A waiting call's file as the method-set retry tests it for the names of
+/// a layer: its text, and the words [`words_of`] reads in it once a layer
+/// too large to look for name by name asks.
+struct FileWords {
+    facts: Arc<SourceFacts>,
+    words: Option<HashSet<String>>,
+}
+
+impl FileWords {
+    /// The most names looked for one by one in the text.
+    const BY_NAME: usize = 16;
+
+    fn new(facts: Arc<SourceFacts>) -> Self {
+        Self { facts, words: None }
+    }
+
+    /// Whether the file's words hold one of `names` ([`names_any`] over
+    /// [`words_of`]): for a few names, each looked for in the text as a word
+    /// `words_of` reads.
+    fn names_any(&mut self, names: &BTreeSet<String>) -> bool {
+        if names.len() <= Self::BY_NAME {
+            let text = self.facts.source();
+            return names.iter().any(|name| text_has_word(text, name));
+        }
+        let facts = &self.facts;
+        names_any(
+            self.words.get_or_insert_with(|| words_of(facts.source())),
+            names,
+        )
+    }
+}
+
+/// Whether [`words_of`] reads `name` in `text`: `name` is a word it reads
+/// (an ASCII letter or `_`, then ASCII letters, digits and `_`), written
+/// with no such byte, or a digit, right before it and none of those right
+/// after it.
+fn text_has_word(text: &str, name: &str) -> bool {
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let name_bytes = name.as_bytes();
+    if !name_bytes
+        .first()
+        .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        || !name_bytes.iter().all(|b| word(*b))
+    {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    text.match_indices(name).any(|(at, _)| {
+        let end = at + name.len();
+        (at == 0 || !word(bytes[at - 1])) && (end == bytes.len() || !word(bytes[end]))
+    })
 }
 
 #[cfg(test)]
@@ -1406,6 +1496,32 @@ mod tests {
             },
         );
         changes
+    }
+
+    /// A name looked for in a file's text is found exactly when the words
+    /// the method-set retry reads in it hold the name.
+    #[test]
+    fn a_name_is_found_in_a_text_as_its_words_hold_it() {
+        let texts = [
+            "package h\n\nfunc Use(t *T0) {\n\tt.Describe() // T0 9T1 T1x _T2 x.T3\n}\n",
+            "type W struct{ *v2.Op }\nvar s = \"Store\"; n := 3Store + Store9 + StoreÜ + ÜStore\n",
+            "Store\n_ 9 a_b9 __x x__ Ü",
+            "",
+        ];
+        let names = [
+            "T0", "T1", "T1x", "_T2", "T3", "Describe", "Op", "v2", "Store", "Store9", "a_b9",
+            "__x", "x__", "_", "9", "3Store", "StoreÜ", "Ü", "x", "h", "",
+        ];
+        for text in texts {
+            let words = words_of(text);
+            for name in names {
+                assert_eq!(
+                    text_has_word(text, name),
+                    words.contains(name),
+                    "{name:?} in {text:?}"
+                );
+            }
+        }
     }
 
     /// An alias moves when its entry changes or it becomes, or stops being,
