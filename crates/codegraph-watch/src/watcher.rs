@@ -13130,6 +13130,32 @@ mod tests {
         );
     }
 
+    /// `ext/deep`, read only after the scan, leads to `a`, a linked worktree
+    /// when the scan meets the link, so the scan leaves it as one; `a` loses
+    /// its `.git` pointer between the scan's visit and the read after the
+    /// scan, so the scan might follow the link now. The recheck compares with
+    /// what the scan followed of it, nothing, so the next recheck finds the
+    /// change, and it is due at once.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_unfollowed_worktree_link_whose_pointer_goes_after_the_scan_is_due_at_once() {
+        let Some(project) = ReadsAroundTheScan::new("reads-unfollowed-worktree") else {
+            return;
+        };
+        let pointer = project.outside.0.join("a/.git");
+        fs::write(&pointer, "gitdir: /nowhere/repo/.git/worktrees/a\n").unwrap();
+        let (recheck, unsettled) = project.load(|| (), || fs::remove_file(&pointer).unwrap());
+        assert!(
+            unsettled,
+            "ext/deep leads to no linked worktree now, though the scan left it as one"
+        );
+        assert_eq!(recheck.get("ext/deep"), Some(&None));
+        assert_eq!(
+            project.changed(&recheck),
+            Some(vec!["ext/deep".to_string()])
+        );
+    }
+
     /// `ext/locked`, below `ext`, leads to a directory the scan cannot list
     /// (mode 0000) when it comes to follow it, so it does not; the directory
     /// gets its bits back between the scan and the read after it. The scan
