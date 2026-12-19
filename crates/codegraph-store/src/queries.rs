@@ -3925,35 +3925,38 @@ impl Store {
     /// one of `names` (`logger.info` through `logger`), from both reference
     /// tables, of every kind but `imports` (W7-31's lane B): what a binding
     /// of one of the names reads through it. Read by file, not by a scan of
-    /// either table. Sorted and deduplicated.
+    /// either table, in one pass over the file's references however many
+    /// names: a reference is written through a name when the part of its
+    /// name before one of its dots is that name. Sorted and deduplicated.
     pub fn stored_refs_through_names(
         &self,
         file_path: &str,
         names: &BTreeSet<String>,
     ) -> rusqlite::Result<Vec<ReferenceSite>> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        #[cfg(test)]
+        THROUGH_NAMES_READS.with(|reads| reads.set(reads.get() + 1));
         let mut stmt = self.conn.prepare_cached(
-            "SELECT from_node_id, line, col FROM resolved_refs \
+            "SELECT reference_name, from_node_id, line, col FROM resolved_refs \
              WHERE file_path = ?1 AND reference_kind != 'imports' \
-               AND substr(reference_name, 1, ?3) = ?2 \
-             UNION SELECT from_node_id, line, col FROM unresolved_refs \
-             WHERE file_path = ?1 AND reference_kind != 'imports' \
-               AND substr(reference_name, 1, ?3) = ?2",
+             UNION ALL SELECT reference_name, from_node_id, line, col FROM unresolved_refs \
+             WHERE file_path = ?1 AND reference_kind != 'imports'",
         )?;
         let mut out = BTreeSet::new();
-        for name in names {
-            #[cfg(test)]
-            THROUGH_NAMES_READS.with(|reads| reads.set(reads.get() + 1));
-            let prefix = format!("{name}.");
-            let width = i64::try_from(prefix.chars().count()).unwrap_or(i64::MAX);
-            let rows = stmt.query_map(params![file_path, prefix, width], |row| {
-                Ok(ReferenceSite {
-                    from_node_id: row.get(0)?,
-                    line: row.get(1)?,
-                    col: row.get(2)?,
-                })
-            })?;
-            for row in rows {
-                out.insert(row?);
+        let mut rows = stmt.query([file_path])?;
+        while let Some(row) = rows.next()? {
+            let name = text_column(row, 0)?;
+            if name
+                .match_indices('.')
+                .any(|(at, _)| names.contains(&name[..at]))
+            {
+                out.insert(ReferenceSite {
+                    from_node_id: row.get(1)?,
+                    line: row.get(2)?,
+                    col: row.get(3)?,
+                });
             }
         }
         Ok(out.into_iter().collect())
