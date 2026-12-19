@@ -262,7 +262,44 @@ fn detach(command: &mut Command) {
 #[cfg(windows)]
 fn detach(command: &mut Command) {
     use std::os::windows::process::CommandExt as _;
+    keep_standard_handles_out_of_children();
     command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+}
+
+/// Make this process's three standard handles uninheritable, for good, before
+/// a detached child is created.
+///
+/// std creates every child with handle inheritance on, so the child receives
+/// each inheritable handle of this process. A host that starts a session with
+/// pipes for its standard streams makes them inheritable, and a detached child
+/// that inherited them kept the host's pipes open until it exited: the host saw
+/// no EOF when the session exited. Clearing the flag does not change what any
+/// child gets as its own standard streams: std hands a child duplicates made
+/// inheritable for that one spawn and never reads the flag of the originals.
+/// So the flag is never restored (restoring it would let a spawn on another
+/// thread inherit the pipes again). libuv's `uv_disable_stdio_inheritance` does
+/// the same for the standard handles (it also clears the CRT descriptors passed
+/// in `lpReserved2`). A failure leaves the handle as it was.
+#[cfg(windows)]
+fn keep_standard_handles_out_of_children() {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+
+    for handle in [
+        std::io::stdin().as_raw_handle(),
+        std::io::stdout().as_raw_handle(),
+        std::io::stderr().as_raw_handle(),
+    ] {
+        // std reports a missing standard handle as null.
+        if handle.is_null() {
+            continue;
+        }
+        // SAFETY: `handle` is one of this process's standard handles; only its
+        // inherit flag changes.
+        unsafe {
+            SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -359,6 +396,140 @@ mod command_tests {
             "only the marker, the checked folder and the switch"
         );
         assert_eq!(command.get_current_dir(), None);
+    }
+
+    /// Set only in the copy of this test binary that the test below starts.
+    #[cfg(windows)]
+    const STANDARD_HANDLES_CHILD: &str = "CODEGRAPH_TEST_STANDARD_HANDLES_CHILD";
+    /// The copy's exit codes, off 0, 1 and 101 so a normal exit or a panic is
+    /// never read as an outcome: no standard handle is inheritable once both
+    /// commands are built; some still are; some were not inheritable before.
+    #[cfg(windows)]
+    const HANDLES_UNINHERITABLE: i32 = 70;
+    #[cfg(windows)]
+    const HANDLES_STILL_INHERITABLE: i32 = 71;
+    #[cfg(windows)]
+    const HANDLES_NOT_INHERITABLE_BEFORE: i32 = 72;
+
+    /// Each of this process's standard handles with whether a process it
+    /// creates would inherit it (`None`: no handle, or its flags unreadable).
+    #[cfg(windows)]
+    fn standard_handle_inheritance() -> [(&'static str, Option<bool>); 3] {
+        use std::os::windows::io::AsRawHandle as _;
+        use windows_sys::Win32::Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT};
+
+        let inheritable = |handle: std::os::windows::io::RawHandle| {
+            if handle.is_null() {
+                return None;
+            }
+            let mut flags = 0_u32;
+            // SAFETY: `handle` is one of this process's standard handles and
+            // `flags` a local the call writes; nothing is changed.
+            let read = unsafe { GetHandleInformation(handle, &mut flags) };
+            (read != 0).then_some(flags & HANDLE_FLAG_INHERIT != 0)
+        };
+        [
+            ("stdin", inheritable(std::io::stdin().as_raw_handle())),
+            ("stdout", inheritable(std::io::stdout().as_raw_handle())),
+            ("stderr", inheritable(std::io::stderr().as_raw_handle())),
+        ]
+    }
+
+    /// In the copy: build the daemon's and the automatic initialization's
+    /// commands, as a session does before it starts either, and exit with
+    /// what that left of its own standard handles' inherit flags.
+    #[cfg(windows)]
+    fn report_standard_handles_after_building_detached_commands() -> ! {
+        let before = standard_handle_inheritance();
+        if before
+            .iter()
+            .any(|(_, inheritable)| *inheritable != Some(true))
+        {
+            eprintln!("standard handles before any command was built: {before:?}");
+            std::process::exit(HANDLES_NOT_INHERITABLE_BEFORE);
+        }
+        let root = project("handles");
+        let daemon = daemon_command(Path::new("codegraph"), &root, false, false)
+            .expect("build the daemon command");
+        let init = auto_init_command(Path::new("codegraph"), &root, "identity");
+        let after = standard_handle_inheritance();
+        drop((daemon, init));
+        let _ = std::fs::remove_dir_all(&root);
+        let still = after
+            .iter()
+            .filter(|(_, inheritable)| *inheritable != Some(false))
+            .collect::<Vec<_>>();
+        if still.is_empty() {
+            std::process::exit(HANDLES_UNINHERITABLE);
+        }
+        eprintln!(
+            "after building the daemon and automatic initialization commands these standard \
+             handles are still inheritable (or unreadable): {still:?}"
+        );
+        std::process::exit(HANDLES_STILL_INHERITABLE);
+    }
+
+    /// A host gives a session pipes for its standard streams, inheritable,
+    /// and a process the session creates inherits every inheritable handle
+    /// of the session. Once a detached command is built, the session's own
+    /// standard handles are no longer inheritable, so a detached child holds
+    /// none of the host's pipes. Read in a copy of this test binary started
+    /// with three pipes, so this process's handles are left alone.
+    #[cfg(windows)]
+    #[test]
+    fn building_a_detached_command_leaves_this_process_standard_handles_uninheritable() {
+        use std::process::Stdio;
+        use std::time::{Duration, Instant};
+
+        const NAME: &str = "spawn::command_tests::building_a_detached_command_leaves_this_process_standard_handles_uninheritable";
+
+        /// Read while the copy runs: a pipe nobody reads can stop it.
+        fn drain(mut pipe: impl std::io::Read + Send + 'static) -> std::thread::JoinHandle<String> {
+            std::thread::spawn(move || {
+                let mut text = String::new();
+                let _ = pipe.read_to_string(&mut text);
+                text
+            })
+        }
+
+        if std::env::var_os(STANDARD_HANDLES_CHILD).is_some() {
+            report_standard_handles_after_building_detached_commands();
+        }
+
+        // console-window-guard: test-only; a copy of this test binary.
+        let mut child = Command::new(std::env::current_exe().expect("locate this test binary"))
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(STANDARD_HANDLES_CHILD, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start a copy of this test binary");
+        let stdin = child.stdin.take();
+        let stdout = drain(child.stdout.take().expect("piped stdout"));
+        let stderr = drain(child.stderr.take().expect("piped stderr"));
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("poll the copy") {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the copy of this test binary did not exit within 120 s");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        drop(stdin);
+        let stdout = stdout.join().unwrap_or_default();
+        let stderr = stderr.join().unwrap_or_default();
+        assert_eq!(
+            status.code(),
+            Some(HANDLES_UNINHERITABLE),
+            "the copy reports {HANDLES_STILL_INHERITABLE} when a standard handle is still \
+             inheritable after a detached command is built, {HANDLES_NOT_INHERITABLE_BEFORE} \
+             when one was not inheritable to begin with; stderr:\n{stderr}\nstdout:\n{stdout}"
+        );
     }
 }
 

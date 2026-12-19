@@ -2290,8 +2290,12 @@ The launcher selects a mode in this exact order:
 ### Detached daemon lifecycle
 
 When the daemon starts, it detaches from the parent process group (Unix:
-`process_group(0)`; Windows: `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`).
-Its stdout and stderr are appended to `.codegraph/daemon.log`. The Unix socket
+`setsid`, a session of its own; Windows: `DETACHED_PROCESS |
+CREATE_NEW_PROCESS_GROUP`). Its stdout and stderr are appended to
+`.codegraph/daemon.log`, and it holds none of the standard streams of the
+process that started it: on Windows that process first makes its own standard
+handles uninheritable, so a host that waits for a session's pipes to close is
+not kept waiting by the daemon the session started. The Unix socket
 is at `.codegraph/daemon.sock`; the pid/lock file lives alongside it.
 
 Sessions and daemons check each other's operating-system user. A session
