@@ -1584,43 +1584,6 @@ pub(crate) fn is_go_asserted_local(
         .is_some_and(|written| go_written_type(&written, reference, context).is_some())
 }
 
-/// A Go file's parameters and locals as resolution reads them, from the same
-/// scope reader resolution builds for the file's text, for a sync's Go lane:
-/// which calls go through a local named like a standard-library package, a
-/// call [`match_go_stdlib_named_local_call`] resolves by the methods the
-/// project declares, not by the local's type.
-pub struct GoFileScopes {
-    index: crate::go_scope::GoScopeIndex,
-}
-
-impl GoFileScopes {
-    /// Read a Go file's text.
-    pub fn read(source: &str) -> Self {
-        Self {
-            index: crate::go_scope::GoScopeIndex::read(source),
-        }
-    }
-
-    /// Whether a parameter or local named like a standard-library package
-    /// takes its value from a call of one of `functions` (`log :=
-    /// global.GetSlogger()`, `var log = global.GetSlogger()`): what the
-    /// function is declared to return decides whether a call through it may
-    /// reach the project's methods.
-    pub fn takes_stdlib_named_local_from(
-        &self,
-        functions: &std::collections::BTreeSet<String>,
-    ) -> bool {
-        self.index.declarations().any(|(name, decls)| {
-            crate::resolver::is_go_stdlib_package(name)
-                && decls.iter().any(|decl| {
-                    decl.source_call
-                        .as_ref()
-                        .is_some_and(|call| functions.contains(&call.function))
-                })
-        })
-    }
-}
-
 /// Whether `name` is one of the standard-library packages a dotted Go
 /// reference through it is taken to call, unless the name is a parameter or
 /// local where the call is written.
@@ -1680,6 +1643,55 @@ pub fn is_go_reference_through_an_outside_package(
     context: &dyn ResolutionContext,
 ) -> bool {
     is_go_external_qualified(reference, context)
+}
+
+/// The named type a Go function's node says it returns first, as the rule
+/// for a local named like a standard-library package reads it
+/// ([`go_local_value`]): `zap.SugaredLogger` for `() *zap.SugaredLogger`,
+/// `Logger` for `() (*Logger, error)`.
+pub fn go_function_first_result(node: &Node) -> Option<String> {
+    go_first_result_named(node)
+}
+
+/// Whether the Go import path `source`, imported in `file_path`, is of a
+/// package from outside the project's modules (upstream
+/// `isGoOutsideImport`).
+pub fn is_go_outside_import_path(
+    source: &str,
+    file_path: &str,
+    context: &dyn ResolutionContext,
+) -> bool {
+    !(source.starts_with('.')
+        || source.contains("/internal/")
+        || go_import_package_dir(source, Some(file_path), context).is_some())
+}
+
+/// Whether `name` is one of the predeclared Go types (`error`, `string`),
+/// which have none of the project's methods.
+pub fn is_go_predeclared_type(name: &str) -> bool {
+    GO_BUILTIN_FIELD_TYPES.contains(&name)
+}
+
+/// Whether the Go file `file_path` binds a parameter or local named like a
+/// standard-library package from a call of one of `functions` (`log :=
+/// global.GetSlogger()`, `var log = global.GetSlogger()`), read with the
+/// scope reader resolution reads it with: what the function is declared to
+/// return decides whether a call through it may reach the project's
+/// methods ([`go_local_value`]). `None` for a file that can't be read.
+pub fn go_file_takes_stdlib_named_local_from(
+    file_path: &str,
+    functions: &std::collections::BTreeSet<String>,
+    context: &dyn ResolutionContext,
+) -> Option<bool> {
+    let facts = context.source_facts(file_path)?;
+    Some(facts.go_scope_index().declarations().any(|(name, decls)| {
+        crate::resolver::is_go_stdlib_package(name)
+            && decls.iter().any(|decl| {
+                decl.source_call
+                    .as_ref()
+                    .is_some_and(|call| functions.contains(&call.function))
+            })
+    }))
 }
 
 /// The project packages a Go file dot-imports (`import .

@@ -8434,6 +8434,47 @@ pub fn go_stdlib_named_var_group_call_reaches_its_method_once_its_source_returns
         .edge_after("function stop", "calls", "method Logger::Info")
 }
 
+/// The same call drops its method once the function is declared to
+/// return an alias, in another file of its package, of a type from outside
+/// the project: the result names no outside package itself.
+pub fn go_stdlib_named_local_call_drops_its_method_once_its_source_returns_an_outside_alias() -> Case
+{
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("global/logger.go", GO_GLOBAL_LOGGER)
+        .file(
+            "global/alias.go",
+            "package global\n\nimport \"go.uber.org/zap\"\n\ntype ZapLogger = zap.Logger\n",
+        )
+        .file(
+            "global/get.go",
+            "package global\n\nfunc GetSlogger() *Logger { return nil }\n",
+        )
+        .file("cmd/web.go", GO_STOP_LOGGING)
+        .write(
+            "global/get.go",
+            "package global\n\nfunc GetSlogger() *ZapLogger { return nil }\n",
+        )
+        .edge_before("function stop", "calls", "method Logger::Info")
+        .no_edge_after("function stop", "calls", "method Logger::Info")
+}
+
+/// The same call reaches its package's method once the file declaring the
+/// function, whose result was a type from outside the project, is removed.
+pub fn go_stdlib_named_local_call_reaches_its_method_once_its_outside_source_is_removed() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("global/logger.go", GO_GLOBAL_LOGGER)
+        .file(
+            "global/get.go",
+            "package global\n\nimport \"go.uber.org/zap\"\n\nfunc GetSlogger() *zap.SugaredLogger { return nil }\n",
+        )
+        .file("cmd/web.go", GO_STOP_LOGGING)
+        .remove("global/get.go")
+        .no_edge_before("function stop", "calls", "method Logger::Info")
+        .edge_after("function stop", "calls", "method Logger::Info")
+}
+
 /// A package-level variable declared through `v2.`, which first names only
 /// the standard library's `"math/rand/v2"`, then also the project's
 /// `site/v2` once its file imports it too: the package can no longer be

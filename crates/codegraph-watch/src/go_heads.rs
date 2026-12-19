@@ -43,7 +43,8 @@ use anyhow::Result;
 use codegraph_core::source_file::{SourceText, read_stored_source};
 use codegraph_core::types::{Language, Node, NodeKind, UnresolvedRef};
 use codegraph_resolve::go_packages::{
-    GoFileScopes, GoOwnersWords, HEAD_ROW_KEY_PREFIX, HeadEntry, HeadRow, head_row_key,
+    GoOwnersWords, HEAD_ROW_KEY_PREFIX, HeadEntry, HeadRow, go_file_takes_stdlib_named_local_from,
+    go_function_first_result, head_row_key, is_go_outside_import_path, is_go_predeclared_type,
     is_go_reference_through_an_outside_package, is_go_stdlib_named_local_call_at,
     is_go_stdlib_package_name, package_dir_of,
 };
@@ -177,36 +178,44 @@ struct Change {
     new_results: Results,
 }
 
-/// What a Go file's functions say they return, by name (`GetSlogger` ->
-/// `SugaredLogger () *zap.SugaredLogger`), with the file's imports, which
-/// read a result's qualifier.
+/// What a Go file's functions say they return first, as the rule for a
+/// local named like a standard-library package reads it (`GetSlogger` ->
+/// `zap.SugaredLogger`), with what reads such a result: the file's import
+/// specs, which bind its qualifier, and its type aliases, which may name a
+/// type from outside the project.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct Results {
     functions: BTreeMap<String, Vec<String>>,
-    imports: BTreeSet<String>,
+    /// The import specs as written (`zap "go.uber.org/zap"`), sorted.
+    imports: Vec<String>,
+    aliases: BTreeSet<String>,
 }
+
+/// A function's first result with the import paths its qualifier is bound
+/// to in the function's file.
+type FirstResult = (String, Vec<String>);
 
 impl Results {
     fn of(nodes: &[Node]) -> Self {
         let mut results = Self::default();
         for node in nodes.iter().filter(|node| node.language == Language::Go) {
             match node.kind {
-                NodeKind::Function => results
-                    .functions
-                    .entry(node.name.clone())
-                    .or_default()
-                    .push(format!(
-                        "{} {}",
-                        node.return_type.as_deref().unwrap_or_default(),
-                        node.signature.as_deref().unwrap_or_default()
-                    )),
-                NodeKind::Import => {
-                    results.imports.insert(format!(
-                        "{} {} {}",
-                        node.name,
-                        node.qualified_name,
-                        node.signature.as_deref().unwrap_or_default()
-                    ));
+                NodeKind::Function => {
+                    if let Some(named) = go_function_first_result(node) {
+                        results
+                            .functions
+                            .entry(node.name.clone())
+                            .or_default()
+                            .push(named);
+                    }
+                }
+                NodeKind::Import => results.imports.push(
+                    node.signature
+                        .clone()
+                        .unwrap_or_else(|| format!("{:?}", node.name)),
+                ),
+                NodeKind::TypeAlias => {
+                    results.aliases.insert(node.name.clone());
                 }
                 _ => {}
             }
@@ -214,25 +223,98 @@ impl Results {
         for facts in results.functions.values_mut() {
             facts.sort();
         }
+        results.imports.sort();
         results
     }
 
-    /// The functions whose results `self` and `other` say differently, and
-    /// when the imports differ every one whose signature writes a qualifier.
-    fn moved(&self, other: &Self) -> BTreeSet<String> {
-        let imports_moved = self.imports != other.imports;
-        let qualified = |facts: Option<&Vec<String>>| {
-            facts.is_some_and(|facts| facts.iter().any(|fact| fact.contains('.')))
-        };
+    /// Each function's first results, each with the import paths the file
+    /// binds its qualifier to, as resolution reads the file's imports.
+    fn facts(&self) -> BTreeMap<&str, Vec<FirstResult>> {
+        let mut bindings: HashMap<String, Vec<String>> = HashMap::new();
+        if !self.imports.is_empty()
+            && self
+                .functions
+                .values()
+                .flatten()
+                .any(|named| named.contains('.'))
+        {
+            let text = format!("package p\n\nimport (\n{}\n)\n", self.imports.join("\n"));
+            for import in
+                codegraph_resolve::import_resolver::extract_import_mappings(&text, Language::Go)
+            {
+                bindings
+                    .entry(import.local_name)
+                    .or_default()
+                    .push(import.source);
+            }
+        }
         self.functions
-            .keys()
-            .chain(other.functions.keys())
-            .filter(|name| {
-                let (before, after) = (self.functions.get(*name), other.functions.get(*name));
-                before != after || (imports_moved && (qualified(before) || qualified(after)))
+            .iter()
+            .map(|(name, results)| {
+                let facts = results
+                    .iter()
+                    .map(|named| {
+                        let mut sources = named
+                            .split_once('.')
+                            .and_then(|(qualifier, _)| bindings.get(qualifier).cloned())
+                            .unwrap_or_default();
+                        sources.sort();
+                        (named.clone(), sources)
+                    })
+                    .collect();
+                (name.as_str(), facts)
             })
-            .cloned()
             .collect()
+    }
+
+    /// The functions whose first results `self` and `other` say
+    /// differently, of those `judged` may read as having none of the
+    /// project's methods on either side ([`may_have_no_project_methods`]):
+    /// a function whose results only ever name the project's own types
+    /// moves no local's answer.
+    fn moved(
+        &self,
+        other: &Self,
+        mut judged: impl FnMut(&FirstResult) -> bool,
+    ) -> BTreeSet<String> {
+        let (before, after) = (self.facts(), other.facts());
+        let mut out = BTreeSet::new();
+        for name in before.keys().chain(after.keys()) {
+            let (old, new) = (before.get(name), after.get(name));
+            if old != new
+                && old
+                    .into_iter()
+                    .chain(new)
+                    .flatten()
+                    .any(|result| judged(result))
+            {
+                out.insert((*name).to_string());
+            }
+        }
+        out
+    }
+}
+
+/// Whether a function's first result, as [`Results::facts`] gives it, may be
+/// one the rule for a local named like a standard-library package reads as
+/// having none of the project's methods: a predeclared type, a type through
+/// an import of a package from outside the project (`outside`) or through a
+/// name more than one import is bound to, or a type `aliases` may declare
+/// as an alias, which may name such a type. A qualifier bound to no import
+/// reads as a type resolution can't tell, which keeps the project's
+/// methods.
+fn may_have_no_project_methods(
+    (named, sources): &FirstResult,
+    outside: impl Fn(&str) -> bool,
+    mut aliases: impl FnMut(&str) -> bool,
+) -> bool {
+    match named.split_once('.') {
+        None => is_go_predeclared_type(named) || aliases(named),
+        Some((_, name)) => match sources.as_slice() {
+            [] => false,
+            [source] => outside(source) || aliases(name),
+            _ => true,
+        },
     }
 }
 
@@ -278,7 +360,37 @@ impl GoChanges {
         let new_methods = new.map_or_else(BTreeSet::new, |(_, _, nodes)| go_methods(nodes));
         let old_results = Results::of(old_nodes);
         let new_results = new.map_or_else(Results::default, |(_, _, nodes)| Results::of(nodes));
-        let sources: Vec<String> = old_results.moved(&new_results).into_iter().collect();
+        // The calls into a function whose result moved, read while their
+        // edges still lead to it: of every function a result could read as
+        // having no project method, any import not the project's by its
+        // path taken for one from outside it (the module table is read at
+        // the refresh, which judges again).
+        let mut aliases: HashMap<String, bool> = HashMap::new();
+        let mut alias = |name: &str| -> bool {
+            if old_results.aliases.contains(name) || new_results.aliases.contains(name) {
+                return true;
+            }
+            if let Some(known) = aliases.get(name) {
+                return *known;
+            }
+            let found = store.nodes_by_name(name).is_ok_and(|nodes| {
+                nodes
+                    .iter()
+                    .any(|node| node.language == Language::Go && node.kind == NodeKind::TypeAlias)
+            });
+            aliases.insert(name.to_string(), found);
+            found
+        };
+        let sources: Vec<String> = old_results
+            .moved(&new_results, |result| {
+                may_have_no_project_methods(
+                    result,
+                    |source| !(source.starts_with('.') || source.contains("/internal/")),
+                    &mut alias,
+                )
+            })
+            .into_iter()
+            .collect();
         if !sources.is_empty() {
             for site in store.reference_sites_of_edges_to_named_targets(&sources)? {
                 self.calling_files.insert(site.file_path);
@@ -288,7 +400,7 @@ impl GoChanges {
             && new_row.is_none()
             && old_methods.is_empty()
             && new_methods.is_empty()
-            && sources.is_empty()
+            && old_results == new_results
         {
             return Ok(());
         }
@@ -573,6 +685,10 @@ pub(crate) fn go_refresh(
             refresh.rows.insert(path.clone(), change.new_row.clone());
         }
     }
+    // Resolution's own readers answer the lane's questions, over the
+    // store this sync has written.
+    let context = StoreResolutionContext::new(store, project_root.to_string_lossy())
+        .with_max_file_size(max_file_size);
     let values = moved_values(changes);
     if !values.is_empty() {
         value_sites(
@@ -587,19 +703,10 @@ pub(crate) fn go_refresh(
     }
     let seeds = seeds(changes);
     let moved = moved_methods(changes);
-    let sources: BTreeSet<String> = changes
-        .changes
-        .values()
-        .flat_map(|change| change.old_results.moved(&change.new_results))
-        .collect();
+    let sources = result_sources(store, &context, changes)?;
     if !sources.is_empty() {
         refresh.files.extend(source_dependents(
-            store,
-            project_root,
-            max_file_size,
-            changes,
-            &sources,
-            &unchanged,
+            store, &context, changes, &sources, &unchanged,
         )?);
     }
     if seeds.is_empty() && moved.is_empty() {
@@ -621,10 +728,6 @@ pub(crate) fn go_refresh(
                 .values()
                 .flat_map(|change| change.old_row.iter().chain(&change.new_row)),
         );
-        // Resolution's own readers answer the retry's questions, over the
-        // store this sync has written.
-        let context = StoreResolutionContext::new(store, project_root.to_string_lossy())
-            .with_max_file_size(max_file_size);
         refresh
             .sites
             .extend(waiting_sites(store, &context, rows, &moved, &unchanged)?);
@@ -670,6 +773,69 @@ pub(crate) fn go_refresh(
     Ok(refresh)
 }
 
+/// The functions whose first result moved in a sync's changed files, of
+/// those whose result, before the change or after it, may read as having
+/// none of the project's methods ([`may_have_no_project_methods`]): through
+/// an import resolution reads as a package from outside the project, or a
+/// type an alias of the project may declare.
+fn result_sources(
+    store: &Store,
+    context: &StoreResolutionContext<'_>,
+    changes: &GoChanges,
+) -> Result<BTreeSet<String>> {
+    let mut sources = BTreeSet::new();
+    if changes
+        .changes
+        .values()
+        .all(|change| change.old_results == change.new_results)
+    {
+        return Ok(sources);
+    }
+    // The aliases the changed files declared before the change, which the
+    // store no longer holds, and the ones any file declares now.
+    let changed_aliases: BTreeSet<&str> = changes
+        .changes
+        .values()
+        .flat_map(|change| {
+            change
+                .old_results
+                .aliases
+                .iter()
+                .chain(&change.new_results.aliases)
+        })
+        .map(String::as_str)
+        .collect();
+    let mut stored_aliases: HashMap<String, bool> = HashMap::new();
+    let mut alias = |name: &str| -> bool {
+        if changed_aliases.contains(name) {
+            return true;
+        }
+        if let Some(known) = stored_aliases.get(name) {
+            return *known;
+        }
+        let found = store.nodes_by_name(name).is_ok_and(|nodes| {
+            nodes
+                .iter()
+                .any(|node| node.language == Language::Go && node.kind == NodeKind::TypeAlias)
+        });
+        stored_aliases.insert(name.to_string(), found);
+        found
+    };
+    for (path, change) in &changes.changes {
+        if change.old_results == change.new_results {
+            continue;
+        }
+        sources.extend(change.old_results.moved(&change.new_results, |result| {
+            may_have_no_project_methods(
+                result,
+                |source| is_go_outside_import_path(source, path, context),
+                &mut alias,
+            )
+        }));
+    }
+    Ok(sources)
+}
+
 /// The methods a sync's changed files came to declare or no longer declare,
 /// by name, with the types that declare them (`Fetch` -> `Store`).
 fn moved_methods(changes: &GoChanges) -> BTreeMap<String, BTreeSet<String>> {
@@ -691,11 +857,13 @@ fn moved_methods(changes: &GoChanges) -> BTreeMap<String, BTreeSet<String>> {
 /// package from a call of one of `sources`, functions whose declared result
 /// changed: those whose edges led into one of them before the change, or
 /// that hold a parked call of one's name, read through the scope reader
-/// resolution uses.
+/// resolution uses. A file is read first for a line that holds a source's
+/// name, an `=` and a standard-library package's name, as every such
+/// binding is written (`log := global.GetSlogger()`, `var log = …`, `log =
+/// …` in a `var ( … )` group); only then are its scopes read.
 fn source_dependents(
     store: &Store,
-    project_root: &Path,
-    max_file_size: u64,
+    context: &StoreResolutionContext<'_>,
     changes: &GoChanges,
     sources: &BTreeSet<String>,
     unchanged: &impl Fn(&str) -> bool,
@@ -705,7 +873,7 @@ fn source_dependents(
     for reference in store
         .unresolved_refs_by_names(&names)?
         .into_iter()
-        .chain(store.unresolved_refs_of_language_by_members(Language::Go, &names)?)
+        .chain(go_refs_by_members(store, sources)?)
     {
         if reference.language == Language::Go {
             candidates.insert(reference.file_path);
@@ -716,14 +884,42 @@ fn source_dependents(
         if !unchanged(&path) || !path.ends_with(".go") {
             continue;
         }
-        let Some(text) = read_text(project_root, &path, max_file_size) else {
+        let Some(facts) = codegraph_resolve::types::ResolutionContext::source_facts(context, &path)
+        else {
             continue;
         };
-        if GoFileScopes::read(&text).takes_stdlib_named_local_from(sources) {
+        if !may_bind_from(facts.source(), sources) {
+            continue;
+        }
+        if go_file_takes_stdlib_named_local_from(&path, sources, context) == Some(true) {
             out.insert(path);
         }
     }
     Ok(out)
+}
+
+/// Whether a line of `text` holds a word of `functions`, an `=` and a word
+/// that is a standard-library package's name: what every declaration
+/// binding such a name from a call of one is written with.
+fn may_bind_from(text: &str, functions: &BTreeSet<String>) -> bool {
+    text.lines().any(|line| {
+        if !line.contains('=') {
+            return false;
+        }
+        let mut function = false;
+        let mut stdlib = false;
+        for word in line
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|word| !word.is_empty())
+        {
+            function |= functions.contains(word);
+            stdlib |= is_go_stdlib_package_name(word);
+            if function && stdlib {
+                return true;
+            }
+        }
+        false
+    })
 }
 
 /// The type and value names whose declarations reach a type, read from the
@@ -1140,6 +1336,108 @@ mod tests {
             BTreeSet::from(["cache", "server", "store"].map(str::to_string))
         );
         assert!(moved_values(&typed).is_empty());
+    }
+
+    fn results(functions: &[(&str, &str)], imports: &[&str], aliases: &[&str]) -> Results {
+        let mut out = Results::default();
+        for (name, named) in functions {
+            out.functions
+                .entry((*name).to_string())
+                .or_default()
+                .push((*named).to_string());
+        }
+        out.imports = imports.iter().map(|spec| (*spec).to_string()).collect();
+        out.aliases = aliases.iter().map(|alias| (*alias).to_string()).collect();
+        out
+    }
+
+    /// A function's first result moves a local's answer only when it moved
+    /// and, before or after, may read as having none of the project's
+    /// methods: a predeclared type, a type through an outside import or
+    /// through a name two imports share, or a type an alias may be. A
+    /// retargeted import moves the results written through it.
+    #[test]
+    fn a_function_moves_only_a_result_that_may_have_no_project_methods() {
+        let outside = |source: &str| source == "go.uber.org/zap";
+        let judged = |result: &FirstResult| {
+            may_have_no_project_methods(result, outside, |name: &str| name == "ZapLogger")
+        };
+        let zap = "\"go.uber.org/zap\"";
+        let before = results(
+            &[
+                ("GetSlogger", "zap.SugaredLogger"),
+                ("Level", "string"),
+                ("Store", "Store"),
+                ("Open", "Store"),
+                ("Alias", "Store"),
+            ],
+            &[zap],
+            &[],
+        );
+        let after = results(
+            &[
+                ("GetSlogger", "Logger"),
+                ("Level", "int"),
+                ("Store", "Cache"),
+                ("Open", "Store"),
+                ("Alias", "ZapLogger"),
+            ],
+            &[zap],
+            &[],
+        );
+        assert_eq!(
+            before.moved(&after, judged),
+            BTreeSet::from(["Alias", "GetSlogger", "Level"].map(str::to_string))
+        );
+        // The same result through an import bound to the project's package.
+        let retargeted = results(
+            &[("GetSlogger", "zap.SugaredLogger")],
+            &["zap \"example.com/app/zap\""],
+            &[],
+        );
+        let outside_zap = results(&[("GetSlogger", "zap.SugaredLogger")], &[zap], &[]);
+        assert_eq!(
+            outside_zap.moved(&retargeted, judged),
+            BTreeSet::from(["GetSlogger".to_string()])
+        );
+        let project_zap = results(
+            &[("GetSlogger", "zap.Store")],
+            &["zap \"example.com/app/zap\""],
+            &[],
+        );
+        assert!(retargeted.moved(&project_zap, judged).is_empty());
+        // Two imports under one name can't be told apart.
+        let twice = results(
+            &[("Get", "v2.Op")],
+            &["\"example.com/app/site/v2\"", "\"math/rand/v2\""],
+            &[],
+        );
+        assert_eq!(
+            twice.moved(&Results::default(), judged),
+            BTreeSet::from(["Get".to_string()])
+        );
+    }
+
+    #[test]
+    fn a_binding_is_looked_for_on_a_line_with_the_function_an_equals_and_a_package_name() {
+        let functions = BTreeSet::from(["GetSlogger".to_string()]);
+        assert!(may_bind_from("\tlog := global.GetSlogger()\n", &functions));
+        assert!(may_bind_from(
+            "var (\n\tlog = global.GetSlogger()\n)\n",
+            &functions
+        ));
+        assert!(!may_bind_from(
+            "\tlogger := global.GetSlogger()\n",
+            &functions
+        ));
+        assert!(!may_bind_from(
+            "\tlog.Info(global.GetSlogger())\n",
+            &functions
+        ));
+        assert!(!may_bind_from(
+            "\tlog := global.Other()\n\tGetSlogger()\n",
+            &functions
+        ));
     }
 
     #[test]
