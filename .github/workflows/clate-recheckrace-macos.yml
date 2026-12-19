@@ -1,0 +1,158 @@
+name: PR-RECHECKRACE macOS check 1
+
+# A throwaway verification, never merged. The pushed commit is the PR head
+# (CAND) plus this workflow, nothing else. One macos-15 job (the label of
+# CI's macOS Watcher job) checks out CAND, runs the macOS Watcher job's
+# `cargo test -p codegraph-watch --locked symlink` 5 times, then the
+# hand-off test alone 20 times, and uploads every log.
+on:
+  push:
+    branches: ["perf/clate-recheckrace-mac-1"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: clate-recheckrace-macos-1
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+  RUST_BACKTRACE: "1"
+  CAND: c5f8ba406c46d389b6e962ccd318ae11271b9ddc
+  CAND_TREE: 36941364cc27ce0d3d6572397e3e9a42da889f0e
+  WORKFLOW: .github/workflows/clate-recheckrace-macos.yml
+  T: watcher::tests::symlink_recheck_hands_on_no_retargeted_file_link_the_watcher_leaves_alone
+
+jobs:
+  cand:
+    name: Head c5f8ba40
+    runs-on: macos-15
+    timeout-minutes: 150
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: The branch is the head plus this workflow; check out the head
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/out"
+          mkdir -p "$out"
+          {
+            git log --format='%H %T %P %s' -n 2 HEAD
+            git diff --name-status HEAD~1 HEAD
+          } | tee "$out/head.txt"
+          test "$(git rev-parse HEAD~1)" = "$CAND"
+          test "$(git rev-parse 'HEAD~1^{tree}')" = "$CAND_TREE"
+          test "$(git rev-list --parents -n 1 HEAD | wc -w | tr -d ' ')" -eq 2
+          test "$(git diff --name-status HEAD~1 HEAD)" = "$(printf 'A\t%s' "$WORKFLOW")"
+          git checkout --quiet --detach "$CAND"
+          test "$(git rev-parse HEAD)" = "$CAND"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$CAND_TREE"
+          test -z "$(git status --porcelain)"
+          echo "checked out $(git log -1 --format='%H %T %s')" | tee -a "$out/head.txt"
+
+      - name: Install Rust toolchain
+        id: toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-09-12
+        with:
+          toolchain: 1.98.0
+
+      - name: Cache Rust inputs
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: cargo-home-${{ runner.os }}-${{ runner.arch }}
+          cache-targets: false
+          save-if: false
+
+      - name: Record the runner
+        run: |
+          set +e
+          {
+            sw_vers
+            echo "image=${ImageOS:-unset} ${ImageVersion:-unset}"
+            echo "arch=$(uname -m) cpus=$(sysctl -n hw.ncpu) memsize=$(sysctl -n hw.memsize)"
+            echo "TMPDIR=${TMPDIR:-unset}"
+            echo "load=$(sysctl -n vm.loadavg)"
+            rustc -V
+            cargo -V
+          } | tee "$RUNNER_TEMP/out/runner.txt"
+          exit 0
+
+      - name: Build the codegraph-watch tests
+        id: build
+        timeout-minutes: 40
+        run: |
+          set -o pipefail
+          cargo test -p codegraph-watch --locked --no-run 2>&1 | tee "$RUNNER_TEMP/out/build.log"
+
+      - name: The macOS Watcher job's codegraph-watch symlink tests, 5 runs
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 60
+        run: |
+          # GitHub runs bash with -e; a failing run must not end the step.
+          set +e
+          out="$RUNNER_TEMP/out"
+          export CODEGRAPH_MCP_REGISTRY_DIR="$RUNNER_TEMP/mcp-registry"
+          mkdir -p "$CODEGRAPH_MCP_REGISTRY_DIR"
+          for i in 1 2 3 4 5; do
+            log="$out/suite-$i.log"
+            start=$SECONDS
+            cargo test -p codegraph-watch --locked symlink > "$log" 2>&1
+            rc=$?
+            counts=$(awk '/^test result:/ { p += $4; f += $6; ig += $8; n++ } END { printf "passed=%d failed=%d ignored=%d results=%d", p, f, ig, n }' "$log")
+            hand=$(grep -E "^test $T \.\.\. " "$log" | sed -E 's/^.* \.\.\. //' | tr '\n' ' ')
+            failed=$(grep -E '^test .* \.\.\. FAILED$' "$log" | sed -E 's/^test //; s/ \.\.\. FAILED$//' | tr '\n' ' ')
+            echo "suite run=$i rc=$rc $counts hand_off=${hand:-none} seconds=$((SECONDS - start)) failed=[${failed}]" | tee -a "$out/summary.txt"
+          done
+          exit 0
+
+      - name: The hand-off test alone, 20 runs
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 30
+        run: |
+          set +e
+          out="$RUNNER_TEMP/out"
+          export CODEGRAPH_MCP_REGISTRY_DIR="$RUNNER_TEMP/mcp-registry"
+          mkdir -p "$CODEGRAPH_MCP_REGISTRY_DIR"
+          i=1
+          while [ "$i" -le 20 ]; do
+            log="$out/alone-$i.log"
+            cargo test -p codegraph-watch --locked --lib -- --exact "$T" > "$log" 2>&1
+            rc=$?
+            res=$(grep -E "^test $T \.\.\. " "$log" | sed -E 's/^.* \.\.\. //' | tr '\n' ' ')
+            panic=$(grep -m1 -A2 'panicked at' "$log" | tr '\n' ' ' | cut -c1-240)
+            echo "alone run=$i rc=$rc result=${res:-none} panic=${panic:-none}" | tee -a "$out/summary.txt"
+            i=$((i + 1))
+          done
+          echo "registry entries: $(find "$CODEGRAPH_MCP_REGISTRY_DIR" -mindepth 1 | wc -l | tr -d ' ')" | tee -a "$out/summary.txt"
+          exit 0
+
+      - name: Verdict
+        if: ${{ !cancelled() }}
+        run: |
+          set -uo pipefail
+          s="$RUNNER_TEMP/out/summary.txt"
+          suite_ok=$(grep -cE '^suite run=[0-9]+ rc=0 .* failed=0 ' "$s" || true)
+          alone_ok=$(grep -cE '^alone run=[0-9]+ rc=0 result=ok ' "$s" || true)
+          echo "suite_ok=$suite_ok/5 alone_ok=$alone_ok/20" | tee -a "$s"
+          test "$suite_ok" -eq 5 && test "$alone_ok" -eq 20
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: clate-recheckrace-macos-1-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/out
+          retention-days: 30
+          if-no-files-found: warn
