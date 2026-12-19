@@ -11989,6 +11989,237 @@ mod tests {
         );
     }
 
+    /// One step of a [`TargetPruneProject`]'s setup or change. A path under
+    /// `proj/` is in the project, any other beside it.
+    #[cfg(target_os = "linux")]
+    #[derive(Debug, Clone, Copy)]
+    enum TargetStep {
+        /// A link at the first path to the second, a path beside the project.
+        Link(&'static str, &'static str),
+        /// A file holding this text, its directories made.
+        Write(&'static str, &'static str),
+        /// A file removed.
+        Remove(&'static str),
+        /// A directory removed with everything in it.
+        RemoveDir(&'static str),
+    }
+
+    /// A project holding `a.ts`, with a directory of its own beside it, for
+    /// a link the scan prunes for what it leads to ([`target_prune_case`]).
+    #[cfg(target_os = "linux")]
+    struct TargetPruneProject {
+        dir: crate::sync::tests::TestDir,
+        outside: LinkTarget,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl TargetPruneProject {
+        fn new(name: &str) -> Self {
+            let dir = crate::sync::tests::TestDir::new(name);
+            fs::write(dir.path().join("a.ts"), "export const a = 1;\n").unwrap();
+            Self {
+                dir,
+                outside: LinkTarget::new(name),
+            }
+        }
+
+        fn root(&self) -> &Path {
+            self.dir.path()
+        }
+
+        fn at(&self, path: &str) -> PathBuf {
+            match path.strip_prefix("proj/") {
+                Some(rest) => self.root().join(rest),
+                None => self.outside.0.join(path),
+            }
+        }
+
+        /// Take `steps` in order; `false` when no symlink can be made here.
+        fn apply(&self, steps: &[TargetStep]) -> bool {
+            for &step in steps {
+                match step {
+                    TargetStep::Link(at, target) => {
+                        let at = self.at(at);
+                        fs::create_dir_all(at.parent().unwrap()).unwrap();
+                        if !symlink_at(&self.at(target), &at, true) {
+                            return false;
+                        }
+                    }
+                    TargetStep::Write(at, text) => {
+                        let at = self.at(at);
+                        fs::create_dir_all(at.parent().unwrap()).unwrap();
+                        fs::write(at, text).unwrap();
+                    }
+                    TargetStep::Remove(at) => fs::remove_file(self.at(at)).unwrap(),
+                    TargetStep::RemoveDir(at) => fs::remove_dir_all(self.at(at)).unwrap(),
+                }
+            }
+            true
+        }
+    }
+
+    /// A live watcher (inotify, the links read again every 200 ms) over a
+    /// [`TargetPruneProject`]: `before` is taken before the index is built
+    /// and the watcher starts, `change` once the watcher has handled its
+    /// setup. The change is to what a link the scan prunes for what it leads
+    /// to leads to, beside the project, so no event reports it and nothing
+    /// but the recheck can notice it. Within [`LINK_CASE_WITHIN`] of the
+    /// change the watched index must equal a fresh index of the disk, its
+    /// graph and its record of the links it follows ([`graph_rows`]). Skipped
+    /// as root.
+    #[cfg(target_os = "linux")]
+    fn target_prune_case(case: &str, before: &[TargetStep], change: &[TargetStep]) {
+        use std::os::unix::fs::MetadataExt as _;
+        let watch = TargetPruneProject::new(&format!("tprune-{case}-watch"));
+        if fs::metadata(watch.root()).unwrap().uid() == 0 {
+            eprintln!("running as root: the target prune link cases skip");
+            return;
+        }
+        if !watch.apply(before) {
+            return;
+        }
+        crate::sync::sync_project_once(watch.root()).expect("index the watched project");
+        let (completed, on_sync_complete) = sync_completions();
+        let watcher = ProjectWatcher::start(
+            watch.root(),
+            WatchOptions {
+                debounce: Duration::from_millis(50),
+                // No periodic full reconcile: the case is what the watcher
+                // notices of the change itself.
+                drift_sentinel: None,
+                on_sync_complete: Some(on_sync_complete),
+                ..rechecking()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        fence_setup_events(watch.root(), &completed);
+
+        let fresh = TargetPruneProject::new(&format!("tprune-{case}-fresh"));
+        fs::copy(
+            watch.root().join(SETUP_FENCE),
+            fresh.root().join(SETUP_FENCE),
+        )
+        .unwrap();
+        assert!(
+            fresh.apply(before) && fresh.apply(change),
+            "the watched project's links could be made"
+        );
+        crate::sync::sync_project_once(fresh.root()).expect("index the fresh project");
+        let fresh = graph_rows(fresh.root(), &fresh.outside.0);
+        assert_ne!(
+            graph_rows(watch.root(), &watch.outside.0),
+            fresh,
+            "[{case}] the change is one the index must follow"
+        );
+
+        completed.lock().unwrap().clear();
+        assert!(watch.apply(change));
+        let deadline = Instant::now() + LINK_CASE_WITHIN;
+        let mut checked = 0;
+        let converged = loop {
+            let syncs = completed.lock().unwrap().len();
+            if syncs > checked {
+                checked = syncs;
+                if graph_rows(watch.root(), &watch.outside.0) == fresh {
+                    break true;
+                }
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let syncs = completed.lock().unwrap().clone();
+        watcher.stop();
+        if !converged {
+            let rows = graph_rows(watch.root(), &watch.outside.0);
+            let watch_only = rows
+                .iter()
+                .filter(|row| !fresh.contains(row))
+                .collect::<Vec<_>>();
+            let fresh_only = fresh
+                .iter()
+                .filter(|row| !rows.contains(row))
+                .collect::<Vec<_>>();
+            panic!(
+                "[{case}] {LINK_CASE_WITHIN:?} after the change the watched index is not a fresh \
+                 index of the disk; syncs run: {syncs:?}; watch-only rows: {watch_only:#?}; \
+                 fresh-only rows: {fresh_only:#?}"
+            );
+        }
+    }
+
+    /// `src/build`, a link named `build` below `src/`, dangles when the index
+    /// is built, so the scan prunes it; then its target `sb` appears as a
+    /// directory holding source, and a fresh index follows the link.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_src_build_link_whose_target_appears_is_followed_under_a_live_watcher() {
+        let _env = crate::test_env::env_guard();
+        target_prune_case(
+            "srcbuild-appears",
+            &[TargetStep::Link("proj/src/build", "sb")],
+            &[TargetStep::Write("sb/t.ts", "export const t = 1;\n")],
+        );
+    }
+
+    /// The same link at `src/build` in `ext/`, the directory beside the
+    /// project that its followed link `ext` leads to, where the watch walk
+    /// never meets it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_src_build_link_below_a_followed_link_whose_target_appears_under_a_live_watcher() {
+        let _env = crate::test_env::env_guard();
+        target_prune_case(
+            "ext-srcbuild-appears",
+            &[
+                TargetStep::Write("ext/e.ts", "export const e = 1;\n"),
+                TargetStep::Link("proj/ext", "ext"),
+                TargetStep::Link("ext/src/build", "xsb"),
+            ],
+            &[TargetStep::Write("xsb/t.ts", "export const t = 1;\n")],
+        );
+    }
+
+    /// `wtl` leads to `wtx`, a linked worktree beside the project, so the
+    /// scan prunes it; then `wtx` loses its `.git` pointer, and a fresh index
+    /// follows the link.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_to_a_linked_worktree_that_loses_its_git_pointer_is_followed_under_a_live_watcher() {
+        let _env = crate::test_env::env_guard();
+        target_prune_case(
+            "worktree-pointer-goes",
+            &[
+                TargetStep::Write("wtx/w.ts", "export const w = 1;\n"),
+                TargetStep::Write("wtx/.git", "gitdir: /nowhere/repo/.git/worktrees/wtx\n"),
+                TargetStep::Link("proj/wtl", "wtx"),
+            ],
+            &[TargetStep::Remove("wtx/.git")],
+        );
+    }
+
+    /// `src/bazel-gen.ts`, named by a default glob, leads to a directory, so
+    /// the scan prunes it; then the directory is replaced by a source file,
+    /// and a fresh index holds the link as that file.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_glob_named_link_whose_directory_turns_into_a_source_file_under_a_live_watcher() {
+        let _env = crate::test_env::env_guard();
+        target_prune_case(
+            "glob-dir-to-file",
+            &[
+                TargetStep::Write("bzf/t.ts", "export const t = 1;\n"),
+                TargetStep::Link("proj/src/bazel-gen.ts", "bzf"),
+            ],
+            &[
+                TargetStep::RemoveDir("bzf"),
+                TargetStep::Write("bzf", "export const g = 1;\n"),
+            ],
+        );
+    }
+
     /// A recording watcher ([`fenced_recording_watcher`]) that reads its links
     /// again every 20 ms and counts what the recheck does, with the watch
     /// calls its relinks make.
@@ -12204,15 +12435,17 @@ mod tests {
     }
 
     /// A tree holding a link for each rule the scan prunes by name past
-    /// `ignore_dirs` itself, with the links the scan follows beside them:
-    /// pruned are `bazel-out` and `src/pkg.egg-info` (directory links a
-    /// default glob names), `wtlink` (a link to a linked worktree), `wt/inner`
-    /// (a link in a nested linked worktree), `game/addons` (a Godot project's
-    /// `addons`) and `build`; followed are `ext`, `addons` (first-party: no
+    /// `ignore_dirs` itself, with the links the scan follows beside them.
+    /// Pruned by their names alone, and never met, are `game/addons` (a Godot
+    /// project's `addons`) and `build`; `wt/inner` (a link in a nested linked
+    /// worktree) is never met either, as the scan prunes `wt`. Pruned for what
+    /// they lead to, and met, are `bazel-out` and `src/pkg.egg-info`
+    /// (directory links a default glob names) and `wtlink` (a link to a linked
+    /// worktree). Followed are `ext`, `addons` (first-party: no
     /// `project.godot` beside it), `src/build/gen` (in a `build` below `src/`)
     /// and `lib/src/build` (a link named `build` below `src/`); `bazel-gone`,
     /// dangling, is no directory, so the scan meets it and does not follow
-    /// it. Returns the outside directories the pruned links lead to, or
+    /// it. Returns the outside directories the links never met lead to, or
     /// `None` when no symlink can be made.
     #[cfg(unix)]
     fn name_pruned_link_tree(root: &Path, outside: &Path) -> Option<Vec<PathBuf>> {
@@ -12228,8 +12461,9 @@ mod tests {
         .unwrap();
         fs::write(root.join("wt/src/w.ts"), "export const w = 1;\n").unwrap();
         let followed = ["lib", "firstparty", "gen", "gen2"];
-        let pruned = ["bazel", "eggs", "wt2", "inner", "plugins", "out"];
-        for target in followed.iter().chain(&pruned) {
+        let by_target = ["bazel", "eggs", "wt2"];
+        let unmet = ["inner", "plugins", "out"];
+        for target in followed.iter().chain(&by_target).chain(&unmet) {
             fs::create_dir_all(outside.join(target)).unwrap();
             fs::write(
                 outside.join(target).join(format!("{target}.ts")),
@@ -12258,62 +12492,59 @@ mod tests {
         links
             .iter()
             .all(|(target, at)| symlink_at(&outside.join(target), &root.join(at), true))
-            .then(|| pruned.iter().map(|target| outside.join(target)).collect())
+            .then(|| unmet.iter().map(|target| outside.join(target)).collect())
     }
 
-    /// The links of [`name_pruned_link_tree`] the scan prunes by name, and
-    /// those it meets.
+    /// The links of [`name_pruned_link_tree`] the scan never meets: pruned by
+    /// their names alone, or in a directory it prunes.
     #[cfg(unix)]
-    const NAME_PRUNED_LINKS: [&str; 6] = [
-        "bazel-out",
-        "build",
-        "game/addons",
-        "src/pkg.egg-info",
-        "wt/inner",
-        "wtlink",
-    ];
+    const UNMET_LINKS: [&str; 3] = ["build", "game/addons", "wt/inner"];
+    /// The links of [`name_pruned_link_tree`] the scan prunes for what they
+    /// lead to: it meets them.
     #[cfg(unix)]
-    const MET_LINKS: [&str; 5] = [
+    const BY_TARGET_LINKS: [&str; 3] = ["bazel-out", "src/pkg.egg-info", "wtlink"];
+    /// Every link of [`name_pruned_link_tree`] the scan meets.
+    #[cfg(unix)]
+    const MET_LINKS: [&str; 8] = [
         "addons",
         "bazel-gone",
+        "bazel-out",
         "ext",
         "lib/src/build",
         "src/build/gen",
+        "src/pkg.egg-info",
+        "wtlink",
     ];
 
     /// The scan prunes by name more than `ignore_dirs` names: a directory a
     /// default glob names, a linked worktree, a Godot project's `addons`; and
     /// less: a `build` below `src/`, an `addons` with no `project.godot`
-    /// beside it. The recheck reads the links as the scan prunes them: never
-    /// one it prunes, also when its target is made again, and each it meets
-    /// each round.
+    /// beside it. The recheck reads the links as the scan meets them: never
+    /// one it prunes by its name alone or never meets, also when its target
+    /// is made again, and each it meets each round, a link it prunes for what
+    /// it leads to as well.
     #[cfg(unix)]
     #[test]
-    fn symlink_recheck_never_reads_a_link_a_glob_a_worktree_or_godot_prunes() {
+    fn symlink_recheck_reads_a_link_pruned_for_its_target_and_never_one_pruned_by_name() {
         let _env = crate::test_env::env_guard();
         let dir = crate::sync::tests::TestDir::new("watch-recheck-pruned-rules");
         let outside = LinkTarget::new("recheck-pruned-rules");
-        let Some(pruned_targets) = name_pruned_link_tree(dir.path(), &outside.0) else {
+        let Some(unmet_targets) = name_pruned_link_tree(dir.path(), &outside.0) else {
             return;
         };
         let (watcher, synced, full, counts, heard) = rechecking_watcher(dir.path());
         let rounds = || counts.rounds.load(AtomicOrdering::SeqCst);
         // Each target made again is another directory: a read finds it.
-        for target in &pruned_targets {
+        for target in &unmet_targets {
             fs::rename(target, target.with_extension("old")).unwrap();
             fs::create_dir_all(target).unwrap();
         }
-        fs::write(
-            outside.0.join("wt2/.git"),
-            format!("gitdir: {}/main/.git/worktrees/wt2\n", outside.0.display()),
-        )
-        .unwrap();
         let from = rounds();
         let ran = wait_until(|| rounds() >= from + 5);
         watcher.stop();
         let reads = counts.reads.lock().unwrap().clone();
         assert!(ran, "five rounds ran");
-        for link in NAME_PRUNED_LINKS {
+        for link in UNMET_LINKS {
             assert_eq!(reads.get(link), None, "{link} is never read: {reads:?}");
         }
         for link in MET_LINKS {
@@ -12370,6 +12601,17 @@ mod tests {
             followed,
             BTreeSet::from(["addons", "ext", "lib/src/build", "src/build/gen"])
         );
+        for link in BY_TARGET_LINKS {
+            assert_eq!(
+                scan.unfollowed_links
+                    .iter()
+                    .find(|unfollowed| unfollowed.relative == link)
+                    .map(|unfollowed| unfollowed.kind),
+                Some(Some(LinkKind::Dir)),
+                "{link} is met as the directory link it is"
+            );
+        }
+        assert_eq!(scan.linked_worktrees, ["wt", "wtlink"]);
         let walked = collect_watch_tree(root, &policy)
             .1
             .iter()
@@ -12377,7 +12619,7 @@ mod tests {
             .collect::<Vec<_>>();
         let mut expected_walked = MET_LINKS
             .iter()
-            .chain(&NAME_PRUNED_LINKS)
+            .chain(&UNMET_LINKS)
             .filter(|link| !link.starts_with("wt/"))
             .map(|link| link.to_string())
             .collect::<Vec<_>>();
@@ -13372,6 +13614,66 @@ mod tests {
             recheck.changed(&reader),
             Some(vec!["ext".to_string()]),
             "another directory at the target's path"
+        );
+    }
+
+    /// `wtl` leads to `wtx`, a linked worktree beside the project, so the
+    /// scan prunes it for what it leads to and the recheck reads it. When
+    /// `wtx` loses its `.git` pointer the link reads differently, though it
+    /// leads to the same directory, and reading the links again follows it;
+    /// when the pointer comes back it reads differently again.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_recheck_reads_a_link_whose_target_stops_being_a_linked_worktree_as_changed() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-recheck-worktree-pointer");
+        let outside = LinkTarget::new("recheck-worktree-pointer");
+        let pointer = outside.0.join("wtx/.git");
+        fs::create_dir_all(outside.0.join("wtx")).unwrap();
+        fs::write(outside.0.join("wtx/w.ts"), "export const w = 1;\n").unwrap();
+        fs::write(&pointer, "gitdir: /nowhere/repo/.git/worktrees/wtx\n").unwrap();
+        if !symlink_at(&outside.0.join("wtx"), &dir.path().join("wtl"), true) {
+            return;
+        }
+        let paths = crate::sync::index_paths(dir.path()).unwrap();
+        let root = paths.project();
+        let policy = WatchPolicy::new(root);
+        let reader = LinkReader {
+            project_root: root,
+            counts: None,
+        };
+        let loaded = reload_links(&reader, &paths, &policy, Some(&LinkRecheck::default()));
+        assert!(
+            loaded.links.link_paths.is_empty(),
+            "the scan prunes wtl as a linked worktree"
+        );
+        assert!(
+            matches!(loaded.recheck.get("wtl"), Some(Some(_))),
+            "the recheck reads wtl"
+        );
+        assert_eq!(
+            loaded.recheck.changed(&reader),
+            None,
+            "read again, it reads the same"
+        );
+        fs::remove_file(&pointer).unwrap();
+        assert_eq!(
+            loaded.recheck.changed(&reader),
+            Some(vec!["wtl".to_string()]),
+            "wtx is no linked worktree now"
+        );
+        let next = reload_links(&reader, &paths, &policy, Some(&loaded.recheck));
+        assert_eq!(
+            next.links.link_paths,
+            BTreeSet::from(["wtl".to_string()]),
+            "the scan follows wtl now"
+        );
+        assert_eq!(next.recheck.changed(&reader), None);
+        fs::write(&pointer, "gitdir: /nowhere/repo/.git/worktrees/wtx\n").unwrap();
+        assert_eq!(
+            next.recheck.changed(&reader),
+            Some(vec!["wtl".to_string()]),
+            "wtx is a linked worktree again"
         );
     }
 
