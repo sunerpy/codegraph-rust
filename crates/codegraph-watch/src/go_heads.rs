@@ -49,6 +49,39 @@ use codegraph_resolve::go_packages::{
 use codegraph_store::Store;
 use codegraph_store::queries::{FileReferenceSite, ReferenceSite};
 
+#[cfg(test)]
+thread_local! {
+    /// The steps the method-set retry has taken on this thread ([`step!`]).
+    static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The sites the method-set retry has given on this thread.
+    static WAITING_SITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts `$n` steps of the method-set retry, in a test build only; other
+/// builds compile nothing. A check of one waiting call counts one, and so
+/// does each owner, layer name or called name the retry reads for it, so a
+/// retry whose steps grow with the owners for every call fails the tests
+/// that bound them, however loaded the machine is.
+macro_rules! step {
+    ($n:expr) => {
+        #[cfg(test)]
+        STEPS.with(|steps| steps.set(steps.get().saturating_add($n)));
+    };
+}
+
+/// The steps counted on this thread since the last call, which resets them.
+#[cfg(test)]
+pub(crate) fn take_steps() -> usize {
+    STEPS.with(|steps| steps.replace(0))
+}
+
+/// The sites the method-set retry gave on this thread since the last call,
+/// which resets them.
+#[cfg(test)]
+pub(crate) fn take_waiting_sites() -> usize {
+    WAITING_SITES.with(|sites| sites.replace(0))
+}
+
 /// Metadata key present when no sync left a Go dependent unrefreshed.
 pub const VERSION_KEY: &str = "go_heads_version";
 /// Value of [`VERSION_KEY`].
@@ -732,6 +765,7 @@ fn waiting_sites<'r>(
     let mut files: HashMap<String, Option<WaitingFile>> = HashMap::new();
     let mut results: HashMap<String, BTreeSet<String>> = HashMap::new();
     for reference in waiting {
+        step!(1);
         let Some((receiver, member)) = reference.reference_name.rsplit_once('.') else {
             continue;
         };
@@ -746,12 +780,14 @@ fn waiting_sites<'r>(
         // results of the calls on its way.
         let mut retry = false;
         for owner in owners {
+            step!(1);
             if go_receiver_may_name_type(receiver, owner) {
                 retry = true;
                 break;
             }
             let layer = reach.layer(owner, depth);
             for called in called_names(receiver) {
+                step!(1);
                 if !results.contains_key(called) {
                     let returned = store
                         .nodes_by_name(called)?
@@ -797,9 +833,10 @@ fn waiting_sites<'r>(
                             reference.line,
                             reference.col,
                         ))
-                        || owners
-                            .iter()
-                            .any(|owner| file.names_any(reach.layer(owner, depth)))
+                        || owners.iter().any(|owner| {
+                            step!(1);
+                            file.names_any(reach.layer(owner, depth))
+                        })
                 }
             };
         }
@@ -814,6 +851,8 @@ fn waiting_sites<'r>(
             });
         }
     }
+    #[cfg(test)]
+    WAITING_SITES.with(|count| count.set(count.get() + sites.len()));
     Ok(sites)
 }
 

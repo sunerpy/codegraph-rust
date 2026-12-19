@@ -13469,6 +13469,133 @@ pub(crate) mod tests {
         );
     }
 
+    /// A tree where `owners` types of package `h` gain a method `Describe`
+    /// in one new file, beside `files` files of `calls` parked
+    /// `nI.Describe()` calls each that no type reaches, and one call through
+    /// a parameter of the first type: the steps the method-set retry takes
+    /// for the sync that adds the methods, and that call's edges after it.
+    fn go_method_set_retry_steps(
+        owners: usize,
+        files: usize,
+        calls: usize,
+    ) -> (usize, Vec<String>) {
+        let dir = TestDir::new(&format!("go-mset-steps-{owners}"));
+        let db = default_db_path(dir.path()).unwrap();
+        let mut types = String::from("package h\n");
+        let mut methods = String::from("package h\n");
+        for owner in 0..owners {
+            types.push_str(&format!("\ntype T{owner} struct{{}}\n"));
+            methods.push_str(&format!("\nfunc (t *T{owner}) Describe() {{}}\n"));
+        }
+        let mut written: Vec<(String, String)> = vec![
+            (GO_MOD.0.to_string(), GO_MOD.1.to_string()),
+            ("h/types.go".to_string(), types),
+            (
+                "h/use.go".to_string(),
+                "package h\n\nfunc Use(t *T0) {\n\tt.Describe()\n}\n".to_string(),
+            ),
+        ];
+        for file in 0..files {
+            let mut body = format!("package noise\n\nfunc f{file}() {{\n");
+            for _ in 0..calls {
+                body.push_str(&format!("\tn{file}.Describe()\n"));
+            }
+            body.push_str("}\n");
+            written.push((format!("noise/n{file}.go"), body));
+        }
+        let files_ref: Vec<(&str, &str)> = written
+            .iter()
+            .map(|(path, body)| (path.as_str(), body.as_str()))
+            .collect();
+        write_files(dir.path(), &files_ref);
+        sync_changed_paths(dir.path(), &db, files_ref.iter().map(|(path, _)| *path)).unwrap();
+        write_files(dir.path(), &[("h/describe.go", methods.as_str())]);
+        crate::go_heads::take_steps();
+        sync_changed_paths(dir.path(), &db, ["h/describe.go"]).unwrap();
+        let steps = crate::go_heads::take_steps();
+        let calls = edge_projection(&db)
+            .into_iter()
+            .filter(|edge| edge.starts_with("h/use.go:Use -[calls]->"))
+            .map(|edge| edge.split(' ').take(3).collect::<Vec<_>>().join(" "))
+            .collect();
+        (steps, calls)
+    }
+
+    /// The method-set retry reads the types that came to declare a method
+    /// together, once, so each parked call of its name is tested once: twice
+    /// the types for the same 600 calls (more than the name lane's ceiling
+    /// of 500) is not twice the steps, and the one call a type reaches
+    /// links.
+    #[test]
+    fn the_go_method_set_retry_tests_each_waiting_call_once_however_many_types_gain_the_method() {
+        let (few, few_calls) = go_method_set_retry_steps(6, 20, 30);
+        let (many, many_calls) = go_method_set_retry_steps(12, 20, 30);
+        assert_eq!(
+            few_calls,
+            ["h/use.go:Use -[calls]-> h/describe.go:T0::Describe"]
+        );
+        assert_eq!(many_calls, few_calls);
+        assert!(few >= 600, "{few} steps for 600 waiting calls");
+        assert!(
+            many * 4 < few * 5,
+            "twice the owners took {many} steps against {few}"
+        );
+    }
+
+    /// A call written through an import of a package from outside the
+    /// project (testify's `assert.Equal`) never reaches a project method,
+    /// so the method-set retry leaves every one of them parked, however
+    /// many there are and though their file names the type that gains the
+    /// method; the call through a parameter of that type is retried and
+    /// links.
+    #[test]
+    fn the_go_method_set_retry_leaves_calls_through_an_outside_package_parked() {
+        let dir = TestDir::new("go-mset-outside");
+        let db = default_db_path(dir.path()).unwrap();
+        let mut test_file = String::from(
+            "package m\n\nimport (\n\t\"testing\"\n\n\t\"github.com/stretchr/testify/assert\"\n)\n\nfunc TestUser(t *testing.T) {\n\tvar u UserInfo\n\t_ = u\n",
+        );
+        for _ in 0..600 {
+            test_file.push_str("\tassert.Equal(t, 1, 1)\n");
+        }
+        test_file.push_str("}\n");
+        let files = [
+            GO_MOD,
+            ("m/user.go", "package m\n\ntype UserInfo struct{}\n"),
+            (
+                "m/check.go",
+                "package m\n\nfunc check(u *UserInfo) {\n\tu.Equal(1)\n}\n",
+            ),
+            ("m/user_test.go", test_file.as_str()),
+        ];
+        write_files(dir.path(), &files);
+        sync_changed_paths(dir.path(), &db, files.iter().map(|(path, _)| *path)).unwrap();
+        write_files(
+            dir.path(),
+            &[(
+                "m/equal.go",
+                "package m\n\nfunc (u UserInfo) Equal(v any) bool { return false }\n",
+            )],
+        );
+        crate::go_heads::take_waiting_sites();
+        sync_changed_paths(dir.path(), &db, ["m/equal.go"]).unwrap();
+        assert_eq!(crate::go_heads::take_waiting_sites(), 1);
+        let edges = edge_projection(&db);
+        assert!(
+            edges
+                .iter()
+                .any(|edge| edge
+                    .starts_with("m/check.go:check -[calls]-> m/equal.go:UserInfo::Equal")),
+            "{edges:#?}"
+        );
+        assert!(
+            !edges
+                .iter()
+                .any(|edge| edge.starts_with("m/user_test.go:TestUser -[calls]-> m/equal.go")),
+            "{edges:#?}"
+        );
+    }
+
     /// W4-GO-01: a sync failing after its mutations leaves the Go marker
     /// away, so the next sync, with nothing changed or with an unrelated
     /// change, re-resolves every Go file and rebuilds the rows: the call a
