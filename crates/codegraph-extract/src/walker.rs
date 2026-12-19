@@ -520,6 +520,28 @@ fn pascal_routine_index(nodes: &[Node]) -> HashMap<String, String> {
     index
 }
 
+/// Whether a Pascal `declClass` or `declIntf` head reads without an error,
+/// a missing token or an error inside one: its children up to the `)` that
+/// closes its parent list, or, with no list, up to its first member. The
+/// body is not the head: a member the grammar does not read (`procedure
+/// Exec; safecall;`) leaves the parents the head names.
+fn pascal_head_reads_cleanly(node: SyntaxNode<'_>) -> bool {
+    let mut cursor = node.walk();
+    let mut in_parents = false;
+    for child in node.children(&mut cursor) {
+        if child.is_error() || child.is_missing() || child.has_error() {
+            return false;
+        }
+        match child.kind() {
+            "(" => in_parents = true,
+            ")" if in_parents => return true,
+            kind if !in_parents && child.is_named() && !kind.starts_with('k') => return true,
+            _ => {}
+        }
+    }
+    true
+}
+
 /// The name a Pascal class or interface head's parent `typeref` is written
 /// with: a name or a dotted name as written, a generic one's without its
 /// type arguments; `None` for any other shape.
@@ -8883,9 +8905,10 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
     /// parent is named as written, its type arguments left out
     /// (`TList<Integer>` is `TList`, `Vcl.Forms.TForm` stays dotted). A head
     /// the tree reads with errors (`class sealed(TBase)`), and a parent of
-    /// another shape (`specialize TList<T>`), name none.
+    /// another shape (`specialize TList<T>`), name none; an error in the
+    /// body, after the head, leaves the head's parents named.
     fn extract_pascal_parents(&mut self, node: SyntaxNode<'tree>, class_id: &str) {
-        if !matches!(node.kind(), "declClass" | "declIntf") || node.has_error() {
+        if !matches!(node.kind(), "declClass" | "declIntf") || !pascal_head_reads_cleanly(node) {
             return;
         }
         let interface = node.kind() == "declIntf";
