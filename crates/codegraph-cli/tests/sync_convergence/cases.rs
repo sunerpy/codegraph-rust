@@ -7519,6 +7519,195 @@ pub fn swift_typed_property_follows_an_inherited_declaration() -> Case {
         )
 }
 
+/// Upstream #3213: a type's supertypes are its own header's. A nested type's
+/// conformance changing leaves an unchanged call on the outer type reaching
+/// no extension member, before and after.
+pub fn swift_nested_type_conformance_change_gives_the_outer_type_no_member() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Swift])
+        .file(
+            "App/Card.swift",
+            "extension View {\n    func cardStyle() -> Int { 1 }\n}\n",
+        )
+        .file(
+            "App/Home.swift",
+            "struct Home {\n    struct Row: View {\n    }\n}\n",
+        )
+        .file(
+            "App/Main.swift",
+            "func makeHome() -> Int {\n    return Home().cardStyle()\n}\n",
+        )
+        .write(
+            "App/Home.swift",
+            "struct Home {\n    struct Row: Shape {\n    }\n}\n",
+        )
+        .no_edge_before("function makeHome", "calls", "method View::cardStyle")
+        .no_edge_after("function makeHome", "calls", "method View::cardStyle")
+}
+
+/// Upstream #3213, the other direction: a nested type that comes to conform
+/// gives the outer type nothing.
+pub fn swift_nested_type_gains_a_conformance_the_outer_type_does_not_take() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Swift])
+        .file(
+            "App/Card.swift",
+            "extension View {\n    func cardStyle() -> Int { 1 }\n}\n",
+        )
+        .file(
+            "App/Home.swift",
+            "struct Home {\n    struct Row: Shape {\n    }\n}\n",
+        )
+        .file(
+            "App/Main.swift",
+            "func makeHome() -> Int {\n    return Home().cardStyle()\n}\n",
+        )
+        .write(
+            "App/Home.swift",
+            "struct Home {\n    struct Row: View {\n    }\n}\n",
+        )
+        .no_edge_before("function makeHome", "calls", "method View::cardStyle")
+        .no_edge_after("function makeHome", "calls", "method View::cardStyle")
+}
+
+/// Upstream #3213: a nested class that comes to inherit from `Base` does not
+/// make `Base`'s nested `State` the bare `State` an extension of the outer
+/// type, in another file, names.
+pub fn swift_nested_class_gains_a_superclass_the_outer_types_extension_does_not_see() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Swift])
+        .file(
+            "Sources/App/Base.swift",
+            "class Base {\n    enum State { case idle }\n}\nclass Other {\n}\n",
+        )
+        .file(
+            "Sources/App/Screen.swift",
+            "struct Screen {\n    class Helper: Other {}\n}\n",
+        )
+        .file(
+            "Sources/App/Screen+State.swift",
+            "extension Screen {\n    func reset(_ state: State) {}\n}\n",
+        )
+        .write(
+            "Sources/App/Screen.swift",
+            "struct Screen {\n    class Helper: Base {}\n}\n",
+        )
+        .no_edge_before("method Screen::reset", "references", "enum Base::State")
+        .no_edge_after("method Screen::reset", "references", "enum Base::State")
+}
+
+/// The same edit undone: the extension sees no `State` either way.
+pub fn swift_nested_class_loses_a_superclass_the_outer_types_extension_never_saw() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Swift])
+        .file(
+            "Sources/App/Base.swift",
+            "class Base {\n    enum State { case idle }\n}\nclass Other {\n}\n",
+        )
+        .file(
+            "Sources/App/Screen.swift",
+            "struct Screen {\n    class Helper: Base {}\n}\n",
+        )
+        .file(
+            "Sources/App/Screen+State.swift",
+            "extension Screen {\n    func reset(_ state: State) {}\n}\n",
+        )
+        .write(
+            "Sources/App/Screen.swift",
+            "struct Screen {\n    class Helper: Other {}\n}\n",
+        )
+        .no_edge_before("method Screen::reset", "references", "enum Base::State")
+        .no_edge_after("method Screen::reset", "references", "enum Base::State")
+}
+
+/// Upstream #3186: an unchanged trailing closure follows the overload that
+/// takes a function when two overloads trade their parameter types in
+/// another file.
+pub fn swift_closure_call_follows_overloads_trading_a_function_parameter() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Swift])
+        .file(
+            "Sources/App/Box.swift",
+            "final class Box {\n    func apply(_ value: Int) {}\n    func apply(_ body: () -> Void) {}\n}\n",
+        )
+        .file(
+            "Sources/App/Use.swift",
+            "final class Use {\n    func run(box: Box) {\n        box.apply { }\n    }\n}\n",
+        )
+        .write(
+            "Sources/App/Box.swift",
+            "final class Box {\n    func apply(_ value: () -> Void) {}\n    func apply(_ body: Int) {}\n}\n",
+        )
+        .edge_before(
+            "method Use::run",
+            "calls",
+            "method Box::apply @Sources/App/Box.swift:3",
+        )
+        .edge_after(
+            "method Use::run",
+            "calls",
+            "method Box::apply @Sources/App/Box.swift:2",
+        )
+        .no_edge_after(
+            "method Use::run",
+            "calls",
+            "method Box::apply @Sources/App/Box.swift:3",
+        )
+}
+
+/// The same trade undone: an unchanged value argument follows the overload
+/// that takes a value.
+pub fn swift_value_call_follows_overloads_trading_a_function_parameter() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Swift])
+        .file(
+            "Sources/App/Box.swift",
+            "final class Box {\n    func apply(_ value: () -> Void) {}\n    func apply(_ body: Int) {}\n}\n",
+        )
+        .file(
+            "Sources/App/Use.swift",
+            "final class Use {\n    func run(box: Box) {\n        box.apply(1)\n    }\n}\n",
+        )
+        .write(
+            "Sources/App/Box.swift",
+            "final class Box {\n    func apply(_ value: Int) {}\n    func apply(_ body: () -> Void) {}\n}\n",
+        )
+        .edge_before(
+            "method Use::run",
+            "calls",
+            "method Box::apply @Sources/App/Box.swift:3",
+        )
+        .edge_after(
+            "method Use::run",
+            "calls",
+            "method Box::apply @Sources/App/Box.swift:2",
+        )
+        .no_edge_after(
+            "method Use::run",
+            "calls",
+            "method Box::apply @Sources/App/Box.swift:3",
+        )
+}
+
+/// Upstream #2689: a local declared through `try!` keeps its constructed
+/// type when another file's type comes to declare a method of the name the
+/// unchanged call writes.
+pub fn swift_try_initialized_local_keeps_its_type_beside_a_new_namesake() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Swift])
+        .file(
+            "Sources/App/Decoys.swift",
+            "final class Archive {\n}\n",
+        )
+        .file(
+            "Sources/App/Types.swift",
+            "final class Storage {\n    init(path: String) throws {}\n    func store(_ v: Int) {}\n}\n",
+        )
+        .file(
+            "Sources/App/Screen.swift",
+            "final class Screen {\n    func a() { let x = try! Storage(path: \"x\"); x.store(1) }\n}\n",
+        )
+        .write(
+            "Sources/App/Decoys.swift",
+            "final class Archive {\n    func store(_ v: Int) {}\n}\n",
+        )
+        .edge_throughout("method Screen::a", "calls", "method Storage::store")
+        .no_edge_after("method Screen::a", "calls", "method Archive::store")
+}
+
 /// Upstream #2323 (W4-GO-01): a method a receiver's type promotes from a
 /// type it embeds follows the embedding, changed in another file of the
 /// package.

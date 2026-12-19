@@ -9893,6 +9893,89 @@ pub(crate) mod tests {
         }
     }
 
+    fn swift_head_rows(db: &Path) -> Vec<(String, String)> {
+        Store::open(db)
+            .unwrap()
+            .project_metadata_with_prefix(
+                codegraph_resolve::swift_type_visibility::HEAD_ROW_KEY_PREFIX,
+            )
+            .unwrap()
+    }
+
+    /// A Swift head row's supertypes are those of the type's own header
+    /// (upstream #3213): an index whose marker is the version before, with
+    /// the row that version wrote for a type naming no supertype of its own
+    /// (its nested class's superclass read as its own), rebuilds every row on
+    /// its next sync, an unrelated edit, as a fresh index writes them.
+    #[test]
+    fn an_index_at_the_previous_swift_head_version_rebuilds_its_rows() {
+        let base = (
+            "Sources/App/Base.swift",
+            "class Base {\n    enum State { case idle }\n}\n",
+        );
+        let screen = (
+            "Sources/App/Screen.swift",
+            "struct Screen {\n    class Helper: Base {}\n\n    var state: State?\n}\n",
+        );
+        let dir = TestDir::new("swift-heads-previous-version");
+        let db = default_db_path(dir.path()).unwrap();
+        let initial = [base, screen, SWIFT_SPARE];
+        write_files(dir.path(), &initial);
+        sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+        let rows = swift_head_rows(&db);
+        let screen_row = |rows: &[(String, String)]| {
+            rows.iter()
+                .find(|(key, _)| key.ends_with(screen.0))
+                .and_then(|(_, value)| {
+                    codegraph_resolve::swift_type_visibility::HeadRow::decode(value)
+                })
+                .expect("Screen.swift's row")
+        };
+        let own = screen_row(&rows);
+        let screen_entry = own
+            .entries
+            .iter()
+            .find(|entry| entry.qualified_name == "Screen")
+            .expect("Screen's entry")
+            .clone();
+        assert!(
+            screen_entry.supertypes.is_empty(),
+            "Screen's header names no supertype: {screen_entry:?}"
+        );
+        {
+            let mut stale = own.clone();
+            for entry in &mut stale.entries {
+                if entry.qualified_name == "Screen" {
+                    entry.supertypes = vec!["Base".to_string()];
+                }
+            }
+            let store = Store::open(&db).unwrap();
+            store
+                .set_project_metadata(
+                    &codegraph_resolve::swift_type_visibility::head_row_key(screen.0),
+                    &stale.encode(),
+                )
+                .unwrap();
+            store
+                .set_project_metadata(crate::swift_heads::VERSION_KEY, "2")
+                .unwrap();
+        }
+        write_files(dir.path(), &[SWIFT_SPARE_EDITED]);
+        sync_changed_paths(dir.path(), &db, [SWIFT_SPARE_EDITED.0]).unwrap();
+        assert_eq!(
+            swift_marker(&db),
+            Some(crate::swift_heads::VERSION.to_string())
+        );
+        assert_eq!(swift_head_rows(&db), rows);
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges(
+                "swift-heads-previous-version-fresh",
+                &[base, screen, SWIFT_SPARE_EDITED]
+            )
+        );
+    }
+
     fn objc_marker(db: &Path) -> Option<String> {
         Store::open(db)
             .unwrap()

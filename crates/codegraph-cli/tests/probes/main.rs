@@ -33,6 +33,7 @@ mod scan_scope;
 mod self_loops;
 mod sfc_elements;
 mod support;
+mod swift_calls;
 mod ts_dispatch;
 mod ts_hierarchy;
 
