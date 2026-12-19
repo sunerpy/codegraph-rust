@@ -115,15 +115,162 @@ fn declaration_keyword() -> &'static Regex {
     })
 }
 
-/// A declaration's inheritance clause (upstream `INHERITANCE_CLAUSE`):
-/// `struct HomeView: View, Sendable {` → `View, Sendable`.
+/// A declaration's header, from its keyword to the brace that opens its
+/// body, with its inheritance clause if it has one (upstream #3339
+/// `INHERITANCE_CLAUSE`): `struct HomeView: View, Sendable {` → `View,
+/// Sendable`. Matched from the declaration's own keyword only: the first
+/// lines of a type with no clause hold its members, and a nested type's
+/// clause there (`struct User { enum CodingKeys: String, CodingKey {`) is not
+/// the outer type's.
 fn inheritance_clause() -> &'static Regex {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
     PATTERN.get_or_init(|| {
         js_regex(
-            r"(?-u:\b)(?:class|struct|enum|actor|protocol|extension)\s+[A-Za-z_][A-Za-z0-9_.]*\s*(?:<[^{}]*?>)?\s*:\s*([^{]*?)\s*(?:(?-u:\b)where(?-u:\b)[^{]*)?\{",
+            r"^(?:class|struct|enum|actor|protocol|extension)\s+[A-Za-z_][A-Za-z0-9_.]*\s*(?:<[^{}]*?>)?\s*(?::\s*([^{]*?))?\s*(?:(?-u:\b)where(?-u:\b)[^{]*)?\{",
         )
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The steps [`blank_swift_comments_and_strings`] has taken on this
+    /// thread ([`step!`]).
+    static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts `$n` steps of reading a head's text, in a test build only: each
+/// character the reader looks at, a closing quote's `#`s included. The tests
+/// bound the steps by the text's length, so a reading that grows faster than
+/// its input fails them however loaded the machine is.
+macro_rules! step {
+    ($n:expr) => {
+        #[cfg(test)]
+        STEPS.with(|steps| steps.set(steps.get().saturating_add($n)));
+    };
+}
+
+/// `text` with its Swift comments and string literals blanked, line ends
+/// kept (upstream #3339 `blankSwiftCommentsAndStrings`): line comments,
+/// block comments (which nest), `"…"`, multi-line `"""…"""` and raw `#"…"#`
+/// strings. A keyword, colon or brace written in a comment or in an
+/// attribute's message is no part of a declaration's header. One pass: a
+/// raw string's closing quote is tested against the `#`s written right
+/// after it, which belong to that quote alone.
+fn blank_swift_comments_and_strings(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let len = chars.len();
+    let mut out = chars.clone();
+    let starts = |at: usize, with: &str| {
+        let mut i = at;
+        for c in with.chars() {
+            step!(1);
+            if chars.get(i) != Some(&c) {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    };
+    let blank = |out: &mut Vec<char>, from: usize, to: usize| {
+        for c in &mut out[from..to.min(len)] {
+            if *c != '\n' && *c != '\r' {
+                *c = ' ';
+            }
+        }
+    };
+    let mut i = 0;
+    while i < len {
+        if starts(i, "//") {
+            let stop = chars[i..]
+                .iter()
+                .position(|&c| {
+                    step!(1);
+                    c == '\n'
+                })
+                .map_or(len, |at| i + at);
+            blank(&mut out, i, stop);
+            i = stop;
+            continue;
+        }
+        if starts(i, "/*") {
+            let mut depth = 0usize;
+            let mut j = i;
+            loop {
+                if starts(j, "/*") {
+                    depth += 1;
+                    j += 2;
+                } else if starts(j, "*/") {
+                    depth -= 1;
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+                if depth == 0 || j >= len {
+                    break;
+                }
+            }
+            blank(&mut out, i, j);
+            i = j;
+            continue;
+        }
+        let mut hashes = 0;
+        while chars.get(i + hashes) == Some(&'#') {
+            step!(1);
+            hashes += 1;
+        }
+        if chars.get(i + hashes) != Some(&'"') {
+            i += hashes.max(1);
+            continue;
+        }
+        // A raw string (`#"…"#`) ends only at its own count of `#`s, and
+        // its backslashes escape nothing.
+        let multiline = starts(i + hashes, "\"\"\"");
+        let quotes = if multiline { 3 } else { 1 };
+        let closes_at = |j: usize| {
+            (j..j + quotes + hashes).all(|k| {
+                step!(1);
+                chars.get(k) == Some(if k < j + quotes { &'"' } else { &'#' })
+            })
+        };
+        let mut j = i + hashes + quotes;
+        while j < len && !closes_at(j) {
+            step!(1);
+            if !multiline && chars[j] == '\n' {
+                break;
+            }
+            j += if hashes == 0 && chars[j] == '\\' {
+                2
+            } else {
+                1
+            };
+        }
+        j = if closes_at(j) {
+            j + quotes + hashes
+        } else {
+            j.min(len)
+        };
+        blank(&mut out, i, j);
+        i = j;
+    }
+    out.into_iter().collect()
+}
+
+/// `text` with every run of whitespace (JavaScript's `\s`) one space.
+fn collapse_space(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_space = false;
+    for c in text.chars() {
+        if crate::dart_scope::is_js_space(c) {
+            if !in_space {
+                out.push(' ');
+            }
+            in_space = true;
+        } else {
+            out.push(c);
+            in_space = false;
+        }
+    }
+    out
 }
 
 /// `<Success>` / `<Key, [Value]>`: one level of nesting is all a qualifier
@@ -221,11 +368,25 @@ pub fn declares_extension(facts: &SourceFacts, node: &Node) -> bool {
 
 /// The supertypes a declaration's own head names, last segments with their
 /// generic arguments dropped: `View`, `Sendable` for `struct HomeView: View,
-/// Sendable {` (upstream `declaredSupertypes`).
+/// Sendable {` (upstream `declaredSupertypes`). The head is its first seven
+/// lines within its span, comments and strings blanked, from the keyword
+/// past its attributes and modifiers to the brace opening its body (#3339).
 pub fn head_supertypes(facts: &SourceFacts, node: &Node) -> Vec<String> {
-    let head = head_text(facts, node, 6);
+    let first = line_of(facts, node.start_line).unwrap_or("");
+    let column = usize::try_from(node.start_column).unwrap_or(0);
+    let mut parts: Vec<&str> = vec![first.get(column..).unwrap_or("")];
+    for line in node.start_line + 1..=node.end_line.min(node.start_line + 6) {
+        if let Some(text) = line_of(facts, line) {
+            parts.push(text);
+        }
+    }
+    let head = collapse_space(&blank_swift_comments_and_strings(&parts.join("\n")));
+    // The declaration's keyword comes after its attributes and modifiers.
+    let Some(keyword) = declaration_keyword().find(&head) else {
+        return Vec::new();
+    };
     let Some(clause) = inheritance_clause()
-        .captures(&head)
+        .captures(&head[keyword.start()..])
         .and_then(|captures| captures.get(1))
     else {
         return Vec::new();
@@ -1036,6 +1197,72 @@ mod tests {
             ["ObservableObject"]
         );
         assert!(head_supertypes(&lines, &node(NodeKind::Enum, "Plain", 6, 7)).is_empty());
+    }
+
+    /// Upstream #3213: a header's clause is its own, read from its keyword
+    /// past comments and attribute strings, never a nested type's.
+    #[test]
+    fn a_head_names_only_its_own_clause() {
+        let text = "struct Screen {\n    class Helper: Base {}\n    var state: State\n}\n// struct Decoy: Base {\n@available(*, deprecated) /* enum Decoy: Base { /* nested */ } */\nstruct LineComment {\n}\n@available(*, deprecated, message: \"\"\"\n    use class Decoy: Base {\n    \"\"\")\nstruct Multiline {\n}\n@available(*, deprecated, message: #\"class Decoy: Base { \\\"#)\nstruct Raw {\n}\n@available(*, deprecated, message: \"a \\\"class Decoy: Other {\\\" b\") // class Decoy: Other {\nfinal class Child<T>:\n    Base\nwhere T: Equatable {\n    class Helper: Other {}\n}\n";
+        let lines = facts(text);
+        assert!(head_supertypes(&lines, &node(NodeKind::Struct, "Screen", 1, 4)).is_empty());
+        assert!(head_supertypes(&lines, &node(NodeKind::Struct, "LineComment", 6, 8)).is_empty());
+        assert!(head_supertypes(&lines, &node(NodeKind::Struct, "Multiline", 9, 13)).is_empty());
+        assert!(head_supertypes(&lines, &node(NodeKind::Struct, "Raw", 14, 16)).is_empty());
+        assert_eq!(
+            head_supertypes(&lines, &node(NodeKind::Class, "Child", 17, 22)),
+            ["Base"]
+        );
+    }
+
+    #[test]
+    fn comments_and_strings_are_blanked_and_line_ends_kept() {
+        assert_eq!(
+            blank_swift_comments_and_strings("a /* b /* c */ d */ e // f\ng \"h\\\"i\" j"),
+            "a                   e     \ng        j"
+        );
+        assert_eq!(
+            blank_swift_comments_and_strings("x ##\"a\"#b\"## y"),
+            "x            y"
+        );
+        assert_eq!(
+            blank_swift_comments_and_strings("\"\"\"\none\n\"\"\" z"),
+            "   \n   \n    z"
+        );
+        // An unclosed string ends at its line; an unclosed comment at the
+        // text's end.
+        assert_eq!(blank_swift_comments_and_strings("\"ab\nc"), "   \nc");
+        assert_eq!(blank_swift_comments_and_strings("/* a\nb"), "    \n ");
+    }
+
+    /// The reading is linear in the text: every input, shaped to make a
+    /// raw string's close or a nested comment rescan, takes at most a few
+    /// steps per character.
+    #[test]
+    fn blanking_takes_steps_in_proportion_to_the_text() {
+        let n = 2_000;
+        let hashes = "#".repeat(n);
+        let inputs = [
+            format!("{hashes}\"{}", "\"".repeat(n)),
+            format!("{hashes}\"{}", "\"#".repeat(n)),
+            format!("{hashes}\"\"\"{}", "\"\"\"#".repeat(n)),
+            format!("{}{}", "/*".repeat(n), "*/".repeat(n)),
+            "#".repeat(n * 2),
+            "\\\"".repeat(n),
+            "//".repeat(n),
+            format!("\"{}\"", "a".repeat(n * 2)),
+        ];
+        for input in inputs {
+            let chars = input.chars().count();
+            STEPS.with(|steps| steps.set(0));
+            let out = blank_swift_comments_and_strings(&input);
+            let steps = STEPS.with(std::cell::Cell::get);
+            assert_eq!(out.chars().count(), chars);
+            assert!(
+                steps <= 8 * chars + 8,
+                "{steps} steps for {chars} characters"
+            );
+        }
     }
 
     #[test]
