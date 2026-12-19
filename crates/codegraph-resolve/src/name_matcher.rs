@@ -6096,6 +6096,10 @@ pub enum PatternCheck {
     /// on to end in a comma is a keyword argument inside a call
     /// (`prefix=IPNetwork(…),`, upstream #2169 `(?![^\n]*,\s*$)`).
     PythonStatement,
+    /// A Swift constructor call a local is declared through `try` or `await`
+    /// with, its pattern ending at the call's `(`: no member follows it
+    /// (upstream #2689 `SWIFT_UNCHAINED_CALL`, [`swift_call_unchained`]).
+    SwiftUnchainedCall,
 }
 
 impl PatternCheck {
@@ -6112,8 +6116,42 @@ impl PatternCheck {
                     .rfind(',')
                     .is_some_and(|comma| rest[comma + 1..].trim().is_empty())
             }
+            Self::SwiftUnchainedCall => whole
+                .end()
+                .checked_sub(1)
+                .and_then(|open| text.get(open..))
+                .is_some_and(swift_call_unchained),
         }
     }
+}
+
+/// Whether the Swift call whose argument list `text` opens (at its `(`) has
+/// no member after it (upstream #2689 `SWIFT_UNCHAINED_CALL`): the list
+/// closes, with two levels of nested parentheses at most, and no `.` or `?.`
+/// follows; or no `)` is written after the `(` at all, the arguments going
+/// on below. One pass over `text`.
+fn swift_call_unchained(text: &str) -> bool {
+    let mut depth = 0usize;
+    for (at, c) in text.char_indices() {
+        match c {
+            '(' => {
+                depth += 1;
+                if depth > 3 {
+                    break;
+                }
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    let rest = text[at + 1..].trim_start_matches(crate::dart_scope::is_js_space);
+                    let rest = rest.strip_prefix('?').unwrap_or(rest);
+                    return !rest.starts_with('.');
+                }
+            }
+            _ => {}
+        }
+    }
+    !text.contains(')')
 }
 
 /// The receiver-type patterns of `language`, each with the check its match
@@ -6193,10 +6231,37 @@ fn local_receiver_type_patterns_tagged(language: Language, r: &str) -> Vec<(Rege
             format!(r"\b([A-Z][\w.]*)\s*{TYPE_ARGS}\??\s+{r}\b\s*[=;,)]"),
             format!(r"\bforeach\s*\(\s*([A-Z][\w.]*)\s*{TYPE_ARGS}\??\s+{r}\s+in\b"),
         ],
-        Language::Swift => vec![
-            format!(r"\b{r}\b\s*=\s*([A-Z][\w.]*)\s*\("),
-            format!(r"\b{r}\b\s*:\s*([A-Z][\w.]*)"),
-        ],
+        Language::Swift => {
+            let mut out: Vec<(Regex, PatternCheck)> = Vec::new();
+            for (src, check) in [
+                // let lg = Logger(...), with type arguments too: `let p =
+                // Pool<String>(…)` (upstream #2689).
+                (
+                    format!(r"\b{r}\b\s*=\s*([A-Z][\w.]*)\s*{TYPE_ARGS}\("),
+                    PatternCheck::None,
+                ),
+                // ...and through `try` / `try!` / `try?` / `await` where the
+                // line declares the local and no member follows the call:
+                // `let storage = try! DiskStorage.Backend<String>(…)`. Not a
+                // bare assignment (`channel = try ServerBootstrap(…)` goes on
+                // into `.bind(…)` below, a value of another type), nor a
+                // constructor a member follows (`try! Realm().write { … }`
+                // is what `write` returns).
+                (
+                    format!(
+                        r"\b(?:let|var)\s+{r}\b\s*=\s*(?:try[!?]\s*|(?:try|await)\s+)+([A-Z][\w.]*)\s*{TYPE_ARGS}\("
+                    ),
+                    PatternCheck::SwiftUnchainedCall,
+                ),
+                // let lg: Logger / a parameter.
+                (format!(r"\b{r}\b\s*:\s*([A-Z][\w.]*)"), PatternCheck::None),
+            ] {
+                if let Ok(re) = Regex::new(&src) {
+                    out.push((re, check));
+                }
+            }
+            return out;
+        }
         // CFML (upstream #1155): `svc = new UserService()` / `new
         // path.to.UserService()` (the type is the last segment; the path
         // tells same-named components apart, `cfml_scope::typed_receiver_call`),
@@ -6463,12 +6528,20 @@ pub(crate) fn infer_local_receiver_declaration(
             return None;
         }
         let declared = |re: &Regex, check: PatternCheck| {
-            let caps = re.captures(line)?;
-            let (whole, m) = (caps.get(0)?, caps.get(1)?);
-            if !check.passes(line, whole, m) {
-                return None;
+            let read = |caps: regex::Captures<'_>| {
+                let (whole, m) = (caps.get(0)?, caps.get(1)?);
+                if !check.passes(line, whole, m) {
+                    return None;
+                }
+                normalize_inferred_type_name(m.as_str()).map(|ty| (ty, m.as_str().to_string()))
+            };
+            // A Swift declaration a member call follows is no match, and
+            // the pattern tries the line's next declaration, as upstream's
+            // look-ahead does.
+            if check == PatternCheck::SwiftUnchainedCall {
+                return re.captures_iter(line).find_map(read);
             }
-            normalize_inferred_type_name(m.as_str()).map(|ty| (ty, m.as_str().to_string()))
+            read(re.captures(line)?)
         };
         // C#'s patterns, in their order, without compiling them for the
         // receiver ([`csharp_receiver_capture`]).
