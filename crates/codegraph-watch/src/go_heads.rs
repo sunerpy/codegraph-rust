@@ -48,9 +48,10 @@ use codegraph_core::source_file::{SourceText, read_stored_source};
 use codegraph_core::types::{Language, Node, NodeKind, UnresolvedRef};
 use codegraph_resolve::go_packages::{
     GoOwnersWords, HEAD_ROW_KEY_PREFIX, HeadEntry, HeadRow, go_file_takes_stdlib_named_local_from,
-    go_function_first_result, go_text_may_bind_stdlib_named_local_from, head_row_key,
-    is_go_outside_import_path, is_go_predeclared_type, is_go_reference_through_an_outside_package,
-    is_go_stdlib_named_local_call_at, is_go_stdlib_package_name, package_dir_of,
+    go_function_first_result, go_qualifier_names_a_dir, go_text_may_bind_stdlib_named_local_from,
+    head_row_key, is_go_outside_import_path, is_go_predeclared_type,
+    is_go_reference_through_an_outside_package, is_go_stdlib_named_local_call_at,
+    is_go_stdlib_package_name, package_dir_of,
 };
 use codegraph_resolve::{RefView, StoreResolutionContext};
 use codegraph_store::Store;
@@ -701,10 +702,26 @@ pub(crate) fn go_refresh(
     }
     let seeds = seeds(changes);
     let moved = moved_methods(changes);
-    let sources = result_sources(store, &context, changes)?;
+    let mut sources = result_sources(store, &context, changes)?;
+    // The functions whose result is an alias a changed file moved, and the
+    // files whose edges lead into them: their own files did not change.
+    let aliased = alias_result_functions(store, &context, changes)?;
+    let mut calling_files = BTreeSet::new();
+    if !aliased.is_empty() {
+        let names: Vec<String> = aliased.iter().cloned().collect();
+        for site in store.reference_sites_of_edges_to_named_targets(&names)? {
+            calling_files.insert(site.file_path);
+        }
+        sources.extend(aliased);
+    }
     if !sources.is_empty() {
         refresh.files.extend(source_dependents(
-            store, &context, changes, &sources, &unchanged,
+            store,
+            &context,
+            changes,
+            &sources,
+            &calling_files,
+            &unchanged,
         )?);
     }
     if seeds.is_empty() && moved.is_empty() {
@@ -834,6 +851,90 @@ fn result_sources(
     Ok(sources)
 }
 
+/// The type aliases a sync's changed files moved, by name, with the
+/// directories of the packages declaring them: an alias whose entry changed
+/// (it came or went, its target or the import its target is written through
+/// did) or that a struct, an interface or a defined type of the name became,
+/// or became one of. What a function returning one returns first is read
+/// through that declaration ([`may_have_no_project_methods`]'s alias), in a
+/// file the function's own `Results` don't hold.
+fn moved_aliases(changes: &GoChanges) -> BTreeMap<String, BTreeSet<String>> {
+    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (path, change) in &changes.changes {
+        let aliases: BTreeSet<&String> = change
+            .old_results
+            .aliases
+            .iter()
+            .chain(&change.new_results.aliases)
+            .collect();
+        if aliases.is_empty() {
+            continue;
+        }
+        let old = entries_by_name(change.old_row.as_ref());
+        let new = entries_by_name(change.new_row.as_ref());
+        for name in aliases {
+            if old.get(name.as_str()) != new.get(name.as_str())
+                || change.old_results.aliases.contains(name)
+                    != change.new_results.aliases.contains(name)
+            {
+                out.entry(name.clone())
+                    .or_default()
+                    .insert(package_dir_of(path));
+            }
+        }
+    }
+    out
+}
+
+/// The Go functions declared to return first an alias [`moved_aliases`]
+/// gives: by its bare name in the alias's package, or through a qualifier
+/// their file binds to that package. Read from the functions whose
+/// signature writes the name, so as many as write it; one pass over the
+/// project's Go functions when many aliases moved at once.
+fn alias_result_functions(
+    store: &Store,
+    context: &StoreResolutionContext<'_>,
+    changes: &GoChanges,
+) -> Result<BTreeSet<String>> {
+    const PER_NAME: usize = 32;
+    let aliases = moved_aliases(changes);
+    let mut out = BTreeSet::new();
+    if aliases.is_empty() {
+        return Ok(out);
+    }
+    let functions: Vec<Node> = if aliases.len() <= PER_NAME {
+        let mut found: BTreeMap<String, Node> = BTreeMap::new();
+        for name in aliases.keys() {
+            for node in store.nodes_of_kind_whose_signature_holds(NodeKind::Function, name)? {
+                found.insert(node.id.clone(), node);
+            }
+        }
+        found.into_values().collect()
+    } else {
+        store.nodes_of_kinds_in_languages(&[NodeKind::Function], &[Language::Go])?
+    };
+    for node in functions {
+        if node.language != Language::Go || out.contains(&node.name) {
+            continue;
+        }
+        let Some(named) = go_function_first_result(&node) else {
+            continue;
+        };
+        let returns_one = match named.split_once('.') {
+            None => aliases
+                .get(&named)
+                .is_some_and(|dirs| dirs.contains(&package_dir_of(&node.file_path))),
+            Some((qualifier, name)) => aliases.get(name).is_some_and(|dirs| {
+                go_qualifier_names_a_dir(qualifier, &node.file_path, context, dirs)
+            }),
+        };
+        if returns_one {
+            out.insert(node.name);
+        }
+    }
+    Ok(out)
+}
+
 /// The methods a sync's changed files came to declare or no longer declare,
 /// by name, with the types that declare them (`Fetch` -> `Store`).
 fn moved_methods(changes: &GoChanges) -> BTreeMap<String, BTreeSet<String>> {
@@ -853,8 +954,10 @@ fn moved_methods(changes: &GoChanges) -> BTreeMap<String, BTreeSet<String>> {
 
 /// The unchanged Go files that bind a local named like a standard-library
 /// package from a call of one of `sources`, functions whose declared result
-/// changed: those whose edges led into one of them before the change, or
-/// that hold a parked call of one's name, read through the scope reader
+/// changed or names an alias that moved: those whose edges led into one of
+/// them before the change (`calling_files` for the latter, whose edges a
+/// sync leaves), or that hold a parked call of one's name, read through the
+/// scope reader
 /// resolution uses. A file's text is tested first for a binding the scope
 /// reader may record ([`go_text_may_bind_stdlib_named_local_from`]); only
 /// then are its scopes read.
@@ -863,10 +966,12 @@ fn source_dependents(
     context: &StoreResolutionContext<'_>,
     changes: &GoChanges,
     sources: &BTreeSet<String>,
+    calling_files: &BTreeSet<String>,
     unchanged: &impl Fn(&str) -> bool,
 ) -> Result<BTreeSet<String>> {
     let names: Vec<String> = sources.iter().cloned().collect();
     let mut candidates = changes.calling_files.clone();
+    candidates.extend(calling_files.iter().cloned());
     for reference in store
         .unresolved_refs_by_names(&names)?
         .into_iter()
@@ -1249,6 +1354,56 @@ mod tests {
             },
         );
         changes
+    }
+
+    /// An alias moves when its entry changes or it becomes, or stops being,
+    /// an alias; an edit that leaves its entry as it was moves none.
+    #[test]
+    fn an_alias_moves_with_its_entry_or_its_kind() {
+        let aliased = |old: &[&str], new: &[&str], mut changes: GoChanges| {
+            for change in changes.changes.values_mut() {
+                change.old_results.aliases = old.iter().map(|s| s.to_string()).collect();
+                change.new_results.aliases = new.iter().map(|s| s.to_string()).collect();
+            }
+            moved_aliases(&changes)
+        };
+        let dir = "internal/handlers".to_string();
+        let mut retargeted = entry("ZapLogger", &[], &["zap"], "b");
+        retargeted.imports = vec!["zap=go.uber.org/zap".to_string()];
+        let mut project = entry("ZapLogger", &[], &["zap"], "b");
+        project.imports = vec!["zap=example.com/app/zap".to_string()];
+        assert_eq!(
+            aliased(
+                &["ZapLogger"],
+                &["ZapLogger"],
+                change(
+                    Some(row(vec![project.clone()])),
+                    Some(row(vec![retargeted]))
+                )
+            ),
+            BTreeMap::from([("ZapLogger".to_string(), BTreeSet::from([dir.clone()]))])
+        );
+        // A struct of the name became the alias, whatever the entry says.
+        assert_eq!(
+            aliased(
+                &[],
+                &["ZapLogger"],
+                change(
+                    Some(row(vec![project.clone()])),
+                    Some(row(vec![project.clone()]))
+                )
+            ),
+            BTreeMap::from([("ZapLogger".to_string(), BTreeSet::from([dir]))])
+        );
+        // The file changed elsewhere.
+        assert!(
+            aliased(
+                &["ZapLogger"],
+                &["ZapLogger"],
+                change(Some(row(vec![project.clone()])), Some(row(vec![project])))
+            )
+            .is_empty()
+        );
     }
 
     #[test]

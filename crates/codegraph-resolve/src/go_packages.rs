@@ -1862,6 +1862,19 @@ pub fn go_file_takes_stdlib_named_local_from(
     }))
 }
 
+/// Whether `qualifier` in the Go file `file_path` binds the project package
+/// at one of `dirs` ([`go_qualifier_package_dir`]).
+pub fn go_qualifier_names_a_dir(
+    qualifier: &str,
+    file_path: &str,
+    context: &dyn ResolutionContext,
+    dirs: &std::collections::BTreeSet<String>,
+) -> bool {
+    go_qualifier_package_dir(qualifier, file_path, context)
+        .dir()
+        .is_some_and(|dir| dirs.contains(&dir))
+}
+
 /// Whether the Go source `text` may bind a parameter or local named like a
 /// standard-library package from a call of one of `functions`, read without
 /// its scopes: a test [`go_file_takes_stdlib_named_local_from`] answers
