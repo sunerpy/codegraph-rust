@@ -1364,14 +1364,7 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             .or_else(|| index.get(&short_key))
             .cloned();
         if routine.is_none() && !full_name.contains('.') {
-            let made = self.nodes.len();
-            self.extract_function(header, None);
-            let minted = self
-                .nodes
-                .get(made)
-                .filter(|minted| minted.kind == NodeKind::Function)
-                .map(|minted| minted.id.clone());
-            if let Some(id) = minted {
+            if let Some(id) = self.extract_pascal_free_function(header) {
                 let index = self.pascal_routines.get_or_insert_with(HashMap::new);
                 index.insert(full_key, id.clone());
                 index.entry(short_key).or_insert_with(|| id.clone());
@@ -1384,14 +1377,56 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
         self.walk_pascal_routine(node, routine);
     }
 
+    /// A routine nested in another, before its body. Pascal declares it
+    /// nowhere else, so it is a function of its own on its header's line,
+    /// whatever else in the file shares its name: it is neither looked up
+    /// in the file's routine index nor added to it, so no routine of the
+    /// unit or method of a class takes its calls, and no routine written
+    /// after it takes it for theirs. Its body, and the routines nested in
+    /// it, are read under it. A header whose name has a `.` makes none; its
+    /// body is the enclosing scope's.
+    fn extract_pascal_nested_routine(&mut self, node: SyntaxNode<'tree>) {
+        let Some(header) = node
+            .named_children(&mut node.walk())
+            .find(|child| child.kind() == "declProc")
+        else {
+            return;
+        };
+        let Some(name_node) = child_by_field(header, "name") else {
+            return;
+        };
+        let routine = if node_text(name_node, self.source).contains('.') {
+            None
+        } else {
+            self.extract_pascal_free_function(header)
+        };
+        let Some(routine) = routine.or_else(|| self.node_stack.last().cloned()) else {
+            return;
+        };
+        self.walk_pascal_routine(node, routine);
+    }
+
+    /// The function a routine's `declProc` header makes in the enclosing
+    /// scope, a free one on the header's line: its id, or `None` when the
+    /// header makes no function.
+    fn extract_pascal_free_function(&mut self, header: SyntaxNode<'tree>) -> Option<String> {
+        let made = self.nodes.len();
+        self.extract_function(header, None);
+        self.nodes
+            .get(made)
+            .filter(|minted| minted.kind == NodeKind::Function)
+            .map(|minted| minted.id.clone())
+    }
+
     /// A routine's body, walked for its calls with `routine` as their
     /// caller (upstream `walkPascalRoutine`). Only its first `block` is: a
     /// `{$IFDEF}` around two bodies leaves a second. A routine nested in it,
-    /// before its body, is an implementation of its own, read the same way
-    /// at the routine's own level. Where the routine's tree has errors, its
-    /// parse can swallow the routines after it, which start their lines
-    /// where it does or further left: those, and any routine after its
-    /// body, are the enclosing scope's, read once its body is.
+    /// before its body, is a function of its own
+    /// ([`Self::extract_pascal_nested_routine`]). Where the routine's tree
+    /// has errors, its parse can swallow the routines after it, which start
+    /// their lines where it does or further left: those, and any routine
+    /// after its body, are the enclosing scope's, found by name as any
+    /// implementation is, and read once its body is.
     fn walk_pascal_routine(&mut self, node: SyntaxNode<'tree>, routine: String) {
         let broken = node.has_error();
         let column = node.start_position().column;
@@ -1412,7 +1447,7 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             }
         }
         for child in nested {
-            self.extract_pascal_def_proc(child);
+            self.extract_pascal_nested_routine(child);
         }
         if let Some(block) = block {
             self.node_stack.push(routine);
