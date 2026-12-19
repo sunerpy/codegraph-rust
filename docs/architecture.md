@@ -1084,9 +1084,12 @@ the scan met, followed or not, and each in a watched directory, but none the
 scan prunes by its name alone. The scan meets a link it prunes for what the
 link leads to (a JVM package `build` or a `build` below `src/` that leads to no
 directory, a directory a default glob names, a linked worktree), so the recheck
-reads it, and each read holds how the scan prunes the link: a link whose target
-gains or loses a linked worktree's `.git` reads differently. A change to a
-directory above a link target outside the project sends no
+reads it, as far as the scan does: what it leads to, a file or a directory, and
+how the scan prunes it, not where it leads. So a link whose target gains or
+loses a linked worktree's `.git` reads differently, while one whose target is
+made again, or that is made to lead to another target the scan prunes alike,
+reads the same, and the watcher does not read the links from the scan again. A
+change to a directory above a link target outside the project sends no
 event: a link that stopped or started resolving that way
 makes the watcher read the links from the scan again, and when they differ it
 watches them again and runs one full reconcile, without RECOVERING; when they

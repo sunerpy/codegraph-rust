@@ -2626,7 +2626,10 @@ Java, Kotlin or Scala package path or below `src/`, which indexing follows only
 while it leads to a directory, a link to a directory a default ignore pattern
 such as `bazel-*` names, and a link to a linked git worktree. Each read also
 judges the link as indexing does, so a link whose target directory gains or
-loses a linked worktree's `.git` file reads differently. When the
+loses a linked worktree's `.git` file reads differently. Of such a link the
+watcher reads only what indexing reads, whether it leads to a file or a
+directory and how that rule judges it, so a target made again, as a clean
+build does, or another target that indexing skips alike reads as before. When the
 links the index follows, or the directories they lead to, then differ, the
 watcher watches the links again and runs one full reconcile; when they do not, a
 followed file symlink that now leads to another file runs one full reconcile
@@ -2635,7 +2638,8 @@ they are. A link event in a watched directory that reads the links again before
 the next recheck finds such a file symlink the same way. A link that reads as
 before schedules nothing and costs a dozen or so system calls per recheck, more
 the deeper its path, because resolving a link reads each directory on its path
-as a possible link. A project without a symlink is not rechecked. On Windows,
+as a possible link; a link that indexing skips for what it leads to is not
+resolved and costs a few. A project without a symlink is not rechecked. On Windows,
 which runs no link recheck, such a change waits for the drift sentinel's next
 check or the next full `sync`.
 

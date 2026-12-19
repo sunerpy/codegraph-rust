@@ -1267,6 +1267,29 @@ impl NamePruning {
     }
 }
 
+/// A link as the scan reads it where it meets the link
+/// ([`NamePrune::read_link`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MetLink {
+    /// The prune by name keeps the link: what [`crate::resolve_link`] reads
+    /// of it, the kind and the canonical target the scan's later rules judge
+    /// it by.
+    Kept(LinkKind, PathBuf),
+    /// The prune by name prunes the link: what it leads to, a file or a
+    /// directory, and how it is pruned, all the scan reads of a link it
+    /// prunes for what it leads to ([`NamePruning::ByTarget`]).
+    Pruned(LinkKind, NamePruning),
+}
+
+impl MetLink {
+    /// What the link leads to.
+    pub fn kind(&self) -> LinkKind {
+        match self {
+            Self::Kept(kind, _) | Self::Pruned(kind, _) => *kind,
+        }
+    }
+}
+
 impl NameRules<'_> {
     /// Whether, and how, the entry `name` at `path` inside `dir` is pruned
     /// before its kind is read: `.git` directly under the root, an exact
@@ -1363,7 +1386,8 @@ impl NameRules<'_> {
 /// what it leads to as well ([`NamePruning::ByTarget`]: a JVM package
 /// `build` or a `build` below `src/` that leads to no directory, a
 /// directory a default glob names, a linked worktree), the scan meets and
-/// the recheck reads, with the prune ([`NamePrune::read_link`]).
+/// the recheck reads, as far as the scan reads it: what it leads to, and
+/// the prune ([`NamePrune::read_link`]).
 pub struct NamePrune<'a> {
     root: &'a Path,
     options: &'a ExtractOptions,
@@ -1405,23 +1429,32 @@ impl<'a> NamePrune<'a> {
     }
 
     /// The link at the stored path `relative` as the scan reads it where it
-    /// meets the link: what [`crate::resolve_link`] reads of it, the root
-    /// taken as canonical, and how [`NameRules::prunes`] prunes it, answered
-    /// from the same read of what it leads to. A rule that prunes a link for what it leads
-    /// to reads that much more: whether a directory is a linked worktree
-    /// reads the `.git` in it, as the scan does each time it meets the link.
-    /// So a link that reads the same is one the scan judges as before; the
-    /// watcher's link recheck reads its links with this (IDX-D2). `None`
-    /// where `resolve_link` has it.
-    pub fn read_link(&self, relative: &str) -> Option<(LinkKind, PathBuf, NamePruning)> {
+    /// meets the link ([`MetLink`]): what it leads to, a file or a directory
+    /// ([`crate::links::link_kind`]), and how [`NameRules::prunes`] prunes it,
+    /// answered from that read; for a link the prune keeps, what
+    /// [`crate::resolve_link`] reads of it as well, the root taken as
+    /// canonical. A rule that prunes a link for what it leads to reads that
+    /// much more: whether a directory is a linked worktree reads the `.git` in
+    /// it, as the scan does each time it meets the link. Of a link the prune
+    /// prunes, the scan reads no more, and neither does this: not where it
+    /// leads, so a target made again, or another one pruned alike, reads the
+    /// same. So a link that reads the same is one the scan judges as before;
+    /// the watcher's link recheck reads its links with this (IDX-D2). `None`
+    /// for a link that leads to neither a file nor a directory, and for a
+    /// kept one where `resolve_link` has it.
+    pub fn read_link(&self, relative: &str) -> Option<MetLink> {
         let (dir, name) = self.locate(relative);
         let path = dir.join(name);
         let kind = crate::links::link_kind(&path);
         let pruning = self
             .rules()
             .prunes(&dir, &path, name, relative, || kind == Some(LinkKind::Dir));
-        let (kind, target) = crate::links::link_target(self.root, &path, kind?)?;
-        Some((kind, target, pruning))
+        let kind = kind?;
+        if pruning.pruned() {
+            return Some(MetLink::Pruned(kind, pruning));
+        }
+        let (kind, target) = crate::links::link_target(self.root, &path, kind)?;
+        Some(MetLink::Kept(kind, target))
     }
 
     /// The directory holding the entry at the stored path `relative`, and its

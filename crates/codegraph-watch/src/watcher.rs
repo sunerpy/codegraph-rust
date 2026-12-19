@@ -19,7 +19,7 @@ use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use codegraph_core::IndexPaths;
 use codegraph_core::config::Config;
 use codegraph_core::display::{escape_name, escape_path};
-use codegraph_extract::engine::{LinkKind, NamePrune, NamePruning, ScanProjectResult};
+use codegraph_extract::engine::{LinkKind, MetLink, NamePrune, NamePruning, ScanProjectResult};
 use codegraph_extract::{ExtensionOverrides, ExtractOptions};
 
 use crate::policy::{WatchPolicy, watch_disabled_reason};
@@ -743,14 +743,18 @@ fn link_recheck_default() -> Option<Duration> {
 }
 
 /// One link as the scan reads it where it meets the link
-/// ([`NamePrune::read_link`]): its kind and canonical target, as
-/// [`codegraph_extract::resolve_link`] reads them, the physical identity of a
-/// directory target, and how the scan prunes the link by its name. A
-/// directory replaced by another at the same path is watched again, as
-/// [`LinkState::target_identities`] has it; a directory that gains or loses a
-/// linked worktree's `.git` is left or followed by the scan though the link
-/// leads to it as before.
-type LinkRead = Option<(LinkKind, PathBuf, Option<Vec<u8>>, NamePruning)>;
+/// ([`NamePrune::read_link`]): for a link the scan's prune by name keeps, its
+/// kind and canonical target, as [`codegraph_extract::resolve_link`] reads
+/// them, with the physical identity of a directory target; for one it prunes,
+/// what it leads to, a file or a directory, and how it is pruned, and no
+/// more. A kept directory replaced by another at the same path is watched
+/// again, as [`LinkState::target_identities`] has it; a directory that gains
+/// or loses a linked worktree's `.git` is left or followed by the scan though
+/// the link leads to it as before. The scan reads no further of a link it
+/// prunes for what it leads to, so neither does the recheck: such a link led
+/// to a target made again, or to another one the scan prunes alike, reads the
+/// same and costs no reload.
+type LinkRead = Option<(MetLink, Option<Vec<u8>>)>;
 
 /// What the link recheck last read of each link the watcher knows, by logical
 /// path, sorted: every link the scan met, followed or not (below a followed
@@ -765,8 +769,9 @@ type LinkRead = Option<(LinkKind, PathBuf, Option<Vec<u8>>, NamePruning)>;
 /// either. A link the scan prunes for what it leads to
 /// ([`NamePruning::ByTarget`]: a JVM package `build` or a `build` below
 /// `src/` that leads to no directory, a directory a default glob names, a
-/// linked worktree) is read like any other, and so is that prune: each read
-/// holds it ([`LinkRead`]). Kept in memory only.
+/// linked worktree) is read as far as the scan reads it, what it leads to and
+/// that prune, and each read holds the prune ([`LinkRead`]). Kept in memory
+/// only.
 #[derive(Debug, Default, Clone)]
 struct LinkRecheck {
     reads: Vec<(String, LinkRead)>,
@@ -848,14 +853,16 @@ impl LinkReader<'_> {
 }
 
 /// The link at `relative` read as [`LinkRead`] has it, under the project's
-/// `prune`.
+/// `prune`: the physical identity only of the directory a kept link leads to.
 fn read_link(prune: &NamePrune<'_>, relative: &str) -> LinkRead {
-    let (kind, target, pruning) = prune.read_link(relative)?;
-    let identity = match kind {
-        LinkKind::Dir => codegraph_core::index_paths::physical_identity_of(&target),
-        LinkKind::File => None,
+    let met = prune.read_link(relative)?;
+    let identity = match &met {
+        MetLink::Kept(LinkKind::Dir, target) => {
+            codegraph_core::index_paths::physical_identity_of(target)
+        }
+        MetLink::Kept(LinkKind::File, _) | MetLink::Pruned(..) => None,
     };
-    Some((kind, target, identity, pruning))
+    Some((met, identity))
 }
 
 /// What reading the links found.
@@ -1025,9 +1032,10 @@ fn settle_reads(
             continue;
         };
         let read = &mut reads[at].1;
-        let as_scanned = read.as_ref().is_some_and(|(kind, target, _, pruning)| {
-            *kind == link.kind && *target == link.canonical && *pruning == NamePruning::Kept
-        });
+        let as_scanned = matches!(
+            read,
+            Some((MetLink::Kept(kind, target), _)) if *kind == link.kind && *target == link.canonical
+        );
         if as_scanned {
             continue;
         }
@@ -1035,7 +1043,7 @@ fn settle_reads(
         if before.get(&link.relative).is_none() {
             // Read after the scan only, the read may hold the change already:
             // the next recheck compares with what the scan found instead.
-            *read = Some((link.kind, link.canonical.clone(), None, NamePruning::Kept));
+            *read = Some((MetLink::Kept(link.kind, link.canonical.clone()), None));
         }
     }
     // A link the scan met and did not follow, read after the scan only, that
@@ -1054,15 +1062,20 @@ fn settle_reads(
             continue;
         };
         let read = &mut reads[at].1;
-        let Some((kind, .., pruning)) = read else {
+        let Some((met, _)) = read else {
             continue;
         };
         let left_as_worktree = scan.linked_worktrees.binary_search(&link.relative).is_ok();
-        let still_left = *pruning
-            == NamePruning::ByTarget {
-                linked_worktree: true,
-            };
-        if Some(*kind) == link.kind && (!left_as_worktree || still_left) {
+        let still_left = matches!(
+            met,
+            MetLink::Pruned(
+                _,
+                NamePruning::ByTarget {
+                    linked_worktree: true
+                }
+            )
+        );
+        if Some(met.kind()) == link.kind && (!left_as_worktree || still_left) {
             continue;
         }
         unsettled = true;
@@ -1095,7 +1108,8 @@ fn retargeted_file_links(
         .iter()
         .filter(|relative| {
             let read = next.get(relative);
-            matches!(read, Some(Some((LinkKind::File, ..)))) && read != previous.get(relative)
+            matches!(read, Some(Some((met, _))) if met.kind() == LinkKind::File)
+                && read != previous.get(relative)
         })
         .cloned()
         .collect()
@@ -3450,7 +3464,8 @@ fn event_loop(ctx: EventLoopCtx) {
                         // Links that read as before change nothing. Each
                         // costs about a dozen system calls, more the deeper
                         // its path: resolving it reads each directory on the
-                        // way as a possible link.
+                        // way as a possible link. One the scan prunes for
+                        // what it leads to is not resolved and costs a few.
                         if let Some(changed) = recheck.changed(&reader) {
                             #[cfg(test)]
                             if let Some(counts) = &link_recheck_counts {
@@ -13184,8 +13199,11 @@ mod tests {
                 .get("ext/deep")
                 .cloned()
                 .flatten()
-                .map(|read| read.1),
-            Some(fs::canonicalize(project.outside.0.join("a")).unwrap())
+                .map(|read| read.0),
+            Some(MetLink::Kept(
+                LinkKind::Dir,
+                fs::canonicalize(project.outside.0.join("a")).unwrap()
+            ))
         );
         assert_eq!(
             project.changed(&recheck),
@@ -13218,8 +13236,11 @@ mod tests {
                 .get("ext/deep")
                 .cloned()
                 .flatten()
-                .map(|read| read.3),
-            Some(NamePruning::Kept)
+                .map(|read| read.0),
+            Some(MetLink::Kept(
+                LinkKind::Dir,
+                fs::canonicalize(project.outside.0.join("a")).unwrap()
+            ))
         );
         assert_eq!(
             project.changed(&recheck),
@@ -13380,7 +13401,7 @@ mod tests {
                 .get("ext/notes.txt")
                 .cloned()
                 .flatten()
-                .map(|read| read.0),
+                .map(|read| read.0.kind()),
             Some(LinkKind::File)
         );
         assert_eq!(
@@ -13423,7 +13444,10 @@ mod tests {
             recheck
                 .reads
                 .iter()
-                .map(|(relative, read)| (relative.as_str(), read.as_ref().map(|read| read.0)))
+                .map(|(relative, read)| (
+                    relative.as_str(),
+                    read.as_ref().map(|read| read.0.kind())
+                ))
                 .collect::<Vec<_>>(),
             vec![
                 ("ext", Some(LinkKind::Dir)),
@@ -13852,7 +13876,10 @@ mod tests {
             recheck
                 .reads
                 .iter()
-                .map(|(relative, read)| (relative.as_str(), read.as_ref().map(|read| read.0)))
+                .map(|(relative, read)| (
+                    relative.as_str(),
+                    read.as_ref().map(|read| read.0.kind())
+                ))
                 .collect::<Vec<_>>(),
             vec![("ext", Some(LinkKind::Dir))]
         );
