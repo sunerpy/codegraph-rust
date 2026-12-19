@@ -2302,8 +2302,12 @@ The launcher selects a mode in this exact order:
 ### Detached daemon lifecycle
 
 When the daemon starts, it detaches from the parent process group (Unix:
-`process_group(0)`; Windows: `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`).
-Its stdout and stderr are appended to `.codegraph/daemon.log`. The Unix socket
+`setsid`, a session of its own; Windows: `DETACHED_PROCESS |
+CREATE_NEW_PROCESS_GROUP`). Its stdout and stderr are appended to
+`.codegraph/daemon.log`, and it holds none of the standard streams of the
+process that started it: on Windows that process first makes its own standard
+handles uninheritable, so a host that waits for a session's pipes to close is
+not kept waiting by the daemon the session started. The Unix socket
 is at `.codegraph/daemon.sock`; the pid/lock file lives alongside it.
 
 Sessions and daemons check each other's operating-system user. A session
@@ -2615,7 +2619,10 @@ also one made while the watcher reads the links from indexing. One change can
 still wait for the next full `sync`: a link that indexing met and did not
 follow, made to lead to another target of the same kind, a file or a directory,
 between indexing meeting it and the watcher reading it. A link that indexing
-skips by its name, such as a link named `node_modules`, is never read. When the
+skips by its name alone, such as a link named `node_modules`, is never read. A
+link named `build` in a Java, Kotlin or Scala package path, which indexing
+follows only while it leads to a directory, is one that indexing meets, also
+below a followed directory link, and is read like any other. When the
 links the index follows, or the directories they lead to, then differ, the
 watcher watches the links again and runs one full reconcile; when they do not, a
 followed file symlink that now leads to another file runs one full reconcile

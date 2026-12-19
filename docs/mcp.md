@@ -263,7 +263,9 @@ codegraph serve --http --detach --path /abs/path/to/project
 
 `--http` binds `127.0.0.1:8111` by default (override with
 `--http-addr <host>:<port>`); `--detach` runs it in the background and prints its
-pid and log path. `codegraph http list` shows running servers and
+pid and log path. The background server holds none of the command's standard
+streams, so whatever reads the command's output sees it end when the command
+exits. `codegraph http list` shows running servers and
 `codegraph http stop 127.0.0.1:8111` terminates one. With `--path`, the project
 must already be indexed — run `codegraph init /abs/path/to/project` first.
 
@@ -1384,7 +1386,17 @@ and reaped automatically — no `<defunct>` zombie appears in the process table.
 The daemon exits when its real host (the IDE or agent running `serve --mcp`)
 dies, detected via `host_pid` liveness; raw parent-pid divergence is not used
 for this check because a deliberately daemonized process legitimately reparents
-to `init`.
+to `init`. The daemon's standard streams are the null device and the daemon
+log, so it holds none of the pipes the host gave the session that started it
+for its standard streams. Other descriptors the session inherited from the host
+without close-on-exec still pass to the daemon, and stay open until it exits.
+
+On Windows the daemon starts detached, with no console and in a process group
+of its own. Before it starts the daemon, the session makes its own standard
+handles uninheritable, so the daemon holds none of the pipes the host gave the
+session for its standard streams: the host sees them close when the session
+exits while the daemon runs on. Other handles the host let the session inherit
+still pass to the daemon, and stay open until it exits.
 
 On Windows a session has no parent pid to watch, so a proxied session ends when
 its host closes its stdin; a host pid of 0 is never taken for a host that
@@ -1773,10 +1785,11 @@ and the session uses that index. When another process is rebuilding the index,
 holds its lock for 5 seconds, or creates the index directory or its lock first,
 it steps aside and a later call checks again. A session builds an index once at
 most. The build has no time limit; the session learns how it ended when the
-process exits. On Windows the build process also inherits the session's
-inheritable handles, the pipes the host gave the session for its standard
-streams among them, so after the session exits, a host that waits for those
-pipes to close does not see them close until the build ends.
+process exits. On Windows the session makes its own standard handles
+uninheritable before it starts the build, so the build holds none of the pipes
+the host gave the session for its standard streams and a host sees them close
+when the session exits; other handles the host let the session inherit still
+pass to the build.
 
 The session also hands the build the identity of the folder it checked. The
 build checks by file identity that the folder is the one the session checked,

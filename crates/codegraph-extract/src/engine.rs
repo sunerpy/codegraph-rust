@@ -904,9 +904,12 @@ pub struct ScanProjectResult {
     /// Every symlink the scan met and did not follow, sorted by logical path:
     /// it read what the link leads to and skipped it (broken, to anything but
     /// a file or a directory, ignored, a directory scanned already, blocked,
-    /// or not source), with what it read ([`UnfollowedLink`]). A link pruned
-    /// by its name ([`NamePrune`]) is never met. Kept in memory for the
-    /// watcher's link recheck; nothing stores it.
+    /// not source, or pruned by its name for what it leads to: a JVM package
+    /// `build` or a `build` below `src/` that leads to no directory, a
+    /// directory a default glob names, a linked worktree), with what it read
+    /// ([`UnfollowedLink`]). A link pruned by its name alone ([`NamePrune`])
+    /// is never met. Kept in memory for the watcher's link recheck; nothing
+    /// stores it.
     pub unfollowed_links: Vec<UnfollowedLink>,
     /// Root-relative path of every entry skipped because its name cannot be
     /// stored exactly (a backslash, or not valid Unicode), sorted. Nothing
@@ -1098,7 +1101,7 @@ fn membership_by(
         let is_dir = metadata.is_dir();
         if rules
             .prunes_by_name(&parent, &path, name, &partial, || is_dir)
-            .is_some()
+            .pruned()
         {
             return Membership::Rejected;
         }
@@ -1216,16 +1219,6 @@ struct ScanRules<'a> {
     overrides: &'a ExtensionOverrides,
 }
 
-/// Why [`ScanRules::prunes_by_name`] prunes an entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Prune {
-    /// `.git` under the root, a reserved index root, an `ignore_dirs` name or
-    /// a default directory glob.
-    ByName,
-    /// A linked worktree nested in the project.
-    LinkedWorktree,
-}
-
 /// The scan's verdict on one entry whose kind is known.
 enum EntryDecision {
     Skip,
@@ -1247,20 +1240,51 @@ struct NameRules<'a> {
     reserved_roots: &'a std::collections::BTreeSet<PathBuf>,
 }
 
+/// What [`NameRules::prunes`] decided of one entry, and whether that took
+/// reading what the entry is or leads to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NamePruning {
+    /// Not pruned: the scan goes on to read the entry's kind.
+    Kept,
+    /// Pruned by its name alone, whatever the entry is or leads to.
+    ByName,
+    /// Pruned by its name for what the entry is or leads to, which the rule
+    /// read (`resolves_to_dir`): a link pruned this way is kept once it leads
+    /// elsewhere, so the scan lists it as met. A rule whose prune depends on
+    /// what an entry is or leads to answers this, so the scan's list and
+    /// [`NamePrune`] treat it alike.
+    ByTarget {
+        /// Whether the entry is a linked worktree nested in the project
+        /// ([`codegraph_core::config::is_linked_worktree_dir`]), which the
+        /// scan lists ([`ScanProjectResult::linked_worktrees`]).
+        linked_worktree: bool,
+    },
+}
+
+impl NamePruning {
+    fn pruned(self) -> bool {
+        self != Self::Kept
+    }
+}
+
 impl NameRules<'_> {
-    /// Why the entry `name` at `path` inside `dir` is pruned before its kind
-    /// is read, or `None` when it is not: `.git` directly under the root, an
-    /// exact reserved index root at any depth, or an `ignore_dirs` name —
-    /// except a `build` directory that is a JVM package segment under a
-    /// conventional source root (#1642) or one below `src/` (upstream #2681),
-    /// whose files [`ScanRules::decide`] holds to
-    /// [`is_build_output_below_src`], and the default list's `addons` outside
-    /// a Godot project ([`codegraph_core::config::is_godot_addons_dir`]); with
-    /// the default list, also a directory a default glob matches
+    /// Whether, and how, the entry `name` at `path` inside `dir` is pruned
+    /// before its kind is read: `.git` directly under the root, an exact
+    /// reserved index root at any depth, or an `ignore_dirs` name — except a
+    /// `build` that is a JVM package segment under a conventional source root
+    /// (#1642) or one below `src/` (upstream #2681), whose files
+    /// [`ScanRules::decide`] holds to [`is_build_output_below_src`], which is
+    /// pruned only when it resolves to no directory, and the default list's
+    /// `addons` outside a Godot project
+    /// ([`codegraph_core::config::is_godot_addons_dir`]); with the default
+    /// list, also a directory a default glob matches
     /// ([`codegraph_core::config::is_default_ignore_dir_glob`]); and any
     /// directory that is a linked worktree nested in the project
     /// ([`codegraph_core::config::is_linked_worktree_dir`]), a second copy of
-    /// a tree (upstream #848, #945), which alone is [`Prune::LinkedWorktree`].
+    /// a tree (upstream #848, #945). The `build`, glob and worktree rules read
+    /// what the entry is or leads to (`resolves_to_dir`, at most once) and
+    /// prune [`NamePruning::ByTarget`]; the others prune
+    /// [`NamePruning::ByName`] without reading it.
     fn prunes(
         &self,
         dir: &Path,
@@ -1268,7 +1292,7 @@ impl NameRules<'_> {
         name: &str,
         relative: &str,
         resolves_to_dir: impl FnOnce() -> bool,
-    ) -> Option<Prune> {
+    ) -> NamePruning {
         // Skip `.git` (a direct child of the scan root) and any directory whose
         // FULL path is a resolved reserved index root — matched at any depth, so
         // a nested configured root like `<root>/cache/index` is pruned exactly,
@@ -1280,7 +1304,7 @@ impl NameRules<'_> {
         // Below `src/` it is walked too, for the source a project keeps there
         // (upstream #2681).
         if is_reserved_root_here {
-            return Some(Prune::ByName);
+            return NamePruning::ByName;
         }
         // Whether the entry is a directory, read once and only when asked.
         let mut resolves_to_dir = Some(resolves_to_dir);
@@ -1288,37 +1312,58 @@ impl NameRules<'_> {
         let mut is_dir = || {
             *known.get_or_insert_with(|| resolves_to_dir.take().is_some_and(|resolve| resolve()))
         };
-        let by_name = if !self.ignored_dirs.contains(name) {
+        let by_target = NamePruning::ByTarget {
+            linked_worktree: false,
+        };
+        let pruning = if !self.ignored_dirs.contains(name) {
             // The default globs upstream ignores name directories only.
-            self.default_readings
+            if self.default_readings
                 && codegraph_core::config::is_default_ignore_dir_glob(name)
                 && is_dir()
+            {
+                by_target
+            } else {
+                NamePruning::Kept
+            }
         } else if name == "build"
             && (codegraph_core::config::is_jvm_source_build_dir(relative)
                 || codegraph_core::config::is_build_dir_below_src(relative))
         {
-            !is_dir()
-        } else {
+            if is_dir() {
+                NamePruning::Kept
+            } else {
+                by_target
+            }
+        } else if self.default_readings
+            && name == codegraph_core::config::GODOT_ADDONS_DIR
+            && !codegraph_core::config::is_godot_addons_dir(dir)
+        {
             // The default `addons` is a Godot project's vendored plugins, and
             // first-party code anywhere else (OD-B17).
-            !(self.default_readings
-                && name == codegraph_core::config::GODOT_ADDONS_DIR
-                && !codegraph_core::config::is_godot_addons_dir(dir))
-        };
-        if by_name {
-            Some(Prune::ByName)
-        } else if is_dir() && codegraph_core::config::is_linked_worktree_dir(path, relative) {
-            Some(Prune::LinkedWorktree)
+            NamePruning::Kept
         } else {
-            None
+            NamePruning::ByName
+        };
+        if pruning.pruned() {
+            pruning
+        } else if is_dir() && codegraph_core::config::is_linked_worktree_dir(path, relative) {
+            NamePruning::ByTarget {
+                linked_worktree: true,
+            }
+        } else {
+            NamePruning::Kept
         }
     }
 }
 
-/// The scan's prune by name ([`NameRules::prunes`]) for one project, asked of
-/// one path at a time. The scan never meets an entry it prunes by name, so it
-/// never reads where a link of that name leads; the watcher's link recheck
-/// leaves such a link alone too.
+/// The scan's prune by name alone ([`NameRules::prunes`]) for one project,
+/// asked of one path at a time. The scan never meets an entry it prunes by
+/// its name alone, so it never reads where a link of that name leads; the
+/// watcher's link recheck leaves such a link alone too. One it prunes for
+/// what it leads to as well ([`NamePruning::ByTarget`]: a JVM package
+/// `build` or a `build` below `src/` that leads to no directory, a
+/// directory a default glob names, a linked worktree), the scan meets and
+/// the recheck reads.
 pub struct NamePrune<'a> {
     root: &'a Path,
     default_readings: bool,
@@ -1342,7 +1387,8 @@ impl<'a> NamePrune<'a> {
     }
 
     /// Whether the scan prunes the entry at the stored path `relative` by its
-    /// name, wherever the walk reaches it from.
+    /// name alone, wherever the walk reaches it from and whatever it leads
+    /// to.
     pub fn prunes(&self, relative: &str) -> bool {
         let (dir, name) = match relative.rsplit_once('/') {
             Some((parent, name)) => (self.root.join(parent), name),
@@ -1357,8 +1403,7 @@ impl<'a> NamePrune<'a> {
         }
         .prunes(&dir, &path, name, relative, || {
             fs::metadata(&path).is_ok_and(|meta| meta.is_dir())
-        })
-        .is_some()
+        }) == NamePruning::ByName
     }
 }
 
@@ -1371,7 +1416,7 @@ impl ScanRules<'_> {
         name: &str,
         relative: &str,
         resolves_to_dir: impl FnOnce() -> bool,
-    ) -> Option<Prune> {
+    ) -> NamePruning {
         NameRules {
             root: self.root,
             default_readings: self.default_readings,
@@ -1459,15 +1504,28 @@ impl ScanWalk<'_> {
                 self.unstorable.push(below_root.to_path_buf());
                 continue;
             };
-            match self.rules.prunes_by_name(dir, &path, name, &relative, || {
-                resolves_to_dir(&entry, &path)
-            }) {
-                Some(Prune::LinkedWorktree) => {
-                    self.linked_worktrees.push(relative);
+            // What the prune by name read of a symlink, when it read where
+            // the symlink leads.
+            let mut link_read = None;
+            let pruning = self.rules.prunes_by_name(dir, &path, name, &relative, || {
+                let (is_dir, read) = resolves_to_dir(&entry, &path);
+                link_read = read;
+                is_dir
+            });
+            match pruning {
+                NamePruning::Kept => {}
+                NamePruning::ByName => continue,
+                // Pruned for where it leads, the link is met: it is kept once
+                // it leads elsewhere.
+                NamePruning::ByTarget { linked_worktree } => {
+                    if let Some(kind) = link_read {
+                        self.met_links.push((relative.clone(), kind));
+                    }
+                    if linked_worktree {
+                        self.linked_worktrees.push(relative);
+                    }
                     continue;
                 }
-                Some(Prune::ByName) => continue,
-                None => {}
             }
             let file_type = entry.file_type()?;
             // A symlink is judged at its logical path by what it resolves to
@@ -1601,11 +1659,17 @@ impl ScanWalk<'_> {
     }
 }
 
-/// Whether a directory entry is a directory, or a symlink to one.
-fn resolves_to_dir(entry: &fs::DirEntry, path: &Path) -> bool {
-    entry.file_type().is_ok_and(|kind| {
-        kind.is_dir() || (kind.is_symlink() && fs::metadata(path).is_ok_and(|meta| meta.is_dir()))
-    })
+/// Whether a directory entry is a directory, or a symlink to one, and for a
+/// symlink what it leads to ([`crate::links::link_kind`]).
+fn resolves_to_dir(entry: &fs::DirEntry, path: &Path) -> (bool, Option<Option<LinkKind>>) {
+    match entry.file_type() {
+        Ok(kind) if kind.is_symlink() => {
+            let leads_to = crate::links::link_kind(path);
+            (leads_to == Some(LinkKind::Dir), Some(leads_to))
+        }
+        Ok(kind) => (kind.is_dir(), None),
+        Err(_) => (false, None),
+    }
 }
 
 fn unsupported_extension(relative: &str) -> Option<String> {

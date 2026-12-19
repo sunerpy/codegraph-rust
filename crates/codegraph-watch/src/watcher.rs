@@ -751,14 +751,15 @@ type LinkRead = Option<(LinkKind, PathBuf, Option<Vec<u8>>)>;
 /// What the link recheck last read of each link the watcher knows, by logical
 /// path, sorted: every link the scan met, followed or not (below a followed
 /// link too), and every link the watch walk of the real tree met that the scan
-/// does not prune by its name. A link can stop or start resolving through a
-/// directory no watch covers (the one above the target of a link that leads
-/// outside the project loses its search bit, or is renamed), and no event
-/// reports that; so an idle watcher reads each link again every
+/// does not prune by its name alone. A link can stop or start resolving
+/// through a directory no watch covers (the one above the target of a link
+/// that leads outside the project loses its search bit, or is renamed), and
+/// no event reports that; so an idle watcher reads each link again every
 /// [`LINK_RECHECK_INTERVAL`], and re-reads the links from the scan when one
-/// reads differently. A link the scan prunes by its name, such as a
+/// reads differently. A link the scan prunes by its name alone, such as a
 /// `node_modules` link, is never read: the scan never reads where it leads
-/// either. Kept in memory only.
+/// either. A JVM package `build` link, which the scan keeps only while it
+/// leads to a directory, is read like any other. Kept in memory only.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct LinkRecheck {
     reads: Vec<(String, LinkRead)>,
@@ -896,8 +897,9 @@ fn reload_links(
 ///    a link the scan skipped for its target (a directory scanned already,
 ///    or one no link may lead into).
 ///
-/// No link the scan prunes by its name is read; without the project's scan
-/// options, which say which those are, no link is read at all.
+/// No link the scan prunes by its name alone ([`NamePrune`]) is read; without
+/// the project's scan options, which say which those are, no link is read at
+/// all.
 fn load_links(
     reader: &LinkReader<'_>,
     index_paths: &IndexPaths,
@@ -945,7 +947,7 @@ fn load_links(
 }
 
 /// Step 1 of [`load_links`]: read, before the scan, the links `walked` met
-/// and those `previous` read, none the scan prunes by its name.
+/// and those `previous` read, none the scan prunes by its name alone.
 fn read_before_scan(
     reader: &LinkReader<'_>,
     prune: &NamePrune<'_>,
@@ -11752,6 +11754,241 @@ mod tests {
         }
     }
 
+    /// What `jb`, beside a [`JvmBuildProject`], is: the target of its `build`
+    /// link.
+    #[cfg(target_os = "linux")]
+    #[derive(Debug, Clone, Copy)]
+    enum JvmBuildTarget {
+        /// Nothing: the link dangles.
+        Missing,
+        /// A directory holding `B.java`, the class `com.x.build.B`.
+        Dir,
+        /// A file.
+        File,
+    }
+
+    /// A Java project whose `App.java` imports `com.x.build.B`, and the link
+    /// `build` in the package directory `com/x` that leads to `jb` beside the
+    /// project ([`JvmBuildTarget`]). The scan prunes `build` by its name, but
+    /// in a JVM package path it keeps a link of that name while the link leads
+    /// to a directory (#1642): whether it prunes the link follows the link's
+    /// target. The link sits at `src/main/java/com/x/build` in the project, or
+    /// (`nested`) at the same path in `ext/`, a directory beside the project
+    /// that the project's followed link `ext` leads to, where the watch walk
+    /// never meets it.
+    #[cfg(target_os = "linux")]
+    struct JvmBuildProject {
+        dir: crate::sync::tests::TestDir,
+        outside: LinkTarget,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl JvmBuildProject {
+        const APP: &'static str =
+            "package com.x;\n\nimport com.x.build.B;\n\nclass App {\n  B b;\n}\n";
+        const B: &'static str = "package com.x.build;\n\npublic class B {}\n";
+
+        /// `None` when no symlink can be made here.
+        fn new(name: &str, nested: bool) -> Option<Self> {
+            let dir = crate::sync::tests::TestDir::new(name);
+            let outside = LinkTarget::new(name);
+            let app = dir.path().join("src/main/java/com/x/App.java");
+            fs::create_dir_all(app.parent().unwrap()).unwrap();
+            fs::write(app, Self::APP).unwrap();
+            let package = if nested {
+                let ext = outside.0.join("ext");
+                fs::create_dir_all(ext.join("src/main/java/com/x")).unwrap();
+                if !symlink_at(&ext, &dir.path().join("ext"), true) {
+                    return None;
+                }
+                ext
+            } else {
+                dir.path().to_path_buf()
+            };
+            let link = package.join("src/main/java/com/x/build");
+            symlink_at(&outside.0.join("jb"), &link, true).then_some(Self { dir, outside })
+        }
+
+        fn root(&self) -> &Path {
+            self.dir.path()
+        }
+
+        /// Make `jb` what `target` says.
+        fn set(&self, target: JvmBuildTarget) {
+            let jb = self.outside.0.join("jb");
+            match fs::symlink_metadata(&jb) {
+                Ok(meta) if meta.is_dir() => fs::remove_dir_all(&jb).unwrap(),
+                Ok(_) => fs::remove_file(&jb).unwrap(),
+                Err(_) => {}
+            }
+            match target {
+                JvmBuildTarget::Missing => {}
+                JvmBuildTarget::Dir => {
+                    fs::create_dir(&jb).unwrap();
+                    fs::write(jb.join("B.java"), Self::B).unwrap();
+                }
+                JvmBuildTarget::File => fs::write(&jb, Self::B).unwrap(),
+            }
+        }
+    }
+
+    /// A live watcher (inotify, the links read again every 200 ms) over a
+    /// [`JvmBuildProject`] whose link target goes through `steps`: the index
+    /// is built and the watcher started with the first, and within
+    /// [`LINK_CASE_WITHIN`] of each later one the watched index must equal a
+    /// fresh index of the disk, its graph and its record of the links it
+    /// follows ([`graph_rows`]). `jb` is in no watch while it is no directory
+    /// the index follows, so nothing but the recheck can notice it appear.
+    /// Skipped as root.
+    #[cfg(target_os = "linux")]
+    fn jvm_build_case(case: &str, nested: bool, steps: &[JvmBuildTarget]) {
+        use std::os::unix::fs::MetadataExt as _;
+        let Some(watch) = JvmBuildProject::new(&format!("jvm-{case}-watch"), nested) else {
+            return;
+        };
+        if fs::metadata(watch.root()).unwrap().uid() == 0 {
+            eprintln!("running as root: the JVM build link cases skip");
+            return;
+        }
+        watch.set(steps[0]);
+        crate::sync::sync_project_once(watch.root()).expect("index the watched project");
+        let (completed, on_sync_complete) = sync_completions();
+        let watcher = ProjectWatcher::start(
+            watch.root(),
+            WatchOptions {
+                debounce: Duration::from_millis(50),
+                // No periodic full reconcile: the case is what the watcher
+                // notices of the change itself.
+                drift_sentinel: None,
+                on_sync_complete: Some(on_sync_complete),
+                ..rechecking()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        fence_setup_events(watch.root(), &completed);
+        let mut failure = None;
+        for (step, &target) in steps.iter().enumerate().skip(1) {
+            let fresh = JvmBuildProject::new(&format!("jvm-{case}-fresh-{step}"), nested)
+                .expect("the watched project's links could be made");
+            fs::copy(
+                watch.root().join(SETUP_FENCE),
+                fresh.root().join(SETUP_FENCE),
+            )
+            .unwrap();
+            fresh.set(target);
+            crate::sync::sync_project_once(fresh.root()).expect("index the fresh project");
+            let fresh = graph_rows(fresh.root(), &fresh.outside.0);
+            assert_ne!(
+                graph_rows(watch.root(), &watch.outside.0),
+                fresh,
+                "[{case} {step}: {target:?}] the change is one the index must follow"
+            );
+            completed.lock().unwrap().clear();
+            watch.set(target);
+            let deadline = Instant::now() + LINK_CASE_WITHIN;
+            let mut checked = 0;
+            let converged = loop {
+                let syncs = completed.lock().unwrap().len();
+                if syncs > checked {
+                    checked = syncs;
+                    if graph_rows(watch.root(), &watch.outside.0) == fresh {
+                        break true;
+                    }
+                }
+                if Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            };
+            if !converged {
+                let syncs = completed.lock().unwrap().clone();
+                let rows = graph_rows(watch.root(), &watch.outside.0);
+                let watch_only = rows
+                    .iter()
+                    .filter(|row| !fresh.contains(row))
+                    .collect::<Vec<_>>();
+                let fresh_only = fresh
+                    .iter()
+                    .filter(|row| !rows.contains(row))
+                    .collect::<Vec<_>>();
+                failure = Some(format!(
+                    "[{case} {step}: {steps:?}] {LINK_CASE_WITHIN:?} after the change the watched \
+                     index is not a fresh index of the disk; syncs run: {syncs:?}; watch-only \
+                     rows: {watch_only:#?}; fresh-only rows: {fresh_only:#?}"
+                ));
+                break;
+            }
+        }
+        watcher.stop();
+        if let Some(failure) = failure {
+            panic!("{failure}");
+        }
+    }
+
+    /// `src/main/java/com/x/build` dangles when the index is built, so the
+    /// scan prunes it; then `jb`, its target, appears as a directory, and a
+    /// fresh index follows the link. No event reports it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_jvm_build_link_whose_target_appears_is_followed_under_a_live_watcher() {
+        let _env = crate::test_env::env_guard();
+        jvm_build_case(
+            "appears",
+            false,
+            &[JvmBuildTarget::Missing, JvmBuildTarget::Dir],
+        );
+    }
+
+    /// The followed `src/main/java/com/x/build` loses its target directory,
+    /// so the scan prunes the link, and then the directory comes back.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_jvm_build_link_whose_target_goes_and_comes_back_under_a_live_watcher() {
+        let _env = crate::test_env::env_guard();
+        jvm_build_case(
+            "goes-and-back",
+            false,
+            &[
+                JvmBuildTarget::Dir,
+                JvmBuildTarget::Missing,
+                JvmBuildTarget::Dir,
+            ],
+        );
+    }
+
+    /// The followed `src/main/java/com/x/build`'s target directory is
+    /// replaced by a file, which the scan prunes the link for, and then by a
+    /// directory again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_jvm_build_link_whose_target_turns_into_a_file_and_back_under_a_live_watcher() {
+        let _env = crate::test_env::env_guard();
+        jvm_build_case(
+            "file-and-back",
+            false,
+            &[
+                JvmBuildTarget::Dir,
+                JvmBuildTarget::File,
+                JvmBuildTarget::Dir,
+            ],
+        );
+    }
+
+    /// The same link below the followed directory link `ext`, where the watch
+    /// walk never meets it, dangles when the index is built; its target then
+    /// appears as a directory.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_jvm_build_link_below_a_followed_link_whose_target_appears_under_a_live_watcher() {
+        let _env = crate::test_env::env_guard();
+        jvm_build_case(
+            "nested-appears",
+            true,
+            &[JvmBuildTarget::Missing, JvmBuildTarget::Dir],
+        );
+    }
+
     /// A recording watcher ([`fenced_recording_watcher`]) that reads its links
     /// again every 20 ms and counts what the recheck does, with the watch
     /// calls its relinks make.
@@ -12175,6 +12412,114 @@ mod tests {
                 .map(|link| (link.clone(), 1))
                 .collect::<BTreeMap<_, _>>()
         );
+    }
+
+    /// Guard: the scan prunes `node_modules`, and `build` outside a JVM
+    /// package path, by their names alone, whatever they lead to. So the
+    /// recheck never reads a link of either name, at the project root or
+    /// below the followed link `ext`, when their targets appear; `ext` is
+    /// read each round.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_recheck_never_reads_a_link_the_scan_prunes_by_its_name_alone() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-recheck-by-name");
+        let outside = LinkTarget::new("recheck-by-name");
+        fs::write(dir.path().join("a.ts"), "export const a = 1;\n").unwrap();
+        fs::create_dir_all(outside.0.join("lib")).unwrap();
+        fs::write(outside.0.join("lib/x.ts"), "export const x = 1;\n").unwrap();
+        let pruned = [
+            ("node_modules", "deps"),
+            ("build", "out"),
+            ("ext/build", "out2"),
+        ];
+        if !symlink_at(&outside.0.join("lib"), &dir.path().join("ext"), true) {
+            return;
+        }
+        for (at, target) in pruned {
+            let at = match at.strip_prefix("ext/") {
+                Some(rest) => outside.0.join("lib").join(rest),
+                None => dir.path().join(at),
+            };
+            if !symlink_at(&outside.0.join(target), &at, true) {
+                return;
+            }
+        }
+        let (watcher, synced, full, counts, heard) = rechecking_watcher(dir.path());
+        let rounds = || counts.rounds.load(AtomicOrdering::SeqCst);
+        for (_, target) in pruned {
+            fs::create_dir_all(outside.0.join(target).join("pkg")).unwrap();
+            fs::write(outside.0.join(target).join("pkg/index.ts"), "export {};\n").unwrap();
+        }
+        let from = rounds();
+        let ran = wait_until(|| rounds() >= from + 5);
+        watcher.stop();
+        let reads = counts.reads.lock().unwrap().clone();
+        assert!(ran, "five rounds ran");
+        for (at, _) in pruned {
+            assert_eq!(reads.get(at), None, "{at} is never read: {reads:?}");
+        }
+        assert!(
+            reads.get("ext").is_some_and(|&reads| reads >= 5),
+            "the followed link is read each round: {reads:?}"
+        );
+        assert_eq!(
+            counts.changes.load(AtomicOrdering::SeqCst),
+            0,
+            "no link read differently, so the links were not read again"
+        );
+        assert_eq!(full.load(AtomicOrdering::SeqCst), 0, "no full sync");
+        assert_eq!(syncs_past_the_fence(&synced), Vec::<Vec<String>>::new());
+        assert_eq!(*heard.lock().unwrap(), Vec::new(), "no relink");
+    }
+
+    /// A `build` link in a JVM package path, which the scan keeps only while
+    /// it leads to a directory, is read each round though it leads nowhere,
+    /// at `src/main/java/com/x/build` in the project and at the same path
+    /// below the followed link `ext`. As nothing changes, no round reads the
+    /// links from the scan again, and none syncs or relinks.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_recheck_reads_a_jvm_package_build_link_that_leads_nowhere_each_round() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-recheck-jvm-build");
+        let outside = LinkTarget::new("recheck-jvm-build");
+        let app = dir.path().join("src/main/java/com/x/App.java");
+        fs::create_dir_all(app.parent().unwrap()).unwrap();
+        fs::write(app, "package com.x;\n\nclass App {}\n").unwrap();
+        fs::create_dir_all(outside.0.join("lib/src/main/java/com/x")).unwrap();
+        let package = "src/main/java/com/x/build";
+        if !symlink_at(&outside.0.join("lib"), &dir.path().join("ext"), true)
+            || !symlink_at(&outside.0.join("jb"), &dir.path().join(package), true)
+            || !symlink_at(
+                &outside.0.join("jb2"),
+                &outside.0.join("lib").join(package),
+                true,
+            )
+        {
+            return;
+        }
+        let (watcher, synced, full, counts, heard) = rechecking_watcher(dir.path());
+        let rounds = || counts.rounds.load(AtomicOrdering::SeqCst);
+        let from = rounds();
+        let ran = wait_until(|| rounds() >= from + 5);
+        watcher.stop();
+        let reads = counts.reads.lock().unwrap().clone();
+        assert!(ran, "five rounds ran");
+        for at in [package.to_string(), format!("ext/{package}")] {
+            assert!(
+                reads.get(&at).is_some_and(|&reads| reads >= 5),
+                "{at} is read each round: {reads:?}"
+            );
+        }
+        assert_eq!(
+            counts.changes.load(AtomicOrdering::SeqCst),
+            0,
+            "every link reads as it did"
+        );
+        assert_eq!(full.load(AtomicOrdering::SeqCst), 0, "no full sync");
+        assert_eq!(syncs_past_the_fence(&synced), Vec::<Vec<String>>::new());
+        assert_eq!(*heard.lock().unwrap(), Vec::new(), "no relink");
     }
 
     /// With the recheck off, as on Windows, a watcher reads no link and walks
@@ -12660,6 +13005,75 @@ mod tests {
             *counts.reads.lock().unwrap(),
             BTreeMap::from([("ext".to_string(), 1)])
         );
+    }
+
+    /// A `build` link in a JVM package path is pruned or kept by what it
+    /// leads to, so it is read like any link, though it leads nowhere:
+    /// before the scan, one an earlier recheck read (below `ext`); when the
+    /// links are read from the scan, one the walk met, which the recheck then
+    /// compares with. `build` at the root and `node_modules`, pruned by their
+    /// names alone, are never read.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_link_the_scan_prunes_for_what_it_leads_to_is_read_like_any_other() {
+        let Some(project) = ReadsAroundTheScan::new("reads-jvm-build") else {
+            return;
+        };
+        let root = project.root();
+        let package = "src/main/java/com/x/build";
+        for at in ["build", "node_modules", package] {
+            let at = root.join(at);
+            fs::create_dir_all(at.parent().unwrap()).unwrap();
+            assert!(symlink_at(&project.outside.0.join("none"), &at, true));
+        }
+        let counts = LinkRecheckCounts::default();
+        let reader = LinkReader {
+            project_root: &root,
+            counts: Some(&counts),
+        };
+        let prune = NamePrune::new(&root, &project.options);
+        let previous = LinkRecheck {
+            reads: [
+                "build",
+                "ext",
+                "ext/src/main/kotlin/y/build",
+                "node_modules",
+            ]
+            .into_iter()
+            .map(|relative| (relative.to_string(), None))
+            .collect(),
+        };
+        let before = read_before_scan(&reader, &prune, &[], &previous);
+        let read = ["ext", "ext/src/main/kotlin/y/build"];
+        assert_eq!(
+            before
+                .reads
+                .iter()
+                .map(|(relative, _)| relative.as_str())
+                .collect::<Vec<_>>(),
+            read
+        );
+        assert_eq!(
+            *counts.reads.lock().unwrap(),
+            read.iter()
+                .map(|relative| (relative.to_string(), 1))
+                .collect::<BTreeMap<_, _>>()
+        );
+
+        let paths = crate::sync::index_paths(project.dir.path()).unwrap();
+        let policy = WatchPolicy::new(&root);
+        let (_, walked) = collect_watch_tree(&root, &policy);
+        let counts = LinkRecheckCounts::default();
+        let reader = LinkReader {
+            project_root: &root,
+            counts: Some(&counts),
+        };
+        let loaded = load_links(&reader, &paths, &policy, &walked, &LinkRecheck::default());
+        let reads = counts.reads.lock().unwrap().clone();
+        assert_eq!(reads.get(package), Some(&1), "reads: {reads:?}");
+        assert_eq!(reads.get("build"), None, "reads: {reads:?}");
+        assert_eq!(reads.get("node_modules"), None, "reads: {reads:?}");
+        assert_eq!(loaded.recheck.get(package), Some(&None));
     }
 
     /// After a link changed while the scan read the links, the next recheck
