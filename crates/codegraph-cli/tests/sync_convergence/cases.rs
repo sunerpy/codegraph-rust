@@ -8434,6 +8434,29 @@ pub fn go_stdlib_named_var_group_call_reaches_its_method_once_its_source_returns
         .edge_after("function stop", "calls", "method Logger::Info")
 }
 
+/// A package-level variable declared through `v2.`, which first names only
+/// the standard library's `"math/rand/v2"`, then also the project's
+/// `site/v2` once its file imports it too: the package can no longer be
+/// told, so the calls another file of the package makes through the
+/// variable are no longer read as an outside type's.
+pub fn go_package_value_call_follows_a_second_import_of_its_qualifier() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file(
+            "site/v2/types.go",
+            "package v2\n\ntype Op struct{}\n\nfunc (o *Op) Run() {}\n",
+        )
+        .file(
+            "watch/vals.go",
+            "package watch\n\nimport \"math/rand/v2\"\n\nvar op *v2.Op\n\nfunc pick() int { return rand.IntN(2) }\n",
+        )
+        .file("watch/use.go", "package watch\n\nfunc use() {\n\top.Run()\n}\n")
+        .write(
+            "watch/vals.go",
+            "package watch\n\nimport (\n\t\"math/rand/v2\"\n\n\t\"example.com/app/site/v2\"\n)\n\nvar op *v2.Op\n\nfunc pick() int { return rand.IntN(2) }\n",
+        )
+}
+
 /// Upstream #2150 (W4-SW-04): a message to `self` reaches the sender's
 /// hierarchy, so it follows a middle class's superclass changed in another
 /// file.

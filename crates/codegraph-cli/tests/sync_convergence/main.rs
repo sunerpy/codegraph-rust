@@ -2105,6 +2105,7 @@ matrix! {
     go_stdlib_named_local_call_reaches_its_method_once_its_source_returns_a_project_type,
     go_stdlib_named_var_call_drops_its_method_once_its_source_returns_an_outside_type,
     go_stdlib_named_var_group_call_reaches_its_method_once_its_source_returns_a_project_type,
+    go_package_value_call_follows_a_second_import_of_its_qualifier,
     objc_self_send_follows_a_superclass_change_in_another_file,
     objc_super_send_follows_the_header_of_its_class,
     objc_typed_property_receiver_follows_a_declared_type_change,
