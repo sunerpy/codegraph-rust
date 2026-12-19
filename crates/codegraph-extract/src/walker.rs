@@ -5040,6 +5040,12 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             }
             if let Some(value) = child_by_field(node, "value") {
                 self.extract_type_refs_from_subtree(value, &type_alias_node.id);
+            } else if self.spec.language() == Language::Dart {
+                // #2763 — a Dart typedef has no fields: the type it aliases
+                // is the rest of the declaration, `void Function(Report r)`
+                // in `typedef ReportCallback = void Function(Report r);`, or
+                // a legacy one's return and parameter types.
+                self.push_dart_type_alias_refs(node, &type_alias_node.id);
             } else if self.spec.language() == Language::Go {
                 // Go's `type Event = mvccpb.Event` names its type in the
                 // `type` field, and so does a defined type, `type WatchChan
@@ -6184,6 +6190,87 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
         self.visit_function_body(node);
         self.node_stack.pop();
         true
+    }
+
+    /// A `references` ref from the typedef `node` for every type its aliased
+    /// type names (upstream #2763 `pushDartTypeAliasRefs`): a function
+    /// type's return and parameter types, generic arguments, record fields,
+    /// a type parameter's bound, and the legacy form's return and parameter
+    /// types, each on the type's name. A type parameter, the typedef's own or
+    /// a generic function type's (`T Function<T>(T a)`), means that parameter
+    /// and no type of the project's, unless written through an import prefix
+    /// (`p.T`); the typedef's name and annotations are not its type. One walk
+    /// of the declaration, with the type parameters in scope counted as it
+    /// enters and leaves the nodes declaring them.
+    fn push_dart_type_alias_refs(&mut self, node: SyntaxNode<'tree>, from_node_id: &str) {
+        enum Step<'t> {
+            Enter(SyntaxNode<'t>),
+            Leave(Vec<String>),
+        }
+        let name = crate::lang::dart_type_alias_name(node).map(|name| name.id());
+        let mut scope: HashMap<String, usize> = HashMap::new();
+        let declared = |node: SyntaxNode<'tree>, source: &str| -> Vec<String> {
+            node.named_children(&mut node.walk())
+                .filter(|child| child.kind() == "type_parameters")
+                .flat_map(|parameters| {
+                    parameters
+                        .named_children(&mut parameters.walk())
+                        .filter(|parameter| parameter.kind() == "type_parameter")
+                        .filter_map(|parameter| {
+                            parameter
+                                .named_children(&mut parameter.walk())
+                                .find(|child| child.kind() == "type_identifier")
+                                .map(|id| node_text(id, source))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        let own = declared(node, self.source);
+        for parameter in &own {
+            *scope.entry(parameter.clone()).or_default() += 1;
+        }
+        let mut stack: Vec<Step<'tree>> = node
+            .named_children(&mut node.walk())
+            .filter(|child| child.kind() != "annotation" && Some(child.id()) != name)
+            .map(Step::Enter)
+            .collect();
+        stack.reverse();
+        while let Some(step) = stack.pop() {
+            let current = match step {
+                Step::Enter(current) => current,
+                Step::Leave(parameters) => {
+                    for parameter in parameters {
+                        if let Some(count) = scope.get_mut(&parameter) {
+                            *count -= 1;
+                            if *count == 0 {
+                                scope.remove(&parameter);
+                            }
+                        }
+                    }
+                    continue;
+                }
+            };
+            if current.kind() == "type_identifier" {
+                let text = node_text(current, self.source);
+                let parameter = scope.contains_key(&text)
+                    && current
+                        .prev_sibling()
+                        .is_none_or(|before| before.kind() != ".");
+                if !parameter && self.is_dart_type_name(current) {
+                    self.push_ref(from_node_id, &text, EdgeKind::References, current);
+                }
+                continue;
+            }
+            let parameters = declared(current, self.source);
+            for parameter in &parameters {
+                *scope.entry(parameter.clone()).or_default() += 1;
+            }
+            stack.push(Step::Leave(parameters));
+            let start = stack.len();
+            stack.extend(current.named_children(&mut current.walk()).map(Step::Enter));
+            stack[start..].reverse();
+        }
     }
 
     /// A `references` ref from `from_node_id` for every type named inside

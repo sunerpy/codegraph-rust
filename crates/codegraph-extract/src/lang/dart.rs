@@ -300,6 +300,27 @@ pub(crate) fn dart_invoked_constructor_callee(node: Node<'_>, source: &str) -> O
         .then(|| format!("{}.new", node_text(class, source)))
 }
 
+/// The name a typedef declares (upstream #2763 `dartTypeAliasName`): the
+/// grammar gives `type_alias` no `name` field, and the first type name is
+/// not always it, as the legacy form writes its return type first (`typedef
+/// Report LegacyMaker(int n);`). The name is the last `type_identifier`
+/// child before the `=`, the type parameters or the parameter list.
+pub(crate) fn dart_type_alias_name(node: Node<'_>) -> Option<Node<'_>> {
+    let mut name = None;
+    for child in node.children(&mut node.walk()) {
+        if matches!(
+            child.kind(),
+            "=" | "type_parameters" | "formal_parameter_list"
+        ) {
+            break;
+        }
+        if child.kind() == "type_identifier" {
+            name = Some(child);
+        }
+    }
+    name
+}
+
 /// Whether `node`, a `type_identifier`, is the class or an import prefix of
 /// a `constructor_invocation` that calls a named constructor (`T` and `p` of
 /// `p.T<A>.m(…)`): the call names that class, as a `new` or `const` call
