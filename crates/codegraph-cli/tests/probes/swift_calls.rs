@@ -570,6 +570,29 @@ const CLOSURES: &[(&str, &str)] = &[
 }
 ",
     ),
+    // Two overloads alike in their labels, one taking a function and one an
+    // `@autoclosure`, called from another file: a value goes to the
+    // `@autoclosure` one, declared second, and a closure to the other.
+    (
+        "Auto.swift",
+        "final class Auto {
+    func pick(_ build: () -> String) {}
+    func pick(_ value: @autoclosure () -> String) {}
+}
+",
+    ),
+    (
+        "AutoUse.swift",
+        "final class AutoUse {
+    func value(auto: Auto) {
+        auto.pick(\"text\")
+    }
+    func closure(auto: Auto) {
+        auto.pick { \"text\" }
+    }
+}
+",
+    ),
     // Two overloads that both take a function: the closure says nothing of
     // which, and the call stays where the ranking puts it.
     (
@@ -659,6 +682,16 @@ fn swift_a_closure_goes_to_the_overload_that_takes_a_function() {
         "Typed::plainClosure",
         called_overloads(graph, "Typed::plainClosure", "write"),
         vec![closure_write.clone()],
+    );
+    checks.eq(
+        "AutoUse::value",
+        called_overloads(graph, "AutoUse::value", "pick"),
+        vec!["Auto::pick@Auto.swift:3".to_string()],
+    );
+    checks.eq(
+        "AutoUse::closure",
+        called_overloads(graph, "AutoUse::closure", "pick"),
+        vec!["Auto::pick@Auto.swift:2".to_string()],
     );
     // Both overloads take a function: the closure picks neither, and the
     // call keeps the ranking's pick, the overload nearer the call.
