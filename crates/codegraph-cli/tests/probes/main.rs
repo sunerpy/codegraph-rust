@@ -11,6 +11,7 @@
 mod aspnet_routes;
 mod c_preparse;
 mod csharp_calls;
+mod dart_names;
 mod exact_name_confidence;
 mod go_decls;
 mod go_imports;

@@ -26172,6 +26172,147 @@ pub fn dart_part_joins_its_library_and_shadows_an_imported_name() -> Case {
         .edge_after("function run", "calls", "function helper @lib/extra.dart")
 }
 
+/// Upstream #2832: a library comes to list a part that declares a private
+/// name: an unchanged part's call to it links, the name now the library's.
+pub fn dart_part_joins_its_library_and_lends_it_a_private_name() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Dart])
+        .file("pubspec.yaml", "name: app\n")
+        .file("lib/feature.dart", "part 'other.dart';\n")
+        .file(
+            "lib/other.dart",
+            "part of 'feature.dart';\n\nint run() => _helper();\n",
+        )
+        .file(
+            "lib/extra.dart",
+            "part of 'feature.dart';\n\nint _helper() => 2;\n",
+        )
+        .write(
+            "lib/feature.dart",
+            "part 'other.dart';\npart 'extra.dart';\n",
+        )
+        .no_edge_before("function run", "calls", "function _helper")
+        .edge_after("function run", "calls", "function _helper")
+}
+
+/// The same part dropped from the library: the unchanged part's call to
+/// its private name links nothing.
+pub fn dart_part_leaves_its_library_with_its_private_name() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Dart])
+        .file("pubspec.yaml", "name: app\n")
+        .file(
+            "lib/feature.dart",
+            "part 'other.dart';\npart 'extra.dart';\n",
+        )
+        .file(
+            "lib/other.dart",
+            "part of 'feature.dart';\n\nint run() => _helper();\n",
+        )
+        .file(
+            "lib/extra.dart",
+            "part of 'feature.dart';\n\nint _helper() => 2;\n",
+        )
+        .write("lib/feature.dart", "part 'other.dart';\n")
+        .edge_before("function run", "calls", "function _helper")
+        .no_edge_after("function run", "calls", "function _helper")
+}
+
+/// Upstream #2832: a part leaves the library, and an unchanged part's call
+/// through a receiver to a private method the leaving part declares links
+/// nothing: the method is no longer the library's.
+pub fn dart_private_method_leaves_a_call_through_a_receiver_with_its_part() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Dart])
+        .file("pubspec.yaml", "name: app\n")
+        .file("lib/greeter.dart", "part 'impl.dart';\npart 'use.dart';\n")
+        .file(
+            "lib/impl.dart",
+            "part of 'greeter.dart';\n\nclass Impl {\n  int _local() => 1;\n}\n",
+        )
+        .file(
+            "lib/use.dart",
+            "part of 'greeter.dart';\n\nint run(Impl g) => g._local();\n",
+        )
+        .write("lib/greeter.dart", "part 'use.dart';\n")
+        .edge_before("function run", "calls", "method Impl::_local")
+        .no_edge_after("function run", "calls", "method Impl::_local")
+}
+
+/// Upstream #2832 without a pubspec: a part comes to name another library
+/// with its `part of`, and its private name leaves the first library's
+/// unchanged caller.
+pub fn dart_part_moves_to_another_library_with_its_private_name() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Dart])
+        .file(
+            "lib/feature.dart",
+            "part 'other.dart';\npart 'extra.dart';\n",
+        )
+        .file(
+            "lib/other.dart",
+            "part of 'feature.dart';\n\nint run() => _helper();\n",
+        )
+        .file("lib/second.dart", "part 'extra.dart';\n")
+        .file(
+            "lib/extra.dart",
+            "part of 'feature.dart';\n\nint _helper() => 2;\n",
+        )
+        .write("lib/feature.dart", "part 'other.dart';\n")
+        .write(
+            "lib/extra.dart",
+            "part of 'second.dart';\n\nint _helper() => 2;\n",
+        )
+        .edge_before("function run", "calls", "function _helper")
+        .no_edge_after("function run", "calls", "function _helper")
+}
+
+/// Upstream #2763: a typedef's aliased type changes, and so do the types it
+/// references.
+pub fn dart_typedef_follows_its_aliased_type() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Dart])
+        .file("pubspec.yaml", "name: app\n")
+        .file("lib/report.dart", "class Report {}\n\nclass Summary {}\n")
+        .file(
+            "lib/callback.dart",
+            "import 'report.dart';\n\ntypedef ReportCallback = void Function(Report r);\n",
+        )
+        .write(
+            "lib/callback.dart",
+            "import 'report.dart';\n\ntypedef ReportCallback = void Function(Summary s);\n",
+        )
+        .edge_before("type_alias ReportCallback", "references", "class Report")
+        .edge_after("type_alias ReportCallback", "references", "class Summary")
+        .no_edge_after("type_alias ReportCallback", "references", "class Report")
+}
+
+/// Upstream #2763: an unchanged typedef follows the class it names into the
+/// file that comes to declare it.
+pub fn dart_typedef_reaches_an_aliased_class_that_appears() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Dart])
+        .file("pubspec.yaml", "name: app\n")
+        .file("lib/report.dart", "class Summary {}\n")
+        .file(
+            "lib/callback.dart",
+            "import 'report.dart';\n\ntypedef ReportCallback = void Function(Report r);\n",
+        )
+        .write("lib/report.dart", "class Summary {}\n\nclass Report {}\n")
+        .edge_after("type_alias ReportCallback", "references", "class Report")
+}
+
+/// Upstream #3406: a class gains a named primary constructor, and an
+/// unchanged call through its name links it.
+pub fn dart_named_primary_constructor_appears_for_an_unchanged_call() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Dart])
+        .file(
+            "pubspec.yaml",
+            "name: app\nenvironment:\n  sdk: \">=3.13.0 <4.0.0\"\n",
+        )
+        .file("lib/spot.dart", "class Spot {}\n")
+        .file(
+            "lib/use.dart",
+            "import 'spot.dart';\n\nObject make() => Spot.at(1);\n",
+        )
+        .write("lib/spot.dart", "class const Spot.at(final int offset);\n")
+        .edge_after("function make", "calls", "method Spot::at")
+}
+
 /// A library gains an import: an unchanged part's bare call reaches what it
 /// brings in, though no node of that name changed.
 pub fn dart_library_import_reaches_its_unchanged_part() -> Case {
