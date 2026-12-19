@@ -1,5 +1,5 @@
 //! Offset-keeping source fixes the Pascal grammar needs before it parses a
-//! Delphi unit (upstream `pascal-preparse.ts` @461a5d87: #2778). Each
+//! Delphi unit (upstream `pascal-preparse.ts` @461a5d87: #2778, #2781). Each
 //! one blanks syntax tree-sitter-pascal has no rule for with spaces. Every
 //! byte keeps its offset and every line break stays, so node lines and
 //! columns, and the text the walker reads, stay where they are.
@@ -10,6 +10,9 @@
 //!   takes no attribute, so the parse fell apart at the `[` and every member
 //!   declared after it in the class was lost. A signature still shows the
 //!   attribute: Pascal signatures read the source as written.
+//! - The inline variable of a `for … in` loop (Delphi 10.3): `for var lItem in
+//!   AList do`, `for var lHandle: THandle in lHandles do`. The grammar's for-in
+//!   rule takes a plain variable, so the whole loop became an error.
 //!
 //! KEEP-RUST: the scan reads bytes where upstream reads UTF-16 code units,
 //! so its length limits count bytes; a byte at or above 0x80 reads as a
@@ -36,6 +39,8 @@ fn budget_for(len: usize) -> usize {
 
 /// An attribute group longer than this is not one.
 const MAX_ATTRIBUTE_LENGTH: usize = 2000;
+/// A for-in loop variable's type longer than this is not one.
+const MAX_LOOP_TYPE_LENGTH: usize = 500;
 const MODIFIERS: &[&str] = &["const", "var", "out", "constref"];
 const ROUTINE_KEYWORDS: &[&str] = &[
     "procedure",
@@ -44,6 +49,8 @@ const ROUTINE_KEYWORDS: &[&str] = &[
     "destructor",
     "operator",
 ];
+/// Words that end a for-in variable's type without an `in`.
+const NOT_A_FOR_IN: &[&str] = &["do", "to", "downto", "begin", "end"];
 /// Whether `word` is one of `set`, ASCII case aside.
 fn is_one_of(word: &[u8], set: &[&str]) -> bool {
     !word.is_empty()
@@ -303,6 +310,85 @@ impl<'a> Pass<'a> {
         Ok(i)
     }
 
+    /// The word starting at `i`, or an empty slice when none starts there.
+    fn word_at(&mut self, i: usize) -> Scan<&'a [u8]> {
+        if !is_ident_start(self.at(i)) {
+            return Ok(&[]);
+        }
+        let e = self.word_end(i + 1)?;
+        Ok(self.word(i, e))
+    }
+
+    /// After a `for` keyword ending at `for_end`, recognize `var Name in` or
+    /// `var Name: Type in` and push the `var` range and the `: Type` range.
+    /// Returns the index to resume scanning from.
+    fn scan_for_in_variable(
+        &mut self,
+        for_end: usize,
+        ranges: &mut Vec<(usize, usize)>,
+    ) -> Scan<usize> {
+        let var_start = self.skip_trivia(for_end)?;
+        if !is_word(self.word_at(var_start)?, "var") {
+            return Ok(for_end);
+        }
+        let var_end = var_start + 3;
+        let name_start = self.skip_trivia(var_end)?;
+        if !is_ident_start(self.at(name_start)) {
+            return Ok(for_end);
+        }
+        let name_end = self.word_end(name_start + 1)?;
+        let mut i = self.skip_trivia(name_end)?;
+        let mut type_start = None;
+        if self.at(i) == b':' && self.at(i + 1) != b'=' {
+            type_start = Some(i);
+            let limit = self.len().min(i + MAX_LOOP_TYPE_LENGTH);
+            let mut depth: i64 = 0;
+            i += 1;
+            loop {
+                self.spend(1)?;
+                if i >= limit {
+                    return Ok(for_end);
+                }
+                if let Some(k) = self.comment_or_string_end(i)? {
+                    i = k;
+                    continue;
+                }
+                let c = self.s[i];
+                match c {
+                    b'<' | b'(' | b'[' => depth += 1,
+                    b'>' | b')' | b']' => {
+                        depth -= 1;
+                        if depth < 0 {
+                            return Ok(for_end);
+                        }
+                    }
+                    b';' | b'=' => return Ok(for_end),
+                    _ if is_ident_start(c) => {
+                        let word = self.word_at(i)?;
+                        if depth == 0 && is_word(word, "in") {
+                            break;
+                        }
+                        if is_one_of(word, NOT_A_FOR_IN) {
+                            return Ok(for_end);
+                        }
+                        i = self.word_end(i + 1)?;
+                        continue;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+        }
+        if !is_word(self.word_at(i)?, "in") {
+            return Ok(for_end);
+        }
+        ranges.push((var_start, var_end));
+        if let Some(type_start) = type_start {
+            ranges.push((type_start, i));
+        }
+        Ok(i)
+    }
+
     /// The start of the `class` word before index `i`, past white space.
     fn class_before(&mut self, i: usize) -> Scan<Option<usize>> {
         let mut j = i;
@@ -347,6 +433,9 @@ impl<'a> Pass<'a> {
                     } else {
                         e
                     };
+                    continue;
+                } else if is_word(word, "for") {
+                    i = self.scan_for_in_variable(e, &mut ranges)?;
                     continue;
                 }
                 i = e;
@@ -396,10 +485,11 @@ fn apply_edits(
     out
 }
 
-/// Whether a text can hold anything to fix at all: an attribute.
+/// Whether a text can hold anything to fix at all: an attribute or a `for
+/// var` loop.
 fn may_need_fixes(source: &str) -> bool {
     static MAY: OnceLock<Regex> = OnceLock::new();
-    MAY.get_or_init(|| Regex::new(r"\[").expect("pascal pre-parse signal"))
+    MAY.get_or_init(|| Regex::new(r"(?i)\[|\bfor\s+var\b").expect("pascal pre-parse signal"))
         .is_match(source)
 }
 
