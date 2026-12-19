@@ -745,14 +745,15 @@ type LinkRead = Option<(LinkKind, PathBuf, Option<Vec<u8>>)>;
 /// What the link recheck last read of each link the watcher knows, by logical
 /// path, sorted: every link the scan met, followed or not (below a followed
 /// link too), and every link the watch walk of the real tree met that the scan
-/// does not prune by its name. A link can stop or start resolving through a
-/// directory no watch covers (the one above the target of a link that leads
-/// outside the project loses its search bit, or is renamed), and no event
-/// reports that; so an idle watcher reads each link again every
+/// does not prune by its name alone. A link can stop or start resolving
+/// through a directory no watch covers (the one above the target of a link
+/// that leads outside the project loses its search bit, or is renamed), and
+/// no event reports that; so an idle watcher reads each link again every
 /// [`LINK_RECHECK_INTERVAL`], and re-reads the links from the scan when one
-/// reads differently. A link the scan prunes by its name, such as a
+/// reads differently. A link the scan prunes by its name alone, such as a
 /// `node_modules` link, is never read: the scan never reads where it leads
-/// either. Kept in memory only.
+/// either. A JVM package `build` link, which the scan keeps only while it
+/// leads to a directory, is read like any other. Kept in memory only.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct LinkRecheck {
     reads: Vec<(String, LinkRead)>,
@@ -890,8 +891,9 @@ fn reload_links(
 ///    a link the scan skipped for its target (a directory scanned already,
 ///    or one no link may lead into).
 ///
-/// No link the scan prunes by its name is read; without the project's scan
-/// options, which say which those are, no link is read at all.
+/// No link the scan prunes by its name alone ([`NamePrune`]) is read; without
+/// the project's scan options, which say which those are, no link is read at
+/// all.
 fn load_links(
     reader: &LinkReader<'_>,
     index_paths: &IndexPaths,
@@ -939,7 +941,7 @@ fn load_links(
 }
 
 /// Step 1 of [`load_links`]: read, before the scan, the links `walked` met
-/// and those `previous` read, none the scan prunes by its name.
+/// and those `previous` read, none the scan prunes by its name alone.
 fn read_before_scan(
     reader: &LinkReader<'_>,
     prune: &NamePrune<'_>,

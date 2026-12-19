@@ -775,9 +775,11 @@ pub struct ScanProjectResult {
     /// Every symlink the scan met and did not follow, sorted by logical path:
     /// it read what the link leads to and skipped it (broken, to anything but
     /// a file or a directory, ignored, a directory scanned already, blocked,
-    /// or not source), with what it read ([`UnfollowedLink`]). A link pruned
-    /// by its name ([`NamePrune`]) is never met. Kept in memory for the
-    /// watcher's link recheck; nothing stores it.
+    /// not source, or pruned by its name for what it leads to: a JVM package
+    /// `build` that leads to no directory), with what it read
+    /// ([`UnfollowedLink`]). A link pruned by its name alone ([`NamePrune`])
+    /// is never met. Kept in memory for the watcher's link recheck; nothing
+    /// stores it.
     pub unfollowed_links: Vec<UnfollowedLink>,
     /// Root-relative path of every entry skipped because its name cannot be
     /// stored exactly (a backslash, or not valid Unicode), sorted. Nothing
@@ -959,7 +961,10 @@ fn membership_by(
             return Membership::Unknown;
         }
         let is_dir = metadata.is_dir();
-        if rules.prunes_by_name(&parent, &path, name, &partial, || is_dir) {
+        if rules
+            .prunes_by_name(&parent, &path, name, &partial, || is_dir)
+            .pruned()
+        {
             return Membership::Rejected;
         }
         let last = index + 1 == components.len();
@@ -1084,11 +1089,37 @@ struct NameRules<'a> {
     reserved_roots: &'a std::collections::BTreeSet<PathBuf>,
 }
 
+/// What [`NameRules::prunes`] decided of one entry, and whether that took
+/// reading what the entry is or leads to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NamePruning {
+    /// Not pruned: the scan goes on to read the entry's kind.
+    Kept,
+    /// Pruned by its name alone, whatever the entry is or leads to.
+    ByName,
+    /// Pruned by its name for what the entry is or leads to, which the rule
+    /// read (`resolves_to_dir`): a link pruned this way is kept once it leads
+    /// elsewhere, so the scan lists it as met. A rule whose prune depends on
+    /// what an entry is or leads to answers this, so the scan's list and
+    /// [`NamePrune`] treat it alike.
+    ByTarget,
+}
+
+impl NamePruning {
+    fn pruned(self) -> bool {
+        self != Self::Kept
+    }
+}
+
 impl NameRules<'_> {
-    /// Whether the entry `name` at `path` inside `dir` is pruned before its
-    /// kind is read: `.git` directly under the root, an exact reserved index
-    /// root at any depth, or an `ignore_dirs` name — except a `build` that is a
-    /// JVM package segment under a conventional source root (#1642).
+    /// Whether, and how, the entry `name` at `path` inside `dir` is pruned
+    /// before its kind is read: `.git` directly under the root, an exact
+    /// reserved index root at any depth, or an `ignore_dirs` name — except a
+    /// `build` that is a JVM package segment under a conventional source root
+    /// (#1642), which is pruned only when it resolves to no directory. That
+    /// one rule reads what the entry is or leads to; it calls
+    /// `resolves_to_dir` for every `build` under such a root, whatever it
+    /// decides.
     fn prunes(
         &self,
         dir: &Path,
@@ -1096,7 +1127,7 @@ impl NameRules<'_> {
         name: &str,
         relative: &str,
         resolves_to_dir: impl FnOnce() -> bool,
-    ) -> bool {
+    ) -> NamePruning {
         // Skip `.git` (a direct child of the scan root) and any directory whose
         // FULL path is a resolved reserved index root — matched at any depth, so
         // a nested configured root like `<root>/cache/index` is pruned exactly,
@@ -1105,17 +1136,27 @@ impl NameRules<'_> {
             (dir == self.root && name == ".git") || self.reserved_roots.contains(path);
         // `build` is also a legal JVM package segment: keep it under a
         // conventional source root while still pruning build output (#1642).
-        let jvm_package = name == "build"
-            && codegraph_core::config::is_jvm_source_build_dir(relative)
-            && resolves_to_dir();
-        is_reserved_root_here || (self.ignored_dirs.contains(name) && !jvm_package)
+        let jvm_candidate =
+            name == "build" && codegraph_core::config::is_jvm_source_build_dir(relative);
+        let jvm_package = jvm_candidate && resolves_to_dir();
+        if is_reserved_root_here {
+            NamePruning::ByName
+        } else if !self.ignored_dirs.contains(name) || jvm_package {
+            NamePruning::Kept
+        } else if jvm_candidate {
+            NamePruning::ByTarget
+        } else {
+            NamePruning::ByName
+        }
     }
 }
 
-/// The scan's prune by name ([`NameRules::prunes`]) for one project, asked of
-/// one path at a time. The scan never meets an entry it prunes by name, so it
-/// never reads where a link of that name leads; the watcher's link recheck
-/// leaves such a link alone too.
+/// The scan's prune by name alone ([`NameRules::prunes`]) for one project,
+/// asked of one path at a time. The scan never meets an entry it prunes by
+/// its name alone, so it never reads where a link of that name leads; the
+/// watcher's link recheck leaves such a link alone too. One it prunes for
+/// what it leads to as well, a JVM package `build`, the scan meets and the
+/// recheck reads.
 pub struct NamePrune<'a> {
     root: &'a Path,
     ignored_dirs: HashSet<&'a str>,
@@ -1137,7 +1178,8 @@ impl<'a> NamePrune<'a> {
     }
 
     /// Whether the scan prunes the entry at the stored path `relative` by its
-    /// name, wherever the walk reaches it from.
+    /// name alone, wherever the walk reaches it from and whatever it leads
+    /// to.
     pub fn prunes(&self, relative: &str) -> bool {
         let (dir, name) = match relative.rsplit_once('/') {
             Some((parent, name)) => (self.root.join(parent), name),
@@ -1151,7 +1193,7 @@ impl<'a> NamePrune<'a> {
         }
         .prunes(&dir, &path, name, relative, || {
             fs::metadata(&path).is_ok_and(|meta| meta.is_dir())
-        })
+        }) == NamePruning::ByName
     }
 }
 
@@ -1164,7 +1206,7 @@ impl ScanRules<'_> {
         name: &str,
         relative: &str,
         resolves_to_dir: impl FnOnce() -> bool,
-    ) -> bool {
+    ) -> NamePruning {
         NameRules {
             root: self.root,
             ignored_dirs: self.ignored_dirs,
@@ -1246,10 +1288,25 @@ impl ScanWalk<'_> {
                 self.unstorable.push(below_root.to_path_buf());
                 continue;
             };
-            if self.rules.prunes_by_name(dir, &path, name, &relative, || {
-                resolves_to_dir(&entry, &path)
-            }) {
-                continue;
+            // What the prune by name read of a symlink, when it read where
+            // the symlink leads.
+            let mut link_read = None;
+            let pruning = self.rules.prunes_by_name(dir, &path, name, &relative, || {
+                let (is_dir, read) = resolves_to_dir(&entry, &path);
+                link_read = read;
+                is_dir
+            });
+            match pruning {
+                NamePruning::Kept => {}
+                NamePruning::ByName => continue,
+                // Pruned for where it leads, the link is met: it is kept once
+                // it leads elsewhere.
+                NamePruning::ByTarget => {
+                    if let Some(kind) = link_read {
+                        self.met_links.push((relative, kind));
+                    }
+                    continue;
+                }
             }
             let file_type = entry.file_type()?;
             // A symlink is judged at its logical path by what it resolves to
@@ -1381,11 +1438,17 @@ impl ScanWalk<'_> {
     }
 }
 
-/// Whether a directory entry is a directory, or a symlink to one.
-fn resolves_to_dir(entry: &fs::DirEntry, path: &Path) -> bool {
-    entry.file_type().is_ok_and(|kind| {
-        kind.is_dir() || (kind.is_symlink() && fs::metadata(path).is_ok_and(|meta| meta.is_dir()))
-    })
+/// Whether a directory entry is a directory, or a symlink to one, and for a
+/// symlink what it leads to ([`crate::links::link_kind`]).
+fn resolves_to_dir(entry: &fs::DirEntry, path: &Path) -> (bool, Option<Option<LinkKind>>) {
+    match entry.file_type() {
+        Ok(kind) if kind.is_symlink() => {
+            let leads_to = crate::links::link_kind(path);
+            (leads_to == Some(LinkKind::Dir), Some(leads_to))
+        }
+        Ok(kind) => (kind.is_dir(), None),
+        Err(_) => (false, None),
+    }
 }
 
 fn unsupported_extension(relative: &str) -> Option<String> {
