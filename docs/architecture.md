@@ -947,8 +947,10 @@ whole is walked and its files join the batch; one holding more than 500
 escalates like a dropped event. On Linux and macOS an idle watcher that knows a
 symlink reads each link again once a minute, as the scan reads it: each link
 the scan met, followed or not, and each in a watched directory, but none the
-scan prunes by its name. A change to a directory above a link target outside
-the project sends no event: a link that stopped or started resolving that way
+scan prunes by its name alone. The scan meets a JVM package `build` link,
+which it prunes only while the link leads to no directory, so the recheck reads
+it. A change to a directory above a link target outside the project sends no
+event: a link that stopped or started resolving that way
 makes the watcher read the links from the scan again, and when they differ it
 watches them again and runs one full reconcile, without RECOVERING; when they
 do not, a followed file link that now leads to another file runs one full

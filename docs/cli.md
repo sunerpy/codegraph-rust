@@ -2552,7 +2552,10 @@ also one made while the watcher reads the links from indexing. One change can
 still wait for the next full `sync`: a link that indexing met and did not
 follow, made to lead to another target of the same kind, a file or a directory,
 between indexing meeting it and the watcher reading it. A link that indexing
-skips by its name, such as a link named `node_modules`, is never read. When the
+skips by its name alone, such as a link named `node_modules`, is never read. A
+link named `build` in a Java, Kotlin or Scala package path, which indexing
+follows only while it leads to a directory, is one that indexing meets, also
+below a followed directory link, and is read like any other. When the
 links the index follows, or the directories they lead to, then differ, the
 watcher watches the links again and runs one full reconcile; when they do not, a
 followed file symlink that now leads to another file runs one full reconcile
