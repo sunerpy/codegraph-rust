@@ -234,6 +234,11 @@ impl LanguageSpec for DartSpec {
     }
 
     fn is_misparsed_function(&self, _name: &str, node: Node<'_>, source: &str) -> bool {
+        // #3406 — the part of a primary constructor written in the class's
+        // body is the unnamed constructor's: no method, its body the class's.
+        if is_dart_primary_constructor_body(node) {
+            return true;
+        }
         // A `const` constructor or redirecting factory is nothing else, so one
         // that names no enclosing type is error recovery's, and skipped
         // (upstream #2380).
@@ -626,12 +631,57 @@ fn dart_ctor_info(node: Node<'_>, source: &str) -> Option<(String, String)> {
         .filter(|child| child.kind() == "identifier")
         .collect::<Vec<_>>();
     let class_name = dart_enclosing_type_name(node, source)?;
-    let first = node_text(*ids.first()?, source);
+    // #3406 — Dart 3.13's concise constructors leave the class out: `new()`,
+    // `new named()`, `const new()`, `factory()` and `factory make()` declare
+    // what `Foo()`, `Foo.named()`, `const Foo()`, `factory Foo()` and
+    // `factory Foo.make()` do.
+    let factory = matches!(
+        ctor.kind(),
+        "factory_constructor_signature" | "redirecting_factory_constructor_signature"
+    );
+    let first = ids.first().map(|id| node_text(*id, source));
+    let concise = if factory {
+        first.as_deref() != Some(class_name.as_str())
+    } else {
+        ctor.children(&mut ctor.walk())
+            .any(|child| child.kind() == "new")
+    };
+    if concise {
+        let ctor_name = first.unwrap_or_else(|| class_name.clone());
+        return Some((class_name, ctor_name));
+    }
+    let first = first?;
     if first != class_name {
         return None;
     }
     let ctor_name = ids.get(1).map(|id| node_text(*id, source)).unwrap_or(first);
     Some((class_name, ctor_name))
+}
+
+/// Whether `node` is the part of a Dart 3.13 primary constructor written in
+/// its class's body, `this : y = x + 1 { … }` (upstream #3406): it belongs to
+/// the constructor the header declares, and its body runs as the unnamed
+/// constructor's does.
+pub(crate) fn is_dart_primary_constructor_body(node: Node<'_>) -> bool {
+    let signature = if node.kind() == "method_declaration" {
+        node.named_children(&mut node.walk())
+            .find(|child| child.kind() == "method_signature")
+    } else {
+        Some(node)
+    };
+    signature.is_some_and(|signature| {
+        signature
+            .named_children(&mut signature.walk())
+            .any(|child| child.kind() == "primary_constructor_body_signature")
+    })
+}
+
+/// A Dart 3.13 primary constructor in a class's or enum's header (`class
+/// Point(final Offset origin)`, `class const Origin.zero(…)`), upstream
+/// #3406.
+pub(crate) fn dart_primary_constructor(node: Node<'_>) -> Option<Node<'_>> {
+    node.named_children(&mut node.walk())
+        .find(|child| child.kind() == "primary_constructor")
 }
 
 fn first_descendant_kind<'tree>(node: Node<'tree>, kind: &str) -> Option<Node<'tree>> {

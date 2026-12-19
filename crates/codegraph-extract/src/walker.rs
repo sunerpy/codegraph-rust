@@ -4337,8 +4337,10 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
         let Some(class_node) = class_node else { return };
         self.open_cpp_class_scope(&class_node.id, resolved_body);
         self.extract_inheritance(node, &class_node.id);
+        self.extract_dart_primary_ctor_refs(node, &class_node.id);
         self.extract_decorators_for(node, &class_node.id);
         self.node_stack.push(class_node.id.clone());
+        self.extract_dart_named_primary_ctor(node, &class_node.name);
         let body = self.resolve_body(node).unwrap_or(node);
         self.visit_named_children(body);
         // After the body, so a hand-written member wins, and while the class
@@ -4858,7 +4860,9 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
         );
         let Some(enum_node) = enum_node else { return };
         self.extract_inheritance(node, &enum_node.id);
+        self.extract_dart_primary_ctor_refs(node, &enum_node.id);
         self.node_stack.push(enum_node.id);
+        self.extract_dart_named_primary_ctor(node, &enum_node.name);
         for i in 0..body.named_child_count() {
             if let Some(child) = body.named_child(i as u32) {
                 if has_type(self.spec.enum_member_types(), child.kind()) {
@@ -6190,6 +6194,53 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
         self.visit_function_body(node);
         self.node_stack.pop();
         true
+    }
+
+    /// A Dart 3.13 primary constructor in a class or enum header, `class
+    /// Point(final Offset origin, {Size? size})` (upstream #3406): the types
+    /// its parameters name are the type's, as a field's declared type is,
+    /// since a `final` or `var` parameter declares one.
+    fn extract_dart_primary_ctor_refs(&mut self, node: SyntaxNode<'tree>, owner_id: &str) {
+        if self.spec.language() != Language::Dart {
+            return;
+        }
+        if let Some(parameters) = crate::lang::dart_primary_constructor(node)
+            .and_then(|ctor| child_by_field(ctor, "parameters"))
+        {
+            self.push_dart_type_refs(parameters, owner_id);
+        }
+    }
+
+    /// A named Dart 3.13 primary constructor, `class Point.origin(final int
+    /// x)` (upstream #3406), is the type's named constructor, as
+    /// `Point.origin(…)` in its body would be: a method named `origin` that
+    /// returns the type, which a call `Point.origin(…)` links. An unnamed
+    /// one, like `Point()`, mints no node.
+    fn extract_dart_named_primary_ctor(&mut self, node: SyntaxNode<'tree>, type_name: &str) {
+        if self.spec.language() != Language::Dart {
+            return;
+        }
+        let Some(ctor) = crate::lang::dart_primary_constructor(node) else {
+            return;
+        };
+        let Some(name) = child_by_field(ctor, "name").filter(|name| name.kind() == "identifier")
+        else {
+            return;
+        };
+        let signature = child_by_field(ctor, "parameters")
+            .map(|parameters| node_text(parameters, self.source).trim().to_string())
+            .filter(|signature| !signature.is_empty());
+        self.create_node(
+            NodeKind::Method,
+            &node_text(name, self.source),
+            ctor,
+            NodeExtra {
+                signature,
+                visibility: Some("public".to_string()),
+                return_type: Some(type_name.to_string()),
+                ..NodeExtra::default()
+            },
+        );
     }
 
     /// A `references` ref from the typedef `node` for every type its aliased
