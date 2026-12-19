@@ -55,10 +55,24 @@ pub(crate) fn pseudo_filesystems_beside(root: &Path) -> Vec<PathBuf> {
 /// then [`dir_link_target`] or [`file_link_target`]); the rules it applies
 /// afterwards (ignore patterns, blocked prefixes, a directory already scanned
 /// under another path) depend on nothing but the logical path and this
-/// target. So a link whose answer has not changed is one the scan judges as
-/// before; the watcher rechecks the links it knows with it (IDX-D2).
+/// target. Its prune by name, which it asks first, can read more: whether a
+/// directory link leads to a linked worktree reads the `.git` in the target.
+/// So the watcher rechecks the links it knows with
+/// [`NamePrune::read_link`](crate::engine::NamePrune::read_link), this answer
+/// and that prune together: a link that reads the same is one the scan
+/// judges as before (IDX-D2).
 pub fn resolve_link(canonical_root: &Path, path: &Path) -> Option<(LinkKind, PathBuf)> {
-    match link_kind(path)? {
+    link_target(canonical_root, path, link_kind(path)?)
+}
+
+/// [`resolve_link`] of the link at `path`, which [`link_kind`] read to lead
+/// to `kind`.
+pub(crate) fn link_target(
+    canonical_root: &Path,
+    path: &Path,
+    kind: LinkKind,
+) -> Option<(LinkKind, PathBuf)> {
+    match kind {
         LinkKind::Dir => {
             dir_link_target(canonical_root, path).map(|target| (LinkKind::Dir, target))
         }

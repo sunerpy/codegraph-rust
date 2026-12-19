@@ -1243,7 +1243,7 @@ struct NameRules<'a> {
 /// What [`NameRules::prunes`] decided of one entry, and whether that took
 /// reading what the entry is or leads to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NamePruning {
+pub enum NamePruning {
     /// Not pruned: the scan goes on to read the entry's kind.
     Kept,
     /// Pruned by its name alone, whatever the entry is or leads to.
@@ -1363,9 +1363,10 @@ impl NameRules<'_> {
 /// what it leads to as well ([`NamePruning::ByTarget`]: a JVM package
 /// `build` or a `build` below `src/` that leads to no directory, a
 /// directory a default glob names, a linked worktree), the scan meets and
-/// the recheck reads.
+/// the recheck reads, with the prune ([`NamePrune::read_link`]).
 pub struct NamePrune<'a> {
     root: &'a Path,
+    options: &'a ExtractOptions,
     default_readings: bool,
     ignored_dirs: HashSet<&'a str>,
     reserved_roots: std::collections::BTreeSet<PathBuf>,
@@ -1377,6 +1378,7 @@ impl<'a> NamePrune<'a> {
     pub fn new(root: &'a Path, options: &'a ExtractOptions) -> Self {
         Self {
             root,
+            options,
             default_readings: codegraph_core::config::is_default_ignore_dirs(&options.ignore_dirs),
             ignored_dirs: options.ignore_dirs.iter().map(String::as_str).collect(),
             reserved_roots: codegraph_core::IndexPaths::reserved_index_roots(
@@ -1386,24 +1388,58 @@ impl<'a> NamePrune<'a> {
         }
     }
 
+    /// The options this prune is the scan's under.
+    pub fn options(&self) -> &'a ExtractOptions {
+        self.options
+    }
+
     /// Whether the scan prunes the entry at the stored path `relative` by its
     /// name alone, wherever the walk reaches it from and whatever it leads
     /// to.
     pub fn prunes(&self, relative: &str) -> bool {
-        let (dir, name) = match relative.rsplit_once('/') {
+        let (dir, name) = self.locate(relative);
+        let path = dir.join(name);
+        self.rules().prunes(&dir, &path, name, relative, || {
+            fs::metadata(&path).is_ok_and(|meta| meta.is_dir())
+        }) == NamePruning::ByName
+    }
+
+    /// The link at the stored path `relative` as the scan reads it where it
+    /// meets the link: what [`crate::resolve_link`] reads of it, the root
+    /// taken as canonical, and how [`NameRules::prunes`] prunes it, answered
+    /// from the same read of what it leads to. A rule that prunes a link for what it leads
+    /// to reads that much more: whether a directory is a linked worktree
+    /// reads the `.git` in it, as the scan does each time it meets the link.
+    /// So a link that reads the same is one the scan judges as before; the
+    /// watcher's link recheck reads its links with this (IDX-D2). `None`
+    /// where `resolve_link` has it.
+    pub fn read_link(&self, relative: &str) -> Option<(LinkKind, PathBuf, NamePruning)> {
+        let (dir, name) = self.locate(relative);
+        let path = dir.join(name);
+        let kind = crate::links::link_kind(&path);
+        let pruning = self
+            .rules()
+            .prunes(&dir, &path, name, relative, || kind == Some(LinkKind::Dir));
+        let (kind, target) = crate::links::link_target(self.root, &path, kind?)?;
+        Some((kind, target, pruning))
+    }
+
+    /// The directory holding the entry at the stored path `relative`, and its
+    /// name.
+    fn locate<'r>(&self, relative: &'r str) -> (PathBuf, &'r str) {
+        match relative.rsplit_once('/') {
             Some((parent, name)) => (self.root.join(parent), name),
             None => (self.root.to_path_buf(), relative),
-        };
-        let path = dir.join(name);
+        }
+    }
+
+    fn rules(&self) -> NameRules<'_> {
         NameRules {
             root: self.root,
             default_readings: self.default_readings,
             ignored_dirs: &self.ignored_dirs,
             reserved_roots: &self.reserved_roots,
         }
-        .prunes(&dir, &path, name, relative, || {
-            fs::metadata(&path).is_ok_and(|meta| meta.is_dir())
-        }) == NamePruning::ByName
     }
 }
 
