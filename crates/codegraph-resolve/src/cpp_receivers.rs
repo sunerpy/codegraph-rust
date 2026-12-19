@@ -936,7 +936,58 @@ pub(crate) fn cpp_listed_declarator(line: &str, receiver: &str) -> Option<String
 }
 
 /// How many lines above a declaration whose type began earlier are read.
-const BEGUN_ABOVE_LINES: usize = 6;
+pub(crate) const BEGUN_ABOVE_LINES: usize = 6;
+
+/// How the scan of [`crate::name_matcher::cpp_type_began_above`] reads a
+/// text's `<` and `>` from its start: the most `>`s that, past the `<`s
+/// before them, close none (`deficit`: a scan starting `depth` `<`s deep
+/// meets a `>` closing none when `deficit > depth`, so the text alone has
+/// one when `deficit > 0`), and the `<`s it leaves open net of its `>`s
+/// (`open`). A text joined of others reads as they do in turn
+/// ([`cpp_angles_left_open`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CppAngles {
+    pub(crate) deficit: usize,
+    pub(crate) open: isize,
+}
+
+impl CppAngles {
+    pub(crate) fn of(text: &str) -> Self {
+        let (mut excess, mut deficit) = (0isize, 0usize);
+        for byte in text.bytes() {
+            match byte {
+                b'<' => excess -= 1,
+                b'>' => {
+                    excess += 1;
+                    deficit = deficit.max(usize::try_from(excess).unwrap_or(0));
+                }
+                _ => {}
+            }
+        }
+        Self {
+            deficit,
+            open: -excess,
+        }
+    }
+}
+
+/// The `<`s that texts read in turn from the first (lines joined by a
+/// space) leave open, `None` when one of them meets a `>` closing none:
+/// [`crate::name_matcher::cpp_type_began_above`] of the joined text and a
+/// text after it, of `after` angles, is `None` or `after.deficit` past it.
+pub(crate) fn cpp_angles_left_open<'a>(
+    texts: impl IntoIterator<Item = &'a CppAngles>,
+) -> Option<usize> {
+    let mut depth = 0usize;
+    for angles in texts {
+        if angles.deficit > depth {
+            return None;
+        }
+        // Never below zero: the text closes at most `deficit` of them.
+        depth = depth.saturating_add_signed(angles.open);
+    }
+    Some(depth)
+}
 
 /// The type a declaration of `receiver` on the code `line` (the file's
 /// `index`th) declares when its type is written on lines above, read with
@@ -952,7 +1003,10 @@ const BEGUN_ABOVE_LINES: usize = 6;
 ///
 /// `code_at` gives a line as code, `read` the type a declarator reads of a
 /// text. `None` when the line needs no line above, or the lines read
-/// together declare no type there. At most six lines are read and joined.
+/// together declare no type there. At most six lines are read and joined:
+/// the text before the name and each line above are read for their
+/// brackets once ([`CppAngles`]), and the lines are joined once, where the
+/// brackets pair.
 pub(crate) fn cpp_declaration_begun_above(
     index: usize,
     line: &str,
@@ -975,18 +1029,32 @@ pub(crate) fn cpp_declaration_begun_above(
             .then(|| read(&format!("{above} {line}")))
             .flatten();
     }
-    // Only such a line can need the lines above: every other line naming
-    // the receiver is spared joining them.
-    if !crate::name_matcher::cpp_type_began_above(head) {
+    // Only such a line can need the lines above (its head has a `>` closing
+    // no `<`, `cpp_type_began_above`): every other line naming the receiver
+    // is spared joining them.
+    let head = CppAngles::of(head);
+    if head.deficit == 0 {
         return None;
     }
-    let mut text = line.to_string();
-    let mut before = head.to_string();
+    // The lines read so far, nearest first. The joining stops at the first
+    // line whose text, read on through the lines below it to the head,
+    // meets no `>` closing none.
+    let mut above: Vec<(String, CppAngles)> = Vec::new();
     for j in (index.saturating_sub(BEGUN_ABOVE_LINES)..index).rev() {
-        let above = code_at(j);
-        text = format!("{above} {text}");
-        before = format!("{above} {before}");
-        if !crate::name_matcher::cpp_type_began_above(&before) {
+        let code = code_at(j);
+        let angles = CppAngles::of(&code);
+        above.push((code, angles));
+        if cpp_angles_left_open(above.iter().rev().map(|(_, angles)| angles))
+            .is_some_and(|open| head.deficit <= open)
+        {
+            let mut text = String::with_capacity(
+                above.iter().map(|(code, _)| code.len() + 1).sum::<usize>() + line.len(),
+            );
+            for (code, _) in above.iter().rev() {
+                text.push_str(code);
+                text.push(' ');
+            }
+            text.push_str(line);
             return read(&text);
         }
     }
@@ -2974,5 +3042,169 @@ mod tests {
         assert_eq!(cpp_listed_declarator(&line, "b"), None);
         let line = format!("{} Foo a, b;", "x;".repeat(LISTED_STARTS - 2));
         assert_eq!(cpp_listed_declarator(&line, "b").as_deref(), Some("Foo"));
+    }
+
+    /// [`cpp_declaration_begun_above`] as it read before each text was read
+    /// for its brackets once: the lines above and the text before the name
+    /// joined again, and read whole, at each line.
+    fn begun_above_joining_at_each_line(
+        index: usize,
+        line: &str,
+        receiver: &str,
+        code_at: &dyn Fn(usize) -> String,
+        read: &dyn Fn(&str) -> Option<String>,
+    ) -> Option<String> {
+        if index == 0 {
+            return None;
+        }
+        let bytes = line.as_bytes();
+        let at = crate::name_matcher::word_occurrences(line, receiver).next()?;
+        let head = &line[..at];
+        if bytes[..at]
+            .iter()
+            .all(|&byte| byte.is_ascii_whitespace() || matches!(byte, b'*' | b'&'))
+        {
+            let above = code_at(index - 1);
+            return crate::name_matcher::is_cpp_type_line(&above)
+                .then(|| read(&format!("{above} {line}")))
+                .flatten();
+        }
+        if !crate::name_matcher::cpp_type_began_above(head) {
+            return None;
+        }
+        let mut text = line.to_string();
+        let mut before = head.to_string();
+        for j in (index.saturating_sub(BEGUN_ABOVE_LINES)..index).rev() {
+            let above = code_at(j);
+            text = format!("{above} {text}");
+            before = format!("{above} {before}");
+            if !crate::name_matcher::cpp_type_began_above(&before) {
+                return read(&text);
+            }
+        }
+        None
+    }
+
+    /// Random lines of declarations begun above (xorshift from a fixed
+    /// seed, so a run is the same everywhere): brackets that open and close
+    /// across lines, `->`s and `>>`s, qualifiers, names next to word
+    /// characters outside ASCII, and the white space, `*` and `&` a name may
+    /// start a line after.
+    struct BegunAboveTexts(u64);
+
+    impl BegunAboveTexts {
+        const ATOMS: [&'static str; 44] = [
+            "std::unique_ptr<",
+            "std::map<int, ",
+            "Box<",
+            "ns::inner::",
+            "::",
+            "Iterator",
+            "it",
+            "v1",
+            "v12",
+            "q",
+            "->",
+            ">",
+            ">>",
+            "> ",
+            "<",
+            "<<",
+            "*",
+            "&",
+            " ",
+            "  ",
+            "\t",
+            "\u{b}",
+            ",",
+            ";",
+            "=",
+            "(",
+            ")",
+            "{",
+            "}",
+            "const ",
+            "\n",
+            "\n",
+            "\n",
+            "\n  ",
+            "é",
+            "内",
+            " é",
+            "\u{a0}",
+            "\u{3000}",
+            "_x",
+            "1",
+            "x1",
+            "it,",
+            "Iterator> it",
+        ];
+
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn lines(&mut self) -> Vec<String> {
+            let len = 1 + usize::try_from(self.next()).unwrap_or(0) % 40;
+            let mut text = String::new();
+            for _ in 0..len {
+                let at = usize::try_from(self.next()).unwrap_or(0) % Self::ATOMS.len();
+                text.push_str(Self::ATOMS[at]);
+            }
+            text.split('\n').map(str::to_string).collect()
+        }
+    }
+
+    /// The receivers a line's differential reads: each run of word
+    /// characters and each ASCII identifier it writes, and some it may not.
+    fn begun_above_receivers(line: &str) -> Vec<String> {
+        let mut receivers: Vec<String> = ["", "it", "v1", "é", "a b", "->", "it it", "x"]
+            .iter()
+            .map(|receiver| (*receiver).to_string())
+            .collect();
+        receivers.extend(
+            line.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .chain(line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')))
+                .filter(|word| !word.is_empty())
+                .map(str::to_string),
+        );
+        receivers.sort();
+        receivers.dedup();
+        receivers
+    }
+
+    /// Cases per differential test of the begun-above reading.
+    const BEGUN_ABOVE_CASES: usize = 100_000;
+
+    #[test]
+    fn a_declaration_begun_above_reads_as_when_it_joined_its_lines_at_each_one() {
+        let mut texts = BegunAboveTexts(0x9e37_79b9_7f4a_7c15);
+        let (mut joined, mut unread) = (0usize, 0usize);
+        for _ in 0..BEGUN_ABOVE_CASES {
+            let lines = texts.lines();
+            let code_at = |j: usize| lines[j].clone();
+            // A reader that reads some texts as no type: the scan stops at
+            // the same line either way.
+            let read = |text: &str| (!text.contains('é')).then(|| text.to_string());
+            for (index, line) in lines.iter().enumerate() {
+                for receiver in begun_above_receivers(line) {
+                    let now = cpp_declaration_begun_above(index, line, &receiver, &code_at, &read);
+                    let before =
+                        begun_above_joining_at_each_line(index, line, &receiver, &code_at, &read);
+                    assert_eq!(now, before, "{lines:?} line {index} {receiver:?}");
+                    match now {
+                        Some(_) => joined += 1,
+                        None => unread += 1,
+                    }
+                }
+            }
+        }
+        assert!(
+            joined > 10_000 && unread > 10_000,
+            "{joined} joined, {unread} not"
+        );
     }
 }
