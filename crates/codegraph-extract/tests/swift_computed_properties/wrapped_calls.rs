@@ -15,7 +15,7 @@ use codegraph_core::types::{EdgeKind, ExtractionResult, Language};
 use codegraph_extract::extract_source;
 
 fn fixture() -> String {
-    include_str!("fixtures/swift_wrapped_calls/TortureWrappedCalls.swift").replace("\r\n", "\n")
+    include_str!("../fixtures/swift_wrapped_calls/TortureWrappedCalls.swift").replace("\r\n", "\n")
 }
 
 fn extract(source: &str) -> ExtractionResult {

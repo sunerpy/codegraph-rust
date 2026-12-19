@@ -204,7 +204,8 @@ fn every_type_the_alias_names_is_referenced_from_the_typedef() {
 /// alike.
 #[test]
 fn the_typedef_fixture_reads_alike_with_crlf_line_ends() {
-    let source = include_str!("fixtures/dart_typedefs/TortureTypedefs.dart").replace("\r\n", "\n");
+    let source =
+        include_str!("../fixtures/dart_typedefs/TortureTypedefs.dart").replace("\r\n", "\n");
     let lf = extract_source("TortureTypedefs.dart", &source, Some(Language::Dart));
     let crlf = extract_source(
         "TortureTypedefs.dart",

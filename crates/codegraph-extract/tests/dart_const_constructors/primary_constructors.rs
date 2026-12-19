@@ -280,7 +280,7 @@ Future<Object> b() async {
 /// generic named-constructor calls, its CRLF variant reading alike.
 #[test]
 fn the_primary_constructor_fixture_reads_alike_with_crlf_line_ends() {
-    let source = include_str!("fixtures/dart_primary_constructors/TorturePrimaryCtors.dart")
+    let source = include_str!("../fixtures/dart_primary_constructors/TorturePrimaryCtors.dart")
         .replace("\r\n", "\n");
     let lf = extract_source("TorturePrimaryCtors.dart", &source, Some(Language::Dart));
     let crlf = extract_source(

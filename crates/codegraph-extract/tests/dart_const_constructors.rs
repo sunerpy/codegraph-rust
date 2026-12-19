@@ -178,3 +178,9 @@ fn a_constructor_called_through_type_arguments_references_only_what_they_name() 
         result.unresolved_references
     );
 }
+
+#[path = "dart_const_constructors/typedef_refs.rs"]
+mod typedef_refs;
+
+#[path = "dart_const_constructors/primary_constructors.rs"]
+mod primary_constructors;
