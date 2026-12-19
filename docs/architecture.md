@@ -798,7 +798,13 @@ The steps share one stage state:
 
 Each step reads that state through a `View` of its own, with its own recorder,
 so steps that run at once record apart, and a route table's build joins the
-footprint of every step that reads the table, whichever step built it.
+footprint of every step that reads the table, whichever step built it. The
+view also keeps a line index of each text the step reads by line, a node's
+lines or the line of a match: the text's line breaks, found once and only as
+far as the step's reads have needed, so a step that reads many nodes or
+matches of one text scans it once rather than once a read. An index is used
+only over the very text it was built from and goes with the view, so steps
+share none and none outlives the stage.
 
 A new or changed pass keeps to the same rules:
 
@@ -808,6 +814,11 @@ A new or changed pass keeps to the same rules:
 - It keeps its working state in its own values and writes nothing another pass
   reads.
 - It reads no other pass's output.
+- It reads a node's lines and a match's line through the view's line index
+  (`text_lines`, `text_line`, `lines_of`, `line_of`) or a line table built once
+  for a text of its own (a `LineAt`, or the C function-pointer pass's line
+  starts of a file's comment-stripped text), never by splitting or counting a
+  text from its start for each node or match.
 - It holds no lock across rayon work of its own, since a thread that waits
   inside that work may run another pass meanwhile. The Go func-field pass masks
   files in parallel this way.

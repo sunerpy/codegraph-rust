@@ -372,6 +372,23 @@ below remain immutable historical evidence.
 
 ## Sync log
 
+### 2026-12-19 — `4eb8c2a5` (#1985) PORTED: the synthesis passes read a text's lines from one newline index
+
+The v1.6.4 audit recorded `4eb8c2a5` (row 64) as `PARTIAL` in
+[`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md): eleven of
+upstream's twelve per-match sites already numbered their matches from a
+`LineAt` index, but the gin middleware chain still counted the newlines before
+each registration, and every node a pass read by line split its file again
+from line 1. Both halves are ported, and the same index serves the Rust passes
+that split a file once a node where upstream reads whole lines its own way.
+The C function-pointer pass, which counted from a file's start to the line of
+each inline struct no node holds, reads that line from a table of the file's
+line starts. It is on the branch and unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `4eb8c2a5` (#1985) match lines and node lines | **PORT** | `lineOf`, `sliceLines` and `releaseLineCaches` (`src/resolution/callback-synthesizer.ts` @ `4eb8c2a5`) over `makeLineAt`; the Celery case of two dispatching files of one length (`__tests__/celery-dispatch-synthesizer.test.ts`) | `LineIndex` and the view's `text_lines`, `text_line`, `read_lines`, `lines_of` and `line_of` (`crates/codegraph-resolve/src/synthesis/stage.rs`), read by a sync's check of a kept step's lines (`reuse.rs`); `gin_middleware_chain_edges` (`go_dispatch.rs`: its dispatcher methods through the view, its registrations from a `LineAt` per file); `is_celery_task` and `perform_of` (`framework.rs`), `screens_in_body` (`links.rs`), `inline_template`, `member_shape` and the class bodies of `template_edges` (`angular.rs`), and `written_fields` (`c_fnptr.rs`: the place of an inline struct no node holds, from the line starts of its file's comment-stripped text, built at the file's first such struct and kept for the run of the pass) | each step's view keeps a line index of each text it reads by line, its line breaks found only as far as the step's reads need, used only over the very text it was built from (the same allocation, which the index holds) and dropped with the view, so passes that run at once share none and none outlives the stage; upstream keeps the last file's lines in module state and releases them once the stage ends ([`architecture.md`](../architecture.md#synthesis)); each read returns what the per-read split or count returned, so the edges, every step's record and the steps kept are byte-identical; no graph, schema or extraction-version change; MCP goldens unchanged | `synthesis::stage::tests` (a line index reads what a split reads, in any order; a view's reads of one text scan it about once; two texts of one length read in turn; a view's index serves only its own text and goes with the view); bounds on the bytes scanned for line breaks, counted by a test-only counter, in `go_dispatch::tests`, `framework::tests`, `links::tests`, `angular::tests`, `reuse::tests` and `c_fnptr::tests`; upstream's same-length Celery case in `framework::tests`; in `c_fnptr::tests`, a line table's start is the one the newline count finds, and inline structs of two files are each found at their own line |
+
 ### 2026-12-17 — `1c40e341` (#2996), `455175d` (#2287), `cb7fb61e` (#3067), `4a4a37d` (#312), `f73227d` (#1039) and `45a29b46` (#2937) PORTED: a `projectPath` inside a project is answered by it, and an answer from another git worktree's index says so
 
 The v1.6.4 audit recorded `1c40e341` (row 134), `cb7fb61e` (row 129) and

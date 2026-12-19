@@ -15,7 +15,7 @@ use serde_json::json;
 
 use super::MAX_CALLBACKS_PER_CHANNEL;
 use super::dispatch::{methods_of_each, place, synthesized};
-use super::stage::{View, slice_lines};
+use super::stage::{LineAt, View};
 use crate::frameworks::js_scan::{JS_SPACE, js_trim};
 use crate::strip_comments::{CommentLang, strip_comments_for_regex};
 
@@ -252,7 +252,14 @@ pub(super) fn gin_middleware_chain_edges(view: &View<'_>) -> Result<Vec<Edge>> {
         if !content.contains(".handlers") {
             continue;
         }
-        if slice_lines(&content, method.start_line, method.end_line)
+        if view
+            .read_lines(
+                &method.file_path,
+                &content,
+                method.start_line,
+                method.end_line,
+                false,
+            )
             .is_some_and(|body| GIN_DISPATCH.is_match(&body))
         {
             dispatchers.push(method);
@@ -276,11 +283,15 @@ pub(super) fn gin_middleware_chain_edges(view: &View<'_>) -> Result<Vec<Edge>> {
             continue;
         }
         let safe = strip_comments_for_regex(&content, CommentLang::Go);
+        // The file's line breaks, indexed at its first registration.
+        let mut lines: Option<LineAt> = None;
         for call in GIN_REGISTRATION.find_iter(&safe) {
             let Some(args) = balanced_args(&safe, call.end() - 1) else {
                 continue;
             };
-            let line = safe[..call.start()].matches('\n').count() as i64 + 1;
+            let line = lines
+                .get_or_insert_with(|| LineAt::new(&safe, 1))
+                .line(call.start());
             for argument in split_args(args) {
                 if let Some(name) = handler_name(argument)
                     && names.insert(name.to_string())
@@ -378,5 +389,88 @@ mod tests {
         assert_eq!(handler_name("2fa"), None);
         assert_eq!(handler_name("é"), None);
         assert_eq!(handler_name(""), None);
+    }
+
+    /// Gin's pass over a dispatcher file of many methods and a file of many
+    /// registrations scans each text for its line breaks about once: the
+    /// work grows with the texts, not with them times the methods it reads
+    /// by line or the registrations it numbers (upstream 4eb8c2a5). Each
+    /// edge still names its registration's own line.
+    #[test]
+    fn gins_lines_cost_about_one_scan_of_each_text() {
+        use crate::synthesis::stage::{line_steps, test_project, test_stage};
+
+        let methods = 200;
+        let routes = 200;
+        let mut context = String::from(
+            "package gin\n\ntype Context struct{}\n\nfunc (c *Context) Next() {\n\tc.index++\n\tfor c.index < int8(len(c.handlers)) {\n\t\tc.handlers[c.index](c)\n\t\tc.index++\n\t}\n}\n",
+        );
+        let mut nodes = vec![test_project::node(
+            NodeKind::Method,
+            "Next",
+            "context.go",
+            Language::Go,
+            (5, 11),
+        )];
+        for at in 0..methods {
+            let line = context.matches('\n').count() as i64 + 1;
+            context.push_str(&format!(
+                "func (c *Context) M{at}() int {{\n\treturn len(c.handlers) + {at}\n}}\n"
+            ));
+            nodes.push(test_project::node(
+                NodeKind::Method,
+                &format!("M{at}"),
+                "context.go",
+                Language::Go,
+                (line, line + 2),
+            ));
+        }
+        let mut setup = String::from("package main\n\nfunc setup(r *Engine) {\n");
+        for at in 0..routes {
+            setup.push_str(&format!("\tr.GET(\"/p{at}\", h{at})\n"));
+        }
+        setup.push_str("}\n");
+        for at in 0..routes {
+            let line = setup.matches('\n').count() as i64 + 1;
+            setup.push_str(&format!("func h{at}(c *Context) {{}}\n"));
+            nodes.push(test_project::node(
+                NodeKind::Function,
+                &format!("h{at}"),
+                "routes.go",
+                Language::Go,
+                (line, line),
+            ));
+        }
+        let (mut store, dir) = test_project::project(
+            "gin-lines",
+            &[
+                ("context.go", Language::Go, &context),
+                ("routes.go", Language::Go, &setup),
+            ],
+            &nodes,
+        );
+        test_stage!(stage, &mut store, &dir, 1 << 20);
+        let view = View::new(&stage);
+        line_steps::take();
+        let edges = gin_middleware_chain_edges(&view).unwrap();
+        let steps = line_steps::take();
+        let registered: Vec<String> = edges
+            .iter()
+            .map(|edge| edge.metadata.as_ref().unwrap()["registeredAt"].to_string())
+            .collect();
+        let expected: Vec<String> = (0..MAX_CALLBACKS_PER_CHANNEL)
+            .map(|at| format!("\"routes.go:{}\"", at + 4))
+            .collect();
+        assert_eq!(registered, expected);
+        let texts = context.len() + setup.len();
+        assert!(
+            steps <= 2 * texts,
+            "{steps} bytes scanned for the line breaks of {texts} bytes of text, \
+             {methods} methods read by line and {routes} registrations numbered"
+        );
+        drop(view);
+        drop(stage);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
