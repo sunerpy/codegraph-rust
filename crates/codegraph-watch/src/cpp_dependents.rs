@@ -4079,7 +4079,8 @@ struct Flow<'t> {
 /// [`DECLARATION_LINES`] lines a declaration begun there may run on to,
 /// each name of such a line also with what the text receiver inference
 /// joins for its declaration writes (the resolver's
-/// `cpp_declaration_text_begun_above`, a qualifier ending a line above); an
+/// `cpp_declaration_text_begun_above`, read for the line's names at once by
+/// `CppDeclarationsBegunAbove`, a qualifier ending a line above); an
 /// alias the text declares of a seed (`typedef`, `using =`) is a seed from
 /// there on; then every variable of a range-`for` over `auto` elements whose
 /// range (read on to [`RANGE_LINES`] lines while its parentheses stay open)
@@ -4087,7 +4088,10 @@ struct Flow<'t> {
 /// until none is added: the loop's variable has its range's element type
 /// (upstream #2492), the local its initializer's; a loop that writes its
 /// variable's type is read as any declaration. Each reading keeps the line
-/// that gives it ([`Given`]), for [`may_read`]. Linear in the texts.
+/// that gives it ([`Given`]), for [`may_read`]. Linear in the texts: a line
+/// holding a `>` is read once more with the [`DECLARATION_LINES`] lines
+/// above it, and once for each text its names join (at most that many, a
+/// name's found by a lookup), however many names the line gives.
 fn receivers_reading(texts: &[&str], seeds: &Seeds) -> HashMap<String, Vec<Given>> {
     let mut receivers: HashMap<String, Vec<Given>> = HashMap::new();
     let give = |receivers: &mut HashMap<String, Vec<Given>>,
@@ -4204,38 +4208,43 @@ fn receivers_reading(texts: &[&str], seeds: &Seeds) -> HashMap<String, Vec<Given
             // A name whose declaration's type a line above opens (a `>`
             // before it closing a `<` written there) is also given what the
             // text receiver inference joins for it writes, by the resolver's
-            // own joining (`cpp_declaration_text_begun_above`): a qualifier
-            // may end a line above, the type's name starting this one
-            // (`std::unique_ptr<ns::inner::` above `Iterator> it;`). A line
-            // with no `>` is joined only to a type line alone above a name
-            // starting it, whose seeds the reach already carries here.
-            if line.contains('>') {
-                let mut tried: Vec<&str> = Vec::new();
+            // own joining (`cpp_declaration_text_begun_above`, read for all
+            // the line's names at once by `CppDeclarationsBegunAbove`): a
+            // qualifier may end a line above, the type's name starting this
+            // one (`std::unique_ptr<ns::inner::` above `Iterator> it;`). A
+            // line with no `>` is joined only to a type line alone above a
+            // name starting it, whose seeds the reach already carries here.
+            // The line and the lines above it are read once, and each text
+            // its names join, named by its first line, once.
+            if line.contains('>') && !given.is_empty() {
+                step!(
+                    lines[index.saturating_sub(DECLARATION_LINES)..=index]
+                        .iter()
+                        .map(String::len)
+                        .sum::<usize>()
+                );
+                let begun =
+                    codegraph_resolve::name_matcher::CppDeclarationsBegunAbove::new(lines, index);
+                let mut tried: HashSet<&str> = HashSet::new();
+                let mut joined: HashMap<usize, Readings> = HashMap::new();
                 for &word in &given {
-                    if tried.contains(&word) {
+                    if !tried.insert(word) {
                         continue;
                     }
-                    tried.push(word);
-                    // The joining reads the line and the lines above it.
-                    step!(
-                        lines[index.saturating_sub(DECLARATION_LINES)..=index]
-                            .iter()
-                            .map(String::len)
-                            .sum::<usize>()
-                    );
-                    let Some(joined) =
-                        codegraph_resolve::name_matcher::cpp_declaration_text_begun_above(
-                            lines, index, word,
-                        )
-                    else {
+                    step!(1);
+                    let Some(first) = begun.first_line(word) else {
                         continue;
                     };
-                    step!(joined.len());
-                    let words: Vec<&str> = identifiers(&joined).collect();
-                    let mut readings = seeds_written(&joined, &words, seeds, &local);
-                    readings.any |= unread_auto;
+                    let readings = joined.entry(first).or_insert_with(|| {
+                        let joined = begun.text(first);
+                        step!(joined.len());
+                        let words: Vec<&str> = identifiers(&joined).collect();
+                        let mut readings = seeds_written(&joined, &words, seeds, &local);
+                        readings.any |= unread_auto;
+                        readings
+                    });
                     if readings.any || !readings.written.is_empty() {
-                        give(&mut receivers, &[word], text, index, &readings);
+                        give(&mut receivers, &[word], text, index, readings);
                     }
                 }
             }

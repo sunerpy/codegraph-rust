@@ -6062,8 +6062,9 @@ pub fn cpp_declared_type_on_line(line: &str, receiver: &str) -> Option<String> {
 /// above, back to the line that pairs a `>` written before the name, or the
 /// type line alone above a line the name starts. Each line is code as
 /// [`cpp_code_lines`] reads it, a `// …` line empty. `None` when the scan
-/// reads no line above for the receiver there. Shared with the sync's C/C++
-/// lanes, which read what the joined text writes.
+/// reads no line above for the receiver there. Read for every receiver of a
+/// line at once by [`CppDeclarationsBegunAbove`], which the sync's C/C++
+/// lanes use to read what the joined text writes.
 pub fn cpp_declaration_text_begun_above(
     lines: &[String],
     index: usize,
@@ -6078,6 +6079,128 @@ pub fn cpp_declaration_text_begun_above(
         &code_at,
         &|text: &str| Some(text.to_string()),
     )
+}
+
+/// [`cpp_declaration_text_begun_above`] of line `index` of `lines` for
+/// every receiver the line writes, the line and the lines above it read
+/// once: a receiver then costs a lookup however long the line, and the
+/// receivers whose declarations join the same lines share their text
+/// ([`Self::first_line`], [`Self::text`]). It reads what that scan reads:
+/// where the receiver is first written as a `\b`-bounded word, whether only
+/// white space, `*` and `&` come before it (then a type line alone above
+/// counts), and how many `>`s before it close no `<` (the places where the
+/// line's `>`s first close one, two, … more than its `<`s open) against the
+/// `<`s the lines above leave open ([`crate::cpp_receivers::CppAngles`]).
+pub struct CppDeclarationsBegunAbove<'l> {
+    lines: &'l [String],
+    /// The line's index, when a line above it is there to read.
+    index: Option<usize>,
+    /// Where the line first writes each run of word characters.
+    first: HashMap<&'l str, usize>,
+    /// Where the line's `>`s first close one, two, … more than its `<`s
+    /// before them open: a text of the line up to a place has as many `>`s
+    /// closing none as these are before the place.
+    closes: Vec<usize>,
+    /// For the lines joined back to each line above, nearest first, the
+    /// `<`s they leave open, `None` when they meet a `>` closing none (the
+    /// joining reads on past that line whatever the receiver).
+    left_open: Vec<Option<usize>>,
+    /// Whether the line above is a type line alone.
+    type_line_above: OnceCell<bool>,
+}
+
+impl<'l> CppDeclarationsBegunAbove<'l> {
+    pub fn new(lines: &'l [String], index: usize) -> Self {
+        let index = (index > 0 && index < lines.len()).then_some(index);
+        let mut first = HashMap::new();
+        let mut closes = Vec::new();
+        let mut left_open = Vec::new();
+        if let Some(index) = index {
+            let line = lines[index].as_str();
+            let mut run: Option<usize> = None;
+            for (at, c) in line.char_indices() {
+                if is_regex_word_char(c) {
+                    run.get_or_insert(at);
+                } else if let Some(start) = run.take() {
+                    first.entry(&line[start..at]).or_insert(start);
+                }
+            }
+            if let Some(start) = run {
+                first.entry(&line[start..]).or_insert(start);
+            }
+            let mut excess = 0isize;
+            for (at, byte) in line.bytes().enumerate() {
+                match byte {
+                    b'<' => excess -= 1,
+                    b'>' => {
+                        excess += 1;
+                        if usize::try_from(excess).is_ok_and(|excess| excess > closes.len()) {
+                            closes.push(at);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let above: Vec<crate::cpp_receivers::CppAngles> =
+                (index.saturating_sub(crate::cpp_receivers::BEGUN_ABOVE_LINES)..index)
+                    .rev()
+                    .map(|j| crate::cpp_receivers::CppAngles::of(&lines[j]))
+                    .collect();
+            left_open = (0..above.len())
+                .map(|back| crate::cpp_receivers::cpp_angles_left_open(above[..=back].iter().rev()))
+                .collect();
+        }
+        Self {
+            lines,
+            index,
+            first,
+            closes,
+            left_open,
+            type_line_above: OnceCell::new(),
+        }
+    }
+
+    /// The first of the lines [`cpp_declaration_text_begun_above`] joins for
+    /// a declaration of `receiver` (the line itself last), `None` when it
+    /// joins none.
+    pub fn first_line(&self, receiver: &str) -> Option<usize> {
+        let index = self.index?;
+        let line = self.lines[index].as_str();
+        let at = if receiver.chars().all(is_regex_word_char) {
+            // Its first `\b`-bounded writing is the first run of word
+            // characters that is the receiver.
+            *self.first.get(receiver)?
+        } else {
+            word_occurrences(line, receiver).next()?
+        };
+        if line.as_bytes()[..at]
+            .iter()
+            .all(|&byte| byte.is_ascii_whitespace() || matches!(byte, b'*' | b'&'))
+        {
+            let above = index - 1;
+            let type_line = *self
+                .type_line_above
+                .get_or_init(|| is_cpp_type_line(&self.lines[above]));
+            return type_line.then_some(above);
+        }
+        let deficit = self.closes.partition_point(|&close| close < at);
+        if deficit == 0 {
+            return None;
+        }
+        self.left_open
+            .iter()
+            .position(|open| open.is_some_and(|open| deficit <= open))
+            .map(|back| index - 1 - back)
+    }
+
+    /// The text joined from line `first` ([`Self::first_line`]) to the line,
+    /// a space between each two.
+    pub fn text(&self, first: usize) -> String {
+        self.index
+            .and_then(|index| self.lines.get(first..=index))
+            .map(|lines| lines.join(" "))
+            .unwrap_or_default()
+    }
 }
 
 /// Infer a C++ receiver's declared type by scanning the source backwards from

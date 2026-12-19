@@ -3207,4 +3207,32 @@ mod tests {
             "{joined} joined, {unread} not"
         );
     }
+
+    #[test]
+    fn a_line_s_receivers_read_at_once_join_what_each_joins_alone() {
+        let mut texts = BegunAboveTexts(0x6a09_e667_f3bc_c908);
+        let mut backs = [0usize; BEGUN_ABOVE_LINES];
+        for _ in 0..BEGUN_ABOVE_CASES {
+            let lines = texts.lines();
+            for (index, line) in lines.iter().enumerate() {
+                let at_once = crate::name_matcher::CppDeclarationsBegunAbove::new(&lines, index);
+                for receiver in begun_above_receivers(line) {
+                    let first = at_once.first_line(&receiver);
+                    let alone = crate::name_matcher::cpp_declaration_text_begun_above(
+                        &lines, index, &receiver,
+                    );
+                    assert_eq!(
+                        first.map(|first| at_once.text(first)),
+                        alone,
+                        "{lines:?} line {index} {receiver:?}"
+                    );
+                    if let Some(first) = first {
+                        backs[index - 1 - first] += 1;
+                    }
+                }
+            }
+        }
+        // Each of the six lines above is where some joining stops.
+        assert!(backs.iter().all(|&back| back > 0), "{backs:?}");
+    }
 }
