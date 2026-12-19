@@ -1150,6 +1150,154 @@ fn pr2489_a_go_stdlib_named_parameter_is_read_from_the_file_a_sync_leaves() {
     assert!(nexts(project.sync()).is_empty());
 }
 
+// ----- a standard-library-named local from a function's outside result -----
+
+/// Locals named `log` whose values functions of the project hand out: one
+/// returning an outside type (`*zap.SugaredLogger`, `(*zap.Logger, error)`),
+/// a predeclared one, or the project's own types. `adapter` holds the
+/// project's one `Info` and `Drain` methods.
+const STD_LOCAL_SOURCES: &[(&str, &str)] = &[
+    (
+        "go.mod",
+        r#"module example.com/app
+
+go 1.22
+"#,
+    ),
+    (
+        "adapter/adapter.go",
+        r#"package adapter
+
+type sdkLogger struct{}
+
+func (l sdkLogger) Info(args ...any) {}
+
+type Sink struct{}
+
+func (s *Sink) Drain() {}
+"#,
+    ),
+    (
+        "global/global.go",
+        r#"package global
+
+import (
+	"go.uber.org/zap"
+
+	"example.com/app/adapter"
+)
+
+type Logger struct{}
+
+func (l *Logger) Warn(msg string) {}
+
+func GetSlogger() *zap.SugaredLogger { return nil }
+
+func Open() (*zap.Logger, error) { return nil, nil }
+
+func Level() string { return "" }
+
+func GetLogger() *Logger { return nil }
+
+func Pair() (error, *Logger) { return nil, nil }
+
+func GetSink() *adapter.Sink { return nil }
+"#,
+    ),
+    (
+        "cmd/web.go",
+        r#"package cmd
+
+import (
+	"go.uber.org/zap"
+
+	"example.com/app/global"
+)
+
+func newZap() *zap.Logger { return nil }
+
+func stop() {
+	log := global.GetSlogger()
+	log.Info("stopped")
+}
+
+func open() {
+	log, err := global.Open()
+	if err != nil {
+		return
+	}
+	log.Info("opened")
+}
+
+func level() {
+	log := global.Level()
+	log.Info("level")
+}
+
+func local() {
+	log := newZap()
+	log.Info("local")
+}
+
+func warn() {
+	log := global.GetLogger()
+	log.Warn("w")
+}
+
+func pair() {
+	_, log := global.Pair()
+	log.Warn("p")
+}
+
+func drain() {
+	log := global.GetSink()
+	log.Drain()
+}
+"#,
+    ),
+];
+
+/// A local named like a standard-library package whose value comes from a
+/// function of the project whose declared result is an outside or a
+/// predeclared type has none of the project's methods: no `log.Info(…)`
+/// reaches the project's one `Info`. A result of the project's own type
+/// still calls its package's method (0.8) or the project's one method of the
+/// name (0.7), and a later name of the declaration is not read by the first
+/// result.
+#[test]
+fn pr2489_a_go_stdlib_named_local_from_a_function_returning_an_outside_type_calls_no_project_method()
+ {
+    let project = index(STD_LOCAL_SOURCES);
+    let graph = project.graph();
+    let at = |snippet: &str| {
+        reached_at(graph, STD_LOCAL_SOURCES, "cmd/web.go", snippet, |e, t| {
+            format!("{}:{} {}", t.file_path, t.qualified_name, metadata_of(e))
+        })
+    };
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let mut c = Checks::default();
+    c.eq("stop", at("log.Info(\"stopped\")"), vec![]);
+    c.eq("open", at("log.Info(\"opened\")"), vec![]);
+    c.eq("level", at("log.Info(\"level\")"), vec![]);
+    c.eq("local", at("log.Info(\"local\")"), vec![]);
+    c.eq(
+        "warn",
+        at("log.Warn(\"w\")"),
+        s(&["global/global.go:Logger::Warn instance-method 0.8"]),
+    );
+    c.eq(
+        "pair",
+        at("log.Warn(\"p\")"),
+        s(&["global/global.go:Logger::Warn instance-method 0.8"]),
+    );
+    c.eq(
+        "drain",
+        at("log.Drain()"),
+        s(&["adapter/adapter.go:Sink::Drain instance-method 0.7"]),
+    );
+    c.done(graph);
+}
+
 // ----- go-stdlib-named-package (16f2d357) -----------------------------------
 
 /// Upstream `go-stdlib-named-package.test.ts`'s `files`.
