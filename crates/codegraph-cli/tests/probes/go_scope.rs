@@ -1298,6 +1298,133 @@ fn pr2489_a_go_stdlib_named_local_from_a_function_returning_an_outside_type_call
     c.done(graph);
 }
 
+// ----- the same local declared by a `var` spec or a generic call ----------
+
+/// Locals named `log` declared by a `var` spec, at the top of the file, in
+/// a function and in a `var ( … )` group, and by `:=` and `var` from a
+/// generic function's instance, each taking its value from a function whose
+/// declared result is an outside or a predeclared type, or from a function
+/// of a package from outside the project. `adapter` holds the project's one
+/// `Info` and `Warn` methods.
+const STD_VAR_SOURCES: &[(&str, &str)] = &[
+    (
+        "go.mod",
+        r#"module example.com/app
+
+go 1.22
+"#,
+    ),
+    (
+        "adapter/adapter.go",
+        r#"package adapter
+
+type sdkLogger struct{}
+
+func (l sdkLogger) Info(args ...any) {}
+"#,
+    ),
+    (
+        "global/global.go",
+        r#"package global
+
+import "go.uber.org/zap"
+
+type Logger struct{}
+
+func (l *Logger) Warn(msg string) {}
+
+func GetSlogger() *zap.SugaredLogger { return nil }
+
+func Level() string { return "" }
+
+func Get[T any]() *zap.SugaredLogger { return nil }
+
+func GetLogger() *Logger { return nil }
+"#,
+    ),
+    (
+        "cmd/vars.go",
+        r#"package cmd
+
+import (
+	"go.uber.org/zap"
+
+	"example.com/app/global"
+)
+
+var log = global.GetSlogger()
+
+func top() {
+	log.Info("top")
+}
+
+func inside() {
+	var log = global.GetSlogger()
+	log.Info("inside")
+}
+
+func grouped() {
+	var (
+		log = global.Level()
+	)
+	log.Info("grouped")
+}
+
+func outside() {
+	var log = zap.NewExample()
+	log.Info("outside")
+}
+
+func generic() {
+	log := global.Get[int]()
+	log.Info("generic")
+}
+
+func genericVar() {
+	var log = global.Get[int]()
+	log.Info("generic var")
+}
+
+func own() {
+	var log = global.GetLogger()
+	log.Warn("own")
+}
+"#,
+    ),
+];
+
+/// The judgment a `:=` gets, for a `var` spec's value and a generic
+/// function's instance: a function of the project declared to return an
+/// outside or a predeclared type first, or a function of a package from
+/// outside the project, hands out none of the project's methods, so no
+/// `log.Info(…)` reaches the project's one `Info`. A `var` spec whose
+/// function returns the project's own type still calls the project's one
+/// method of the name (0.7).
+#[test]
+fn a_go_stdlib_named_local_declared_by_a_var_spec_or_from_a_generic_instance_reads_its_source() {
+    let project = index(STD_VAR_SOURCES);
+    let graph = project.graph();
+    let at = |snippet: &str| {
+        reached_at(graph, STD_VAR_SOURCES, "cmd/vars.go", snippet, |e, t| {
+            format!("{}:{} {}", t.file_path, t.qualified_name, metadata_of(e))
+        })
+    };
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let mut c = Checks::default();
+    c.eq("top", at("log.Info(\"top\")"), vec![]);
+    c.eq("inside", at("log.Info(\"inside\")"), vec![]);
+    c.eq("grouped", at("log.Info(\"grouped\")"), vec![]);
+    c.eq("outside", at("log.Info(\"outside\")"), vec![]);
+    c.eq("generic", at("log.Info(\"generic\")"), vec![]);
+    c.eq("genericVar", at("log.Info(\"generic var\")"), vec![]);
+    c.eq(
+        "own",
+        at("log.Warn(\"own\")"),
+        s(&["global/global.go:Logger::Warn instance-method 0.7"]),
+    );
+    c.done(graph);
+}
+
 // ----- go-stdlib-named-package (16f2d357) -----------------------------------
 
 /// Upstream `go-stdlib-named-package.test.ts`'s `files`.

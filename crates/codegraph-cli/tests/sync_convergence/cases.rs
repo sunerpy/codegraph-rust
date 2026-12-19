@@ -8388,6 +8388,52 @@ pub fn go_stdlib_named_local_call_reaches_its_method_once_its_source_returns_a_p
         .edge_after("function stop", "calls", "method Logger::Info")
 }
 
+const GO_STOP_LOGGING_VAR: &str = "package cmd\n\nimport \"example.com/app/global\"\n\nfunc stop() {\n\tvar log = global.GetSlogger()\n\tlog.Info(\"stopped\")\n}\n";
+
+const GO_STOP_LOGGING_VAR_GROUP: &str = "package cmd\n\nimport \"example.com/app/global\"\n\nfunc stop() {\n\tvar (\n\t\tlog = global.GetSlogger()\n\t)\n\tlog.Info(\"stopped\")\n}\n";
+
+/// A local named like a standard-library package declared by a `var` spec
+/// drops the project's one method of the name once the function its value
+/// comes from, in another file, is declared to return a type from outside
+/// the project.
+pub fn go_stdlib_named_var_call_drops_its_method_once_its_source_returns_an_outside_type() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("global/logger.go", GO_GLOBAL_LOGGER)
+        .file(
+            "global/get.go",
+            "package global\n\nfunc GetSlogger() *Logger { return nil }\n",
+        )
+        .file("cmd/web.go", GO_STOP_LOGGING_VAR)
+        .write(
+            "global/get.go",
+            "package global\n\nimport \"go.uber.org/zap\"\n\nfunc GetSlogger() *zap.SugaredLogger { return nil }\n",
+        )
+        .edge_before("function stop", "calls", "method Logger::Info")
+        .no_edge_after("function stop", "calls", "method Logger::Info")
+}
+
+/// The same local in a `var ( … )` group, whose spec line has no `var`,
+/// reaches the method once that function is declared to return the
+/// project's type in place of an outside one.
+pub fn go_stdlib_named_var_group_call_reaches_its_method_once_its_source_returns_a_project_type()
+-> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("global/logger.go", GO_GLOBAL_LOGGER)
+        .file(
+            "global/get.go",
+            "package global\n\nimport \"go.uber.org/zap\"\n\nfunc GetSlogger() *zap.SugaredLogger { return nil }\n",
+        )
+        .file("cmd/web.go", GO_STOP_LOGGING_VAR_GROUP)
+        .write(
+            "global/get.go",
+            "package global\n\nfunc GetSlogger() *Logger { return nil }\n",
+        )
+        .no_edge_before("function stop", "calls", "method Logger::Info")
+        .edge_after("function stop", "calls", "method Logger::Info")
+}
+
 /// Upstream #2150 (W4-SW-04): a message to `self` reaches the sender's
 /// hierarchy, so it follows a middle class's superclass changed in another
 /// file.
