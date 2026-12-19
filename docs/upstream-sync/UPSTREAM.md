@@ -372,6 +372,25 @@ below remain immutable historical evidence.
 
 ## Sync log
 
+### 2026-12-19 — `80f6b505` (#2984) PORTED: a tsconfig or go.mod edit re-resolves only when what resolution reads of it moves
+
+The v1.6.4 audit recorded `80f6b505` (row 119) as `PARTIAL` in
+[`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md): the port already
+re-resolved the imports a changed tsconfig, jsconfig, `extends` chain or
+`go.mod` governs, in a later process and in a running session alike (the
+control-input rows), and upstream's cases ended where a fresh index does. What
+was left was the cost: each input's digest covered its whole text, so an edit
+that moves no mapping re-resolved every file of the language and ran the
+synthesis stage whole (on typescript-large, a `removeComments` flag in
+`src/compiler/tsconfig.json` re-resolved every TypeScript file: a sync of
+50.9 s at 32 threads on `72d89faa`, 50.5 s of it in resolution). The
+review half of `80f6b505`, a digest of what resolution reads, is ported. It is
+on the branch and unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `80f6b505` (#2984, #2977) what a sync compares of a config | **PORT** (root `go.mod` and unparseable configs **KEEP-RUST**) | `aliasConfigFields` (`src/resolution/path-aliases.ts` @ `80f6b505`), `moduleConfigDigest` and `getModuleConfigSnapshot` (`src/resolution/index.ts`); the case "a config edit that moves no mapping re-opens nothing: a tsconfig flag, a go.mod requirement" of `__tests__/sync-module-config-change.test.ts` | `alias_config_fields` and `ConfigFields`, which the loader reads its fields through (`crates/codegraph-resolve/src/path_aliases.rs`); `go_module_path`, which `load_go_module_in` reads through (`crates/codegraph-resolve/src/context.rs`); `FIELDS_DIGEST_PREFIX`, `read_fields`, `JsInputs`, `KindInputs`, `matches` and `ControlCheck::write_upgraded_rows` (`crates/codegraph-watch/src/control_inputs.rs`), called from `sync.rs` | an alias config only the alias loaders read takes `fields1:` and the sha256 of its `extends` parents, `baseUrl` and `paths` as they read them, a nested `go.mod` that of its module path; the root `go.mod`, which framework detection reads whole, a config they cannot parse and one another JavaScript reader records keep the whole text's digest ([`KNOWN_DIFFS.md`](KNOWN_DIFFS.md#sync-lanes)); a whole-text digest an older engine recorded counts as unchanged while it matches the text, and the row is rewritten ([`architecture.md`](../architecture.md#daemon-and-watch-lifecycle)); no graph, schema or extraction-version change; extraction and MCP goldens unchanged | `sync::tests` in `codegraph-watch` (edits read alike re-resolve nothing and leave the stage alone, failing before: an unread option, comments, CRLF, JSONC trailing commas; a nested `go.mod` requirement; edits to `paths`, `baseUrl`, the `extends` target, another file of the chain, parsing and a byte-order mark each way re-resolve and match a fresh index; an unparseable config edited re-resolves; a nested module renamed each way and a root requirement re-resolve; an older engine's row, its text kept and moved); `control_inputs::tests`, `path_aliases::tests`, `context::tests`; `sync_convergence` cases `typescript_tsconfig_gains_an_option_no_alias_reader_reads`, `typescript_tsconfig_gains_comments_and_whitespace`, `typescript_jsonc_tsconfig_gains_an_option_no_alias_reader_reads` and `go_nested_go_mod_gains_a_requirement` (`leaves_stage`, failing before), and beside them guards for each edit that moves what is read, each way, an unparseable config edited, a nested module renamed each way and a root requirement |
+
 ### 2026-12-19 — `4eb8c2a5` (#1985) PORTED: the synthesis passes read a text's lines from one newline index
 
 The v1.6.4 audit recorded `4eb8c2a5` (row 64) as `PARTIAL` in

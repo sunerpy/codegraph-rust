@@ -1953,6 +1953,22 @@ then. The port keeps no such record because it leaves no file behind. Here
 the port is the stronger side, the one a fresh index agrees with (v1.6.4
 audit row 78).
 
+Both sides digest a `tsconfig.json`, a `jsconfig.json` or a config an
+`extends` chain reaches by what the alias loaders read of it (`extends`,
+`baseUrl`, `paths`) and a `go.mod` by its module path, so an edit that moves
+none of them re-resolves nothing (`80f6b505`, #2977). The port keeps the
+whole text's digest in three places where colby's takes the fields
+(`control_inputs.rs`): a config its loaders cannot parse, which colby digests
+as an empty string, so that colby's sync re-reads nothing after an edit that
+leaves it unreadable and the port's re-resolves the kind; the root `go.mod`,
+because the port's framework detection reads all of it (GoFrame's
+`github.com/gogf/gf` requirement, Go's non-empty file), so a requirement
+added there re-resolves every Go file in the port and nothing in colby's;
+and a config another JavaScript reader of the port records too (an `extends`
+that names a `package.json`). The port's fields are the values its loaders
+take, where colby's are the raw values: an `extends` string and a one-string
+array, or a `baseUrl` that is no string and none at all, read alike.
+
 Outside import resolution, a few readers still probe or read a file the
 index does not hold, so a file that comes or goes without changing the index
 can leave their answer where a fresh index moves it (W7-27, left for a later
