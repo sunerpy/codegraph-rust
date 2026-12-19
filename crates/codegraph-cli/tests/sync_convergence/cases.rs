@@ -8785,6 +8785,26 @@ pub fn go_stdlib_named_local_call_reaches_its_method_once_its_sources_alias_beco
         .edge_after("function stop", "calls", "method Logger::Info")
 }
 
+/// The alias, a project type's, comes to name another project package's
+/// type: the local keeps its package's method.
+pub fn go_stdlib_named_local_call_keeps_its_method_once_its_sources_alias_names_another_project_type()
+-> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("zap/zap.go", GO_PROJECT_ZAP)
+        .file("zap2/zap.go", "package zap2\n\ntype SugaredLogger struct{}\n")
+        .file("global/logger.go", GO_GLOBAL_LOGGER)
+        .file("global/get.go", GO_GET_ZAP_LOGGER)
+        .file("global/alias.go", GO_ZAP_ALIAS_PROJECT)
+        .file("cmd/web.go", GO_STOP_LOGGING)
+        .write(
+            "global/alias.go",
+            "package global\n\nimport \"example.com/app/zap2\"\n\ntype ZapLogger = zap2.SugaredLogger\n",
+        )
+        .edge_before("function stop", "calls", "method Logger::Info")
+        .edge_after("function stop", "calls", "method Logger::Info")
+}
+
 /// The same local drops the method once the struct its source returns
 /// becomes an alias of an outside type.
 pub fn go_stdlib_named_local_call_drops_its_method_once_its_sources_struct_becomes_an_outside_alias()

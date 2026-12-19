@@ -49,10 +49,10 @@ use codegraph_core::source_file::{SourceText, read_stored_source};
 use codegraph_core::types::{Language, Node, NodeKind, UnresolvedRef};
 use codegraph_resolve::go_packages::{
     GoOwnersWords, HEAD_ROW_KEY_PREFIX, HeadEntry, HeadRow, go_file_takes_stdlib_named_local_from,
-    go_function_first_result, go_qualifier_names_a_dir, go_text_may_bind_stdlib_named_local_from,
-    head_row_key, is_go_outside_import_path, is_go_predeclared_type,
-    is_go_reference_through_an_outside_package, is_go_stdlib_named_local_call_at,
-    is_go_stdlib_package_name, package_dir_of,
+    go_function_first_result, go_import_package_dir, go_qualifier_names_a_dir,
+    go_text_may_bind_stdlib_named_local_from, head_row_key, is_go_outside_import_path,
+    is_go_predeclared_type, is_go_reference_through_an_outside_package,
+    is_go_stdlib_named_local_call_at, is_go_stdlib_package_name, package_dir_of,
 };
 use codegraph_resolve::{RefView, StoreResolutionContext};
 use codegraph_store::Store;
@@ -858,8 +858,14 @@ fn result_sources(
 /// did) or that a struct, an interface or a defined type of the name became,
 /// or became one of. What a function returning one returns first is read
 /// through that declaration ([`may_have_no_project_methods`]'s alias), in a
-/// file the function's own `Results` don't hold.
-fn moved_aliases(changes: &GoChanges) -> BTreeMap<String, BTreeSet<String>> {
+/// file the function's own `Results` don't hold. Only an alias that may name
+/// no project type before the change or after it (`may_name_none`, of the
+/// path and the alias's entry) moves that reading: one of a project type
+/// before and after has the project's methods either way.
+fn moved_aliases(
+    changes: &GoChanges,
+    may_name_none: impl Fn(&str, &HeadEntry) -> bool,
+) -> BTreeMap<String, BTreeSet<String>> {
     let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (path, change) in &changes.changes {
         let aliases: BTreeSet<&String> = change
@@ -874,9 +880,23 @@ fn moved_aliases(changes: &GoChanges) -> BTreeMap<String, BTreeSet<String>> {
         let old = entries_by_name(change.old_row.as_ref());
         let new = entries_by_name(change.new_row.as_ref());
         for name in aliases {
-            if old.get(name.as_str()) != new.get(name.as_str())
-                || change.old_results.aliases.contains(name)
-                    != change.new_results.aliases.contains(name)
+            let (before, after) = (old.get(name.as_str()), new.get(name.as_str()));
+            if before == after
+                && change.old_results.aliases.contains(name)
+                    == change.new_results.aliases.contains(name)
+            {
+                continue;
+            }
+            // The sides on which the name is an alias; one with no entry
+            // can't be read, so it may name anything.
+            let side = |aliased: bool, entries: Option<&Vec<&HeadEntry>>| {
+                aliased
+                    && entries.is_none_or(|entries| {
+                        entries.iter().any(|entry| may_name_none(path, entry))
+                    })
+            };
+            if side(change.old_results.aliases.contains(name), before)
+                || side(change.new_results.aliases.contains(name), after)
             {
                 out.entry(name.clone())
                     .or_default()
@@ -898,7 +918,20 @@ fn alias_result_functions(
     changes: &GoChanges,
 ) -> Result<BTreeSet<String>> {
     const PER_NAME: usize = 32;
-    let aliases = moved_aliases(changes);
+    // An alias declaration names no project type when its target is no
+    // named type of a project package: written bare (a predeclared type, a
+    // literal), or through a qualifier no import of a project package binds
+    // (resolution's `alias_target`). Its entry lists the imports its
+    // qualifiers are listed under.
+    let aliases = moved_aliases(changes, |path, entry| {
+        let mut qualifiers = BTreeSet::new();
+        entry.imports.is_empty()
+            || entry.imports.iter().any(|import| {
+                let (qualifier, source) = import.split_once('=').unwrap_or(("", import));
+                !qualifiers.insert(qualifier)
+                    || go_import_package_dir(source, Some(path), context).is_none()
+            })
+    });
     let mut out = BTreeSet::new();
     if aliases.is_empty() {
         return Ok(out);
@@ -1366,7 +1399,7 @@ mod tests {
                 change.old_results.aliases = old.iter().map(|s| s.to_string()).collect();
                 change.new_results.aliases = new.iter().map(|s| s.to_string()).collect();
             }
-            moved_aliases(&changes)
+            moved_aliases(&changes, |_, _| true)
         };
         let dir = "internal/handlers".to_string();
         let mut retargeted = entry("ZapLogger", &[], &["zap"], "b");

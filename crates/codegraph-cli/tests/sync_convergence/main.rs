@@ -2122,6 +2122,7 @@ matrix! {
     go_stdlib_named_local_call_reaches_its_method_once_its_sources_alias_names_a_project_type,
     go_stdlib_named_local_call_reaches_its_method_once_its_sources_alias_becomes_a_struct,
     go_stdlib_named_local_call_drops_its_method_once_its_sources_struct_becomes_an_outside_alias,
+    go_stdlib_named_local_call_keeps_its_method_once_its_sources_alias_names_another_project_type,
     objc_self_send_follows_a_superclass_change_in_another_file,
     objc_super_send_follows_the_header_of_its_class,
     objc_typed_property_receiver_follows_a_declared_type_change,
