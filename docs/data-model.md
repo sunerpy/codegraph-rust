@@ -205,7 +205,10 @@ constant or variable of the same file that the symbol reads (upstream #895,
 `{"valueRef": true}` and no location. Only a constant or variable declared at
 file, class, module, struct or enum scope with a distinctive name (three or more
 characters, one of them an uppercase letter or `_`) is a target, and none whose
-name the file binds again in an inner scope. Generated files have none. The
+name the file binds again in an inner scope. In Java, a constant's name read
+through a qualifier (`Other.PARSER`) counts only when the qualifier is `this`
+or the name of the type that declares the constant (upstream #3189); a bare
+read counts as in every language. Generated files have none. The
 languages are TypeScript, JavaScript, TSX, ArkTS, Go, Python, PHP, Scala, Rust,
 Ruby, C, Pascal (whose targets are its `const`s only), Java, C#, Kotlin, Swift
 and Dart, and the scripts of Vue, Svelte and Astro components through the
@@ -247,10 +250,12 @@ stamp that no file on disk has: `size` `-1`, meaning its content is unknown,
 `modified_at` `0`, an empty `content_hash`, and the `language` and `generated`
 flag its path alone gives. Its `node_count` is `0` and `errors` holds the one
 error `read failed: <kind>`, where `<kind>` is the name Rust gives the error's
-`std::io::ErrorKind`, such as `PermissionDenied`, or `Uncategorized` for a
-failure Rust names no kind for, such as an I/O error (`EIO`) on Linux or a
-sharing or lock violation on Windows. The file has no nodes, and no
-lane in `project_metadata` keeps a row for it. A full index, a migration rebuild
+`std::io::ErrorKind`, such as `PermissionDenied`. A failure Rust names no kind
+for, such as an I/O error (`EIO`) on Linux, is `Uncategorized` followed by the
+operating system's error code, such as `Uncategorized (os error 5)`. On Windows
+a sharing violation and a lock violation are `SharingViolation` and
+`LockViolation`, names CodeGraph gives them itself. The file has no nodes, and
+no lane in `project_metadata` keeps a row for it. A full index, a migration rebuild
 and a sync write the same row for the same failure. The stamp never matches, so
 every sync reads the file again: once the read succeeds the row is replaced
 like any changed file's, and while it fails the same way the sync keeps the row.
@@ -371,13 +376,22 @@ it. Neither is a canonical surface.
 Head rows record what Java resolution reads of a Java file's type declarations:
 for each class, interface and enum, the names the scope walk of a bare call
 reads from the lines of its head and the names its ancestor walk reads, by the
-same readers. `java_type_heads:<path>` holds the JSON `{"entries": [{"name",
-"qualified_name", "supertypes", "ancestors"}]}`, the entries in the order of the
-declarations in the file (the walk reads same-named declarations in that order,
-across files by path); a declaration whose head names nothing has no entry, and
-a file with no entry has no row. A full index and a migration write them with
-the namespace rows; a sync writes the rows it changed last, with the other rows.
-`java_type_heads_version` (1) records that no sync left a Java reference
+same readers, and the file's package and imports, which tell the ancestor walk
+which types a name its heads write can mean. `java_type_heads:<path>` holds the
+JSON `{"entries": [{"name", "qualified_name", "supertypes", "ancestors"}],
+"scope": {"package", "single", "demand"}, "read_package"}`, the entries in the
+order of the declarations in the file (the walk reads same-named declarations
+in that order, across files by path), `single` and `demand` the single-type and
+on-demand imports, sorted; `read_package`, present only for a file declaring a
+Java type whose package as resolution reads it (the first line outside comments
+that reads `package` and an ASCII dotted name, a text block's line included) is
+not the one its package declaration gives the types' qualified names, is that
+package, by which the ancestor walk parts
+the file's types among their namesakes; a declaration whose head names nothing
+has no entry, and a file with no entry and no `read_package` has no row. A full
+index and a migration write them with the namespace rows; a sync writes the rows
+it changed last, with the other rows.
+`java_type_heads_version` (3) records that no sync left a Java reference
 unrefreshed whose resolution reads another file's heads or the project's
 packages, and that the head rows are current; it is written, withdrawn and
 checked as `cpp_type_surface_version` is, and a sync that finds it missing or at
@@ -415,15 +429,22 @@ rows. Neither is a canonical surface.
 
 C# surface rows record what C# resolution reads of a C# file by the readers it
 uses: `csharp_surface:<path>` holds the JSON `{"globals", "global_statics",
-"heads"}`: sorted, the namespaces its `global using`s import and the types its
-`global using static`s name, and each class, interface, struct and enum head's
-name, qualified name and the bases each of the two readers reads from it
+"heads", "methods", "values"}`: sorted, the namespaces its `global using`s import and the
+types its `global using static`s name; each class, interface, struct and enum
+head's name, qualified name and the bases each of the two readers reads from it
 (`bases`, seven lines; `supers`, nine lines with `<…>` and `(…)` dropped; in
-node order; a head listing no base to either has no entry). A file with none of
-these has no row. They are written, withdrawn and checked like the head rows
-under `csharp_surface_version` (2); a sync that finds it missing or at another
-version re-resolves every C# file and rebuilds the rows. Neither is a canonical
-surface.
+node order; a head listing no base to either has no entry); and, sorted, each
+method's `name` with the type it is declared to return (`returns`, left out for
+`void`, a keyword or an array type; `methods` is left out when the file declares
+none); and, sorted, the qualified names of its properties, fields, constants
+and events (an event, which has no node, under the innermost type around its
+declaration; `values` is left out when the file declares none). An explicit
+interface implementation (`void IFoo.Run()`, `int IA.Level`) is left out of
+both.
+A file with none of these has no row. They are written,
+withdrawn and checked like the head rows under `csharp_surface_version` (3); a
+sync that finds it missing or at another version re-resolves every C# file and
+rebuilds the rows. Neither is a canonical surface.
 
 Member surface rows record what a C#, Java, Kotlin or Swift call through a declared
 member, or a Dart member read, reads of a file's classes: `member_surface:<path>`
@@ -554,6 +575,22 @@ another version, or a row it cannot read, withdraws the marker before changing
 anything, re-resolves every Dart file and rebuilds the rows. Neither is a
 canonical surface.
 
+Class-head rows record what a call through a class name (`User.create()`) reads
+of a file's type declarations: `class_heads:<path>` holds the JSON `{"entries":
+[{"language", "name", "heads"}]}`, one entry per type declaration of the Java,
+C#, Kotlin, Dart, Swift, Objective-C, Scala, Pascal, Python, Ruby, PHP,
+TypeScript and JavaScript families, sorted, with the supertypes its own head
+names. A Vue, Svelte or Astro script's declarations carry the component's
+language and have no entry. A TypeScript or JavaScript head is read from its
+keyword to its body, past its type parameters, over at most eight lines. A
+Python head is read to the `)` that closes its base list, past a PEP 695 type
+parameter list, with its type arguments left out, a factory base as its
+class and arguments and a plain function's call as its arguments. A file
+with no such declaration has no row. They are written, withdrawn and checked
+like the head rows under `class_heads_version` (3); a sync that finds it
+missing or at another version re-resolves every file such a walk reads once
+and rebuilds the rows. Neither is a canonical surface.
+
 Lua module rows record what a Lua call in another file reads of a Lua file:
 `lua_module:<path>` holds the JSON `{"locals", "reads", "globals", "surface"}`:
 every `local` declaration in source order as `[name, kind, line]`, the modules
@@ -602,6 +639,46 @@ The Rust receiver lane stores no rows, only its marker: `rust_receivers_version`
 persisted, and withdrawn with the others before a sync's first change. A sync
 that finds it missing or at another version re-resolves every Rust file. It is
 not a canonical surface.
+
+Rust module rows record what a Rust name in another file reads of a file's
+module structure (upstream #3014): `rust_module:<path>` holds the JSON
+`{"uses", "renames", "held", "mods", "nested_mods", "path_mods", "nested_path_mods", "pub_mods", "reaches",
+"blocks", "items", "nested", "balanced"}`: each module-level `use` binding as
+`reach|block path|segments|local` (a glob's local `*`; the reach `1` for `pub`,
+`0` for none, `self` for `pub(self)`, which a path from outside the module reads as it reads any `pub`, else `crate`, `super` or `in:<path>`; the second and later bindings of one
+name in one module, in source order, `name#2`, `name#3`, …, its second and later globs `*#2`, …, since a path
+from another file walks the first `use` of a name that names a module and links the first item they bring in), each
+`[leaf, local]` pair a `use` anywhere in the file renames, each `[leaf, local]`
+pair a `let` binds to a module path (`let f = crate::a::take;`), the modules its
+`mod name;` lines declare without a `#[path]` attribute, each such line of a name an
+inline module declares by one as `block path|name` (an empty block path at the top
+level), the modules its `mod name;` lines declare with one, each of those of a name an inline module declares with
+one as `block path|name`, the modules it
+declares `pub` of any reach but `pub(self)`, inline or not, as `block path|name`
+(`block path|name|reach` for a restricted one), each module-level item whose
+`pub` is restricted as `block path|name|reach` (the second and later items of one name in one module, in source
+order and restricted or not, `name#2`, …, since a glob from outside sees each by its own reach), its inline modules by their path of names,
+the names of the items it declares at module level (never an `impl`'s or a
+function's), those an inline module declares as `block path/name`, and whether
+a walk can follow it (its braces close, its inline modules nest at most 64 deep
+with paths of names of at most 1,024 bytes, and every `use` reads to its `;` with
+its braces paired, its groups nested at most 64 deep and its paths, written out,
+within 16 bytes per byte of the tree; an inline module past those limits keys no
+entry, neither itself nor the `use`s, `mod` lines, `pub` modules and items written
+in it, while `mods`, `path_mods`, `items`, `renames` and `held` still hold what is
+written there and its declaration in a module within them stays; a file whose row
+could take more than 16 bytes per byte of the file and 256 KiB, counted from what
+its text tells with its items bounded by its words, has no inline module told and no
+`use` read, so its row keys nothing by an inline module and holds no `use`), every
+list sorted. In every block path the second and later
+inline modules of one name in one module (cfg alternatives) are `name#2`,
+`name#3`, …, since a path from another file reads the first. `held`, `nested_mods`, `nested_path_mods`, `pub_mods`,
+`reaches` and `nested` are left out when empty. A Rust file with none of these and balanced braces has no row. They are written, withdrawn and checked like the head rows under
+`rust_modules_version` (3: the rows keep the order of a module's `use`s of one name and of its globs, record each
+restricted item by its block and place and the blocks of `#[path]` modules; 2 recorded `nested_mods` and keyed apart
+inline modules of one name); a sync that finds it missing or at another version
+re-resolves every Rust file and rebuilds the rows instead of comparing them. Neither is a canonical
+surface.
 
 The Play routes lane stores no rows, only its marker: `play_routes_version` (1)
 is written by a full index, a migration and every sync whose resolution is
@@ -697,7 +774,14 @@ files, which are no source files: `control_inputs:<kind>`, one row for each kind
 `swift`), holds a JSON object from each input's path (project-relative, or the
 absolute path its reader used for one outside the project) to the sha256 of its
 text or of a listed folder's names, `null` for one that is missing or for a
-project path that could leave the root and that none of its readers reads.
+project path that could leave the root and that none of its readers reads. The
+`js` row also holds `workspace:members`, the sha256 of the workspace member map
+the loader found, and `"trigger"` for each folder a workspace glob's walk lists,
+each workspace manifest the loader finds missing, and each manifest a walk
+probes in a folder that names no member: a value no sync compares, which only
+has the kind read again. Of the manifests the loader reads, the root's
+`package.json` and `pnpm-workspace.yaml`, the ohpm manifests and each member's
+own `package.json` hold their digests.
 `frameworks_detected` holds the detected frameworks, sorted, and, when a
 framework runs only in its own apps, a digest of where it runs. A full index, a
 migration and every sync write the rows, last. `control_inputs_version` (1) is
@@ -869,6 +953,17 @@ memory mapping off (`mmap_size=0`, so database pages are not held twice), and
 normally disables WAL autocheckpoint; a fallible finalizer restores defaults,
 compacts, and publishes the completed namespace. Early failure leaves the
 building namespace unreadable rather than publishing a partial database.
+
+An incremental sync's writer raises `wal_autocheckpoint` from SQLite's 1000
+pages to the WAL valve threshold in pages (never below 1000), unless
+`CODEGRAPH_NO_WAL_DEFER=1`. The sync ends with a `wal_checkpoint(TRUNCATE)` that
+folds every frame it wrote, so a checkpoint before it repeated work the closing
+one does anyway: pages later transactions rewrote, plus a WAL and a database
+fsync each. Commit points and `synchronous=NORMAL` stay as they are, so a crash
+still leaves a committed prefix of the sync's transactions. Until the closing
+checkpoint the WAL can grow to the valve threshold, and after a power loss the
+sync's committed transactions are durable only once that checkpoint has run
+(before, at each 1000-page checkpoint); the next sync redoes what was lost.
 
 Readers and writers are state-gated. The permanent lock file is a capability tied
 to the resolved database parent; a path string or stale PID alone is not write

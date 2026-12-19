@@ -2262,6 +2262,31 @@ impl ReferenceResolver {
         resolved
     }
 
+    /// The nodes the stored `reference` would link to over `context` now:
+    /// the target [`Self::resolve_one`] finds and any other its resolution
+    /// names, none when it stays unresolved. Records no deferred intent: a
+    /// sync asks it what a changed file's reference will mean, to compare
+    /// with the edges the reference held before the change.
+    pub fn targets_of(
+        &self,
+        reference: &UnresolvedRef,
+        context: &dyn ResolutionContext,
+    ) -> Vec<String> {
+        let (resolved, _) = self.resolve_one_pure(&to_ref_view(reference), context);
+        resolved.map_or_else(Vec::new, |resolved| {
+            let mut targets = vec![resolved.target_node_id];
+            if let Some(shape) = resolved.edge {
+                targets.extend(
+                    shape
+                        .also_targets
+                        .into_iter()
+                        .map(|also| also.target_node_id),
+                );
+            }
+            targets
+        })
+    }
+
     /// Read-only twin of [`Self::resolve_one`] for the parallel resolve path.
     ///
     /// Identical resolution logic, but instead of pushing to the resolver's
@@ -2275,6 +2300,19 @@ impl ReferenceResolver {
         reference: &RefView,
         context: &dyn ResolutionContext,
     ) -> (Option<ResolvedRef>, Option<DeferredIntent>) {
+        // Code that is no test resolves as if the project's manual mocks
+        // were not indexed (upstream #2790 `resolveOne`): every strategy
+        // below reads the graph through the view. A view answers `None`
+        // itself, so this recurses once at most.
+        if let Some(view) = context.mockless_view(&reference.file_path) {
+            return self.resolve_one_pure(reference, view);
+        }
+        // Code outside the named class expressions resolves as if their
+        // classes were not indexed (upstream #2499): their names are bound
+        // inside the expressions alone. A mockless view's twin hides both.
+        if let Some(view) = context.class_expression_free_view(reference) {
+            return self.resolve_one_pure(reference, view);
+        }
         // A PHP function called from the global namespace (`\helper()`) is
         // `helper` (upstream #2103's form). KEEP-RUST: the extractor keeps
         // the `\` in the name, upstream's records the name without it.
@@ -2283,6 +2321,9 @@ impl ReferenceResolver {
         }
         let (resolved, deferred) = self.resolve_one_pure_inner(reference, context);
         let resolved = self.gate_target_kind(resolved, reference, context);
+        // A Java record's implicit accessor is no name-only answer from
+        // outside the record (upstream `3a93f57a`).
+        let resolved = crate::java_records::gate_record_accessor(resolved, reference, context);
         // A Swift type reference never lands on an `extension X {}` node, nor
         // on a nested type it cannot name bare (upstream #2107).
         let resolved =
@@ -2349,6 +2390,12 @@ impl ReferenceResolver {
             || result.target_node_id != reference.from_node_id
         {
             return Some(result);
+        }
+        // A TS/JS call is read where it starts, so a `this.run()` that shares
+        // its line with a `super.run()` keeps its edge (upstream #2497).
+        if crate::js_super_calls::is_js_super_call_language(reference.language) {
+            return (!crate::js_super_calls::is_js_super_call_site(reference, context))
+                .then_some(result);
         }
         let name = &reference.reference_name;
         let name = &name[name.rfind(['.', ':']).map_or(0, |cut| cut + 1)..];
@@ -2758,6 +2805,12 @@ impl ReferenceResolver {
         if let Some(asserted) = crate::go_packages::match_go_asserted_call(reference, context) {
             return (asserted, None);
         }
+        // A TS/JS `super.run(…)` runs the method of the class's parent or a
+        // nearer ancestor, or one outside the project: never a method found
+        // by its name alone (upstream #2497).
+        if let Some(result) = crate::js_super_calls::match_js_super_call(reference, context) {
+            return (result, None);
+        }
         if self.is_built_in_or_external(reference) && !imports_its_own_built_in(reference, context)
         {
             return (None, None);
@@ -2781,6 +2834,15 @@ impl ReferenceResolver {
             crate::import_resolver::resolve_php_qualified_class_ref(reference, context)
         {
             return (self.gate_language(claimed, reference, context), None);
+        }
+        // A bare Rust name a `use` renames (`use crate::util::take as consume;
+        // consume()`) is the item its path names, which no declaration carries
+        // by that name — the pre-filter below would drop it — and a call to a
+        // name a local binds where it is written (a parameter, a `let`, a
+        // closure's) is to that local, whatever the file imports (upstream
+        // #3014 `matchRustUseBoundName`).
+        if let Some(bound) = crate::rust_modules::match_use_bound_name(reference, context) {
+            return (self.gate_language(bound, reference, context), None);
         }
 
         // Fast pre-filter (index.ts:664-670). The `FrameworkResolver`
@@ -2811,7 +2873,11 @@ impl ReferenceResolver {
         // does a Nix path import (upstream #1190).
         if !is_js_path_import_ref(reference)
             && !is_nix_path_import_ref(reference)
-            && !self.has_any_possible_match_for(existence_name, reference.language)
+            && !self.has_any_possible_match_for_hiding(
+                existence_name,
+                reference.language,
+                context.hidden_class_expressions().as_deref(),
+            )
             // PHP, Pascal and CFML names ignore case: `formatprice()` calls
             // `FormatPrice`, which the exact-name set never lists (upstream
             // #2141).
@@ -2851,10 +2917,12 @@ impl ReferenceResolver {
                 let (resolved, deferred) = self.resolve_this_member_fn_ref_pure(reference, context);
                 return (self.gate_language(resolved, reference, context), deferred);
             }
-            // Python/Go member values are scoped by their receiver; import
-            // lookups happen inside that scoping (#1820).
-            if matches!(reference.language, Language::Python | Language::Go)
-                && reference.reference_name.contains('.')
+            // Python, Go and C# member values are scoped by their receiver;
+            // import lookups happen inside that scoping (#1820, #3391).
+            if matches!(
+                reference.language,
+                Language::Python | Language::Go | Language::CSharp
+            ) && reference.reference_name.contains('.')
             {
                 return (
                     self.gate_language(match_function_ref(reference, context), reference, context),
@@ -3474,6 +3542,20 @@ impl ReferenceResolver {
 
     /// Create edges from resolved references (`createEdges`, `index.ts:1546-1614`).
     pub fn create_edges(&self, resolved: &[ResolvedRef], store: &Store) -> Vec<Edge> {
+        // The kind of each node a promotion below asks about, read once: the
+        // store does not change while the edges are made.
+        let mut kinds: HashMap<String, Option<NodeKind>> = HashMap::new();
+        let mut kind_of = |id: &str| -> Option<NodeKind> {
+            if let Some(kind) = kinds.get(id) {
+                return *kind;
+            }
+            let kind = match store.node_by_id(id) {
+                Ok(Some(node)) => Some(node.kind),
+                _ => None,
+            };
+            kinds.insert(id.to_string(), kind);
+            kind
+        };
         resolved
             .iter()
             .flat_map(|reference| {
@@ -3493,33 +3575,26 @@ impl ReferenceResolver {
                 };
 
                 // Promote extends → implements (index.ts:756-764).
-                if kind == EdgeKind::Extends {
-                    if let Ok(Some(target_node)) = store.node_by_id(&reference.target_node_id) {
-                        if matches!(target_node.kind, NodeKind::Interface | NodeKind::Protocol) {
-                            if let Ok(Some(source_node)) =
-                                store.node_by_id(&reference.original.from_node_id)
-                            {
-                                if !matches!(
-                                    source_node.kind,
-                                    NodeKind::Interface | NodeKind::Protocol
-                                ) {
-                                    kind = EdgeKind::Implements;
-                                }
-                            }
-                        }
-                    }
+                if kind == EdgeKind::Extends
+                    && matches!(
+                        kind_of(&reference.target_node_id),
+                        Some(NodeKind::Interface | NodeKind::Protocol)
+                    )
+                    && kind_of(&reference.original.from_node_id).is_some_and(|source| {
+                        !matches!(source, NodeKind::Interface | NodeKind::Protocol)
+                    })
+                {
+                    kind = EdgeKind::Implements;
                 }
 
                 // Promote calls → instantiates (index.ts:771-776).
-                if kind == EdgeKind::Calls {
-                    if let Ok(Some(target_node)) = store.node_by_id(&reference.target_node_id) {
-                        if matches!(
-                            target_node.kind,
-                            NodeKind::Class | NodeKind::Struct | NodeKind::Union
-                        ) {
-                            kind = EdgeKind::Instantiates;
-                        }
-                    }
+                if kind == EdgeKind::Calls
+                    && matches!(
+                        kind_of(&reference.target_node_id),
+                        Some(NodeKind::Class | NodeKind::Struct | NodeKind::Union)
+                    )
+                {
+                    kind = EdgeKind::Instantiates;
                 }
 
                 // One reference can name several targets — a navigation whose
@@ -3740,7 +3815,8 @@ impl ReferenceResolver {
         // 0..N-1 here is byte-identical to a fresh per-chunk store rebuild — but
         // without that rebuild's per-chunk query storm. Holds only Implements/
         // Extends, so it stays small (inheritance edges, not Calls/References).
-        let mut base_adjacency: HashMap<String, Vec<(String, EdgeKind)>> = HashMap::new();
+        let mut base_adjacency: HashMap<String, Vec<crate::snapshot_context::AdjacentEdge>> =
+            HashMap::new();
 
         let mut aggregate = ResolutionResult {
             stats: ResolutionStats {
@@ -3840,7 +3916,7 @@ impl ReferenceResolver {
                         base_adjacency
                             .entry(edge.source.clone())
                             .or_default()
-                            .push((edge.target.clone(), edge.kind));
+                            .push(crate::snapshot_context::AdjacentEdge::of(edge));
                     }
                 }
                 timings.create_edges += started.elapsed();
@@ -3918,7 +3994,7 @@ impl ReferenceResolver {
         &self,
         store: &Store,
         node_snapshot: &mut Option<SnapshotResolutionContext>,
-        base_adjacency: &mut HashMap<String, Vec<(String, EdgeKind)>>,
+        base_adjacency: &mut HashMap<String, Vec<crate::snapshot_context::AdjacentEdge>>,
         timings: &mut ResolutionTimings,
     ) -> anyhow::Result<SnapshotResolutionContext> {
         let started = Instant::now();
@@ -4190,9 +4266,22 @@ impl ReferenceResolver {
 
     /// Fast pre-filter (`hasAnyPossibleMatch`, `index.ts:579-628`).
     fn has_any_possible_match(&self, name: &str) -> bool {
-        let Some(known) = &self.known_names else {
+        self.has_any_possible_match_hiding(name, None)
+    }
+
+    /// [`Self::has_any_possible_match`] in a view that hides `hidden`'s class
+    /// expressions: the names only their classes and members carry name
+    /// nothing there (upstream #2499).
+    fn has_any_possible_match_hiding(
+        &self,
+        name: &str,
+        hidden: Option<&crate::js_class_expressions::ClassExpressions>,
+    ) -> bool {
+        let Some(names) = &self.known_names else {
             return true;
         };
+        let only = hidden.map(crate::js_class_expressions::ClassExpressions::only_names);
+        let known = Known { names, only };
         if known.contains(name) {
             return true;
         }
@@ -4274,8 +4363,20 @@ impl ReferenceResolver {
                 .any(|part| !part.is_empty() && lower_known.contains(part))
     }
 
+    #[cfg(test)]
     fn has_any_possible_match_for(&self, name: &str, language: Language) -> bool {
-        if self.has_any_possible_match(name) {
+        self.has_any_possible_match_for_hiding(name, language, None)
+    }
+
+    /// [`Self::has_any_possible_match_for`] in a view that hides `hidden`'s
+    /// class expressions.
+    fn has_any_possible_match_for_hiding(
+        &self,
+        name: &str,
+        language: Language,
+        hidden: Option<&crate::js_class_expressions::ClassExpressions>,
+    ) -> bool {
+        if self.has_any_possible_match_hiding(name, hidden) {
             return true;
         }
         let Some(known) = &self.known_names else {
@@ -4652,6 +4753,19 @@ fn union_persisted_refs(
         }
     }
     Ok(by_id.into_values().collect())
+}
+
+/// The project's node names the pre-filter reads, less `only`: the names
+/// only hidden class expressions carry (upstream #2499).
+struct Known<'k> {
+    names: &'k BTreeSet<String>,
+    only: Option<&'k std::collections::HashSet<String>>,
+}
+
+impl Known<'_> {
+    fn contains(&self, name: &str) -> bool {
+        self.names.contains(name) && !self.only.is_some_and(|only| only.contains(name))
+    }
 }
 
 fn capitalize(s: &str) -> String {
@@ -5135,6 +5249,33 @@ mod tests {
         // (empty) known-set makes has_any_possible_match false, so printf is external.
         r.known_names = Some(BTreeSet::new());
         assert!(r.is_built_in_or_external(&mk_ref("printf", EdgeKind::Calls, Language::C)));
+    }
+
+    /// Upstream #2499: where the class expressions are hidden, a name only
+    /// they carry is no possible match, alone or as a part of a dotted or
+    /// scoped name; every other known name still is.
+    #[test]
+    fn a_name_only_hidden_class_expressions_carry_is_no_possible_match() {
+        let names: BTreeSet<String> = ["HTMLElement", "appendChild", "Formatter"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let only: std::collections::HashSet<String> = ["HTMLElement", "appendChild"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let hidden = Known {
+            names: &names,
+            only: Some(&only),
+        };
+        assert!(!hidden.contains("HTMLElement"));
+        assert!(!hidden.contains("appendChild"));
+        assert!(hidden.contains("Formatter"));
+        let whole = Known {
+            names: &names,
+            only: None,
+        };
+        assert!(whole.contains("HTMLElement"));
     }
 
     #[test]

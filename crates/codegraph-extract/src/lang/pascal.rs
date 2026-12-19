@@ -81,6 +81,12 @@ impl LanguageSpec for PascalSpec {
         "type"
     }
 
+    /// Delphi syntax tree-sitter-pascal has no rule for, blanked or written
+    /// over with offsets kept (upstream `preParsePascal`).
+    fn pre_parse(&self, source: &str, _file_path: &str) -> String {
+        crate::lang::pascal_preparse::pre_parse_pascal(source)
+    }
+
     fn get_signature(&self, node: Node<'_>, source: &str) -> Option<String> {
         let args = child_by_field(node, "args");
         let return_type = node

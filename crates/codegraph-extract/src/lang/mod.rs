@@ -5,7 +5,12 @@
 
 mod arkts;
 mod c;
+mod c_conditionals;
+#[cfg(test)]
+mod c_family_preparse_tests;
+mod c_mask;
 mod c_preparse;
+mod c_statement_macros;
 mod cfml;
 mod cpp;
 pub(crate) mod cpp_brace_scopes;
@@ -13,6 +18,7 @@ mod cpp_preparse;
 mod csharp;
 mod dart;
 mod erlang;
+mod foundation_enums;
 mod gdscript;
 mod go;
 mod java;
@@ -24,11 +30,13 @@ mod luau;
 mod nix;
 mod objc;
 mod pascal;
+mod pascal_preparse;
 mod php;
 mod python;
 mod r;
 mod ruby;
 mod rust;
+mod rust_macro_calls;
 mod scala;
 mod solidity;
 mod swift;
@@ -58,12 +66,12 @@ pub(crate) use cpp::{
     recover_explicit_operator_call,
 };
 pub use csharp::CSHARP_SPEC;
-pub(crate) use csharp::csharp_base_type_name;
+pub(crate) use csharp::{csharp_base_type_name, csharp_plain_dots};
 pub use dart::DART_SPEC;
 pub(crate) use dart::{
     dart_arrow_tail, dart_member_wrappers, dart_misparsed_call_start, dart_prefix,
     dart_supertype_name, dart_writes_a_type, is_dart_field_declaration,
-    is_dart_field_or_top_level_entry,
+    is_dart_field_or_top_level_entry, is_dart_invoked_named_constructor_type,
 };
 pub use erlang::ERLANG_SPEC;
 pub(crate) use erlang::{
@@ -74,7 +82,7 @@ pub(crate) use erlang::{
 };
 pub use gdscript::GDSCRIPT_SPEC;
 pub use go::GO_SPEC;
-pub use java::JAVA_SPEC;
+pub use java::{IMPLICIT_RECORD_ACCESSOR_DOC, JAVA_SPEC, RECORD_ACCESSOR_DECORATOR};
 pub(crate) use java::{
     LOMBOK_LOG_ANNOTATIONS, has_word, lombok_annotation_names, lombok_getter_name,
     lombok_setter_name, modifier_text, normalize_java_type,
@@ -97,7 +105,8 @@ pub use python::PYTHON_SPEC;
 pub use r::R_SPEC;
 pub use ruby::RUBY_SPEC;
 pub use rust::RUST_SPEC;
-pub(crate) use rust::rust_impl_type_name;
+pub(crate) use rust::{rust_impl_type_name, rust_turbofish_callee, strip_rust_turbofish};
+pub(crate) use rust_macro_calls::rust_macro_arg_refs;
 pub use scala::SCALA_SPEC;
 pub(crate) use scala::scala_base_type_name;
 pub use solidity::SOLIDITY_SPEC;

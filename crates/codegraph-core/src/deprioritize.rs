@@ -13,21 +13,19 @@ use crate::{IndexPaths, config::Config};
 
 /// How deep the braces of a rule may nest for it to be handed to globset. A
 /// rule nested deeper is skipped whole, with the warning a rule that does not
-/// parse gets. globset 0.4.20 builds the regex of a glob by recursion, one
-/// level per level of braces, and a rule nested thousands of levels deep
-/// overflows the stack of the thread that loads the rules before the regex
-/// parser can refuse the pattern: a stack overflow ends the process, and no
-/// panic handler catches it. That parser refuses a pattern nested more than 250
-/// deep, counting each group, alternation, concatenation, repetition and class
-/// on the way in. A level of braces that holds one element is one group, so
-/// such braces compile up to this depth, with room left for what the innermost
-/// level holds. A level that also holds a comma or a second element counts
-/// twice, and three times with both, so such braces compile only up to about
-/// 124 levels, or 83 with both; deeper, the set of each glob fails to build,
+/// parse gets. globset 0.4.22 refuses alternatives nested deeper, which keeps
+/// its recursive compiling of them off the stack's limit, so deeper braces
+/// are not handed to it. Within that depth the regex parser can still refuse
+/// the regex they compile to: it refuses one nested more than 250 deep,
+/// counting each group, alternation, concatenation, repetition and class on
+/// the way in. A level of braces that holds one element, or a comma, is at
+/// most two of those, so such braces compile up to this depth; a level that
+/// holds a comma and a second element counts three times, so such braces
+/// compile only up to 83 levels; deeper, the set of each glob fails to build,
 /// and only that glob is skipped. A rule nests braces two or three deep.
 /// `affected --filter` stops at the same depth: when one of the two values
 /// changes, the other changes with it.
-const MAX_BRACE_DEPTH: usize = 200;
+const MAX_BRACE_DEPTH: usize = 100;
 
 /// How long a rule may be, in bytes once normalized, for it to be handed to
 /// globset. A longer rule is skipped whole, with the warning a rule that does
@@ -394,13 +392,16 @@ fn has_glob_meta(pattern: &str) -> bool {
         .any(|byte| matches!(byte, b'*' | b'?' | b'[' | b'{'))
 }
 
-/// How deep the braces of `glob` nest, read the way globset reads a glob, so
-/// that the count is never less than the depth globset recurses to: a class
-/// runs from its `[` to the `]` that closes it ([`class_end`]) and the braces
-/// in it are members, nesting nothing; outside classes each `{` goes a level
-/// deeper and a `}` closes the innermost open level. A `[` that no `]`
-/// closes, which globset refuses, reads as a character, and so does every
-/// `[` after it, as no `]` is left to close one.
+/// How deep the braces of `glob` nest, read the way globset 0.4.20 reads a
+/// glob: a class runs from its `[` to the `]` that closes it ([`class_end`])
+/// and the braces in it are members, nesting nothing; outside classes each
+/// `{` goes a level deeper and a `}` closes the innermost open level. A `[`
+/// that no `]` closes, which globset refuses, reads as a character, and so
+/// does every `[` after it, as no `]` is left to close one. Read so, the count
+/// is never less than the depth globset 0.4.20 recurses to. globset 0.4.22
+/// reads a POSIX class (`[[:digit:]]`) to another `]`, so for a rule that
+/// holds one the count may be less; globset's own refusal of alternatives
+/// nested more than 100 deep bounds its recursion then.
 fn brace_depth(glob: &str) -> usize {
     // Every character this looks at is ASCII, which is never a byte of
     // another character in UTF-8.
@@ -489,6 +490,24 @@ mod tests {
     fn blanks_and_invalid_globs_are_ignored() {
         let matcher = matcher(&["", "   ", "["]);
         assert!(matcher.is_empty());
+    }
+
+    /// A rule's `*`, `?` and classes stop at `/`: a negated class (`[!x]`)
+    /// and a range across `/` (`[+-0]`) match no `/`. A POSIX class
+    /// (`[[:digit:]]`) is the characters it names.
+    #[test]
+    fn a_class_in_a_rule_and_the_path_separator() {
+        let classes = matcher(&["gen[!x]out/**", "src/a[+-0]b.rs", "v[[:digit:]].rs"]);
+        assert!(classes.is_match("gen-out/api.rs"));
+        assert!(!classes.is_match("gen/out/api.rs"));
+        assert!(classes.is_match("src/a.b.rs"));
+        assert!(!classes.is_match("src/a/b.rs"));
+        assert!(classes.is_match("v1.rs"));
+        assert!(!classes.is_match("vd].rs"));
+        let stars = matcher(&["gen?out/**", "src/a*b.rs"]);
+        assert!(stars.is_match("gen-out/api.rs"));
+        assert!(!stars.is_match("gen/out/api.rs"));
+        assert!(!stars.is_match("src/a/b.rs"));
     }
 
     #[test]
@@ -591,10 +610,12 @@ mod tests {
         assert!(matcher(&[&in_class]).is_match("{a"));
     }
 
-    /// The depth is read the way globset reads a glob, never less than the
-    /// depth it recurses to: a `}` in a class closes no level, a `]` right
-    /// after `[`, `[!` or `[^` is a member rather than the class's end, and a
-    /// `[` that no `]` closes is a character.
+    /// The depth is read the way globset 0.4.20 reads a glob, never less than
+    /// the depth that version recurses to: a `}` in a class closes no level,
+    /// a `]` right after `[`, `[!` or `[^` is a member rather than the class's
+    /// end, and a `[` that no `]` closes is a character. globset 0.4.22's
+    /// POSIX classes may make the count less; its own limit of 100 nested
+    /// alternatives bounds what it recurses to then.
     #[test]
     fn brace_depth_reads_classes_as_globset_does() {
         assert_eq!(brace_depth("a{b,{c,d}}"), 2);

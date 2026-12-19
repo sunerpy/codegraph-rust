@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use codegraph_core::file_class::is_manual_mock_path;
 use codegraph_core::types::{
     Edge, EdgeKind, FileRecord, Language, Node, NodeKind, ReferenceSubkind, UnresolvedRef,
 };
@@ -64,9 +65,46 @@ fn wal_valve_threshold_bytes_from_raw(raw: Option<&str>) -> u64 {
         .unwrap_or(DEFAULT_WAL_VALVE_MB * 1024 * 1024)
 }
 
+/// SQLite's compiled-in `wal_autocheckpoint` interval, in pages.
+const SQLITE_DEFAULT_AUTOCHECKPOINT_PAGES: i64 = 1000;
+
+/// The `wal_autocheckpoint` interval of an incremental sync
+/// ([`Store::defer_wal_checkpoints_to_valve`]): `threshold_bytes` in pages of
+/// `page_size` bytes, never below SQLite's default.
+fn sync_autocheckpoint_pages(threshold_bytes: u64, page_size: i64) -> i64 {
+    let pages = u64::try_from(page_size)
+        .ok()
+        .filter(|&size| size > 0)
+        .map_or(0, |size| threshold_bytes / size);
+    i64::try_from(pages)
+        .unwrap_or(i64::MAX)
+        .max(SQLITE_DEFAULT_AUTOCHECKPOINT_PAGES)
+}
+
 #[cfg(test)]
 mod wal_valve_threshold_tests {
-    use super::{DEFAULT_WAL_VALVE_MB, wal_valve_threshold_bytes_from_raw};
+    use super::{
+        DEFAULT_WAL_VALVE_MB, SQLITE_DEFAULT_AUTOCHECKPOINT_PAGES, sync_autocheckpoint_pages,
+        wal_valve_threshold_bytes_from_raw,
+    };
+
+    #[test]
+    fn sync_autocheckpoint_interval_is_the_valve_in_pages_and_never_below_the_default() {
+        let valve = DEFAULT_WAL_VALVE_MB * 1024 * 1024;
+        assert_eq!(sync_autocheckpoint_pages(valve, 4096), 65_536);
+        assert_eq!(sync_autocheckpoint_pages(valve, 65_536), 4096);
+        // A valve smaller than SQLite's default interval keeps the default.
+        assert_eq!(
+            sync_autocheckpoint_pages(1024 * 1024, 4096),
+            SQLITE_DEFAULT_AUTOCHECKPOINT_PAGES
+        );
+        for page_size in [0, -1] {
+            assert_eq!(
+                sync_autocheckpoint_pages(valve, page_size),
+                SQLITE_DEFAULT_AUTOCHECKPOINT_PAGES
+            );
+        }
+    }
 
     #[test]
     fn raw_threshold_resolver_accepts_positive_megabytes() {
@@ -944,6 +982,130 @@ impl Store {
             "SELECT * FROM nodes WHERE language = ?1 AND decorators LIKE '%' || ?2 || '%'",
             rusqlite::params![language.as_str(), format!("\"{decorator}\"")],
         )
+    }
+
+    /// The Python variables whose stored value starts with a call of one of
+    /// `callees` by its last name (`= SceneService(…)`, `= models.Store()`),
+    /// or by a name a Python import binds one to ([`Self::python_import_aliases`]:
+    /// `= Svc()` after `from scene import SceneService as Svc`), each file's
+    /// names sorted: the module-level instances of a class whose calls a sync
+    /// re-resolves when the class changes (upstream #2608). One read of the
+    /// variables and one of the aliasing imports through `idx_nodes_kind`; a
+    /// value is read only up to the call's `(`.
+    pub fn python_constructed_globals(
+        &self,
+        callees: &BTreeSet<String>,
+    ) -> rusqlite::Result<BTreeMap<String, BTreeSet<String>>> {
+        if callees.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let callees = self.python_import_aliases(callees)?;
+        self.python_variables_constructing(&callees)
+    }
+
+    /// The Python variables whose stored value starts with a call of one of
+    /// `callees` by its last name, as [`Self::python_constructed_globals`]
+    /// reads them, with no import alias added: `callees` already holds every
+    /// name the caller means.
+    pub fn python_variables_constructing(
+        &self,
+        callees: &BTreeSet<String>,
+    ) -> rusqlite::Result<BTreeMap<String, BTreeSet<String>>> {
+        let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        if callees.is_empty() {
+            return Ok(out);
+        }
+        // `+language`: the kind index reads the variables only; the language
+        // index would read every Python node.
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT file_path, name, signature FROM nodes \
+             WHERE kind = 'variable' AND +language = 'python' AND signature LIKE '= %(%'",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let signature = text_column(row, 2)?;
+            if constructed_callee(signature).is_some_and(|callee| callees.contains(callee)) {
+                out.entry(text_column(row, 0)?.to_string())
+                    .or_default()
+                    .insert(text_column(row, 1)?.to_string());
+            }
+        }
+        Ok(out)
+    }
+
+    /// `names` and every name a Python import binds one of them to under
+    /// another (`from scene import SceneService as Svc` binds `Svc`), and so
+    /// on through imports of such a name (a package that re-exports the
+    /// class as `Scene`, imported elsewhere `as S`): the names a module's
+    /// value can call one of `names` by. Read from the stored statements
+    /// (`signature`) of the Python imports that write `as`, by name only,
+    /// whatever module each imports from: a superset.
+    pub fn python_import_aliases(
+        &self,
+        names: &BTreeSet<String>,
+    ) -> rusqlite::Result<BTreeSet<String>> {
+        Ok(self.python_import_alias_map()?.closure(names))
+    }
+
+    /// Every name the stored Python imports bind another name to under `as`
+    /// ([`PythonImportAliases`]), read once from the import statements that
+    /// write `as`.
+    pub fn python_import_alias_map(&self) -> rusqlite::Result<PythonImportAliases> {
+        // The full-text index the node triggers keep holds the token `as` of
+        // every signature that holds ` as ` in any case, so it finds a
+        // superset of those imports without reading every import's row; the
+        // `LIKE` keeps exactly them.
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT signature FROM nodes WHERE rowid IN \
+             (SELECT rowid FROM nodes_fts WHERE nodes_fts MATCH 'signature : \"as\"') \
+             AND +kind = 'import' AND +language = 'python' AND signature LIKE '% as %'",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut aliases = PythonImportAliases::default();
+        while let Some(row) = rows.next()? {
+            for (imported, local) in python_from_import_aliases(text_column(row, 0)?) {
+                if imported != local {
+                    aliases.by_name.entry(imported).or_default().insert(local);
+                }
+            }
+        }
+        Ok(aliases)
+    }
+
+    /// The sites of `file`'s stored Python `calls` references, resolved or
+    /// not, written through one of `receivers` (`_svc.delete` through
+    /// `_svc`), in row order: the sites [`Self::stored_refs_of_file`] holds
+    /// for them, read without the rest of each row.
+    pub fn python_call_sites_through(
+        &self,
+        file: &str,
+        receivers: &BTreeSet<String>,
+    ) -> rusqlite::Result<Vec<ReferenceSite>> {
+        let mut out = Vec::new();
+        if receivers.is_empty() {
+            return Ok(out);
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, from_node_id, line, col, reference_name FROM unresolved_refs \
+             WHERE file_path = ?1 AND reference_kind = 'calls' AND language = 'python' \
+             UNION ALL SELECT id, from_node_id, line, col, reference_name FROM resolved_refs \
+             WHERE file_path = ?1 AND reference_kind = 'calls' AND language = 'python' \
+             ORDER BY id",
+        )?;
+        let mut rows = stmt.query([file])?;
+        while let Some(row) = rows.next()? {
+            let through = text_column(row, 4)?
+                .split_once('.')
+                .is_some_and(|(receiver, _)| receivers.contains(receiver));
+            if through {
+                out.push(ReferenceSite {
+                    from_node_id: text_column(row, 1)?.to_string(),
+                    line: row.get(2)?,
+                    col: row.get(3)?,
+                });
+            }
+        }
+        Ok(out)
     }
 
     /// Whether a function or method has the qualified name `qualified`
@@ -1984,6 +2146,29 @@ impl Store {
         rows.collect()
     }
 
+    /// The paths of the Jest or Vitest manual mocks, the files
+    /// [`is_manual_mock_path`] names, in path order: what the synthesis
+    /// merge guards against. A mock's directory segment is followed by `/`,
+    /// so its lower-cased path holds `__mocks__/`, and only such rows leave
+    /// SQLite; a project without a mock reads none. `instr` matches no
+    /// wildcard (`LIKE` reads `_` as any character) and `lower` makes the
+    /// match independent of `PRAGMA case_sensitive_like`; the predicate then
+    /// drops a row whose segment only ends in the name (`x__mocks__/`).
+    pub fn manual_mock_file_paths(&self) -> rusqlite::Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT path FROM files WHERE instr(lower(path), '__mocks__/') > 0 ORDER BY path",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut paths = Vec::new();
+        for path in rows {
+            let path = path?;
+            if is_manual_mock_path(&path) {
+                paths.push(path);
+            }
+        }
+        Ok(paths)
+    }
+
     /// The distinct languages of the files (upstream
     /// `getDistinctFileLanguages`), which gate the synthesis passes.
     pub fn file_languages(&self) -> rusqlite::Result<Vec<Language>> {
@@ -2253,19 +2438,22 @@ impl Store {
     ) -> rusqlite::Result<Vec<UnresolvedRef>> {
         let unique = sites.iter().cloned().collect::<BTreeSet<_>>();
         let mut out = Vec::new();
-        let mut stmt = self.conn.prepare_cached(
-            r#"SELECT * FROM unresolved_refs
-            WHERE from_node_id = ?1 AND line = ?2 AND col = ?3
-            ORDER BY id"#,
-        )?;
-        for site in unique {
-            let rows = stmt.query_map(
-                params![site.from_node_id, site.line, site.col],
-                row_to_unresolved_ref,
-            )?;
-            for reference in rows {
-                out.push(reference?);
+        // No index holds a row's coordinate, so each source's rows are read
+        // once for all of its sites, in id order, and put in site order.
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {UNRESOLVED_REF_COLUMNS} FROM unresolved_refs WHERE from_node_id = ?1 \
+             ORDER BY id"
+        ))?;
+        for (source, coordinates) in sites_by_source(&unique) {
+            let mut found = Vec::new();
+            let mut rows = stmt.query([source])?;
+            while let Some(row) = rows.next()? {
+                if coordinates.contains(&ref_row_coordinate(row)?) {
+                    found.push(row_to_unresolved_ref_columns(row)?);
+                }
             }
+            found.sort_by_key(|reference| (reference.line, reference.col));
+            out.extend(found);
         }
         Ok(out)
     }
@@ -2580,13 +2768,156 @@ impl Store {
         rows.collect()
     }
 
+    /// The language and the site of each row of
+    /// [`Self::unresolved_refs_by_name_tails`] with no ceiling whose name is
+    /// written as a `::` path that `keep` accepts, in the same id order. Only
+    /// the id and the name of each `::` path are scanned, from the covering
+    /// `idx_unresolved_name`; the columns a site needs are read for a name
+    /// `keep` accepts that can end in one of `names` (the tail is told from
+    /// the name alone unless it holds a `/`, and checked again with the
+    /// row's kind).
+    pub fn unresolved_path_ref_sites_by_name_tails(
+        &self,
+        names: &[String],
+        keep: impl Fn(&str) -> bool,
+    ) -> rusqlite::Result<Vec<(Language, FileReferenceSite)>> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let names: HashSet<&str> = names.iter().map(String::as_str).collect();
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, reference_name FROM unresolved_refs WHERE instr(reference_name, '::') > 0",
+        )?;
+        // Each name is read where SQLite holds it, never copied.
+        let mut ids = Vec::new();
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let name = row.get_ref(1)?.as_str()?;
+            let base = strip_erlang_arity(name);
+            let tail = base.rfind(['.', ':']).map_or(base, |at| &base[at + 1..]);
+            if (name.contains('/') || names.contains(tail)) && keep(name) {
+                ids.push(row.get::<_, i64>(0)?);
+            }
+        }
+        drop(rows);
+        ids.sort_unstable();
+        let mut by_id = self.conn.prepare_cached(
+            "SELECT reference_name, reference_kind, language, file_path, from_node_id, line, col \
+             FROM unresolved_refs WHERE id = ?1",
+        )?;
+        let mut out = Vec::new();
+        for id in ids {
+            let (name, kind, language, site) = by_id.query_row([id], |row| {
+                let raw_kind = row.get::<_, String>(1)?;
+                let kind = if raw_kind == "function_ref" {
+                    EdgeKind::References
+                } else {
+                    parse_edge_kind(raw_kind)?
+                };
+                Ok((
+                    row.get::<_, String>(0)?,
+                    kind,
+                    parse_language(row.get::<_, String>(2)?)?,
+                    FileReferenceSite {
+                        file_path: row.get(3)?,
+                        site: Some(ReferenceSite {
+                            from_node_id: row.get(4)?,
+                            line: row.get(5)?,
+                            col: row.get(6)?,
+                        }),
+                    },
+                ))
+            })?;
+            let tail = reference_name_tail_of(&name, kind);
+            if tail != name && names.contains(tail) {
+                out.push((language, site));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The language and site of each reference
+    /// [`Self::unresolved_refs_by_name_tails`] reads for `names` with no
+    /// ceiling, and of each function value it reads for `value_names`, in
+    /// the same id order. Only the id and the name of each row written with
+    /// a `.` or `:` are scanned, from the covering `idx_unresolved_name`;
+    /// the columns a site needs are read for a name that can end in one of
+    /// the names (the tail is told from the name alone unless it holds a
+    /// `/`), and the tail is checked again with the row's kind.
+    pub fn unresolved_ref_sites_by_name_tails(
+        &self,
+        names: &[String],
+        value_names: &[String],
+    ) -> rusqlite::Result<Vec<(Language, FileReferenceSite)>> {
+        if names.is_empty() && value_names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let names: HashSet<&str> = names.iter().map(String::as_str).collect();
+        let value_names: HashSet<&str> = value_names.iter().map(String::as_str).collect();
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, reference_name FROM unresolved_refs \
+             WHERE instr(reference_name, '.') > 0 OR instr(reference_name, ':') > 0",
+        )?;
+        // Each name is read where SQLite holds it, never copied.
+        let mut ids = Vec::new();
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let name = row.get_ref(1)?.as_str()?;
+            let base = strip_erlang_arity(name);
+            let tail = base.rfind(['.', ':']).map_or(base, |at| &base[at + 1..]);
+            if name.contains('/') || names.contains(tail) || value_names.contains(tail) {
+                ids.push(row.get::<_, i64>(0)?);
+            }
+        }
+        drop(rows);
+        ids.sort_unstable();
+        let mut by_id = self.conn.prepare_cached(
+            "SELECT reference_name, reference_kind, language, file_path, from_node_id, line, col \
+             FROM unresolved_refs WHERE id = ?1",
+        )?;
+        let mut out = Vec::new();
+        for id in ids {
+            let (name, kind, function_value, language, site) = by_id.query_row([id], |row| {
+                let raw_kind = row.get::<_, String>(1)?;
+                let function_value = raw_kind == "function_ref";
+                let kind = if function_value {
+                    EdgeKind::References
+                } else {
+                    parse_edge_kind(raw_kind)?
+                };
+                Ok((
+                    row.get::<_, String>(0)?,
+                    kind,
+                    function_value,
+                    parse_language(row.get::<_, String>(2)?)?,
+                    FileReferenceSite {
+                        file_path: row.get(3)?,
+                        site: Some(ReferenceSite {
+                            from_node_id: row.get(4)?,
+                            line: row.get(5)?,
+                            col: row.get(6)?,
+                        }),
+                    },
+                ))
+            })?;
+            let tail = reference_name_tail_of(&name, kind);
+            if tail != name
+                && (names.contains(tail) || (function_value && value_names.contains(tail)))
+            {
+                out.push((language, site));
+            }
+        }
+        Ok(out)
+    }
+
     /// The unresolved references written with a qualifier (`User.create`,
     /// `objectType.IsEnum`) whose [`reference_name_tail`] is one of `names`,
     /// the symbol names a sync's changed files touched (upstream #1240's
     /// `name_tail` retry). The whole-name lookup,
     /// [`Self::unresolved_refs_by_names`], never matches them. A tail more
     /// than `per_key_ceiling` such references share is skipped, as
-    /// upstream's per-name ceiling skips names that common.
+    /// upstream's per-name ceiling skips names that common; C# method-group
+    /// values are counted apart ([`is_csharp_member_value`]).
     pub fn unresolved_refs_by_name_tails(
         &self,
         names: &[String],
@@ -2596,29 +2927,30 @@ impl Store {
             return Ok(Vec::new());
         }
         let names: HashSet<&str> = names.iter().map(String::as_str).collect();
-        // Every dotted or colon reference's name and kind first, the rest of
-        // a row read only for the ones chosen (W5-08): the same rows, the
-        // same order.
+        // Every dotted or colon reference's name, kind and language first,
+        // the rest of a row read only for the ones chosen (W5-08): the same
+        // rows, the same order.
         let mut stmt = self.conn.prepare_cached(
-            "SELECT id, reference_name, reference_kind FROM unresolved_refs \
+            "SELECT id, reference_name, reference_kind, language FROM unresolved_refs \
              WHERE instr(reference_name, '.') > 0 OR instr(reference_name, ':') > 0 ORDER BY id",
         )?;
         let rows = stmt
             .query_map([], |row| {
                 let raw_kind = row.get::<_, String>(2)?;
+                let value = is_csharp_member_value(&raw_kind, text_column(row, 3)?);
                 let kind = if raw_kind == "function_ref" {
                     EdgeKind::References
                 } else {
                     parse_edge_kind(raw_kind)?
                 };
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, kind))
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, kind, value))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut buckets: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-        for (index, (_, name, kind)) in rows.iter().enumerate() {
+        let mut buckets: BTreeMap<(String, bool), Vec<usize>> = BTreeMap::new();
+        for (index, (_, name, kind, value)) in rows.iter().enumerate() {
             let tail = reference_name_tail(name, *kind);
             if tail != *name && names.contains(tail.as_str()) {
-                buckets.entry(tail).or_default().push(index);
+                buckets.entry((tail, *value)).or_default().push(index);
             }
         }
         let mut chosen = BTreeSet::new();
@@ -2704,8 +3036,8 @@ impl Store {
     /// touched that the whole-name lookup ([`Self::unresolved_refs_by_names`])
     /// never matches, found in one pass over the table (W5-08), each row once
     /// in id order: a qualified reference by its tail, a tail more than
-    /// `tail_ceiling` share skipped ([`Self::unresolved_refs_by_name_tails`]);
-    /// a PHP call written `\helper()` by its name, and a name of
+    /// `tail_ceiling` share skipped, C# method-group values counted apart
+    /// ([`Self::unresolved_refs_by_name_tails`]); a PHP call written `\helper()` by its name, and a name of
     /// `folded_languages`, in any ASCII case
     /// ([`Self::unresolved_refs_by_folded_names`]); and a PHP call through a
     /// class written with a namespace whose class or member is one of the
@@ -2746,7 +3078,7 @@ impl Store {
                 .collect::<Vec<_>>()
                 .join(",")
         );
-        let mut tails: HashMap<String, Vec<i64>> = HashMap::new();
+        let mut tails: HashMap<(String, bool), Vec<i64>> = HashMap::new();
         let mut chosen = BTreeSet::new();
         {
             let mut stmt = self.conn.prepare_cached(&sql)?;
@@ -2755,13 +3087,14 @@ impl Store {
                 let id: i64 = row.get(0)?;
                 let name = text_column(row, 1)?;
                 let raw_kind = text_column(row, 2)?;
+                let language = text_column(row, 3)?;
                 if name.contains(['.', ':']) {
                     let tail = reference_name_tail_of(name, edge_kind_of(raw_kind)?);
                     if tail != name && exact.contains(tail) {
-                        tails.entry(tail.to_string()).or_default().push(id);
+                        let value = is_csharp_member_value(raw_kind, language);
+                        tails.entry((tail.to_string(), value)).or_default().push(id);
                     }
                 }
-                let language = text_column(row, 3)?;
                 let is_php = language == php;
                 let in_any_case = (is_php || folded_languages.contains(language)) && {
                     let lowered = name.to_ascii_lowercase();
@@ -3093,6 +3426,32 @@ impl Store {
         Ok(())
     }
 
+    /// Let THIS incremental-sync connection's WAL grow to the WAL valve
+    /// threshold (`CODEGRAPH_WAL_VALVE_MB`, never below SQLite's default 1000
+    /// pages) before SQLite checkpoints it on its own. A sync ends with
+    /// [`Store::finish_current_mutation`]'s `wal_checkpoint(TRUNCATE)`, which
+    /// folds every frame the sync wrote, so the default 1000-page
+    /// auto-checkpoints before it only copied pages that later transactions of
+    /// the same sync wrote again, each with its own WAL and database `fsync`.
+    /// Commit points and `synchronous=NORMAL` are unchanged, and a crash still
+    /// leaves the committed prefix of the sync's transactions, as it could
+    /// before the first auto-checkpoint. A per-connection setting, so the next
+    /// open starts from the default again. Set `CODEGRAPH_NO_WAL_DEFER=1` to
+    /// keep the default interval.
+    pub fn defer_wal_checkpoints_to_valve(&self) -> rusqlite::Result<()> {
+        if wal_defer_disabled() {
+            return Ok(());
+        }
+        let page_size: i64 = self
+            .conn
+            .query_row("PRAGMA page_size", [], |row| row.get(0))?;
+        self.conn.pragma_update(
+            None,
+            "wal_autocheckpoint",
+            sync_autocheckpoint_pages(wal_valve_threshold_bytes(), page_size),
+        )
+    }
+
     /// Size in bytes of the `-wal` sidecar, or 0 when it does not exist (non-WAL
     /// mode, in-memory DB, or nothing written since the last checkpoint+reset).
     /// Drives the [`Store::checkpoint_wal_if_over`] valve (#1231).
@@ -3181,26 +3540,48 @@ impl Store {
             .execute("DELETE FROM project_metadata WHERE key = ?", [key])
     }
 
-    /// Every `project_metadata` row whose key starts with `prefix`, by key.
+    /// Every `project_metadata` row whose key starts with `prefix`, by key:
+    /// a range of the key's index ([`prefix_key_range`]), so the other rows
+    /// stay unread.
     pub fn project_metadata_with_prefix(
         &self,
         prefix: &str,
     ) -> rusqlite::Result<Vec<(String, String)>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT key, value FROM project_metadata WHERE substr(key, 1, ?2) = ?1 ORDER BY key",
-        )?;
-        let rows = stmt.query_map(params![prefix, prefix.chars().count() as i64], |row| {
+        let read = |row: &Row<'_>| -> rusqlite::Result<(String, String)> {
             Ok((row.get(0)?, row.get(1)?))
-        })?;
-        rows.collect()
+        };
+        match prefix_key_range(prefix) {
+            Some(past) => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT key, value FROM project_metadata WHERE key >= ?1 AND key < ?2 \
+                     ORDER BY key",
+                )?;
+                let rows = stmt.query_map(params![prefix, past], read)?;
+                rows.collect()
+            }
+            None => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT key, value FROM project_metadata WHERE substr(key, 1, ?2) = ?1 \
+                     ORDER BY key",
+                )?;
+                let rows = stmt.query_map(params![prefix, prefix.chars().count() as i64], read)?;
+                rows.collect()
+            }
+        }
     }
 
     /// Delete every `project_metadata` row whose key starts with `prefix`.
     pub fn delete_project_metadata_with_prefix(&self, prefix: &str) -> rusqlite::Result<usize> {
-        self.conn.execute(
-            "DELETE FROM project_metadata WHERE substr(key, 1, ?2) = ?1",
-            params![prefix, prefix.chars().count() as i64],
-        )
+        match prefix_key_range(prefix) {
+            Some(past) => self.conn.execute(
+                "DELETE FROM project_metadata WHERE key >= ?1 AND key < ?2",
+                params![prefix, past],
+            ),
+            None => self.conn.execute(
+                "DELETE FROM project_metadata WHERE substr(key, 1, ?2) = ?1",
+                params![prefix, prefix.chars().count() as i64],
+            ),
+        }
     }
 
     /// `project_metadata` key for the incomplete-resolution MARKER (#1187).
@@ -3426,6 +3807,39 @@ impl Store {
             let prefix = format!("{name}.");
             let width = i64::try_from(prefix.chars().count()).unwrap_or(i64::MAX);
             let rows = stmt.query_map(params![file_path, prefix, width], |row| {
+                Ok(ReferenceSite {
+                    from_node_id: row.get(0)?,
+                    line: row.get(1)?,
+                    col: row.get(2)?,
+                })
+            })?;
+            for row in rows {
+                out.insert(row?);
+            }
+        }
+        Ok(out.into_iter().collect())
+    }
+
+    /// The sites in `file_path` of its stored references, from both
+    /// reference tables, whose line lies in one of `spans` (each its first
+    /// and last line): the references whose sites read the types around
+    /// them by line, which the Java head lane retries when one of those
+    /// types' ancestor walks moved. Read by file, not by a scan of either
+    /// table. Sorted and deduplicated.
+    pub fn stored_ref_sites_in_lines(
+        &self,
+        file_path: &str,
+        spans: &[(i64, i64)],
+    ) -> rusqlite::Result<Vec<ReferenceSite>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT from_node_id, line, col FROM resolved_refs \
+             WHERE file_path = ?1 AND line BETWEEN ?2 AND ?3 \
+             UNION SELECT from_node_id, line, col FROM unresolved_refs \
+             WHERE file_path = ?1 AND line BETWEEN ?2 AND ?3",
+        )?;
+        let mut out = BTreeSet::new();
+        for &(first, last) in spans {
+            let rows = stmt.query_map(params![file_path, first, last], |row| {
                 Ok(ReferenceSite {
                     from_node_id: row.get(0)?,
                     line: row.get(1)?,
@@ -4540,6 +4954,20 @@ fn millis_column(row: &Row<'_>, name: &str) -> rusqlite::Result<i64> {
     }
 }
 
+/// The key just past every key that starts with `prefix`: the prefix with its
+/// last char one past. Keys compare as UTF-8 bytes (the column's `BINARY`
+/// order), which is the order of their chars, so a key starts with `prefix`
+/// exactly when it is at least `prefix` and less than this one. `None` for an
+/// empty prefix, or one whose last char has no char past it.
+fn prefix_key_range(prefix: &str) -> Option<String> {
+    let last = prefix.chars().next_back()?;
+    let past = char::from_u32(u32::from(last) + 1)?;
+    Some(format!(
+        "{}{past}",
+        &prefix[..prefix.len() - last.len_utf8()]
+    ))
+}
+
 /// The tail a parked reference waits under (upstream `referenceNameTail`,
 /// #1240, #2392): the part a new symbol's plain name could match, after the
 /// last `.` or `:` (`util.greet` -> `greet`, `mod::fn/2` -> `fn`, an Erlang
@@ -4669,7 +5097,94 @@ pub fn route_module_stem(module_path: &str) -> Option<&str> {
     (!stem.chars().all(|c| c == '.')).then_some(stem)
 }
 
+/// The names stored Python imports bind other names to under `as` (`from
+/// scene import SceneService as Svc` binds `SceneService` as `Svc`), by the
+/// imported name, whatever module each import reads it from
+/// ([`Store::python_import_alias_map`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PythonImportAliases {
+    by_name: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl PythonImportAliases {
+    /// `names` and every name an import binds one of them to, and so on
+    /// through imports of such a name.
+    pub fn closure(&self, names: &BTreeSet<String>) -> BTreeSet<String> {
+        let mut out = names.clone();
+        let mut queue: Vec<String> = names.iter().cloned().collect();
+        while let Some(name) = queue.pop() {
+            for local in self.by_name.get(&name).into_iter().flatten() {
+                if out.insert(local.clone()) {
+                    queue.push(local.clone());
+                }
+            }
+        }
+        out
+    }
+}
+
+/// The last name of the callee a stored value signature `= a.b.Cls(…)` calls
+/// first, `Cls`, parentheses around the value skipped (`= (Cls())`); `None`
+/// when the value does not start with a dotted name and `(`.
+fn constructed_callee(signature: &str) -> Option<&str> {
+    let value = signature
+        .strip_prefix("= ")?
+        .trim_start_matches(|c: char| c == '(' || c.is_whitespace());
+    let end = value
+        .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+        .unwrap_or(value.len());
+    let (callee, rest) = value.split_at(end);
+    if !rest.trim_start().starts_with('(') {
+        return None;
+    }
+    let last = callee.rsplit('.').next()?;
+    (!last.is_empty() && !last.starts_with(|c: char| c.is_ascii_digit())).then_some(last)
+}
+
+/// The `(imported, local)` names a Python `from … import` statement binds
+/// under `as` (`from scene import (SceneService as Svc, Other)` binds
+/// `SceneService` as `Svc`), comments and line breaks read through; none
+/// for an `import` statement, which binds modules only.
+fn python_from_import_aliases(statement: &str) -> Vec<(String, String)> {
+    let code: String = statement
+        .lines()
+        .map(|line| line.split_once('#').map_or(line, |(code, _)| code))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let Some(rest) = code.trim_start().strip_prefix("from") else {
+        return Vec::new();
+    };
+    let Some((_, names)) = rest.split_once(" import ") else {
+        return Vec::new();
+    };
+    let is_name = |text: &str| {
+        !text.is_empty()
+            && !text.starts_with(|c: char| c.is_ascii_digit())
+            && text.chars().all(|c| c.is_alphanumeric() || c == '_')
+    };
+    names
+        .replace(['(', ')', '\\'], " ")
+        .split(',')
+        .filter_map(|piece| {
+            let mut words = piece.split_whitespace();
+            let (imported, keyword, local) = (words.next()?, words.next()?, words.next()?);
+            (keyword == "as" && words.next().is_none() && is_name(imported) && is_name(local))
+                .then(|| (imported.to_string(), local.to_string()))
+        })
+        .collect()
+}
+
 /// A text column of `row`, borrowed rather than copied.
+/// Whether a parked row is a C# method-group value through a receiver
+/// (`oN.Count`, upstream #3391): most are property and enum reads, which
+/// link nothing, and a project holds many of a tail. They are counted
+/// against the per-tail retry ceiling apart from every other row, so they
+/// never push a call of the same tail, in C# or in another language, past
+/// it; the C# lane retries them past it (`csharp_surfaces`).
+fn is_csharp_member_value(raw_kind: &str, language: &str) -> bool {
+    raw_kind == "function_ref" && language == Language::CSharp.as_str()
+}
+
 fn text_column<'row>(row: &'row Row<'_>, index: usize) -> rusqlite::Result<&'row str> {
     let value = row.get_ref(index)?;
     value
@@ -4689,6 +5204,34 @@ fn edge_kind_of(raw_kind: &str) -> rusqlite::Result<EdgeKind> {
 /// The columns `unresolved_refs` and `resolved_refs` share, in table order.
 const UNRESOLVED_REF_COLUMNS: &str = "id, from_node_id, reference_name, reference_kind, line, col, \
      candidates, file_path, language, reference_subkind";
+/// Where [`UNRESOLVED_REF_COLUMNS`] puts `line` and `col`.
+const REF_LINE_COLUMN: usize = 4;
+const REF_COL_COLUMN: usize = 5;
+
+/// [`row_to_unresolved_ref`] of a row read with [`UNRESOLVED_REF_COLUMNS`],
+/// by position.
+fn row_to_unresolved_ref_columns(row: &Row<'_>) -> rusqlite::Result<UnresolvedRef> {
+    let raw_kind = text_column(row, 3)?;
+    let is_function_ref = raw_kind == "function_ref";
+    let reference_kind = if is_function_ref {
+        EdgeKind::References
+    } else {
+        parse_edge_kind(raw_kind.to_string())?
+    };
+    Ok(UnresolvedRef {
+        id: row.get(0)?,
+        from_node_id: row.get(1)?,
+        reference_name: row.get(2)?,
+        reference_kind,
+        line: row.get(REF_LINE_COLUMN)?,
+        col: row.get(REF_COL_COLUMN)?,
+        candidates: parse_optional_json_array(row.get(6)?)?,
+        file_path: row.get(7)?,
+        language: parse_language(row.get::<_, String>(8)?)?,
+        is_function_ref,
+        reference_subkind: parse_reference_subkind(row.get(9)?)?,
+    })
+}
 
 pub(crate) fn row_to_unresolved_ref(row: &Row<'_>) -> rusqlite::Result<UnresolvedRef> {
     let raw_kind = row.get::<_, String>("reference_kind")?;
@@ -4885,17 +5428,29 @@ fn stored_refs_at_sites_in(
     conn: &Connection,
     sites: &BTreeSet<ReferenceSite>,
 ) -> rusqlite::Result<Vec<UnresolvedRef>> {
-    let mut stmt = conn.prepare_cached(&format!(
-        "SELECT {UNRESOLVED_REF_COLUMNS} FROM unresolved_refs \
-         WHERE from_node_id = ?1 AND line = ?2 AND col = ?3 \
-         UNION ALL SELECT {UNRESOLVED_REF_COLUMNS} FROM resolved_refs \
+    let mut out = Vec::new();
+    // An unresolved row is found by its source alone (no index holds its
+    // coordinate), so each source's rows are read once for all of its sites;
+    // a resolved one by the site index.
+    let mut unresolved = conn.prepare_cached(&format!(
+        "SELECT {UNRESOLVED_REF_COLUMNS} FROM unresolved_refs WHERE from_node_id = ?1"
+    ))?;
+    for (source, coordinates) in sites_by_source(sites) {
+        let mut rows = unresolved.query([source])?;
+        while let Some(row) = rows.next()? {
+            if coordinates.contains(&ref_row_coordinate(row)?) {
+                out.push(row_to_unresolved_ref_columns(row)?);
+            }
+        }
+    }
+    let mut resolved = conn.prepare_cached(&format!(
+        "SELECT {UNRESOLVED_REF_COLUMNS} FROM resolved_refs \
          WHERE from_node_id = ?1 AND line = ?2 AND col = ?3"
     ))?;
-    let mut out = Vec::new();
     for site in sites {
-        for reference in stmt.query_map(
+        for reference in resolved.query_map(
             params![site.from_node_id, site.line, site.col],
-            row_to_unresolved_ref,
+            row_to_unresolved_ref_columns,
         )? {
             out.push(reference?);
         }
@@ -5044,13 +5599,7 @@ fn insert_edge_refs_in(tx: &Connection, edges: &[&Edge]) -> rusqlite::Result<usi
         .flat_map(|edge| [edge.source.as_str(), edge.target.as_str()])
         .collect::<Vec<_>>();
     let existing_node_ids = existing_node_ids(tx, &endpoint_ids)?;
-    let mut stmt = tx.prepare_cached(
-        r#"
-        INSERT OR IGNORE INTO edges (source, target, kind, metadata, line, col, provenance)
-        VALUES (@source, @target, @kind, @metadata, @line, @col, @provenance)
-        "#,
-    )?;
-    let mut inserted = 0;
+    let mut rows = Vec::new();
     for &edge in edges {
         if !existing_node_ids.contains(&edge.source) || !existing_node_ids.contains(&edge.target) {
             continue;
@@ -5061,18 +5610,62 @@ fn insert_edge_refs_in(tx: &Connection, edges: &[&Edge]) -> rusqlite::Result<usi
             .map(serde_json::to_string)
             .transpose()
             .map_err(json_to_sql_error)?;
-        inserted += stmt.execute(named_params! {
-            "@source": edge.source,
-            "@target": edge.target,
-            "@kind": edge.kind.as_str(),
-            "@metadata": metadata,
-            "@line": edge.line,
-            "@col": edge.col,
-            "@provenance": edge.provenance,
-        })?;
+        rows.push((edge, metadata, edge.kind.as_str()));
     }
-    Ok(inserted)
+    // Many rows a statement, in order: each statement journals the pages it
+    // writes once, however many rows it writes there.
+    insert_rows(
+        tx,
+        "INSERT OR IGNORE INTO edges (source, target, kind, metadata, line, col, provenance) VALUES ",
+        7,
+        &rows,
+        |(edge, metadata, kind), params| {
+            params.push(&edge.source);
+            params.push(&edge.target);
+            params.push(kind);
+            params.push(metadata);
+            params.push(&edge.line);
+            params.push(&edge.col);
+            params.push(&edge.provenance);
+        },
+    )
 }
+
+/// Insert `rows` through `insert` (`INSERT … VALUES `), `columns`
+/// parameters a row, `bind` pushing one row's in column order; the rows
+/// changed. The rows go in their order, as one statement each would write
+/// them, in statements of [`ROWS_PER_INSERT`] rows while that many are
+/// left, then of fewer: so few statements are cached for a table.
+fn insert_rows<T>(
+    conn: &Connection,
+    insert: &str,
+    columns: usize,
+    rows: &[T],
+    bind: impl for<'a> Fn(&'a T, &mut Vec<&'a dyn ToSql>),
+) -> rusqlite::Result<usize> {
+    let tuple = format!("({})", vec!["?"; columns].join(", "));
+    let mut changed = 0;
+    let mut rest = rows;
+    while !rest.is_empty() {
+        let count = ROWS_PER_INSERT
+            .into_iter()
+            .find(|&count| count <= rest.len())
+            .unwrap_or(1);
+        let (chunk, after) = rest.split_at(count);
+        let mut params: Vec<&dyn ToSql> = Vec::with_capacity(count * columns);
+        for row in chunk {
+            bind(row, &mut params);
+        }
+        let sql = format!("{insert}{}", vec![tuple.as_str(); count].join(", "));
+        changed += conn.prepare_cached(&sql)?.execute(params.as_slice())?;
+        rest = after;
+    }
+    Ok(changed)
+}
+
+/// The rows one `INSERT` of [`insert_rows`] writes, the largest first: with
+/// nine parameters a row, well under SQLite's parameter limit.
+const ROWS_PER_INSERT: [usize; 3] = [48, 8, 1];
 
 /// An edge's identity, as `idx_edges_identity` keys it: `(source, target,
 /// kind, IFNULL(line, -1), IFNULL(col, -1))`.
@@ -5264,28 +5857,73 @@ fn replace_site_resolution_in(
     }
     let mut removed = 0;
     {
-        let mut delete_edges = tx.prepare_cached(&format!(
-            r#"DELETE FROM edges
-                WHERE source = ?1 AND line = ?2 AND col = ?3
-                  AND kind != 'contains' AND NOT ({SYNTHESIZED})"#
+        // The edges and unresolved rows at a site are found by their source
+        // alone (no index holds the coordinate): each source's are read once
+        // for all of its sites and the ones there deleted by id, as deleting
+        // by source and coordinate would delete them.
+        let mut edges_of = tx.prepare_cached(&format!(
+            r#"SELECT id, line, col FROM edges
+                WHERE source = ?1 AND kind != 'contains' AND NOT ({SYNTHESIZED})"#
         ))?;
-        let mut delete_refs = tx.prepare_cached(
-            r#"DELETE FROM unresolved_refs
-                WHERE from_node_id = ?1 AND line = ?2 AND col = ?3"#,
-        )?;
+        let mut delete_edge = tx.prepare_cached("DELETE FROM edges WHERE id = ?1")?;
+        let mut refs_of =
+            tx.prepare_cached("SELECT id, line, col FROM unresolved_refs WHERE from_node_id = ?1")?;
+        let mut delete_ref = tx.prepare_cached("DELETE FROM unresolved_refs WHERE id = ?1")?;
         let mut delete_resolved = tx.prepare_cached(
             r#"DELETE FROM resolved_refs
                 WHERE from_node_id = ?1 AND line = ?2 AND col = ?3"#,
         )?;
-        for site in unique {
-            removed +=
-                delete_edges.execute(params![site.from_node_id.as_str(), site.line, site.col])?;
-            delete_refs.execute(params![site.from_node_id.as_str(), site.line, site.col])?;
+        for (source, coordinates) in sites_by_source(&unique) {
+            for id in ids_at_coordinates(&mut edges_of, source, &coordinates)? {
+                removed += delete_edge.execute([id])?;
+            }
+            for id in ids_at_coordinates(&mut refs_of, source, &coordinates)? {
+                delete_ref.execute([id])?;
+            }
+        }
+        for site in &unique {
             delete_resolved.execute(params![site.from_node_id.as_str(), site.line, site.col])?;
         }
     }
     insert_unresolved_refs_in_connection(tx, refs)?;
     Ok(removed)
+}
+
+/// `sites` grouped by source, each with the set of its coordinates, in
+/// source order.
+fn sites_by_source(sites: &BTreeSet<ReferenceSite>) -> BTreeMap<&str, HashSet<(i64, i64)>> {
+    let mut out: BTreeMap<&str, HashSet<(i64, i64)>> = BTreeMap::new();
+    for site in sites {
+        out.entry(site.from_node_id.as_str())
+            .or_default()
+            .insert((site.line, site.col));
+    }
+    out
+}
+
+/// The ids `rows` (`SELECT id, line, col … WHERE <source> = ?1`) reads for
+/// `source` at one of `coordinates`; a row without a coordinate is at none.
+fn ids_at_coordinates(
+    rows: &mut rusqlite::CachedStatement<'_>,
+    source: &str,
+    coordinates: &HashSet<(i64, i64)>,
+) -> rusqlite::Result<Vec<i64>> {
+    let mut out = Vec::new();
+    let mut found = rows.query([source])?;
+    while let Some(row) = found.next()? {
+        let (line, col) = (row.get::<_, Option<i64>>(1)?, row.get::<_, Option<i64>>(2)?);
+        if let (Some(line), Some(col)) = (line, col)
+            && coordinates.contains(&(line, col))
+        {
+            out.push(row.get(0)?);
+        }
+    }
+    Ok(out)
+}
+
+/// The `(line, col)` of a row read with [`UNRESOLVED_REF_COLUMNS`].
+fn ref_row_coordinate(row: &Row<'_>) -> rusqlite::Result<(i64, i64)> {
+    Ok((row.get(REF_LINE_COLUMN)?, row.get(REF_COL_COLUMN)?))
 }
 
 /// Insert unresolved references through `conn`, which may be either the Store's
@@ -5304,12 +5942,7 @@ fn insert_unresolved_refs_in_connection(
         .map(|unresolved| unresolved.from_node_id.as_str())
         .collect::<Vec<_>>();
     let existing_node_ids = existing_node_ids(conn, &from_ids)?;
-    let mut stmt = conn.prepare_cached(
-        r#"
-        INSERT INTO unresolved_refs (from_node_id, reference_name, reference_kind, line, col, candidates, file_path, language, reference_subkind)
-        VALUES (@fromNodeId, @referenceName, @referenceKind, @line, @col, @candidates, @filePath, @language, @referenceSubkind)
-        "#,
-    )?;
+    let mut rows = Vec::new();
     for unresolved in refs {
         if !existing_node_ids.contains(&unresolved.from_node_id) {
             continue;
@@ -5325,18 +5958,32 @@ fn insert_unresolved_refs_in_connection(
         } else {
             unresolved.reference_kind.as_str()
         };
-        stmt.execute(named_params! {
-            "@fromNodeId": unresolved.from_node_id,
-            "@referenceName": unresolved.reference_name,
-            "@referenceKind": reference_kind,
-            "@line": unresolved.line,
-            "@col": unresolved.col,
-            "@candidates": candidates,
-            "@filePath": unresolved.file_path,
-            "@language": unresolved.language.as_str(),
-            "@referenceSubkind": unresolved.reference_subkind.map(|s| s.as_str()),
-        })?;
+        rows.push((
+            unresolved,
+            candidates,
+            reference_kind,
+            unresolved.language.as_str(),
+            unresolved.reference_subkind.map(|s| s.as_str()),
+        ));
     }
+    insert_rows(
+        conn,
+        "INSERT INTO unresolved_refs (from_node_id, reference_name, reference_kind, line, col, \
+         candidates, file_path, language, reference_subkind) VALUES ",
+        9,
+        &rows,
+        |(unresolved, candidates, kind, language, subkind), params| {
+            params.push(&unresolved.from_node_id);
+            params.push(&unresolved.reference_name);
+            params.push(kind);
+            params.push(&unresolved.line);
+            params.push(&unresolved.col);
+            params.push(candidates);
+            params.push(&unresolved.file_path);
+            params.push(language);
+            params.push(subkind);
+        },
+    )?;
     Ok(())
 }
 
@@ -5506,6 +6153,77 @@ mod tests {
         assert!(flags.iter().any(|p5| p5 & 0xc0 == 0xc0), "{flags:?}");
     }
 
+    /// A prefix read and delete take exactly the keys that start with the
+    /// prefix, at the edges of its range too: the key that is the prefix,
+    /// one whose next char is past the prefix's last, a shorter one, one
+    /// past it by a non-ASCII char, and a prefix that is not ASCII or ends
+    /// in the last ASCII char.
+    #[test]
+    fn project_metadata_prefix_takes_the_keys_at_the_edges_of_its_range() {
+        let keys = [
+            "rust_module:",
+            "rust_module:src/a.rs",
+            "rust_module:\u{e9}.rs",
+            "rust_module:\u{10ffff}",
+            "rust_module;x",
+            "rust_module",
+            "rust_modulf:",
+            "rust_modulE:x",
+            "\u{e9}:a",
+            "\u{e9}:",
+            "\u{e9};",
+            "\u{ea}",
+            "a~",
+            "a~b",
+            "a\u{7f}",
+            "b",
+        ];
+        let prefixes = [
+            "rust_module:",
+            "rust_module",
+            "rust_mod",
+            "\u{e9}:",
+            "\u{e9}",
+            "a~",
+            "a",
+            "",
+            "zz",
+        ];
+        let read = store("metadata-prefix-edges");
+        for key in keys {
+            read.set_project_metadata(key, key).unwrap();
+        }
+        for (index, prefix) in prefixes.into_iter().enumerate() {
+            let mut expected: Vec<(String, String)> = keys
+                .iter()
+                .filter(|key| key.starts_with(prefix))
+                .map(|key| ((*key).to_string(), (*key).to_string()))
+                .collect();
+            expected.sort();
+            assert_eq!(
+                read.project_metadata_with_prefix(prefix).unwrap(),
+                expected,
+                "{prefix:?}"
+            );
+            let delete = store(&format!("metadata-prefix-delete-{index}"));
+            for key in keys {
+                delete.set_project_metadata(key, key).unwrap();
+            }
+            assert_eq!(
+                delete.delete_project_metadata_with_prefix(prefix).unwrap(),
+                expected.len(),
+                "{prefix:?}"
+            );
+            for key in keys {
+                assert_eq!(
+                    delete.get_project_metadata(key).unwrap().is_some(),
+                    !key.starts_with(prefix),
+                    "{prefix:?} {key:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn project_metadata_prefix_reads_and_deletes_only_its_rows() {
         let store = store("metadata-prefix");
@@ -5609,6 +6327,98 @@ mod tests {
         rec.generated = true;
         store.upsert_file(&rec).unwrap();
         assert!(store.file_by_path("payroll.go").unwrap().unwrap().generated);
+    }
+
+    /// The Python variables a constructed-global lookup returns: those whose
+    /// stored value starts with a call of a named class by its last name,
+    /// parentheses around it skipped, or by a name a Python import binds
+    /// the class to (`from scene import SceneService as Svc`), through a
+    /// package that re-exports it under another name too; never another
+    /// language's, another kind of node, a factory of another name, a value
+    /// that calls nothing or another class's alias.
+    #[test]
+    fn python_constructed_globals_read_the_callee_of_a_stored_value() {
+        let mut store = store("python-constructed-globals");
+        let mut nodes = Vec::new();
+        for (id, name, file, signature) in [
+            ("variable:a", "_svc", "svc.py", "= SceneService()"),
+            (
+                "variable:b",
+                "conn",
+                "db.py",
+                "= models.SceneService(url, pool=4)",
+            ),
+            ("variable:c", "wrapped", "svc.py", "= (SceneService())"),
+            ("variable:d", "made", "svc.py", "= make_service()"),
+            ("variable:e", "plain", "svc.py", "= SceneService"),
+            ("variable:f", "other", "other.py", "= Other()"),
+            ("variable:g", "spaced", "svc.py", "= SceneService (1)"),
+            ("variable:j", "aliased", "alias.py", "= Svc()"),
+            ("variable:k", "chained", "app.py", "= S(1)"),
+            ("variable:l", "unrelated", "alias.py", "= O()"),
+        ] {
+            let mut row = node(id, name, file);
+            row.kind = NodeKind::Variable;
+            row.language = Language::Python;
+            row.signature = Some(signature.to_string());
+            nodes.push(row);
+        }
+        for (id, file, signature) in [
+            (
+                "import:a",
+                "alias.py",
+                "from scene import (\n    SceneService as Svc,  # the service\n    Other as O,\n)",
+            ),
+            (
+                "import:b",
+                "pkg/__init__.py",
+                "from .scene import SceneService as Scene",
+            ),
+            ("import:c", "app.py", "from pkg import Scene as S"),
+            ("import:d", "mod.py", "import scene as SceneService2"),
+        ] {
+            let mut row = node(id, "scene", file);
+            row.kind = NodeKind::Import;
+            row.language = Language::Python;
+            row.signature = Some(signature.to_string());
+            nodes.push(row);
+        }
+        let mut function = node("function:h", "factory", "svc.py");
+        function.language = Language::Python;
+        function.signature = Some("= SceneService()".to_string());
+        nodes.push(function);
+        let mut rust = node("variable:i", "rusty", "lib.rs");
+        rust.kind = NodeKind::Variable;
+        rust.signature = Some("= SceneService()".to_string());
+        nodes.push(rust);
+        store.upsert_nodes(&nodes).unwrap();
+        let callees = BTreeSet::from(["SceneService".to_string()]);
+        let found = store.python_constructed_globals(&callees).unwrap();
+        let expected: BTreeMap<String, BTreeSet<String>> = BTreeMap::from([
+            (
+                "alias.py".to_string(),
+                BTreeSet::from(["aliased".to_string()]),
+            ),
+            (
+                "app.py".to_string(),
+                BTreeSet::from(["chained".to_string()]),
+            ),
+            ("db.py".to_string(), BTreeSet::from(["conn".to_string()])),
+            (
+                "svc.py".to_string(),
+                ["_svc", "spaced", "wrapped"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+            ),
+        ]);
+        assert_eq!(found, expected);
+        assert!(
+            store
+                .python_constructed_globals(&BTreeSet::new())
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -6152,6 +6962,77 @@ mod tests {
         assert_eq!(
             store.get_project_metadata("root").unwrap(),
             Some("/tmp/project2".to_string())
+        );
+    }
+
+    /// The stored references of a file inside the lines asked, from both
+    /// tables, once each; another file's and those outside are left out.
+    #[test]
+    fn stored_ref_sites_in_lines_reads_both_tables_of_one_file() {
+        let mut store = store("sites-in-lines");
+        store
+            .upsert_nodes(&[
+                node("method:in", "inside", "src/A.java"),
+                node("method:other", "other", "src/B.java"),
+            ])
+            .unwrap();
+        let reference = |from: &str, line: i64, col: i64, file: &str| UnresolvedRef {
+            id: None,
+            from_node_id: from.to_string(),
+            reference_name: "Reader".to_string(),
+            reference_kind: EdgeKind::References,
+            line,
+            col,
+            candidates: None,
+            file_path: file.to_string(),
+            language: Language::Java,
+            is_function_ref: false,
+            reference_subkind: None,
+        };
+        store
+            .insert_unresolved_refs(&[
+                reference("method:in", 3, 4, "src/A.java"),
+                reference("method:in", 5, 2, "src/A.java"),
+                reference("method:in", 9, 1, "src/A.java"),
+                reference("method:other", 4, 0, "src/B.java"),
+            ])
+            .unwrap();
+        // The first two move into `resolved_refs`, as a resolution pass
+        // moves the ones it resolves; then another row at line 4.
+        let resolved: Vec<i64> = store
+            .all_unresolved_refs()
+            .unwrap()
+            .into_iter()
+            .filter(|reference| reference.line < 6 && reference.file_path == "src/A.java")
+            .filter_map(|reference| reference.id)
+            .collect();
+        assert_eq!(resolved.len(), 2);
+        store.delete_resolved_unresolved_refs(&resolved).unwrap();
+        store
+            .insert_unresolved_refs(&[reference("method:in", 4, 7, "src/A.java")])
+            .unwrap();
+        let site = |line: i64, col: i64| ReferenceSite {
+            from_node_id: "method:in".to_string(),
+            line,
+            col,
+        };
+        assert_eq!(
+            store
+                .stored_ref_sites_in_lines("src/A.java", &[(3, 4), (4, 5)])
+                .unwrap(),
+            [site(3, 4), site(4, 7), site(5, 2)]
+        );
+        assert_eq!(
+            store
+                .stored_ref_sites_in_lines("src/A.java", &[(6, 8)])
+                .unwrap(),
+            []
+        );
+        assert!(
+            store
+                .stored_ref_sites_in_lines("src/A.java", &[])
+                .unwrap()
+                .is_empty()
         );
     }
 
@@ -7748,6 +8629,51 @@ mod tests {
         assert_eq!(languages, [Language::Python, Language::Rust]);
     }
 
+    /// The query keeps exactly the paths `is_manual_mock_path` names, in
+    /// path order, whatever `PRAGMA case_sensitive_like` says: `_` is no
+    /// wildcard (`xxmocksxx/`), the segment is whole (`x__mocks__/`), a
+    /// file named `__mocks__.ts` is no mock, and the case is ASCII's any.
+    #[test]
+    fn manual_mock_file_paths_are_the_files_under_a_mocks_directory() {
+        let store = store("manual-mock-paths");
+        let paths = [
+            "__mocks__/fs.ts",
+            "__mock__/x.ts",
+            "mocks/x.ts",
+            "src/__MOCKS__/x.ts",
+            "src/__Mocks__/nested/deep.ts",
+            "src/__mocks__.ts",
+            "src/__mocks__/x.ts",
+            "src/__mocks__x/x.ts",
+            "src/x__mocks__/x.ts",
+            "src/xxmocksxx/x.ts",
+            "src/xxmocksxx__mocks__.ts",
+        ];
+        for path in paths {
+            store.upsert_file(&file(path)).unwrap();
+        }
+        let expected: Vec<&str> = paths
+            .iter()
+            .copied()
+            .filter(|path| is_manual_mock_path(path))
+            .collect();
+        assert_eq!(
+            expected,
+            [
+                "__mocks__/fs.ts",
+                "src/__MOCKS__/x.ts",
+                "src/__Mocks__/nested/deep.ts",
+                "src/__mocks__/x.ts",
+            ]
+        );
+        assert_eq!(store.manual_mock_file_paths().unwrap(), expected);
+        store
+            .conn
+            .execute_batch("PRAGMA case_sensitive_like = ON")
+            .unwrap();
+        assert_eq!(store.manual_mock_file_paths().unwrap(), expected);
+    }
+
     #[test]
     fn unresolved_ref_batch_and_multi_key_reads() {
         let mut store = store("unresolved-batch");
@@ -8686,6 +9612,400 @@ mod tests {
             ]
         );
         assert_eq!(one(&names(&["FirstName"]), 500), ["F\\FirstName.make"]);
+    }
+
+    /// C# method-group values through a receiver (`oN.Count`, C#
+    /// `function_ref` rows, mostly property reads) are counted against the
+    /// tail ceiling apart from every other row: past it they wake none of
+    /// themselves, and they never push the calls of the tail, in C# or in
+    /// another language, past it.
+    #[test]
+    fn csharp_method_group_values_count_against_the_tail_ceiling_apart() {
+        let mut store = store("csharp-value-tail");
+        let mut go = node("function:go", "go", "w.go");
+        go.language = Language::Go;
+        let mut cs = node("function:cs", "cs", "n.cs");
+        cs.language = Language::CSharp;
+        store.upsert_nodes(&[go, cs]).unwrap();
+        let mk =
+            |from: &str, name: String, language: Language, is_function_ref: bool| UnresolvedRef {
+                id: None,
+                from_node_id: from.to_string(),
+                reference_name: name,
+                reference_kind: if is_function_ref {
+                    EdgeKind::References
+                } else {
+                    EdgeKind::Calls
+                },
+                line: 1,
+                col: 0,
+                candidates: None,
+                file_path: String::new(),
+                language,
+                is_function_ref,
+                reference_subkind: None,
+            };
+        let mut rows = vec![
+            mk("function:go", "w.Count".to_string(), Language::Go, false),
+            mk(
+                "function:cs",
+                "x.Count".to_string(),
+                Language::CSharp,
+                false,
+            ),
+        ];
+        for index in 0..501 {
+            rows.push(mk(
+                "function:cs",
+                format!("o{index}.Count"),
+                Language::CSharp,
+                true,
+            ));
+        }
+        store.insert_unresolved_refs(&rows).unwrap();
+        let names = vec!["Count".to_string()];
+        let retried = |ceiling: usize| -> Vec<String> {
+            store
+                .unresolved_refs_retried_by_names(&names, ceiling, &[])
+                .unwrap()
+                .into_iter()
+                .map(|reference| reference.reference_name)
+                .collect()
+        };
+        let by_tails = |ceiling: usize| -> Vec<String> {
+            store
+                .unresolved_refs_by_name_tails(&names, ceiling)
+                .unwrap()
+                .into_iter()
+                .map(|reference| reference.reference_name)
+                .collect()
+        };
+        // The two calls share one tail, Go's and C#'s alike, as before; the
+        // 501 values are past the ceiling on their own.
+        assert_eq!(retried(500), ["w.Count", "x.Count"]);
+        assert_eq!(by_tails(500), ["w.Count", "x.Count"]);
+        assert!(retried(1).is_empty());
+        assert!(by_tails(1).is_empty());
+        assert_eq!(retried(2), ["w.Count", "x.Count"]);
+        // At 501 the values wake too.
+        assert_eq!(retried(501).len(), 503);
+        assert_eq!(by_tails(501).len(), 503);
+    }
+
+    /// The path retry reads the language and the site of each row of the
+    /// tail lookup with no ceiling whose name is a `::` path its filter
+    /// keeps, in id order, whatever the kind or a `/`, an arity or a leading
+    /// `::` makes of the tail.
+    #[test]
+    fn the_path_retry_reads_the_path_rows_of_the_tail_lookup() {
+        let mut store = store("path-retry");
+        store
+            .upsert_nodes(&[node("function:rs", "rs", "src/a.rs")])
+            .unwrap();
+        let written = [
+            ("crate::util::take", EdgeKind::Calls),
+            ("Widget::take", EdgeKind::Calls),
+            ("x.take", EdgeKind::Calls),
+            ("take", EdgeKind::Calls),
+            ("::take", EdgeKind::Calls),
+            ("crate::a::take/2", EdgeKind::Calls),
+            ("crate::lib/take.rs", EdgeKind::References),
+            ("crate::lib/give.rs", EdgeKind::Calls),
+            ("crate::util::helper", EdgeKind::Imports),
+            ("a::b.take", EdgeKind::Calls),
+            ("crate::util::take", EdgeKind::References),
+            ("crate::util::give", EdgeKind::Calls),
+        ];
+        // Each row on a line of its own, which tells a site's row.
+        let refs: Vec<UnresolvedRef> = written
+            .iter()
+            .zip(1..)
+            .map(|(&(name, kind), line)| UnresolvedRef {
+                id: None,
+                from_node_id: "function:rs".to_string(),
+                reference_name: name.to_string(),
+                reference_kind: kind,
+                line,
+                col: 4,
+                candidates: None,
+                file_path: "src/a.rs".to_string(),
+                language: Language::Rust,
+                is_function_ref: false,
+                reference_subkind: None,
+            })
+            .collect();
+        store.insert_unresolved_refs(&refs).unwrap();
+        let names =
+            |list: &[&str]| -> Vec<String> { list.iter().map(|n| (*n).to_string()).collect() };
+        let lower_owner = |name: &str| {
+            let segs: Vec<&str> = name.trim_start_matches("::").split("::").collect();
+            segs.len() >= 2
+                && segs[segs.len() - 2]
+                    .chars()
+                    .next()
+                    .is_some_and(|first| !first.is_ascii_uppercase())
+        };
+        let read =
+            |list: &[&str], keep: &dyn Fn(&str) -> bool| -> Vec<(Language, FileReferenceSite)> {
+                store
+                    .unresolved_path_ref_sites_by_name_tails(&names(list), keep)
+                    .unwrap()
+            };
+        let read_names = |list: &[&str], keep: &dyn Fn(&str) -> bool| -> Vec<&str> {
+            read(list, keep)
+                .into_iter()
+                .map(|(_, site)| written[site.site.unwrap().line as usize - 1].0)
+                .collect()
+        };
+        for list in [
+            &["take"][..],
+            &["give"],
+            &["helper", "take"],
+            &["b.take"],
+            &["give.rs"],
+            &["rs"],
+            &["nothing"],
+            &[],
+        ] {
+            let any = |_: &str| true;
+            let keeps: [&dyn Fn(&str) -> bool; 2] = [&any, &lower_owner];
+            for keep in keeps {
+                let tails: Vec<(Language, FileReferenceSite)> = store
+                    .unresolved_refs_by_name_tails(&names(list), usize::MAX)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|reference| {
+                        reference.reference_name.contains("::") && keep(&reference.reference_name)
+                    })
+                    .map(|reference| {
+                        (
+                            reference.language,
+                            FileReferenceSite {
+                                file_path: reference.file_path,
+                                site: Some(ReferenceSite {
+                                    from_node_id: reference.from_node_id,
+                                    line: reference.line,
+                                    col: reference.col,
+                                }),
+                            },
+                        )
+                    })
+                    .collect();
+                assert_eq!(read(list, keep), tails, "{list:?}");
+            }
+        }
+        // Not vacuous: a kind, a `/` and an arity each tell the tail.
+        assert_eq!(
+            read_names(&["take"], &lower_owner),
+            [
+                "crate::util::take",
+                "crate::a::take/2",
+                "crate::lib/take.rs",
+                "a::b.take",
+                "crate::util::take"
+            ]
+        );
+        assert_eq!(read_names(&["take"], &|_| true)[1], "Widget::take");
+        assert_eq!(read_names(&["give"], &|_| true), ["crate::util::give"]);
+        assert_eq!(read_names(&["rs"], &|_| true), ["crate::lib/give.rs"]);
+        assert_eq!(
+            read(&["give"], &|_| true),
+            [(
+                Language::Rust,
+                FileReferenceSite {
+                    file_path: "src/a.rs".to_string(),
+                    site: Some(ReferenceSite {
+                        from_node_id: "function:rs".to_string(),
+                        line: 12,
+                        col: 4,
+                    }),
+                }
+            )]
+        );
+    }
+
+    /// The rows at sites are read site by site in site order, each site's
+    /// in id order, though several sites share a source and rows of other
+    /// sites and sources are written between theirs.
+    #[test]
+    fn rows_at_sites_sharing_a_source_come_in_site_then_id_order() {
+        let mut store = store("sites-by-source");
+        store
+            .upsert_nodes(&[
+                node("function:a", "a", "src/a.rs"),
+                node("function:b", "b", "src/b.rs"),
+            ])
+            .unwrap();
+        let row = |name: &str, source: &str, line: i64, col: i64| UnresolvedRef {
+            id: None,
+            from_node_id: source.to_string(),
+            reference_name: name.to_string(),
+            reference_kind: EdgeKind::Calls,
+            line,
+            col,
+            candidates: None,
+            file_path: format!("src/{}.rs", &source["function:".len()..]),
+            language: Language::Rust,
+            is_function_ref: false,
+            reference_subkind: None,
+        };
+        store
+            .insert_unresolved_refs(&[
+                row("a1", "function:a", 5, 1),
+                row("b1", "function:b", 2, 2),
+                row("a2", "function:a", 3, 2),
+                row("a3", "function:a", 5, 1),
+                row("b2", "function:b", 1, 1),
+                row("a4", "function:a", 3, 2),
+                row("b3", "function:b", 2, 2),
+                row("a5", "function:a", 7, 0),
+                row("a6", "function:a", 3, 9),
+            ])
+            .unwrap();
+        let site = |source: &str, line: i64, col: i64| ReferenceSite {
+            from_node_id: source.to_string(),
+            line,
+            col,
+        };
+        let read = store
+            .unresolved_refs_by_sites(&[
+                site("function:a", 5, 1),
+                site("function:a", 3, 2),
+                site("function:b", 2, 2),
+                site("function:b", 1, 1),
+                site("function:a", 9, 9),
+                site("function:a", 3, 2),
+            ])
+            .unwrap();
+        assert_eq!(
+            read.iter()
+                .map(|reference| reference.reference_name.as_str())
+                .collect::<Vec<_>>(),
+            ["a2", "a4", "a1", "a3", "b2", "b1", "b3"]
+        );
+        let ids: Vec<i64> = read.iter().map(|reference| reference.id.unwrap()).collect();
+        assert!(
+            ids[0] < ids[1] && ids[2] < ids[3] && ids[5] < ids[6],
+            "{ids:?}"
+        );
+        assert_eq!(read[4], {
+            let mut b2 = row("b2", "function:b", 1, 1);
+            b2.id = Some(ids[4]);
+            b2
+        });
+    }
+
+    /// The site lookup by tails reads the language and the site of each row
+    /// the tail lookup with no ceiling reads, in id order, whatever the
+    /// kind, a `/`, an arity or a `::` makes of the tail.
+    #[test]
+    fn the_site_lookup_by_tails_reads_the_rows_of_the_tail_lookup() {
+        let mut store = store("site-tails");
+        store
+            .upsert_nodes(&[
+                node("function:rs", "rs", "src/a.rs"),
+                node("method:cs", "cs", "src/A.cs"),
+            ])
+            .unwrap();
+        let written = [
+            ("crate::util::take", EdgeKind::Calls, Language::Rust),
+            ("x.take", EdgeKind::Calls, Language::Rust),
+            ("take", EdgeKind::Calls, Language::Rust),
+            ("crate::a::take/2", EdgeKind::Calls, Language::Rust),
+            ("crate::lib/take.rs", EdgeKind::References, Language::Rust),
+            ("./lib/take.js", EdgeKind::Imports, Language::Rust),
+            ("a.b/take", EdgeKind::Calls, Language::Rust),
+            ("worker.Run", EdgeKind::References, Language::CSharp),
+            ("_maybe.Run", EdgeKind::Calls, Language::CSharp),
+            ("this.Run", EdgeKind::Calls, Language::CSharp),
+            ("Make().Run", EdgeKind::Calls, Language::CSharp),
+            ("Run", EdgeKind::Calls, Language::CSharp),
+            ("w.Count", EdgeKind::References, Language::CSharp),
+            ("a.b.take", EdgeKind::Calls, Language::CSharp),
+        ];
+        let refs: Vec<UnresolvedRef> = written
+            .iter()
+            .zip(1..)
+            .map(|(&(name, kind, language), line)| UnresolvedRef {
+                id: None,
+                from_node_id: if language == Language::CSharp {
+                    "method:cs".to_string()
+                } else {
+                    "function:rs".to_string()
+                },
+                reference_name: name.to_string(),
+                reference_kind: kind,
+                line,
+                col: 4,
+                candidates: None,
+                file_path: if language == Language::CSharp {
+                    "src/A.cs".to_string()
+                } else {
+                    "src/a.rs".to_string()
+                },
+                language,
+                is_function_ref: kind == EdgeKind::References && language == Language::CSharp,
+                reference_subkind: None,
+            })
+            .collect();
+        store.insert_unresolved_refs(&refs).unwrap();
+        let names =
+            |list: &[&str]| -> Vec<String> { list.iter().map(|n| (*n).to_string()).collect() };
+        let read = |list: &[&str]| {
+            store
+                .unresolved_ref_sites_by_name_tails(&names(list), &[])
+                .unwrap()
+        };
+        for list in [
+            &["take"][..],
+            &["Run"],
+            &["Run", "Count", "take"],
+            &["b.take"],
+            &["take.rs", "rs", "js"],
+            &["nothing"],
+            &[],
+        ] {
+            let tails: Vec<(Language, FileReferenceSite)> = store
+                .unresolved_refs_by_name_tails(&names(list), usize::MAX)
+                .unwrap()
+                .into_iter()
+                .map(|reference| {
+                    (
+                        reference.language,
+                        FileReferenceSite {
+                            file_path: reference.file_path,
+                            site: Some(ReferenceSite {
+                                from_node_id: reference.from_node_id,
+                                line: reference.line,
+                                col: reference.col,
+                            }),
+                        },
+                    )
+                })
+                .collect();
+            assert_eq!(read(list), tails, "{list:?}");
+        }
+        // Not vacuous: the rows of a tail, of every kind and language.
+        let lines = |list: &[&str]| -> Vec<i64> {
+            read(list)
+                .into_iter()
+                .map(|(_, site)| site.site.unwrap().line)
+                .collect()
+        };
+        assert_eq!(lines(&["take"]), [1, 2, 4, 5, 6, 14]);
+        assert_eq!(lines(&["Run"]), [8, 9, 10, 11]);
+        // A value name reads the function values of its tail alone.
+        let values = |list: &[&str], value_list: &[&str]| -> Vec<i64> {
+            store
+                .unresolved_ref_sites_by_name_tails(&names(list), &names(value_list))
+                .unwrap()
+                .into_iter()
+                .map(|(_, site)| site.site.unwrap().line)
+                .collect()
+        };
+        assert_eq!(values(&[], &["Run", "Count"]), [8, 13]);
+        assert_eq!(values(&["take"], &["Run"]), [1, 2, 4, 5, 6, 8, 14]);
+        assert_eq!(values(&["Run"], &["Run"]), [8, 9, 10, 11]);
     }
 
     /// The one-symbol answer's tail lookup reads the rows the two retry
@@ -9701,6 +11021,172 @@ mod tests {
             unrelated_after[0].id, unrelated_before,
             "an unrelated unresolved row must retain physical identity"
         );
+    }
+
+    /// The aliases read through the full-text index are those of every
+    /// stored Python import whose signature holds ` as ` in any case,
+    /// whatever else its signature or other nodes' columns hold.
+    #[test]
+    fn python_import_aliases_are_those_of_the_imports_that_write_as() {
+        let mut store = store("python-import-aliases-full-text");
+        let import = |id: &str, language: Language, signature: &str| {
+            let mut node = node(id, id, "a.py");
+            node.kind = NodeKind::Import;
+            node.language = language;
+            node.signature = Some(signature.to_string());
+            node
+        };
+        let mut docstring = node("function:f", "f", "a.py");
+        docstring.docstring = Some("from x import A as B".to_string());
+        docstring.language = Language::Python;
+        let mut variable = node("variable:v", "v", "a.py");
+        variable.kind = NodeKind::Variable;
+        variable.language = Language::Python;
+        variable.signature = Some("from x import C as D".to_string());
+        store
+            .upsert_nodes(&[
+                import(
+                    "import:1",
+                    Language::Python,
+                    "from scene import SceneService as Svc",
+                ),
+                import(
+                    "import:2",
+                    Language::Python,
+                    "from pkg import (\n    Base as B,\n    Other,\n)",
+                ),
+                import("import:3", Language::Python, "from up import Loud AS L"),
+                import("import:4", Language::Python, "from tab import T\tas\tU"),
+                import(
+                    "import:5",
+                    Language::Python,
+                    "from under import has_as_name as N",
+                ),
+                import("import:6", Language::Python, "import os.path as p"),
+                import("import:7", Language::TypeScript, "from ts import E as F"),
+                docstring,
+                variable,
+            ])
+            .unwrap();
+        let closure = |name: &str| {
+            store
+                .python_import_alias_map()
+                .unwrap()
+                .closure(&BTreeSet::from([name.to_string()]))
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(closure("SceneService"), ["SceneService", "Svc"]);
+        assert_eq!(closure("Base"), ["B", "Base"]);
+        assert_eq!(closure("has_as_name"), ["N", "has_as_name"]);
+        for unbound in ["Loud", "T", "E", "A", "C"] {
+            assert_eq!(closure(unbound), [unbound], "{unbound}");
+        }
+    }
+
+    /// Several sites of one source are read and replaced as each one alone
+    /// is: rows in site order (by id within a site) for the unresolved read,
+    /// by id for the stored read, and only the site rows and non-`contains`
+    /// edges there replaced, the source's other rows and edges kept.
+    #[test]
+    fn sites_sharing_a_source_are_read_and_replaced_as_each_alone() {
+        let mut store = store("sites-sharing-a-source");
+        store
+            .upsert_nodes(&[
+                node("function:caller", "caller", "a.rs"),
+                node("function:callee", "callee", "b.rs"),
+            ])
+            .unwrap();
+        let at = |kind: EdgeKind, line: Option<i64>| {
+            let mut edge = edge("function:caller", "function:callee", kind);
+            edge.line = line;
+            edge.col = line.map(|_| 2);
+            edge
+        };
+        store
+            .insert_edges(&[
+                at(EdgeKind::Calls, Some(10)),
+                at(EdgeKind::References, Some(11)),
+                at(EdgeKind::Calls, Some(12)),
+                at(EdgeKind::Contains, Some(11)),
+                at(EdgeKind::Calls, None),
+            ])
+            .unwrap();
+        let unresolved = |name: &str, line: i64| UnresolvedRef {
+            id: None,
+            from_node_id: "function:caller".to_string(),
+            reference_name: name.to_string(),
+            reference_kind: EdgeKind::Calls,
+            line,
+            col: 2,
+            candidates: None,
+            file_path: "a.rs".to_string(),
+            language: Language::Rust,
+            is_function_ref: false,
+            reference_subkind: None,
+        };
+        store
+            .insert_unresolved_refs(&[
+                unresolved("late", 11),
+                unresolved("early", 10),
+                unresolved("kept", 12),
+                unresolved("late-sibling", 11),
+            ])
+            .unwrap();
+        let site = |line: i64| ReferenceSite {
+            from_node_id: "function:caller".to_string(),
+            line,
+            col: 2,
+        };
+        let names = |refs: &[UnresolvedRef]| {
+            refs.iter()
+                .map(|reference| reference.reference_name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(
+                &store
+                    .unresolved_refs_by_sites(&[site(11), site(10)])
+                    .unwrap()
+            ),
+            ["early", "late", "late-sibling"]
+        );
+        assert_eq!(
+            names(
+                &store
+                    .stored_refs_at_sites(&BTreeSet::from([site(11), site(10)]))
+                    .unwrap()
+            ),
+            ["late", "early", "late-sibling"]
+        );
+        assert_eq!(
+            store
+                .replace_resolution_state_at_sites(
+                    &[site(10), site(11)],
+                    &[unresolved("fresh", 10)]
+                )
+                .unwrap(),
+            2,
+            "the calls edge at 10 and the references edge at 11"
+        );
+        let mut left = store
+            .all_edges()
+            .unwrap()
+            .into_iter()
+            .map(|edge| (edge.kind, edge.line))
+            .collect::<Vec<_>>();
+        left.sort_by_key(|(kind, line)| (kind.as_str(), *line));
+        assert_eq!(
+            left,
+            [
+                (EdgeKind::Calls, None),
+                (EdgeKind::Calls, Some(12)),
+                (EdgeKind::Contains, Some(11)),
+            ]
+        );
+        let mut refs = names(&store.stored_refs_of_file("a.rs").unwrap());
+        refs.sort();
+        assert_eq!(refs, ["fresh", "kept"]);
     }
 
     fn requeue_fixture(test_name: &str) -> (TempStore, ReferenceSite, UnresolvedRef) {

@@ -1372,6 +1372,16 @@
   {
     "candidates": null,
     "col": 4,
+    "file_path": "django/shop/urls.py",
+    "from_node_id": "variable:9df1d4a53d2df042760d2c8d1024bee5",
+    "language": "python",
+    "line": 6,
+    "reference_kind": "calls",
+    "reference_name": "path"
+  },
+  {
+    "candidates": null,
+    "col": 4,
     "file_path": "laravel/routes/web.php",
     "from_node_id": "file:laravel/routes/web.php",
     "language": "php",
@@ -1502,6 +1512,26 @@
   {
     "candidates": null,
     "col": 6,
+    "file_path": "fastapi/main.py",
+    "from_node_id": "variable:54db3a22883c2057acccd3d2ddce692d",
+    "language": "python",
+    "line": 3,
+    "reference_kind": "calls",
+    "reference_name": "FastAPI"
+  },
+  {
+    "candidates": null,
+    "col": 6,
+    "file_path": "flask/app.py",
+    "from_node_id": "variable:bcdf45f6e77c6ede088e6c3689502bee",
+    "language": "python",
+    "line": 3,
+    "reference_kind": "calls",
+    "reference_name": "Flask"
+  },
+  {
+    "candidates": null,
+    "col": 6,
     "file_path": "gin/main.go",
     "from_node_id": "function:5e1d20097df150dd2a09a3e1b7cb041e",
     "language": "go",
@@ -1568,6 +1598,16 @@
     "line": 7,
     "reference_kind": "extends",
     "reference_name": "BaseController"
+  },
+  {
+    "candidates": null,
+    "col": 9,
+    "file_path": "fastapi/main.py",
+    "from_node_id": "variable:e77eb1f042facd495c2f739639ffe1e4",
+    "language": "python",
+    "line": 4,
+    "reference_kind": "calls",
+    "reference_name": "APIRouter"
   },
   {
     "candidates": null,

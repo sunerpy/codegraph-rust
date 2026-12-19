@@ -10,6 +10,8 @@ pub mod vue;
 mod vue_options_api;
 mod vue_template_calls;
 
+pub use shared::{SfcScriptElement, sfc_script_elements_any_case, sfc_script_language};
+
 use codegraph_core::types::{ExtractionResult, Language};
 use std::path::Path;
 

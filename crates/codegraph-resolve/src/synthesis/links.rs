@@ -239,13 +239,13 @@ const LINK_TAGS: [&str; 6] = [
     "IndexLinkContainer",
 ];
 
-/// `<Tag … to=…>` for any of `tags`, the attribute anywhere in the tag; an
-/// attribute before `to` may hold an arrow, whose `>` is not the tag's end
-/// (upstream `linkTagPattern` at `b635dd46`, which escapes a tag's `$`
-/// only). Upstream's lookahead for `to={…}` is a group around the brace
-/// here: a match starts at `<`, so the next one starts where it would.
+/// `<Tag … to=…>` for any of `tags`, each escaped, the attribute anywhere in
+/// the tag; an attribute before `to` may hold an arrow, whose `>` is not the
+/// tag's end (upstream `linkTagPattern`, #2769). Upstream's lookahead for
+/// `to={…}` is a group around the brace here: a match starts at `<`, so the
+/// next one starts where it would.
 fn react_link_tag_pattern(tags: &[String]) -> String {
-    let alternation: Vec<String> = tags.iter().map(|tag| tag.replace('$', r"\$")).collect();
+    let alternation: Vec<String> = tags.iter().map(|tag| regex::escape(tag)).collect();
     js(&format!(
         r#"<({})(?-u:\b)((?:[^>]|=>)*?)(?-u:\b)to\s*=\s*(?:"([^"]*)"|'([^']*)'|(\{{))"#,
         alternation.join("|")
@@ -359,8 +359,7 @@ fn link_tags_for(
 
 /// React Router `<Link to>`, `<NavLink to>`, `<Navigate to>`, v5's
 /// `<Redirect to>`, react-router-bootstrap's `<LinkContainer to>` and the
-/// styled wrappers of a link (`reactRouterLinkEdges`, at `b635dd46`; #2769's
-/// escaping of the prefilter is not ported). A `to={…}` expression is read
+/// styled wrappers of a link (`reactRouterLinkEdges`). A `to={…}` expression is read
 /// as a navigation call's argument is, else as a route-config object's
 /// `getHref` (#2187); a relative `to` resolves against a nesting this scan
 /// does not read, so it names nothing.
@@ -388,10 +387,11 @@ pub(super) fn react_router_link_edges(view: &View<'_>) -> Result<Vec<Edge>> {
         let (prefilter, pattern): (&Regex, &Regex) = if tags.len() == LINK_TAGS.len() {
             (&*REACT_HAS_LINK_TAG, &*REACT_LINK_TAG)
         } else {
-            // The prefilter joins the tags as written (`b635dd46`), so a tag
-            // holding `$` matches nothing there.
+            // The prefilter escapes each tag as the pattern does (#2769): a
+            // wrapper's `$` (`Nav$Link`) is no anchor.
+            let escaped: Vec<String> = tags.iter().map(|tag| regex::escape(tag)).collect();
             let (Ok(prefilter), Ok(pattern)) = (
-                Regex::new(&format!("<(?:{})(?-u:\\b)", tags.join("|"))),
+                Regex::new(&format!("<(?:{})(?-u:\\b)", escaped.join("|"))),
                 Regex::new(&react_link_tag_pattern(&tags)),
             ) else {
                 continue;

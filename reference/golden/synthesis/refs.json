@@ -741,6 +741,16 @@
   },
   {
     "candidates": null,
+    "col": 6,
+    "file_path": "python/tasks.py",
+    "from_node_id": "variable:45295958f5a8ac0c2718c2762ebd3f5f",
+    "language": "python",
+    "line": 3,
+    "reference_kind": "calls",
+    "reference_name": "Celery"
+  },
+  {
+    "candidates": null,
     "col": 7,
     "file_path": "go/refresh/refresh.go",
     "from_node_id": "file:go/refresh/refresh.go",

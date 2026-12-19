@@ -798,8 +798,8 @@ pub(crate) fn tracked_change(
     reread: bool,
 ) -> Option<PendingChange> {
     let failed = |error: &std::io::Error| match SourceText::of_failed_read(error) {
-        Some(SourceText::Unreadable(kind))
-            if codegraph_extract::engine::records_read_failure(stored, kind) =>
+        Some(SourceText::Unreadable(failure))
+            if codegraph_extract::engine::records_read_failure(stored, failure) =>
         {
             None
         }
@@ -1190,7 +1190,12 @@ fn open_sync_writer(paths: &IndexPaths, cancel: Option<&SyncCancellation>) -> Re
     let cancelled = || cancel.is_some_and(SyncCancellation::is_cancelled);
     let lease = IndexLease::acquire_or_create_exclusive(paths, deadline, cancelled)?;
     match Store::open_for_write(paths, lease, StoreWritePurpose::IncrementalSync)? {
-        StoreWriteOpen::Current(store) => Ok(SyncWriter::Incremental(store)),
+        StoreWriteOpen::Current(store) => {
+            // The sync's closing TRUNCATE checkpoint folds what it writes; no
+            // auto-checkpoint before it copies pages the sync writes again.
+            store.defer_wal_checkpoints_to_valve()?;
+            Ok(SyncWriter::Incremental(store))
+        }
         StoreWriteOpen::FullRebuildRequired(authorization) => {
             Ok(SyncWriter::MigrationRequired(authorization))
         }
@@ -1387,6 +1392,9 @@ fn sync_paths_with_store(
     // And for the Rust files writing a path receiver whose type came or
     // went: every Rust file is re-resolved once (W4-RS-03).
     let rust_bootstrap = crate::rust_receivers::needs_bootstrap(store)?;
+    // And for the Rust names whose reach other files' module structure
+    // decides: every Rust file is re-resolved once (upstream #3014).
+    let rust_modules_bootstrap = crate::rust_modules::needs_bootstrap(store)?;
     // And for the PHP files whose calls walk other files' class heads:
     // every PHP file is re-resolved once (W4-PHP-01).
     let php_bootstrap = crate::php_heads::needs_bootstrap(store)?;
@@ -1501,6 +1509,24 @@ fn sync_paths_with_store(
     if tests::FAIL_AFTER_SHOPIFY_REFRESH.with(std::cell::Cell::get) {
         bail!("injected sync failure after the theme lane's refresh");
     }
+    // A `project.godot` that came or went moves the `addons/` beside it in
+    // or out of scope (OD-B17): its files join the paths, which the pass
+    // below keeps or drops as the scan would.
+    paths.extend(crate::godot_addons::files_beside_changed_projects(
+        store,
+        project_root,
+        &policy,
+        requested.iter().map(String::as_str),
+    )?);
+    // A nested `.git` file that came, went or changed may make the folder
+    // holding it a linked worktree, pruned whole, or no longer one (upstream
+    // #848, #945): its files join the paths the same way.
+    paths.extend(crate::godot_addons::files_below_changed_git_pointers(
+        store,
+        project_root,
+        &policy,
+        requested.iter().map(String::as_str),
+    )?);
     // The project's custom Lua loaders and module roots (#1617), compared
     // with the settings the index records before anything changes, once
     // every marker the first change withdraws is read: new settings
@@ -1590,6 +1616,7 @@ fn sync_paths_with_store(
         || go_bootstrap
         || solidity_bootstrap
         || rust_bootstrap
+        || rust_modules_bootstrap
         || php_bootstrap
         || class_heads_bootstrap
         || case_bootstrap
@@ -1762,6 +1789,7 @@ fn sync_paths_with_store(
             store,
             scope,
             &reindexed,
+            stored_refs_marker.is_some(),
             &mut changed_names,
             &mut dependent_sites,
             &mut dependent_fallbacks,
@@ -1879,7 +1907,9 @@ fn sync_paths_with_store(
         }
         // What Java resolution in an unchanged file read from a changed
         // file: the heads its scope walks pass through, the packages its
-        // imports are from (W4-JVM-01).
+        // imports are from (W4-JVM-01), and the namesakes the heads' names
+        // mean, whose moves re-resolve the references inside the types
+        // walking past them, at their sites.
         let java = crate::java_heads::java_refresh(
             store,
             project_root,
@@ -1893,6 +1923,17 @@ fn sync_paths_with_store(
             dependent_sites.remove(file);
             dependent_fallbacks.insert(file.clone());
         }
+        java_span_sites(
+            project_root,
+            store,
+            scope,
+            &resolver,
+            &java.spans,
+            &reindexed,
+            stored_refs_marker.is_some(),
+            &mut dependent_sites,
+            &mut dependent_fallbacks,
+        )?;
         // And Kotlin's: the heads its walks pass through, the receivers its
         // lambdas run on, the project-wide receiver types and a Gradle
         // script's owners (W4-JVM-03).
@@ -2099,11 +2140,33 @@ fn sync_paths_with_store(
             }
         }
         changed_names.note_all(php.names.iter().cloned());
+        // The names the Python import statements that came or went bind or
+        // re-export, read over the store holding the new files: the
+        // importers' names they move (touched below), and the classes a
+        // call through a module instance reads through them (the class-head
+        // lane).
+        let mut python_reexported = BTreeSet::new();
+        if !changed_names.python_imports.is_empty() {
+            let context = codegraph_resolve::StoreResolutionContext::new(
+                store,
+                project_root.to_string_lossy(),
+            )
+            .with_max_file_size(scope.options.max_file_size);
+            for (file, statement) in &changed_names.python_imports {
+                python_reexported.extend(
+                    codegraph_resolve::import_resolver::python_reexported_names(
+                        file, statement, &context,
+                    ),
+                );
+            }
+        }
         // What a call through a class name reads of the heads its walk climbs
         // (upstream #2180, W5-07): the edges to the methods the walk through a
         // changed head can reach re-resolve at their sites, in either file, and
-        // the calls parked through a receiver below it are retried.
-        let class_heads = crate::class_heads::class_head_refresh(
+        // the calls parked through a receiver below it are retried. The
+        // dependents' moved `extends` edges are compared below, once every
+        // lane has sent its files whole.
+        let mut class_heads = crate::class_heads::class_head_refresh(
             store,
             project_root,
             scope.options.max_file_size,
@@ -2111,28 +2174,19 @@ fn sync_paths_with_store(
             &reindexed,
             &changed_names.removed_files,
             class_heads_bootstrap,
+            stored_refs_marker.is_some(),
+            &python_reexported,
+            &resolver,
         )?;
-        for file in &class_heads.files {
-            dependent_sites.remove(file);
-            dependent_fallbacks.insert(file.clone());
-        }
-        for affected in &class_heads.sites {
-            merge_dependent_site(
-                &mut dependent_sites,
-                &mut dependent_fallbacks,
-                affected.clone(),
-            );
-        }
-        let head_target_names: Vec<String> = class_heads.names.iter().cloned().collect();
-        for affected in store
-            .reference_sites_of_edges_to_named_targets(&head_target_names)?
-            .into_iter()
-            .chain(store.reference_sites_of_same_file_edges_to_named_targets(&head_target_names)?)
-        {
-            if !reindexed.contains(&affected.file_path) {
-                merge_dependent_site(&mut dependent_sites, &mut dependent_fallbacks, affected);
-            }
-        }
+        merge_class_head_sites(
+            store,
+            &class_heads.files,
+            &class_heads.sites,
+            &class_heads.names,
+            &reindexed,
+            &mut dependent_sites,
+            &mut dependent_fallbacks,
+        )?;
         // What a bare Dart call reads of the class heads of a changed file's
         // types, and a core method name of an extension's `on` type
         // (W4-DART-01).
@@ -2389,20 +2443,34 @@ fn sync_paths_with_store(
         }
         // What a changed Python import statement re-exports moves for its
         // module's importers without any node of those names changing.
-        if !changed_names.python_imports.is_empty() {
-            let context = codegraph_resolve::StoreResolutionContext::new(
-                store,
-                project_root.to_string_lossy(),
-            )
-            .with_max_file_size(scope.options.max_file_size);
-            let mut reexported = Vec::new();
-            for (file, statement) in &changed_names.python_imports {
-                reexported.extend(codegraph_resolve::import_resolver::python_reexported_names(
-                    file, statement, &context,
-                ));
-            }
-            changed_names.note_any(reexported);
+        changed_names.note_any(python_reexported.iter().cloned());
+        // What a Rust name reaches through other files' `use`s, `mod`s and
+        // inline modules moved: the names whose reach moved are touched, a
+        // rename's with its item's, and the module-path references parked on
+        // them re-resolve at their sites (upstream #3014).
+        let rust_modules = crate::rust_modules::rust_module_refresh(
+            store,
+            project_root,
+            scope.options.max_file_size,
+            &changed_names.rust_modules,
+            &changed_names.any,
+            &reindexed,
+            &changed_names.added_files,
+            &changed_names.removed_files,
+            rust_modules_bootstrap,
+        )?;
+        for file in &rust_modules.files {
+            dependent_sites.remove(file);
+            dependent_fallbacks.insert(file.clone());
         }
+        for affected in &rust_modules.sites {
+            merge_dependent_site(
+                &mut dependent_sites,
+                &mut dependent_fallbacks,
+                affected.clone(),
+            );
+        }
+        changed_names.note_any(rust_modules.names.iter().cloned());
         let name_list: Vec<String> = changed_names.any.iter().cloned().collect();
         for affected in store.reference_sites_of_edges_to_named_targets(&name_list)? {
             if !reindexed.contains(&affected.file_path) {
@@ -2820,6 +2888,59 @@ fn sync_paths_with_store(
             &mut dependent_sites,
             &mut dependent_fallbacks,
         )?;
+        // So does a TS/JS type's `extends` edge that moves in a dependent the
+        // sync re-resolves whole, though no head changed: the importers of a
+        // barrel that moved, of a file that now answers a parked import
+        // (#2392) or comes ahead of a resolved one's answer (W7-27), of an
+        // edited module's unresolved binding (#2450). Every lane above has
+        // sent its files whole by now, and none of the dependents' edges has
+        // gone yet; the files the moved types' sites send whole are compared
+        // in turn, until none joins.
+        loop {
+            let dependent_refs = |path: &str| {
+                class_head_dependent_refs(
+                    project_root,
+                    store,
+                    scope,
+                    &resolver,
+                    stored_refs_marker.is_some(),
+                    path,
+                )
+            };
+            let Some(spread) = class_heads.compare_dependents(
+                store,
+                &changed_names.class_heads,
+                &dependent_fallbacks,
+                &reindexed,
+                &changed_names.removed_files,
+                &resolver,
+                &dependent_refs,
+            )?
+            else {
+                break;
+            };
+            merge_class_head_sites(
+                store,
+                &BTreeSet::new(),
+                &spread.sites,
+                &spread.names,
+                &reindexed,
+                &mut dependent_sites,
+                &mut dependent_fallbacks,
+            )?;
+        }
+        // No lane sends a file whole past this point: a lane that sends one
+        // goes above, where its supertype edges are compared. The refresh
+        // below still re-resolves whole a site dependent whose site matches
+        // no stored reference (`needs_fallback`); its `extends` target moves
+        // only with an import answer that moved, whose lane sent the file
+        // whole above, or with a name the changed files' rows and the moved
+        // types already retry.
+        let dependent_fallbacks = dependent_fallbacks;
+        debug_assert!(
+            class_heads.compared_every(&dependent_fallbacks),
+            "a file went whole after the class-head lane compared the dependents"
+        );
         let (mut scope_sites, fallback_files) = refresh_dependent_refs(
             project_root,
             store,
@@ -2833,6 +2954,10 @@ fn sync_paths_with_store(
             &cross_file,
         )?;
         scope_sites.extend(cross_file_applied.inserted_sites);
+        // The C# references parked on a member that came, went or changed
+        // are retried where they wait, each alone: they are parked, so
+        // nothing of their sites is replaced first.
+        scope_sites.extend(csharp.sites.iter().cloned());
         let mut scope_files = reindexed.clone();
         scope_files.extend(fallback_files);
         #[cfg(test)]
@@ -2900,6 +3025,7 @@ fn sync_paths_with_store(
         swift.write_rows(store)?;
         objc.write_rows(store)?;
         go.write_rows(store)?;
+        rust_modules.write_rows(store)?;
         php.write_rows(store)?;
         class_heads.write_rows(store)?;
         terraform.write_rows(store)?;
@@ -2925,6 +3051,7 @@ fn sync_paths_with_store(
         crate::objc_heads::write_marker(store)?;
         crate::go_heads::write_marker(store)?;
         crate::rust_receivers::write_marker(store)?;
+        crate::rust_modules::write_marker(store)?;
         crate::php_heads::write_marker(store)?;
         crate::class_heads::write_marker(store)?;
         crate::terraform_wiring::write_marker(store)?;
@@ -2947,6 +3074,11 @@ fn sync_paths_with_store(
             &scope.framework,
             stored_refs_marker.as_deref(),
         )?;
+    } else {
+        // Nothing moved, yet a folder a workspace glob's walk lists may have
+        // come or gone and named no member: the row that lists it is
+        // written as a fresh index writes it, and no file re-resolves.
+        control.write_trigger_rows(store)?;
     }
     // A sync with nothing to resolve spent its time on the files alone.
     let rest = lap.take();
@@ -3095,6 +3227,69 @@ fn binding_names_at(
         }
     }
     Some(names)
+}
+
+/// Send the references the Java head lane retries to their sites: in each
+/// file of `spans`, those whose line lies in one of its spans, the lines of
+/// a type whose ancestor walk moved, since a Java site reads the types
+/// around it by line. They are read from the store while its references
+/// are (`stored_refs`), else from the file's extraction. A file the sync
+/// re-extracted, or one going whole already, is skipped, as is one gone or
+/// unreadable since: its own sync refreshes it.
+#[allow(clippy::too_many_arguments)]
+fn java_span_sites(
+    project_root: &Path,
+    store: &Store,
+    scope: &ProjectScope,
+    resolver: &ReferenceResolver,
+    spans: &BTreeMap<String, Vec<(i64, i64)>>,
+    reindexed: &HashSet<String>,
+    stored_refs: bool,
+    dependent_sites: &mut BTreeMap<String, BTreeSet<ReferenceSite>>,
+    dependent_fallbacks: &mut BTreeSet<String>,
+) -> Result<()> {
+    for (file, lines) in spans {
+        if reindexed.contains(file)
+            || dependent_fallbacks.contains(file)
+            // A stored row outside the root is never probed (S1f).
+            || !is_stored_form(file)
+            || !project_root.join(file).exists()
+        {
+            continue;
+        }
+        let sites = if stored_refs {
+            store.stored_ref_sites_in_lines(file, lines)?
+        } else {
+            let Some(refs) = extract_dependent_refs(project_root, file, scope, resolver) else {
+                continue;
+            };
+            refs.iter()
+                .filter(|reference| {
+                    lines
+                        .iter()
+                        .any(|(first, last)| (*first..=*last).contains(&reference.line))
+                })
+                .map(|reference| ReferenceSite {
+                    from_node_id: reference.from_node_id.clone(),
+                    line: reference.line,
+                    col: reference.col,
+                })
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect()
+        };
+        for site in sites {
+            merge_dependent_site(
+                dependent_sites,
+                dependent_fallbacks,
+                FileReferenceSite {
+                    file_path: file.clone(),
+                    site: Some(site),
+                },
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Lane B's sites (W7-31): for each importer with a binding into a module
@@ -3376,6 +3571,60 @@ fn reference_matches_site(
     reference.from_node_id == site.from_node_id
         && reference.line == site.line
         && reference.col == site.col
+}
+
+/// Send what the class-head lane calls for to the dependents: the `files`
+/// it gives whole, the references it retries at their `sites`, and the
+/// edges to the methods of its `names`, at their sites, cross-file and
+/// same-file, in the files the sync did not re-extract.
+fn merge_class_head_sites(
+    store: &Store,
+    files: &BTreeSet<String>,
+    sites: &[FileReferenceSite],
+    names: &BTreeSet<String>,
+    reindexed: &HashSet<String>,
+    dependent_sites: &mut BTreeMap<String, BTreeSet<ReferenceSite>>,
+    dependent_fallbacks: &mut BTreeSet<String>,
+) -> Result<()> {
+    for file in files {
+        dependent_sites.remove(file);
+        dependent_fallbacks.insert(file.clone());
+    }
+    for affected in sites {
+        merge_dependent_site(dependent_sites, dependent_fallbacks, affected.clone());
+    }
+    let names: Vec<String> = names.iter().cloned().collect();
+    for affected in store
+        .reference_sites_of_edges_to_named_targets(&names)?
+        .into_iter()
+        .chain(store.reference_sites_of_same_file_edges_to_named_targets(&names)?)
+    {
+        if !reindexed.contains(&affected.file_path) {
+            merge_dependent_site(dependent_sites, dependent_fallbacks, affected);
+        }
+    }
+    Ok(())
+}
+
+/// A whole-file dependent's references, as [`refresh_dependent_refs`]
+/// reads them: its stored ones while the marker holds (`stored_refs`) and
+/// no framework's extraction of it reads other files, else its extraction;
+/// `None` for one gone, unreadable or not in stored form.
+fn class_head_dependent_refs(
+    project_root: &Path,
+    store: &Store,
+    scope: &ProjectScope,
+    resolver: &ReferenceResolver,
+    stored_refs: bool,
+    path: &str,
+) -> Result<Option<Vec<codegraph_core::types::UnresolvedRef>>> {
+    if !is_stored_form(path) {
+        return Ok(None);
+    }
+    if stored_refs && !resolver.framework_extraction_reads_other_files(path) {
+        return Ok(Some(store.stored_refs_of_file(path)?));
+    }
+    Ok(extract_dependent_refs(project_root, path, scope, resolver))
 }
 
 fn merge_dependent_site(
@@ -3712,8 +3961,8 @@ fn sync_one(
     // `upstream extraction/index.ts:1326-1337,1465-1483`. A file that still
     // cannot be read is unchanged while its row records the same failure.
     let unchanged = |file: &FileRecord| match &source {
-        SourceText::Unreadable(kind) => {
-            codegraph_extract::engine::records_read_failure(file, *kind)
+        SourceText::Unreadable(failure) => {
+            codegraph_extract::engine::records_read_failure(file, *failure)
         }
         _ => file.content_hash == content_hash,
     };
@@ -3926,8 +4175,11 @@ fn remove_tracked_file(
         .note(store, relative, &old_nodes, None)?;
     changed_names.objc.note(store, relative, None)?;
     changed_names.go.note(store, relative, None)?;
+    changed_names.rust_modules.note(store, relative, None)?;
     changed_names.php.note(store, relative, &old_nodes, None)?;
-    changed_names.class_heads.note(store, relative, None)?;
+    changed_names
+        .class_heads
+        .note(store, relative, &old_nodes, None)?;
     changed_names.terraform.note(store, relative, None)?;
     changed_names.lua.note(store, relative, None)?;
     changed_names.dart.note(store, relative, None)?;
@@ -4147,12 +4399,16 @@ fn note_python_fixture_readers(
 /// the modules it declares or can write a global of are read: the
 /// unresolved method values through a global the type can now come from are
 /// retried by name, and the resolved ones through any global it had are
-/// refreshed by site, in the module and in its importers.
+/// refreshed by site, in the module and in its importers. So are the calls
+/// through such a global in its own module (upstream #2608), resolved or
+/// not, at their sites ([`crate::class_heads::python_global_call_sites`]).
+#[allow(clippy::too_many_arguments)]
 fn note_python_global_readers(
     project_root: &Path,
     store: &Store,
     scope: &ProjectScope,
     reindexed: &HashSet<String>,
+    stored_refs: bool,
     changed_names: &mut ChangedNames,
     dependent_sites: &mut BTreeMap<String, BTreeSet<ReferenceSite>>,
     dependent_fallbacks: &mut BTreeSet<String>,
@@ -4192,6 +4448,14 @@ fn note_python_global_readers(
             }
             if globals.is_empty() {
                 continue;
+            }
+            if !reindexed.contains(&module) {
+                sites.extend(crate::class_heads::python_global_call_sites(
+                    store,
+                    &module,
+                    &typable,
+                    stored_refs,
+                )?);
             }
             readers.insert(module.clone());
             let readers: Vec<String> = readers
@@ -4396,6 +4660,11 @@ fn reextract_into_store(
         relative,
         Some((file.language, source, &result.nodes)),
     )?;
+    changed_names.rust_modules.note(
+        store,
+        relative,
+        Some((file.language, source, &result.nodes)),
+    )?;
     changed_names.php.note(
         store,
         relative,
@@ -4405,6 +4674,7 @@ fn reextract_into_store(
     changed_names.class_heads.note(
         store,
         relative,
+        &old_nodes,
         Some((file.language, source, &result.nodes)),
     )?;
     changed_names.terraform.note(
@@ -4670,6 +4940,10 @@ struct ChangedNames {
     /// CamelCase path receiver of such a name is the project's or an outside
     /// type by it (W4-RS-03).
     rust_receiver_types: BTreeSet<String>,
+    /// What the changed files held that a Rust name in other files reads of
+    /// their module structure: `use`s, `mod`s, inline modules (upstream
+    /// #3014).
+    rust_modules: crate::rust_modules::RustModuleChanges,
     /// What the changed files held that a PHP call in other files reads:
     /// class, trait, interface and enum heads (W4-PHP-01).
     php: crate::php_heads::PhpChanges,
@@ -4780,6 +5054,7 @@ impl ChangedNames {
             crate::objc_heads::withdraw_marker(store)?;
             crate::go_heads::withdraw_marker(store)?;
             crate::rust_receivers::withdraw_marker(store)?;
+            crate::rust_modules::withdraw_marker(store)?;
             crate::php_heads::withdraw_marker(store)?;
             crate::class_heads::withdraw_marker(store)?;
             crate::terraform_wiring::withdraw_marker(store)?;
@@ -5008,25 +5283,32 @@ impl ChangedNames {
 
     /// Record each name whose nodes differ between `before` and `after` as a ref
     /// outside the file sees them, comparing the two sides as multisets of
-    /// [`candidate_key`]s.
+    /// [`candidate_key`]s, each with what scopes its node ([`ScopeHolders`])
+    /// and, for a Java type, whether its owner is a type
+    /// ([`ScopeHolders::owner_is_type`]).
     fn note_candidates(&mut self, before: &[Node], after: &[Node]) {
         // No resolution reads a Dart import node (W4-DART-02; see
         // `reextract_into_store`): an edited directive touches nothing by its
         // URI.
         let candidate =
             |node: &&Node| !(node.language == Language::Dart && node.kind == NodeKind::Import);
-        let mut keys: BTreeMap<&str, (Vec<String>, Vec<String>)> = BTreeMap::new();
+        type Keyed = Vec<(String, Holders, Option<bool>)>;
+        let mut keys: BTreeMap<&str, (Keyed, Keyed)> = BTreeMap::new();
+        let holders = ScopeHolders::new(before);
         for node in before.iter().filter(candidate) {
-            keys.entry(&node.name)
-                .or_default()
-                .0
-                .push(candidate_key(node));
+            keys.entry(&node.name).or_default().0.push((
+                candidate_key(node),
+                holders.around(node),
+                holders.owner_is_type(node),
+            ));
         }
+        let holders = ScopeHolders::new(after);
         for node in after.iter().filter(candidate) {
-            keys.entry(&node.name)
-                .or_default()
-                .1
-                .push(candidate_key(node));
+            keys.entry(&node.name).or_default().1.push((
+                candidate_key(node),
+                holders.around(node),
+                holders.owner_is_type(node),
+            ));
         }
         let mut touched: HashSet<&str> = HashSet::new();
         for (name, (mut old, mut new)) in keys {
@@ -5088,6 +5370,132 @@ impl ChangedNames {
     }
 }
 
+/// How many steps out through a node's qualified name the nearest function
+/// or method of its file whose lines hold it sits, and the nearest Java
+/// field or constant or Kotlin or Scala field, constant or variable: what
+/// `candidate_scope` (`codegraph-resolve`) reads to keep a node from a ref in
+/// another file, which no [`candidate_key`] records. A class a property's
+/// initializer declares keeps its key when a type of the same name takes
+/// its lines (`static Runnable built = () -> { class L {} }` →
+/// `static class built { class L {} }`), and only this pair moves.
+type Holders = (Option<usize>, Option<usize>);
+
+/// One file's functions, methods and JVM properties by qualified name, and
+/// its nodes but namespaces and files by qualified name.
+struct ScopeHolders<'a> {
+    by_qualified: HashMap<&'a str, Vec<&'a Node>>,
+    named: HashMap<&'a str, Vec<&'a Node>>,
+}
+
+impl<'a> ScopeHolders<'a> {
+    fn new(nodes: &'a [Node]) -> Self {
+        let mut by_qualified: HashMap<&str, Vec<&Node>> = HashMap::new();
+        let mut named: HashMap<&str, Vec<&Node>> = HashMap::new();
+        for node in nodes {
+            if is_callable(node) || is_jvm_property(node) {
+                by_qualified
+                    .entry(node.qualified_name.as_str())
+                    .or_default()
+                    .push(node);
+            }
+            if !matches!(node.kind, NodeKind::Namespace | NodeKind::File) {
+                named
+                    .entry(node.qualified_name.as_str())
+                    .or_default()
+                    .push(node);
+            }
+        }
+        Self {
+            by_qualified,
+            named,
+        }
+    }
+
+    /// For a Java class, interface or enum, whether the node of its owner's
+    /// qualified name that owns it is a Java type, chosen as `owner_in_file`
+    /// (`codegraph-resolve`) chooses: the one whose span, lines and columns,
+    /// holds it, a Java type first; with none, a Java type of that name, else
+    /// the first by line. Whether a bare name reaches a Java type nested in
+    /// its file turns on this alone, which neither its [`candidate_key`] nor
+    /// its [`Holders`] records: a class moving at its line between an enum
+    /// constant's body and a nested type of the constant's name
+    /// (`built { class L { } }, X; interface built { }` →
+    /// `built { }, X; interface built { class L { } }`) changes only this.
+    fn owner_is_type(&self, node: &Node) -> Option<bool> {
+        if node.language != Language::Java || !is_java_type(node) {
+            return None;
+        }
+        let (owner, _) = node.qualified_name.rsplit_once("::")?;
+        let holds = |holder: &Node| {
+            (holder.start_line, holder.start_column) <= (node.start_line, node.start_column)
+                && (node.end_line, node.end_column) <= (holder.end_line, holder.end_column)
+        };
+        self.named
+            .get(owner)?
+            .iter()
+            .min_by(|a, b| {
+                (!holds(a), !is_java_type(a), a.start_line, &a.id).cmp(&(
+                    !holds(b),
+                    !is_java_type(b),
+                    b.start_line,
+                    &b.id,
+                ))
+            })
+            .map(|owner| is_java_type(owner))
+    }
+
+    /// The [`Holders`] of `node`, walking out through its qualified name as
+    /// `lexical_scope_of` and `property_scope_of` do.
+    fn around(&self, node: &Node) -> Holders {
+        let (mut callable, mut property) = (None, None);
+        let mut qualified = node.qualified_name.as_str();
+        let mut steps = 0;
+        while let Some((up, _)) = qualified.rsplit_once("::") {
+            qualified = up;
+            steps += 1;
+            for holder in self.by_qualified.get(qualified).into_iter().flatten() {
+                if holder.start_line <= node.start_line && holder.end_line >= node.end_line {
+                    if is_callable(holder) {
+                        callable.get_or_insert(steps);
+                    } else {
+                        property.get_or_insert(steps);
+                    }
+                }
+            }
+            if callable.is_some() && property.is_some() {
+                break;
+            }
+        }
+        (callable, property)
+    }
+}
+
+fn is_callable(node: &Node) -> bool {
+    matches!(node.kind, NodeKind::Function | NodeKind::Method)
+}
+
+/// A Java class, interface or enum, as `is_java_type_kind`
+/// (`codegraph-resolve`) reads its kind.
+fn is_java_type(node: &Node) -> bool {
+    matches!(
+        node.kind,
+        NodeKind::Class | NodeKind::Interface | NodeKind::Enum
+    )
+}
+
+/// A JVM declaration whose initializer the extractor walks with it on the
+/// stack, as `is_jvm_property` (`codegraph-resolve`) reads it.
+fn is_jvm_property(node: &Node) -> bool {
+    match node.language {
+        Language::Java => matches!(node.kind, NodeKind::Field | NodeKind::Constant),
+        Language::Kotlin | Language::Scala => matches!(
+            node.kind,
+            NodeKind::Field | NodeKind::Constant | NodeKind::Variable
+        ),
+        _ => false,
+    }
+}
+
 /// Whether C# `source` may declare an extension method: a parameter list
 /// that opens with a `this` parameter, attributes allowed before it
 /// (`IsEnum(this Type type)`). Over-approximates (`if (this is X)`), which
@@ -5132,9 +5540,20 @@ fn positioned_candidate_keys(nodes: &[Node]) -> BTreeMap<&str, Vec<String>> {
 /// A node as a ref in ANOTHER file sees it during resolution: every field but
 /// its id, its position and its timestamp. Two nodes with equal keys are
 /// interchangeable candidates for such a ref wherever they sit in their own
-/// file, since name matching reads a candidate's line only when the candidate
-/// shares the ref's file. A node that cannot be serialized keys by its id, so a
-/// move still counts as a change.
+/// file but for what holds them. For a ref in another file, name matching
+/// reads a candidate's position only to find the nodes of the candidate's
+/// file that hold it: the nearest function, method or JVM property whose
+/// lines hold it, which can scope it ([`Holders`], which
+/// [`ChangedNames::note_candidates`] reads apart), and, for a nested Java
+/// type, the node of its owner's qualified name whose span, lines and
+/// columns, holds it, which decides whether it is nested (`owner_in_file`,
+/// `codegraph-resolve`): a same-named type that opens on its line after it
+/// (`built { class L { } }, X; interface built { }`) does not hold it. Which
+/// same-named node comes first is never read. A class moving at its line
+/// between an enum constant's body and such a type moves neither key nor
+/// [`Holders`], only whether its owner is a type, which
+/// [`ScopeHolders::owner_is_type`] records apart. A node that cannot be
+/// serialized keys by its id, so a move still counts as a change.
 pub(crate) fn candidate_key(node: &Node) -> String {
     let mut key = node.clone();
     key.id.clear();
@@ -5262,6 +5681,94 @@ pub(crate) mod tests {
         /// `destinations` when a dependent's navigation calls were.
         static NAVIGATION_STEPS: std::cell::RefCell<Vec<&'static str>> =
             const { std::cell::RefCell::new(Vec::new()) };
+        /// The package and import names the Java head lane read from the
+        /// scopes of the files writing a moved name on this thread, each
+        /// time it hashed one or built its keys.
+        static JAVA_WRITER_SCOPE_NAMES: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+        /// The writer scope keys sets the Java head lane holds on this
+        /// thread, and the most it held at once.
+        static JAVA_WRITER_KEYS: std::cell::Cell<(usize, usize)> =
+            const { std::cell::Cell::new((0, 0)) };
+        /// The stored Java head rows the syncs on this thread read with
+        /// their scopes.
+        static JAVA_SCOPED_ROWS_READ: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+        /// The Java types of seed names the Java head lane holds on this
+        /// thread, each name's before and after the changes, and the most
+        /// it held at once.
+        static JAVA_NAMESAKES_HELD: std::cell::Cell<(usize, usize)> =
+            const { std::cell::Cell::new((0, 0)) };
+        /// The writer scope keys the Java head lane kept on this thread for
+        /// comparing meanings, summed over the writer files.
+        static JAVA_WRITER_KEYS_KEPT: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+    }
+
+    pub(crate) fn note_java_writer_keys_kept(keys: usize) {
+        JAVA_WRITER_KEYS_KEPT.with(|kept| kept.set(kept.get() + keys));
+    }
+
+    /// The writer scope keys kept since the last call.
+    fn take_java_writer_keys_kept() -> usize {
+        JAVA_WRITER_KEYS_KEPT.with(|kept| kept.replace(0))
+    }
+
+    pub(crate) fn note_java_namesakes_built(types: usize) {
+        JAVA_NAMESAKES_HELD.with(|held| {
+            let (alive, most) = held.get();
+            held.set((alive + types, most.max(alive + types)));
+        });
+    }
+
+    pub(crate) fn note_java_namesakes_dropped(types: usize) {
+        JAVA_NAMESAKES_HELD.with(|held| {
+            let (alive, most) = held.get();
+            held.set((alive - types, most));
+        });
+    }
+
+    /// The most seed name types held at once since the last call.
+    fn take_java_namesakes_held_at_once() -> usize {
+        JAVA_NAMESAKES_HELD.with(|held| held.replace((0, 0)).1)
+    }
+
+    pub(crate) fn note_java_scoped_row_read() {
+        JAVA_SCOPED_ROWS_READ.with(|read| read.set(read.get() + 1));
+    }
+
+    /// The stored rows read with their scopes since the last call.
+    fn take_java_scoped_rows_read() -> usize {
+        JAVA_SCOPED_ROWS_READ.with(|read| read.replace(0))
+    }
+
+    pub(crate) fn note_java_writer_keys_built() {
+        JAVA_WRITER_KEYS.with(|keys| {
+            let (alive, most) = keys.get();
+            keys.set((alive + 1, most.max(alive + 1)));
+        });
+    }
+
+    pub(crate) fn note_java_writer_keys_dropped(sets: usize) {
+        JAVA_WRITER_KEYS.with(|keys| {
+            let (alive, most) = keys.get();
+            keys.set((alive - sets, most));
+        });
+    }
+
+    /// The most writer scope keys sets held at once since the last call.
+    fn take_java_writer_keys_held_at_once() -> usize {
+        JAVA_WRITER_KEYS.with(|keys| keys.replace((0, 0)).1)
+    }
+
+    pub(crate) fn note_java_writer_scope(scope: &codegraph_resolve::java_scope::HeadScope) {
+        let names = 1 + scope.single.len() + scope.demand.len();
+        JAVA_WRITER_SCOPE_NAMES.with(|read| read.set(read.get() + names));
+    }
+
+    /// The writer scope names read since the last call.
+    fn take_java_writer_scope_names() -> usize {
+        JAVA_WRITER_SCOPE_NAMES.with(|read| read.replace(0))
     }
 
     pub(crate) fn note_navigation(step: &'static str) {
@@ -5647,6 +6154,29 @@ pub(crate) mod tests {
             _outside: outside,
             expected,
         }
+    }
+
+    /// An incremental sync's writer auto-checkpoints at the WAL valve, in
+    /// pages, not every 1000 pages: the sync's closing TRUNCATE checkpoint
+    /// folds what it writes. No test of this crate sets `CODEGRAPH_NO_WAL_DEFER`.
+    #[test]
+    fn an_incremental_sync_writer_defers_auto_checkpoints_to_the_valve() {
+        let dir = TestDir::new("sync-wal-defer");
+        let paths = index_paths(dir.path()).unwrap();
+        let SyncWriter::Incremental(store) = open_sync_writer(&paths, None).unwrap() else {
+            panic!("a published Current namespace opens for an incremental sync");
+        };
+        let pragma = |name: &str| -> i64 {
+            store
+                .connection()
+                .query_row(&format!("PRAGMA {name}"), [], |row| row.get(0))
+                .unwrap()
+        };
+        let valve_pages = i64::try_from(codegraph_store::wal_valve_threshold_bytes()).unwrap()
+            / pragma("page_size");
+        assert_eq!(pragma("wal_autocheckpoint"), valve_pages.max(1000));
+        assert_eq!(pragma("synchronous"), 1, "synchronous stays NORMAL");
+        store.finish_current_mutation().unwrap();
     }
 
     /// Whatever order the probes finish in, the full inventory must report
@@ -7294,6 +7824,769 @@ pub(crate) mod tests {
         assert_eq!(edge_projection(&db), expected);
     }
 
+    /// A sync of an index whose Java marker is current re-resolves only
+    /// what its lanes call for: the marker is read before the sync's first
+    /// change withdraws it, so an unrelated edit re-resolves no other Java
+    /// file, and an edge a test removed by hand from one stays removed.
+    #[test]
+    fn a_java_sync_with_the_marker_current_re_resolves_no_unrelated_file() {
+        let version = Some(crate::java_heads::VERSION.to_string());
+        let dir = TestDir::new("java-heads-current");
+        let db = default_db_path(dir.path()).unwrap();
+        let initial = [
+            JAVA_ROOT,
+            JAVA_OTHER,
+            JAVA_BASE_ROOT,
+            JAVA_CHILD,
+            JAVA_SPARE,
+        ];
+        write_files(dir.path(), &initial);
+        sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+        assert_eq!(java_marker(&db), version);
+        let rows = head_rows(&db);
+        {
+            let store = Store::open(&db).unwrap();
+            let dropped = store
+                .connection()
+                .execute(
+                    "DELETE FROM edges WHERE kind = 'calls' AND target = (SELECT id FROM nodes \
+                     WHERE name = 'assist' AND qualified_name = 'app::Root::assist')",
+                    [],
+                )
+                .unwrap();
+            assert_eq!(dropped, 1, "the call edge removed by hand");
+        }
+        let without = edge_projection(&db);
+        write_files(dir.path(), &[JAVA_SPARE_EDITED]);
+        sync_changed_paths(dir.path(), &db, ["src/app/Spare.java"]).unwrap();
+        assert_eq!(java_marker(&db), version);
+        assert_eq!(head_rows(&db), rows);
+        assert!(
+            !edge_projection(&db)
+                .iter()
+                .any(|edge| edge.contains("Child::go -[calls]-> src/app/Root.java")),
+            "an unrelated edit re-resolved Child.java: {:#?}",
+            edge_projection(&db)
+        );
+        assert_eq!(
+            edge_projection(&db)
+                .into_iter()
+                .filter(|edge| !edge.contains("Spare"))
+                .collect::<Vec<_>>(),
+            without
+                .into_iter()
+                .filter(|edge| !edge.contains("Spare"))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    const JAVA_TB_OWN: (&str, &str) = (
+        "src/o/Own.java",
+        "package o;\n\npublic class Own {\n    public interface Reader {\n    }\n}\n",
+    );
+    const JAVA_TB_A_TOP: (&str, &str) = (
+        "src/a/Top.java",
+        "package a;\n\nimport o.Own;\n\npublic class Top extends Own {\n}\n",
+    );
+    /// A headless `Top` of no package read in package `zz`: its text block
+    /// holds a line `package zz;`.
+    const JAVA_TB_TOP: (&str, &str) = (
+        "src/n/Top.java",
+        "public class Top {\n    String s = \"\"\"\n        package zz;\n        \"\"\";\n}\n",
+    );
+    const JAVA_TB_TOP_PLAIN: (&str, &str) = (
+        "src/n/Top.java",
+        "public class Top {\n    String s = \"\"\"\n        pack zz;\n        \"\"\";\n}\n",
+    );
+    const JAVA_TB_MID: (&str, &str) = ("src/Mid.java", "public class Mid extends Top {\n}\n");
+    const JAVA_TB_ANON: (&str, &str) = (
+        "src/Anon.java",
+        "public class Anon {\n    Object make() {\n        return new Mid() {\n            Reader r() { return null; }\n        };\n    }\n}\n",
+    );
+
+    /// An index whose Java head rows are of the previous version, which
+    /// recorded no file's package as resolution reads it, rebuilds them on
+    /// its next sync: the edit that moves the package a headless namesake is
+    /// read in (a text block's `package zz;` line going) ends where a fresh
+    /// index does, the anonymous class no longer inheriting `Own`'s `Reader`.
+    #[test]
+    fn an_index_of_java_head_rows_recording_no_read_package_rebuilds_them() {
+        let version = Some(crate::java_heads::VERSION.to_string());
+        let dir = TestDir::new("java-heads-read-package");
+        let db = default_db_path(dir.path()).unwrap();
+        let initial = [
+            JAVA_TB_OWN,
+            JAVA_TB_A_TOP,
+            JAVA_TB_TOP,
+            JAVA_TB_MID,
+            JAVA_TB_ANON,
+        ];
+        write_files(dir.path(), &initial);
+        sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+        assert_eq!(java_marker(&db), version);
+        assert!(
+            edge_projection(&db)
+                .iter()
+                .any(|edge| edge.contains("<Mid$anon@3>::r -[references]-> src/o/Own.java")),
+            "the anonymous class inherits `Reader` while `Top` is read in `zz`"
+        );
+        // The rows a previous version wrote: none records a read package.
+        {
+            let store = Store::open(&db).unwrap();
+            for (key, value) in head_rows(&db) {
+                if value.contains("read_package") {
+                    store.delete_project_metadata(&key).unwrap();
+                }
+            }
+            store
+                .set_project_metadata(crate::java_heads::VERSION_KEY, "2")
+                .unwrap();
+        }
+        write_files(dir.path(), &[JAVA_TB_TOP_PLAIN]);
+        sync_changed_paths(dir.path(), &db, ["src/n/Top.java"]).unwrap();
+        assert_eq!(java_marker(&db), version);
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges(
+                "java-heads-read-package-fresh",
+                &[
+                    JAVA_TB_OWN,
+                    JAVA_TB_A_TOP,
+                    JAVA_TB_TOP_PLAIN,
+                    JAVA_TB_MID,
+                    JAVA_TB_ANON
+                ]
+            )
+        );
+    }
+
+    /// The files a sync refreshed whole, and those it refreshed at sites.
+    fn whole_and_site_refreshes() -> (Vec<String>, Vec<String>) {
+        let (whole, sites): (Vec<_>, Vec<_>) = take_dependent_refreshes()
+            .into_iter()
+            .partition(|refresh| refresh.whole);
+        (
+            whole.into_iter().map(|refresh| refresh.file).collect(),
+            sites.into_iter().map(|refresh| refresh.file).collect(),
+        )
+    }
+
+    const JAVA_TOKEN: (&str, &str) = (
+        "src/app/Token.java",
+        "package app;\n\npublic class Token<T> {\n    public Object type() { return null; }\n}\n",
+    );
+    const JAVA_TOKEN_RENAMED: (&str, &str) = (
+        "src/app/Token.java",
+        "package app;\n\npublic class TokenRenamed<T> {\n    public Object type() { return null; }\n}\n",
+    );
+    const JAVA_TOKEN_SUB: (&str, &str) = (
+        "src/app/Sub.java",
+        "package app;\n\npublic class Sub extends Token<String> {\n    void go() {\n        type();\n    }\n}\n",
+    );
+    const JAVA_TOKEN_USE: (&str, &str) = (
+        "src/app/Use.java",
+        "package app;\n\npublic class Use {\n    Object make() {\n        return new Token<String>() { }.type();\n    }\n\n    void other() {\n        make();\n    }\n}\n",
+    );
+
+    /// A Java type whose head names nothing contributes no name to an
+    /// ancestor walk, so renaming one moves no walk of the anonymous classes
+    /// instantiating it, or of its subclasses: the sync sends the anonymous
+    /// class's file nowhere whole (its references to the renamed type still
+    /// go back by site; the subclass's file goes whole by the class-head
+    /// lane, W5-07, whose seed the renamed type is) and ends where a fresh
+    /// index does.
+    #[test]
+    fn a_headless_java_type_renamed_sends_no_anonymous_class_file_whole() {
+        let dir = TestDir::new("java-headless-renamed");
+        let db = default_db_path(dir.path()).unwrap();
+        let initial = [JAVA_TOKEN, JAVA_TOKEN_SUB, JAVA_TOKEN_USE];
+        write_files(dir.path(), &initial);
+        sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+        take_dependent_refreshes();
+        write_files(dir.path(), &[JAVA_TOKEN_RENAMED]);
+        sync_changed_paths(dir.path(), &db, ["src/app/Token.java"]).unwrap();
+        let (whole, _) = whole_and_site_refreshes();
+        assert!(
+            !whole.iter().any(|file| file == "src/app/Use.java"),
+            "files sent whole: {whole:?}"
+        );
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges(
+                "java-headless-renamed-fresh",
+                &[JAVA_TOKEN_RENAMED, JAVA_TOKEN_SUB, JAVA_TOKEN_USE]
+            )
+        );
+        write_files(dir.path(), &[JAVA_TOKEN]);
+        sync_changed_paths(dir.path(), &db, ["src/app/Token.java"]).unwrap();
+        let (whole, _) = whole_and_site_refreshes();
+        assert!(
+            !whole.iter().any(|file| file == "src/app/Use.java"),
+            "files sent whole: {whole:?}"
+        );
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges(
+                "java-headless-renamed-back-fresh",
+                &[JAVA_TOKEN, JAVA_TOKEN_SUB, JAVA_TOKEN_USE]
+            )
+        );
+    }
+
+    const JAVA_NS_OWN: (&str, &str) = (
+        "src/o/Own.java",
+        "package o;\n\npublic class Own {\n    public interface Reader {\n    }\n}\n",
+    );
+    const JAVA_NS_A_TOP: (&str, &str) = (
+        "src/a/Top.java",
+        "package a;\n\nimport o.Own;\n\npublic class Top extends Own {\n}\n",
+    );
+    const JAVA_NS_B_TOP: (&str, &str) = ("src/b/Top.java", "package b;\n\npublic class Top {\n}\n");
+    const JAVA_NS_MID: (&str, &str) = (
+        "src/c/Mid.java",
+        "package c;\n\npublic class Mid extends Top {\n}\n",
+    );
+    const JAVA_NS_MID_IMPORTING: (&str, &str) = (
+        "src/c/Mid.java",
+        "package c;\n\nimport a.Top;\n\npublic class Mid extends Top {\n}\n",
+    );
+    /// The anonymous class instantiating `Mid` reads the nested `Reader`;
+    /// `other` and `helper` are outside it.
+    const JAVA_NS_LEAF: (&str, &str) = (
+        "src/g/Leaf.java",
+        "package g;\n\nimport c.Mid;\n\npublic class Leaf {\n    Object make() {\n        return new Mid() {\n            Reader r() { return null; }\n        };\n    }\n\n    void other() {\n        helper();\n    }\n\n    void helper() { }\n}\n",
+    );
+    const JAVA_NS_C_TOP: (&str, &str) = ("src/c/Top.java", "package c;\n\npublic class Top {\n}\n");
+    const JAVA_NS_D_TOP: (&str, &str) = ("src/d/Top.java", "package d;\n\npublic class Top {\n}\n");
+
+    /// A headless `Top` appearing in `Mid`'s package narrows what `Mid`'s
+    /// `Top` means, so the anonymous class instantiating `Mid` loses `Own`'s
+    /// `Reader`: the sync re-resolves the references inside the types whose
+    /// walks pass `Mid`'s head, at their sites, so an edge outside them that
+    /// a test removed by hand stays removed. (`Mid`'s file and the other
+    /// `Top`s' go whole by the class-head lane, W5-07, whose seed the new
+    /// `Top` is.)
+    #[test]
+    fn a_headless_java_namesake_narrowing_a_head_re_resolves_the_sites_inside_its_dependents() {
+        let dir = TestDir::new("java-headless-narrows");
+        let db = default_db_path(dir.path()).unwrap();
+        let initial = [
+            JAVA_NS_OWN,
+            JAVA_NS_A_TOP,
+            JAVA_NS_B_TOP,
+            JAVA_NS_MID,
+            JAVA_NS_LEAF,
+        ];
+        write_files(dir.path(), &initial);
+        sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+        let removed = "src/g/Leaf.java:g::Leaf::other -[calls]-> src/g/Leaf.java:g::Leaf::helper";
+        {
+            let store = Store::open(&db).unwrap();
+            let dropped = store
+                .connection()
+                .execute(
+                    "DELETE FROM edges WHERE kind = 'calls' AND target = (SELECT id FROM nodes \
+                     WHERE qualified_name = 'g::Leaf::helper')",
+                    [],
+                )
+                .unwrap();
+            assert_eq!(dropped, 1, "the call edge removed by hand");
+        }
+        take_dependent_refreshes();
+        write_files(dir.path(), &[JAVA_NS_C_TOP]);
+        sync_changed_paths(dir.path(), &db, ["src/c/Top.java"]).unwrap();
+        let (whole, sites) = whole_and_site_refreshes();
+        assert!(
+            !whole.iter().any(|file| file == "src/g/Leaf.java"),
+            "files sent whole: {whole:?}"
+        );
+        assert!(
+            sites.iter().any(|file| file == "src/g/Leaf.java"),
+            "the anonymous class's sites: {sites:?}"
+        );
+        let fresh = fresh_edges(
+            "java-headless-narrows-fresh",
+            &[
+                JAVA_NS_OWN,
+                JAVA_NS_A_TOP,
+                JAVA_NS_B_TOP,
+                JAVA_NS_MID,
+                JAVA_NS_LEAF,
+                JAVA_NS_C_TOP,
+            ],
+        );
+        assert!(
+            fresh.iter().any(|edge| edge.starts_with(removed)),
+            "{fresh:#?}"
+        );
+        assert_eq!(
+            edge_projection(&db),
+            fresh
+                .into_iter()
+                .filter(|edge| !edge.starts_with(removed))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// A headless `Top` appearing in a package no head writing `Top` reaches
+    /// moves no written name's meaning (`Mid` imports `a.Top`), so the Java
+    /// head lane re-resolves nothing: the anonymous class's file is not
+    /// refreshed at all. (`Mid`'s file and the other `Top`s' go whole by the
+    /// class-head lane, W5-07, whose seed the new `Top` is.)
+    #[test]
+    fn a_headless_java_namesake_out_of_every_heads_reach_re_resolves_no_dependent() {
+        let dir = TestDir::new("java-headless-out-of-reach");
+        let db = default_db_path(dir.path()).unwrap();
+        let initial = [
+            JAVA_NS_OWN,
+            JAVA_NS_A_TOP,
+            JAVA_NS_B_TOP,
+            JAVA_NS_MID_IMPORTING,
+            JAVA_NS_LEAF,
+        ];
+        write_files(dir.path(), &initial);
+        sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+        take_dependent_refreshes();
+        write_files(dir.path(), &[JAVA_NS_D_TOP]);
+        sync_changed_paths(dir.path(), &db, ["src/d/Top.java"]).unwrap();
+        let (whole, sites) = whole_and_site_refreshes();
+        assert!(
+            !whole
+                .iter()
+                .chain(&sites)
+                .any(|file| file == "src/g/Leaf.java"),
+            "the anonymous class's file was refreshed: whole {whole:?}, sites {sites:?}"
+        );
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges(
+                "java-headless-out-of-reach-fresh",
+                &[
+                    JAVA_NS_OWN,
+                    JAVA_NS_A_TOP,
+                    JAVA_NS_B_TOP,
+                    JAVA_NS_MID_IMPORTING,
+                    JAVA_NS_LEAF,
+                    JAVA_NS_D_TOP,
+                ]
+            )
+        );
+    }
+
+    const JAVA_TOKEN_USE_HELPER: (&str, &str) = (
+        "src/app/Use.java",
+        "package app;\n\npublic class Use {\n    Object make() {\n        return new Token<String>() {\n            void m() {\n                helper();\n            }\n        };\n    }\n\n    void helper() { }\n}\n",
+    );
+
+    /// Renaming a headless type moves no walk of the anonymous classes
+    /// instantiating it, so the Java head lane re-resolves nothing inside
+    /// them: a call in one's body that a test removed by hand stays
+    /// removed (the references to the renamed type go back by site).
+    #[test]
+    fn a_headless_java_type_renamed_re_resolves_nothing_inside_its_anonymous_classes() {
+        let dir = TestDir::new("java-headless-renamed-inside");
+        let db = default_db_path(dir.path()).unwrap();
+        let initial = [JAVA_TOKEN, JAVA_TOKEN_USE_HELPER];
+        write_files(dir.path(), &initial);
+        sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+        let removed = "src/app/Use.java:app::Use::make::<Token$anon@5>::m -[calls]-> src/app/Use.java:app::Use::helper";
+        assert!(
+            edge_projection(&db)
+                .iter()
+                .any(|edge| edge.starts_with(removed)),
+            "{:#?}",
+            edge_projection(&db)
+        );
+        {
+            let store = Store::open(&db).unwrap();
+            let dropped = store
+                .connection()
+                .execute(
+                    "DELETE FROM edges WHERE kind = 'calls' AND target = (SELECT id FROM nodes \
+                     WHERE qualified_name = 'app::Use::helper')",
+                    [],
+                )
+                .unwrap();
+            assert_eq!(dropped, 1, "the call edge removed by hand");
+        }
+        write_files(dir.path(), &[JAVA_TOKEN_RENAMED]);
+        sync_changed_paths(dir.path(), &db, ["src/app/Token.java"]).unwrap();
+        let fresh = fresh_edges(
+            "java-headless-renamed-inside-fresh",
+            &[JAVA_TOKEN_RENAMED, JAVA_TOKEN_USE_HELPER],
+        );
+        assert!(
+            fresh.iter().any(|edge| edge.starts_with(removed)),
+            "{fresh:#?}"
+        );
+        assert_eq!(
+            edge_projection(&db),
+            fresh
+                .into_iter()
+                .filter(|edge| !edge.starts_with(removed))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// A head's meaning that moves only among types whose heads write
+    /// nothing moves no walk: once the text block's package line goes,
+    /// `Mid` in package `zz` means both headless `Top`s instead of the one
+    /// read in `zz`, and the Java head lane re-resolves nothing inside the
+    /// anonymous class instantiating `Mid`, so a call there that a test
+    /// removed by hand stays removed.
+    #[test]
+    fn a_java_meaning_moving_among_headless_types_re_resolves_nothing() {
+        let dir = TestDir::new("java-headless-meaning");
+        let db = default_db_path(dir.path()).unwrap();
+        let b_top = ("src/b/Top.java", "package b;\n\npublic class Top {\n}\n");
+        let mid = (
+            "src/zz/Mid.java",
+            "package zz;\n\npublic class Mid extends Top {\n}\n",
+        );
+        let leaf = (
+            "src/g/Leaf.java",
+            "package g;\n\nimport zz.Mid;\n\npublic class Leaf {\n    Object make() {\n        return new Mid() {\n            void m() {\n                helper();\n            }\n        };\n    }\n\n    void helper() { }\n}\n",
+        );
+        let initial = [b_top, JAVA_TB_TOP, mid, leaf];
+        write_files(dir.path(), &initial);
+        sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+        let removed = "src/g/Leaf.java:g::Leaf::make::<Mid$anon@7>::m -[calls]-> src/g/Leaf.java:g::Leaf::helper";
+        assert!(
+            edge_projection(&db)
+                .iter()
+                .any(|edge| edge.starts_with(removed)),
+            "{:#?}",
+            edge_projection(&db)
+        );
+        {
+            let store = Store::open(&db).unwrap();
+            let dropped = store
+                .connection()
+                .execute(
+                    "DELETE FROM edges WHERE kind = 'calls' AND target = (SELECT id FROM nodes \
+                     WHERE qualified_name = 'g::Leaf::helper')",
+                    [],
+                )
+                .unwrap();
+            assert_eq!(dropped, 1, "the call edge removed by hand");
+        }
+        write_files(dir.path(), &[JAVA_TB_TOP_PLAIN]);
+        sync_changed_paths(dir.path(), &db, ["src/n/Top.java"]).unwrap();
+        let fresh = fresh_edges(
+            "java-headless-meaning-fresh",
+            &[b_top, JAVA_TB_TOP_PLAIN, mid, leaf],
+        );
+        assert!(
+            fresh.iter().any(|edge| edge.starts_with(removed)),
+            "{fresh:#?}"
+        );
+        assert_eq!(
+            edge_projection(&db),
+            fresh
+                .into_iter()
+                .filter(|edge| !edge.starts_with(removed))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// A headless file declaring again every name the heads of two files
+    /// of many on-demand imports extend changes the types of each name, so
+    /// the Java head lane asks, for each name, what its writers' scopes
+    /// mean by it. It reads each writer file's package and imports a fixed
+    /// number of times however many of the names its heads write: here
+    /// once, for that file's scope keys.
+    #[test]
+    fn a_java_namesake_change_reads_each_writer_scope_a_fixed_number_of_times() {
+        const IMPORTS: usize = 2_000;
+        const NAMES: usize = 300;
+        const WRITERS: usize = 2;
+        const READS_PER_SCOPE: usize = 1;
+        let declaring = |package: &str| {
+            let mut text = format!("package {package};\n\n");
+            for j in 0..NAMES {
+                text.push_str(&format!("class N{j} {{\n}}\n"));
+            }
+            text
+        };
+        let writing = |file: usize| {
+            let mut text = format!("package q{file};\n\n");
+            for k in 0..IMPORTS {
+                text.push_str(&format!("import z{k}.*;\n"));
+            }
+            text.push('\n');
+            for j in 0..NAMES {
+                text.push_str(&format!("class C{j} extends N{j} {{\n}}\n"));
+            }
+            text
+        };
+        let (a, b, x) = (declaring("a"), declaring("b"), declaring("x"));
+        let writers: Vec<(String, String)> = (0..WRITERS)
+            .map(|file| (format!("src/q{file}/Big.java"), writing(file)))
+            .collect();
+        let mut initial = vec![
+            ("src/a/All.java", a.as_str()),
+            ("src/b/All.java", b.as_str()),
+        ];
+        initial.extend(
+            writers
+                .iter()
+                .map(|(path, text)| (path.as_str(), text.as_str())),
+        );
+        let dir = TestDir::new("java-namesake-writer-scopes");
+        let db = default_db_path(dir.path()).unwrap();
+        write_files(dir.path(), &initial);
+        sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+        take_java_writer_scope_names();
+        let added = ("src/x/All.java", x.as_str());
+        write_files(dir.path(), &[added]);
+        sync_changed_paths(dir.path(), &db, [added.0]).unwrap();
+        let read = take_java_writer_scope_names();
+        let bound = READS_PER_SCOPE * WRITERS * (1 + IMPORTS);
+        assert!(
+            read > 0 && read <= bound,
+            "writer scope names read: {read}, bound {bound}"
+        );
+        initial.push(added);
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges("java-namesake-writer-scopes-fresh", &initial)
+        );
+    }
+
+    /// A headless file declaring again the name the heads of many files,
+    /// each in its own package with its own on-demand imports, extend
+    /// changes that name's types, so the Java head lane asks what each
+    /// writer file's scope means by it. It holds the keys of one writer
+    /// scope at a time, however many distinct scopes write the name.
+    #[test]
+    fn a_java_namesake_change_holds_one_writer_scopes_keys_at_a_time() {
+        const WRITERS: usize = 40;
+        const IMPORTS: usize = 30;
+        const HELD_AT_ONCE: usize = 1;
+        let writing = |file: usize| {
+            let mut text = format!("package q{file};\n\n");
+            for k in 0..IMPORTS {
+                text.push_str(&format!("import z{file}_{k}.*;\n"));
+            }
+            text.push_str(&format!("\nclass C{file} extends N0 {{\n}}\n"));
+            text
+        };
+        let writers: Vec<(String, String)> = (0..WRITERS)
+            .map(|file| (format!("src/q{file}/W.java"), writing(file)))
+            .collect();
+        let mut initial = vec![
+            ("src/a/All.java", "package a;\n\nclass N0 {\n}\n"),
+            ("src/b/All.java", "package b;\n\nclass N0 {\n}\n"),
+        ];
+        initial.extend(
+            writers
+                .iter()
+                .map(|(path, text)| (path.as_str(), text.as_str())),
+        );
+        let dir = TestDir::new("java-namesake-writer-keys");
+        let db = default_db_path(dir.path()).unwrap();
+        write_files(dir.path(), &initial);
+        sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+        take_java_writer_scope_names();
+        take_java_writer_keys_held_at_once();
+        let added = ("src/x/All.java", "package x;\n\nclass N0 {\n}\n");
+        write_files(dir.path(), &[added]);
+        sync_changed_paths(dir.path(), &db, [added.0]).unwrap();
+        assert!(take_java_writer_scope_names() > 0, "no writer scope read");
+        let held = take_java_writer_keys_held_at_once();
+        assert!(
+            held <= HELD_AT_ONCE,
+            "writer scope keys sets held at once: {held}, bound {HELD_AT_ONCE}"
+        );
+        initial.push(added);
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges("java-namesake-writer-keys-fresh", &initial)
+        );
+    }
+
+    /// A headless file declaring again the name the heads of two files
+    /// extend changes that name's types, so the Java head lane reads what
+    /// those files' scopes mean by it. Beside the changed file's own old
+    /// row, it reads only those two stored rows with their scopes, however
+    /// many other files' heads name something under their own imports.
+    #[test]
+    fn a_java_namesake_change_reads_only_the_writer_rows_with_their_scopes() {
+        const WRITERS: usize = 2;
+        const OTHERS: usize = 60;
+        const IMPORTS: usize = 30;
+        let file = |package: &str, owner: &str, class: &str, base: &str| {
+            let mut text = format!("package {package};\n\n");
+            for k in 0..IMPORTS {
+                text.push_str(&format!("import {owner}{k}.*;\n"));
+            }
+            text.push_str(&format!("\nclass {class} extends {base} {{\n}}\n"));
+            text
+        };
+        let mut files: Vec<(String, String)> = (0..WRITERS)
+            .map(|w| {
+                (
+                    format!("src/q{w}/W.java"),
+                    file(&format!("q{w}"), &format!("z{w}_"), &format!("C{w}"), "N0"),
+                )
+            })
+            .collect();
+        files.extend((0..OTHERS).map(|u| {
+            (
+                format!("src/r{u}/O.java"),
+                file(
+                    &format!("r{u}"),
+                    &format!("y{u}_"),
+                    &format!("D{u}"),
+                    "Base",
+                ),
+            )
+        }));
+        let mut initial = vec![
+            ("src/a/All.java", "package a;\n\nclass N0 {\n}\n"),
+            ("src/b/All.java", "package b;\n\nclass N0 {\n}\n"),
+        ];
+        initial.extend(
+            files
+                .iter()
+                .map(|(path, text)| (path.as_str(), text.as_str())),
+        );
+        let dir = TestDir::new("java-namesake-scoped-rows");
+        let db = default_db_path(dir.path()).unwrap();
+        write_files(dir.path(), &initial);
+        sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+        take_java_writer_scope_names();
+        take_java_scoped_rows_read();
+        let added = ("src/x/All.java", "package x;\n\nclass N0 {\n}\n");
+        write_files(dir.path(), &[added]);
+        sync_changed_paths(dir.path(), &db, [added.0]).unwrap();
+        assert!(take_java_writer_scope_names() > 0, "no writer scope read");
+        let read = take_java_scoped_rows_read();
+        let bound = WRITERS + 1;
+        assert!(
+            read <= bound,
+            "stored rows read with their scopes: {read}, bound {bound}"
+        );
+        initial.push(added);
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges("java-namesake-scoped-rows-fresh", &initial)
+        );
+    }
+
+    /// A headless file declaring again the name the heads of many files
+    /// extend changes that name's types, so the Java head lane asks what
+    /// each writer file's scope means by it. Each file has many on-demand
+    /// imports of its own and one of the package declaring the name; of
+    /// each file's keys the lane keeps only that one, the only one a part
+    /// of the name can be seen through, however many the file has.
+    #[test]
+    fn a_java_namesake_change_keeps_only_the_writer_keys_a_part_is_seen_through() {
+        const WRITERS: usize = 40;
+        const IMPORTS: usize = 30;
+        const SEEN_PER_WRITER: usize = 1;
+        let writing = |file: usize| {
+            let mut text = format!("package q{file};\n\nimport a.*;\n");
+            for k in 0..IMPORTS {
+                text.push_str(&format!("import z{file}_{k}.*;\n"));
+            }
+            text.push_str(&format!("\nclass C{file} extends N0 {{\n}}\n"));
+            text
+        };
+        let writers: Vec<(String, String)> = (0..WRITERS)
+            .map(|file| (format!("src/q{file}/W.java"), writing(file)))
+            .collect();
+        let mut initial = vec![
+            ("src/a/All.java", "package a;\n\nclass N0 {\n}\n"),
+            ("src/b/All.java", "package b;\n\nclass N0 {\n}\n"),
+        ];
+        initial.extend(
+            writers
+                .iter()
+                .map(|(path, text)| (path.as_str(), text.as_str())),
+        );
+        let dir = TestDir::new("java-namesake-writer-keys-kept");
+        let db = default_db_path(dir.path()).unwrap();
+        write_files(dir.path(), &initial);
+        sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+        take_java_writer_scope_names();
+        take_java_writer_keys_kept();
+        let added = ("src/x/All.java", "package x;\n\nclass N0 {\n}\n");
+        write_files(dir.path(), &[added]);
+        sync_changed_paths(dir.path(), &db, [added.0]).unwrap();
+        assert!(take_java_writer_scope_names() > 0, "no writer scope read");
+        let kept = take_java_writer_keys_kept();
+        let bound = SEEN_PER_WRITER * WRITERS;
+        assert!(
+            kept > 0 && kept <= bound,
+            "writer scope keys kept: {kept}, bound {bound}"
+        );
+        initial.push(added);
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges("java-namesake-writer-keys-kept-fresh", &initial)
+        );
+    }
+
+    /// A headless file declaring again every name the heads of two files
+    /// extend, each name already declared in three packages, changes the
+    /// types of each name, so the Java head lane compares what both
+    /// writer files mean by each name before and after. It holds one
+    /// name's types at a time, however many names the two files write.
+    #[test]
+    fn a_java_namesake_change_holds_one_names_types_at_a_time() {
+        const PACKAGES: usize = 3;
+        const NAMES: usize = 200;
+        const WRITERS: usize = 2;
+        let declaring = |package: &str| {
+            let mut text = format!("package {package};\n\n");
+            for j in 0..NAMES {
+                text.push_str(&format!("class N{j} {{\n}}\n"));
+            }
+            text
+        };
+        let writing = |file: usize| {
+            let mut text = format!("package q{file};\n\nimport p0.*;\n\n");
+            for j in 0..NAMES {
+                text.push_str(&format!("class C{j} extends N{j} {{\n}}\n"));
+            }
+            text
+        };
+        let declared: Vec<(String, String)> = (0..PACKAGES)
+            .map(|p| (format!("src/p{p}/All.java"), declaring(&format!("p{p}"))))
+            .collect();
+        let writers: Vec<(String, String)> = (0..WRITERS)
+            .map(|file| (format!("src/q{file}/Big.java"), writing(file)))
+            .collect();
+        let mut initial: Vec<(&str, &str)> = declared
+            .iter()
+            .chain(&writers)
+            .map(|(path, text)| (path.as_str(), text.as_str()))
+            .collect();
+        let dir = TestDir::new("java-namesake-types-held");
+        let db = default_db_path(dir.path()).unwrap();
+        write_files(dir.path(), &initial);
+        sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+        take_java_writer_scope_names();
+        take_java_namesakes_held_at_once();
+        let x = declaring("x");
+        let added = ("src/x/All.java", x.as_str());
+        write_files(dir.path(), &[added]);
+        sync_changed_paths(dir.path(), &db, [added.0]).unwrap();
+        assert!(take_java_writer_scope_names() > 0, "no writer scope read");
+        let held = take_java_namesakes_held_at_once();
+        let bound = PACKAGES + (PACKAGES + 1);
+        assert!(
+            held > 0 && held <= bound,
+            "seed name types held at once: {held}, bound {bound}"
+        );
+        initial.push(added);
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges("java-namesake-types-held-fresh", &initial)
+        );
+    }
+
     fn kotlin_marker(db: &Path) -> Option<String> {
         Store::open(db)
             .unwrap()
@@ -7786,8 +9079,67 @@ pub(crate) mod tests {
         write_files(dir.path(), &[CSHARP_SPARE_EDITED]);
         sync_changed_paths(dir.path(), &db, ["src/Lib/Spare.cs"]).unwrap();
         assert_eq!(csharp_marker(&db), version);
-        assert_eq!(csharp_rows(&db), rows);
+        // The edit gave `Spare` a method, which a row records; every other
+        // row is rebuilt as it was.
+        let (spare, rebuilt): (Vec<_>, Vec<_>) = csharp_rows(&db)
+            .into_iter()
+            .partition(|(key, _)| key == "csharp_surface:src/Lib/Spare.cs");
+        assert_eq!(rebuilt, rows);
+        assert!(
+            matches!(spare.as_slice(), [(_, row)] if row.contains("\"Count\"")),
+            "{spare:#?}"
+        );
         assert_eq!(edge_projection(&db), expected);
+    }
+
+    const CSHARP_WORKER_EMPTY: (&str, &str) = (
+        "src/App/Worker.cs",
+        "namespace App\n{\n    public class Worker\n    {\n    }\n}\n",
+    );
+    const CSHARP_WORKER_RUNS: (&str, &str) = (
+        "src/App/Worker.cs",
+        "namespace App\n{\n    public class Worker\n    {\n        public void Run() { }\n    }\n}\n",
+    );
+    const CSHARP_WORKER_USES: (&str, &str) = (
+        "src/App/Consumer.cs",
+        "using System.Threading.Tasks;\n\nnamespace App\n{\n    public class Consumer\n    {\n        public Task Start(Worker worker) => Task.Run(worker.Run);\n\n        public void Go(Worker worker) { worker.Run(); }\n    }\n}\n",
+    );
+
+    /// A C# method that comes wakes the references parked on its name in
+    /// unchanged files (a method group `worker.Run`, a call `worker.Run()`)
+    /// one by one, however many share the name: none of those files is
+    /// re-resolved whole, and the graph is a fresh index's.
+    #[test]
+    fn a_csharp_method_that_comes_retries_the_parked_references_alone() {
+        let (dir, db) = fully_indexed(
+            "csharp-method-rows",
+            &[CSHARP_WORKER_EMPTY, CSHARP_WORKER_USES],
+        );
+        take_dependent_refreshes();
+
+        write_files(dir.path(), &[CSHARP_WORKER_RUNS]);
+        sync_changed_paths(dir.path(), &db, ["src/App/Worker.cs"]).unwrap();
+        let whole: Vec<DependentRefresh> = take_dependent_refreshes()
+            .into_iter()
+            .filter(|refresh| refresh.whole)
+            .collect();
+        assert_eq!(whole, [], "no file is re-resolved whole");
+        let edges = edge_projection(&db);
+        assert_eq!(
+            edges,
+            fresh_edges(
+                "csharp-method-rows-fresh",
+                &[CSHARP_WORKER_RUNS, CSHARP_WORKER_USES]
+            )
+        );
+        for from in ["Consumer::Start", "Consumer::Go"] {
+            assert!(
+                edges
+                    .iter()
+                    .any(|edge| edge.contains(from) && edge.contains("App::Worker::Run")),
+                "{from}: {edges:#?}"
+            );
+        }
     }
 
     fn member_marker(db: &Path) -> Option<String> {
@@ -8983,6 +10335,187 @@ pub(crate) mod tests {
         assert_eq!(class_heads_marker(&db), version);
         assert_eq!(class_head_rows(&db), rows);
         assert_eq!(edge_projection(&db), expected);
+    }
+
+    /// A Python entry of a class-head row records the base list read whole
+    /// (`27c904b0`): an index whose marker is the version before, whose row
+    /// for a wrapped list holds no base (as the three-line reading wrote
+    /// it), rebuilds every row on its next sync, with an unrelated edit, so
+    /// a later sync that re-resolves the call through the class reads its
+    /// base, as a fresh index does.
+    #[test]
+    fn an_index_at_the_previous_class_head_version_rebuilds_its_python_rows() {
+        let base = (
+            "pkg/base.py",
+            "class Base:\n    @classmethod\n    def create(cls):\n        return cls()\n",
+        );
+        let base_edited = (
+            "pkg/base.py",
+            "class Base:\n    @classmethod\n    def create(cls):\n        return cls()\n\n    def extra(self):\n        return 1\n",
+        );
+        let child = (
+            "pkg/child.py",
+            "from pkg.base import Base\n\n\nclass Child(\n    Base,\n):\n    pass\n",
+        );
+        let service = (
+            "pkg/service.py",
+            "from pkg.child import Child\n\n\ndef make():\n    return Child.create()\n",
+        );
+        let dir = TestDir::new("class-heads-previous-version");
+        let db = default_db_path(dir.path()).unwrap();
+        let initial = [base, child, service, PY_SPARE];
+        write_files(dir.path(), &initial);
+        sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+        let rows = class_head_rows(&db);
+        {
+            let store = Store::open(&db).unwrap();
+            let stale = crate::class_heads::HeadsRow {
+                entries: vec![crate::class_heads::HeadEntry {
+                    language: codegraph_core::types::Language::Python,
+                    name: "Child".to_string(),
+                    heads: Vec::new(),
+                }],
+            };
+            store
+                .set_project_metadata(&crate::class_heads::row_key(child.0), &stale.encode())
+                .unwrap();
+            store
+                .set_project_metadata(crate::class_heads::VERSION_KEY, "2")
+                .unwrap();
+        }
+        write_files(dir.path(), &[PY_SPARE_EDITED]);
+        sync_changed_paths(dir.path(), &db, [PY_SPARE_EDITED.0]).unwrap();
+        assert_eq!(
+            class_heads_marker(&db),
+            Some(crate::class_heads::VERSION.to_string())
+        );
+        assert_eq!(class_head_rows(&db), rows);
+
+        write_files(dir.path(), &[base_edited]);
+        sync_changed_paths(dir.path(), &db, [base_edited.0]).unwrap();
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges(
+                "class-heads-previous-version-fresh",
+                &[base_edited, child, service, PY_SPARE_EDITED]
+            )
+        );
+        assert!(
+            edge_projection(&db)
+                .iter()
+                .any(|edge| edge
+                    .starts_with("pkg/service.py:make -[calls]-> pkg/base.py:Base::create")),
+            "{:#?}",
+            edge_projection(&db)
+        );
+    }
+
+    /// Upstream #2608: under the marker a full index wrote, a sync that gives
+    /// a class the method an unchanged module calls through its module-level
+    /// instance re-resolves that module from its stored references, at the
+    /// sites of the calls through the instance, not whole: its other calls
+    /// are not resolved again however many there are. With the stored
+    /// references not standing in, the module goes whole.
+    #[test]
+    fn a_class_gaining_a_method_re_resolves_only_the_calls_through_its_instances() {
+        let mut module = String::from(
+            "from scene import SceneService\n\n_svc = SceneService()\n\n\ndef remove(obj):\n    _svc.delete(obj)\n\n\ndef noise():\n",
+        );
+        for index in 0..200 {
+            module.push_str(&format!("    helper{index}({index})\n"));
+        }
+        let scene = (
+            "scene.py",
+            "class SceneService:\n    def purge(self):\n        return 1\n",
+        );
+        let scene_gains = (
+            "scene.py",
+            "class SceneService:\n    def purge(self):\n        return 1\n\n    def delete(self, obj):\n        return obj\n",
+        );
+        let reaches = |db: &Path| {
+            edge_projection(db).iter().any(|edge| {
+                edge.starts_with("svc.py:remove -[calls]-> scene.py:SceneService::delete")
+            })
+        };
+
+        let (dir, db) = fully_indexed("python-instance-call-sites", &[scene, ("svc.py", &module)]);
+        take_dependent_refreshes();
+        write_files(dir.path(), &[scene_gains]);
+        sync_changed_paths(dir.path(), &db, ["scene.py"]).unwrap();
+        assert!(reaches(&db), "{:#?}", edge_projection(&db));
+        assert_eq!(take_dependent_refreshes(), [refresh("svc.py", true, false)]);
+
+        let dir = TestDir::new("python-instance-call-sites-unstored");
+        let db = default_db_path(dir.path()).unwrap();
+        write_files(dir.path(), &[scene, ("svc.py", &module)]);
+        sync_changed_paths(dir.path(), &db, ["scene.py", "svc.py"]).unwrap();
+        assert_eq!(stored_refs_marker(&db), None);
+        take_dependent_refreshes();
+        write_files(dir.path(), &[scene_gains]);
+        sync_changed_paths(dir.path(), &db, ["scene.py"]).unwrap();
+        assert!(reaches(&db), "{:#?}", edge_projection(&db));
+        assert_eq!(take_dependent_refreshes(), [refresh("svc.py", false, true)]);
+    }
+
+    /// Upstream `cd04b21a`: a Python base's type argument is no supertype,
+    /// so a class-head row records `Repo(Base[User])` as `Base` alone. An
+    /// edit of the type argument alone (`Base[User]` to `Base[Account]`)
+    /// changes no row, so the sync re-resolves the files with an edge into
+    /// the edited one (`class Child(Repo)`) and no file a walk through its
+    /// head reaches: the class-name call through the subclass, in a module
+    /// with no edge into the edited file, is not resolved again, and stays
+    /// where a fresh index puts it.
+    #[test]
+    fn a_python_type_argument_edit_re_resolves_no_class_name_call_below_it() {
+        let base = (
+            "pkg/base.py",
+            "class Base:\n    @classmethod\n    def load(cls):\n        return cls()\n",
+        );
+        let models = (
+            "pkg/models.py",
+            "class User:\n    @classmethod\n    def save(cls):\n        return 1\n\n\nclass Account:\n    @classmethod\n    def save(cls):\n        return 2\n",
+        );
+        let repo = (
+            "pkg/repo.py",
+            "from pkg.base import Base\nfrom pkg.models import Account, User\n\n\nclass Repo(Base[User]):\n    pass\n",
+        );
+        let repo_edited = (
+            "pkg/repo.py",
+            "from pkg.base import Base\nfrom pkg.models import Account, User\n\n\nclass Repo(Base[Account]):\n    pass\n",
+        );
+        let child = (
+            "pkg/child.py",
+            "from pkg.repo import Repo\n\n\nclass Child(Repo):\n    pass\n",
+        );
+        let caller = (
+            "pkg/caller.py",
+            "from pkg.child import Child\n\n\ndef load():\n    return Child.load()\n\n\ndef save():\n    return Child.save()\n",
+        );
+        let files = [base, models, repo, child, caller];
+        let (dir, db) = fully_indexed("python-type-argument-edit", &files);
+        let rows = class_head_rows(&db);
+        take_dependent_refreshes();
+        write_files(dir.path(), &[repo_edited]);
+        sync_changed_paths(dir.path(), &db, [repo.0]).unwrap();
+        assert_eq!(
+            take_dependent_refreshes(),
+            [refresh("pkg/child.py", true, false)]
+        );
+        assert_eq!(class_head_rows(&db), rows);
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges(
+                "python-type-argument-edit-fresh",
+                &[base, models, repo_edited, child, caller]
+            )
+        );
+        assert!(
+            edge_projection(&db).iter().any(
+                |edge| edge.starts_with("pkg/caller.py:load -[calls]-> pkg/base.py:Base::load")
+            ),
+            "{:#?}",
+            edge_projection(&db)
+        );
     }
 
     fn metadata(db: &Path, key: &str) -> Option<String> {
@@ -13587,6 +15120,127 @@ pub(crate) mod tests {
                 "unrelated unresolved row {before_name} must retain row identity"
             );
         }
+    }
+
+    /// A body edit of one Rust file leaves the Rust module lane nothing to
+    /// do for another: the unrelated file's parked references keep their
+    /// rows. A lane that read its marker after the first change would send
+    /// every Rust file whole (upstream #3014's lane).
+    #[test]
+    fn rust_module_lane_leaves_an_unrelated_rust_file_alone_on_a_body_edit() {
+        let dir = TestDir::new("watch-rust-modules-narrow");
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("src/lib.rs"), "mod a;\nmod b;\n").unwrap();
+        fs::write(
+            dir.path().join("src/a.rs"),
+            "pub fn x() -> u8 {\n    1\n}\n",
+        )
+        .unwrap();
+        let mut b = String::from("use crate::a::x;\n\npub fn consume() {\n");
+        for index in 0..200 {
+            b.push_str(&format!("    missing_{index:03}();\n"));
+        }
+        b.push_str("}\n");
+        fs::write(dir.path().join("src/b.rs"), b).unwrap();
+        let db = default_db_path(dir.path()).unwrap();
+        sync_changed_paths(
+            dir.path(),
+            &db,
+            ["Cargo.toml", "src/lib.rs", "src/a.rs", "src/b.rs"],
+        )
+        .unwrap();
+        let parked = |db: &Path| -> Vec<(String, i64)> {
+            let store = Store::open(db).unwrap();
+            let mut stmt = store
+                .connection()
+                .prepare(
+                    "SELECT reference_name, id FROM unresolved_refs \
+                     WHERE file_path = 'src/b.rs' AND reference_name LIKE 'missing_%' \
+                     ORDER BY reference_name, id",
+                )
+                .unwrap();
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        let before = parked(&db);
+        assert_eq!(before.len(), 200, "the fixture parks 200 calls");
+        fs::write(
+            dir.path().join("src/a.rs"),
+            "pub fn x() -> u8 {\n    2\n}\n",
+        )
+        .unwrap();
+        sync_changed_paths(dir.path(), &db, ["src/a.rs"]).unwrap();
+        assert_eq!(parked(&db), before, "src/b.rs was re-resolved");
+    }
+
+    /// A `use` from the standard library walks no module of the project:
+    /// one a sync adds (`use std::io;`) touches nothing a project module of
+    /// that name (`src/io.rs`) passes on, so the module paths parked on
+    /// those names stay as they are.
+    #[test]
+    fn rust_module_lane_leaves_a_project_namesake_of_a_std_module_alone() {
+        let dir = TestDir::new("watch-rust-modules-std");
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("src/lib.rs"), "mod io;\nmod b;\nmod c;\n").unwrap();
+        let mut io = String::new();
+        let mut b = String::from("pub fn consume() {\n");
+        for index in 0..200 {
+            io.push_str(&format!("pub fn helper_{index:03}() {{}}\n"));
+            b.push_str(&format!("    crate::nowhere::helper_{index:03}();\n"));
+        }
+        b.push_str("}\n");
+        fs::write(dir.path().join("src/io.rs"), io).unwrap();
+        fs::write(dir.path().join("src/b.rs"), b).unwrap();
+        fs::write(dir.path().join("src/c.rs"), "pub fn run() {}\n").unwrap();
+        let db = default_db_path(dir.path()).unwrap();
+        sync_changed_paths(
+            dir.path(),
+            &db,
+            [
+                "Cargo.toml",
+                "src/lib.rs",
+                "src/io.rs",
+                "src/b.rs",
+                "src/c.rs",
+            ],
+        )
+        .unwrap();
+        let parked = |db: &Path| -> Vec<(String, i64)> {
+            let store = Store::open(db).unwrap();
+            let mut stmt = store
+                .connection()
+                .prepare(
+                    "SELECT reference_name, id FROM unresolved_refs \
+                     WHERE file_path = 'src/b.rs' AND reference_name LIKE 'crate::nowhere::%' \
+                     ORDER BY reference_name, id",
+                )
+                .unwrap();
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        let before = parked(&db);
+        assert_eq!(before.len(), 200, "the fixture parks 200 module paths");
+        fs::write(
+            dir.path().join("src/c.rs"),
+            "use std::io;\n\npub fn run() {}\n",
+        )
+        .unwrap();
+        sync_changed_paths(dir.path(), &db, ["src/c.rs"]).unwrap();
+        assert_eq!(parked(&db), before, "src/b.rs was re-resolved");
     }
 
     #[test]

@@ -179,17 +179,27 @@ pub(crate) fn extract_local_export_aliases(content: &str) -> Vec<LocalExportAlia
         }
     }
     // CommonJS: `exports.setCharset = function setCharset(…)`,
-    // `module.exports.x = impl`.
+    // `module.exports.x = impl`, and a named class expression,
+    // `exports.Router = class Router {…}` (upstream #2499).
     let member = MEMBER.get_or_init(|| {
         Regex::new(&format!(
-            r"(?m)^[ \t]*(?:module\.)?exports\.({IDENT}){JS_SPACE}*={JS_SPACE}*(?:(?:async{JS_SPACE}+)?function{JS_SPACE}*\*?{JS_SPACE}*({IDENT}){JS_SPACE}*\(|({IDENT}){JS_SPACE}*;?[ \t]*$)"
+            r"(?m)^[ \t]*(?:module\.)?exports\.({IDENT}){JS_SPACE}*={JS_SPACE}*(?:(?:async{JS_SPACE}+)?function{JS_SPACE}*\*?{JS_SPACE}*({IDENT}){JS_SPACE}*\(|class{JS_SPACE}+({IDENT})|({IDENT}){JS_SPACE}*;?[ \t]*$)"
         ))
         .expect("commonjs member")
     });
     for captures in member.captures_iter(content) {
+        // `class extends Base` names no class (upstream's
+        // `class\s+(?!extends\b)`).
+        if captures
+            .get(3)
+            .is_some_and(|name| name.as_str() == "extends")
+        {
+            continue;
+        }
         let local = captures
             .get(2)
             .or_else(|| captures.get(3))
+            .or_else(|| captures.get(4))
             .expect("a local");
         out.push(LocalExportAlias {
             exported_name: captures[1].to_string(),
@@ -328,6 +338,22 @@ mod tests {
 
     fn pair(exported: &str, local: &str) -> (String, String) {
         (exported.to_string(), local.to_string())
+    }
+
+    /// Upstream #2499: a CommonJS member export of a named class expression
+    /// binds the exported name to the class; an anonymous one binds none.
+    #[test]
+    fn a_commonjs_member_export_of_a_named_class_expression_names_the_class() {
+        assert_eq!(
+            aliases(
+                "exports.Store = class StoreImpl {\n};\nmodule.exports.Plain = class extends Base {};\nmodule.exports.Router = class Router extends Base {};\nexports.Odd = class extendsFoo {};\n"
+            ),
+            vec![
+                pair("Store", "StoreImpl"),
+                pair("Router", "Router"),
+                pair("Odd", "extendsFoo"),
+            ]
+        );
     }
 
     /// Upstream `alias-binding.ts`, `extractLocalExportAliases`: a clause

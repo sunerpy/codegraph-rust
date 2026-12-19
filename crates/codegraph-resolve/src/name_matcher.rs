@@ -4,6 +4,37 @@
 //! `lower(name)` case handling, candidate ranking, ambiguity behavior, and the
 //! cross-language family gate — mirror the upstream exactly. Every strategy cites its
 //! upstream source range.
+//!
+//! Java and C# ask whether a type around a reference derives from an owner's
+//! name, all the way up (upstream #3188). A pass reads every type head of the
+//! language once ([`AncestorIndex`]), and a name no head writes is answered
+//! from it with one lookup. For any other name the reference site walks up
+//! from the types around it, breadth first and each type once, only until a
+//! type writing the name is found, and goes on from there for the site's next
+//! name ([`AncestorWalk`]); the walk goes with the site, and nothing is kept
+//! for a name or for a (name, type) pair. A written name's types are read once
+//! a pass, when a walk first reaches a head writing it, split into the parts a
+//! file can see them through, each part listed once and shared by every head
+//! whose file sees it. So, for one pass and one language, with no depth limit:
+//!
+//! - time: at most the sum, over the sites, of the ancestors each site's walk
+//!   reaches times the direct supertypes of each, plus reading the types of
+//!   each written name a walk reaches and choosing each (file, written name)
+//!   meaning it reaches once, a meaning choosing its parts by looking up the
+//!   fewer of its file's kept keys and its name's part keys in the other (at
+//!   most four for each type of the name), reading a file's keys (its package
+//!   and imports) once, when a meaning of it is first chosen, and the part
+//!   keys of every type of a written name with namesakes once, the first time
+//!   a file's keys or a name's parts are needed;
+//! - memory: the types and their heads' (file, written name) meanings, the
+//!   types listed in the parts read (each type is in at most five parts of its
+//!   own name: all of them, its package's, its own and its top-level owner's
+//!   single-type import, its owner's on-demand import), the parts each meaning
+//!   chose, the part keys of the types of the written names with namesakes,
+//!   each once, and of each file read only its keys that are among them, by
+//!   index, kept for the pass; and the walk of each site in progress (the
+//!   types it reached, the names they write, the parts it read), dropped
+//!   with the site.
 
 use crate::frameworks::fabric::is_view_manager_node;
 use crate::member_types::TYPE_ARGS;
@@ -29,7 +60,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// never gated, so resolved golden edges are unchanged.
 const AMBIGUOUS_NAME_CEILING: usize = 500;
 
-fn ambiguous_name_ceiling() -> usize {
+pub(crate) fn ambiguous_name_ceiling() -> usize {
     static CEILING: OnceLock<usize> = OnceLock::new();
     *CEILING.get_or_init(|| {
         std::env::var("CODEGRAPH_AMBIGUOUS_NAME_CEILING")
@@ -227,6 +258,20 @@ pub fn same_language_family(a: Language, b: Language) -> bool {
         Some(fa) => language_family(b) == Some(fa),
         None => false,
     }
+}
+
+/// Whether name matching ranks `a` and `b` as one language
+/// (`sameRankingLanguage`, upstream #3052). C, C++ and Objective-C files share
+/// one table of names: a C function is called by its bare name from C++ and
+/// Objective-C alike, and a `.h` file is C, C++ or Objective-C only as far
+/// as reading its text can tell. Every other language ranks as itself: its
+/// files reach each other's names through imports, and a name-only pick
+/// across TypeScript and TSX, or Java and Kotlin, went to a namesake in the
+/// next file more often than to the one meant (upstream #1662). Swift stays
+/// out, though its family is theirs.
+fn same_ranking_language(a: Language, b: Language) -> bool {
+    const C_LINKED: [Language; 3] = [Language::C, Language::Cpp, Language::ObjC];
+    a == b || (C_LINKED.contains(&a) && C_LINKED.contains(&b))
 }
 
 /// The code family of `lang` (`CODE_FAMILY`): a multi-language family, or a
@@ -445,6 +490,13 @@ fn is_reachable_within(
 /// reaching it by name depends on that no reference changes (W5-08), which
 /// a name's candidates keep for the pass ([`NameMatcherTables`]).
 fn candidate_scope(candidate: &Node, context: &dyn ResolutionContext) -> Option<(i64, i64)> {
+    // An anonymous class's member, Java's `new Listener() { … }` or
+    // Kotlin's `object : Listener { … }`, is named only inside the
+    // declaration holding the class; its overrides are reached through the
+    // type it implements (upstream #3051).
+    if let Some(scope) = crate::jvm_supertypes::anonymous_member_scope(candidate, context) {
+        return Some(scope);
+    }
     // A `val` / `const` declared in a function body is that body's alone, and
     // a Scala `val` filed under its class but written in a block of the
     // class body that block's (upstream #2193).
@@ -476,7 +528,9 @@ fn candidate_scope(candidate: &Node, context: &dyn ResolutionContext) -> Option<
     if matches!(candidate.language, Language::C | Language::Cpp) {
         return None;
     }
-    lexical_scope_of(candidate, context)
+    // What a JVM field's or property's code declares is filed under it,
+    // which no function encloses: its lines are the scope.
+    lexical_scope_of(candidate, context).or_else(|| property_scope_of(candidate, context))
 }
 
 /// The lines a variable declaration is in scope for when it is local
@@ -594,6 +648,67 @@ fn lexical_scope_of(candidate: &Node, context: &dyn ResolutionContext) -> Option
         return Some(container);
     }
     None
+}
+
+/// The lines of the innermost JVM property a declaration is filed under,
+/// walking out through its qualified name as [`lexical_scope_of`] does
+/// (`Holders::built` for `Holders::built::Local::Deep`): a Java field or
+/// constant, or a Kotlin or Scala field, constant or variable, of the
+/// candidate's own file whose lines hold it. The property's initializer (and
+/// a Kotlin property's delegate and accessors) is walked from it, so what
+/// that code declares is filed under it: a member of a Kotlin object
+/// expression (no anonymous class is built for one), a function an accessor
+/// declares, a class or record a lambda or block declares, an anonymous
+/// class, and what those nest. Each is in scope in the property's lines
+/// alone, never a bare name's guess from elsewhere.
+///
+/// The answer is kept for the pass by the candidate's id: a name heuristic
+/// asks it of every candidate of a name for each reference of that name, and
+/// the walk reads every node of each enclosing qualified name up to the
+/// package.
+fn property_scope_of(candidate: &Node, context: &dyn ResolutionContext) -> Option<(i64, i64)> {
+    if !matches!(
+        candidate.language,
+        Language::Java | Language::Kotlin | Language::Scala
+    ) {
+        return None;
+    }
+    context
+        .name_matcher_tables()
+        .property_scope(&candidate.id, || {
+            let mut qualified = candidate.qualified_name.as_str();
+            while let Some((up, _)) = qualified.rsplit_once("::") {
+                qualified = up;
+                let around = context
+                    .get_nodes_by_qualified_name_shared(qualified)
+                    .iter()
+                    .find(|property| {
+                        property.file_path == candidate.file_path
+                            && is_jvm_property(property)
+                            && property.start_line <= candidate.start_line
+                            && property.end_line >= candidate.end_line
+                    })
+                    .map(|property| (property.start_line, property.end_line));
+                if around.is_some() {
+                    return around;
+                }
+            }
+            None
+        })
+}
+
+/// Whether a node is a JVM declaration whose initializer the extractor walks
+/// with it on the stack: a Java field or constant, a Kotlin or Scala field,
+/// constant or variable.
+fn is_jvm_property(node: &Node) -> bool {
+    match node.language {
+        Language::Java => matches!(node.kind, NodeKind::Field | NodeKind::Constant),
+        Language::Kotlin | Language::Scala => matches!(
+            node.kind,
+            NodeKind::Field | NodeKind::Constant | NodeKind::Variable
+        ),
+        _ => false,
+    }
 }
 
 /// The lines of the first function or method of `file_path` named
@@ -721,6 +836,9 @@ type Memo<K, V> = std::sync::RwLock<HashMap<K, V>>;
 /// A name's candidates, each with its [`CandidateReach`].
 type NamedCandidates = Vec<(Arc<Node>, CandidateReach)>;
 
+/// The start and end lines of a file's functions and methods.
+type FunctionSpans = Arc<Vec<(i64, i64)>>;
+
 /// The name matcher's memos for one resolution pass (W5-08): what a call
 /// through a class name inherits, by the reference's language, the class
 /// name and the method name. The nodes do not change during a pass, so the
@@ -744,6 +862,17 @@ pub struct NameMatcherTables {
     holders: Memo<String, Arc<HoldersByPath>>,
     /// The declarations of a language and name that own methods.
     owners: Memo<(Language, String), Arc<Vec<Arc<Node>>>>,
+    /// The lines of the JVM property each candidate is filed under, by the
+    /// candidate's id ([`property_scope_of`]).
+    property_scopes: Memo<String, Option<(i64, i64)>>,
+    /// The Java ancestor memo ([`AncestorMemo`]).
+    java_ancestors: AncestorMemo,
+    /// What the receiver-word rule reads of a method's owner, by the owner's
+    /// qualified name ([`crate::kotlin_scope::OwnerWords`]).
+    owner_words: Memo<String, Arc<crate::kotlin_scope::OwnerWords>>,
+    /// The start and end lines of a file's functions and methods of a
+    /// language ([`enclosing_scope_start_line`]).
+    function_spans: Memo<(Language, String), FunctionSpans>,
 }
 
 /// Constants and variables by the path each is reached by, each path's in
@@ -752,6 +881,597 @@ pub(crate) type HoldersByPath = HashMap<String, Vec<Arc<Node>>>;
 
 /// The most answers a memo of the pass keeps before starting over.
 const INHERITED_MEMO_LIMIT: usize = 65_536;
+
+/// A type declaration's head as the ancestor walks read it: the type's
+/// qualified name and simple name, the scope its written names are read in
+/// (a Java head's file; the same one for every C# head) and the supertype
+/// names the head writes.
+#[derive(Debug)]
+pub(crate) struct TypeHead {
+    pub(crate) qualified_name: String,
+    pub(crate) name: String,
+    pub(crate) scope: String,
+    pub(crate) writes: Vec<String>,
+}
+
+/// The types of one simple name, as a head's scope narrows them
+/// ([`AncestorSource::read_namesakes`]): every one, by qualified name, and
+/// the parts a scope can see them through, by key. A name written in a head
+/// means the types of the parts its scope sees ([`AncestorSource::read_scope`]),
+/// or all of them when it sees none, as when the name has no parts.
+#[derive(Debug, Default)]
+pub(crate) struct Namesakes {
+    pub(crate) all: Vec<String>,
+    pub(crate) parts: HashMap<String, Vec<String>>,
+}
+
+/// What the ancestor walks read for one language.
+pub(crate) trait AncestorSource {
+    /// Every type declaration of the language, with what its head writes.
+    fn read_heads(&self) -> Vec<TypeHead>;
+    /// The types of the simple name `name` ([`Namesakes`]).
+    fn read_namesakes(&self, name: &str) -> Namesakes;
+    /// Each key of the parts a head of scope `scope` sees types through,
+    /// handed to `each` in turn.
+    fn read_scope(&self, scope: &str, each: &mut dyn FnMut(&str));
+    /// Each key of the parts the types of qualified names `types`, whose
+    /// heads are read in scope `scope`, are seen through among their
+    /// namesakes (the keys of [`Namesakes::parts`]), handed to `each` in
+    /// turn.
+    fn read_part_keys(&self, scope: &str, types: &[&str], each: &mut dyn FnMut(&str));
+}
+
+/// One name's types by index: `parts[0]` all of them, then each part a
+/// scope can see, by the index of its key ([`AncestorIndex::part_keys`]).
+#[derive(Debug)]
+struct NameParts {
+    parts: Vec<Box<[u32]>>,
+    keys: HashMap<u32, u32>,
+}
+
+/// A name written in heads of one scope: what it is, and, read when first
+/// needed, which of the name's parts ([`NameParts`]) it means.
+#[derive(Debug)]
+struct Meaning {
+    scope: u32,
+    name: u32,
+    parts: OnceLock<Box<[u32]>>,
+}
+
+/// One language's type heads for a pass, read once
+/// ([`AncestorSource::read_heads`]): each type, by qualified name, with an
+/// index, and the (scope, written name) meanings of its heads. Each written
+/// name's types ([`NameParts`]) are read when a walk first reaches a head
+/// writing the name, and each meaning's parts are chosen when a walk first
+/// reaches the meaning; both are shared by every type that writes the name
+/// in that scope, so a family of namesakes is listed once per part, not
+/// once per type that names it. A meaning chooses its parts from its
+/// scope's keys, read when a meaning of the scope is first chosen and kept
+/// for the pass, by index, only as far as they are part keys: keys some
+/// type of a written name with namesakes is seen through
+/// ([`Self::part_keys`]), the only keys that can choose a part, read once
+/// a pass the first time a scope's keys or a name's parts are. So a walk
+/// reads no name it does not reach, each scope's keys are read at most
+/// once a pass, and the pass holds of each scope read only the keys that
+/// can choose a part.
+#[derive(Debug, Default)]
+pub(crate) struct AncestorIndex {
+    ids: HashMap<String, u32>,
+    /// The names some head writes, each with an index.
+    names: HashMap<String, u32>,
+    name_text: Vec<String>,
+    scope_text: Vec<String>,
+    /// Each type's meanings, by index into `meanings`, each once.
+    heads: Vec<Box<[u32]>>,
+    meanings: Vec<Meaning>,
+    /// The types of the written names with namesakes (two or more
+    /// declarations), by the scope of each declaration's head, each
+    /// scope's in order: the types [`Self::part_keys`] reads the keys of.
+    namesake_types: Box<[(u32, Box<[u32]>)]>,
+    /// How many declarations [`Self::namesake_types`] lists, so many at
+    /// least the part keys hold one key each for.
+    namesake_count: usize,
+    /// Every key a type of [`Self::namesake_types`] is seen through among
+    /// its namesakes, each with an index, read once a pass when first
+    /// needed.
+    part_keys: OnceLock<HashMap<String, u32>>,
+    /// Each scope's keys that are part keys, by index, sorted, read when a
+    /// meaning of the scope is first chosen.
+    scope_part_keys: Vec<OnceLock<Box<[u32]>>>,
+    namesakes: Vec<OnceLock<NameParts>>,
+    /// The keys looked up to choose the meanings' parts
+    /// ([`Self::meaning_parts`]).
+    #[cfg(test)]
+    key_lookups: std::sync::atomic::AtomicUsize,
+    /// The scope keys the index holds, and the most it held at once.
+    #[cfg(test)]
+    scope_keys: (
+        std::sync::atomic::AtomicUsize,
+        std::sync::atomic::AtomicUsize,
+    ),
+    /// How many times a scope's keys were read.
+    #[cfg(test)]
+    scope_reads: std::sync::atomic::AtomicUsize,
+}
+
+impl AncestorIndex {
+    fn new(type_heads: Vec<TypeHead>) -> Self {
+        let mut index = Self::default();
+        // The written names first, in the order the heads write them, and
+        // how many declarations each has.
+        for head in &type_heads {
+            for written in &head.writes {
+                if !index.names.contains_key(written.as_str()) {
+                    let name = u32::try_from(index.name_text.len()).expect("under 2^32 names");
+                    index.names.insert(written.clone(), name);
+                    index.name_text.push(written.clone());
+                }
+            }
+        }
+        let head_names: Vec<Option<u32>> = type_heads
+            .iter()
+            .map(|head| index.names.get(head.name.as_str()).copied())
+            .collect();
+        let mut declared = vec![0u32; index.name_text.len()];
+        for &name in head_names.iter().flatten() {
+            declared[name as usize] = declared[name as usize].saturating_add(1);
+        }
+        let mut scope_ids: HashMap<String, u32> = HashMap::new();
+        let mut meaning_ids: HashMap<(u32, u32), u32> = HashMap::new();
+        let mut heads: Vec<Vec<u32>> = Vec::new();
+        let mut namesake_types: Vec<Vec<u32>> = Vec::new();
+        let mut namesake_count = 0usize;
+        // Heads come file by file, so a head's scope is most often the last one's.
+        let mut last_scope: Option<u32> = None;
+        for (head, name) in type_heads.into_iter().zip(head_names) {
+            let at = match index.ids.get(&head.qualified_name) {
+                Some(&at) => at,
+                None => {
+                    let at = u32::try_from(heads.len()).expect("under 2^32 types");
+                    index.ids.insert(head.qualified_name, at);
+                    heads.push(Vec::new());
+                    at
+                }
+            };
+            let has_namesakes = name.is_some_and(|name| declared[name as usize] >= 2);
+            if head.writes.is_empty() && !has_namesakes {
+                continue;
+            }
+            let scope = match last_scope {
+                Some(last) if index.scope_text[last as usize] == head.scope => last,
+                _ => *scope_ids.entry(head.scope).or_insert_with_key(|scope| {
+                    index.scope_text.push(scope.clone());
+                    namesake_types.push(Vec::new());
+                    u32::try_from(index.scope_text.len() - 1).expect("under 2^32 scopes")
+                }),
+            };
+            last_scope = Some(scope);
+            if has_namesakes {
+                namesake_types[scope as usize].push(at);
+                namesake_count += 1;
+            }
+            for written in head.writes {
+                let name = index.names[written.as_str()];
+                let meaning = *meaning_ids.entry((scope, name)).or_insert_with(|| {
+                    index.meanings.push(Meaning {
+                        scope,
+                        name,
+                        parts: OnceLock::new(),
+                    });
+                    u32::try_from(index.meanings.len() - 1).expect("under 2^32 meanings")
+                });
+                let meanings = &mut heads[at as usize];
+                if !meanings.contains(&meaning) {
+                    meanings.push(meaning);
+                }
+            }
+        }
+        index.heads = heads.into_iter().map(Vec::into_boxed_slice).collect();
+        index.namesake_types = namesake_types
+            .into_iter()
+            .zip(0u32..)
+            .filter(|(types, _)| !types.is_empty())
+            .map(|(mut types, scope)| {
+                types.sort_unstable();
+                types.dedup();
+                (scope, types.into_boxed_slice())
+            })
+            .collect();
+        index.namesake_count = namesake_count;
+        index.scope_part_keys = (0..index.scope_text.len())
+            .map(|_| OnceLock::new())
+            .collect();
+        index.namesakes = (0..index.name_text.len())
+            .map(|_| OnceLock::new())
+            .collect();
+        index
+    }
+
+    fn type_count(&self) -> usize {
+        self.heads.len()
+    }
+
+    /// The written name `name`'s types, read once a pass.
+    fn namesakes(&self, name: u32, source: &impl AncestorSource) -> &NameParts {
+        self.namesakes[name as usize].get_or_init(|| {
+            let read = source.read_namesakes(&self.name_text[name as usize]);
+            let by_index = |qualified: &[String]| -> Box<[u32]> {
+                let mut types: Vec<u32> = qualified
+                    .iter()
+                    .filter_map(|qualified| self.ids.get(qualified).copied())
+                    .collect();
+                types.sort_unstable();
+                types.dedup();
+                types.into_boxed_slice()
+            };
+            let mut parts = vec![by_index(&read.all)];
+            let mut keys = HashMap::with_capacity(read.parts.len());
+            if !read.parts.is_empty() {
+                let part_keys = self.part_keys(source);
+                for (key, qualified) in read.parts {
+                    let types = by_index(&qualified);
+                    if types.is_empty() {
+                        continue;
+                    }
+                    // A key no type of a written name with namesakes is
+                    // seen through is no scope's either.
+                    let Some(&key) = part_keys.get(&key) else {
+                        continue;
+                    };
+                    keys.insert(key, u32::try_from(parts.len()).expect("under 2^32 parts"));
+                    parts.push(types);
+                }
+            }
+            NameParts { parts, keys }
+        })
+    }
+
+    /// Every key a type of a written name with namesakes is seen through
+    /// among them ([`AncestorSource::read_part_keys`]), each with an index:
+    /// read once a pass, the first time a scope's keys or a name's parts
+    /// are.
+    fn part_keys(&self, source: &impl AncestorSource) -> &HashMap<String, u32> {
+        self.part_keys.get_or_init(|| {
+            let mut qualified: Vec<&str> = vec![""; self.heads.len()];
+            for (name, &at) in &self.ids {
+                qualified[at as usize] = name;
+            }
+            let mut keys: HashMap<String, u32> = HashMap::with_capacity(self.namesake_count);
+            let mut types: Vec<&str> = Vec::new();
+            for (scope, of_scope) in self.namesake_types.iter() {
+                types.clear();
+                types.extend(of_scope.iter().map(|&at| qualified[at as usize]));
+                source.read_part_keys(&self.scope_text[*scope as usize], &types, &mut |key| {
+                    if !keys.contains_key(key) {
+                        let at = u32::try_from(keys.len()).expect("under 2^32 part keys");
+                        keys.insert(key.to_string(), at);
+                    }
+                });
+            }
+            keys
+        })
+    }
+
+    /// The keys of the scope `scope` that are part keys
+    /// ([`Self::part_keys`]), by index, sorted: read once a pass, when a
+    /// meaning of the scope is first chosen. Its other keys see no part.
+    fn scope_keys(&self, scope: u32, source: &impl AncestorSource) -> &[u32] {
+        self.scope_part_keys[scope as usize].get_or_init(|| {
+            let part_keys = self.part_keys(source);
+            let mut kept: Vec<u32> = Vec::new();
+            source.read_scope(&self.scope_text[scope as usize], &mut |key| {
+                if let Some(&at) = part_keys.get(key) {
+                    kept.push(at);
+                }
+            });
+            kept.sort_unstable();
+            kept.dedup();
+            self.count_scope_keys_built(kept.len());
+            kept.into_boxed_slice()
+        })
+    }
+
+    /// The parts of its name the meaning `at` means, chosen once: those its
+    /// scope's keys see ([`Self::scope_keys`]), or all its name's types.
+    fn meaning_parts(&self, at: u32, source: &impl AncestorSource) -> (&NameParts, &[u32]) {
+        let meaning = &self.meanings[at as usize];
+        let namesakes = self.namesakes(meaning.name, source);
+        let parts = meaning.parts.get_or_init(|| {
+            if namesakes.keys.is_empty() {
+                Box::new([0])
+            } else {
+                self.parts_seen(namesakes, self.scope_keys(meaning.scope, source))
+            }
+        });
+        (namesakes, parts)
+    }
+
+    /// The parts of `namesakes` the part keys `seen` (sorted) see, or all
+    /// its types (part 0) when they see none, as when it has no parts. The
+    /// fewer of the keys and the name's part keys are looked up in the
+    /// other, so a file of many imports writing many names pays for neither
+    /// product.
+    fn parts_seen(&self, namesakes: &NameParts, seen: &[u32]) -> Box<[u32]> {
+        if namesakes.keys.is_empty() {
+            return Box::new([0]);
+        }
+        let mut parts: Vec<u32> = if seen.len() <= namesakes.keys.len() {
+            seen.iter()
+                .filter_map(|key| {
+                    self.count_key_lookup();
+                    namesakes.keys.get(key).copied()
+                })
+                .collect()
+        } else {
+            namesakes
+                .keys
+                .iter()
+                .filter_map(|(key, &part)| {
+                    self.count_key_lookup();
+                    seen.binary_search(key).is_ok().then_some(part)
+                })
+                .collect()
+        };
+        if parts.is_empty() {
+            parts.push(0);
+        }
+        parts.sort_unstable();
+        parts.dedup();
+        parts.into_boxed_slice()
+    }
+
+    #[cfg(test)]
+    fn count_key_lookup(&self) {
+        self.key_lookups
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(not(test))]
+    fn count_key_lookup(&self) {}
+
+    #[cfg(test)]
+    fn count_scope_keys_built(&self, keys: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let held = self.scope_keys.0.fetch_add(keys, Relaxed) + keys;
+        self.scope_keys.1.fetch_max(held, Relaxed);
+        self.scope_reads.fetch_add(1, Relaxed);
+    }
+
+    #[cfg(not(test))]
+    fn count_scope_keys_built(&self, _keys: usize) {}
+}
+
+/// A set of indexes below a known count: listed while small, then one bit
+/// each.
+#[derive(Debug)]
+enum Marks {
+    Few(Vec<u32>),
+    Many(Box<[u64]>),
+}
+
+/// How many indexes [`Marks`] lists before it takes a bit for each.
+const FEW_MARKS: usize = 32;
+
+impl Marks {
+    fn new() -> Self {
+        Self::Few(Vec::new())
+    }
+
+    fn contains(&self, at: u32) -> bool {
+        match self {
+            Self::Few(marked) => marked.contains(&at),
+            Self::Many(bits) => bits[at as usize / 64] & (1 << (at % 64)) != 0,
+        }
+    }
+
+    /// Mark `at`, below `count`; whether it was new.
+    fn insert(&mut self, at: u32, count: usize) -> bool {
+        match self {
+            Self::Few(marked) => {
+                if marked.contains(&at) {
+                    return false;
+                }
+                if marked.len() < FEW_MARKS {
+                    marked.push(at);
+                    return true;
+                }
+                let mut bits = vec![0u64; count.div_ceil(64)].into_boxed_slice();
+                for &old in marked.iter() {
+                    bits[old as usize / 64] |= 1 << (old % 64);
+                }
+                *self = Self::Many(bits);
+                self.insert(at, count)
+            }
+            Self::Many(bits) => {
+                let (word, bit) = (at as usize / 64, 1 << (at % 64));
+                let fresh = bits[word] & bit == 0;
+                bits[word] |= bit;
+                fresh
+            }
+        }
+    }
+}
+
+/// One reference site's walk up from the types around it
+/// ([`AncestorMemo::walk`]): breadth first, each type once, the names each
+/// type walked to writes kept as found. A question about a name walks on
+/// only until a type writing it is found; the next question goes on from
+/// there, and once nothing is left above, every answer is a lookup. The
+/// walk is the site's own and goes when the site does.
+#[derive(Debug)]
+pub(crate) struct AncestorWalk {
+    seen: Marks,
+    found: Marks,
+    /// The parts of more than one type read so far, by name and part.
+    read: HashSet<u64>,
+    /// The types walked to, in order; those from `next` on have not had
+    /// their supertypes read.
+    queue: Vec<u32>,
+    next: usize,
+}
+
+impl AncestorWalk {
+    fn visit(&mut self, index: &AncestorIndex, at: u32) {
+        if !self.seen.insert(at, index.type_count()) {
+            return;
+        }
+        self.queue.push(at);
+        for &meaning in &index.heads[at as usize] {
+            self.found
+                .insert(index.meanings[meaning as usize].name, index.name_text.len());
+        }
+    }
+
+    /// Whether a type walked to, the types the walk started from included,
+    /// writes the name `name` as a supertype: whether their ancestors, all
+    /// the way up, include it.
+    pub(crate) fn reaches(
+        &mut self,
+        memo: &AncestorMemo,
+        source: &impl AncestorSource,
+        name: &str,
+    ) -> bool {
+        let index = memo.index(source);
+        let Some(&target) = index.names.get(name) else {
+            return false;
+        };
+        let mut steps = 0usize;
+        let found = loop {
+            if self.found.contains(target) {
+                break true;
+            }
+            let Some(&below) = self.queue.get(self.next) else {
+                break false;
+            };
+            self.next += 1;
+            steps += 1;
+            for &meaning in &index.heads[below as usize] {
+                let (namesakes, parts) = index.meaning_parts(meaning, source);
+                for &part in parts {
+                    let types = &namesakes.parts[part as usize];
+                    let key =
+                        u64::from(index.meanings[meaning as usize].name) << 32 | u64::from(part);
+                    if types.len() > 1 && !self.read.insert(key) {
+                        continue;
+                    }
+                    steps += types.len();
+                    for &above in types.iter() {
+                        self.visit(index, above);
+                    }
+                }
+            }
+        };
+        memo.count_steps(steps);
+        found
+    }
+}
+
+/// One language's ancestor memo for a pass: the type heads, read once
+/// ([`AncestorIndex`]) and read without a lock after that. It keeps no
+/// answers: each reference site walks up from the types around it
+/// ([`AncestorMemo::walk`]) and drops its walk when it is done.
+#[derive(Debug, Default)]
+pub(crate) struct AncestorMemo {
+    index: OnceLock<AncestorIndex>,
+    /// The steps every walk of the pass took ([`AncestorWalk::reaches`]).
+    #[cfg(test)]
+    steps: std::sync::atomic::AtomicUsize,
+}
+
+impl AncestorMemo {
+    /// The pass's type heads, read on the first question.
+    fn index(&self, source: &impl AncestorSource) -> &AncestorIndex {
+        self.index
+            .get_or_init(|| AncestorIndex::new(source.read_heads()))
+    }
+
+    /// Whether some type head of the pass writes `name` as a supertype; when
+    /// none does, no type's ancestors include it.
+    pub(crate) fn is_written(&self, source: &impl AncestorSource, name: &str) -> bool {
+        self.index(source).names.contains_key(name)
+    }
+
+    /// A walk up from the types of qualified names `starts`, with the names
+    /// `instantiated` (what an anonymous class around a site instantiates)
+    /// found from the start.
+    pub(crate) fn walk<'q>(
+        &self,
+        source: &impl AncestorSource,
+        starts: impl IntoIterator<Item = &'q str>,
+        instantiated: impl IntoIterator<Item = &'q str>,
+    ) -> AncestorWalk {
+        let index = self.index(source);
+        let mut walk = AncestorWalk {
+            seen: Marks::new(),
+            found: Marks::new(),
+            read: HashSet::new(),
+            queue: Vec::new(),
+            next: 0,
+        };
+        for name in instantiated {
+            if let Some(&name) = index.names.get(name) {
+                walk.found.insert(name, index.name_text.len());
+            }
+        }
+        for start in starts {
+            if let Some(&at) = index.ids.get(start) {
+                walk.visit(index, at);
+            }
+        }
+        walk
+    }
+
+    #[cfg(test)]
+    fn count_steps(&self, steps: usize) {
+        self.steps
+            .fetch_add(steps, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(not(test))]
+    fn count_steps(&self, _steps: usize) {}
+
+    /// The steps every walk of the pass took: a type whose supertypes were
+    /// read, and each type a part it read listed.
+    #[cfg(test)]
+    pub(crate) fn steps(&self) -> usize {
+        self.steps.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How many written names' types and how many meanings the pass has
+    /// read.
+    #[cfg(test)]
+    pub(crate) fn entries(&self) -> (usize, usize) {
+        self.index.get().map_or((0, 0), |index| {
+            (
+                index
+                    .namesakes
+                    .iter()
+                    .filter(|namesakes| namesakes.get().is_some())
+                    .count(),
+                index
+                    .meanings
+                    .iter()
+                    .filter(|meaning| meaning.parts.get().is_some())
+                    .count(),
+            )
+        })
+    }
+}
+
+/// Whether the ancestors of the type `start`, all the way up, include one
+/// written `name` (upstream #3188 `javaAncestorNames` and
+/// `csharpAncestorNames`, asked of one name): whether `start`'s own head
+/// writes it, or the head of a type one of its ancestors' written names
+/// means. One walk up from `start` ([`AncestorMemo::walk`]).
+#[cfg(test)]
+pub(crate) fn ancestors_include(
+    memo: &AncestorMemo,
+    source: &impl AncestorSource,
+    start: &str,
+    name: &str,
+) -> bool {
+    memo.walk(source, [start], []).reaches(memo, source, name)
+}
 
 /// [`memo_or`] for a memo keyed by a string, read without allocating.
 fn memo_or_str<V: Clone>(memo: &Memo<String, V>, key: &str, compute: impl FnOnce() -> V) -> V {
@@ -792,6 +1512,11 @@ where
 impl NameMatcherTables {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The Java ancestor walk's memos for the pass.
+    pub(crate) fn java_ancestors(&self) -> &AncestorMemo {
+        &self.java_ancestors
     }
 
     /// [`inherited_class_method`] of the classes named `class` in
@@ -839,6 +1564,27 @@ impl NameMatcherTables {
         memo_or_str(&self.method_owners, name, || Arc::new(compute()))
     }
 
+    /// The functions' and methods' spans `compute` reads of `file` in
+    /// `language`, computed once per pass.
+    fn function_spans(
+        &self,
+        language: Language,
+        file: &str,
+        compute: impl FnOnce() -> Vec<(i64, i64)>,
+    ) -> FunctionSpans {
+        memo_or(&self.function_spans, (language, file.to_string()), || {
+            Arc::new(compute())
+        })
+    }
+
+    /// What the receiver-word rule reads of the owner `owner_qualified`,
+    /// computed once per pass.
+    fn owner_words(&self, owner_qualified: &str) -> Arc<crate::kotlin_scope::OwnerWords> {
+        memo_or_str(&self.owner_words, owner_qualified, || {
+            Arc::new(crate::kotlin_scope::OwnerWords::of(owner_qualified))
+        })
+    }
+
     /// The files holding a method named `name`, computed once per pass.
     fn method_files(
         &self,
@@ -869,6 +1615,16 @@ impl NameMatcherTables {
         memo_or(&self.owners, (language, name.to_string()), || {
             Arc::new(compute())
         })
+    }
+
+    /// The lines of the JVM property the node `id` is filed under, computed
+    /// once per pass.
+    fn property_scope(
+        &self,
+        id: &str,
+        compute: impl FnOnce() -> Option<(i64, i64)>,
+    ) -> Option<(i64, i64)> {
+        memo_or_str(&self.property_scopes, id, compute)
     }
 
     /// The nodes named `name`, as `nodes` lists them, each with its
@@ -2004,7 +2760,13 @@ fn receiver_names_owner(receiver: &str, method: &Node, context: &dyn ResolutionC
         };
         return crate::kotlin_scope::shares_receiver_word(receiver, &on);
     }
-    crate::kotlin_scope::shares_receiver_word(receiver, method)
+    // The owner's words, read once per pass: a standard name's call weighs
+    // every method of the name.
+    let Some((owner_qualified, _)) = method.qualified_name.rsplit_once("::") else {
+        return false;
+    };
+    let owner = context.name_matcher_tables().owner_words(owner_qualified);
+    crate::kotlin_scope::shares_owner_word(receiver, &owner)
 }
 
 /// A method of a test double (`MockedResponse`, `_FakeHTTPResponse`) the
@@ -2872,6 +3634,18 @@ pub fn match_by_exact_name(
     reference: &RefView,
     context: &dyn ResolutionContext,
 ) -> Option<ResolvedRef> {
+    match_by_exact_name_as(reference, context, None)
+}
+
+/// [`match_by_exact_name`] of a C# member named bare that was written after
+/// `this.` or `base.` (`csharp_self`): the name is judged as a bare C#
+/// name, and only a method of a type `csharp_self` admits answers it
+/// ([`crate::csharp_calls::SelfCallOwners`]).
+pub(crate) fn match_by_exact_name_as(
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+    csharp_self: Option<&crate::csharp_calls::SelfCallOwners>,
+) -> Option<ResolvedRef> {
     let bare_js = is_bare_js_call(reference, context);
     let bare_php = crate::php_scope::is_bare_php_call(reference, context);
     let lua_bare = crate::lua_scope::is_lua_bare_call(reference);
@@ -2998,6 +3772,9 @@ pub fn match_by_exact_name(
     let java_bare = crate::java_scope::is_java_bare_call(reference);
     let java_call_scope = OnceCell::new();
     let java_type_site = crate::java_scope::JavaTypeSite::new(reference);
+    // A bare C# type name's nested candidates, judged from one site
+    // (upstream #2220).
+    let csharp_nested_site = crate::csharp_types::CsharpNestedSite::new(reference);
     // A bare Ruby call inside a class reaches its ancestry (upstream #2147),
     // a bare CFML call in a component its `extends` chain (#2148).
     let ruby_bare = crate::ruby_scope::is_ruby_bare_call(reference);
@@ -3013,9 +3790,10 @@ pub fn match_by_exact_name(
     let kotlin_std_chain = crate::kotlin_scope::std_chain_receiver(reference, context);
     let scala_bare = crate::scala_scope::is_scala_bare_call(reference);
     let csharp_type_ref = crate::csharp_types::is_csharp_type_ref(reference, context);
-    // A bare C# name whose line shows no receiver (upstream #2151).
+    // A bare C# name whose line shows no receiver (upstream #2151), or one
+    // written after `this.` or `base.`.
     let csharp_bare = crate::csharp_types::is_csharp_bare_name(reference)
-        && has_no_receiver_on_line(reference, context);
+        && (csharp_self.is_some() || has_no_receiver_on_line(reference, context));
     // How a bare-named Swift call is written decides what it can mean
     // (upstream #2170).
     let swift_shape = crate::swift_scope::swift_call_shape(reference, context);
@@ -3045,7 +3823,19 @@ pub fn match_by_exact_name(
                 )
             })
         })
-        .filter(|n| node_is_eligible_target(reference.reference_kind, n))
+        // A Kotlin object expression's `instantiates` names a supertype too:
+        // okhttp's `object : CookieJar { … }` is no `OverrideParam.CookieJar`
+        // entry (upstream #3051).
+        .filter(|n| {
+            let kind = if reference.language == Language::Kotlin
+                && reference.reference_kind == EdgeKind::Instantiates
+            {
+                EdgeKind::Extends
+            } else {
+                reference.reference_kind
+            };
+            node_is_eligible_target(kind, n)
+        })
         // A Scala type position (`Arbitrary[B]`) never names a method: an
         // `implicit def A: Order[A]` shares its name with half of cats' type
         // parameters (upstream #2123). Nor does a kind-projector placeholder
@@ -3220,16 +4010,21 @@ pub fn match_by_exact_name(
         // (upstream #2121).
         .filter(|n| !csharp_type_ref || crate::csharp_types::can_name_in_type_position(n))
         // A bare C# name is a member of the types around it, of their bases
-        // or of a static using's type (upstream #2151).
+        // or of a static using's type (upstream #2151); one after `this.` or
+        // `base.` is a method of the nearest type declaring it.
         .filter(|n| {
-            !csharp_bare || crate::csharp_types::is_csharp_member_in_scope(n, reference, context)
+            !csharp_bare
+                || match csharp_self {
+                    Some(owners) => owners.admits(n, context),
+                    None => crate::csharp_types::is_csharp_member_in_scope(n, reference, context),
+                }
         })
         // A C# type name is a type its namespaces can see, and a nested one
         // only from inside its owner, ahead of the ranking, so a visible
         // namesake wins (upstream #2216, #2220).
         .filter(|n| {
             !crate::csharp_types::is_csharp_bare_type_candidate(n, reference)
-                || (crate::csharp_types::is_csharp_nested_type_in_scope(n, reference, context)
+                || (csharp_nested_site.reaches(n, context)
                     && (n.file_path == reference.file_path
                         || crate::csharp_types::is_csharp_type_visible(n, reference, context)))
         })
@@ -3253,6 +4048,12 @@ pub fn match_by_exact_name(
         })
         .cloned()
         .collect();
+    // A supertype a TS/JS module names bare without importing it is its own
+    // declaration or a global one, never another module's or a namespace's,
+    // ahead of the ranking, so a global `interface Window` in a `declare
+    // global` still wins (upstream #2726).
+    let candidates =
+        crate::ts_global_scope::ts_global_type_candidates(reference, candidates, context);
     let candidates = if kotlin_bare {
         kotlin_site.lexical(candidates, context)
     } else if dart_bare {
@@ -3278,20 +4079,38 @@ pub fn match_by_exact_name(
     if candidates.is_empty() {
         return None;
     }
+    // A C# `this.` or `base.` call whose overload the declaring type and its
+    // bases leave in doubt: the pick is ranked and scored among their
+    // overloads, and a lone candidate is no proof of one.
+    let csharp_doubt = csharp_self.and_then(crate::csharp_calls::SelfCallOwners::in_doubt);
 
-    // Branch on the PRE-FILTER count. The single-candidate shortcut skips
-    // `find_best_match`, and with it the cross-language penalty that makes a
-    // genuinely ambiguous reference decline — so letting the kind filter collapse
-    // a multi-candidate set into that shortcut would CREATE an edge the scored
-    // path refused (a GDScript `extends Node` binding a Rust `struct Node` once
-    // its same-named enum-member rival was filtered out). These gates only ever
-    // remove an edge, so the ranking branch is chosen by how ambiguous the
-    // reference actually was, and only the CANDIDATES are narrowed.
-    if reachable.len() == 1 {
-        let is_cross_language = candidates[0].language != reference.language;
+    // The one candidate the scope filters leave is the match, counted after
+    // them as upstream's `matchByExactName` counts it (`name-matcher.ts` at
+    // `461a5d87`, 16107-16116): 0.9, or 0.5 in another language family (a
+    // `.tsx` component calling the one `.ts` helper is not one, upstream
+    // #3052). A lone survivor they cut out of several candidates, in another
+    // language family, stays declined, though, when its language or the
+    // reference's has no code family (KEEP-RUST, KNOWN_DIFFS #211, where
+    // upstream gives 0.5): the language gate after the pipeline judges a
+    // pair only when both have one, so a GDScript `extends Node` would bind a
+    // Rust `struct Node` once its same-named enum member was filtered out.
+    // Between two code families the 0.5 match is left to the gate, as
+    // upstream's is, which keeps it across a bridge (an Objective-C call to
+    // the Go function cgo exports to C).
+    if let [candidate] = candidates.as_slice()
+        && csharp_doubt.is_none()
+    {
+        let is_cross_language = !same_language_family(candidate.language, reference.language);
+        if is_cross_language
+            && reachable.len() > 1
+            && (code_family(candidate.language).is_none()
+                || code_family(reference.language).is_none())
+        {
+            return None;
+        }
         return Some(ResolvedRef::new(
             reference.clone(),
-            candidates[0].id.clone(),
+            candidate.id.clone(),
             if is_cross_language { 0.5 } else { 0.9 },
             ResolvedBy::ExactMatch,
         ));
@@ -3302,18 +4121,37 @@ pub fn match_by_exact_name(
     if candidates.len() > ambiguous_name_ceiling() {
         return None;
     }
-    if let Some(best) = find_best_match(reference, &candidates) {
-        let proximity = compute_path_proximity(&reference.file_path, &best.file_path);
-        let confidence = if proximity >= 30.0 { 0.7 } else { 0.4 };
-        return Some(ResolvedRef::new(
-            reference.clone(),
-            best.id.clone(),
-            confidence,
-            ResolvedBy::ExactMatch,
-        ));
-    }
-
-    None
+    let best = find_best_match(reference, &candidates)?;
+    // The pick the call site's own file settles scores as a lone candidate
+    // does (upstream `cde4cd74`). When every candidate is a copy of one
+    // symbol and this is the caller's own, the name is not in doubt, only
+    // which copy: above a proximity guess, below a settled pick (upstream
+    // `81559dcc`). The copies are those `find_best_match` weighs, where a
+    // namesake in another language never wins while one in the reference's
+    // own exists; the caller's own copy being the caller is no evidence, as
+    // for a same-file match. Any other pick scores by how near it is. A C#
+    // `this.` or `base.` call whose overload is in doubt is scored among the
+    // overloads of the declaring type and its bases, wherever they are
+    // declared: its own file settles no pick, since the bases' overloads in
+    // another file are candidates too.
+    let weighed = csharp_doubt.unwrap_or(&candidates);
+    let confidence = if csharp_doubt.is_none()
+        && is_decisive_same_file_match(best, reference, weighed, context)
+    {
+        0.9
+    } else if best.id != reference.from_node_id && is_closest_copy(best, reference, weighed) {
+        0.8
+    } else if compute_path_proximity(&reference.file_path, &best.file_path) >= 30.0 {
+        0.7
+    } else {
+        0.4
+    };
+    Some(ResolvedRef::new(
+        reference.clone(),
+        best.id.clone(),
+        confidence,
+        ResolvedBy::ExactMatch,
+    ))
 }
 
 /// Try to resolve by qualified name (`matchByQualifiedName`,
@@ -3627,8 +4465,79 @@ pub(crate) fn resolve_method_on_type(
     preferred_fqn: Option<&str>,
     depth: u32,
 ) -> Option<ResolvedRef> {
+    method_on_type(
+        type_name,
+        method_name,
+        reference,
+        context,
+        confidence,
+        resolved_by,
+        preferred_fqn,
+        depth,
+        Supertypes::Walk,
+    )
+}
+
+/// [`resolve_method_on_type`] for a call through a value another TS/JS
+/// module exports (`resolve_imported_instance_member`'s value), whose class
+/// `preferred_fqn` names by the file declaring it: such a call walks no
+/// supertype where the context reads the edges
+/// ([`Supertypes::ImportedValue`]).
+pub(crate) fn resolve_method_on_imported_value(
+    type_name: &str,
+    method_name: &str,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+    confidence: f64,
+    resolved_by: ResolvedBy,
+    preferred_fqn: Option<&str>,
+) -> Option<ResolvedRef> {
+    method_on_type(
+        type_name,
+        method_name,
+        reference,
+        context,
+        confidence,
+        resolved_by,
+        preferred_fqn,
+        0,
+        Supertypes::ImportedValue,
+    )
+}
+
+/// Whether [`method_on_type`] may take the member from the type's
+/// supertypes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Supertypes {
+    /// When the type declares no such member, from its supertypes
+    /// ([`resolve_method_on_type`]).
+    Walk,
+    /// The value comes from another module
+    /// ([`resolve_method_on_imported_value`]): as [`Self::Walk`], except
+    /// that a TS/JS-family call walks nothing where the context reads the
+    /// supertype edges.
+    ImportedValue,
+    /// Only a member the type declares.
+    Skip,
+}
+
+/// [`resolve_method_on_type`], walking the type's supertypes as
+/// [`Supertypes`] says.
+#[allow(clippy::too_many_arguments)]
+fn method_on_type(
+    type_name: &str,
+    method_name: &str,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+    confidence: f64,
+    resolved_by: ResolvedBy,
+    preferred_fqn: Option<&str>,
+    depth: u32,
+    supertypes: Supertypes,
+) -> Option<ResolvedRef> {
     let method_candidates = nodes_named(context, method_name);
     let want = format!("{type_name}::{method_name}");
+    let mut explicit_passed = false;
     let matches: Vec<Arc<Node>> = method_candidates
         .into_iter()
         .filter(|m| {
@@ -3636,10 +4545,20 @@ pub(crate) fn resolve_method_on_type(
             // reaches a `.ts` class's method (upstream #1862). A Dart named
             // constructor is reached through its class, never a value of it
             // ([`callable_on_a_value`]).
-            m.kind == NodeKind::Method
+            if !(m.kind == NodeKind::Method
                 && same_language_family(m.language, reference.language)
                 && (m.qualified_name == want || m.qualified_name.ends_with(&format!("::{want}")))
-                && callable_on_a_value(m, reference, context)
+                && callable_on_a_value(m, reference, context))
+            {
+                return false;
+            }
+            // A C# explicit interface implementation (`void IFoo.Stop()`)
+            // is no member of its class by its name: the class's call or
+            // method group reaches what its bases declare (KEEP-RUST).
+            let explicit = m.language == Language::CSharp
+                && crate::csharp_types::csharp_member_head(m, context).explicit;
+            explicit_passed |= explicit;
+            !explicit
         })
         .collect();
 
@@ -3665,8 +4584,117 @@ pub(crate) fn resolve_method_on_type(
 
     if matches.is_empty() {
         // Conformance fallback via supertypes (name-matcher.ts:289-305).
-        if depth < 4 {
-            for supertype in context.get_supertypes(type_name, reference.language) {
+        if supertypes != Supertypes::Skip && depth < 4 {
+            // A TS/JS type the call's own file declares takes the member its
+            // own supertypes declare before any type of the same name
+            // elsewhere is asked; the walk by name then follows classes'
+            // supertypes only (upstream #2726).
+            let es = is_js_family(reference.language);
+            // KEEP-RUST: a TS/JS walk (JavaScript, TypeScript, their JSX
+            // forms and the components' scripts) is only for a type the
+            // call's own file writes (a typed local, a field, a `new`
+            // expression). A value imported from another module walks
+            // nothing, whichever file its module's import of the class leads
+            // to, the call's own included through a cycle: a sync that edits
+            // only that module or what its import reaches would leave the
+            // call as it was. Such a call says so itself
+            // ([`Supertypes::ImportedValue`]); the file `preferred_fqn`
+            // names does not decide, so a typed local may pass the file
+            // declaring its class and keep its walk. An awaited value walks
+            // nothing either when another module declares the awaited
+            // function ([`Supertypes::Skip`]). Colby walks both.
+            // A context that reads no edges walks by name as before.
+            let edge_walk = depth == 0 && context.reads_supertype_nodes();
+            if edge_walk && es && supertypes == Supertypes::ImportedValue {
+                return None;
+            }
+            // A JavaScript or JSX walk climbs edges only.
+            let js_walk =
+                edge_walk && matches!(reference.language, Language::JavaScript | Language::Jsx);
+            if depth == 0
+                && es
+                && let Some(inherited) = es_inherited_method(
+                    type_name,
+                    method_name,
+                    &reference.file_path,
+                    reference,
+                    context,
+                )
+            {
+                return Some(ResolvedRef::new(
+                    reference.clone(),
+                    inherited.id.clone(),
+                    confidence,
+                    resolved_by,
+                ));
+            }
+            // From the one class the call can see: never the other classes of
+            // a name it reached.
+            if js_walk {
+                return es_class_walk(type_name, method_name, reference, context).map(
+                    |inherited| {
+                        ResolvedRef::new(
+                            reference.clone(),
+                            inherited.id.clone(),
+                            confidence,
+                            resolved_by,
+                        )
+                    },
+                );
+            }
+            // A Java or Kotlin supertype is asked by the chain of types that
+            // names it first (`AssistantMessage::Builder`, not every
+            // `Builder`), then by its name, for an edge that reached a
+            // namesake (upstream #3051 `jvmSupertypeChains`).
+            if !es
+                && matches!(reference.language, Language::Java | Language::Kotlin)
+                && context.reads_supertype_nodes()
+            {
+                let mut tried = HashSet::new();
+                for (chain, name) in crate::jvm_supertypes::jvm_supertype_chains(
+                    type_name,
+                    reference.language,
+                    context,
+                ) {
+                    let asked = if chain == name {
+                        vec![chain]
+                    } else {
+                        vec![chain, name]
+                    };
+                    for supertype in asked {
+                        if !tried.insert(supertype.clone()) {
+                            continue;
+                        }
+                        if let Some(via) = resolve_method_on_type(
+                            &supertype,
+                            method_name,
+                            reference,
+                            context,
+                            confidence,
+                            resolved_by,
+                            preferred_fqn,
+                            depth + 1,
+                        ) {
+                            return Some(via);
+                        }
+                    }
+                }
+                return None;
+            }
+            let mut supertypes = if es {
+                es_class_supertypes(type_name, reference.language, context)
+            } else {
+                context.get_supertypes(type_name, reference.language)
+            };
+            // Past a C# explicit implementation the class's base classes come
+            // before the interfaces it lists, whose members are none of the
+            // class's: `l.Stop()` on `Late : Zed, IFoo` is `Zed`'s.
+            if explicit_passed && reference.language == Language::CSharp {
+                supertypes.sort_by_key(|supertype| {
+                    crate::csharp_calls::is_interface_only(supertype, context)
+                });
+            }
+            for supertype in supertypes {
                 if let Some(via) = resolve_method_on_type(
                     &supertype,
                     method_name,
@@ -3756,6 +4784,218 @@ pub(crate) fn resolve_method_on_type(
     ))
 }
 
+/// The method `method_name` a TS/JS class or interface `type_name` declared
+/// in `file` gets from its supertypes, through that declaration's own
+/// `extends` and `implements` edges (upstream `esInheritedMethod`, #2726):
+/// [`es_method_above`] from the declarations `file` holds. The walk by name
+/// ([`es_class_supertypes`]) unions the supertypes of every type of the
+/// name and looks the method up by its name again, so a supertype declared
+/// in many files (vscode's `IDisposable`, in eleven) gave whichever came
+/// first, another app's included. `None` when `file` declares no such type,
+/// none of its supertypes has the member, or the context reads no edges.
+fn es_inherited_method(
+    type_name: &str,
+    method_name: &str,
+    file: &str,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Option<Arc<Node>> {
+    if !context.reads_supertype_nodes() {
+        return None;
+    }
+    es_method_above(
+        &es_declarations_in(type_name, file, context),
+        method_name,
+        reference,
+        context,
+    )
+}
+
+/// The TS/JS classes and interfaces named `type_name` that `file` declares.
+fn es_declarations_in(
+    type_name: &str,
+    file: &str,
+    context: &dyn ResolutionContext,
+) -> Vec<Arc<Node>> {
+    nodes_named(context, type_name)
+        .into_iter()
+        .filter(|n| n.file_path == file && matches!(n.kind, NodeKind::Class | NodeKind::Interface))
+        .collect()
+}
+
+/// The method `method_name` the supertypes of the declarations `starts`
+/// declare, through each declaration's own `extends` and `implements`
+/// edges: the member a supertype's own declaration has, each supertype and
+/// then its own supertypes, in the order the clauses write them, four
+/// levels up. A supertype whose edges lead nowhere ends its branch; no
+/// other type of its name is asked.
+fn es_method_above(
+    starts: &[Arc<Node>],
+    method_name: &str,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Option<Arc<Node>> {
+    fn inherited(
+        decl: &Node,
+        depth: u32,
+        want: &str,
+        reference: &RefView,
+        seen: &mut HashSet<String>,
+        methods: &[Arc<Node>],
+        context: &dyn ResolutionContext,
+    ) -> Option<Arc<Node>> {
+        for base in context.get_supertype_nodes(&decl.id) {
+            if !seen.insert(base.id.clone()) {
+                continue;
+            }
+            let qualified = format!("{}::{want}", base.name);
+            let own = methods.iter().find(|m| {
+                same_language_family(m.language, reference.language)
+                    && (m.qualified_name == qualified
+                        || m.qualified_name.ends_with(&format!("::{qualified}")))
+                    && m.file_path == base.file_path
+                    && m.start_line >= base.start_line
+                    && m.end_line <= base.end_line
+            });
+            if let Some(own) = own {
+                return Some(Arc::clone(own));
+            }
+            if depth < 3
+                && let Some(above) =
+                    inherited(&base, depth + 1, want, reference, seen, methods, context)
+            {
+                return Some(above);
+            }
+        }
+        None
+    }
+    if starts.is_empty() {
+        return None;
+    }
+    let methods: Vec<Arc<Node>> = nodes_named(context, method_name)
+        .into_iter()
+        .filter(|m| m.kind == NodeKind::Method)
+        .collect();
+    let mut seen: HashSet<String> = starts.iter().map(|decl| decl.id.clone()).collect();
+    starts.iter().find_map(|decl| {
+        inherited(
+            decl,
+            0,
+            method_name,
+            reference,
+            &mut seen,
+            &methods,
+            context,
+        )
+    })
+}
+
+/// The method `method_name` a JavaScript or JSX value of the class
+/// `type_name` gets from a base, when the call's own file, which names the
+/// type, declares no class or interface of the name ([`es_inherited_method`]
+/// walked one it declares already): the one class that file can see,
+/// climbing each class's own `extends` edge ([`es_method_above`]). A file
+/// that imports the name sees only the class the import binds, when that
+/// class has the name and the call's language, whatever other classes the
+/// project has of the name: a package's, one that doesn't resolve, or
+/// another module's function is no class (upstream's
+/// `tsOutsideTypeDeclaration` gate, for a package's). A file that declares
+/// the name itself, as no class, sees none. A file that does neither sees
+/// the one class of the name in the call's language. Upstream unions the
+/// bases of every class of the name at each level (`esClassSupertypes`),
+/// so a value of one `Widget` took another module's `Widget`'s base. A
+/// class or interface the file declares, none visible, or more than one
+/// walks nothing.
+fn es_class_walk(
+    type_name: &str,
+    method_name: &str,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Option<Arc<Node>> {
+    let file = reference.file_path.as_str();
+    if !es_declarations_in(type_name, file, context).is_empty() {
+        return None;
+    }
+    let language = reference.language;
+    let classes = context
+        .get_nodes_by_name_shared(type_name)
+        .into_iter()
+        .filter(|class| class.language == language && class.kind == NodeKind::Class);
+    let start: Vec<Arc<Node>> =
+        match imported_binding(type_name, file, language, reference, context) {
+            Some(bound) => classes
+                .filter(|class| bound.as_ref().is_some_and(|node| node.id == class.id))
+                .collect(),
+            None if declares_binding(type_name, file, context) => return None,
+            None => {
+                let classes: Vec<Arc<Node>> = classes.collect();
+                if classes.len() != 1 {
+                    return None;
+                }
+                classes
+            }
+        };
+    es_method_above(&start, method_name, reference, context)
+}
+
+/// Whether `file_path` declares a value or type that is no class or
+/// interface under the name `written` starts with (a function, a variable,
+/// a constant, an enum or a type alias), as a JavaScript file's own
+/// `function Widget() {}` does. A class or interface of the name ends
+/// [`es_class_walk`] before it asks.
+fn declares_binding(written: &str, file_path: &str, context: &dyn ResolutionContext) -> bool {
+    let Some(binding) =
+        leading_dotted_identifier(written.trim()).and_then(|name| name.split('.').next())
+    else {
+        return false;
+    };
+    context
+        .get_nodes_by_name_shared(binding)
+        .iter()
+        .any(|node| {
+            node.file_path == file_path
+                && matches!(
+                    node.kind,
+                    NodeKind::Function
+                        | NodeKind::Variable
+                        | NodeKind::Constant
+                        | NodeKind::Enum
+                        | NodeKind::TypeAlias
+                )
+        })
+}
+
+/// The supertypes, by name, of the TS/JS classes named `type_name` (upstream
+/// `esClassSupertypes`, #2726): the walk by name without an interface's
+/// supertypes, which only [`es_inherited_method`] reads, from the
+/// interface's own declaration. Through any interface of the name, a type
+/// from a package or a global namespace (`NodeJS.ReadableStream`) reached
+/// the supertypes of the project's own `ReadableStream`, and a type whose
+/// import doesn't resolve those of whichever app declares one. A context
+/// that reads no edges walks by name as before. A JavaScript or JSX walk
+/// reads none of this: it climbs edges ([`es_class_walk`]).
+fn es_class_supertypes(
+    type_name: &str,
+    language: Language,
+    context: &dyn ResolutionContext,
+) -> Vec<String> {
+    if !context.reads_supertype_nodes() {
+        return context.get_supertypes(type_name, language);
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for class in context.get_nodes_by_name_shared(type_name) {
+        if class.language != language || class.kind != NodeKind::Class {
+            continue;
+        }
+        for supertype in context.get_supertype_nodes(&class.id) {
+            if !supertype.name.is_empty() && supertype.name != type_name {
+                names.insert(supertype.name.clone());
+            }
+        }
+    }
+    names.into_iter().collect()
+}
+
 /// The file declaring the type `file_path` imports under the name `written`
 /// starts with (`Store`, `async.Delayer`), or `None` when that file imports
 /// no such name or the import names a file or the file itself (upstream
@@ -3770,6 +5010,21 @@ pub(crate) fn ts_imported_type_file(
     reference: &RefView,
     context: &dyn ResolutionContext,
 ) -> Option<String> {
+    let node = imported_binding(written, file_path, language, reference, context)??;
+    (node.kind != NodeKind::File && node.file_path != file_path).then(|| node.file_path.clone())
+}
+
+/// The node `file_path`'s import binds under the name `written` starts
+/// with, resolved as resolution resolves it from `file_path`: `None` when
+/// that file imports no such name, `Some(None)` when the import binds no
+/// project node (a package's, or one that doesn't resolve).
+fn imported_binding(
+    written: &str,
+    file_path: &str,
+    language: Language,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Option<Option<Arc<Node>>> {
     let name = leading_dotted_identifier(written.trim())?;
     let binding = name.split('.').next()?;
     if !context
@@ -3787,9 +5042,10 @@ pub(crate) fn ts_imported_type_file(
         language,
         ..reference.clone()
     };
-    let imported = crate::import_resolver::resolve_via_import(&view, context)?;
-    let node = context.get_node_by_id_shared(&imported.target_node_id)?;
-    (node.kind != NodeKind::File && node.file_path != file_path).then(|| node.file_path.clone())
+    Some(
+        crate::import_resolver::resolve_via_import(&view, context)
+            .and_then(|imported| context.get_node_by_id_shared(&imported.target_node_id)),
+    )
 }
 
 /// The longest leading `a.b.c` run of JavaScript identifiers in `text`
@@ -4669,6 +5925,139 @@ pub(crate) fn normalize_inferred_type_name(raw: &str) -> Option<String> {
     Some(seg.to_string())
 }
 
+/// How many receiver-type patterns Java has ([`java_receiver_pattern`]).
+const JAVA_RECEIVER_PATTERNS: usize = 3;
+
+/// Receiver-type patterns, each with the check its match needs.
+type PatternSet = Vec<(Regex, PatternCheck)>;
+
+/// Java's receiver-type pattern `index` for the escaped receiver `r`, in
+/// [`local_receiver_type_patterns`]' order: an assignment of `new T`, a
+/// typed declaration or parameter, an enhanced-for variable.
+fn java_receiver_pattern(index: usize, r: &str) -> String {
+    match index {
+        0 => format!(r"\b{r}\b\s*=\s*new\s+([A-Za-z_][\w.]*)"),
+        1 => format!(r"\b([A-Z][\w.]*)\s*{TYPE_ARGS}\s+{r}\b\s*[=;,)]"),
+        _ => format!(r"\bfor\s*\(\s*(?:final\s+)?([A-Z][\w.]*)\s*{TYPE_ARGS}\s+{r}\s*:"),
+    }
+}
+
+/// Whether `line` could match Java's receiver pattern `index` for
+/// `receiver` (unescaped); never false where it does. Each pattern writes
+/// the receiver, then past whitespace (`\s` is Unicode's White_Space, as
+/// `trim_start` reads it): `=` and `new`; `=`, `;`, `,` or `)`; `:` after a
+/// `for`.
+fn java_line_may_match(index: usize, line: &str, receiver: &str) -> bool {
+    match index {
+        0 => writes_assignment_of(line, receiver, "new"),
+        1 => writes_before_terminator(line, receiver),
+        _ => {
+            line.contains("for")
+                && occurrences(line, receiver)
+                    .any(|at| line[at + receiver.len()..].trim_start().starts_with(':'))
+        }
+    }
+}
+
+/// How many receiver-type patterns C# has ([`local_receiver_type_patterns`]).
+const CSHARP_RECEIVER_PATTERNS: usize = 3;
+
+/// Whether [`csharp_receiver_capture`] answers for `receiver` as C#'s
+/// compiled patterns do: an ASCII identifier, which the patterns write
+/// literally and which starts and ends with a word character, short enough
+/// that its patterns compile.
+fn is_plain_csharp_receiver(receiver: &str) -> bool {
+    !receiver.is_empty()
+        && receiver.len() <= 128
+        && receiver
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// What C#'s receiver pattern `index` ([`local_receiver_type_patterns`])
+/// captures in `line` for the plain receiver `receiver`
+/// ([`is_plain_csharp_receiver`]), with no regex compiled for the receiver:
+/// a compile costs milliseconds, and a sync that wakes references on a few
+/// hundred receivers compiled one set per receiver. The receiver is matched
+/// where it occurs and the parts around it by regexes compiled once:
+///
+/// - `\b{r}\b\s*=\s*new\s+([A-Za-z_][\w.]*)` starts at the receiver, so its
+///   leftmost match is at the first occurrence with a word boundary before
+///   it and the rest matching right after it;
+/// - `\b([A-Z][\w.]*)\s*{TYPE_ARGS}\??\s+{r}\b\s*[=;,)]` and the `foreach`
+///   form start before the receiver: of the occurrences the rest matches
+///   right after, the leftmost match starts where the part before matches
+///   leftmost, ending at the occurrence. The type the part captures is the
+///   longest `[\w.]*` run from its start, as a shorter run leaves a word
+///   character or `.` where whitespace must follow, so it is the same
+///   whichever occurrence the start was found for.
+fn csharp_receiver_capture<'l>(index: usize, line: &'l str, receiver: &str) -> Option<&'l str> {
+    static BOUNDARY: OnceLock<Regex> = OnceLock::new();
+    static NEW_REST: OnceLock<Regex> = OnceLock::new();
+    static TYPED_HEAD: OnceLock<Regex> = OnceLock::new();
+    static TYPED_REST: OnceLock<Regex> = OnceLock::new();
+    static FOREACH_HEAD: OnceLock<Regex> = OnceLock::new();
+    static FOREACH_REST: OnceLock<Regex> = OnceLock::new();
+    let compiled = |cell: &'static OnceLock<Regex>, source: &dyn Fn() -> String| {
+        cell.get_or_init(|| Regex::new(&source()).expect("C# receiver pattern part"))
+    };
+    // Whether `re` has a match starting exactly at `at` (a leftmost search
+    // from `at` reports one there if there is one; look-behind reads the
+    // text before `at`).
+    let starts_at = |re: &Regex, at: usize| re.find_at(line, at).is_some_and(|m| m.start() == at);
+    let occurrences = || occurrences(line, receiver).map(|at| (at, at + receiver.len()));
+    // Of the occurrences whose rest matches right after them, the capture
+    // of the leftmost match of `head` (anchored to end at the occurrence)
+    // in the text before one.
+    let leftmost_before = |head: &Regex, rest: &Regex| {
+        let mut best: Option<(usize, &'l str)> = None;
+        for (at, end) in occurrences() {
+            if !starts_at(rest, end) {
+                continue;
+            }
+            let Some(caps) = head.captures(&line[..at]) else {
+                continue;
+            };
+            let (Some(whole), Some(m)) = (caps.get(0), caps.get(1)) else {
+                continue;
+            };
+            if best.is_none_or(|(start, _)| whole.start() < start) {
+                best = Some((whole.start(), m.as_str()));
+            }
+        }
+        best.map(|(_, m)| m)
+    };
+    match index {
+        0 => {
+            let boundary = compiled(&BOUNDARY, &|| r"\b".to_string());
+            let rest = compiled(&NEW_REST, &|| {
+                r"\b\s*=\s*new\s+([A-Za-z_][\w.]*)".to_string()
+            });
+            occurrences().find_map(|(at, end)| {
+                if !starts_at(boundary, at) {
+                    return None;
+                }
+                let caps = rest.captures_at(line, end)?;
+                (caps.get(0)?.start() == end)
+                    .then(|| caps.get(1).map(|m| m.as_str()))
+                    .flatten()
+            })
+        }
+        1 => leftmost_before(
+            compiled(&TYPED_HEAD, &|| {
+                format!(r"\b([A-Z][\w.]*)\s*{TYPE_ARGS}\??\s+\z")
+            }),
+            compiled(&TYPED_REST, &|| r"\b\s*[=;,)]".to_string()),
+        ),
+        _ => leftmost_before(
+            compiled(&FOREACH_HEAD, &|| {
+                format!(r"\bforeach\s*\(\s*([A-Z][\w.]*)\s*{TYPE_ARGS}\??\s+\z")
+            }),
+            compiled(&FOREACH_REST, &|| r"\s+in\b".to_string()),
+        ),
+    }
+}
+
 /// Per-language patterns recovering a local variable's (or typed parameter's)
 /// declared type from its declaration/initializer line. Each regex captures the
 /// type in group 1; `r` is the already-escaped receiver name. Ordered
@@ -4779,11 +6168,9 @@ fn local_receiver_type_patterns_tagged(language: Language, r: &str) -> Vec<(Rege
         ],
         // A generic or array type (`Pair<L, R> pair`, `String[] args`) and an
         // enhanced-for variable (upstream #2171).
-        Language::Java => vec![
-            format!(r"\b{r}\b\s*=\s*new\s+([A-Za-z_][\w.]*)"),
-            format!(r"\b([A-Z][\w.]*)\s*{TYPE_ARGS}\s+{r}\b\s*[=;,)]"),
-            format!(r"\bfor\s*\(\s*(?:final\s+)?([A-Z][\w.]*)\s*{TYPE_ARGS}\s+{r}\s*:"),
-        ],
+        Language::Java => (0..JAVA_RECEIVER_PATTERNS)
+            .map(|index| java_receiver_pattern(index, r))
+            .collect(),
         Language::Kotlin => vec![
             format!(r"\b{r}\b\s*=\s*([A-Z][\w.]*)\s*\("),
             format!(r"\b{r}\b\s*:\s*([A-Z][\w.]*)"),
@@ -4889,14 +6276,31 @@ pub(crate) fn enclosing_scope_start_line(
     reference: &RefView,
     context: &dyn ResolutionContext,
 ) -> i64 {
-    scope_start_line_in(
-        context
-            .get_nodes_in_file_shared(&reference.file_path)
-            .iter()
-            .map(AsRef::as_ref),
+    // The file's function and method spans in the reference's language,
+    // read once per pass: a sync's retried references sit in large files,
+    // whose every node a scan per reference would walk.
+    let spans = context.name_matcher_tables().function_spans(
         reference.language,
-        reference.line,
-    )
+        &reference.file_path,
+        || {
+            context
+                .get_nodes_in_file_shared(&reference.file_path)
+                .iter()
+                .filter(|n| {
+                    matches!(n.kind, NodeKind::Function | NodeKind::Method)
+                        && n.language == reference.language
+                })
+                .map(|n| (n.start_line, span_end_line(n)))
+                .collect()
+        },
+    );
+    let mut start = 1i64;
+    for &(span_start, span_end) in spans.iter() {
+        if span_start <= reference.line && span_end >= reference.line && span_start >= start {
+            start = span_start;
+        }
+    }
+    start
 }
 
 /// [`enclosing_scope_start_line`] of 1-based `line` among a file's `nodes`.
@@ -4964,6 +6368,13 @@ pub(crate) fn infer_local_receiver_declaration(
     if !has_receiver_patterns(reference.language) {
         return None;
     }
+    // A Python module-level comprehension's target or lambda's parameter is
+    // a name of its own: the declaration above is the module's.
+    if reference.language == Language::Python
+        && crate::python_globals::module_statement_binds_its_own(scan_receiver, reference, context)
+    {
+        return None;
+    }
     let escaped = regex_escape(scan_receiver);
     // The scan compiles its patterns only once a line could match one
     // ([`line_may_declare`]): compiled for every member call, CFML's eight
@@ -4977,6 +6388,20 @@ pub(crate) fn infer_local_receiver_declaration(
                 &format!("receiver:{}:{escaped}", reference.language.as_str()),
                 &|| local_receiver_type_patterns_tagged(reference.language, &escaped),
             )
+        })
+    };
+    // Java's patterns compile one at a time, once a line could match that
+    // one ([`java_line_may_match`]): a parameter list (`JsonWriter out,`)
+    // needs only the second, and each costs about half a millisecond.
+    let java_compiled: [OnceCell<Arc<PatternSet>>; JAVA_RECEIVER_PATTERNS] = Default::default();
+    let java_pattern = |index: usize| {
+        java_compiled[index].get_or_init(|| {
+            context.compiled_patterns(&format!("receiver:java:{escaped}:{index}"), &|| {
+                Regex::new(&java_receiver_pattern(index, &escaped))
+                    .ok()
+                    .map(|re| vec![(re, PatternCheck::None)])
+                    .unwrap_or_default()
+            })
         })
     };
     // The file's lines, `split('\n')` with each `\r` trimmed, from its
@@ -5007,19 +6432,34 @@ pub(crate) fn infer_local_receiver_declaration(
         if !line_may_declare(reference.language, line, scan_receiver) {
             return None;
         }
-        for (re, check) in patterns().iter() {
-            if let Some(caps) = re.captures(line) {
-                if let (Some(whole), Some(m)) = (caps.get(0), caps.get(1)) {
-                    if !check.passes(line, whole, m) {
-                        continue;
-                    }
-                    if let Some(ty) = normalize_inferred_type_name(m.as_str()) {
-                        return Some((ty, m.as_str().to_string()));
-                    }
-                }
+        let declared = |re: &Regex, check: PatternCheck| {
+            let caps = re.captures(line)?;
+            let (whole, m) = (caps.get(0)?, caps.get(1)?);
+            if !check.passes(line, whole, m) {
+                return None;
             }
+            normalize_inferred_type_name(m.as_str()).map(|ty| (ty, m.as_str().to_string()))
+        };
+        // C#'s patterns, in their order, without compiling them for the
+        // receiver ([`csharp_receiver_capture`]).
+        if reference.language == Language::CSharp && is_plain_csharp_receiver(scan_receiver) {
+            return (0..CSHARP_RECEIVER_PATTERNS).find_map(|index| {
+                let m = csharp_receiver_capture(index, line, scan_receiver)?;
+                normalize_inferred_type_name(m).map(|ty| (ty, m.to_string()))
+            });
         }
-        None
+        if reference.language == Language::Java {
+            return (0..JAVA_RECEIVER_PATTERNS)
+                .filter(|&index| java_line_may_match(index, line, scan_receiver))
+                .find_map(|index| {
+                    java_pattern(index)
+                        .iter()
+                        .find_map(|(re, check)| declared(re, *check))
+                });
+        }
+        patterns()
+            .iter()
+            .find_map(|(re, check)| declared(re, *check))
     };
     // The nearest declaration above the call, each line of the scope read
     // once per receiver however many calls ask (table 9.1 row 24).
@@ -5175,7 +6615,7 @@ fn writes_before_terminator(line: &str, name: &str) -> bool {
 
 /// The byte offsets where `needle` starts in `text`, overlapping ones
 /// included (`aa` twice in `aaa`).
-fn occurrences<'t>(text: &'t str, needle: &'t str) -> impl Iterator<Item = usize> + 't {
+pub(crate) fn occurrences<'t>(text: &'t str, needle: &'t str) -> impl Iterator<Item = usize> + 't {
     let step = needle.chars().next().map_or(1, char::len_utf8);
     let mut from = 0;
     std::iter::from_fn(move || {
@@ -5309,29 +6749,25 @@ fn csharp_keyword_local_type(
     reference: &RefView,
     context: &dyn ResolutionContext,
 ) -> Option<String> {
-    let source = context.read_file(&reference.file_path)?;
-    let lines: Vec<&str> = source
-        .split('\n')
-        .map(|l| l.trim_end_matches('\r'))
-        .collect();
-    if lines.is_empty() {
-        return None;
-    }
-    let call_idx = ((reference.line - 1).max(0) as usize).min(lines.len() - 1);
+    // The file's `split('\n')` segments, a `\r` before each newline dropped,
+    // read through its line index rather than collected for each call.
+    let facts = context.source_facts(&reference.file_path)?;
+    let count = facts.lines().raw_line_count();
+    let line = |i: usize| facts.raw_line(i).unwrap_or("").trim_end_matches('\r');
+    let call_idx = ((reference.line - 1).max(0) as usize).min(count - 1);
     let start_idx = (enclosing_scope_start_line(reference, context) - 1).max(0) as usize;
     // The pattern writes the receiver followed, past whitespace, by `=`, `;`,
     // `,` or `)`: only such a line can match, and most calls have none.
     let mut candidates = (start_idx..=call_idx)
         .rev()
-        .filter(|&i| lines[i].len() <= 10_000 && writes_before_terminator(lines[i], receiver_name))
+        .filter(|&i| line(i).len() <= 10_000 && writes_before_terminator(line(i), receiver_name))
         .peekable();
     candidates.peek()?;
-    let pattern = Regex::new(&format!(
+    let pattern = context.compiled_regex(&format!(
         r"(?-u:\b)(string|object|int|long|short|byte|bool|char|double|float|decimal|uint|ulong|ushort|sbyte)\??\s+{}(?-u:\b)\s*[=;,)]",
         regex_escape(receiver_name)
-    ))
-    .ok()?;
-    candidates.find_map(|i| pattern.captures(lines[i]).map(|caps| caps[1].to_string()))
+    ))?;
+    candidates.find_map(|i| pattern.captures(line(i)).map(|caps| caps[1].to_string()))
 }
 
 /// Span end of `node`, falling back to its start when `end_line` was not
@@ -6106,6 +7542,29 @@ pub fn match_method_call(
                         .flatten()
                 })
         };
+        // A call through a module-level instance of this file, `_svc =
+        // SceneService()` at module scope, from a function: the method its
+        // class has or inherits (upstream #2608), as a method value through
+        // the same global reaches. Otherwise the call goes on to the
+        // strategies below, as before.
+        if inferred.is_none()
+            && reference.language == Language::Python
+            && reference.reference_kind == EdgeKind::Calls
+            && is_dot_call(&reference.reference_name)
+            && let Some(target) = crate::python_globals::global_receiver_call(
+                &object_or_class,
+                &method_name,
+                reference,
+                context,
+            )
+        {
+            return Some(ResolvedRef::new(
+                reference.clone(),
+                target.id.clone(),
+                0.9,
+                ResolvedBy::InstanceMethod,
+            ));
+        }
         // A Go parameter named like an import is declared through a package
         // as often as not (`logger logger.Interface`), which the patterns
         // above don't read; the scope reader kept its type. Not a field's: in
@@ -6290,12 +7749,29 @@ pub fn match_method_call(
                 crate::awaited::AwaitedInference::Inferred {
                     type_name,
                     file_path,
+                    factory_file,
                 } => {
                     // Resolve on the awaited type from its own file, and accept
                     // only a method that file's type declares (upstream v1.6.1).
+                    // KEEP-RUST: a TS/JS call walks the type's supertypes only
+                    // when the call's own file declares the awaited function:
+                    // then its return annotation and that file's imports name
+                    // the type, as for a typed local. A function of another
+                    // module names the type through that module's annotation
+                    // and imports, which a sync of the call's file does not
+                    // read again, so the call takes only a method the type
+                    // declares itself (a TS/JS walk starts only at a type the
+                    // call's own file writes). Colby walks both.
                     let mut at_type = reference.clone();
                     at_type.file_path = file_path.clone();
-                    let typed = resolve_method_on_type(
+                    let supertypes = if is_js_family(reference.language)
+                        && factory_file != reference.file_path
+                    {
+                        Supertypes::Skip
+                    } else {
+                        Supertypes::Walk
+                    };
+                    let typed = method_on_type(
                         &type_name,
                         &method_name,
                         &at_type,
@@ -6304,6 +7780,7 @@ pub fn match_method_call(
                         ResolvedBy::InstanceMethod,
                         None,
                         0,
+                        supertypes,
                     )?;
                     let target = context.get_node_by_id_shared(&typed.target_node_id)?;
                     if target.qualified_name.starts_with(&format!("{type_name}::"))
@@ -6619,12 +8096,15 @@ pub fn match_method_call(
                         callable_on_a_value(method, reference, context)
                     })
                 {
-                    return Some(ResolvedRef::new(
-                        reference.clone(),
-                        method_node.id,
-                        0.8,
-                        ResolvedBy::InstanceMethod,
-                    ));
+                    return Some(
+                        ResolvedRef::new(
+                            reference.clone(),
+                            method_node.id,
+                            0.8,
+                            ResolvedBy::InstanceMethod,
+                        )
+                        .guessed_by_name(),
+                    );
                 }
             }
         }
@@ -6762,12 +8242,27 @@ pub fn match_method_call(
             && !crate::ruby_scope::is_self_receiver(&object_or_class)
             && !names_owner(&target_methods[0]))
     {
-        return Some(ResolvedRef::new(
-            reference.clone(),
-            target_methods[0].id.clone(),
-            0.7,
-            ResolvedBy::InstanceMethod,
-        ));
+        // A wrapper handing its call on to another object
+        // (`wrapped.unbind(value)` inside `unbind`) names its own method by
+        // a shared word: that guess is the caller itself, and no answer, as
+        // in the scorer below (upstream `0b194448`).
+        if crate::self_loops::is_foreign_receiver_self_loop(
+            &target_methods[0],
+            &object_or_class,
+            reference,
+            context,
+        ) {
+            return None;
+        }
+        return Some(
+            ResolvedRef::new(
+                reference.clone(),
+                target_methods[0].id.clone(),
+                0.7,
+                ResolvedBy::InstanceMethod,
+            )
+            .guessed_by_name(),
+        );
     }
 
     if target_methods.len() > 1 {
@@ -6823,12 +8318,15 @@ pub fn match_method_call(
         // (upstream #2221).
         if let Some(best) = best_match {
             if best_score >= 2 && best.id != reference.from_node_id {
-                return Some(ResolvedRef::new(
-                    reference.clone(),
-                    best.id.clone(),
-                    0.65,
-                    ResolvedBy::InstanceMethod,
-                ));
+                return Some(
+                    ResolvedRef::new(
+                        reference.clone(),
+                        best.id.clone(),
+                        0.65,
+                        ResolvedBy::InstanceMethod,
+                    )
+                    .guessed_by_name(),
+                );
             }
         }
     }
@@ -7442,6 +8940,65 @@ fn drop_last(path: &str) -> Vec<&str> {
     }
 }
 
+/// Whether [`find_best_match`] picked `best` because it is THE definition in
+/// the call site's own file (`isDecisiveSameFileMatch`, upstream `cde4cd74`),
+/// so the match scores as a lone candidate does (0.9) rather than by how many
+/// folders the paths share: a shallow file's own function read as a guess
+/// across unrelated modules (0.4), and lost to a framework's naming guess
+/// that sent the name to another file (ASP.NET's took a Blazor component's
+/// `ToastService` property for the `ToastService` class). Decisive only when:
+///
+/// - `best` is the only candidate in that file: line distance is what
+///   separates several, and it is no evidence;
+/// - `best` is not the caller itself: `super.onCreate()`,
+///   `parent::__construct()` and `json.dumps` inside `dumps` arrive here
+///   without their receiver, and recursion cannot be told apart from them;
+/// - a member of a type, module or namespace belongs to one the caller is
+///   inside: a bare call does not reach a sibling class's method because the
+///   file declares it, nor is okhttp's `Dns()` in one class the `Dns` entry
+///   of the enum beside it. A method's owner is always such a scope; another
+///   member's owner is one only when the file declares it as something other
+///   than a function or method, whose nested definitions lexical
+///   reachability already scoped.
+fn is_decisive_same_file_match(
+    best: &Node,
+    reference: &RefView,
+    candidates: &[Arc<Node>],
+    context: &dyn ResolutionContext,
+) -> bool {
+    if best.file_path != reference.file_path || best.id == reference.from_node_id {
+        return false;
+    }
+    if candidates
+        .iter()
+        .any(|c| c.id != best.id && c.file_path == reference.file_path)
+    {
+        return false;
+    }
+    let Some(sep) = best.qualified_name.rfind("::").filter(|&sep| sep > 0) else {
+        return best.kind != NodeKind::Method;
+    };
+    let owner = &best.qualified_name[..sep];
+    if best.kind != NodeKind::Method {
+        let owner_name = owner.rfind("::").map_or(owner, |cut| &owner[cut + 2..]);
+        let only_callables = context
+            .get_nodes_by_qualified_name_shared(owner)
+            .iter()
+            .filter(|n| n.file_path == best.file_path && n.name == owner_name)
+            .all(|n| matches!(n.kind, NodeKind::Function | NodeKind::Method));
+        if only_callables {
+            return true;
+        }
+    }
+    context
+        .get_node_by_id_shared(&reference.from_node_id)
+        .is_some_and(|from| {
+            from.qualified_name
+                .strip_prefix(owner)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+        })
+}
+
 /// Find the best matching node among multiple candidates (`findBestMatch`,
 /// `name-matcher.ts:973-1055`).
 pub(crate) fn find_best_match<'a, T: Borrow<Node>>(
@@ -7450,6 +9007,8 @@ pub(crate) fn find_best_match<'a, T: Borrow<Node>>(
 ) -> Option<&'a Node> {
     let mut best_score = -1.0f64;
     let mut best_node: Option<&Node> = None;
+    // The later candidates scoring `best_score`, beside `best_node`.
+    let mut tied: Vec<&Node> = Vec::new();
 
     for candidate in candidates {
         let candidate = candidate.borrow();
@@ -7459,8 +9018,15 @@ pub(crate) fn find_best_match<'a, T: Borrow<Node>>(
             score += 100.0;
         }
         score += compute_path_proximity(&reference.file_path, &candidate.file_path);
-        if candidate.language == reference.language {
-            score += 50.0;
+        // C, C++ and Objective-C rank as one language; between them the very
+        // language adds a point, which only breaks a tie: a directory nearer
+        // counts 15 (upstream #3052).
+        if same_ranking_language(candidate.language, reference.language) {
+            score += if candidate.language == reference.language {
+                51.0
+            } else {
+                50.0
+            };
         } else {
             score -= 80.0;
         }
@@ -7512,10 +9078,80 @@ pub(crate) fn find_best_match<'a, T: Borrow<Node>>(
         if score > best_score {
             best_score = score;
             best_node = Some(candidate);
+            tied.clear();
+        } else if score == best_score {
+            tied.push(candidate);
         }
     }
 
+    // Proximity is capped, so on a deep tree two copies of one symbol in
+    // sibling modules tie: the caller's own copy, when it is uniquely
+    // closest, wins (upstream `81559dcc`).
+    if !tied.is_empty() {
+        let tied: Vec<&Node> = best_node.into_iter().chain(tied).collect();
+        if let Some(copy) = closest_copy(reference, &tied) {
+            return Some(copy);
+        }
+    }
     best_node
+}
+
+/// Whether `best` is the [`closest_copy`] among the `candidates`
+/// [`find_best_match`] weighs: those it ranks as the reference's own
+/// language ([`same_ranking_language`]) when one is.
+fn is_closest_copy(best: &Node, reference: &RefView, candidates: &[Arc<Node>]) -> bool {
+    let own_language = candidates
+        .iter()
+        .any(|c| same_ranking_language(c.language, reference.language));
+    let weighed: Vec<&Node> = candidates
+        .iter()
+        .filter(|c| !own_language || same_ranking_language(c.language, reference.language))
+        .map(AsRef::as_ref)
+        .collect();
+    closest_copy(reference, &weighed).is_some_and(|copy| copy.id == best.id)
+}
+
+/// The leading directory segments two file paths share, uncapped
+/// (`sharedDirDepth`).
+fn shared_dir_depth(file_path1: &str, file_path2: &str) -> usize {
+    drop_last(file_path1)
+        .iter()
+        .zip(drop_last(file_path2).iter())
+        .take_while(|(a, b)| a == b)
+        .count()
+}
+
+/// When every candidate is a copy of one symbol — the same qualified name,
+/// kind and file name, as when a module is duplicated under another source
+/// root (`rc2/…` beside `rcpro2/…`) — the copy whose file shares the longest
+/// directory prefix with the reference: the one in the caller's own module
+/// (`closestCopy`, upstream `81559dcc`). `None` when the candidates are not
+/// all copies or no copy is uniquely closest.
+fn closest_copy<'a>(reference: &RefView, candidates: &[&'a Node]) -> Option<&'a Node> {
+    let (first, _) = candidates
+        .split_first()
+        .filter(|(_, rest)| !rest.is_empty())?;
+    let base = crate::pathutil::basename(&first.file_path);
+    let mut best: Option<&'a Node> = None;
+    let mut best_depth = 0usize;
+    let mut unique = false;
+    for &candidate in candidates {
+        if candidate.qualified_name != first.qualified_name
+            || candidate.kind != first.kind
+            || crate::pathutil::basename(&candidate.file_path) != base
+        {
+            return None;
+        }
+        let depth = shared_dir_depth(&reference.file_path, &candidate.file_path);
+        if best.is_none() || depth > best_depth {
+            best_depth = depth;
+            best = Some(candidate);
+            unique = true;
+        } else if depth == best_depth {
+            unique = false;
+        }
+    }
+    best.filter(|_| unique)
 }
 
 /// Fuzzy match — last resort with lower confidence (`matchFuzzy`,
@@ -7746,6 +9382,9 @@ pub fn match_fuzzy(reference: &RefView, context: &dyn ResolutionContext) -> Opti
         && is_out_of_repo_binding(&reference.reference_name, reference, context);
     if bare_js_rejects
         || out_of_repo
+        // A bare supertype its ES module doesn't import is the module's own
+        // or a global one, here as in exact matching (upstream #2726).
+        || crate::ts_global_scope::is_out_of_scope_bare_supertype(candidate, reference, context)
         || (candidate.kind == NodeKind::Method
             && (is_bare_go_call(reference, context) || rust_shape == Some(RustCallShape::Bare)))
         // A bare PHP call is a function call (case-insensitive, so fuzzy may
@@ -7759,7 +9398,9 @@ pub fn match_fuzzy(reference: &RefView, context: &dyn ResolutionContext) -> Opti
     {
         return None;
     }
-    let is_cross_language = candidate.language != reference.language;
+    // Another language family's candidate is the weaker guess (upstream
+    // #3052): a `.tsx` file's call into `.ts` is not one.
+    let is_cross_language = !same_language_family(candidate.language, reference.language);
     Some(ResolvedRef::new(
         reference.clone(),
         candidate.id.clone(),
@@ -7838,6 +9479,14 @@ pub fn match_dotted_call_chain(
                     ..m
                 });
             }
+            // C#: a bare call (`GetMailer().Send()`) is to a method of the
+            // types around it; the receiver is what that method returns
+            // (upstream #3388).
+            if reference.language == Language::CSharp {
+                return crate::csharp_calls::match_csharp_call_result_call(
+                    &inner, &method, reference, context,
+                );
+            }
             // Constructor receiver in construct-via-bare-call languages
             // (name-matcher.ts:659-667).
             if !constructs_via_bare_call(reference.language)
@@ -7855,6 +9504,14 @@ pub fn match_dotted_call_chain(
                 imported_fqn_of(&inner, reference, context).as_deref(),
                 0,
             )
+        }
+        Some(_)
+            if reference.language == Language::CSharp
+                && crate::csharp_calls::is_self_call_result_inner(&inner) =>
+        {
+            // C#: `this.GetMailer().Send()` and `base.GetMailer().Send()`
+            // likewise (upstream #3388).
+            crate::csharp_calls::match_csharp_call_result_call(&inner, &method, reference, context)
         }
         Some(dot) => {
             // Factory/fluent receiver (name-matcher.ts:670-677).
@@ -8812,12 +10469,24 @@ pub fn match_reference(
         return Some(result);
     }
 
+    // A C# `this.M()` or `base.M()` is the object's method the bare `M()`
+    // reaches in that scope, or none: never one guessed by the receiver's
+    // word.
+    if let Some(result) = crate::csharp_calls::match_csharp_self_call(reference, context) {
+        return result;
+    }
+
     // 0. File path match.
     if let Some(result) = match_by_file_path(reference, context) {
         return Some(result);
     }
 
-    // 1. Qualified name match.
+    // 1. Qualified name match. A dotted Java, Kotlin or C# supertype
+    // (`extends Outer.Inner`) is a nested type's path: the type it names in
+    // the file's reach, or nothing (upstream #3051).
+    if let Some(dotted) = crate::jvm_supertypes::match_dotted_supertype(reference, context) {
+        return dotted;
+    }
     if let Some(result) = match_by_qualified_name(reference, context) {
         return Some(result);
     }
@@ -9012,10 +10681,13 @@ pub fn match_function_ref(
         return None;
     }
 
-    // Python and Go member values retain their receiver path and resolve
-    // through the receiver's scope before a unique name (upstream #1820).
-    if matches!(reference.language, Language::Python | Language::Go)
-        && reference.reference_name.contains('.')
+    // Python, Go and C# member values retain their receiver path and resolve
+    // through the receiver's scope before a unique name (upstream #1820,
+    // #3391).
+    if matches!(
+        reference.language,
+        Language::Python | Language::Go | Language::CSharp
+    ) && reference.reference_name.contains('.')
     {
         return crate::member_value::match_member_function_ref(reference, context);
     }
@@ -9061,6 +10733,13 @@ pub fn match_function_ref(
                             .ends_with(&format!("::{}", reference.reference_name)))
             })
             .collect();
+        // A Java `Type::method` names a member of a `Type` the file can see
+        // (upstream #3188).
+        let scoped = if reference.language == Language::Java && scoped.len() > 1 {
+            crate::java_scope::members_of_visible_type(scoped, reference, context)
+        } else {
+            scoped
+        };
         if scoped.is_empty() {
             return None;
         }
@@ -9729,7 +11408,13 @@ mod tests {
         files: std::collections::HashSet<String>,
         file_content: HashMap<String, String>,
         supertypes: HashMap<(String, Language), Vec<String>>,
+        /// A node id's `extends`/`implements` targets; any entry makes the
+        /// context read the edges ([`ResolutionContext::reads_supertype_nodes`]).
+        supertype_nodes: HashMap<String, Vec<Node>>,
         imports: HashMap<String, Vec<ImportMapping>>,
+        /// The keys of the pattern sets compiled through this context, in
+        /// order ([`ResolutionContext::compiled_patterns`]).
+        pattern_keys: std::cell::RefCell<Vec<String>>,
     }
 
     impl Ctx {
@@ -9770,6 +11455,10 @@ mod tests {
             self.imports.insert(path.to_string(), mappings);
             self
         }
+        fn supertype_nodes(mut self, id: &str, sups: Vec<Node>) -> Self {
+            self.supertype_nodes.insert(id.to_string(), sups);
+            self
+        }
         /// Declare `type_name` imported into `path`, ADDING to any mappings the
         /// file already has. A real ESM file that names a type from another file
         /// carries this import statement; the mock reports none unless a test
@@ -9791,6 +11480,14 @@ mod tests {
     }
 
     impl ResolutionContext for Ctx {
+        fn compiled_patterns(
+            &self,
+            key: &str,
+            build: &dyn Fn() -> Vec<(regex::Regex, PatternCheck)>,
+        ) -> Arc<Vec<(regex::Regex, PatternCheck)>> {
+            self.pattern_keys.borrow_mut().push(key.to_string());
+            Arc::new(build())
+        }
         fn get_nodes_in_file(&self, file_path: &str) -> Vec<Node> {
             self.in_file.get(file_path).cloned().unwrap_or_default()
         }
@@ -9833,6 +11530,15 @@ mod tests {
         fn get_import_mappings(&self, file_path: &str, _language: Language) -> Vec<ImportMapping> {
             self.imports.get(file_path).cloned().unwrap_or_default()
         }
+        fn reads_supertype_nodes(&self) -> bool {
+            !self.supertype_nodes.is_empty()
+        }
+        fn get_supertype_nodes(&self, id: &str) -> Vec<Arc<Node>> {
+            self.supertype_nodes
+                .get(id)
+                .map(|nodes| nodes.iter().cloned().map(Arc::new).collect())
+                .unwrap_or_default()
+        }
     }
 
     // ---- Node / RefView builders --------------------------------------------
@@ -9860,6 +11566,198 @@ mod tests {
             type_parameters: Vec::new(),
             return_type: None,
             updated_at: 0,
+        }
+    }
+
+    /// Java's receiver patterns compile one at a time, once a line could
+    /// match that one: a parameter (`JsonWriter out,`) compiles the typed
+    /// declaration's pattern alone, and finds the type the whole set finds.
+    #[test]
+    fn java_receiver_patterns_compile_only_what_a_line_could_match() {
+        let source = "class W {\n  void write(JsonWriter out, Number value) {\n    out.value(value);\n  }\n}\n";
+        let mut method = mk(
+            "method:write",
+            NodeKind::Method,
+            "write",
+            "W::write",
+            "W.java",
+            Language::Java,
+        );
+        method.start_line = 2;
+        method.end_line = 4;
+        let ctx = Ctx::default()
+            .file("W.java", source)
+            .nodes_in_file("W.java", vec![method]);
+        let r = refv("out.value", EdgeKind::Calls, "W.java", Language::Java, 3);
+        assert_eq!(
+            infer_local_receiver_type("out", &r, &ctx).as_deref(),
+            Some("JsonWriter")
+        );
+        assert_eq!(*ctx.pattern_keys.borrow(), ["receiver:java:out:1"]);
+        let whole = local_receiver_type_patterns(Language::Java, "out");
+        let line = "  void write(JsonWriter out, Number value) {";
+        let found = whole
+            .iter()
+            .find_map(|(re, _)| re.captures(line).map(|caps| caps[1].to_string()));
+        assert_eq!(found.as_deref(), Some("JsonWriter"));
+    }
+
+    /// [`java_line_may_match`] never says no where its pattern matches, with
+    /// Unicode whitespace between the parts too.
+    #[test]
+    fn java_line_may_match_holds_wherever_its_pattern_matches() {
+        let templates = [
+            "Foo {r} = new Bar();",
+            "{r}\u{3000}=\u{a0}new Bar()",
+            "{r}=new Bar()",
+            "final List<String> {r} = new ArrayList<>();",
+            "JsonWriter {r}, Number v",
+            "void f(JsonWriter {r})",
+            "Map<K, V>[] {r};",
+            "Foo\t{r}\u{2003};",
+            "for (Item {r} : items)",
+            "for(final Map.Entry<K, V> {r}\u{a0}: map.entrySet())",
+            "for (int[] {r}: rows)",
+            "{r}.call(); x = {r}",
+            "{r} == new X",
+            "{r} += 1",
+            "for (Item a{r} : items)",
+            "Foo a{r} = new Bar();",
+        ];
+        let mut matched = [0usize; JAVA_RECEIVER_PATTERNS];
+        for receiver in ["out", "value", "e", "x$y", "\u{e9}t\u{e9}"] {
+            let escaped = regex_escape(receiver);
+            for (index, count) in matched.iter_mut().enumerate() {
+                let re = Regex::new(&java_receiver_pattern(index, &escaped)).unwrap();
+                for template in templates {
+                    let line = template.replace("{r}", receiver);
+                    if re.is_match(&line) {
+                        *count += 1;
+                        assert!(
+                            java_line_may_match(index, &line, receiver),
+                            "pattern {index} matches `{line}`"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(matched.iter().all(|&count| count > 0), "{matched:?}");
+    }
+
+    /// [`csharp_receiver_capture`] captures what each of C#'s compiled
+    /// receiver patterns captures, on written declarations and on lines
+    /// pieced together from the parts the patterns read (Unicode words and
+    /// whitespace, type arguments, arrays, overlapping receivers).
+    #[test]
+    fn csharp_receiver_capture_is_what_the_compiled_patterns_capture() {
+        let templates = [
+            "var {r} = new Foo();",
+            "{r}\u{3000}=\u{a0}new Bar.Baz<T>()",
+            "Foo {r} = new Bar();",
+            "List<string> {r};",
+            "Dictionary<string, List<int>>? {r} = null;",
+            "Dictionary<{r}, Foo> {r};",
+            "Abc<x Foo {r}, y> {r};",
+            "public void Go(JsonReader {r}, int depth)",
+            "Map<K, V>[] {r};",
+            "int[,] {r} = x; Foo {r})",
+            "Foo\t{r}\u{2003};",
+            "foreach (Item {r} in items)",
+            "foreach(var {r} in xs) foreach (JToken? {r}\u{a0}in t)",
+            "foreach (KeyValuePair<string, JToken> {r} in o)",
+            "{r}.Call(); x = {r}",
+            "{r} == new X",
+            "a{r} = new X(); Foo a{r};",
+            "\u{e9}{r} = new X(); \u{c9}t\u{e9} {r};",
+            "Foo.Bar {r}, Baz {r}= new Qux()",
+            "Abc<Def<G>> [] [ , ]  ? {r} ;",
+            "Foo<(a, b)> {r};",
+            "x = Foo {r} ; y = Bar {r} =",
+        ];
+        let receivers = ["reader", "r", "aa", "_items", "x1", "Value"];
+        let compiled = |receiver: &str| local_receiver_type_patterns(Language::CSharp, receiver);
+        let check = |line: &str, receiver: &str, patterns: &[(Regex, PatternCheck)]| {
+            assert_eq!(patterns.len(), CSHARP_RECEIVER_PATTERNS);
+            for (index, (re, _)) in patterns.iter().enumerate() {
+                let want = re
+                    .captures(line)
+                    .and_then(|caps| caps.get(1).map(|m| m.as_str()));
+                assert_eq!(
+                    csharp_receiver_capture(index, line, receiver),
+                    want,
+                    "pattern {index}, receiver {receiver}, line `{line}`"
+                );
+            }
+        };
+        let mut matched = [0usize; CSHARP_RECEIVER_PATTERNS];
+        for receiver in receivers {
+            assert!(is_plain_csharp_receiver(receiver));
+            let patterns = compiled(receiver);
+            for template in templates {
+                let line = template.replace("{r}", receiver);
+                check(&line, receiver, &patterns);
+                for (index, (re, _)) in patterns.iter().enumerate() {
+                    matched[index] += usize::from(re.is_match(&line));
+                }
+            }
+        }
+        assert!(matched.iter().all(|&count| count > 0), "{matched:?}");
+        // Lines pieced from the parts, by a fixed generator.
+        let pieces = [
+            "Foo",
+            "Bar.Baz",
+            "a",
+            "aa",
+            "aaa",
+            "r",
+            "_items",
+            "x1",
+            "Value",
+            "new",
+            "foreach",
+            "in",
+            "var",
+            " ",
+            "  ",
+            "\t",
+            "\u{a0}",
+            "\u{3000}",
+            "=",
+            ";",
+            ",",
+            ")",
+            "(",
+            "<",
+            ">",
+            "[",
+            "]",
+            "?",
+            ".",
+            "{",
+            "}",
+            "\u{e9}",
+            "\u{c9}t\u{e9}",
+            "List<int>",
+            "[,]",
+            "<string, List<int>>",
+            "Dictionary<",
+        ];
+        let mut seed: u64 = 0x2026_1217;
+        let mut next = |bound: usize| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((seed >> 33) as usize) % bound
+        };
+        let all: Vec<_> = receivers.iter().map(|r| (*r, compiled(r))).collect();
+        for _ in 0..4000 {
+            let length = 2 + next(12);
+            let line: String = (0..length).map(|_| pieces[next(pieces.len())]).collect();
+            let (receiver, patterns) = &all[next(all.len())];
+            check(&line, receiver, patterns);
+        }
+        for receiver in ["", "a.b", "x$y", "\u{e9}t\u{e9}", &"a".repeat(129)] {
+            assert!(!is_plain_csharp_receiver(receiver), "{receiver}");
         }
     }
 
@@ -10239,26 +12137,87 @@ mod tests {
 
     #[test]
     fn exact_name_single_cross_language_half_confidence() {
-        // Single candidate but a different language within the same family (web)
-        // — passes the gate for Calls (other kind) yet is cross-language.
+        // Single candidate in another language family (Python calling C):
+        // name matching gives it 0.5; the gate on the chosen result judges
+        // the code boundary afterwards.
         let n = mk(
             "function:x",
             NodeKind::Function,
             "run",
             "run",
-            "src/a.jsx",
-            Language::Jsx,
+            "native/run.c",
+            Language::C,
         );
         let ctx = Ctx::default().name("run", vec![n]);
-        let r = refv("run", EdgeKind::Calls, "src/b.ts", Language::TypeScript, 1);
+        let r = refv("run", EdgeKind::Calls, "app/b.py", Language::Python, 1);
         let res = match_by_exact_name(&r, &ctx).expect("single cross match");
         assert!((res.confidence - 0.5).abs() < 1e-9);
     }
 
+    /// #3052: the one candidate of a name in another language of the
+    /// reference's family is no cross-language guess: a `.jsx` helper
+    /// called from `.ts`, `.ts` from `.tsx`, Java from Kotlin, C from
+    /// Objective-C, Swift from Objective-C.
+    #[test]
+    fn c14_a_lone_candidate_in_the_references_family_scores_0_9() {
+        for (candidate_path, candidate_language, reference_path, reference_language) in [
+            ("src/a.jsx", Language::Jsx, "src/b.ts", Language::TypeScript),
+            ("src/a.ts", Language::TypeScript, "src/b.tsx", Language::Tsx),
+            ("src/A.java", Language::Java, "src/B.kt", Language::Kotlin),
+            ("src/a.c", Language::C, "src/b.m", Language::ObjC),
+            ("src/A.swift", Language::Swift, "src/b.m", Language::ObjC),
+        ] {
+            let n = mk(
+                "function:x",
+                NodeKind::Function,
+                "run",
+                "run",
+                candidate_path,
+                candidate_language,
+            );
+            let ctx = Ctx::default().name("run", vec![n]);
+            let r = refv(
+                "run",
+                EdgeKind::Calls,
+                reference_path,
+                reference_language,
+                1,
+            );
+            let res = match_by_exact_name(&r, &ctx).expect("single family match");
+            assert_eq!(
+                (reference_path, res.confidence),
+                (reference_path, 0.9),
+                "{candidate_path}"
+            );
+        }
+    }
+
+    /// #3052: judging a lone candidate by family lets no Go call into C
+    /// through: the two are no family, so the match stays a 0.5 guess, and
+    /// the gate on the chosen result still wants the cgo bridge.
+    #[test]
+    fn c14_a_go_call_into_c_still_needs_the_cgo_bridge() {
+        let add = mk(
+            "function:add",
+            NodeKind::Function,
+            "add",
+            "add",
+            "native/add.c",
+            Language::C,
+        );
+        let ctx = Ctx::default()
+            .name("add", vec![add.clone()])
+            .node_by_id(add);
+        let r = refv("add", EdgeKind::Calls, "cmd/main.go", Language::Go, 3);
+        let res = match_by_exact_name(&r, &ctx).expect("single cross match");
+        assert!((res.confidence - 0.5).abs() < 1e-9, "{}", res.confidence);
+        assert!(gate_language_match(Some(res), &r, &ctx).is_none());
+    }
+
     #[test]
     fn exact_name_multi_candidate_ranks_same_file_high_confidence() {
-        // Multiple candidates; the same-file one wins and shares >=2 leading dir
-        // segments with the ref (proximity 2*15=30 >= 30) => confidence 0.7.
+        // Multiple candidates; the same-file one wins, and as the one candidate
+        // in the reference's own file it is a settled pick => confidence 0.9.
         let same = mk(
             "function:same",
             NodeKind::Function,
@@ -10285,6 +12244,39 @@ mod tests {
         );
         let res = match_by_exact_name(&r, &ctx).expect("multi match");
         assert_eq!(res.target_node_id, "function:same");
+        assert!((res.confidence - 0.9).abs() < 1e-9);
+    }
+
+    #[test]
+    fn exact_name_multi_candidate_near_pick_high_confidence() {
+        // Multiple candidates; the winner, in another file, shares >=2 leading
+        // dir segments with the ref (proximity 2*15=30 >= 30) => confidence 0.7.
+        let near = mk(
+            "function:near",
+            NodeKind::Function,
+            "run",
+            "run",
+            "src/app/a.ts",
+            Language::TypeScript,
+        );
+        let other = mk(
+            "function:other",
+            NodeKind::Function,
+            "run",
+            "run",
+            "far/away/x.ts",
+            Language::TypeScript,
+        );
+        let ctx = Ctx::default().name("run", vec![near, other]);
+        let r = refv(
+            "run",
+            EdgeKind::Calls,
+            "src/app/b.ts",
+            Language::TypeScript,
+            5,
+        );
+        let res = match_by_exact_name(&r, &ctx).expect("multi near match");
+        assert_eq!(res.target_node_id, "function:near");
         assert!((res.confidence - 0.7).abs() < 1e-9);
     }
 
@@ -10317,6 +12309,598 @@ mod tests {
         );
         let res = match_by_exact_name(&r, &ctx).expect("multi far match");
         assert!((res.confidence - 0.4).abs() < 1e-9);
+    }
+
+    // ---- exact-name confidence: what decided the pick scores it ------------
+
+    /// `node` starting and ending at `line`.
+    fn at_line(mut node: Node, line: i64) -> Node {
+        node.start_line = line;
+        node.end_line = line;
+        node
+    }
+
+    /// `node` spanning `start..=end`.
+    fn spanning(mut node: Node, start: i64, end: i64) -> Node {
+        node.start_line = start;
+        node.end_line = end;
+        node
+    }
+
+    /// `reference` written inside the node `from`.
+    fn from(mut reference: RefView, from: &str) -> RefView {
+        reference.from_node_id = from.to_string();
+        reference
+    }
+
+    #[track_caller]
+    fn assert_match(result: Option<ResolvedRef>, target: &str, confidence: f64) {
+        let result =
+            result.unwrap_or_else(|| panic!("no match; expected {target} at {confidence}"));
+        assert_eq!(
+            (result.target_node_id.as_str(), result.confidence),
+            (target, confidence)
+        );
+    }
+
+    /// #211: the one candidate the scope filters leave is the match, counted
+    /// after them: a Rust `impl Error` whose enum-member namesake the
+    /// supertype filter drops reaches the trait at 0.9, not at the proximity
+    /// score of a pick between two.
+    #[test]
+    fn x12_the_survivor_of_the_scope_filters_scores_as_a_lone_candidate() {
+        let member = mk(
+            "enum_member:Error",
+            NodeKind::EnumMember,
+            "Error",
+            "MapperError::Error",
+            "src/lib.rs",
+            Language::Rust,
+        );
+        let trait_node = mk(
+            "trait:Error",
+            NodeKind::Trait,
+            "Error",
+            "Error",
+            "src/ports.rs",
+            Language::Rust,
+        );
+        let ctx = Ctx::default().name("Error", vec![member, trait_node]);
+        let r = refv(
+            "Error",
+            EdgeKind::Implements,
+            "src/lib.rs",
+            Language::Rust,
+            8,
+        );
+        assert_match(match_by_exact_name(&r, &ctx), "trait:Error", 0.9);
+    }
+
+    /// #211: a survivor the filters cut out of several candidates, in
+    /// another language of the reference's code family, is a 0.5 guess: a
+    /// bare Lua call reaches no table's method, which leaves the Luau
+    /// function.
+    #[test]
+    fn x12_a_survivor_in_another_language_of_the_code_family_is_a_guess() {
+        let method = mk(
+            "method:M::shared",
+            NodeKind::Method,
+            "shared",
+            "M::shared",
+            "lib/mod.lua",
+            Language::Lua,
+        );
+        let luau = mk(
+            "function:shared",
+            NodeKind::Function,
+            "shared",
+            "shared",
+            "lib/util.luau",
+            Language::Luau,
+        );
+        let ctx = Ctx::default().name("shared", vec![method, luau]);
+        let r = refv("shared", EdgeKind::Calls, "main.lua", Language::Lua, 2);
+        assert_match(match_by_exact_name(&r, &ctx), "function:shared", 0.5);
+    }
+
+    /// KEEP-RUST (#211): a survivor the filters cut out of several candidates,
+    /// in another language, is declined, where upstream gives it 0.5, when
+    /// its language or the reference's has no code family: the language gate
+    /// after the pipeline judges a pair only when both languages have one. A
+    /// GDScript `extends Node` is no C++ struct, and a Python class extending
+    /// `Node` no GDScript class, once the enum entry of the name is filtered
+    /// out. (A GDScript `extends` and a Rust struct: see
+    /// `kind_filter_does_not_reach_the_single_candidate_shortcut`.)
+    #[test]
+    fn x12_a_survivor_where_a_language_has_no_code_family_is_declined() {
+        let cases = [
+            (
+                "scripts/effect_manager.gd",
+                Language::Gdscript,
+                mk(
+                    "enum_member:Kind::Node",
+                    NodeKind::EnumMember,
+                    "Node",
+                    "Kind::Node",
+                    "native/kind.h",
+                    Language::Cpp,
+                ),
+                mk(
+                    "struct:Node",
+                    NodeKind::Struct,
+                    "Node",
+                    "Node",
+                    "native/node.h",
+                    Language::Cpp,
+                ),
+            ),
+            (
+                "app/tree.py",
+                Language::Python,
+                mk(
+                    "enum_member:Kind::Node",
+                    NodeKind::EnumMember,
+                    "Node",
+                    "Kind::Node",
+                    "app/kinds.py",
+                    Language::Python,
+                ),
+                mk(
+                    "class:Node",
+                    NodeKind::Class,
+                    "Node",
+                    "Node",
+                    "scripts/node.gd",
+                    Language::Gdscript,
+                ),
+            ),
+        ];
+        for (path, language, member, survivor) in cases {
+            let ctx = Ctx::default().name("Node", vec![member, survivor]);
+            let r = refv("Node", EdgeKind::Extends, path, language, 1);
+            assert_eq!(
+                match_by_exact_name(&r, &ctx).map(|res| res.target_node_id),
+                None,
+                "{path}"
+            );
+        }
+    }
+
+    /// #211: a survivor the filters cut out of several candidates, in another
+    /// code family than the reference's, scores 0.5 as upstream's does, and
+    /// the language gate after the pipeline keeps it only across a bridge: a
+    /// Python class extending `Node` is no C++ struct once the enum entry of
+    /// the name is filtered out.
+    #[test]
+    fn x12_a_survivor_from_another_code_family_is_left_to_the_language_gate() {
+        let member = mk(
+            "enum_member:Kind::Node",
+            NodeKind::EnumMember,
+            "Node",
+            "Kind::Node",
+            "native/kind.h",
+            Language::Cpp,
+        );
+        let strukt = mk(
+            "struct:Node",
+            NodeKind::Struct,
+            "Node",
+            "Node",
+            "native/node.h",
+            Language::Cpp,
+        );
+        let ctx = Ctx::default()
+            .name("Node", vec![member.clone(), strukt.clone()])
+            .node_by_id(member)
+            .node_by_id(strukt);
+        let r = refv(
+            "Node",
+            EdgeKind::Extends,
+            "app/tree.py",
+            Language::Python,
+            3,
+        );
+        assert_match(match_by_exact_name(&r, &ctx), "struct:Node", 0.5);
+        let picked = match_reference(&r, &ctx);
+        assert_match(picked.clone(), "struct:Node", 0.5);
+        // No bridge joins Python and C++, so the gate drops the pick.
+        assert_eq!(gate_language_match(picked, &r, &ctx), None);
+    }
+
+    /// `cde4cd74`: of several candidates, the one definition in the call
+    /// site's own file is a settled pick and scores 0.9 however shallow the
+    /// path.
+    #[test]
+    fn n58_the_one_definition_in_the_call_sites_file_is_a_settled_pick() {
+        let own = mk(
+            "function:x.helper",
+            NodeKind::Function,
+            "helper",
+            "helper",
+            "x.py",
+            Language::Python,
+        );
+        let other = mk(
+            "function:other.helper",
+            NodeKind::Function,
+            "helper",
+            "helper",
+            "pkg/other.py",
+            Language::Python,
+        );
+        let ctx = Ctx::default().name("helper", vec![other, own]);
+        let r = refv("helper", EdgeKind::Calls, "x.py", Language::Python, 5);
+        assert_match(match_by_exact_name(&r, &ctx), "function:x.helper", 0.9);
+    }
+
+    /// `cde4cd74`: a pick the file does not settle keeps the proximity score:
+    /// a second candidate in the file, where line distance decides, or the
+    /// caller itself, which a call that lost its receiver reaches too.
+    #[test]
+    fn n58_a_pick_the_file_does_not_settle_keeps_the_proximity_score() {
+        let first = at_line(
+            mk(
+                "function:helper@2",
+                NodeKind::Function,
+                "helper",
+                "helper",
+                "x.c",
+                Language::C,
+            ),
+            2,
+        );
+        let second = at_line(
+            mk(
+                "function:helper@4",
+                NodeKind::Function,
+                "helper",
+                "helper",
+                "x.c",
+                Language::C,
+            ),
+            4,
+        );
+        let other = mk(
+            "function:other.helper",
+            NodeKind::Function,
+            "helper",
+            "helper",
+            "lib/other.c",
+            Language::C,
+        );
+        let ctx = Ctx::default().name("helper", vec![other, first, second]);
+        let r = refv("helper", EdgeKind::Calls, "x.c", Language::C, 6);
+        assert_match(match_by_exact_name(&r, &ctx), "function:helper@4", 0.4);
+
+        let walk = mk(
+            "function:walk",
+            NodeKind::Function,
+            "walk",
+            "walk",
+            "x.py",
+            Language::Python,
+        );
+        let other = mk(
+            "function:other.walk",
+            NodeKind::Function,
+            "walk",
+            "walk",
+            "pkg/other.py",
+            Language::Python,
+        );
+        let ctx = Ctx::default().name("walk", vec![other, walk]);
+        let r = from(
+            refv("walk", EdgeKind::Calls, "x.py", Language::Python, 2),
+            "function:walk",
+        );
+        assert_match(match_by_exact_name(&r, &ctx), "function:walk", 0.4);
+    }
+
+    /// `cde4cd74`: the file settles a method only for a caller inside the
+    /// method's class, and another member only for a caller inside its
+    /// owner, unless the file declares that owner as nothing but a function
+    /// or method (lexical reachability scoped the member already) or not at
+    /// all. A sibling class's method and the entry of an enum beside the
+    /// caller keep the proximity score.
+    #[test]
+    fn n58_a_member_is_settled_only_inside_its_owner() {
+        let run = mk(
+            "method:A::run",
+            NodeKind::Method,
+            "run",
+            "A::run",
+            "x.cpp",
+            Language::Cpp,
+        );
+        let free = mk(
+            "function:run",
+            NodeKind::Function,
+            "run",
+            "run",
+            "pkg/other.h",
+            Language::Cpp,
+        );
+        let in_class = mk(
+            "method:A::go",
+            NodeKind::Method,
+            "go",
+            "A::go",
+            "x.cpp",
+            Language::Cpp,
+        );
+        let outside = mk(
+            "function:go",
+            NodeKind::Function,
+            "go",
+            "go",
+            "x.cpp",
+            Language::Cpp,
+        );
+        let ctx = Ctx::default()
+            .name("run", vec![free, run])
+            .node_by_id(in_class)
+            .node_by_id(outside);
+        let call = refv("run", EdgeKind::Calls, "x.cpp", Language::Cpp, 5);
+        assert_match(
+            match_by_exact_name(&from(call.clone(), "method:A::go"), &ctx),
+            "method:A::run",
+            0.9,
+        );
+        assert_match(
+            match_by_exact_name(&from(call, "function:go"), &ctx),
+            "method:A::run",
+            0.4,
+        );
+
+        // An enum's entry, read beside the enum by a function outside it.
+        let entry = mk(
+            "enum_member:Param::Dns",
+            NodeKind::EnumMember,
+            "Dns",
+            "Param::Dns",
+            "x.cpp",
+            Language::Cpp,
+        );
+        let class = mk(
+            "class:Dns",
+            NodeKind::Class,
+            "Dns",
+            "Dns",
+            "dns.h",
+            Language::Cpp,
+        );
+        let param = mk(
+            "enum:Param",
+            NodeKind::Enum,
+            "Param",
+            "Param",
+            "x.cpp",
+            Language::Cpp,
+        );
+        let make = mk(
+            "function:make",
+            NodeKind::Function,
+            "make",
+            "make",
+            "x.cpp",
+            Language::Cpp,
+        );
+        let ctx = Ctx::default()
+            .name("Dns", vec![class, entry])
+            .qualified("Param", vec![param])
+            .node_by_id(make);
+        let read = from(
+            refv("Dns", EdgeKind::References, "x.cpp", Language::Cpp, 6),
+            "function:make",
+        );
+        assert_match(
+            match_by_exact_name(&read, &ctx),
+            "enum_member:Param::Dns",
+            0.4,
+        );
+
+        // An owner the file declares only as a function, or not at all: the
+        // caller's whereabouts do not matter.
+        let inner = mk(
+            "function:outer::inner",
+            NodeKind::Function,
+            "inner",
+            "outer::inner",
+            "x.ts",
+            Language::TypeScript,
+        );
+        let elsewhere = mk(
+            "function:inner",
+            NodeKind::Function,
+            "inner",
+            "inner",
+            "lib/inner.ts",
+            Language::TypeScript,
+        );
+        let outer = spanning(
+            mk(
+                "function:outer",
+                NodeKind::Function,
+                "outer",
+                "outer",
+                "x.ts",
+                Language::TypeScript,
+            ),
+            1,
+            10,
+        );
+        let ctx = Ctx::default()
+            .name("inner", vec![elsewhere.clone(), inner])
+            .qualified("outer", vec![outer]);
+        let call = refv("inner", EdgeKind::Calls, "x.ts", Language::TypeScript, 5);
+        assert_match(
+            match_by_exact_name(&call, &ctx),
+            "function:outer::inner",
+            0.9,
+        );
+        let undeclared = mk(
+            "function:ns::helper",
+            NodeKind::Function,
+            "helper",
+            "ns::helper",
+            "x.cpp",
+            Language::Cpp,
+        );
+        let free = mk(
+            "function:helper",
+            NodeKind::Function,
+            "helper",
+            "helper",
+            "lib/helper.h",
+            Language::Cpp,
+        );
+        let ctx = Ctx::default().name("helper", vec![free, undeclared]);
+        let call = refv("helper", EdgeKind::Calls, "x.cpp", Language::Cpp, 5);
+        assert_match(match_by_exact_name(&call, &ctx), "function:ns::helper", 0.9);
+    }
+
+    /// `81559dcc`: proximity is capped, so on a deep tree two copies of one
+    /// symbol tie; the caller's own copy, uniquely closest, wins, and exact
+    /// matching scores it 0.8: the name is not in doubt, only which copy.
+    #[test]
+    fn n61_a_tie_among_copies_goes_to_the_callers_own_copy() {
+        let rc2 = mk(
+            "function:rc2.compute",
+            NodeKind::Function,
+            "compute",
+            "compute",
+            "a/b/c/d/e/f/rc2/util.py",
+            Language::Python,
+        );
+        let rcpro2 = mk(
+            "function:rcpro2.compute",
+            NodeKind::Function,
+            "compute",
+            "compute",
+            "a/b/c/d/e/f/rcpro2/util.py",
+            Language::Python,
+        );
+        let r = refv(
+            "compute",
+            EdgeKind::Calls,
+            "a/b/c/d/e/f/rcpro2/main.py",
+            Language::Python,
+            2,
+        );
+        let pool = [rc2.clone(), rcpro2.clone()];
+        assert_eq!(
+            find_best_match(&r, &pool).map(|best| best.id.as_str()),
+            Some("function:rcpro2.compute")
+        );
+        let ctx = Ctx::default().name("compute", vec![rc2, rcpro2]);
+        assert_match(
+            match_by_exact_name(&r, &ctx),
+            "function:rcpro2.compute",
+            0.8,
+        );
+    }
+
+    /// `81559dcc`: without a copy uniquely closest, or when the tied
+    /// candidates are not all copies of one symbol, the first of the tie
+    /// keeps the pick and the proximity score; the caller's own copy being
+    /// the caller keeps the proximity score too.
+    #[test]
+    fn n61_without_a_uniquely_closest_copy_the_pick_stays() {
+        let copy = |id: &str, path: &str| {
+            mk(
+                id,
+                NodeKind::Function,
+                "compute",
+                "compute",
+                path,
+                Language::Python,
+            )
+        };
+        let rc2 = copy("function:rc2", "a/b/c/d/e/f/rc2/util.py");
+        let rcpro2 = copy("function:rcpro2", "a/b/c/d/e/f/rcpro2/util.py");
+        let ctx = Ctx::default().name("compute", vec![rc2.clone(), rcpro2]);
+        let top = refv(
+            "compute",
+            EdgeKind::Calls,
+            "a/b/c/d/e/f/top.py",
+            Language::Python,
+            2,
+        );
+        assert_match(match_by_exact_name(&top, &ctx), "function:rc2", 0.7);
+
+        // Another file name: not a copy.
+        let tools = copy("function:tools", "a/b/c/d/e/f/rcpro2/tools.py");
+        let ctx = Ctx::default().name("compute", vec![rc2, tools]);
+        let r = refv(
+            "compute",
+            EdgeKind::Calls,
+            "a/b/c/d/e/f/rcpro2/main.py",
+            Language::Python,
+            2,
+        );
+        assert_match(match_by_exact_name(&r, &ctx), "function:rc2", 0.7);
+
+        let walk = |id: &str, path: &str| {
+            mk(
+                id,
+                NodeKind::Function,
+                "walk",
+                "walk",
+                path,
+                Language::Python,
+            )
+        };
+        let ctx = Ctx::default().name(
+            "walk",
+            vec![
+                walk("function:rc2.walk", "a/b/c/d/e/f/rc2/walk.py"),
+                walk("function:rcpro2.walk", "a/b/c/d/e/f/rcpro2/walk.py"),
+            ],
+        );
+        let r = from(
+            refv(
+                "walk",
+                EdgeKind::Calls,
+                "a/b/c/d/e/f/rcpro2/walk.py",
+                Language::Python,
+                2,
+            ),
+            "function:rcpro2.walk",
+        );
+        assert_match(match_by_exact_name(&r, &ctx), "function:rcpro2.walk", 0.7);
+    }
+
+    /// `81559dcc`: the tie rule is `find_best_match`'s, so an Erlang call
+    /// into a header two copies of an application define reaches the
+    /// caller's own copy too; its score stays the header pick's proximity
+    /// score, the 0.8 being exact matching's alone.
+    #[test]
+    fn n61_an_erlang_header_pick_takes_the_callers_own_copy() {
+        let header = |id: &str, path: &str| {
+            mk(
+                id,
+                NodeKind::Function,
+                "f",
+                "defs::f/1",
+                path,
+                Language::Erlang,
+            )
+        };
+        let ctx = Ctx::default().name(
+            "f",
+            vec![
+                header("function:rc2.f", "a/b/c/d/e/f/rc2/include/defs.hrl"),
+                header("function:rcpro2.f", "a/b/c/d/e/f/rcpro2/include/defs.hrl"),
+            ],
+        );
+        let r = refv(
+            "f/1",
+            EdgeKind::Calls,
+            "a/b/c/d/e/f/rcpro2/src/app.erl",
+            Language::Erlang,
+            3,
+        );
+        assert_match(match_reference(&r, &ctx), "function:rcpro2.f", 0.7);
     }
 
     // ================= match_by_qualified_name ================================
@@ -11441,7 +14025,25 @@ mod tests {
 
     #[test]
     fn fuzzy_single_cross_language_lower_confidence() {
-        // Only a cross-language (same family) callable => confidence 0.3.
+        // Only a callable in another language family => confidence 0.3.
+        let n = mk(
+            "function:x",
+            NodeKind::Function,
+            "run",
+            "run",
+            "src/A.java",
+            Language::Java,
+        );
+        let ctx = Ctx::default().lower("run", vec![n]);
+        let r = refv("run", EdgeKind::Calls, "src/b.ts", Language::TypeScript, 1);
+        let res = match_fuzzy(&r, &ctx).expect("fuzzy cross");
+        assert!((res.confidence - 0.3).abs() < 1e-9);
+    }
+
+    /// #3052: fuzzy matching judges its one candidate by family too: a
+    /// `.jsx` callable for a `.ts` call is no cross-language guess.
+    #[test]
+    fn c14_fuzzy_judges_its_candidate_by_family() {
         let n = mk(
             "function:x",
             NodeKind::Function,
@@ -11452,8 +14054,8 @@ mod tests {
         );
         let ctx = Ctx::default().lower("run", vec![n]);
         let r = refv("run", EdgeKind::Calls, "src/b.ts", Language::TypeScript, 1);
-        let res = match_fuzzy(&r, &ctx).expect("fuzzy cross");
-        assert!((res.confidence - 0.3).abs() < 1e-9);
+        let res = match_fuzzy(&r, &ctx).expect("fuzzy family");
+        assert!((res.confidence - 0.5).abs() < 1e-9, "{}", res.confidence);
     }
 
     #[test]
@@ -11611,6 +14213,153 @@ mod tests {
         let pool = [cross, same];
         let best = find_best_match(&r, &pool).expect("best");
         assert_eq!(best.id, "function:s");
+    }
+
+    /// #3052: C, C++ and Objective-C rank as one language. An Objective-C
+    /// call reaches the nearer of two C definitions, which both scored as
+    /// cross-language and declined before; a C++ call the C definition a
+    /// folder nearer than the C++ one, the very language only breaking a
+    /// tie: between a C and an Objective-C definition equally near, a C
+    /// call takes C's.
+    #[test]
+    fn c14_c_cpp_and_objc_rank_as_one_language() {
+        let function = |id: &str, name: &str, path: &str, language: Language| {
+            mk(id, NodeKind::Function, name, name, path, language)
+        };
+        let pool = [
+            function(
+                "function:win",
+                "setTls",
+                "native/win/win32_thread.c",
+                Language::C,
+            ),
+            function(
+                "function:posix",
+                "setTls",
+                "native/app/posix_thread.c",
+                Language::C,
+            ),
+        ];
+        let objc = refv(
+            "setTls",
+            EdgeKind::Calls,
+            "native/app/window.m",
+            Language::ObjC,
+            4,
+        );
+        assert_eq!(
+            find_best_match(&objc, &pool).map(|best| best.id.as_str()),
+            Some("function:posix")
+        );
+        let ctx = Ctx::default().name("setTls", pool.to_vec());
+        assert_match(match_by_exact_name(&objc, &ctx), "function:posix", 0.7);
+
+        let pool = [
+            function(
+                "function:cpp",
+                "getTime",
+                "native/lib/clock.cpp",
+                Language::Cpp,
+            ),
+            function("function:c", "getTime", "native/app/clock.c", Language::C),
+        ];
+        let cpp = refv(
+            "getTime",
+            EdgeKind::Calls,
+            "native/app/main.cpp",
+            Language::Cpp,
+            2,
+        );
+        assert_eq!(
+            find_best_match(&cpp, &pool).map(|best| best.id.as_str()),
+            Some("function:c")
+        );
+
+        let pool = [
+            function(
+                "function:objc",
+                "inputError",
+                "native/app/a.m",
+                Language::ObjC,
+            ),
+            function("function:c", "inputError", "native/app/b.c", Language::C),
+        ];
+        let plain = refv(
+            "inputError",
+            EdgeKind::Calls,
+            "native/app/main.c",
+            Language::C,
+            2,
+        );
+        assert_eq!(
+            find_best_match(&plain, &pool).map(|best| best.id.as_str()),
+            Some("function:c")
+        );
+    }
+
+    /// #3052: the ranking group is C, C++ and Objective-C alone. Swift, of
+    /// their family, stays a cross-language candidate for an Objective-C
+    /// call, and TypeScript and TSX rank as their own languages: a `.ts`
+    /// call takes the `.ts` definition over a nearer `.tsx` one.
+    #[test]
+    fn c14_only_c_cpp_and_objc_rank_as_one_language() {
+        let swift = mk(
+            "function:swift",
+            NodeKind::Function,
+            "tally",
+            "tally",
+            "native/app/Tally.swift",
+            Language::Swift,
+        );
+        let c = mk(
+            "function:c",
+            NodeKind::Function,
+            "tally",
+            "tally",
+            "native/lib/tally.c",
+            Language::C,
+        );
+        let objc = refv(
+            "tally",
+            EdgeKind::Calls,
+            "native/app/window.m",
+            Language::ObjC,
+            4,
+        );
+        let pool = [swift, c];
+        assert_eq!(
+            find_best_match(&objc, &pool).map(|best| best.id.as_str()),
+            Some("function:c")
+        );
+
+        let tsx = mk(
+            "method:App::scheduleCapture",
+            NodeKind::Method,
+            "scheduleCapture",
+            "App::scheduleCapture",
+            "web/components/App.tsx",
+            Language::Tsx,
+        );
+        let ts = mk(
+            "method:Store::scheduleCapture",
+            NodeKind::Method,
+            "scheduleCapture",
+            "Store::scheduleCapture",
+            "web/store/store.ts",
+            Language::TypeScript,
+        );
+        let r = refv(
+            "scheduleCapture",
+            EdgeKind::Calls,
+            "web/components/App.clipboard.ts",
+            Language::TypeScript,
+            4,
+        );
+        let pool = [tsx, ts];
+        assert_eq!(
+            find_best_match(&r, &pool).map(|best| best.id.as_str()),
+            Some("method:Store::scheduleCapture")
+        );
     }
 
     // ================= match_scoped_call_chain ================================
@@ -11928,6 +14677,79 @@ mod tests {
         )
         .expect("fqn disambiguation");
         assert_eq!(res.target_node_id, "method:a");
+    }
+
+    /// A TS call on a type its own file declares walks the declaration's
+    /// `extends` edges whether or not the caller names the file declaring
+    /// the class (`preferred_fqn`, which a typed local may pass): only a
+    /// call through a value another module exports stops the walk, and it
+    /// says so itself rather than through the file it passes.
+    #[test]
+    fn method_on_type_walks_a_ts_type_s_edges_whatever_file_the_caller_names() {
+        let widget = Node {
+            start_line: 2,
+            end_line: 2,
+            ..mk(
+                "class:widget",
+                NodeKind::Class,
+                "Widget",
+                "Widget",
+                "src/c.ts",
+                Language::TypeScript,
+            )
+        };
+        let zeta = Node {
+            start_line: 1,
+            end_line: 5,
+            ..mk(
+                "class:zeta",
+                NodeKind::Class,
+                "Zeta",
+                "Zeta",
+                "src/zeta.ts",
+                Language::TypeScript,
+            )
+        };
+        let render = Node {
+            start_line: 2,
+            end_line: 4,
+            ..mk(
+                "method:render",
+                NodeKind::Method,
+                "render",
+                "Zeta::render",
+                "src/zeta.ts",
+                Language::TypeScript,
+            )
+        };
+        let ctx = Ctx::default()
+            .name("render", vec![render])
+            .name("Widget", vec![widget])
+            .supertype_nodes("class:widget", vec![zeta]);
+        let r = refv(
+            "w.render",
+            EdgeKind::Calls,
+            "src/c.ts",
+            Language::TypeScript,
+            4,
+        );
+        for preferred in [None, Some("src/c.ts")] {
+            let res = resolve_method_on_type(
+                "Widget",
+                "render",
+                &r,
+                &ctx,
+                0.85,
+                ResolvedBy::InstanceMethod,
+                preferred,
+                0,
+            );
+            assert_eq!(
+                res.map(|res| res.target_node_id).as_deref(),
+                Some("method:render"),
+                "preferred_fqn {preferred:?}"
+            );
+        }
     }
 
     // ================= match_function_ref =====================================
@@ -16154,11 +18976,11 @@ mod tests {
     fn kind_filter_does_not_reach_the_single_candidate_shortcut() {
         // Measured on this repo: a GDScript `extends Node` had two same-named
         // rivals — an `enum_member Node` and a cross-language Rust `struct Node` —
-        // and `find_best_match` correctly declined both (the −80 cross-language
-        // penalty sinks every score below the −1.0 floor). Filtering the enum
-        // member out must NOT hand the survivor to the single-candidate shortcut,
-        // which skips that penalty and would fabricate the edge the scored path
-        // refused. These gates only ever remove an edge.
+        // and `find_best_match` declined both (the −80 cross-language penalty
+        // sinks every score below the −1.0 floor). The single-candidate branch
+        // counts after the filters, so the struct the kind filter leaves reaches
+        // it, and must be declined there: GDScript has no code family, so the
+        // language gate after the pipeline would let the edge through.
         let member = mk(
             "enum_member:Node",
             NodeKind::EnumMember,
@@ -17698,5 +20520,1528 @@ mod tests {
                 "{file}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod ancestor_walk_tests {
+    use std::cell::{Cell, RefCell};
+    use std::collections::{HashMap, HashSet};
+
+    use super::{AncestorMemo, AncestorSource, Namesakes, TypeHead, ancestors_include};
+
+    /// Types by qualified name, each with its simple name, the part of its
+    /// name a scope can see it through (its home), the scope its head is read
+    /// in and the names the head writes; each scope sees some homes. A name
+    /// of two or more types has a part for each home; a written name means
+    /// the types of the homes its scope sees, or all of its types. It counts
+    /// the reads of the heads, of each name's types and of each scope.
+    struct Graph {
+        types: Vec<(String, String, String, String, Vec<String>)>,
+        scopes: HashMap<String, Vec<String>>,
+        heads: Cell<usize>,
+        namesakes: RefCell<HashMap<String, usize>>,
+        scope_reads: RefCell<HashMap<String, usize>>,
+    }
+
+    type Shape<'s> = (&'s str, &'s str, &'s str, &'s str, &'s [&'s str]);
+
+    impl Graph {
+        fn new(types: &[Shape<'_>], scopes: &[(&str, &[&str])]) -> Self {
+            Self {
+                types: types
+                    .iter()
+                    .map(|(qualified, name, home, scope, written)| {
+                        (
+                            (*qualified).to_string(),
+                            (*name).to_string(),
+                            (*home).to_string(),
+                            (*scope).to_string(),
+                            written.iter().map(|n| (*n).to_string()).collect(),
+                        )
+                    })
+                    .collect(),
+                scopes: scopes
+                    .iter()
+                    .map(|(scope, homes)| {
+                        (
+                            (*scope).to_string(),
+                            homes.iter().map(|home| format!("k:{home}")).collect(),
+                        )
+                    })
+                    .collect(),
+                heads: Cell::new(0),
+                namesakes: RefCell::new(HashMap::new()),
+                scope_reads: RefCell::new(HashMap::new()),
+            }
+        }
+
+        /// The types the name `written` in a head of scope `scope` means,
+        /// read straight from the types.
+        fn means(&self, scope: &str, written: &str) -> Vec<String> {
+            let named: Vec<&(String, String, String, String, Vec<String>)> = self
+                .types
+                .iter()
+                .filter(|(_, name, ..)| name == written)
+                .collect();
+            let seen = self.scopes.get(scope).cloned().unwrap_or_default();
+            let in_reach: Vec<String> = named
+                .iter()
+                .filter(|(_, _, home, ..)| named.len() >= 2 && seen.contains(&format!("k:{home}")))
+                .map(|(qualified, ..)| qualified.clone())
+                .collect();
+            if in_reach.is_empty() {
+                named
+                    .iter()
+                    .map(|(qualified, ..)| qualified.clone())
+                    .collect()
+            } else {
+                in_reach
+            }
+        }
+
+        /// The names written above `start`, by a walk up with no index.
+        fn closure(&self, start: &str) -> HashSet<String> {
+            let mut names = HashSet::new();
+            let mut seen = HashSet::from([start.to_string()]);
+            let mut queue = vec![start.to_string()];
+            while let Some(walked) = queue.pop() {
+                for (_, _, _, scope, written) in self.types.iter().filter(|(q, ..)| *q == walked) {
+                    for name in written {
+                        names.insert(name.clone());
+                        for next in self.means(scope, name) {
+                            if seen.insert(next.clone()) {
+                                queue.push(next);
+                            }
+                        }
+                    }
+                }
+            }
+            names
+        }
+    }
+
+    impl AncestorSource for Graph {
+        fn read_heads(&self) -> Vec<TypeHead> {
+            self.heads.set(self.heads.get() + 1);
+            self.types
+                .iter()
+                .map(|(qualified, name, _, scope, written)| TypeHead {
+                    qualified_name: qualified.clone(),
+                    name: name.clone(),
+                    scope: scope.clone(),
+                    writes: written.clone(),
+                })
+                .collect()
+        }
+
+        fn read_namesakes(&self, name: &str) -> Namesakes {
+            *self
+                .namesakes
+                .borrow_mut()
+                .entry(name.to_string())
+                .or_default() += 1;
+            let named: Vec<_> = self.types.iter().filter(|(_, n, ..)| n == name).collect();
+            let mut namesakes = Namesakes {
+                all: named
+                    .iter()
+                    .map(|(qualified, ..)| qualified.clone())
+                    .collect(),
+                parts: HashMap::new(),
+            };
+            if named.len() >= 2 {
+                for (qualified, _, home, ..) in named {
+                    namesakes
+                        .parts
+                        .entry(format!("k:{home}"))
+                        .or_default()
+                        .push(qualified.clone());
+                }
+            }
+            namesakes
+        }
+
+        fn read_scope(&self, scope: &str, each: &mut dyn FnMut(&str)) {
+            *self
+                .scope_reads
+                .borrow_mut()
+                .entry(scope.to_string())
+                .or_default() += 1;
+            for key in self.scopes.get(scope).into_iter().flatten() {
+                each(key);
+            }
+        }
+
+        fn read_part_keys(&self, scope: &str, types: &[&str], each: &mut dyn FnMut(&str)) {
+            for (qualified, _, home, head_scope, _) in &self.types {
+                if head_scope == scope && types.contains(&qualified.as_str()) {
+                    each(&format!("k:{home}"));
+                }
+            }
+        }
+    }
+
+    /// A cycle, a type deriving from itself, a diamond, a written name no
+    /// type has, one name meaning two types (`a.N`, `b.N`) from a head whose
+    /// scope sees both, only one of them (`W`) and neither (`V`, so both).
+    const SHAPES: &[Shape<'static>] = &[
+        ("A", "A", "h", "s", &["B"]),
+        ("B", "B", "h", "s", &["A", "X"]),
+        ("S", "S", "h", "s", &["S"]),
+        ("D", "D", "h", "s", &["E", "F"]),
+        ("E", "E", "h", "s", &["G"]),
+        ("F", "F", "h", "s", &["G"]),
+        ("G", "G", "h", "s", &[]),
+        ("H", "H", "h", "s", &["Missing"]),
+        ("C", "C", "h", "both", &["N"]),
+        ("a.N", "N", "a", "s", &["P"]),
+        ("b.N", "N", "b", "s", &["Q"]),
+        ("W", "W", "h", "only-a", &["N"]),
+        ("V", "V", "h", "elsewhere", &["N"]),
+        ("P", "P", "h", "s", &[]),
+    ];
+
+    const SCOPES: &[(&str, &[&str])] = &[
+        ("s", &["h"]),
+        ("both", &["a", "b", "h"]),
+        ("only-a", &["a"]),
+        ("elsewhere", &["z"]),
+    ];
+
+    fn starts_and_names() -> (Vec<&'static str>, Vec<&'static str>) {
+        let mut starts: Vec<&str> = SHAPES.iter().map(|(qualified, ..)| *qualified).collect();
+        starts.push("Unknown");
+        let mut names: Vec<&str> = SHAPES
+            .iter()
+            .flat_map(|(_, name, _, _, written)| {
+                std::iter::once(*name).chain(written.iter().copied())
+            })
+            .collect();
+        names.push("Nowhere");
+        names.sort_unstable();
+        names.dedup();
+        (starts, names)
+    }
+
+    /// Whichever order the questions come in, asked one walk each or many of
+    /// one walk, each answer is the one a walk up with no index gives, and
+    /// the heads are read once.
+    #[test]
+    fn every_answer_is_the_plain_walk_s_in_any_order() {
+        let (starts, names) = starts_and_names();
+        for reversed in [false, true] {
+            let graph = Graph::new(SHAPES, SCOPES);
+            let memo = AncestorMemo::default();
+            let mut questions: Vec<(&str, &str)> = starts
+                .iter()
+                .flat_map(|start| names.iter().map(move |name| (*start, *name)))
+                .collect();
+            if reversed {
+                questions.reverse();
+            }
+            for (start, name) in &questions {
+                assert_eq!(
+                    ancestors_include(&memo, &graph, start, name),
+                    graph.closure(start).contains(*name),
+                    "{start} / {name}, reversed {reversed}"
+                );
+            }
+            for start in &starts {
+                let mut walk = memo.walk(&graph, [*start], []);
+                let mut asked = names.clone();
+                if reversed {
+                    asked.reverse();
+                }
+                for name in asked {
+                    assert_eq!(
+                        walk.reaches(&memo, &graph, name),
+                        graph.closure(start).contains(name),
+                        "{start} / {name} on one walk, reversed {reversed}"
+                    );
+                }
+            }
+            assert_eq!(graph.heads.get(), 1, "the heads read once");
+        }
+    }
+
+    /// The pass keeps nothing for a name asked: asking every question again,
+    /// in the other order, reads no name's types or scope again and holds no
+    /// more than the first round did.
+    #[test]
+    fn nothing_is_kept_for_a_question() {
+        let (starts, names) = starts_and_names();
+        let graph = Graph::new(SHAPES, SCOPES);
+        let memo = AncestorMemo::default();
+        let mut questions: Vec<(&str, &str)> = starts
+            .iter()
+            .flat_map(|start| names.iter().map(move |name| (*start, *name)))
+            .collect();
+        for (start, name) in &questions {
+            ancestors_include(&memo, &graph, start, name);
+        }
+        let held = memo.held();
+        let read = (
+            graph.namesakes.borrow().clone(),
+            graph.scope_reads.borrow().clone(),
+        );
+        questions.reverse();
+        for (start, name) in &questions {
+            ancestors_include(&memo, &graph, start, name);
+        }
+        assert_eq!(memo.held(), held);
+        assert_eq!(
+            (
+                graph.namesakes.borrow().clone(),
+                graph.scope_reads.borrow().clone()
+            ),
+            read
+        );
+        assert!(read.0.values().all(|reads| *reads == 1), "{:?}", read.0);
+        assert!(read.1.values().all(|reads| *reads == 1), "{:?}", read.1);
+    }
+
+    /// A chain asked from the bottom about its top: each name's types and
+    /// the scope are read once for the pass, and each walk steps over the
+    /// types above its start once each, so the steps are the sum of the
+    /// starts' ancestors, two for each (the type and its one supertype).
+    /// A name no head writes takes no step.
+    #[test]
+    fn each_walk_steps_over_its_ancestors_once() {
+        const DEPTH: usize = 50;
+        let names: Vec<String> = (0..=DEPTH).map(|level| format!("L{level}")).collect();
+        let above: Vec<Vec<&str>> = (0..=DEPTH)
+            .map(|level| {
+                names
+                    .get(level + 1)
+                    .map(|name| vec![name.as_str()])
+                    .unwrap_or_default()
+            })
+            .collect();
+        let shapes: Vec<Shape<'_>> = (0..=DEPTH)
+            .map(|level| {
+                (
+                    names[level].as_str(),
+                    names[level].as_str(),
+                    "h",
+                    "s",
+                    above[level].as_slice(),
+                )
+            })
+            .collect();
+        let graph = Graph::new(&shapes, SCOPES);
+        let memo = AncestorMemo::default();
+        let top = &names[DEPTH];
+        for (level, name) in names.iter().take(DEPTH).enumerate() {
+            assert!(ancestors_include(&memo, &graph, name, top));
+            assert!(!ancestors_include(
+                &memo,
+                &graph,
+                name,
+                &format!("Z{level}")
+            ));
+        }
+        assert_eq!(graph.heads.get(), 1, "the heads read once");
+        assert!(
+            graph.namesakes.borrow().values().all(|reads| *reads == 1),
+            "each name's types read once: {:?}",
+            graph.namesakes.borrow()
+        );
+        assert_eq!(graph.scope_reads.borrow().len(), 0, "no name has parts");
+        // L{level} steps over L{level} .. L{DEPTH - 2} (L{DEPTH - 1} writes
+        // the top) and reads each one's supertype.
+        let ancestors: usize = (0..DEPTH).map(|level| DEPTH - 1 - level).sum();
+        assert_eq!(memo.steps(), 2 * ancestors);
+    }
+}
+
+#[cfg(test)]
+mod ancestor_room_tests {
+    use std::sync::Arc;
+
+    use codegraph_core::types::{EdgeKind, Language, Node};
+
+    use super::NameMatcherTables;
+    use crate::types::{RefView, ResolutionContext};
+
+    /// Index `text` as the one Java file `src/o/All.java` of a fresh project.
+    fn indexed_java(tag: &str, text: &str) -> (std::path::PathBuf, codegraph_store::Store) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "cg-ancestor-room-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let path = "src/o/All.java";
+        let file = root.join(path);
+        std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&file, text).expect("write");
+        let mut store = codegraph_store::Store::open(&root.join("index.db")).expect("open store");
+        let result = codegraph_extract::extract_file(&root, path).expect("extract");
+        store
+            .upsert_file(&codegraph_core::types::FileRecord {
+                path: path.to_string(),
+                content_hash: "fixture".to_string(),
+                language: Language::Java,
+                size: 0,
+                modified_at: 0,
+                indexed_at: 0,
+                node_count: result.nodes.len() as i64,
+                errors: result.errors,
+                generated: false,
+            })
+            .expect("upsert file");
+        store.upsert_nodes(&result.nodes).expect("upsert nodes");
+        (root, store)
+    }
+
+    /// The `Reader` reference on the line of `L{level}`.
+    fn reader_in(level: usize, text: &str) -> RefView {
+        let line = text.lines().nth(level + 2).expect("the class's line");
+        RefView {
+            row_id: None,
+            from_node_id: String::new(),
+            reference_name: "Reader".to_string(),
+            reference_kind: EdgeKind::References,
+            line: i64::try_from(level + 3).expect("line"),
+            column: i64::try_from(line.find("Reader").expect("the reference")).expect("column"),
+            file_path: "src/o/All.java".to_string(),
+            language: Language::Java,
+            is_function_ref: false,
+            reference_subkind: None,
+        }
+    }
+
+    /// Every class of a deep chain, as one site, asks for the `Reader` of its
+    /// top ancestor and for the `Reader` of each of 40 inherited decoys. The
+    /// pass keeps nothing for a name asked, so after the first class's walk
+    /// to the top it holds nothing more; it reads the context a few times
+    /// for each type and question; and each class's walk steps over the
+    /// types from it to the top once each, two steps a type (the type and
+    /// its supertype).
+    #[test]
+    fn ancestor_questions_up_a_deep_chain_hold_nothing_for_a_name() {
+        const DEPTH: usize = 3000;
+        const DECOYS: usize = 40;
+        const READS_PER_STEP: usize = 16;
+        let mut text = String::from("package o;\n\n");
+        for level in 0..DEPTH {
+            text.push_str(&format!(
+                "class L{level} extends L{} {{ Reader r() {{ return null; }} }}\n",
+                level + 1
+            ));
+        }
+        text.push_str(&format!(
+            "class L{DEPTH} {{ public interface Reader {{}} }}\n"
+        ));
+        for decoy in 0..DECOYS {
+            text.push_str(&format!(
+                "class Z{decoy} {{ public interface Reader {{}} }}\nclass Y{decoy} extends Z{decoy} {{}}\n"
+            ));
+        }
+        let (root, store) = indexed_java("hold-nothing", &text);
+        let store_context =
+            crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+        let reader = store_context
+            .get_nodes_by_qualified_name(&format!("o::L{DEPTH}::Reader"))
+            .pop()
+            .expect("the top class's Reader");
+        let decoys: Vec<Node> = (0..DECOYS)
+            .map(|decoy| {
+                store_context
+                    .get_nodes_by_qualified_name(&format!("o::Z{decoy}::Reader"))
+                    .pop()
+                    .expect("the decoy's Reader")
+            })
+            .collect();
+        let tables = Arc::new(NameMatcherTables::default());
+        let context = crate::counted_context::CountedContext::with_name_matcher_tables(
+            &store_context,
+            Arc::clone(&tables),
+        );
+        let types = DEPTH + 1 + 3 * DECOYS + 1;
+        let questions = DEPTH * (DECOYS + 1);
+        let bound = READS_PER_STEP * (types + questions);
+        let mut held = None;
+        let mut stopped = None;
+        'levels: for level in 0..DEPTH {
+            let reference = reader_in(level, &text);
+            let site = crate::java_scope::JavaTypeSite::new(&reference);
+            if !site.visible(&reader, &context) {
+                stopped = Some(format!("L{level} does not see its top ancestor's Reader"));
+                break;
+            }
+            for (decoy, decoy_reader) in decoys.iter().enumerate() {
+                if site.visible(decoy_reader, &context) {
+                    stopped = Some(format!("L{level} sees the unrelated Z{decoy}'s Reader"));
+                    break 'levels;
+                }
+            }
+            let now = tables.java_ancestors().held();
+            match &held {
+                None => held = Some(now),
+                Some(before) if *before != now => {
+                    stopped = Some(format!(
+                        "after L{level} asked, the pass went from holding {before:?} to {now:?}"
+                    ));
+                    break;
+                }
+                Some(_) => {}
+            }
+            if context.reads() > bound {
+                stopped = Some(format!(
+                    "asking L0 up to L{level} read the context {} times, over {bound} for {types} types and {questions} questions",
+                    context.reads()
+                ));
+                break;
+            }
+        }
+        let steps = tables.java_ancestors().steps();
+        let _ = std::fs::remove_dir_all(&root);
+        if let Some(why) = stopped {
+            panic!("{why}");
+        }
+        // L{level} walks over L{level} .. L{DEPTH}: each type and its one
+        // supertype read.
+        let walked: usize = (0..DEPTH).map(|level| DEPTH + 1 - level).sum();
+        assert!(
+            steps <= 2 * walked,
+            "the walks took {steps} steps, over {} for the {walked} types the classes walk over",
+            2 * walked
+        );
+    }
+}
+
+#[cfg(test)]
+mod ancestor_bound_tests {
+    use codegraph_core::types::{EdgeKind, Language, Node};
+
+    use std::sync::OnceLock;
+
+    use super::{AncestorMemo, AncestorSource};
+    use crate::types::{RefView, ResolutionContext};
+
+    impl AncestorMemo {
+        /// How many type references the pass's ancestor structure holds,
+        /// with what they are: each type's meanings, the types of each
+        /// written name read and the parts each meaning read chose. Nothing
+        /// is kept for a name asked, and a site's walk goes with the site.
+        pub(crate) fn held(&self) -> (usize, String) {
+            let Some(index) = self.index.get() else {
+                return (0, "nothing read".to_string());
+            };
+            let meanings: usize = index.heads.iter().map(|meanings| meanings.len()).sum();
+            let (mut names, mut listed) = (0, 0);
+            for namesakes in index.namesakes.iter().filter_map(OnceLock::get) {
+                names += 1;
+                listed += namesakes
+                    .parts
+                    .iter()
+                    .map(|types| types.len())
+                    .sum::<usize>();
+            }
+            let (mut read, mut chosen) = (0, 0);
+            for meaning in &index.meanings {
+                if let Some(parts) = meaning.parts.get() {
+                    read += 1;
+                    chosen += parts.len();
+                }
+            }
+            let keys = index
+                .scope_keys
+                .0
+                .load(std::sync::atomic::Ordering::Relaxed);
+            (
+                meanings + listed + chosen + keys,
+                format!(
+                    "{meanings} head meanings, {listed} types listed in the parts of {names} names read, {chosen} parts chosen by {read} meanings, {keys} scope keys"
+                ),
+            )
+        }
+    }
+
+    impl AncestorMemo {
+        /// How many keys the pass looked up to choose the parts of the
+        /// meanings it read.
+        pub(crate) fn key_lookups(&self) -> usize {
+            self.index.get().map_or(0, |index| {
+                index.key_lookups.load(std::sync::atomic::Ordering::Relaxed)
+            })
+        }
+
+        /// The most scope keys the pass held at once.
+        pub(crate) fn scope_keys_most_held(&self) -> usize {
+            self.index.get().map_or(0, |index| {
+                index
+                    .scope_keys
+                    .1
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            })
+        }
+
+        /// How many times the pass read a scope's keys.
+        pub(crate) fn scope_reads(&self) -> usize {
+            self.index.get().map_or(0, |index| {
+                index.scope_reads.load(std::sync::atomic::Ordering::Relaxed)
+            })
+        }
+
+        /// The types the written names of the type `qualified`'s heads mean,
+        /// by qualified name, each once, in order.
+        pub(crate) fn direct(&self, source: &impl AncestorSource, qualified: &str) -> Vec<String> {
+            let index = self.index(source);
+            let Some(&at) = index.ids.get(qualified) else {
+                return Vec::new();
+            };
+            let by_index: std::collections::HashMap<u32, &str> = index
+                .ids
+                .iter()
+                .map(|(qualified, &at)| (at, qualified.as_str()))
+                .collect();
+            let mut types: Vec<String> = Vec::new();
+            for &meaning in &index.heads[at as usize] {
+                let (namesakes, parts) = index.meaning_parts(meaning, source);
+                for &part in parts {
+                    types.extend(
+                        namesakes.parts[part as usize]
+                            .iter()
+                            .map(|at| by_index[at].to_string()),
+                    );
+                }
+            }
+            types.sort_unstable();
+            types.dedup();
+            types
+        }
+    }
+
+    /// Index `files` (path, text) as the Java files of a fresh project.
+    fn indexed_java_files(
+        tag: &str,
+        files: &[(String, String)],
+    ) -> (std::path::PathBuf, codegraph_store::Store) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "cg-ancestor-bound-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let mut store = {
+            std::fs::create_dir_all(&root).expect("mkdir");
+            codegraph_store::Store::open(&root.join("index.db")).expect("open store")
+        };
+        for (path, text) in files {
+            let file = root.join(path);
+            std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+            std::fs::write(&file, text).expect("write");
+            let result = codegraph_extract::extract_file(&root, path).expect("extract");
+            store
+                .upsert_file(&codegraph_core::types::FileRecord {
+                    path: path.clone(),
+                    content_hash: "fixture".to_string(),
+                    language: Language::Java,
+                    size: 0,
+                    modified_at: 0,
+                    indexed_at: 0,
+                    node_count: result.nodes.len() as i64,
+                    errors: result.errors,
+                    generated: false,
+                })
+                .expect("upsert file");
+            store.upsert_nodes(&result.nodes).expect("upsert nodes");
+        }
+        (root, store)
+    }
+
+    /// The Java `Reader` reference on line `line` (1-based) of `text`.
+    fn reader_on(path: &str, text: &str, line: usize) -> RefView {
+        let written = text.lines().nth(line - 1).expect("the line");
+        RefView {
+            row_id: None,
+            from_node_id: String::new(),
+            reference_name: "Reader".to_string(),
+            reference_kind: EdgeKind::References,
+            line: i64::try_from(line).expect("line"),
+            column: i64::try_from(written.find("Reader").expect("the reference")).expect("column"),
+            file_path: path.to_string(),
+            language: Language::Java,
+            is_function_ref: false,
+            reference_subkind: None,
+        }
+    }
+
+    /// The wide layer: `interface Root extends A0, …, A{K-1}`, each `A{k}`
+    /// nesting a `Reader`, `N` classes implementing `Root` and a few sites
+    /// implementing it too, each with a `Reader` reference judged against
+    /// all `K` of them. Every site derives from every owner through `Root`,
+    /// two types up, and the pass holds no more type references than a few
+    /// for each type and each name a head writes, and reads the context no
+    /// more than a few times for each type, written name and question:
+    /// nothing kept by owner name and type grows with their product, so no
+    /// room for such answers fills (this many answers took more than 64 MiB
+    /// as bits).
+    #[test]
+    fn a_wide_layer_of_owner_names_is_judged_within_bounds() {
+        const OWNERS: usize = 18_000;
+        const IMPLEMENTERS: usize = 2_000;
+        const SITES: usize = 3;
+        const HELD_PER_ITEM: usize = 6;
+        const READS_PER_ITEM: usize = 16;
+        let path = "src/o/All.java";
+        let mut text = String::from("package o;\n\ninterface Root extends ");
+        text.push_str(
+            &(0..OWNERS)
+                .map(|owner| format!("A{owner}"))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        text.push_str(" {}\n");
+        for owner in 0..OWNERS {
+            text.push_str(&format!("interface A{owner} {{ interface Reader {{}} }}\n"));
+        }
+        for implementer in 0..IMPLEMENTERS {
+            text.push_str(&format!("class M{implementer} implements Root {{}}\n"));
+        }
+        let first_site = 4 + OWNERS + IMPLEMENTERS;
+        for site in 0..SITES {
+            text.push_str(&format!(
+                "class S{site} implements Root {{ Reader r() {{ return null; }} }}\n"
+            ));
+        }
+        let (root, store) = indexed_java_files("wide-layer", &[(path.to_string(), text.clone())]);
+        let store_context =
+            crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+        let readers: Vec<Node> = (0..OWNERS)
+            .map(|owner| {
+                store_context
+                    .get_nodes_by_qualified_name(&format!("o::A{owner}::Reader"))
+                    .pop()
+                    .expect("an owner's Reader")
+            })
+            .collect();
+        let context = crate::counted_context::CountedContext::new(&store_context);
+        let types = 1 + 2 * OWNERS + IMPLEMENTERS + SITES;
+        let written = OWNERS + IMPLEMENTERS + SITES;
+        let questions = SITES * OWNERS;
+        let mut wrong = None;
+        for site in 0..SITES {
+            let reference = reader_on(path, &text, first_site + site);
+            let judged = crate::java_scope::JavaTypeSite::new(&reference);
+            if let Some(unseen) = readers
+                .iter()
+                .find(|reader| !judged.visible(reader, &context))
+            {
+                wrong = Some(format!("S{site} does not see {}", unseen.qualified_name));
+                break;
+            }
+        }
+        let (held, what) = context.name_matcher_tables().java_ancestors().held();
+        let reads = context.reads();
+        let _ = std::fs::remove_dir_all(&root);
+        if let Some(why) = wrong {
+            panic!("{why}");
+        }
+        let held_bound = HELD_PER_ITEM * (types + written);
+        assert!(
+            held <= held_bound,
+            "the pass holds {held} type references, over {held_bound} for {types} types and {written} written names: {what}"
+        );
+        let read_bound = READS_PER_ITEM * (types + written + questions);
+        assert!(
+            reads <= read_bound,
+            "the pass read the context {reads} times, over {read_bound} for {types} types, {written} written names and {questions} questions"
+        );
+    }
+
+    /// The namesake family: `M` messages of one package, each `F{i} extends
+    /// Base` in its own file nesting `Builder extends Base.Builder`, so each
+    /// builder's written `Builder` means every builder of the package;
+    /// `Base.Builder implements Root`, `Root extends A0`, and `A0` nests a
+    /// `Reader`. A `Reader` reference in `F0`'s builder sees it (up through
+    /// the family), one in `Site0 extends Base` does not. The family's
+    /// builders are read once, not once for every builder, so the pass holds
+    /// and reads no more than a few type references for each type and each
+    /// name a head writes.
+    #[test]
+    fn a_namesake_family_is_read_and_held_once() {
+        const MESSAGES: usize = 600;
+        const HELD_PER_ITEM: usize = 6;
+        const READS_PER_ITEM: usize = 16;
+        let mut files = vec![
+            (
+                "src/p/Base.java".to_string(),
+                "package p;\n\npublic abstract class Base {\n    public abstract static class Builder implements Root {}\n}\n".to_string(),
+            ),
+            (
+                "src/p/Root.java".to_string(),
+                "package p;\n\npublic interface Root extends A0 {}\n".to_string(),
+            ),
+            (
+                "src/p/A0.java".to_string(),
+                "package p;\n\npublic interface A0 {\n    interface Reader {}\n}\n".to_string(),
+            ),
+            (
+                "src/p/Site0.java".to_string(),
+                "package p;\n\npublic class Site0 extends Base {\n    Reader r() { return null; }\n}\n".to_string(),
+            ),
+        ];
+        for message in 0..MESSAGES {
+            let body = if message == 0 {
+                "        Reader r() { return null; }\n"
+            } else {
+                ""
+            };
+            files.push((
+                format!("src/p/F{message}.java"),
+                format!(
+                    "package p;\n\npublic final class F{message} extends Base {{\n    public static final class Builder extends Base.Builder {{\n{body}    }}\n}}\n"
+                ),
+            ));
+        }
+        let (root, store) = indexed_java_files("namesake-family", &files);
+        let store_context =
+            crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+        let reader = store_context
+            .get_nodes_by_qualified_name("p::A0::Reader")
+            .pop()
+            .expect("A0's Reader");
+        let context = crate::counted_context::CountedContext::new(&store_context);
+        let in_builder = reader_on("src/p/F0.java", &files[4].1, 5);
+        let in_site = reader_on("src/p/Site0.java", &files[3].1, 4);
+        let seen = (
+            crate::java_scope::is_java_type_visible(&reader, &in_builder, &context),
+            crate::java_scope::is_java_type_visible(&reader, &in_site, &context),
+        );
+        let (held, what) = context.name_matcher_tables().java_ancestors().held();
+        let reads = context.reads();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(
+            seen,
+            (true, false),
+            "F0's builder and Site0 seeing A0's Reader"
+        );
+        let types = 2 * MESSAGES + 6;
+        let written = 2 * MESSAGES + 3;
+        let held_bound = HELD_PER_ITEM * (types + written);
+        assert!(
+            held <= held_bound,
+            "the pass holds {held} type references, over {held_bound} for {types} types and {written} written names: {what}"
+        );
+        let read_bound = READS_PER_ITEM * (types + written + 2);
+        assert!(
+            reads <= read_bound,
+            "the pass read the context {reads} times, over {read_bound} for {types} types, {written} written names and 2 questions"
+        );
+    }
+
+    /// Many imports and many written names in one file: `Big` imports `I`
+    /// packages on demand and declares `W` classes, `C{j} extends N{j}`,
+    /// each with a `Reader` reference judged against `Own`'s, which `Sub`
+    /// writes; packages `a` and `b` each declare every `N{j}`, so each
+    /// `N{j}` has six part keys (two packages, two single-type imports, two
+    /// owners imported on demand) and `Big` has `I + 1`. Choosing the parts
+    /// of each of `Big`'s `W` meanings looks up no more keys than a few
+    /// times the fewer of the two, never the file's every import for each
+    /// name it writes.
+    #[test]
+    fn a_meaning_looks_up_the_fewer_of_its_file_keys_and_its_name_keys() {
+        const IMPORTS: usize = 2_000;
+        const WRITTEN: usize = 300;
+        const NAME_KEYS: usize = 6;
+        const LOOKUPS_PER_KEY: usize = 2;
+        let mut big = String::from("package q0;\n\n");
+        for import in 0..IMPORTS {
+            big.push_str(&format!("import z{import}.*;\n"));
+        }
+        let first_site = 3 + IMPORTS;
+        for class in 0..WRITTEN {
+            big.push_str(&format!(
+                "class C{class} extends N{class} {{ Reader r() {{ return null; }} }}\n"
+            ));
+        }
+        let namesakes = |package: &str| {
+            let mut text = format!("package {package};\n\n");
+            for class in 0..WRITTEN {
+                text.push_str(&format!("class N{class} {{}}\n"));
+            }
+            text
+        };
+        let files = vec![
+            (
+                "src/o/Own.java".to_string(),
+                "package o;\n\npublic class Own {\n    public interface Reader {}\n}\n".to_string(),
+            ),
+            (
+                "src/o/Sub.java".to_string(),
+                "package o;\n\npublic class Sub extends Own {}\n".to_string(),
+            ),
+            ("src/a/All.java".to_string(), namesakes("a")),
+            ("src/b/All.java".to_string(), namesakes("b")),
+            ("src/q0/Big.java".to_string(), big.clone()),
+        ];
+        let (root, store) = indexed_java_files("many-imports", &files);
+        let store_context =
+            crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+        let reader = store_context
+            .get_nodes_by_qualified_name("o::Own::Reader")
+            .pop()
+            .expect("Own's Reader");
+        let tables = std::sync::Arc::new(super::NameMatcherTables::default());
+        let context = crate::counted_context::CountedContext::with_name_matcher_tables(
+            &store_context,
+            std::sync::Arc::clone(&tables),
+        );
+        let seen: Vec<usize> = (0..WRITTEN)
+            .filter(|class| {
+                let reference = reader_on("src/q0/Big.java", &big, first_site + class);
+                crate::java_scope::JavaTypeSite::new(&reference).visible(&reader, &context)
+            })
+            .collect();
+        let memo = tables.java_ancestors();
+        let (lookups, (_, meanings)) = (memo.key_lookups(), memo.entries());
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(seen.is_empty(), "C{seen:?} see Own's Reader");
+        assert_eq!(meanings, WRITTEN, "the meanings read");
+        let bound = LOOKUPS_PER_KEY * WRITTEN * NAME_KEYS.min(IMPORTS + 1);
+        assert!(
+            lookups <= bound,
+            "choosing the parts of {WRITTEN} meanings looked up {lookups} keys, over {bound} for {NAME_KEYS} name keys and {} file keys each",
+            IMPORTS + 1
+        );
+    }
+
+    /// The other way round: `N` has a namesake in each of `K` packages, so
+    /// three part keys each, and each of `W` files, of its own package and
+    /// no import, writes `N` once. Each file's meaning looks up its one key,
+    /// not the name's `3K`.
+    #[test]
+    fn a_meaning_of_a_name_with_many_namesakes_looks_up_its_few_file_keys() {
+        const NAMESAKES: usize = 200;
+        const WRITERS: usize = 200;
+        const LOOKUPS_PER_KEY: usize = 2;
+        let mut files = vec![
+            (
+                "src/o/Own.java".to_string(),
+                "package o;\n\npublic class Own {\n    public interface Reader {}\n}\n".to_string(),
+            ),
+            (
+                "src/o/Sub.java".to_string(),
+                "package o;\n\npublic class Sub extends Own {}\n".to_string(),
+            ),
+        ];
+        for namesake in 0..NAMESAKES {
+            files.push((
+                format!("src/p{namesake}/N.java"),
+                format!("package p{namesake};\n\npublic class N {{}}\n"),
+            ));
+        }
+        for writer in 0..WRITERS {
+            files.push((
+                format!("src/s{writer}/C.java"),
+                format!(
+                    "package s{writer};\n\nclass C extends N {{\n    Reader r() {{ return null; }}\n}}\n"
+                ),
+            ));
+        }
+        let (root, store) = indexed_java_files("many-namesakes", &files);
+        let store_context =
+            crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+        let reader = store_context
+            .get_nodes_by_qualified_name("o::Own::Reader")
+            .pop()
+            .expect("Own's Reader");
+        let tables = std::sync::Arc::new(super::NameMatcherTables::default());
+        let context = crate::counted_context::CountedContext::with_name_matcher_tables(
+            &store_context,
+            std::sync::Arc::clone(&tables),
+        );
+        let seen: Vec<usize> = (0..WRITERS)
+            .filter(|writer| {
+                let (path, text) = &files[2 + NAMESAKES + writer];
+                let reference = reader_on(path, text, 4);
+                crate::java_scope::JavaTypeSite::new(&reference).visible(&reader, &context)
+            })
+            .collect();
+        let memo = tables.java_ancestors();
+        let (lookups, (_, meanings)) = (memo.key_lookups(), memo.entries());
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(seen.is_empty(), "s{seen:?}.C see Own's Reader");
+        assert_eq!(meanings, WRITERS, "the meanings read");
+        let bound = LOOKUPS_PER_KEY * WRITERS;
+        assert!(
+            lookups <= bound,
+            "choosing the parts of {WRITERS} meanings looked up {lookups} keys, over {bound} for one file key and {} name keys each",
+            3 * NAMESAKES
+        );
+    }
+
+    /// Many files write `N`, which packages `a` and `b` both declare, each
+    /// file of its own package with on-demand imports of its own, so each
+    /// file's meaning of `N` reads the file's keys. The pass holds one
+    /// file's keys at a time, never every writer's.
+    #[test]
+    fn the_pass_holds_one_scopes_keys_at_a_time() {
+        const WRITERS: usize = 60;
+        const IMPORTS: usize = 40;
+        let mut files = vec![
+            (
+                "src/o/Own.java".to_string(),
+                "package o;\n\npublic class Own {\n    public interface Reader {}\n}\n".to_string(),
+            ),
+            (
+                "src/o/Sub.java".to_string(),
+                "package o;\n\npublic class Sub extends Own {}\n".to_string(),
+            ),
+            (
+                "src/a/N.java".to_string(),
+                "package a;\n\npublic class N {}\n".to_string(),
+            ),
+            (
+                "src/b/N.java".to_string(),
+                "package b;\n\npublic class N {}\n".to_string(),
+            ),
+        ];
+        for writer in 0..WRITERS {
+            let mut text = format!("package s{writer};\n\n");
+            for import in 0..IMPORTS {
+                text.push_str(&format!("import z{writer}_{import}.*;\n"));
+            }
+            text.push_str("\nclass C extends N {\n    Reader r() { return null; }\n}\n");
+            files.push((format!("src/s{writer}/C.java"), text));
+        }
+        let (root, store) = indexed_java_files("scope-keys-held", &files);
+        let store_context =
+            crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+        let reader = store_context
+            .get_nodes_by_qualified_name("o::Own::Reader")
+            .pop()
+            .expect("Own's Reader");
+        let tables = std::sync::Arc::new(super::NameMatcherTables::default());
+        let context = crate::counted_context::CountedContext::with_name_matcher_tables(
+            &store_context,
+            std::sync::Arc::clone(&tables),
+        );
+        let site_line = 5 + IMPORTS;
+        let seen: Vec<usize> = (0..WRITERS)
+            .filter(|writer| {
+                let (path, text) = &files[4 + writer];
+                let reference = reader_on(path, text, site_line);
+                crate::java_scope::JavaTypeSite::new(&reference).visible(&reader, &context)
+            })
+            .collect();
+        let memo = tables.java_ancestors();
+        let (most, (_, meanings)) = (memo.scope_keys_most_held(), memo.entries());
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(seen.is_empty(), "s{seen:?}.C see Own's Reader");
+        assert_eq!(meanings, WRITERS, "the meanings read");
+        let bound = 1 + IMPORTS;
+        assert!(
+            most <= bound,
+            "the pass held {most} scope keys at once, over one file's {bound}"
+        );
+    }
+
+    /// Many files, each of its own package with on-demand imports of its
+    /// own, write `N` and `M`, which packages `a` and `b` both declare. A
+    /// site in each file's `C` walks up through `N` only, so each file's
+    /// meaning of `M` is left to choose and its keys are worth keeping. The
+    /// pass keeps the keys of a bounded number of such files, beside the
+    /// one it reads, however many there are.
+    #[test]
+    fn the_pass_keeps_a_bounded_number_of_scopes_keys() {
+        const KEPT: usize = 64;
+        const FILES: usize = 2 * KEPT;
+        const IMPORTS: usize = 10;
+        let mut files = vec![
+            (
+                "src/o/Own.java".to_string(),
+                "package o;\n\npublic class Own {\n    public interface Reader {}\n}\n".to_string(),
+            ),
+            (
+                "src/o/Sub.java".to_string(),
+                "package o;\n\npublic class Sub extends Own {}\n".to_string(),
+            ),
+        ];
+        for package in ["a", "b"] {
+            for class in ["N", "M"] {
+                files.push((
+                    format!("src/{package}/{class}.java"),
+                    format!("package {package};\n\npublic class {class} {{}}\n"),
+                ));
+            }
+        }
+        let first = files.len();
+        for file in 0..FILES {
+            let mut text = format!("package s{file};\n\n");
+            for import in 0..IMPORTS {
+                text.push_str(&format!("import z{file}_{import}.*;\n"));
+            }
+            text.push_str(
+                "\nclass C extends N {\n    Reader r() { return null; }\n}\n\nclass D extends M {}\n",
+            );
+            files.push((format!("src/s{file}/C.java"), text));
+        }
+        let (root, store) = indexed_java_files("scope-keys-kept", &files);
+        let store_context =
+            crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+        let reader = store_context
+            .get_nodes_by_qualified_name("o::Own::Reader")
+            .pop()
+            .expect("Own's Reader");
+        let tables = std::sync::Arc::new(super::NameMatcherTables::default());
+        let context = crate::counted_context::CountedContext::with_name_matcher_tables(
+            &store_context,
+            std::sync::Arc::clone(&tables),
+        );
+        let site_line = 5 + IMPORTS;
+        let seen: Vec<usize> = (0..FILES)
+            .filter(|file| {
+                let (path, text) = &files[first + file];
+                let reference = reader_on(path, text, site_line);
+                crate::java_scope::JavaTypeSite::new(&reference).visible(&reader, &context)
+            })
+            .collect();
+        let memo = tables.java_ancestors();
+        let (most, (_, meanings)) = (memo.scope_keys_most_held(), memo.entries());
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(seen.is_empty(), "s{seen:?}.C see Own's Reader");
+        assert_eq!(meanings, FILES, "the meanings read");
+        let bound = (KEPT + 1) * (1 + IMPORTS);
+        assert!(
+            most <= bound,
+            "the pass held {most} scope keys at once, over {} files' {bound}",
+            KEPT + 1
+        );
+    }
+
+    /// One file of many imports writes many names, each of which packages
+    /// `a` and `b` both declare, so each of its meanings needs its keys.
+    /// The pass reads the file's keys once for all of them, however many
+    /// names it writes.
+    #[test]
+    fn a_scope_of_many_meanings_is_read_once_a_pass() {
+        const IMPORTS: usize = 200;
+        const WRITTEN: usize = 100;
+        let mut big = String::from("package q0;\n\n");
+        for import in 0..IMPORTS {
+            big.push_str(&format!("import z{import}.*;\n"));
+        }
+        let first_site = 3 + IMPORTS;
+        for class in 0..WRITTEN {
+            big.push_str(&format!(
+                "class C{class} extends N{class} {{ Reader r() {{ return null; }} }}\n"
+            ));
+        }
+        let namesakes = |package: &str| {
+            let mut text = format!("package {package};\n\n");
+            for class in 0..WRITTEN {
+                text.push_str(&format!("class N{class} {{}}\n"));
+            }
+            text
+        };
+        let files = vec![
+            (
+                "src/o/Own.java".to_string(),
+                "package o;\n\npublic class Own {\n    public interface Reader {}\n}\n".to_string(),
+            ),
+            (
+                "src/o/Sub.java".to_string(),
+                "package o;\n\npublic class Sub extends Own {}\n".to_string(),
+            ),
+            ("src/a/All.java".to_string(), namesakes("a")),
+            ("src/b/All.java".to_string(), namesakes("b")),
+            ("src/q0/Big.java".to_string(), big.clone()),
+        ];
+        let (root, store) = indexed_java_files("scope-read-once", &files);
+        let store_context =
+            crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+        let reader = store_context
+            .get_nodes_by_qualified_name("o::Own::Reader")
+            .pop()
+            .expect("Own's Reader");
+        let tables = std::sync::Arc::new(super::NameMatcherTables::default());
+        let context = crate::counted_context::CountedContext::with_name_matcher_tables(
+            &store_context,
+            std::sync::Arc::clone(&tables),
+        );
+        let seen: Vec<usize> = (0..WRITTEN)
+            .filter(|class| {
+                let reference = reader_on("src/q0/Big.java", &big, first_site + class);
+                crate::java_scope::JavaTypeSite::new(&reference).visible(&reader, &context)
+            })
+            .collect();
+        let memo = tables.java_ancestors();
+        let (reads, (_, meanings)) = (memo.scope_reads(), memo.entries());
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(seen.is_empty(), "C{seen:?} see Own's Reader");
+        assert_eq!(meanings, WRITTEN, "the meanings read");
+        assert_eq!(
+            reads, 1,
+            "Big's keys read {reads} times for {WRITTEN} meanings"
+        );
+    }
+
+    /// One file of many imports writes many names, each of which packages
+    /// `a` and `b` both declare, and a small file's type extends one of the
+    /// large file's types. A site in the small file walks up through that
+    /// one type, so the pass reads the types of the names the walk reaches,
+    /// the small file's `C0` and `C0`'s `N0`, and of no other name the
+    /// large file writes.
+    #[test]
+    fn a_walk_reads_only_the_names_it_reaches() {
+        const IMPORTS: usize = 50;
+        const WRITTEN: usize = 100;
+        const REACHED: usize = 2;
+        let mut big = String::from("package q0;\n\n");
+        for import in 0..IMPORTS {
+            big.push_str(&format!("import z{import}.*;\n"));
+        }
+        for class in 0..WRITTEN {
+            big.push_str(&format!(
+                "class C{class} extends N{class} {{ Reader r() {{ return null; }} }}\n"
+            ));
+        }
+        let namesakes = |package: &str| {
+            let mut text = format!("package {package};\n\n");
+            for class in 0..WRITTEN {
+                text.push_str(&format!("class N{class} {{}}\n"));
+            }
+            text
+        };
+        let small = "package s;\n\nimport q0.C0;\n\nclass S extends C0 {\n    Reader r() { return null; }\n}\n";
+        let files = vec![
+            (
+                "src/o/Own.java".to_string(),
+                "package o;\n\npublic class Own {\n    public interface Reader {}\n}\n".to_string(),
+            ),
+            (
+                "src/o/Sub.java".to_string(),
+                "package o;\n\npublic class Sub extends Own {}\n".to_string(),
+            ),
+            ("src/a/All.java".to_string(), namesakes("a")),
+            ("src/b/All.java".to_string(), namesakes("b")),
+            ("src/q0/Big.java".to_string(), big),
+            ("src/s/S.java".to_string(), small.to_string()),
+        ];
+        let (root, store) = indexed_java_files("walk-reads-reached", &files);
+        let store_context =
+            crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+        let reader = store_context
+            .get_nodes_by_qualified_name("o::Own::Reader")
+            .pop()
+            .expect("Own's Reader");
+        let tables = std::sync::Arc::new(super::NameMatcherTables::default());
+        let context = crate::counted_context::CountedContext::with_name_matcher_tables(
+            &store_context,
+            std::sync::Arc::clone(&tables),
+        );
+        let reference = reader_on("src/s/S.java", small, 6);
+        let seen = crate::java_scope::JavaTypeSite::new(&reference).visible(&reader, &context);
+        let memo = tables.java_ancestors();
+        let (names, meanings) = memo.entries();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(!seen, "S sees Own's Reader");
+        assert!(
+            names <= REACHED && meanings <= REACHED,
+            "the walk from S read the types of {names} names and chose {meanings} meanings, over the {REACHED} it reaches"
+        );
+    }
+
+    /// The wide layer, smaller: each site asks about all `K` owner names,
+    /// which `Root`, one type up, writes. A site's walk stops once the names
+    /// it asks are found: it reads its own supertype (`Root`) and no more,
+    /// two steps a site, never the `K` types above `Root`.
+    #[test]
+    fn a_site_walks_up_only_as_far_as_the_names_it_asks() {
+        const OWNERS: usize = 500;
+        const SITES: usize = 3;
+        let path = "src/o/All.java";
+        let mut text = String::from("package o;\n\ninterface Root extends ");
+        text.push_str(
+            &(0..OWNERS)
+                .map(|owner| format!("A{owner}"))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        text.push_str(" {}\n");
+        for owner in 0..OWNERS {
+            text.push_str(&format!("interface A{owner} {{ interface Reader {{}} }}\n"));
+        }
+        for site in 0..SITES {
+            text.push_str(&format!(
+                "class S{site} implements Root {{ Reader r() {{ return null; }} }}\n"
+            ));
+        }
+        let (root, store) = indexed_java_files("walk-as-far", &[(path.to_string(), text.clone())]);
+        let store_context =
+            crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+        let readers: Vec<Node> = (0..OWNERS)
+            .map(|owner| {
+                store_context
+                    .get_nodes_by_qualified_name(&format!("o::A{owner}::Reader"))
+                    .pop()
+                    .expect("an owner's Reader")
+            })
+            .collect();
+        let tables = std::sync::Arc::new(super::NameMatcherTables::default());
+        let context = crate::counted_context::CountedContext::with_name_matcher_tables(
+            &store_context,
+            std::sync::Arc::clone(&tables),
+        );
+        let mut unseen = None;
+        for site in 0..SITES {
+            let reference = reader_on(path, &text, 4 + OWNERS + site);
+            let judged = crate::java_scope::JavaTypeSite::new(&reference);
+            unseen = unseen.or_else(|| {
+                readers
+                    .iter()
+                    .find(|reader| !judged.visible(reader, &context))
+                    .map(|reader| format!("S{site} does not see {}", reader.qualified_name))
+            });
+        }
+        let steps = tables.java_ancestors().steps();
+        let _ = std::fs::remove_dir_all(&root);
+        if let Some(why) = unseen {
+            panic!("{why}");
+        }
+        assert!(
+            steps <= 2 * SITES,
+            "{SITES} sites took {steps} steps for {OWNERS} names one type up"
+        );
+    }
+
+    /// The namesake family walked to its end: `M` builders of one package,
+    /// each in its own file and extending the base's, and a `Reader`
+    /// reference in `F0`'s builder judged against the `Reader` of `Other`,
+    /// which only `Elsewhere` implements. The site's walk goes over the whole
+    /// family before it knows `Other` is not above it, yet the family is
+    /// read once for the pass and once for the walk: the pass reads and holds
+    /// a few type references for each type and written name, and the walk
+    /// steps a few times for each type it walks over.
+    #[test]
+    fn a_namesake_family_walked_to_its_end_is_read_once() {
+        const MESSAGES: usize = 600;
+        const HELD_PER_ITEM: usize = 6;
+        const READS_PER_ITEM: usize = 16;
+        let mut files = vec![
+            (
+                "src/p/Base.java".to_string(),
+                "package p;\n\npublic abstract class Base {\n    public abstract static class Builder {}\n}\n".to_string(),
+            ),
+            (
+                "src/p/Other.java".to_string(),
+                "package p;\n\npublic interface Other {\n    interface Reader {}\n}\n".to_string(),
+            ),
+            (
+                "src/p/Elsewhere.java".to_string(),
+                "package p;\n\npublic class Elsewhere implements Other {\n}\n".to_string(),
+            ),
+        ];
+        for message in 0..MESSAGES {
+            let body = if message == 0 {
+                "        Reader r() { return null; }\n"
+            } else {
+                ""
+            };
+            files.push((
+                format!("src/p/F{message}.java"),
+                format!(
+                    "package p;\n\npublic final class F{message} extends Base {{\n    public static final class Builder extends Base.Builder {{\n{body}    }}\n}}\n"
+                ),
+            ));
+        }
+        let (root, store) = indexed_java_files("family-to-its-end", &files);
+        let store_context =
+            crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+        let reader = store_context
+            .get_nodes_by_qualified_name("p::Other::Reader")
+            .pop()
+            .expect("Other's Reader");
+        let tables = std::sync::Arc::new(super::NameMatcherTables::default());
+        let context = crate::counted_context::CountedContext::with_name_matcher_tables(
+            &store_context,
+            std::sync::Arc::clone(&tables),
+        );
+        let in_builder = reader_on("src/p/F0.java", &files[3].1, 5);
+        let seen = crate::java_scope::is_java_type_visible(&reader, &in_builder, &context);
+        let (held, what) = tables.java_ancestors().held();
+        let (reads, steps) = (context.reads(), tables.java_ancestors().steps());
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(!seen, "F0's builder sees Other's Reader");
+        let types = 2 * MESSAGES + 5;
+        let written = 2 * MESSAGES + 1;
+        let held_bound = HELD_PER_ITEM * (types + written);
+        assert!(
+            held <= held_bound,
+            "the pass holds {held} type references, over {held_bound} for {types} types and {written} written names: {what}"
+        );
+        let read_bound = READS_PER_ITEM * (types + written + 1);
+        assert!(
+            reads <= read_bound,
+            "the pass read the context {reads} times, over {read_bound} for {types} types, {written} written names and 1 question"
+        );
+        // F0, its builder, Base and the family's builders, each and the
+        // types it reads.
+        let walked = MESSAGES + 3;
+        assert!(
+            steps <= 4 * walked,
+            "the walk took {steps} steps, over {} for the {walked} types it walks over",
+            4 * walked
+        );
+    }
+
+    /// `LAYERS` files, each of its own package with an on-demand import of
+    /// the next, declare `A0`… or `B0`… in turn, each extending the other
+    /// name of the next file's, so a name a head writes has a namesake in
+    /// every other layer and each meaning needs its file's keys. A site in
+    /// each of the bottom file's types walks its own chain to the top, past
+    /// more files than an earlier pass kept the keys of, each file keeping a
+    /// meaning for the next walk. Each file's keys are read once a pass,
+    /// however many walks pass through it.
+    #[test]
+    fn a_scope_is_read_once_a_pass_however_many_walks_pass_through_it() {
+        const LAYERS: usize = 80;
+        const CHAINS: usize = 4;
+        let mut files = vec![
+            (
+                "src/o/Own.java".to_string(),
+                "package o;\n\npublic class Own {\n    public interface Reader {}\n}\n".to_string(),
+            ),
+            (
+                "src/o/Sub.java".to_string(),
+                "package o;\n\npublic class Sub extends Own {}\n".to_string(),
+            ),
+        ];
+        let first = files.len();
+        let first_site = 5;
+        for layer in 0..LAYERS {
+            let mut text = format!("package g{layer};\n\n");
+            if layer + 1 < LAYERS {
+                text.push_str(&format!("import g{}.*;\n", layer + 1));
+            }
+            text.push('\n');
+            let (name, base) = if layer % 2 == 0 {
+                ("A", "B")
+            } else {
+                ("B", "A")
+            };
+            for chain in 0..CHAINS {
+                let head = if layer + 1 < LAYERS {
+                    format!("class {name}{chain} extends {base}{chain}")
+                } else {
+                    format!("class {name}{chain}")
+                };
+                let body = if layer == 0 {
+                    " Reader r() { return null; } "
+                } else {
+                    ""
+                };
+                text.push_str(&format!("{head} {{{body}}}\n"));
+            }
+            files.push((format!("src/g{layer}/All.java"), text));
+        }
+        let (root, store) = indexed_java_files("scope-read-once-a-pass", &files);
+        let store_context =
+            crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+        let reader = store_context
+            .get_nodes_by_qualified_name("o::Own::Reader")
+            .pop()
+            .expect("Own's Reader");
+        let tables = std::sync::Arc::new(super::NameMatcherTables::default());
+        let context = crate::counted_context::CountedContext::with_name_matcher_tables(
+            &store_context,
+            std::sync::Arc::clone(&tables),
+        );
+        let (path, bottom) = &files[first];
+        let seen: Vec<usize> = (0..CHAINS)
+            .filter(|chain| {
+                let reference = reader_on(path, bottom, first_site + chain);
+                crate::java_scope::JavaTypeSite::new(&reference).visible(&reader, &context)
+            })
+            .collect();
+        let memo = tables.java_ancestors();
+        let (reads, (_, meanings)) = (memo.scope_reads(), memo.entries());
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(seen.is_empty(), "A{seen:?} see Own's Reader");
+        assert_eq!(meanings, CHAINS * (LAYERS - 1), "the meanings read");
+        assert!(
+            reads <= LAYERS,
+            "{CHAINS} walks read the keys of {LAYERS} files {reads} times"
+        );
+    }
+
+    /// Files of their own packages, no more than an earlier pass kept the
+    /// keys of, each with many on-demand imports of its own, write `N` and
+    /// `M`, which packages `a` and `b` both declare. A site in each file's
+    /// `C` walks up through `N` only, so each file's meaning of `M` is left
+    /// to choose. The pass keeps of a file's keys only those a type of a
+    /// written name is seen through, not every import it read.
+    #[test]
+    fn the_pass_keeps_only_the_scope_keys_a_part_is_seen_through() {
+        const FILES: usize = 64;
+        const IMPORTS: usize = 200;
+        let mut files = vec![
+            (
+                "src/o/Own.java".to_string(),
+                "package o;\n\npublic class Own {\n    public interface Reader {}\n}\n".to_string(),
+            ),
+            (
+                "src/o/Sub.java".to_string(),
+                "package o;\n\npublic class Sub extends Own {}\n".to_string(),
+            ),
+        ];
+        for package in ["a", "b"] {
+            for class in ["N", "M"] {
+                files.push((
+                    format!("src/{package}/{class}.java"),
+                    format!("package {package};\n\npublic class {class} {{}}\n"),
+                ));
+            }
+        }
+        let first = files.len();
+        for file in 0..FILES {
+            let mut text = format!("package s{file};\n\n");
+            for import in 0..IMPORTS {
+                text.push_str(&format!("import z{file}_{import}.*;\n"));
+            }
+            text.push_str(
+                "\nclass C extends N {\n    Reader r() { return null; }\n}\n\nclass D extends M {}\n",
+            );
+            files.push((format!("src/s{file}/C.java"), text));
+        }
+        let (root, store) = indexed_java_files("scope-keys-seen-through", &files);
+        let store_context =
+            crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+        let reader = store_context
+            .get_nodes_by_qualified_name("o::Own::Reader")
+            .pop()
+            .expect("Own's Reader");
+        let tables = std::sync::Arc::new(super::NameMatcherTables::default());
+        let context = crate::counted_context::CountedContext::with_name_matcher_tables(
+            &store_context,
+            std::sync::Arc::clone(&tables),
+        );
+        let site_line = 5 + IMPORTS;
+        let seen: Vec<usize> = (0..FILES)
+            .filter(|file| {
+                let (path, text) = &files[first + file];
+                let reference = reader_on(path, text, site_line);
+                crate::java_scope::JavaTypeSite::new(&reference).visible(&reader, &context)
+            })
+            .collect();
+        let memo = tables.java_ancestors();
+        let (most, (_, meanings)) = (memo.scope_keys_most_held(), memo.entries());
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(seen.is_empty(), "s{seen:?}.C see Own's Reader");
+        assert_eq!(meanings, FILES, "the meanings read");
+        let bound = FILES + 1 + IMPORTS;
+        assert!(
+            most <= bound,
+            "the pass held {most} scope keys of {FILES} files at once, over one file's {} and one a file",
+            1 + IMPORTS
+        );
     }
 }

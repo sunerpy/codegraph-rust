@@ -9,17 +9,20 @@ The Vue prototype validates the embedded extractor pattern. The important archit
 
 ## Vue prototype
 
-The Vue extractor creates the `.vue` file's `file` node (`file:<path>`) holding one `component` node, then extracts `<script>` / `<script setup>` regions:
+The Vue extractor creates the `.vue` file's `file` node (`file:<path>`) holding one `component` node, then extracts `<script>` / `<script setup>` regions. The Vue, Svelte and Astro extractors share one script element (upstream `SFC_SCRIPT_ELEMENT`, `sfc-script.ts`; `embedded/shared.rs`):
 
 ```text
-/<script(\s[^>]*)?>(?<content>[\s\S]*?)<\/script>/g
+<script(\s[^>]*?)?(?:/>|>(?s:(.*?))</script\s*>)
 ```
 
-The attribute string drives language selection:
+Group 1 is the opening tag's attributes, group 2 the body. A self-closing `<script … />` (a `<script src="./legacy.js" />`, Astro's `<script is:inline set:html={code} />`) is matched on its own and has no body: it is no block, so it never runs on to the next element's `</script>`. A body ends at the first `</script>`, also written with whitespace before the `>` (`</script >`). The tag is read in the case it is written. The template scans skip the `<script>` and `<style>` elements with a body, read with one branch per tag where upstream's pattern closes on `</\1\s*>` (the regex crate has no backreference); a self-closing element covers nothing, so a call in its attributes (`:innerHTML="toJsonLd(post)"`) is a template call. Every pattern is compiled once.
+
+The attribute string drives language selection (upstream `sfcScriptLanguage`), read as written:
 
 - `lang="ts"` or `lang="typescript"` → TypeScript grammar.
-- otherwise → JavaScript grammar.
-- both normal and setup blocks are delegated to the TypeScript or JavaScript extractor; `setup` marks a block that runs once per component instance.
+- `lang="tsx"` → TSX grammar, which reads a block's types and its JSX together; its JSX tags are no references, as a JavaScript block's are not.
+- otherwise, `LANG="TS"` included → JavaScript grammar.
+- both normal and setup blocks are delegated to the TypeScript, TSX or JavaScript extractor; `setup` marks a block that runs once per component instance.
 
 The delegated result is folded into the component (upstream `foldScriptResult`, #2268): nodes and refs take the parent language (`vue`) and their file lines; the component contains each symbol the block holds at its top level, while a nested symbol keeps its own parent; the block's own file node is dropped, since the `.vue` file node is the file. A per-instance block's top-level calls and references, a top-level constant's or variable's initializer's included, are the component's; its imports, and everything a non-setup block does at its top level, stay with the file node. Template component usages are scanned outside `<script>` / `<style>` ranges with:
 
@@ -59,8 +62,8 @@ Tree-sitter 0.26 note: `QueryCursor::matches()` returns a `StreamingIterator`, n
 
 ### Svelte
 
-- Region regex is the same script-block shape as Vue: `/<script(\s[^>]*)?>(?<content>[\s\S]*?)<\/script>/g`.
-- `lang="ts"` / `lang="typescript"` selects TypeScript; otherwise JavaScript.
+- Script blocks are the shared script element Vue reads: a self-closing `<script … />`, such as a third-party script in `<svelte:head>`, is no block, and its attributes (`src={assetUrl('/analytics.js')}`) are template expressions.
+- `lang="ts"` / `lang="typescript"` selects TypeScript; anything else, `lang="tsx"` included, JavaScript: Svelte has no TSX scripts.
 - `context="module"` (Svelte 4) or a bare `module` attribute (Svelte 5) marks a module script; any other script is an instance script.
 - Script results fold into the component exactly as Vue's do, with language `svelte`: an instance script runs per component instance, so its top-level calls are the component's; a module script's stay with the `.svelte` file node.
 - Template scan additionally finds calls inside `{...}` expressions with `/\{([^}#/:@][^}]*)\}/g` and call names with `/\b([a-zA-Z_$][\w$.]*)\s*\(/g`.
@@ -69,7 +72,7 @@ Tree-sitter 0.26 note: `QueryCursor::matches()` returns a `StreamingIterator`, n
 
 ### Astro
 
-- The `---`-fenced frontmatter and each `<script>` block are TypeScript, delegated to the TypeScript extractor at their file lines.
+- The `---`-fenced frontmatter and each `<script>` block with a body are TypeScript, delegated to the TypeScript extractor at their file lines. Script blocks are the shared script element Vue reads: a self-closing `<script … />` is no block, and a call in its attributes (`set:html={serializeJsonLd(schema)}`) is a template call; a self-closing `<style />` covers nothing.
 - Both fold into the component exactly as Vue's do, with language `astro`: the `.astro` file node holds the component, and since the frontmatter runs on every render and a `<script>` is the page's own client code, both are per-instance, so their top-level calls are the component's while their imports stay with the file node.
 - The template contributes `{fn(...)}` calls and PascalCase component references outside the frontmatter and script ranges; `Fragment`, `Code` and `Debug` are built-ins.
 

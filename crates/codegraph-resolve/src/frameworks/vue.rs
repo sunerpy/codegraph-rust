@@ -8,8 +8,9 @@ use std::sync::OnceLock;
 use codegraph_core::types::{EdgeKind, Language, NodeKind};
 use regex::Regex;
 
-use super::framework_node;
+use super::component_folder::in_referencing_folder;
 use super::page_component::{page_component_ref, resolve_page_component};
+use super::{framework_node, sole};
 use crate::framework::FrameworkResolver;
 use crate::types::{
     FrameworkResolverExtractionResult, RefView, ResolutionContext, ResolvedBy, ResolvedRef,
@@ -354,7 +355,8 @@ fn is_pascal_case(s: &str) -> bool {
         .is_match(s)
 }
 
-/// `resolveComponent` (vue.ts:277-308).
+/// `resolveComponent` (vue.ts:277-308), the folder compared whole
+/// ([`in_referencing_folder`]).
 fn resolve_component(
     name: &str,
     from_file: &str,
@@ -374,21 +376,16 @@ fn resolve_component(
             .map(|n| n.id.clone())
     };
 
-    let from_dir = dir_of(from_file);
-    let same_dir: Vec<&String> = matches
-        .iter()
-        .filter(|f| f.starts_with(&from_dir))
-        .collect();
-    if let Some(first) = same_dir.first() {
-        return component_in(first);
+    // The files in the referencing file's folder or below it, else every
+    // file of the basename, each tier resolved only through its sole file:
+    // upstream takes the first of the folder's, several are ambiguous here.
+    let near = in_referencing_folder(from_file, &matches, |f| f.as_str());
+    if !near.is_empty() {
+        return sole(near).and_then(|file| component_in(file));
     }
 
     // Only an unambiguous basename may resolve (vue.ts:307).
-    if matches.len() == 1 {
-        component_in(&matches[0])
-    } else {
-        None
-    }
+    sole(matches.iter()).and_then(|file| component_in(file))
 }
 
 /// `filePathToNuxtRoute`: a top-level `pages/index.vue` is `/` (upstream
@@ -441,13 +438,6 @@ fn nuxt_params(s: &str) -> String {
 fn nuxt_config_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?:^|/)nuxt\.config\.(?:[cm]?[jt]s)$").expect("nuxt config"))
-}
-
-fn dir_of(file: &str) -> String {
-    match file.rfind('/') {
-        Some(idx) => file[..idx].to_string(),
-        None => String::new(),
-    }
 }
 
 fn catch_all_regex() -> &'static Regex {
@@ -606,8 +596,6 @@ mod tests {
         assert_eq!(strip_extension("no_ext"), "no_ext");
         assert_eq!(strip_trailing_index("users/index"), "users");
         assert_eq!(strip_trailing_index("users"), "users");
-        assert_eq!(dir_of("a/b/c.vue"), "a/b");
-        assert_eq!(dir_of("top.vue"), "");
     }
 
     // -- detect -------------------------------------------------------------

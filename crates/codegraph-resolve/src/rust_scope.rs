@@ -44,10 +44,12 @@ pub fn rust_manifest_inputs(files: &[String]) -> Vec<String> {
         let Some(file) = pathutil::lexical_relative(file) else {
             continue;
         };
+        // A folder already read has every folder above it read too.
         let mut dir = pathutil::dirname(&file);
-        while !dir.is_empty() {
-            dirs.insert(dir.clone());
-            dir = pathutil::dirname(&dir);
+        while !dir.is_empty() && !dirs.contains(&dir) {
+            let up = pathutil::dirname(&dir);
+            dirs.insert(dir);
+            dir = up;
         }
     }
     dirs.into_iter()
@@ -347,7 +349,7 @@ fn path_before(line: &str, end: usize) -> (String, String, bool) {
         while p > 0 && bytes[p - 1].is_ascii_whitespace() {
             p -= 1;
         }
-        if p < 2 || &line[p - 2..p] != "::" {
+        if p < 2 || &bytes[p - 2..p] != b"::" {
             break;
         }
         p -= 2;
@@ -407,6 +409,17 @@ pub(crate) fn is_rust_name_in_scope(
     reference: &RefView,
     context: &dyn ResolutionContext,
 ) -> bool {
+    // What the scope around the reference says it is needs no other look
+    // at its name (upstream #3014).
+    if crate::rust_modules::is_scoped_reference(reference, context) {
+        return true;
+    }
+    // A private item is named only in its own module and the modules inside
+    // it, ahead of the ranking, so the crate's own `pub(crate)` item can win
+    // instead (upstream #2692).
+    if !crate::rust_modules::is_item_visible_from(candidate, reference) {
+        return false;
+    }
     let name = reference.reference_name.as_str();
     // Unknown source keeps the binding, as the prelude variants' rule does.
     let Some(facts) = context.source_facts(&reference.file_path) else {
@@ -463,13 +476,18 @@ pub(crate) fn is_rust_name_in_scope(
                 return false;
             }
         }
-        if matches!(root.as_str(), "std" | "core" | "alloc")
-            && candidate.file_path != reference.file_path
+        // A path from std or a crate the manifests depend on is that
+        // crate's, in the file of a namesake too: clap's `std::ffi::OsStr` is
+        // not its own `struct OsStr`, tokio's `mio::Interest` not its own
+        // `Interest` (upstream #2711).
+        if (matches!(root.as_str(), "std" | "core" | "alloc")
+            || crates.dependencies.contains(&root))
+            && !crates.project.contains(&root)
+            && !uses.bound.contains(&root)
         {
             return false;
         }
         if matches!(seg.as_str(), "" | "crate" | "self" | "super" | "Self")
-            || candidate.file_path == reference.file_path
             || crates.project.contains(&seg)
         {
             return true;
@@ -479,9 +497,23 @@ pub(crate) fn is_rust_name_in_scope(
         if uses.external.contains(&seg) && !uses.bound.contains(&seg) {
             return false;
         }
+        // Through a module a `use` binds, an item of a crate that `use`'s
+        // path can reach: tokio's `io::Handle` under `use crate::runtime::io`
+        // is tokio's, not tokio-test's (upstream #2692).
+        let from = crate::rust_modules::bound_from(&root, &reference.file_path, context);
+        if !from.is_empty()
+            && !crate::rust_modules::use_can_reach(&from, candidate, reference, context)
+        {
+            return false;
+        }
+        // Otherwise the module or type the path names: the file's own items
+        // are reached so only from an inline `mod` of the file, read from its
+        // braces (upstream #2711, #2713).
         return rust_module_name(&candidate.file_path) == seg
             || candidate.file_path.contains(&format!("/{seg}/"))
-            || candidate.qualified_name.split("::").any(|part| part == seg);
+            || candidate.qualified_name.split("::").any(|part| part == seg)
+            || (candidate.file_path == reference.file_path
+                && crate::rust_modules::is_in_inline_module(candidate, &seg, context));
     }
     if candidate.kind == NodeKind::EnumMember {
         if reference.reference_kind == EdgeKind::References {
@@ -492,11 +524,49 @@ pub(crate) fn is_rust_name_in_scope(
             .rsplit_once("::")
             .map(|(owner, _)| owner.rsplit("::").next().unwrap_or(owner))
             .unwrap_or_default();
-        return (!owner.is_empty() && uses.globs.contains(owner))
-            || (uses.names.contains(name) && uses.names.contains(owner));
+        if !((!owner.is_empty() && uses.globs.contains(owner))
+            || (uses.names.contains(name) && uses.names.contains(owner)))
+        {
+            return false;
+        }
+        // A `use` of the variant itself names that enum's: `use
+        // crate::models::E::Good` is `models`'s `E::Good`, not an `E::Good`
+        // another module declares (upstream #3014).
+        return crate::rust_modules::bound_from(name, &reference.file_path, context).is_empty()
+            || crate::rust_modules::use_items_at(name, reference, context)
+                .is_none_or(|ids| ids.contains(&candidate.id));
     }
+    let module_item = crate::rust_modules::is_module_item_kind(candidate.kind);
     if candidate.file_path == reference.file_path {
-        return true;
+        // A `use` in the block around the reference shadows its module's own
+        // item of the name: `fn f() { use crate::util::take; take() }` is
+        // util's `take`, not the file's (upstream #3014).
+        if candidate.qualified_name != name || !module_item {
+            return true;
+        }
+        return !crate::rust_modules::block_use_binds(name, reference, context)
+            || crate::rust_modules::use_items_at(name, reference, context)
+                .is_none_or(|ids| ids.contains(&candidate.id));
+    }
+    // An item a `use` binds is one its path's crate can name and, where the
+    // project holds the modules the path walks, the item of that module: the
+    // `use` that binds the name where the reference is (a block's own, else
+    // its module's), else those of the whole file (upstream #3014, #2692,
+    // #2702); none through a module that can't be told.
+    let from = if module_item {
+        crate::rust_modules::bound_from(name, &reference.file_path, context)
+    } else {
+        BTreeSet::new()
+    };
+    if !from.is_empty() {
+        if !crate::rust_modules::use_can_reach(&from, candidate, reference, context) {
+            return false;
+        }
+        if crate::rust_modules::use_items_at(name, reference, context)
+            .is_some_and(|ids| !ids.contains(&candidate.id))
+        {
+            return false;
+        }
     }
     // `use std::task::{Context, Poll}`: the file's `Context` is std's. A
     // method call `.env(…)` is no imported name, and a name not on its line
@@ -537,9 +607,31 @@ pub(crate) fn is_rust_name_in_scope(
         {
             return true;
         }
-        return uses.bound.contains(name) || rust_glob_covers(&uses, candidate, reference);
+        return uses.bound.contains(name)
+            || rust_glob_scope(name, candidate, &uses, reference, context);
     }
-    uses.names.contains(name) || rust_glob_covers(&uses, candidate, reference)
+    uses.names.contains(name) || rust_glob_scope(name, candidate, &uses, reference, context)
+}
+
+/// Whether one of the file's globs brings `candidate` in: by the modules
+/// they walk to, when those can be followed, and only when they bring in
+/// one item of the name; else by the module names they end in (upstream
+/// #2714 `rustGlobScope`), though not when a module they walk to can't be
+/// told: no other module's item is what it brings in.
+fn rust_glob_scope(
+    name: &str,
+    candidate: &Node,
+    uses: &RustUses,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> bool {
+    if crate::rust_modules::is_module_item_kind(candidate.kind)
+        && let Some(brought) =
+            crate::rust_modules::glob_brings_in(name, candidate, &reference.file_path, context)
+    {
+        return brought;
+    }
+    rust_glob_covers(uses, candidate, reference)
 }
 
 /// The 1-based line of the `impl` / `trait` header at or above `reference`'s
@@ -732,6 +824,40 @@ mod tests {
         assert_eq!(rust_manifest_inputs(&[]), ["Cargo.toml"]);
     }
 
+    /// Files that share folders, deeper or shallower in any order, give
+    /// every folder up from each of them once.
+    #[test]
+    fn rust_manifest_inputs_read_each_shared_folder_once_in_any_order() {
+        let files: Vec<String> = [
+            "a/b/c/x.rs",
+            "a/y.rs",
+            "a/b/z.rs",
+            "d/e/w.rs",
+            "a/b/c/d/v.rs",
+            "a/q/r.rs",
+            "./d/e/../f/u.rs",
+            "top.rs",
+        ]
+        .iter()
+        .map(|file| (*file).to_string())
+        .collect();
+        let expected = [
+            "Cargo.toml",
+            "a/Cargo.toml",
+            "a/b/Cargo.toml",
+            "a/b/c/Cargo.toml",
+            "a/b/c/d/Cargo.toml",
+            "a/q/Cargo.toml",
+            "d/Cargo.toml",
+            "d/e/Cargo.toml",
+            "d/f/Cargo.toml",
+        ];
+        assert_eq!(rust_manifest_inputs(&files), expected);
+        let mut reversed = files.clone();
+        reversed.reverse();
+        assert_eq!(rust_manifest_inputs(&reversed), expected);
+    }
+
     /// X08 (OD-B15): the inputs `go_module_inputs` is tested with, `.go`
     /// read as `.rs`. No path that could leave the project is probed: rooted,
     /// UNC, a Windows drive's, absolute or drive-relative, or `..` above the
@@ -918,6 +1044,29 @@ mod tests {
             written_path("let x = ::serde::Serialize;", 15, "Serialize"),
             Some(("serde".into(), "serde".into(), true))
         );
+    }
+
+    /// The walk back along a path reads no half char: a segment that starts
+    /// with a non-ASCII char is read by its ASCII part, as before, and a
+    /// non-ASCII space after a `::` ends the path, as a 2-byte one does. The
+    /// two bytes before the walk's place lie inside the 3-byte char.
+    #[test]
+    fn a_path_beside_a_non_ascii_char_reads_no_half_char() {
+        let line = "pub fn f(v: \u{540d}a::X) {}";
+        let column = line.find('X').unwrap();
+        assert_eq!(
+            written_path(line, column, "X"),
+            Some(("a".into(), "a".into(), true))
+        );
+        for space in ["\u{2028}", "\u{85}"] {
+            let line = format!("pub fn f(v: a::{space}X) {{}}");
+            let column = line.find('X').unwrap();
+            assert_eq!(
+                written_path(&line, column, "X"),
+                Some((String::new(), String::new(), true)),
+                "{line:?}"
+            );
+        }
     }
 
     #[test]

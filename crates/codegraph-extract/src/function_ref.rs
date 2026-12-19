@@ -312,7 +312,7 @@ const DART_SPEC: FnRefSpec = FnRefSpec {
     dispatch: &[
         ("arguments", CaptureMode::Args, None),
         ("assignment_expression", CaptureMode::Rhs, Some("right")),
-        ("pair", CaptureMode::Value, Some("value")),
+        ("map_element", CaptureMode::Value, Some("value")),
         ("list_literal", CaptureMode::List, None),
         ("static_final_declaration", CaptureMode::VarInit, None),
     ],
@@ -555,10 +555,11 @@ pub fn capture_fn_ref_candidates(
             if nref.name.is_empty() || NAME_STOPLIST.contains(&nref.name.as_str()) {
                 continue;
             }
+            let start = crate::engine::clamped_start_position(nref.node, source);
             out.push(FnRefCandidate {
                 name: nref.name,
-                line: nref.node.start_position().row as i64 + 1,
-                column: nref.node.start_position().column as i64,
+                line: start.row as i64 + 1,
+                column: start.column as i64,
                 mode,
                 explicit_ref,
                 skip_gate: nref.skip_gate,
@@ -584,7 +585,7 @@ impl<'tree> NormalizedRef<'tree> {
         }
     }
 
-    /// A Python/Go member value: it retains its receiver for scoped
+    /// A Python, Go or C# member value: it retains its receiver for scoped
     /// resolution, so the same-file/import name gate does not apply.
     fn ungated(name: String, node: SyntaxNode<'tree>) -> Self {
         Self {
@@ -920,7 +921,21 @@ fn normalize_special<'tree>(
                 None => node_text(node, source).starts_with("this."),
             };
             if is_this_receiver {
-                vec![NormalizedRef::new(node_text(name, source), name)]
+                return vec![NormalizedRef::new(node_text(name, source), name)];
+            }
+            // #3391 — a method group through a receiver, `Task.Run(worker.Run)`
+            // or `Action later = worker.Run;`, keeps the receiver, as Go's
+            // and Python's member values do, a `this.` before a field
+            // dropped: resolution types it. It is no file's own name, so it
+            // skips the name gate. A receiver that is no dotted name of words
+            // (a call's result, an element) names no method.
+            let value: String = node_text(node, source)
+                .chars()
+                .filter(|&c| !codegraph_core::generated_header::is_js_whitespace(c))
+                .collect();
+            let value = value.strip_prefix("this.").unwrap_or(&value);
+            if is_dotted_member_value(value) {
+                vec![NormalizedRef::ungated(value.to_string(), name)]
             } else {
                 Vec::new()
             }
@@ -1822,7 +1837,13 @@ fun setup() {
 fun register(cb: () -> Unit) {}
 "#;
         let refs = fn_refs("nav.kt", src, Language::Kotlin);
-        assert!(has_fn_ref(&refs, "process"), "names={:?}", names(&refs));
+        // `Helper`'s one-line body is read whole, so the reference keeps its
+        // capitalized receiver, as upstream's function-ref.ts qualifies it.
+        assert!(
+            has_fn_ref(&refs, "Helper::process"),
+            "names={:?}",
+            names(&refs)
+        );
     }
 
     #[test]
@@ -2076,7 +2097,13 @@ fun reg(cb: () -> Unit) {}
 fun w() { reg(Handler::handle) }
 "#;
         let refs = fn_refs("k1.kt", src, Language::Kotlin);
-        assert!(has_fn_ref(&refs, "handle"), "names={:?}", names(&refs));
+        // `Handler`'s one-line body is read whole, so the reference keeps
+        // its receiver, as upstream's function-ref.ts qualifies it.
+        assert!(
+            has_fn_ref(&refs, "Handler::handle"),
+            "names={:?}",
+            names(&refs)
+        );
     }
 
     #[test]

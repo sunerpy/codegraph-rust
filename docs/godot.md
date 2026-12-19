@@ -15,18 +15,24 @@ deterministic and byte-stable across runs.
 
 ### Indexing scope (ignored directories)
 
-By default, CodeGraph excludes `.godot/` and `addons/` from the index, alongside
-the standard cross-ecosystem defaults (`node_modules`, `target`, `dist`, `.venv`,
-etc.). `.godot/` is the engine's regenerated import/cache directory — never
-business source, fully reconstructed by the editor on open. `addons/` holds
-vendored third-party editor plugins that would otherwise crowd out first-party
-`.gd`/`.tscn`/`.tres` code in search results and impact queries.
+By default, CodeGraph excludes `.godot/` from the index, and a Godot project's
+`addons/`, alongside the standard cross-ecosystem defaults (`node_modules`,
+`target`, `dist`, `.venv`, etc.). `.godot/` is the engine's regenerated
+import/cache directory — never business source, fully reconstructed by the
+editor on open. `addons/` holds vendored third-party editor plugins that would
+otherwise crowd out first-party `.gd`/`.tscn`/`.tres` code in search results and
+impact queries. It is excluded only where the directory holding it has a
+`project.godot`, at the project root or in a Godot project in a subfolder; an
+`addons/` anywhere else (a Go service's addon modules, say) is first-party code
+and is indexed. Adding or removing a `project.godot` moves its `addons/` out of
+or into the index on the next sync, and the file watcher follows it.
 
 Both exclusions are opt-out. To re-include a directory (for example, a team that
-keeps first-party code under `addons/`), set a custom `indexing.ignore_dirs` list
-in `.codegraph/config.toml`. That list replaces the default set entirely, so
-re-list any other directories you still want ignored — e.g. keep `.godot` while
-dropping `addons`:
+keeps first-party code under a Godot project's `addons/`), set a custom
+`indexing.ignore_dirs` list in `.codegraph/config.toml`. That list replaces the
+default set entirely, so re-list any other directories you still want ignored —
+e.g. keep `.godot` while dropping `addons`. An `addons` entry in a custom list
+is a plain directory name, excluded everywhere, Godot project or not:
 
 ```toml
 [indexing]

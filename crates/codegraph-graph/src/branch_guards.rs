@@ -33,6 +33,9 @@
 use std::sync::{Mutex, OnceLock};
 
 use codegraph_core::types::Language;
+use codegraph_extract::engine::{
+    clamped_end_position, clamped_start_position, clamped_text, parser_input,
+};
 use codegraph_extract::lang::spec_for_language;
 use regex::Regex;
 use tree_sitter::{Node, Parser, Point, Tree};
@@ -267,13 +270,16 @@ fn tree_cache() -> &'static Mutex<Vec<CachedTree>> {
     CACHE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
+/// The tree of `source`, parsed from the text `parser_input` gives the
+/// parser: its readers read `source` itself, through the clamped positions
+/// and text.
 fn parse(source: &str, language: Language) -> Option<Tree> {
     let spec = spec_for_language(language)?;
     let mut parser = Parser::new();
     parser
         .set_language(&spec.tree_sitter_language_for_source(source))
         .ok()?;
-    parser.parse(source, None)
+    parser.parse(parser_input(source, language).as_ref(), None)
 }
 
 /// The guards of one call site in a file, given the file's source as the
@@ -370,7 +376,7 @@ pub fn guards_in_tree(
     }
     let row = line - 1;
     let col = column.unwrap_or_else(|| first_non_blank_column(source, row));
-    let Some(mut node) = innermost_at(root, row, col) else {
+    let Some(mut node) = innermost_at(root, source, row, col) else {
         return Vec::new();
     };
     let mut found: Vec<BranchGuard> = Vec::new();
@@ -398,7 +404,7 @@ pub fn guards_in_tree(
         let arm = exit_kind(Some(node), source);
         for guard in &mut found[before..] {
             if guard.branch.is_empty() {
-                guard.branch = branch_key(parent);
+                guard.branch = branch_key(parent, source);
             }
             if arm.is_some() && guard.arm_exit.is_none() {
                 guard.arm_exit = arm;
@@ -421,14 +427,19 @@ pub(crate) fn first_non_blank_column(source: &str, row: usize) -> usize {
 /// The innermost named node containing (row, col). `descendant_for_point_range`
 /// is the fast path, but some grammars (Swift's `statements`) answer with the
 /// container, so the result is refined by descending while a named child
-/// still contains the point.
-pub(crate) fn innermost_at(root: Node<'_>, row: usize, col: usize) -> Option<Node<'_>> {
+/// still contains the point, its range read in `source`.
+pub(crate) fn innermost_at<'t>(
+    root: Node<'t>,
+    source: &str,
+    row: usize,
+    col: usize,
+) -> Option<Node<'t>> {
     let point = Point { row, column: col };
     let mut node = root.descendant_for_point_range(point, point)?;
     loop {
         let next = named_children(node).into_iter().find(|child| {
-            let start = child.start_position();
-            let end = child.end_position();
+            let start = clamped_start_position(*child, source);
+            let end = clamped_end_position(*child, source);
             let after_start = start.row < row || (start.row == row && start.column <= col);
             let before_end = end.row > row || (end.row == row && end.column > col);
             after_start && before_end
@@ -482,7 +493,7 @@ pub(crate) fn rules_for(language: Language) -> Option<&'static Rules> {
 }
 
 pub(crate) fn text_of<'s>(node: Node<'_>, source: &'s str) -> &'s str {
-    source.get(node.start_byte()..node.end_byte()).unwrap_or("")
+    clamped_text(node, source).unwrap_or("")
 }
 
 pub(crate) fn collapse(text: &str) -> String {
@@ -552,16 +563,19 @@ fn guard(
         text,
         negated,
         form,
-        line: cond.map_or(0, |cond| cond.start_position().row + 1),
-        branch: branch.map(branch_key).unwrap_or_default(),
+        line: cond.map_or(0, |cond| clamped_start_position(cond, source).row + 1),
+        branch: branch
+            .map(|branch| branch_key(branch, source))
+            .unwrap_or_default(),
         arm_exit: None,
         exit,
     })
 }
 
-/// A branching construct's identity: where it starts, `line:column`.
-pub(crate) fn branch_key(node: Node<'_>) -> String {
-    let start = node.start_position();
+/// A branching construct's identity: where it starts in `source`,
+/// `line:column`.
+pub(crate) fn branch_key(node: Node<'_>, source: &str) -> String {
+    let start = clamped_start_position(node, source);
     format!("{}:{}", start.row + 1, start.column)
 }
 
@@ -2739,5 +2753,61 @@ int main(int argc, char **argv) {
         let huge = format!("{first}{}", " ".repeat(MAX_PARSE_BYTES));
         assert!(guards_at(key, &huge, Language::TypeScript, 2, Some(9)).is_empty());
         assert!(guards_at(key, first, Language::Ruby, 2, Some(9)).is_empty());
+    }
+
+    /// A Kotlin file that ends in an annotation after a property, with no
+    /// newline after it, still labels its call sites: tree-sitter-kotlin-ng
+    /// 1.1.0's scanner never returns on one. The text is walked first with
+    /// `guards_in_source` on a thread of its own, which takes neither the
+    /// tree cache nor its lock, so a parse that does not return fails this
+    /// test after 10 s without holding up the tests that read through the
+    /// cache. Only after that walk has returned does the test ask through the
+    /// cache (`guards_at`), under a key no other test uses.
+    #[test]
+    fn a_kotlin_file_ending_in_an_annotation_without_a_newline_keeps_its_guards() {
+        let src = "fun f(x: Int) {\n    if (x > 0) {\n        g()\n    }\n}\nfun g() {}\nval y = 1\n@Suppress";
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(guards_in_source(src, Language::Kotlin, 3, None));
+        });
+        let fresh = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the walk returns within 10 s");
+        let key = "/branch-guards-test/ends-in-an-annotation.kt";
+        let guards = guards_at(key, src, Language::Kotlin, 3, None);
+        assert_eq!(guards, fresh);
+        assert_eq!(guard_label(&guards), "x > 0");
+        assert_eq!(guards.len(), 1, "{guards:?}");
+        let guard = &guards[0];
+        assert_eq!(guard.form, GuardForm::If);
+        assert!(!guard.negated);
+        assert_eq!(guard.line, 2);
+        assert_eq!(guard.branch, "2:4");
+    }
+
+    /// `text_of` cuts a node of a padded parse at the end of the source it
+    /// is given. `val s = "abc` reaches the parser with a newline appended
+    /// (`parser_input`); the root, the ERROR around the declaration and the
+    /// string's content end on that newline, one byte past the source.
+    #[test]
+    fn text_of_cuts_a_node_ending_on_the_appended_newline_at_the_source() {
+        let source = "val s = \"abc";
+        let tree = parse(source, Language::Kotlin).expect("tree");
+        let mut past = Vec::new();
+        let mut stack = vec![tree.root_node()];
+        while let Some(node) = stack.pop() {
+            if node.end_byte() > source.len() {
+                past.push((node.kind(), text_of(node, source)));
+            }
+            stack.extend(children(node).into_iter().rev());
+        }
+        assert_eq!(
+            past,
+            [
+                ("source_file", source),
+                ("ERROR", source),
+                ("string_content", "abc"),
+            ]
+        );
     }
 }

@@ -87,6 +87,9 @@ impl LanguageSpec for JsxSpec {
     fn is_async(&self, node: Node<'_>) -> bool {
         JAVASCRIPT_SPEC.is_async(node)
     }
+    fn is_static(&self, node: Node<'_>, source: &str) -> bool {
+        JAVASCRIPT_SPEC.is_static(node, source)
+    }
     fn is_const(&self, node: Node<'_>) -> bool {
         JAVASCRIPT_SPEC.is_const(node)
     }

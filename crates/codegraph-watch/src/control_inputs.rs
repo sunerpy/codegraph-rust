@@ -27,10 +27,17 @@
 //! full index,
 //! migration and sync writes one row per kind holding a digest of each input
 //! (a file's text, a directory's listing, `null` for a missing one), and one
-//! row naming the detected frameworks. A sync re-reads a kind's inputs (the
-//! CLI's full sync always, the watcher's when a changed path is one of them,
-//! names a control file, is a folder coming into a workspace glob's listing,
-//! or changes which files the kind's readers start from) and compares: a kind
+//! row naming the detected frameworks. Of the workspace loader's inputs, the
+//! JS row holds the digest of the member map it found
+//! ([`WORKSPACE_MEMBERS_KEY`]) and of the files that make it: the root's
+//! `package.json` and `pnpm-workspace.yaml`, each ohpm manifest and each
+//! member's own `package.json`; each folder a glob's walk lists, and each
+//! other manifest it probes for a member, read or found missing, is a
+//! [`TRIGGER`]. A sync re-reads a kind's inputs (the CLI's full sync
+//! always, the watcher's when a changed
+//! path is one of them, names a control file, is a folder coming into a
+//! workspace glob's listing, or changes which files the kind's readers start
+//! from) and compares all but the triggers: a kind
 //! that moved re-resolves every file of its languages whole (the Python,
 //! JVM, PHP, Ruby, .NET and Swift kinds' languages are none: they move only
 //! which frameworks a sync detects); a framework that
@@ -42,7 +49,8 @@
 //! disk and compares again from the files left, so the rows describe the
 //! files it leaves (a file the stat passes but the extraction drops when it
 //! reads it keeps its inputs in the rows until a later sync reads them
-//! again). The rows are written last;
+//! again). The rows are written last, and a row whose triggers alone moved
+//! by a sync that writes nothing else;
 //! `control_inputs_version` is withdrawn and restored with the other
 //! markers, and `frameworks_version` only by a sync that re-extracts for a
 //! framework change.
@@ -56,7 +64,7 @@ use codegraph_core::project_path::{is_stored_form, join_within_root};
 use codegraph_core::source_file::{CONFIG_READ_LIMIT, read_regular_file};
 use codegraph_core::types::{FileRecord, Language};
 use codegraph_resolve::module_surface::has_module_surface;
-use codegraph_resolve::workspace_packages::{WorkspaceInput, member_listing};
+use codegraph_resolve::workspace_packages::WorkspaceInput;
 use codegraph_store::Store;
 
 /// Metadata key present when no sync left a control-file change unresolved.
@@ -73,6 +81,19 @@ pub const FRAMEWORKS_KEY: &str = "frameworks_detected";
 pub const FRAMEWORKS_VERSION_KEY: &str = "frameworks_version";
 /// Value of [`FRAMEWORKS_VERSION_KEY`].
 pub const FRAMEWORKS_VERSION: &str = "1";
+/// The JS row's key of the workspace member map's digest
+/// ([`codegraph_resolve::workspace_packages::WorkspacePackages::fingerprint`]),
+/// present when the loader finds a member. It names no file.
+pub const WORKSPACE_MEMBERS_KEY: &str = "workspace:members";
+/// The value of a key no sync compares: one that only tells the watcher and
+/// the sync to read its kind again. The workspace loader's are each folder a
+/// glob's walk lists, each manifest it finds no file at, and each manifest a
+/// walk probes in a folder that names no member, whatever name it declares:
+/// what any of them can move is the member map, which
+/// [`WORKSPACE_MEMBERS_KEY`] holds, so a folder or a manifest that comes or
+/// goes and names no member re-resolves no file. A key another reader of the
+/// kind also reads keeps that reader's digest.
+pub const TRIGGER: &str = "trigger";
 
 /// A kind of control input, by the languages whose resolution reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -233,8 +254,15 @@ pub fn is_control_file(relative: &str) -> bool {
 
 /// A kind's inputs and their digests, by key: a project path for an input
 /// inside the project, the absolute path a reader used for one outside it,
-/// and `dir:` before a directory listing's.
+/// and `dir:` before a directory listing's; [`WORKSPACE_MEMBERS_KEY`] for
+/// the JS row's member map. A [`TRIGGER`] is no digest.
 pub type Digests = BTreeMap<String, Option<String>>;
+
+/// `row` as a sync compares it: without its [`TRIGGER`] keys.
+fn compared(row: &Digests) -> impl Iterator<Item = (&String, &Option<String>)> {
+    row.iter()
+        .filter(|(_, digest)| digest.as_deref() != Some(TRIGGER))
+}
 
 /// `path` with `.` dropped and each `..` taking the component before it,
 /// lexically (no link is followed).
@@ -281,10 +309,10 @@ fn digest_within(project_root: &Path, relative: &str) -> Option<String> {
 /// once [`codegraph_resolve::pathutil::lexical_relative`] keeps it, with its
 /// digest: a kept one joined to `project_root` as they join it. One that
 /// rule refuses is read by none of those readers and nothing is read or
-/// probed for it: it gets no digest unless another list has recorded it,
-/// as the workspace inputs record a member's `package.json`, which the
-/// workspace loader reads whatever that rule says. Either order of the two
-/// lists gives the same row.
+/// probed for it: it keeps the digest another list gave the same key, or
+/// none. The workspace inputs give such a key none either, since the
+/// workspace loader reads a member's `package.json` only in a folder that
+/// rule keeps. Either order of the lists gives the same row.
 fn record_contained(out: &mut Digests, project_root: &Path, relative: String) {
     match codegraph_resolve::pathutil::lexical_relative(&relative) {
         Some(normalized) => {
@@ -295,6 +323,19 @@ fn record_contained(out: &mut Digests, project_root: &Path, relative: String) {
             out.entry(relative).or_insert(None);
         }
     }
+}
+
+/// The projects this process warned that their workspace globs stopped at
+/// their budget.
+static BUDGET_WARNED: std::sync::Mutex<BTreeSet<PathBuf>> = std::sync::Mutex::new(BTreeSet::new());
+
+/// Whether this process has yet to warn that the workspace globs of the
+/// project at `project_root` stopped at their budget; true once a project.
+fn first_budget_warning(project_root: &Path) -> bool {
+    BUDGET_WARNED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(project_root.to_path_buf())
 }
 
 /// A listing's digest: the names, one per line; `None` for no directory.
@@ -319,19 +360,75 @@ pub fn digests_of(kind: ControlKind, project_root: &Path, files: &[FileRecord]) 
             for path in codegraph_resolve::path_aliases::alias_config_inputs(&root) {
                 out.insert(key_of(project_root, &path), file_digest(&path));
             }
-            for input in codegraph_resolve::workspace_packages::workspace_inputs(&root) {
+            // The workspace members: the map one load found (upstream
+            // `workspaceFingerprint`), and the files that make it: the root's
+            // `package.json` and `pnpm-workspace.yaml`, each ohpm manifest,
+            // and each member's own `package.json`. Each other manifest its
+            // globs' walks probe, in a folder that names no member whatever
+            // name it declares, each folder they list, and each manifest they
+            // find no file at only has the kind read again: it moves the kind
+            // when it moves the members.
+            let workspace = codegraph_resolve::workspace_packages::read_workspace(&root);
+            // The resolver's own loads have no logger. A process warns once a
+            // project; a daemon reads the kind again on every sync.
+            if workspace.truncated {
+                if first_budget_warning(project_root) {
+                    tracing::warn!(
+                        folders = codegraph_resolve::workspace_packages::GLOB_DIR_BUDGET,
+                        steps = codegraph_resolve::workspace_packages::GLOB_STEP_BUDGET,
+                        "the workspace globs stopped at their budget of folders listed or \
+                         names matched: a member past it is not found"
+                    );
+                } else {
+                    tracing::debug!(
+                        "the workspace globs stopped at their budget again; warned once already"
+                    );
+                }
+            }
+            let trigger = || Some(TRIGGER.to_string());
+            // Every member folder's, an ohpm name's whose `main` read the
+            // budget refused included: its folder is a member's whether or
+            // not the read fits.
+            let member_manifests: BTreeSet<String> = workspace
+                .packages
+                .iter()
+                .flat_map(|packages| packages.member_dirs())
+                .map(|dir| match dir.as_str() {
+                    "" | "." => "package.json".to_string(),
+                    dir => format!("{dir}/package.json"),
+                })
+                .collect();
+            for input in workspace.inputs {
                 match input {
                     WorkspaceInput::File(path) => {
-                        out.insert(key_of(project_root, &path), file_digest(&path));
+                        let key = key_of(project_root, &path);
+                        // A manifest the walks probe in a folder that names no
+                        // member. Another reader of the kind that reads it
+                        // keeps its own digest, written before or after.
+                        if key.ends_with("/package.json") && !member_manifests.contains(&key) {
+                            out.entry(key).or_insert_with(trigger);
+                            continue;
+                        }
+                        match file_digest(&path) {
+                            Some(digest) => {
+                                out.insert(key, Some(digest));
+                            }
+                            None => {
+                                out.entry(key).or_insert_with(trigger);
+                            }
+                        }
                     }
                     WorkspaceInput::MemberListing(dir) => {
-                        let names = member_listing(&dir);
-                        out.insert(
-                            format!("dir:{}", key_of(project_root, &dir)),
-                            listing_digest(&dir, &names),
-                        );
+                        out.entry(format!("dir:{}", key_of(project_root, &dir)))
+                            .or_insert_with(trigger);
                     }
                 }
+            }
+            if let Some(packages) = &workspace.packages {
+                out.insert(
+                    WORKSPACE_MEMBERS_KEY.to_string(),
+                    Some(packages.fingerprint()),
+                );
             }
             // The Tauri markers a framework is detected by.
             for marker in TAURI_MARKERS {
@@ -390,8 +487,8 @@ pub fn digests_of(kind: ControlKind, project_root: &Path, files: &[FileRecord]) 
             // root's, the ones one or two directories down from any indexed
             // file, and the ones deeper above JavaScript-family code. Their
             // reader, too, reads one only where `lexical_relative` keeps it;
-            // a key it refuses keeps the digest the workspace inputs gave a
-            // member's manifest.
+            // a key it refuses gets no digest; the workspace inputs give it
+            // none either.
             let paths: Vec<String> = files.iter().map(|file| file.path.clone()).collect();
             for relative in codegraph_resolve::frameworks::package_deps::manifest_candidates(&paths)
             {
@@ -550,6 +647,10 @@ pub fn recorded_paths(store: &Store) -> Result<RecordedInputs> {
     let mut out = RecordedInputs::default();
     for kind in ControlKind::ALL {
         for key in read_row(store, kind)?.unwrap_or_default().into_keys() {
+            // The member map names no file an event can name.
+            if key == WORKSPACE_MEMBERS_KEY {
+                continue;
+            }
             let (listing, path) = match key.strip_prefix("dir:") {
                 Some(dir) => (true, dir),
                 None => (false, key.as_str()),
@@ -582,6 +683,9 @@ pub(crate) type MembershipChange = (String, Option<Language>, Option<Language>);
 pub(crate) struct ControlCheck {
     /// The kinds whose inputs moved, or every kind on a bootstrap.
     pub(crate) changed: BTreeSet<ControlKind>,
+    /// The kinds whose rows moved in their [`TRIGGER`]s alone: no file
+    /// re-resolves, but the row is written as a fresh index writes it.
+    retriggered: BTreeSet<ControlKind>,
     /// The rows to write once the sync's resolution is persisted.
     rows: BTreeMap<ControlKind, Digests>,
 }
@@ -599,6 +703,18 @@ impl ControlCheck {
         }
         Ok(())
     }
+
+    /// Write the rows whose triggers alone moved, for a sync that writes no
+    /// other row: a folder a workspace glob's walk lists came or went, and
+    /// named no member.
+    pub(crate) fn write_trigger_rows(&self, store: &Store) -> Result<()> {
+        for kind in &self.retriggered {
+            if let Some(digests) = self.rows.get(kind) {
+                write_row(store, *kind, digests)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Compare the control inputs after a sync's paths are processed (the store
@@ -607,8 +723,9 @@ impl ControlCheck {
 /// recorded inputs, is a listed directory or one directly in a workspace
 /// glob's listing, or names one of its control files, or a `membership`
 /// change touches a file its readers start from (for the JS kind, any file
-/// that comes or goes). A `bootstrap` (the marker was missing when the sync
-/// began) re-reads every kind and counts each as moved.
+/// that comes or goes). A kind moved when its row, [`TRIGGER`]s left out,
+/// is not the recorded one. A `bootstrap` (the marker was missing when the
+/// sync began) re-reads every kind and counts each as moved.
 pub(crate) fn check(
     store: &Store,
     project_root: &Path,
@@ -661,8 +778,11 @@ pub(crate) fn check(
             None => files.insert(store.all_files()?),
         };
         let now = digests_of(kind, project_root, files);
-        if bootstrap || recorded.get(&kind).and_then(Option::as_ref) != Some(&now) {
+        let row = recorded.get(&kind).and_then(Option::as_ref);
+        if bootstrap || row.is_none_or(|row| !compared(row).eq(compared(&now))) {
             out.changed.insert(kind);
+        } else if row != Some(&now) {
+            out.retriggered.insert(kind);
         }
         out.rows.insert(kind, now);
     }
@@ -1466,34 +1586,526 @@ mod tests {
         );
     }
 
-    /// The same directory as a workspace member on Unix: the workspace
-    /// loader reads `C:web/package.json` without the lexical rule, so the
-    /// manifest keeps the digest the workspace inputs give it, though
-    /// framework detection lists the same key and never reads it. The
-    /// Angular marker there, which only its own reader would read, keeps no
-    /// digest.
+    /// The same directory named as a workspace member on Unix, written out
+    /// and through a glob: the workspace loader applies the lexical rule to
+    /// its entries and member folders too, so `C:web` is no member and its
+    /// `package.json` is read by no reader of the kind. Framework detection
+    /// lists the key, which keeps no digest, as the Angular marker there
+    /// does; nothing the loader lists is below `C:web`.
     #[cfg(unix)]
     #[test]
-    fn js_digests_keep_a_workspace_member_manifest_another_reader_skips() {
+    fn js_digests_give_a_workspace_member_the_lexical_rule_refuses_no_digest() {
         let tree = OutsideTree::new("js-drive-workspace-member");
         let root = tree.root();
         std::fs::create_dir_all(root.join("C:web")).unwrap();
         std::fs::write(root.join("C:web/index.ts"), "export class Button {}\n").unwrap();
-        let member = "{\"name\":\"@acme/ui\"}\n";
-        std::fs::write(
-            root.join("package.json"),
-            "{\"name\":\"root\",\"private\":true,\"workspaces\":[\"C:web\"]}\n",
-        )
-        .unwrap();
-        std::fs::write(root.join("C:web/package.json"), member).unwrap();
+        std::fs::write(root.join("C:web/package.json"), "{\"name\":\"@acme/ui\"}\n").unwrap();
         std::fs::write(root.join("C:web/angular.json"), "{}\n").unwrap();
-        let digests = digests_of(ControlKind::Js, &root, &[typescript_row("C:web/index.ts")]);
-        let member_digest = Some(hash_content(member));
-        assert_eq!(
-            digests.get("C:web/package.json"),
-            Some(&member_digest),
-            "the workspace loader reads the member's manifest"
+        for workspaces in ["[\"C:web\"]", "[\"*\"]"] {
+            std::fs::write(
+                root.join("package.json"),
+                format!("{{\"name\":\"root\",\"private\":true,\"workspaces\":{workspaces}}}\n"),
+            )
+            .unwrap();
+            let digests = digests_of(ControlKind::Js, &root, &[typescript_row("C:web/index.ts")]);
+            assert_eq!(
+                digests.get("C:web/package.json"),
+                Some(&None),
+                "{workspaces}: no reader reads the manifest"
+            );
+            assert_eq!(
+                digests.get("C:web/angular.json"),
+                Some(&None),
+                "{workspaces}"
+            );
+            let below: Vec<&String> = digests
+                .keys()
+                .filter(|key| {
+                    key.strip_prefix("dir:")
+                        .is_some_and(|dir| dir.starts_with("C:web"))
+                })
+                .collect();
+            assert!(below.is_empty(), "{workspaces}: listed {below:?}");
+        }
+    }
+
+    /// A temp directory holding `repo/`, the project root, beside
+    /// `index.db`: a pnpm workspace whose glob walks every folder below
+    /// `packages/`, with one member, `@acme/p0`, and folders of sources
+    /// below it.
+    struct WalkTree {
+        base: PathBuf,
+    }
+
+    impl Drop for WalkTree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+
+    impl WalkTree {
+        fn new(tag: &str) -> Self {
+            let base = std::env::temp_dir().join(format!(
+                "cg-control-inputs-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let tree = Self { base };
+            for (relative, text) in [
+                ("package.json", "{\"name\":\"root\"}\n"),
+                ("pnpm-workspace.yaml", "packages:\n  - 'packages/**'\n"),
+                ("packages/p0/package.json", "{\"name\":\"@acme/p0\"}\n"),
+                ("packages/p0/src/a/d/f0.ts", "export const f0 = 0;\n"),
+            ] {
+                tree.write(relative, text);
+            }
+            tree
+        }
+
+        fn root(&self) -> PathBuf {
+            self.base.join("repo")
+        }
+
+        fn write(&self, relative: &str, text: &str) {
+            let path = self.root().join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+    }
+
+    /// #2638's walk: a folder coming into a workspace glob's walk that
+    /// names no member, an empty one below a member's sources or a build's
+    /// `dist/esm/a/d`, moves no JS input, whether a CLI sync reads the kind
+    /// again or a watcher's sync is handed the new folders: the members are
+    /// what they were, so no JavaScript-family file re-resolves. The row
+    /// still records the new folders, so the watcher hears what comes into
+    /// them. A member's folder that comes in moves the kind.
+    #[test]
+    fn a_folder_a_workspace_walk_lists_moves_the_js_kind_only_with_the_members() {
+        let tree = WalkTree::new("walk-folders");
+        let root = tree.root();
+        let store = Store::open(&tree.base.join("index.db")).unwrap();
+        write_index_rows(&store, &root, &[]).unwrap();
+        std::fs::create_dir(root.join("packages/p0/src/a/d/new")).unwrap();
+        std::fs::create_dir_all(root.join("packages/p0/dist/esm/a/d")).unwrap();
+        let full = check(&store, &root, true, false, &[], &[]).unwrap();
+        let handed = [
+            "packages/p0/src/a/d/new".to_string(),
+            "packages/p0/dist".to_string(),
+        ];
+        let watched = check(&store, &root, false, false, &handed, &[]).unwrap();
+        tree.write("packages/p1/package.json", "{\"name\":\"@acme/p1\"}\n");
+        let member = check(&store, &root, true, false, &[], &[]).unwrap();
+        drop(store);
+        assert!(
+            !full.changed.contains(&ControlKind::Js),
+            "a CLI sync re-resolves every JavaScript-family file for folders that name no member"
         );
-        assert_eq!(digests.get("C:web/angular.json"), Some(&None));
+        assert!(
+            !watched.changed.contains(&ControlKind::Js),
+            "a watcher's sync re-resolves every JavaScript-family file for folders that name no \
+             member"
+        );
+        let row = watched
+            .rows
+            .get(&ControlKind::Js)
+            .expect("the watcher's sync reads the JS kind again for a folder the walk lists");
+        for dir in ["packages/p0/src/a/d/new", "packages/p0/dist/esm/a/d"] {
+            assert!(
+                row.contains_key(&format!("dir:{dir}")),
+                "the row records no listing of {dir}: {row:?}"
+            );
+        }
+        assert!(
+            member.changed.contains(&ControlKind::Js),
+            "a member's folder that comes into the walk moves the JS kind"
+        );
+    }
+
+    /// #2638's walk: a manifest the walk of `packages/**` probes for a
+    /// member, in a folder that names none, moves no JS input when it comes
+    /// or goes: a build's dual-package marker in `dist/esm`, which declares
+    /// no name, and a copy of the member's manifest in `dist`, whose name
+    /// the member nearer the root keeps. A CLI sync and a watcher's sync
+    /// handed the two files read the members as they were, so no
+    /// JavaScript-family file re-resolves.
+    #[test]
+    fn a_manifest_the_walk_probes_that_names_no_member_moves_no_js_input() {
+        let tree = WalkTree::new("walk-manifests");
+        let root = tree.root();
+        let store = Store::open(&tree.base.join("index.db")).unwrap();
+        let marker = "packages/p0/dist/esm/package.json";
+        let copy = "packages/p0/dist/package.json";
+        let handed = [marker.to_string(), copy.to_string()];
+        let syncs = |store: &Store| {
+            [
+                (
+                    "a CLI sync",
+                    check(store, &root, true, false, &[], &[]).unwrap(),
+                ),
+                (
+                    "a watcher's sync",
+                    check(store, &root, false, false, &handed, &[]).unwrap(),
+                ),
+            ]
+        };
+        write_index_rows(&store, &root, &[]).unwrap();
+        tree.write(marker, "{\"type\":\"module\"}\n");
+        tree.write(copy, "{\"name\":\"@acme/p0\",\"version\":\"1.0.0\"}\n");
+        let came = syncs(&store);
+        write_index_rows(&store, &root, &[]).unwrap();
+        std::fs::remove_file(root.join(marker)).unwrap();
+        std::fs::remove_file(root.join(copy)).unwrap();
+        let went = syncs(&store);
+        drop(store);
+        for (edit, syncs) in [("come", came), ("go", went)] {
+            for (sync, checked) in syncs {
+                assert!(
+                    !checked.changed.contains(&ControlKind::Js),
+                    "{sync} re-resolves every JavaScript-family file when manifests that name \
+                     no member {edit}"
+                );
+            }
+        }
+    }
+
+    /// Of two members that declare one name, the one `a/**` finds keeps it
+    /// over the exact entry `b/core`. Then 10,000 folders come into `a`,
+    /// before `a/x` in name order, and the walk stops at its folder budget
+    /// before it lists `a/x`, so `b/core` takes the name. No file the row
+    /// compares moved: each member's manifest is also read, with the same
+    /// digest, by the readers of the module below it, and the new folders
+    /// are triggers. The member map alone moves the kind, for a CLI sync
+    /// and for a watcher's sync handed a new folder.
+    #[test]
+    fn the_member_map_alone_moves_the_js_kind_when_the_budget_hands_a_name_to_another_member() {
+        let tree = WalkTree::new("walk-member-map");
+        let root = tree.root();
+        tree.write(
+            "pnpm-workspace.yaml",
+            "packages:\n  - 'a/**'\n  - 'b/core'\n",
+        );
+        for dir in ["a/x/core", "b/core"] {
+            tree.write(
+                &format!("{dir}/package.json"),
+                "{\"name\":\"@acme/core\"}\n",
+            );
+            tree.write(&format!("{dir}/index.ts"), "export const core = 1;\n");
+        }
+        let store = Store::open(&tree.base.join("index.db")).unwrap();
+        for dir in ["a/x/core", "b/core"] {
+            store
+                .upsert_file(&typescript_row(&format!("{dir}/index.ts")))
+                .unwrap();
+        }
+        write_index_rows(&store, &root, &[]).unwrap();
+        let before = read_row(&store, ControlKind::Js).unwrap().expect("the row");
+        for index in 0..codegraph_resolve::workspace_packages::GLOB_DIR_BUDGET {
+            std::fs::create_dir_all(root.join(format!("a/f{index:05}"))).unwrap();
+        }
+        // Under a subscriber of its own: these reads stop at the budget and
+        // log it, and `tracing` caches a callsite's interest, so a log
+        // callsite first reached on a thread with no subscriber can stay
+        // disabled for the tests that record this module's events.
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (full, watched) = tracing::subscriber::with_default(LevelRecorder(events), || {
+            (
+                check(&store, &root, true, false, &[], &[]).unwrap(),
+                check(&store, &root, false, false, &["a/f00000".to_string()], &[]).unwrap(),
+            )
+        });
+        drop(store);
+        let members =
+            codegraph_resolve::workspace_packages::load_workspace_packages(&root.to_string_lossy())
+                .map(|packages| packages.by_name);
+        assert_eq!(
+            members,
+            Some(BTreeMap::from([(
+                "@acme/core".to_string(),
+                "b/core".to_string()
+            )]))
+        );
+        for (sync, checked) in [("a CLI sync", &full), ("a watcher's sync", &watched)] {
+            assert!(
+                checked.changed.contains(&ControlKind::Js),
+                "{sync} keeps the JavaScript-family files' resolution while another member \
+                 takes the name"
+            );
+        }
+        let files = |row: &Digests| -> Vec<(String, Option<String>)> {
+            compared(row)
+                .filter(|(key, _)| *key != WORKSPACE_MEMBERS_KEY)
+                .map(|(key, digest)| (key.clone(), digest.clone()))
+                .collect()
+        };
+        let after = &full.rows[&ControlKind::Js];
+        assert_eq!(files(&before), files(after), "the files the row compares");
+        assert_ne!(
+            before.get(WORKSPACE_MEMBERS_KEY),
+            after.get(WORKSPACE_MEMBERS_KEY)
+        );
+    }
+
+    /// A manifest the walk probes in a folder that names no member keeps
+    /// the digest another reader of the kind gives it, whichever writes the
+    /// key first: the alias reader, which reads it here as a config's
+    /// `extends` before the workspace loader reads it, and the manifest
+    /// reader of the indexed module below it, after.
+    #[test]
+    fn a_manifest_that_names_no_member_keeps_the_digest_another_reader_gives_it() {
+        let tree = WalkTree::new("walk-other-readers");
+        let root = tree.root();
+        let config = "packages/p0/lib/package.json";
+        let marker = "packages/p0/src/package.json";
+        tree.write(config, "{\"compilerOptions\":{}}\n");
+        tree.write(marker, "{\"type\":\"module\"}\n");
+        tree.write(
+            "tsconfig.json",
+            "{\"extends\":\"./packages/p0/lib/package.json\"}\n",
+        );
+        let digests = digests_of(
+            ControlKind::Js,
+            &root,
+            &[typescript_row("packages/p0/src/a/d/f0.ts")],
+        );
+        assert_eq!(
+            [config, marker].map(|key| digests.get(key).cloned()),
+            [
+                Some(Some(hash_content("{\"compilerOptions\":{}}\n"))),
+                Some(Some(hash_content("{\"type\":\"module\"}\n"))),
+            ]
+        );
+    }
+
+    /// The JS row holds the member map's digest and a member's own manifest
+    /// by its digest, and a trigger for each folder a glob's walk lists and
+    /// each manifest the loader finds no file at. The member
+    /// map names no file an event can name; each trigger stays a recorded
+    /// input. A project with no member holds no member map.
+    #[test]
+    fn the_js_row_holds_the_member_map_and_a_trigger_for_what_the_walk_lists() {
+        let tree = WalkTree::new("walk-row");
+        let root = tree.root();
+        std::fs::create_dir_all(root.join("packages/p0/src/empty")).unwrap();
+        let digests = digests_of(ControlKind::Js, &root, &[]);
+        let packages =
+            codegraph_resolve::workspace_packages::load_workspace_packages(&root.to_string_lossy())
+                .expect("the member");
+        let trigger = Some(TRIGGER.to_string());
+        let got: Vec<(&str, Option<&Option<String>>)> = [
+            WORKSPACE_MEMBERS_KEY,
+            "packages/p0/package.json",
+            "dir:packages/p0/src",
+            "packages/p0/src/empty/package.json",
+        ]
+        .into_iter()
+        .map(|key| (key, digests.get(key)))
+        .collect();
+        assert_eq!(
+            got,
+            [
+                (WORKSPACE_MEMBERS_KEY, Some(&Some(packages.fingerprint()))),
+                (
+                    "packages/p0/package.json",
+                    Some(&Some(hash_content("{\"name\":\"@acme/p0\"}\n")))
+                ),
+                ("dir:packages/p0/src", Some(&trigger)),
+                ("packages/p0/src/empty/package.json", Some(&trigger)),
+            ]
+        );
+        let store = Store::open(&tree.base.join("index.db")).unwrap();
+        write_index_rows(&store, &root, &[]).unwrap();
+        let recorded = recorded_paths(&store).unwrap();
+        drop(store);
+        assert!(
+            !recorded.paths.contains(WORKSPACE_MEMBERS_KEY),
+            "the member map is no recorded input"
+        );
+        assert!(recorded.may_move("packages/p0/src/empty/package.json", false));
+        assert!(recorded.may_move("packages/p0/src/new", true));
+        tree.write("packages/p0/package.json", "{}\n");
+        let unnamed = digests_of(ControlKind::Js, &root, &[]);
+        assert_eq!(unnamed.get(WORKSPACE_MEMBERS_KEY), None, "no member");
+    }
+
+    /// A manifest a glob's walk probes in an ohpm member's folder is the
+    /// member's own, with its digest, whether or not the step budget refused
+    /// the member's `main` read: the `file:` dependency names the folder
+    /// without the read. Four ohpm members under `core/`, which a `core/*`
+    /// glob also walks; `data4`'s folder holds a nameless `package.json`.
+    #[test]
+    fn a_refused_ohpm_members_folder_keeps_its_manifests_digest() {
+        let tree = WalkTree::new("walk-refused-ohpm");
+        let root = tree.root();
+        tree.write("pnpm-workspace.yaml", "packages:\n  - 'core/*'\n");
+        tree.write(
+            "feature/goods/oh-package.json5",
+            "{ \"name\": \"goods\", \"dependencies\": { \"data1\": \"file:../../core/data1\", \
+             \"data2\": \"file:../../core/data2\", \"data3\": \"file:../../core/data3\", \
+             \"data4\": \"file:../../core/data4\" } }\n",
+        );
+        let large = {
+            let head = "{ \"main\": \"src/entry.ets\", \"pad\": \"";
+            let tail = "\" }\n";
+            format!(
+                "{head}{}{tail}",
+                "x".repeat(1_024_000 - head.len() - tail.len())
+            )
+        };
+        for index in 1..=4 {
+            tree.write(&format!("core/data{index}/oh-package.json5"), &large);
+        }
+        let manifest = "core/data4/package.json";
+        tree.write(manifest, "{\"private\":true}\n");
+        let digest = Some(Some(hash_content("{\"private\":true}\n")));
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (refused, refused_read) =
+            tracing::subscriber::with_default(LevelRecorder(events), || {
+                (
+                    digests_of(ControlKind::Js, &root, &[]),
+                    codegraph_resolve::workspace_packages::read_workspace(&root.to_string_lossy()),
+                )
+            });
+        tree.write(
+            "core/data4/oh-package.json5",
+            "{ \"name\": \"data4\", \"main\": \"src/entry.ets\" }\n",
+        );
+        let small = digests_of(ControlKind::Js, &root, &[]);
+        assert!(refused_read.truncated, "data4's read is refused");
+        assert_eq!(
+            refused_read
+                .packages
+                .as_ref()
+                .and_then(|packages| packages.by_name.get("data4")),
+            None,
+            "data4's imports resolve to nothing"
+        );
+        assert_eq!(small.get(manifest).cloned(), digest, "data4 read whole");
+        assert_eq!(refused.get(manifest).cloned(), digest, "data4 refused");
+    }
+
+    /// Counts the WARN events of this module on the threads it is the
+    /// default subscriber of.
+    struct WarnCounter(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl tracing::Subscriber for WarnCounter {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let metadata = event.metadata();
+            if *metadata.level() == tracing::Level::WARN
+                && metadata.target() == "codegraph_watch::control_inputs"
+            {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// A JS control-input read whose workspace globs stop at the folder
+    /// budget logs one warning, since a member below a folder they left
+    /// unlisted is not found; one that lists every folder logs none.
+    #[test]
+    fn a_workspace_read_that_stops_at_the_folder_budget_warns_once() {
+        let tree = WalkTree::new("walk-budget-warning");
+        let root = tree.root();
+        let warnings = |root: &Path| {
+            let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            tracing::subscriber::with_default(WarnCounter(count.clone()), || {
+                digests_of(ControlKind::Js, root, &[]);
+            });
+            count.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        let whole = warnings(&root);
+        for index in 0..codegraph_resolve::workspace_packages::GLOB_DIR_BUDGET {
+            std::fs::create_dir_all(root.join(format!("packages/f{index:05}"))).unwrap();
+        }
+        let cut = warnings(&root);
+        assert_eq!(
+            (whole, cut),
+            (0, 1),
+            "warnings: every folder listed, then 10,001"
+        );
+    }
+
+    /// Records the level of each event of this module on the threads it is
+    /// the default subscriber of.
+    struct LevelRecorder(std::sync::Arc<std::sync::Mutex<Vec<tracing::Level>>>);
+
+    impl tracing::Subscriber for LevelRecorder {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let metadata = event.metadata();
+            if metadata.target() == "codegraph_watch::control_inputs" {
+                self.0.lock().unwrap().push(*metadata.level());
+            }
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// One process warns once a project that its workspace globs stopped at
+    /// their budget, however many syncs read the JS kind's inputs again, as
+    /// a daemon's do on every edit: each later read logs it at debug.
+    /// Another project still gets its own warning.
+    #[test]
+    fn a_process_warns_once_a_project_that_its_workspace_read_stops_at_the_budget() {
+        let trees = [
+            WalkTree::new("walk-warn-once"),
+            WalkTree::new("walk-warn-once-other"),
+        ];
+        for tree in &trees {
+            for index in 0..codegraph_resolve::workspace_packages::GLOB_DIR_BUDGET {
+                std::fs::create_dir_all(tree.root().join(format!("packages/f{index:05}"))).unwrap();
+            }
+        }
+        let levels = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(LevelRecorder(levels.clone()), || {
+            // A callsite another thread reached first may be cached as
+            // disabled for this subscriber; ask every subscriber again.
+            tracing::callsite::rebuild_interest_cache();
+            for tree in [&trees[0], &trees[0], &trees[1]] {
+                digests_of(ControlKind::Js, &tree.root(), &[]);
+            }
+        });
+        let levels = levels.lock().unwrap().clone();
+        assert_eq!(
+            levels,
+            [
+                tracing::Level::WARN,
+                tracing::Level::DEBUG,
+                tracing::Level::WARN
+            ],
+            "events of three reads: a project, the same project again, another project"
+        );
     }
 }
