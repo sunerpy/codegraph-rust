@@ -26264,21 +26264,24 @@ pub fn dart_part_moves_to_another_library_with_its_private_name() -> Case {
 }
 
 /// Upstream #2832 without a pubspec: a library renames itself away from the
-/// name its unchanged part writes in `part of`, and the part's call to the
-/// library's private function links nothing, the part now of no library.
+/// name its unchanged parts write in `part of`, and one part's call to the
+/// private function another part declares links nothing, both parts now of
+/// no library. The renamed file declares no name, so only the parts'
+/// library moving can re-resolve the call.
 pub fn dart_library_renamed_away_leaves_its_unchanged_parts_private_call() -> Case {
     Case::new(Change::ReexportEdit, &[Language::Dart])
         .file(
             "lib/named.dart",
-            "library app.named;\n\npart 'named_part.dart';\n\nint _seed() => 6;\n",
+            "library app.named;\n\npart 'named_part.dart';\npart 'seed.dart';\n",
         )
         .file(
             "lib/named_part.dart",
             "part of app.named;\n\nint usesSeed() => _seed();\n",
         )
+        .file("lib/seed.dart", "part of app.named;\n\nint _seed() => 6;\n")
         .write(
             "lib/named.dart",
-            "library app.other;\n\npart 'named_part.dart';\n\nint _seed() => 6;\n",
+            "library app.other;\n\npart 'named_part.dart';\npart 'seed.dart';\n",
         )
         .edge_before("function usesSeed", "calls", "function _seed")
         .no_edge_after("function usesSeed", "calls", "function _seed")
