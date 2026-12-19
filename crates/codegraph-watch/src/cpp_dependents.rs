@@ -100,10 +100,11 @@ thread_local! {
 /// targets or namesakes of a name each of them, and a text read counts its
 /// bytes. The joined reading's test adds the steps the resolver counts in
 /// its `test-hooks` build (`codegraph_resolve::name_matcher::take_steps`:
-/// its word scans, and what `CppDeclarationsBegunAbove::first_line` reads
-/// of the line before a name). The tests bound the steps by the files and
-/// namesakes, and a line's joining by its text, so a test whose counted
-/// steps grow faster fails however loaded the machine is.
+/// the bytes its word scans read, as `CppDeclarationsBegunAbove::first_line`
+/// scans a line for a name that is no run of word characters). The tests
+/// bound the steps by the files and namesakes, and a line's joining by its
+/// text, so a test whose counted steps grow faster fails however loaded the
+/// machine is.
 macro_rules! step {
     ($n:expr) => {
         #[cfg(test)]
@@ -4091,10 +4092,12 @@ struct Flow<'t> {
 /// until none is added: the loop's variable has its range's element type
 /// (upstream #2492), the local its initializer's; a loop that writes its
 /// variable's type is read as any declaration. Each reading keeps the line
-/// that gives it ([`Given`]), for [`may_read`]. Linear in the texts: a line
-/// holding a `>` is read once more with the [`DECLARATION_LINES`] lines
-/// above it, and once for each text its names join (at most that many, a
-/// name's found by a lookup), however many names the line gives.
+/// that gives it ([`Given`]), for [`may_read`]. The joining is linear in the
+/// texts: a line holding a `>` is read once more with the
+/// [`DECLARATION_LINES`] lines above it, and once for each text its names
+/// join (at most that many), however many names the line gives, where a
+/// name is first written and whether only white space, `*` and `&` come
+/// before it found by a lookup, wherever the name is.
 fn receivers_reading(texts: &[&str], seeds: &Seeds) -> HashMap<String, Vec<Given>> {
     let mut receivers: HashMap<String, Vec<Given>> = HashMap::new();
     let give = |receivers: &mut HashMap<String, Vec<Given>>,
