@@ -861,16 +861,21 @@ fn is_go_outside_import(
 
 /// Whether `name` is the file's import of a package from outside the project
 /// (upstream `isGoOutsidePackage`): `context` in `context.WithTimeout(…)`.
+/// A name two of the file's imports are listed under — the standard
+/// library's `"math/rand/v2"` and a project's `".../site/v2"`, neither
+/// aliased — names a package that can't be told, which is no outside one
+/// (KEEP-RUST: upstream takes the first).
 pub(crate) fn is_go_outside_package(
     name: &str,
     file_path: &str,
     context: &dyn ResolutionContext,
 ) -> bool {
-    context
-        .get_import_mappings(file_path, Language::Go)
-        .iter()
-        .find(|import| import.local_name == name)
-        .is_some_and(|import| is_go_outside_import(import, file_path, context))
+    let imports = context.get_import_mappings(file_path, Language::Go);
+    let mut named = imports.iter().filter(|import| import.local_name == name);
+    match (named.next(), named.next()) {
+        (Some(import), None) => is_go_outside_import(import, file_path, context),
+        _ => false,
+    }
 }
 
 /// Whether a Go type as a declaration writes it — `sync.Mutex`,

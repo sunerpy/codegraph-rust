@@ -264,8 +264,8 @@ fn pr2660_a_go_receiver_written_through_an_alias_beside_a_standard_versioned_imp
 /// both unaliased, so both are listed under `v2`, the standard library's
 /// first as gofmt sorts it. Which package `v2.` names can't be told from
 /// the imports, so no type written through it is taken for one from
-/// outside the project: the receivers keep the calls they had before the
-/// outside-type gate.
+/// outside the project: the receivers are typed by their declarations, as
+/// a type written through a package the imports can't place is.
 const TWO_V2: &[(&str, &str)] = &[
     (
         "go.mod",
@@ -307,8 +307,9 @@ func run(s v2.Site, op *v2.Op) {
 ];
 
 /// A parameter declared through a package name two unaliased imports share
-/// is not judged a type from outside the project: `op.Run()` keeps the
-/// project method.
+/// is not judged a type from outside the project: `op.Run()` and
+/// `s.Download()` call the project methods of the types they are declared
+/// with (the base linked `Op::Run` alone, at 0.8, by the receiver patterns).
 #[test]
 fn a_go_type_written_through_a_name_two_unaliased_imports_share_is_not_taken_for_an_outside_one() {
     for eol in ["\n", "\r\n"] {
@@ -321,15 +322,20 @@ fn a_go_type_written_through_a_name_two_unaliased_imports_share_is_not_taken_for
             .collect();
         assert_eq!(
             calls,
-            ["calls site/v2/types.go:Op::Run"],
+            [
+                "calls site/v2/types.go:Op::Run",
+                "calls site/v2/types.go:Site::Download"
+            ],
             "{label}\n{}",
             graph.report()
         );
-        assert_eq!(
-            call_metadata(graph, "watch/w.go", "run", "Op::Run"),
-            ["instance-method 0.8"],
-            "{label}\n{}",
-            graph.report()
-        );
+        for target in ["Op::Run", "Site::Download"] {
+            assert_eq!(
+                call_metadata(graph, "watch/w.go", "run", target),
+                ["instance-method 0.9"],
+                "{label} {target}\n{}",
+                graph.report()
+            );
+        }
     }
 }
