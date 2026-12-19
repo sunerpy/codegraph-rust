@@ -1126,8 +1126,8 @@ fn view_of(reference: &UnresolvedRef) -> RefView {
 /// method are read together, once ([`Wanted`]), so each call is tested
 /// once however many types moved the method, and a file's words once for
 /// each method and depth; a file is read only for a call the receiver's
-/// name and the calls on its way leave open, through resolution's own
-/// readers.
+/// name and the calls on its way leave open, and a call's qualifier only
+/// once its file would retry it, through resolution's own readers.
 fn waiting_sites<'r>(
     store: &Store,
     context: &StoreResolutionContext<'_>,
@@ -1203,10 +1203,6 @@ fn waiting_sites<'r>(
             }
         }
         if !retry {
-            let view = view_of(&reference);
-            if is_go_reference_through_an_outside_package(&view, context) {
-                continue;
-            }
             let words = files.entry(reference.file_path.clone()).or_insert_with(|| {
                 codegraph_resolve::types::ResolutionContext::source_facts(
                     context,
@@ -1219,17 +1215,21 @@ fn waiting_sites<'r>(
                 // what it can of it.
                 None => true,
                 Some(words) => {
+                    let named = *file_hits
+                        .entry((reference.file_path.clone(), member, depth))
+                        .or_insert_with(|| {
+                            step!(1);
+                            names_any(words, want.layer(&mut reach, owners, depth))
+                        });
                     // The scopes are read only for a call through a
-                    // standard-library package's name.
+                    // standard-library package's name, and the call's
+                    // qualifier only for a call its file would retry.
                     let stdlib_named = receiver.split_once('.').map_or(receiver, |(name, _)| name);
-                    (is_go_stdlib_package_name(stdlib_named)
-                        && is_go_stdlib_named_local_call_at(&view, context))
-                        || *file_hits
-                            .entry((reference.file_path.clone(), member, depth))
-                            .or_insert_with(|| {
-                                step!(1);
-                                names_any(words, want.layer(&mut reach, owners, depth))
-                            })
+                    let view = view_of(&reference);
+                    (named
+                        || (is_go_stdlib_package_name(stdlib_named)
+                            && is_go_stdlib_named_local_call_at(&view, context)))
+                        && !is_go_reference_through_an_outside_package(&view, context)
                 }
             };
         }
