@@ -149,11 +149,17 @@ fn is_ident_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
+/// `source` as the scope reader reads it: its lines joined with `\n` and
+/// blanked by [`blank_go_code`].
+pub(crate) fn go_scope_code(source: &str) -> String {
+    let joined = source.lines().collect::<Vec<_>>().join("\n");
+    blank_go_code(&joined)
+}
+
 impl GoScopeIndex {
     /// Read `source` (upstream `readGoScopes(blankGoCode(…))`).
     pub(crate) fn read(source: &str) -> Self {
-        let joined = source.lines().collect::<Vec<_>>().join("\n");
-        Self::from_blanked(blank_go_code(&joined))
+        Self::from_blanked(go_scope_code(source))
     }
 
     /// Read `code`, the source's lines joined with `\n` and blanked by
@@ -191,6 +197,11 @@ impl GoScopeIndex {
             .filter(|(from, to, _)| at > *from && at < *to)
             .max_by_key(|(from, _, _)| *from)
             .map(|(_, _, decl)| decl.clone())
+    }
+
+    /// The code the index read ([`go_scope_code`]).
+    pub(crate) fn code(&self) -> &str {
+        &self.code
     }
 
     /// Each declared name with its declarations, in no order.
@@ -629,6 +640,34 @@ fn short_variable_declarations(code: &str, add: &mut impl FnMut(&str, GoDecl)) {
             );
         }
     }
+}
+
+/// Whether `code`, a Go source as [`GoScopeIndex::read`] reads it (its
+/// lines joined and blanked: [`go_scope_code`]), may declare a parameter or
+/// local `name` the reader records, read without its scopes: true for every
+/// name the reader records, so a `false` says no declaration of the name is
+/// in scope anywhere. Each of the reader's declarations writes the name as
+/// an identifier, no identifier byte right before or after it, and what
+/// follows it, spaces and tabs aside, is no `.` but a variadic `...`: `:=`,
+/// `,`, `=`, a type, `)`, a line's end (a name before a `.` is a package or
+/// a value used, `bytes.Equal`, and a parameter list's `pkg.T` is a type).
+/// An import's path, a comment and a string are blank in `code`.
+pub(crate) fn go_text_may_declare(code: &str, name: &str) -> bool {
+    let text = code;
+    if name.is_empty() || !name.bytes().all(is_ident_byte) {
+        return true;
+    }
+    let bytes = text.as_bytes();
+    text.match_indices(name).any(|(at, _)| {
+        let end = at + name.len();
+        if (at > 0 && is_ident_byte(bytes[at - 1]))
+            || bytes.get(end).is_some_and(|b| is_ident_byte(*b))
+        {
+            return false;
+        }
+        let after = text[end..].trim_start_matches([' ', '\t']);
+        !after.starts_with('.') || after.starts_with("...")
+    })
 }
 
 /// The words the scope reader's patterns read a name as: each run of
@@ -1086,6 +1125,51 @@ mod tests {
         let line = index.line_starts.partition_point(|&start| start <= offset);
         let column = offset - index.line_starts[line - 1];
         (line as i64, column as i64)
+    }
+
+    /// The text test misses no declaration the scope reader records: for
+    /// every name it records in these texts, the text may declare it; and
+    /// a name written only before a `.` is declared nowhere.
+    #[test]
+    fn the_text_test_misses_no_declaration_the_scope_reader_records() {
+        let texts = [
+            "package a\n\nfunc (s *Store) Get(ctx context.Context, keys ...string) (out []byte, err error) {\n\tjwt, err := newJWT(\"k\")\n\tlog /* the logger */, err := global.Open()\n\ta, b := 1, 2; c := a + b; _ = c\n\treturn nil, nil\n}\n",
+            "package a\n\nfunc f(bytes...int, x, y int, cb func(n int) error, ch chan<- int) {\n\tfor i, bytes := range x {\n\t\t_ = i\n\t}\n\tswitch v := x.(type) {\n\tcase int:\n\t\t_ = v\n\t}\n\tif err := run(); err != nil {\n\t}\n\tselect {\n\tcase msg := <-ch:\n\t\t_ = msg\n\t}\n}\n",
+            "package a\n\nvar (\n\tlog, errs = global.Pair()\n\tpath string\n\tclient  *http.Client\n)\n\nvar context = global.Ctx()\n\nconst limit, size = 3, 4\n\nfunc G[T any, U comparable](x T, u U) T {\n\tvar url *neturl.URL\n\tvar sort, strings = 1, 2\n\tcleanup := func(time int) { bytes := 3; _ = bytes }\n\t_, _, _ = url, sort, strings\n\treturn x\n}\n",
+            "package a\n\nfunc h(\n\tctx context.Context,\n\topts ...Option,\n) (n int) {\n\tfmt := newPrinter()\n\tfmt.Print(\"x\")\n\tgo func(errors int) { _ = errors }(1)\n\treturn\n}\n",
+        ];
+        let mut records = 0;
+        for text in texts {
+            let index = GoScopeIndex::read(text);
+            let code = go_scope_code(text);
+            for (name, decls) in index.declarations() {
+                records += decls.len();
+                assert!(go_text_may_declare(&code, name), "{name} in\n{text}");
+            }
+        }
+        assert!(records >= 40, "{records} records");
+        for (text, name) in [
+            ("\tif bytes.Equal(a, b) {\n", "bytes"),
+            ("\tx := bytes.NewReader(b)\n", "bytes"),
+            ("func f(bytes.Buffer, io .Reader) {}\n", "bytes"),
+            ("func f(bytes.Buffer, io .Reader) {}\n", "io"),
+            ("\tmybytes := 1; bytesx := 2\n", "bytes"),
+            // An import's path, a comment and a string declare nothing.
+            (
+                "import (\n\t\"bytes\"\n)\n\n// bytes is\nvar s = \"bytes\"\n",
+                "bytes",
+            ),
+        ] {
+            assert!(
+                !go_text_may_declare(&go_scope_code(text), name),
+                "{name} in {text}"
+            );
+            let index = GoScopeIndex::read(text);
+            assert!(
+                index.declarations().all(|(declared, _)| declared != name),
+                "{name} in {text}"
+            );
+        }
     }
 
     #[test]

@@ -201,6 +201,13 @@ pub struct SourceFacts {
     kotlin_file_scope: OnceLock<Arc<crate::kotlin_scope::KotlinFileScope>>,
     kotlin_brace_frames: OnceLock<Arc<Vec<crate::kotlin_scope::BraceFrame>>>,
     go_scope_index: OnceLock<Arc<crate::go_scope::GoScopeIndex>>,
+    /// The code the Go scope index reads ([`crate::go_scope::go_scope_code`]),
+    /// made to answer [`Self::go_local_decl`] before the index is read and
+    /// kept until the index takes it.
+    go_scope_code: Mutex<Option<String>>,
+    /// Whether that code may declare a parameter or local of a name
+    /// ([`crate::go_scope::go_text_may_declare`]), by name.
+    go_may_declare: Mutex<HashMap<String, bool>>,
     scala_imports: OnceLock<Arc<crate::scala_scope::ScalaImports>>,
     scala_holder_package: OnceLock<Option<String>>,
     scala_package_object_package: OnceLock<Option<String>>,
@@ -266,6 +273,8 @@ impl SourceFacts {
             kotlin_file_scope: OnceLock::new(),
             kotlin_brace_frames: OnceLock::new(),
             go_scope_index: OnceLock::new(),
+            go_scope_code: Mutex::new(None),
+            go_may_declare: Mutex::new(HashMap::new()),
             scala_imports: OnceLock::new(),
             scala_holder_package: OnceLock::new(),
             scala_package_object_package: OnceLock::new(),
@@ -889,10 +898,63 @@ impl SourceFacts {
     /// The blocks and the parameter and local declarations of a Go file
     /// (upstream #2448 `goScopeIndex`), read once.
     pub(crate) fn go_scope_index(&self) -> Arc<crate::go_scope::GoScopeIndex> {
-        Arc::clone(
-            self.go_scope_index
-                .get_or_init(|| Arc::new(crate::go_scope::GoScopeIndex::read(&self.source))),
-        )
+        Arc::clone(self.go_scope_index.get_or_init(|| {
+            let code = self
+                .go_scope_code
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+                .unwrap_or_else(|| crate::go_scope::go_scope_code(&self.source));
+            Arc::new(crate::go_scope::GoScopeIndex::from_blanked(code))
+        }))
+    }
+
+    /// The Go parameter or local `name` in scope at `line` and `column`
+    /// ([`crate::go_scope::GoScopeIndex::local_decl`]). Until the scope
+    /// index is read, a name the code declares nowhere
+    /// ([`crate::go_scope::go_text_may_declare`]) is none without reading it.
+    pub(crate) fn go_local_decl(
+        &self,
+        name: &str,
+        line: i64,
+        column: i64,
+    ) -> Option<crate::go_scope::GoDecl> {
+        if self.go_scope_index.get().is_none() && !self.go_may_declare(name) {
+            return None;
+        }
+        self.go_scope_index().local_decl(name, line, column)
+    }
+
+    /// [`crate::go_scope::go_text_may_declare`] over the scope index's code,
+    /// once per name.
+    fn go_may_declare(&self, name: &str) -> bool {
+        if let Some(&known) = self
+            .go_may_declare
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(name)
+        {
+            return known;
+        }
+        let may = {
+            let mut code = self
+                .go_scope_code
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match (code.as_deref(), self.go_scope_index.get()) {
+                (Some(code), _) => crate::go_scope::go_text_may_declare(code, name),
+                (None, Some(index)) => crate::go_scope::go_text_may_declare(index.code(), name),
+                (None, None) => crate::go_scope::go_text_may_declare(
+                    code.insert(crate::go_scope::go_scope_code(&self.source)),
+                    name,
+                ),
+            }
+        };
+        self.go_may_declare
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(name.to_string(), may);
+        may
     }
 
     /// The C# namespace blocks and `using` directives of the raw source,

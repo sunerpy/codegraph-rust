@@ -611,11 +611,7 @@ pub(crate) fn go_ref_qualification(
         && reference.reference_kind == EdgeKind::Calls
         && let Some(local) = context
             .source_facts(&reference.file_path)
-            .and_then(|facts| {
-                facts
-                    .go_scope_index()
-                    .local_decl(&written, reference.line, reference.column)
-            })
+            .and_then(|facts| facts.go_local_decl(&written, reference.line, reference.column))
     {
         // A value a package outside the project hands out is of a type it
         // declares: kubernetes' `clock := clocktesting.NewFakePassiveClock(…)`
@@ -899,9 +895,8 @@ pub(crate) fn go_asserted_local_type(
     context: &dyn ResolutionContext,
 ) -> Option<String> {
     let facts = context.source_facts(&reference.file_path)?;
-    let index = facts.go_scope_index();
-    let decl = index.local_decl(name, reference.line, reference.column)?;
-    index.asserted_type(&decl)
+    let decl = facts.go_local_decl(name, reference.line, reference.column)?;
+    facts.go_scope_index().asserted_type(&decl)
 }
 
 /// What the declaration of the Go receiver `receiver` in scope at
@@ -1642,10 +1637,11 @@ pub(crate) fn go_local_decl(
     reference: &RefView,
     context: &dyn ResolutionContext,
 ) -> Option<crate::go_scope::GoDecl> {
-    context
-        .source_facts(&reference.file_path)?
-        .go_scope_index()
-        .local_decl(name, reference.line, reference.column)
+    context.source_facts(&reference.file_path)?.go_local_decl(
+        name,
+        reference.line,
+        reference.column,
+    )
 }
 
 /// Whether a dotted Go call through a name taken for a standard-library
