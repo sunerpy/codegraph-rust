@@ -520,6 +520,26 @@ fn pascal_routine_index(nodes: &[Node]) -> HashMap<String, String> {
     index
 }
 
+/// The name a Pascal class or interface head's parent `typeref` is written
+/// with: a name or a dotted name as written, a generic one's without its
+/// type arguments; `None` for any other shape.
+fn pascal_parent_name(typeref: SyntaxNode<'_>, source: &str) -> Option<String> {
+    let mut cursor = typeref.walk();
+    let mut named = typeref.named_children(&mut cursor);
+    let written = named.next()?;
+    if named.next().is_some() {
+        return None;
+    }
+    let written = if written.kind() == "typerefTpl" {
+        child_by_field(written, "entity")?
+    } else {
+        written
+    };
+    matches!(written.kind(), "identifier" | "typerefDot")
+        .then(|| node_text(written, source))
+        .filter(|name| !name.is_empty())
+}
+
 /// [`utf16_column`] of the byte at 1-based `line` and byte `column`.
 fn utf16_column_at(source: &str, line: i64, column: i64) -> u32 {
     let line_start = source
@@ -8528,6 +8548,10 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             self.extract_dart_supertypes(node, class_id);
             return;
         }
+        if self.spec.language() == Language::Pascal {
+            self.extract_pascal_parents(node, class_id);
+            return;
+        }
         for child in node.named_children(&mut node.walk()) {
             // G25 (upstream `e97012eb`, #2726) — a TypeScript interface's
             // `extends A, ns.B, Repo<T>` is an `extends_type_clause`: each of
@@ -8804,6 +8828,35 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
     /// `mixins` of its own, and `class A = B with M implements I;` in a
     /// `mixin_application`. The base is `extends`; every mixin and interface
     /// is `implements`. A mixin's `on` constraint is no supertype.
+    /// G20 (upstream `extractPascalInheritance`): the parents a Pascal
+    /// `class(TBase, IFoo)` or `interface(IBase)` names. A class extends the
+    /// first and implements the rest; an interface extends its parent. A
+    /// parent is named as written, its type arguments left out
+    /// (`TList<Integer>` is `TList`, `Vcl.Forms.TForm` stays dotted). A head
+    /// the tree reads with errors (`class sealed(TBase)`), and a parent of
+    /// another shape (`specialize TList<T>`), name none.
+    fn extract_pascal_parents(&mut self, node: SyntaxNode<'tree>, class_id: &str) {
+        if !matches!(node.kind(), "declClass" | "declIntf") || node.has_error() {
+            return;
+        }
+        let interface = node.kind() == "declIntf";
+        let parents: Vec<SyntaxNode<'tree>> = node
+            .children_by_field_name("parent", &mut node.walk())
+            .filter(|parent| parent.kind() == "typeref")
+            .collect();
+        for (at, parent) in parents.into_iter().enumerate() {
+            let Some(name) = pascal_parent_name(parent, self.source) else {
+                continue;
+            };
+            let kind = if at == 0 || interface {
+                EdgeKind::Extends
+            } else {
+                EdgeKind::Implements
+            };
+            self.push_ref(class_id, &name, kind, parent);
+        }
+    }
+
     fn extract_dart_supertypes(&mut self, node: SyntaxNode<'tree>, class_id: &str) {
         for child in node.named_children(&mut node.walk()) {
             match child.kind() {
