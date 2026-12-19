@@ -5293,6 +5293,8 @@ pub(crate) mod tests {
                 "ns::inner::",
                 "::",
                 "::ns::inner::",
+                "::ns::inner:: ",
+                "::ns:: inner::",
                 "ns :: inner :: ",
                 "Box<int>::",
                 "std::vector<",
