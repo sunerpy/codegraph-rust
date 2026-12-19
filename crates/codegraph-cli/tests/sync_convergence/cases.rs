@@ -8498,6 +8498,109 @@ pub fn go_package_value_call_follows_a_second_import_of_its_qualifier() -> Case 
         )
 }
 
+const GO_GET_SLOGGER_PROJECT: &str = "package global\n\nfunc GetSlogger() *Logger { return nil }\n";
+
+const GO_GET_SLOGGER_OUTSIDE: &str = "package global\n\nimport \"go.uber.org/zap\"\n\nfunc GetSlogger() *zap.SugaredLogger { return nil }\n";
+
+/// gofmt keeps a short function literal's body on one line: the local is
+/// bound after another `:=` of the line.
+const GO_STOP_LOGGING_ONE_LINE: &str = "package cmd\n\nimport \"example.com/app/global\"\n\nfunc stop() {\n\tcleanup := func() { log := global.GetSlogger(); log.Info(\"stopped\") }\n\tcleanup()\n}\n";
+
+/// The same, after an assignment's `=`.
+const GO_STOP_LOGGING_ASSIGNED: &str = "package cmd\n\nimport \"example.com/app/global\"\n\ntype Server struct {\n\tOnStop func()\n}\n\nfunc wire(srv *Server) {\n\tsrv.OnStop = func() { log := global.GetSlogger(); log.Info(\"stop\") }\n}\n";
+
+/// The same, by a `var` spec in a package-level variable's function
+/// literal.
+const GO_STOP_LOGGING_PACKAGE_VAR: &str = "package cmd\n\nimport \"example.com/app/global\"\n\nvar hook = func() { var log = global.GetSlogger(); log.Info(\"hook\") }\n";
+
+/// A local named like a standard-library package bound on a line that
+/// writes another `:=` before it drops its package's method once the
+/// function its value comes from is declared to return a type from outside
+/// the project.
+pub fn go_stdlib_named_local_after_another_binding_of_its_line_drops_its_method_once_its_source_returns_an_outside_type()
+-> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("global/logger.go", GO_GLOBAL_LOGGER)
+        .file("global/get.go", GO_GET_SLOGGER_PROJECT)
+        .file("cmd/web.go", GO_STOP_LOGGING_ONE_LINE)
+        .write("global/get.go", GO_GET_SLOGGER_OUTSIDE)
+        .edge_before("function stop", "calls", "method Logger::Info")
+        .no_edge_after("function stop", "calls", "method Logger::Info")
+}
+
+/// The same local reaches the method once that function is declared to
+/// return the project's type in place of an outside one.
+pub fn go_stdlib_named_local_after_another_binding_of_its_line_reaches_its_method_once_its_source_returns_a_project_type()
+-> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("global/logger.go", GO_GLOBAL_LOGGER)
+        .file("global/get.go", GO_GET_SLOGGER_OUTSIDE)
+        .file("cmd/web.go", GO_STOP_LOGGING_ONE_LINE)
+        .write("global/get.go", GO_GET_SLOGGER_PROJECT)
+        .no_edge_before("function stop", "calls", "method Logger::Info")
+        .edge_after("function stop", "calls", "method Logger::Info")
+}
+
+/// A local bound in a function literal assigned to a field, on one line,
+/// drops its method once its source returns a type from outside the
+/// project.
+pub fn go_stdlib_named_local_after_an_assignment_of_its_line_drops_its_method_once_its_source_returns_an_outside_type()
+-> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("global/logger.go", GO_GLOBAL_LOGGER)
+        .file("global/get.go", GO_GET_SLOGGER_PROJECT)
+        .file("cmd/web.go", GO_STOP_LOGGING_ASSIGNED)
+        .write("global/get.go", GO_GET_SLOGGER_OUTSIDE)
+        .edge_before("function wire", "calls", "method Logger::Info")
+        .no_edge_after("function wire", "calls", "method Logger::Info")
+}
+
+/// The same local reaches the method once its source returns the
+/// project's type.
+pub fn go_stdlib_named_local_after_an_assignment_of_its_line_reaches_its_method_once_its_source_returns_a_project_type()
+-> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("global/logger.go", GO_GLOBAL_LOGGER)
+        .file("global/get.go", GO_GET_SLOGGER_OUTSIDE)
+        .file("cmd/web.go", GO_STOP_LOGGING_ASSIGNED)
+        .write("global/get.go", GO_GET_SLOGGER_PROJECT)
+        .no_edge_before("function wire", "calls", "method Logger::Info")
+        .edge_after("function wire", "calls", "method Logger::Info")
+}
+
+/// A local declared by a `var` spec in a package-level variable's function
+/// literal, on the variable's line, drops the project's one method of the
+/// name once its source returns a type from outside the project.
+pub fn go_stdlib_named_var_in_a_package_variables_literal_drops_its_method_once_its_source_returns_an_outside_type()
+-> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("global/logger.go", GO_GLOBAL_LOGGER)
+        .file("global/get.go", GO_GET_SLOGGER_PROJECT)
+        .file("cmd/web.go", GO_STOP_LOGGING_PACKAGE_VAR)
+        .write("global/get.go", GO_GET_SLOGGER_OUTSIDE)
+        .edge_before("variable hook", "calls", "method Logger::Info")
+        .no_edge_after("variable hook", "calls", "method Logger::Info")
+}
+
+/// The same local reaches the method once its source returns the
+/// project's type.
+pub fn go_stdlib_named_var_in_a_package_variables_literal_reaches_its_method_once_its_source_returns_a_project_type()
+-> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("global/logger.go", GO_GLOBAL_LOGGER)
+        .file("global/get.go", GO_GET_SLOGGER_OUTSIDE)
+        .file("cmd/web.go", GO_STOP_LOGGING_PACKAGE_VAR)
+        .write("global/get.go", GO_GET_SLOGGER_PROJECT)
+        .no_edge_before("variable hook", "calls", "method Logger::Info")
+        .edge_after("variable hook", "calls", "method Logger::Info")
+}
+
 /// Upstream #2150 (W4-SW-04): a message to `self` reaches the sender's
 /// hierarchy, so it follows a middle class's superclass changed in another
 /// file.
