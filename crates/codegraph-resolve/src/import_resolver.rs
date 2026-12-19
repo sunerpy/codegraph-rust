@@ -993,11 +993,13 @@ fn extract_python_imports(content: &str) -> Vec<ImportMapping> {
 /// which the path alone doesn't settle: `k8s.io/api/core/v1` is package `v1`,
 /// while `go.yaml.in/yaml/v3` and `gopkg.in/yaml.v3` are `yaml` and
 /// `github.com/mattn/go-sqlite3` is `sqlite3`. So an unaliased import keeps its
-/// last path element and also takes the name goimports assumes for the path,
-/// unless another of the file's imports is bound to that name or a second one
-/// assumes it too. Only the import section is read, without its comments: a
-/// word in one is no name (`"fmt" // for printing` named the next import
-/// `printing`), and an import spelled in a comment or a later string is none.
+/// last path element, unless another of the file's imports is given that
+/// name explicitly (upstream #2660), and also takes the name goimports
+/// assumes for the path, unless another of the file's imports is bound to
+/// that name or a second one assumes it too. Only the import section is read,
+/// without its comments: a word in one is no name (`"fmt" // for printing`
+/// named the next import `printing`), and an import spelled in a comment or a
+/// later string is none.
 fn extract_go_imports(content: &str) -> Vec<ImportMapping> {
     static SINGLE_RE: OnceLock<Regex> = OnceLock::new();
     static BLOCK_RE: OnceLock<Regex> = OnceLock::new();
@@ -1035,13 +1037,25 @@ fn extract_go_imports(content: &str) -> Vec<ImportMapping> {
         is_default: false,
         is_namespace: true,
     };
+    // Go binds a name to one import of a file, so a name another import is
+    // given explicitly is not an unaliased import's: etcd's benchmark tool
+    // has `"github.com/cheggaaa/pb/v3"` (package pb) beside `v3
+    // "go.etcd.io/etcd/client/v3"`, and listed first, pb took every `v3.`
+    // (upstream #2660).
+    let explicit: BTreeSet<&str> = specs
+        .iter()
+        .filter_map(|&(name, _)| name.filter(|name| !matches!(*name, "." | "_")))
+        .collect();
     // A dot import (`. "pkg"`) binds no name of its own; it stays listed under
     // its last path element.
     let mut mappings: Vec<ImportMapping> = specs
         .iter()
-        .map(|&(name, source)| match name {
-            Some(name) if name != "." => mapping(name, source),
-            _ => mapping(source.rsplit('/').next().unwrap_or(source), source),
+        .filter_map(|&(name, source)| match name {
+            Some(name) if name != "." => Some(mapping(name, source)),
+            _ => {
+                let last = source.rsplit('/').next().unwrap_or(source);
+                (!explicit.contains(last)).then(|| mapping(last, source))
+            }
         })
         .collect();
     let bound: BTreeSet<String> = mappings.iter().map(|m| m.local_name.clone()).collect();
