@@ -27,7 +27,11 @@
 //! full index,
 //! migration and sync writes one row per kind holding a digest of each input
 //! (a file's text, a directory's listing, `null` for a missing one), and one
-//! row naming the detected frameworks. A sync re-reads a kind's inputs (the
+//! row naming the detected frameworks. The digest of a `tsconfig.json`,
+//! `jsconfig.json` or a config their `extends` chains reach covers only what
+//! the alias loaders read of it, and that of a `go.mod` below the root only
+//! its module path ([`FIELDS_DIGEST_PREFIX`]), so an edit that moves nothing
+//! they read moves no row. A sync re-reads a kind's inputs (the
 //! CLI's full sync always, the watcher's when a changed path is one of them,
 //! names a control file, is a folder coming into a workspace glob's listing,
 //! or changes which files the kind's readers start from) and compares: a kind
@@ -270,6 +274,52 @@ fn file_digest(path: &Path) -> Option<String> {
     Some(hash_content(&String::from_utf8_lossy(&bytes)))
 }
 
+/// The start of a digest that covers what a file's readers read of it, not
+/// its whole text: this prefix, then the sha256 of those fields as one
+/// string. It is taken only where every reader of the file reads it the
+/// same way: the alias loaders' fields of a `tsconfig.json`, a
+/// `jsconfig.json` or a config an `extends` chain reaches
+/// ([`codegraph_resolve::path_aliases::alias_config_fields`]), which no other
+/// reader of the kind reads, and the module path of a `go.mod` below the
+/// project root ([`codegraph_resolve::context::go_module_path`]); the root's
+/// `go.mod` keeps its whole-text digest, since framework detection reads all
+/// of it. A file its readers cannot parse keeps its whole-text digest too,
+/// so any edit to it counts. A digest without the prefix is of the whole
+/// text, as an older engine recorded every file's: [`check`] counts one that
+/// still matches the file's whole text as unchanged.
+pub const FIELDS_DIGEST_PREFIX: &str = "fields1:";
+
+/// One read of a file input whose readers read only some fields of it.
+#[derive(Debug, Default)]
+struct FieldsRead {
+    /// The digest of the whole text, as [`file_digest`] gives it.
+    whole: Option<String>,
+    /// The digest of the fields, under [`FIELDS_DIGEST_PREFIX`]: `None` when
+    /// the file is unreadable, is not UTF-8 or yields no fields.
+    fields: Option<String>,
+}
+
+/// Read `path` once, as [`file_digest`] reads it, for both digests: the
+/// fields are `fields` of its text, which must be UTF-8, as its readers
+/// require ([`codegraph_core::source_file::read_regular_to_string`]).
+fn read_fields(path: &Path, fields: impl FnOnce(&str) -> Option<String>) -> FieldsRead {
+    let Ok(bytes) = read_regular_file(path, CONFIG_READ_LIMIT) else {
+        return FieldsRead::default();
+    };
+    let whole = Some(hash_content(&String::from_utf8_lossy(&bytes)));
+    let fields = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(fields)
+        .map(|read| format!("{FIELDS_DIGEST_PREFIX}{}", hash_content(&read)));
+    FieldsRead { whole, fields }
+}
+
+/// The module path of a `go.mod`, as its module readers read it, as one
+/// string (`null` for none).
+fn go_module_fields(text: &str) -> Option<String> {
+    serde_json::to_string(&codegraph_resolve::context::go_module_path(text)).ok()
+}
+
 /// The digest of `relative`, a project path, under `project_root`: `None`,
 /// with nothing read or probed, for one that does not stay inside the root
 /// lexically ([`join_within_root`]), as for a missing file.
@@ -302,12 +352,97 @@ fn listing_digest(dir: &Path, names: &[String]) -> Option<String> {
     dir.is_dir().then(|| hash_content(&names.join("\n")))
 }
 
+/// A kind's inputs with their digests, read now, and the whole-text digest
+/// of each one whose digest covers only its fields.
+#[derive(Debug, Default)]
+struct KindInputs {
+    digests: Digests,
+    /// By key, for each input whose digest is under [`FIELDS_DIGEST_PREFIX`]:
+    /// the digest of its whole text from the same read, the one an older
+    /// engine recorded for it.
+    whole: BTreeMap<String, String>,
+}
+
+impl KindInputs {
+    /// Record `key` by `read`: its fields' digest when it has one, else its
+    /// whole text's.
+    fn insert_read(&mut self, key: String, read: FieldsRead) {
+        match (read.fields, read.whole) {
+            (Some(fields), Some(whole)) => {
+                self.digests.insert(key.clone(), Some(fields));
+                self.whole.insert(key, whole);
+            }
+            (_, whole) => {
+                self.whole.remove(&key);
+                self.digests.insert(key, whole);
+            }
+        }
+    }
+}
+
+/// The JS kind's inputs as its readers report them: what the alias loaders
+/// read is kept apart, so that an input no other reader of the kind records
+/// takes the digest of the fields they read ([`FIELDS_DIGEST_PREFIX`]), and
+/// one another reader records too keeps the whole-text digest it has today.
+#[derive(Default)]
+struct JsInputs {
+    /// Every input's whole-text digest, in the order the readers report
+    /// them, the later report of a key replacing the earlier.
+    digests: Digests,
+    /// Each input the alias loaders read, by key, from the read whose
+    /// whole-text digest `digests` holds when no other reader records it.
+    alias: BTreeMap<String, FieldsRead>,
+    /// The inputs another reader of the kind records.
+    shared: BTreeSet<String>,
+}
+
+impl JsInputs {
+    /// An input the alias loaders probed or read, at the path they used.
+    fn alias(&mut self, project_root: &Path, path: &Path) {
+        let key = key_of(project_root, path);
+        let read = read_fields(path, codegraph_resolve::path_aliases::alias_config_fields);
+        self.digests.insert(key.clone(), read.whole.clone());
+        self.alias.insert(key, read);
+    }
+
+    /// An input another reader records, with its digest.
+    fn other(&mut self, key: String, digest: Option<String>) {
+        self.shared.insert(key.clone());
+        self.digests.insert(key, digest);
+    }
+
+    /// An input another reader records by [`record_contained`].
+    fn contained(&mut self, project_root: &Path, relative: String) {
+        self.shared.insert(relative.clone());
+        record_contained(&mut self.digests, project_root, relative);
+    }
+
+    fn finish(self) -> KindInputs {
+        let mut out = KindInputs {
+            digests: self.digests,
+            whole: BTreeMap::new(),
+        };
+        for (key, read) in self.alias {
+            if !self.shared.contains(&key) {
+                out.insert_read(key, read);
+            }
+        }
+        out
+    }
+}
+
 /// What `kind`'s readers read for the project at `project_root` whose
 /// indexed files are `files`, with each input's digest, read now.
 ///
 /// Only `files` rows in stored form ([`is_stored_form`]) count: a row a
 /// swapped-in database holds outside the root leads no reader out of it.
 pub fn digests_of(kind: ControlKind, project_root: &Path, files: &[FileRecord]) -> Digests {
+    inputs_of(kind, project_root, files).digests
+}
+
+/// [`digests_of`], with the whole-text digest of each input whose digest
+/// covers only its fields.
+fn inputs_of(kind: ControlKind, project_root: &Path, files: &[FileRecord]) -> KindInputs {
     let files: Vec<&FileRecord> = files
         .iter()
         .filter(|file| is_stored_form(&file.path))
@@ -316,17 +451,18 @@ pub fn digests_of(kind: ControlKind, project_root: &Path, files: &[FileRecord]) 
     let mut out = Digests::new();
     match kind {
         ControlKind::Js => {
+            let mut js = JsInputs::default();
             for path in codegraph_resolve::path_aliases::alias_config_inputs(&root) {
-                out.insert(key_of(project_root, &path), file_digest(&path));
+                js.alias(project_root, &path);
             }
             for input in codegraph_resolve::workspace_packages::workspace_inputs(&root) {
                 match input {
                     WorkspaceInput::File(path) => {
-                        out.insert(key_of(project_root, &path), file_digest(&path));
+                        js.other(key_of(project_root, &path), file_digest(&path));
                     }
                     WorkspaceInput::MemberListing(dir) => {
                         let names = member_listing(&dir);
-                        out.insert(
+                        js.other(
                             format!("dir:{}", key_of(project_root, &dir)),
                             listing_digest(&dir, &names),
                         );
@@ -335,7 +471,7 @@ pub fn digests_of(kind: ControlKind, project_root: &Path, files: &[FileRecord]) 
             }
             // The Tauri markers a framework is detected by.
             for marker in TAURI_MARKERS {
-                out.insert(marker.to_string(), digest_within(project_root, marker));
+                js.other(marker.to_string(), digest_within(project_root, marker));
             }
             // React Native's view components are detected by a workspace
             // package's `package.json` one level below `packages/`, `apps/`,
@@ -353,27 +489,27 @@ pub fn digests_of(kind: ControlKind, project_root: &Path, files: &[FileRecord]) 
                     })
                     .collect();
                 let held: Vec<String> = manifests.iter().map(|(name, _)| name.clone()).collect();
-                out.insert(
+                js.other(
                     format!("dir:{dir}"),
                     (!held.is_empty()).then(|| hash_content(&held.join("\n"))),
                 );
                 for (name, digest) in manifests {
-                    out.insert(format!("{dir}/{name}/package.json"), Some(digest));
+                    js.other(format!("{dir}/{name}/package.json"), Some(digest));
                 }
             }
-            let js: Vec<String> = files
+            let sources: Vec<String> = files
                 .iter()
                 .filter(|file| kind.reads_from(&file.path, file.language))
                 .map(|file| file.path.clone())
                 .collect();
             // The configs nearer a file than the root's, which its imports
             // try first (upstream #2165).
-            for path in codegraph_resolve::path_aliases::nearest_alias_inputs(&root, &js) {
-                out.insert(key_of(project_root, &path), file_digest(&path));
+            for path in codegraph_resolve::path_aliases::nearest_alias_inputs(&root, &sources) {
+                js.alias(project_root, &path);
             }
-            for relative in codegraph_resolve::package_manifests::manifest_inputs(&js) {
+            for relative in codegraph_resolve::package_manifests::manifest_inputs(&sources) {
                 let digest = digest_within(project_root, &relative);
-                out.insert(relative, digest);
+                js.other(relative, digest);
             }
             // The Angular workspace markers an app root is found by
             // (W7-23c), recorded whether or not the project uses Angular
@@ -383,8 +519,10 @@ pub fn digests_of(kind: ControlKind, project_root: &Path, files: &[FileRecord]) 
             // moves the manifests too. Their reader probes a marker only
             // where `lexical_relative` keeps it, so the digest follows that
             // rule.
-            for relative in codegraph_resolve::frameworks::angular_router::app_marker_inputs(&js) {
-                record_contained(&mut out, project_root, relative);
+            for relative in
+                codegraph_resolve::frameworks::angular_router::app_marker_inputs(&sources)
+            {
+                js.contained(project_root, relative);
             }
             // The manifests framework detection reads (upstream #2395): the
             // root's, the ones one or two directories down from any indexed
@@ -395,8 +533,9 @@ pub fn digests_of(kind: ControlKind, project_root: &Path, files: &[FileRecord]) 
             let paths: Vec<String> = files.iter().map(|file| file.path.clone()).collect();
             for relative in codegraph_resolve::frameworks::package_deps::manifest_candidates(&paths)
             {
-                record_contained(&mut out, project_root, relative);
+                js.contained(project_root, relative);
             }
+            return js.finish();
         }
         ControlKind::Csharp => {
             let cs: Vec<String> = files
@@ -429,10 +568,21 @@ pub fn digests_of(kind: ControlKind, project_root: &Path, files: &[FileRecord]) 
         }
         ControlKind::Go => {
             let paths: Vec<String> = files.iter().map(|file| file.path.clone()).collect();
+            let mut go = KindInputs::default();
             for relative in codegraph_resolve::context::go_module_inputs(&paths) {
-                let digest = digest_within(project_root, &relative);
-                out.insert(relative, digest);
+                // Framework detection reads the root's whole text (GoFrame's
+                // requirement, Go's non-empty file).
+                if relative == "go.mod" {
+                    let digest = digest_within(project_root, &relative);
+                    go.digests.insert(relative, digest);
+                    continue;
+                }
+                let read = join_within_root(project_root, &relative)
+                    .map(|path| read_fields(&path, go_module_fields))
+                    .unwrap_or_default();
+                go.insert_read(relative, read);
             }
+            return go;
         }
         ControlKind::Python => {
             for relative in codegraph_resolve::frameworks::python::ROOT_DETECTION_FILES {
@@ -465,7 +615,32 @@ pub fn digests_of(kind: ControlKind, project_root: &Path, files: &[FileRecord]) 
             }
         }
     }
-    out
+    KindInputs {
+        digests: out,
+        whole: BTreeMap::new(),
+    }
+}
+
+/// Whether `row`, a kind's recorded digests, records what `now` read:
+/// `None` when an input moved, came or went, else whether an input matched
+/// only by the whole-text digest an older engine recorded for it (the text
+/// is the one it read, so nothing its readers read moved).
+fn matches(row: &Digests, now: &KindInputs) -> Option<bool> {
+    if row.len() != now.digests.len() {
+        return None;
+    }
+    let mut older = false;
+    for (key, digest) in &now.digests {
+        let recorded = row.get(key)?;
+        if recorded == digest {
+            continue;
+        }
+        match (recorded, now.whole.get(key)) {
+            (Some(recorded), Some(whole)) if recorded == whole => older = true,
+            _ => return None,
+        }
+    }
+    Some(older)
 }
 
 fn read_row(store: &Store, kind: ControlKind) -> Result<Option<Digests>> {
@@ -582,6 +757,9 @@ pub(crate) type MembershipChange = (String, Option<Language>, Option<Language>);
 pub(crate) struct ControlCheck {
     /// The kinds whose inputs moved, or every kind on a bootstrap.
     pub(crate) changed: BTreeSet<ControlKind>,
+    /// The kinds that did not move, but whose row holds a whole-text digest
+    /// an older engine recorded where this one records the fields'.
+    upgraded: BTreeSet<ControlKind>,
     /// The rows to write once the sync's resolution is persisted.
     rows: BTreeMap<ControlKind, Digests>,
 }
@@ -596,6 +774,16 @@ impl ControlCheck {
     pub(crate) fn write_rows(&self, store: &Store) -> Result<()> {
         for (kind, digests) in &self.rows {
             write_row(store, *kind, digests)?;
+        }
+        Ok(())
+    }
+
+    /// Write the rows of the [`Self::upgraded`] kinds alone, for a sync that
+    /// writes no other row: each describes the inputs its row does, in this
+    /// engine's digests.
+    pub(crate) fn write_upgraded_rows(&self, store: &Store) -> Result<()> {
+        for kind in &self.upgraded {
+            write_row(store, *kind, &self.rows[kind])?;
         }
         Ok(())
     }
@@ -660,11 +848,22 @@ pub(crate) fn check(
             Some(files) => files,
             None => files.insert(store.all_files()?),
         };
-        let now = digests_of(kind, project_root, files);
-        if bootstrap || recorded.get(&kind).and_then(Option::as_ref) != Some(&now) {
-            out.changed.insert(kind);
+        let now = inputs_of(kind, project_root, files);
+        let same = recorded
+            .get(&kind)
+            .and_then(Option::as_ref)
+            .and_then(|row| matches(row, &now));
+        match same {
+            Some(older) if !bootstrap => {
+                if older {
+                    out.upgraded.insert(kind);
+                }
+            }
+            _ => {
+                out.changed.insert(kind);
+            }
         }
-        out.rows.insert(kind, now);
+        out.rows.insert(kind, now.digests);
     }
     Ok(out)
 }
@@ -1178,6 +1377,179 @@ mod tests {
         expected.push(("ws/nx.json".to_string(), Some(hash_content("{}\n"))));
         expected.sort();
         assert_eq!(markers, expected);
+    }
+
+    /// A fresh temp directory for one test, removed on drop.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "cg-control-inputs-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn write(&self, relative: &str, text: &str) {
+            let path = self.0.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn fields_digest(digest: Option<&Option<String>>) -> bool {
+        digest
+            .and_then(Option::as_deref)
+            .is_some_and(|digest| digest.starts_with(FIELDS_DIGEST_PREFIX))
+    }
+
+    /// A `tsconfig.json` and the config its `extends` names, which only the
+    /// alias loaders read, take the digest of what they read: unmoved by an
+    /// option they do not read, moved by one they do. One they cannot parse
+    /// keeps its whole text's digest, and one another reader of the kind
+    /// records too (a `package.json` an `extends` names) keeps the digest
+    /// that reader gives it.
+    #[test]
+    fn alias_configs_take_the_digest_of_what_the_loaders_read() {
+        let dir = Scratch::new("alias-fields");
+        let package = "{\"name\":\"app\",\"compilerOptions\":{\"baseUrl\":\".\"}}\n";
+        dir.write("package.json", package);
+        dir.write(
+            "configs/base.json",
+            "{\"extends\":\"../package.json\",\"compilerOptions\":{\"paths\":{\"@/*\":[\"src/*\"]}}}\n",
+        );
+        dir.write("tsconfig.json", "{\"extends\":\"./configs/base.json\"}\n");
+        let before = digests_of(ControlKind::Js, &dir.0, &[]);
+        assert!(fields_digest(before.get("tsconfig.json")), "{before:?}");
+        assert!(fields_digest(before.get("configs/base.json")), "{before:?}");
+        assert_eq!(
+            before.get("package.json"),
+            Some(&Some(hash_content(package))),
+            "another reader reads the manifest whole"
+        );
+
+        dir.write(
+            "tsconfig.json",
+            "{\n  \"extends\": \"./configs/base.json\",\n  \"compilerOptions\": { \"strict\": true },\n}\n",
+        );
+        assert_eq!(digests_of(ControlKind::Js, &dir.0, &[]), before);
+
+        dir.write(
+            "configs/base.json",
+            "{\"extends\":\"../package.json\",\"compilerOptions\":{\"paths\":{\"@/*\":[\"lib/*\"]}}}\n",
+        );
+        let moved = digests_of(ControlKind::Js, &dir.0, &[]);
+        assert_ne!(
+            moved.get("configs/base.json"),
+            before.get("configs/base.json")
+        );
+        assert_eq!(moved.get("tsconfig.json"), before.get("tsconfig.json"));
+
+        let broken = "{\"extends\":\"./configs/base.json\"\n";
+        dir.write("tsconfig.json", broken);
+        let unparsed = digests_of(ControlKind::Js, &dir.0, &[]);
+        assert_eq!(
+            unparsed.get("tsconfig.json"),
+            Some(&Some(hash_content(broken)))
+        );
+    }
+
+    /// The root `go.mod` keeps its whole text's digest, since framework
+    /// detection reads all of it; one below the root takes the digest of
+    /// its module path, unmoved by a requirement and moved by a rename.
+    #[test]
+    fn a_nested_go_mod_takes_the_digest_of_its_module_path() {
+        let dir = Scratch::new("go-fields");
+        let root = "module example.com/app\n\ngo 1.22\n";
+        dir.write("go.mod", root);
+        dir.write("svc/go.mod", "module example.com/svc\n\ngo 1.22\n");
+        let files = [FileRecord {
+            path: "svc/main.go".to_string(),
+            content_hash: String::new(),
+            language: Language::Go,
+            size: 0,
+            modified_at: 0,
+            indexed_at: 0,
+            node_count: 0,
+            errors: Vec::new(),
+            generated: false,
+        }];
+        let before = digests_of(ControlKind::Go, &dir.0, &files);
+        assert_eq!(before.get("go.mod"), Some(&Some(hash_content(root))));
+        assert!(fields_digest(before.get("svc/go.mod")), "{before:?}");
+
+        dir.write(
+            "svc/go.mod",
+            "module example.com/svc\n\ngo 1.22\n\nrequire golang.org/x/text v0.14.0\n",
+        );
+        assert_eq!(digests_of(ControlKind::Go, &dir.0, &files), before);
+        dir.write("svc/go.mod", "module example.com/other\n\ngo 1.22\n");
+        assert_ne!(
+            digests_of(ControlKind::Go, &dir.0, &files).get("svc/go.mod"),
+            before.get("svc/go.mod")
+        );
+        let requiring =
+            "module example.com/app\n\ngo 1.22\n\nrequire github.com/gogf/gf/v2 v2.7.0\n";
+        dir.write("go.mod", requiring);
+        assert_eq!(
+            digests_of(ControlKind::Go, &dir.0, &files).get("go.mod"),
+            Some(&Some(hash_content(requiring)))
+        );
+    }
+
+    /// A row matches what a kind read now when every input has the digest
+    /// it has now, or, for one whose digest covers its fields, the whole
+    /// text's digest of the same read, which an older engine recorded; an
+    /// input that moved, came or went does not match.
+    #[test]
+    fn a_row_matches_by_this_engines_digests_or_an_older_engines() {
+        let dir = Scratch::new("row-match");
+        let config = "{\"compilerOptions\":{\"baseUrl\":\".\"}}\n";
+        dir.write("tsconfig.json", config);
+        dir.write("package.json", "{\"name\":\"app\"}\n");
+        let now = inputs_of(ControlKind::Js, &dir.0, &[]);
+        assert_eq!(
+            now.whole.get("tsconfig.json"),
+            Some(&hash_content(config)),
+            "{now:?}"
+        );
+        assert_eq!(matches(&now.digests, &now), Some(false));
+        let mut older = now.digests.clone();
+        for (key, whole) in &now.whole {
+            older.insert(key.clone(), Some(whole.clone()));
+        }
+        assert_ne!(older, now.digests);
+        assert_eq!(matches(&older, &now), Some(true));
+        let mut moved = older.clone();
+        moved.insert(
+            "tsconfig.json".to_string(),
+            Some(hash_content("{\"compilerOptions\":{}}\n")),
+        );
+        assert_eq!(matches(&moved, &now), None);
+        let mut gone = now.digests.clone();
+        gone.remove("tsconfig.json");
+        assert_eq!(matches(&gone, &now), None);
+        let mut came = now.digests.clone();
+        came.insert("extra.json".to_string(), None);
+        assert_eq!(matches(&came, &now), None);
+        let mut other = now.digests.clone();
+        other.insert(
+            "package.json".to_string(),
+            Some(hash_content("{\"name\":\"other\"}\n")),
+        );
+        assert_eq!(matches(&other, &now), None);
     }
 
     /// The files the synthesis stage last read beside the index, and the

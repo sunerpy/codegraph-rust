@@ -294,8 +294,57 @@ fn read_tsconfig_like(path: &Path) -> Option<Value> {
         codegraph_core::source_file::CONFIG_READ_LIMIT,
     )
     .ok()?;
-    let parsed = serde_json::from_str::<Value>(&strip_jsonc(&text)).ok()?;
+    parse_tsconfig_like(&text)
+}
+
+/// A config's text as the loaders parse it: comments and trailing commas
+/// stripped ([`strip_jsonc`]), then JSON whose top level is an object;
+/// `None` for any other text, which they read as no config.
+fn parse_tsconfig_like(text: &str) -> Option<Value> {
+    let parsed = serde_json::from_str::<Value>(&strip_jsonc(text)).ok()?;
     parsed.is_object().then_some(parsed)
+}
+
+/// What [`load_effective_options`] reads of one parsed config, and nothing
+/// else: the `extends` parents (a string, or the strings of an array),
+/// `compilerOptions.baseUrl` when it is a string, and
+/// `compilerOptions.paths` when it is an object.
+struct ConfigFields<'a> {
+    parents: Vec<&'a str>,
+    base_url: Option<&'a str>,
+    paths: Option<&'a serde_json::Map<String, Value>>,
+}
+
+impl<'a> ConfigFields<'a> {
+    fn of(raw: &'a Value) -> Self {
+        let parents = match raw.get("extends") {
+            Some(Value::String(parent)) => vec![parent.as_str()],
+            Some(Value::Array(parents)) => parents.iter().filter_map(Value::as_str).collect(),
+            _ => Vec::new(),
+        };
+        let compiler_options = raw.get("compilerOptions").and_then(Value::as_object);
+        Self {
+            parents,
+            base_url: compiler_options
+                .and_then(|options| options.get("baseUrl"))
+                .and_then(Value::as_str),
+            paths: compiler_options
+                .and_then(|options| options.get("paths"))
+                .and_then(Value::as_object),
+        }
+    }
+}
+
+/// What the alias loaders read of a config whose text is `text`, parsed as
+/// they parse it ([`parse_tsconfig_like`]): its `extends` parents, its
+/// `compilerOptions.baseUrl` and its `compilerOptions.paths`, as one JSON
+/// array. `None` when they read no config from the text. A sync compares it
+/// to tell an edit that may move the aliases from one that moves nothing
+/// they read, such as a `strict` flag or a comment (upstream #2977).
+pub fn alias_config_fields(text: &str) -> Option<String> {
+    let raw = parse_tsconfig_like(text)?;
+    let fields = ConfigFields::of(&raw);
+    serde_json::to_string(&(fields.parents, fields.base_url, fields.paths)).ok()
 }
 
 /// Fold one config's parents first, then apply the nearest config. A cycle or
@@ -311,16 +360,12 @@ fn load_effective_options(
         return None;
     }
     let raw = read_tsconfig_like(file_path)?;
+    let fields = ConfigFields::of(&raw);
     stack.insert(key.clone());
 
     let dir = file_path.parent().unwrap_or_else(|| Path::new(""));
     let mut effective = EffectiveOptions::default();
-    let parents: Vec<&str> = match raw.get("extends") {
-        Some(Value::String(parent)) => vec![parent.as_str()],
-        Some(Value::Array(parents)) => parents.iter().filter_map(Value::as_str).collect(),
-        _ => Vec::new(),
-    };
-    for parent in parents {
+    for parent in fields.parents {
         let Some(target) = resolve_extends_target(parent, dir) else {
             continue;
         };
@@ -337,17 +382,10 @@ fn load_effective_options(
     }
     stack.remove(&key);
 
-    let compiler_options = raw.get("compilerOptions").and_then(Value::as_object);
-    if let Some(base_url) = compiler_options
-        .and_then(|options| options.get("baseUrl"))
-        .and_then(Value::as_str)
-    {
+    if let Some(base_url) = fields.base_url {
         effective.base_url = Some(path_to_posix(&resolve_config_path(dir, base_url)));
     }
-    if let Some(paths) = compiler_options
-        .and_then(|options| options.get("paths"))
-        .and_then(Value::as_object)
-    {
+    if let Some(paths) = fields.paths {
         effective.paths = Some(paths.clone());
         effective.paths_dir = Some(path_to_posix(dir));
     }
@@ -697,6 +735,50 @@ mod tests {
         let src = "{ \"a\": \"esc\\\"//still\" }";
         let out = strip_jsonc(src);
         assert!(out.contains("esc\\\"//still"));
+    }
+
+    /// The fields a sync compares are what the loaders read: the same for
+    /// texts they read alike (layout, comments, trailing commas, options
+    /// they never read, an `extends` string and a one-string array, a
+    /// `baseUrl` or `paths` of a kind they skip), different for each field
+    /// they read, and none for a text they read no config from.
+    #[test]
+    fn alias_config_fields_are_what_the_loaders_read() {
+        let fields = |text: &str| alias_config_fields(text).expect(text);
+        let plain = fields(
+            r#"{"extends":"./base.json","compilerOptions":{"baseUrl":".","paths":{"@/*":["src/*"]}}}"#,
+        );
+        for alike in [
+            "// The app.\r\n{\r\n  \"extends\": \"./base.json\",\r\n  \"compilerOptions\": {\r\n    /* here */ \"baseUrl\": \".\",\r\n    \"paths\": { \"@/*\": [\"src/*\",], },\r\n  },\r\n}\r\n",
+            r#"{"extends":["./base.json"],"compilerOptions":{"strict":true,"baseUrl":".","paths":{"@/*":["src/*"]}},"include":["src"]}"#,
+            r#"{"extends":["./base.json",7],"compilerOptions":{"baseUrl":".","paths":{"@/*":["src/*"]}}}"#,
+        ] {
+            assert_eq!(fields(alike), plain, "{alike}");
+        }
+        for moved in [
+            r#"{"extends":"./other.json","compilerOptions":{"baseUrl":".","paths":{"@/*":["src/*"]}}}"#,
+            r#"{"extends":"./base.json","compilerOptions":{"baseUrl":"src","paths":{"@/*":["src/*"]}}}"#,
+            r#"{"extends":"./base.json","compilerOptions":{"baseUrl":".","paths":{"@/*":["lib/*"]}}}"#,
+            r#"{"extends":"./base.json","compilerOptions":{"paths":{"@/*":["src/*"]}}}"#,
+            r#"{"compilerOptions":{"baseUrl":".","paths":{"@/*":["src/*"]}}}"#,
+        ] {
+            assert_ne!(fields(moved), plain, "{moved}");
+        }
+        assert_eq!(
+            fields(r#"{"compilerOptions":{"baseUrl":5,"paths":["src/*"]}}"#),
+            fields("{}"),
+            "a baseUrl that is no string and paths that are no object are not read"
+        );
+        for unread in [
+            r#"{"compilerOptions":{"baseUrl":"."}"#,
+            "\u{feff}{}",
+            "[]",
+            "\"tsconfig\"",
+            "",
+        ] {
+            assert_eq!(alias_config_fields(unread), None, "{unread:?}");
+            assert_eq!(parse_tsconfig_like(unread), None, "{unread:?}");
+        }
     }
 
     #[test]

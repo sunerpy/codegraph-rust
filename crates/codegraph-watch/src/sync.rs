@@ -1623,6 +1623,12 @@ fn sync_paths_with_store(
         || pubspecs.moved()
         || loaders_change != crate::lua_modules::LoadersChange::Same
         || crate::control_inputs::frameworks_unchecked(store)?;
+    // A control row an older engine wrote, whose inputs still read the same,
+    // takes this engine's digests: in the rows a sync of the block writes
+    // last, or here, in a sync that writes none.
+    if !block {
+        control.write_upgraded_rows(store)?;
+    }
     let mut resolver = ReferenceResolver::new(project_root.to_string_lossy())
         .with_max_file_size(scope.options.max_file_size)
         .with_lua_loaders(Arc::clone(&scope.options.lua_loaders));
