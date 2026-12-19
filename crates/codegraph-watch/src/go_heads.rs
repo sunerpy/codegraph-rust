@@ -44,6 +44,7 @@ use codegraph_core::source_file::{SourceText, read_stored_source};
 use codegraph_core::types::{Language, Node, NodeKind};
 use codegraph_resolve::go_packages::{
     GoFileScopes, HEAD_ROW_KEY_PREFIX, HeadEntry, HeadRow, go_receiver_may_name_type, head_row_key,
+    is_go_stdlib_package_name,
 };
 use codegraph_store::Store;
 use codegraph_store::queries::{FileReferenceSite, ReferenceSite};
@@ -705,8 +706,10 @@ fn called_names(receiver: &str) -> Vec<&str> {
 /// receiver shares a word with the type's name (a guess by the receiver's
 /// name); and when its receiver is a local named like a standard-library
 /// package, which calls the project's one method of the name whatever its
-/// type ([`GoFileScopes::is_stdlib_named_local_call`]). Each file is read
-/// once, through the scope reader resolution uses.
+/// type ([`GoFileScopes::is_stdlib_named_local_call`]). A file's text is
+/// read once and only for a call the receiver's name and the calls on its
+/// way leave open, and its scopes, with the scope reader resolution uses,
+/// only for a call through a standard-library package's name.
 fn waiting_sites<'r>(
     store: &Store,
     project_root: &Path,
@@ -735,36 +738,19 @@ fn waiting_sites<'r>(
         let Some(owners) = moved.get(member) else {
             continue;
         };
-        let file = files.entry(reference.file_path.clone()).or_insert_with(|| {
-            read_text(project_root, &reference.file_path, max_file_size).map(WaitingFile::of)
-        });
-        // A file the lane can't read is retried: resolution reads what it
-        // can of it.
-        let mut retry = match file.as_mut() {
-            None => true,
-            Some(file) => file.scopes().is_stdlib_named_local_call(
-                &reference.reference_name,
-                reference.line,
-                reference.col,
-            ),
-        };
         // A receiver of `n` dots is declared with a type `n + 1` layers out:
         // `s` holds a type of the first layer, or is a value declared with
         // one, which is in the second.
         let depth = receiver.matches('.').count() + 1;
+        // What needs no file text first: the receiver's name, and the
+        // results of the calls on its way.
+        let mut retry = false;
         for owner in owners {
-            if retry {
-                break;
-            }
             if go_receiver_may_name_type(receiver, owner) {
                 retry = true;
                 break;
             }
             let layer = reach.layer(owner, depth);
-            if file.as_ref().is_some_and(|file| file.names_any(layer)) {
-                retry = true;
-                break;
-            }
             for called in called_names(receiver) {
                 if !results.contains_key(called) {
                     let returned = store
@@ -786,6 +772,36 @@ fn waiting_sites<'r>(
                     break;
                 }
             }
+            if retry {
+                break;
+            }
+        }
+        if !retry {
+            let file = files.entry(reference.file_path.clone()).or_insert_with(|| {
+                read_text(project_root, &reference.file_path, max_file_size).map(WaitingFile::of)
+            });
+            retry = match file.as_mut() {
+                // A file the lane can't read is retried: resolution reads
+                // what it can of it.
+                None => true,
+                Some(file) => {
+                    // The scopes are read only for a call through a
+                    // standard-library package's name.
+                    let stdlib_named = reference
+                        .reference_name
+                        .split_once('.')
+                        .is_some_and(|(name, _)| is_go_stdlib_package_name(name));
+                    (stdlib_named
+                        && file.scopes().is_stdlib_named_local_call(
+                            &reference.reference_name,
+                            reference.line,
+                            reference.col,
+                        ))
+                        || owners
+                            .iter()
+                            .any(|owner| file.names_any(reach.layer(owner, depth)))
+                }
+            };
         }
         if retry {
             sites.push(FileReferenceSite {

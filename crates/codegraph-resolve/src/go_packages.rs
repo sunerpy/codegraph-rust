@@ -1618,6 +1618,13 @@ impl GoFileScopes {
     }
 }
 
+/// Whether `name` is one of the standard-library packages a dotted Go
+/// reference through it is taken to call, unless the name is a parameter or
+/// local where the call is written.
+pub fn is_go_stdlib_package_name(name: &str) -> bool {
+    crate::resolver::is_go_stdlib_package(name)
+}
+
 /// Whether a Go call written through `receiver` may be guessed by its name
 /// to be a method of the type `owner`: the receiver shares a word with the
 /// type's name, the test every guess by the receiver's name makes first
