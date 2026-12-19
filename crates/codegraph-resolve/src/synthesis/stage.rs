@@ -2191,6 +2191,7 @@ macro_rules! step {
         $crate::synthesis::stage::line_steps::add($bytes);
     }};
 }
+pub(super) use step;
 
 /// The bytes the line reads on this thread scanned for line breaks, as
 /// [`step`] counts them (tests only): what a pass's reads by line cost,
