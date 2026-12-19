@@ -2109,6 +2109,15 @@ fn sync_paths_with_store(
             dependent_sites.remove(file);
             dependent_fallbacks.insert(file.clone());
         }
+        // And the calls waiting for a method a type came to declare or no
+        // longer declares, at their sites (upstream #2489, #2706).
+        for affected in &go.sites {
+            merge_dependent_site(
+                &mut dependent_sites,
+                &mut dependent_fallbacks,
+                affected.clone(),
+            );
+        }
         changed_names.note_all(go.names.iter().cloned());
         // And what a PHP call through `$this`, `self`, `static` or `parent`,
         // or through a receiver named after a class, reads of the ancestry's
@@ -4174,7 +4183,7 @@ fn remove_tracked_file(
         .swift
         .note(store, relative, &old_nodes, None)?;
     changed_names.objc.note(store, relative, None)?;
-    changed_names.go.note(store, relative, None)?;
+    changed_names.go.note(store, relative, &old_nodes, None)?;
     changed_names.rust_modules.note(store, relative, None)?;
     changed_names.php.note(store, relative, &old_nodes, None)?;
     changed_names
@@ -4658,6 +4667,7 @@ fn reextract_into_store(
     changed_names.go.note(
         store,
         relative,
+        &old_nodes,
         Some((file.language, source, &result.nodes)),
     )?;
     changed_names.rust_modules.note(

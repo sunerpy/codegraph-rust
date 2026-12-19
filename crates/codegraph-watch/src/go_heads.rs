@@ -20,6 +20,14 @@
 //! an unresolved call written with a receiver ending in one re-resolve whole,
 //! however many there are.
 //!
+//! A method a type comes to declare or no longer declares settles calls parked
+//! on its name (upstream #2489, #2706): the name lane retries a parked call
+//! of the method's name only while at most 500 share it, so the lane reads
+//! every one of them and retries at its site each call whose receiver
+//! resolution may read as a type that reaches the method, or as a local named
+//! like a standard-library package, which calls the project's one method of
+//! the name ([`waiting_sites`]).
+//!
 //! The rows are written last, with the other rows. An index without the
 //! marker at [`VERSION`] re-resolves every Go file once and rebuilds the
 //! rows.
@@ -30,8 +38,11 @@ use std::path::Path;
 use anyhow::Result;
 use codegraph_core::source_file::{SourceText, read_stored_source};
 use codegraph_core::types::{Language, Node, NodeKind};
-use codegraph_resolve::go_packages::{HEAD_ROW_KEY_PREFIX, HeadEntry, HeadRow, head_row_key};
+use codegraph_resolve::go_packages::{
+    GoFileScopes, HEAD_ROW_KEY_PREFIX, HeadEntry, HeadRow, go_receiver_may_name_type, head_row_key,
+};
 use codegraph_store::Store;
+use codegraph_store::queries::{FileReferenceSite, ReferenceSite};
 
 /// Metadata key present when no sync left a Go dependent unrefreshed.
 pub const VERSION_KEY: &str = "go_heads_version";
@@ -95,6 +106,23 @@ fn read_row(store: &Store, path: &str) -> Result<Option<HeadRow>> {
 struct Change {
     old_row: Option<HeadRow>,
     new_row: Option<HeadRow>,
+    /// The Go methods the file declared before the change and after it, by
+    /// qualified name (`Store::Fetch`).
+    old_methods: BTreeSet<String>,
+    new_methods: BTreeSet<String>,
+}
+
+/// The qualified names of the Go methods among `nodes`.
+fn go_methods(nodes: &[Node]) -> BTreeSet<String> {
+    nodes
+        .iter()
+        .filter(|node| {
+            node.language == Language::Go
+                && node.kind == NodeKind::Method
+                && node.qualified_name.contains("::")
+        })
+        .map(|node| node.qualified_name.clone())
+        .collect()
 }
 
 /// What a sync's changed files held for the Go lane.
@@ -104,12 +132,14 @@ pub(crate) struct GoChanges {
 }
 
 impl GoChanges {
-    /// `path` changed (its old row still in the store) to `new` (its
-    /// language, text and nodes), or left the index (`None`).
+    /// `path` changed (its old row still in the store, its old nodes
+    /// `old_nodes`) to `new` (its language, text and nodes), or left the
+    /// index (`None`).
     pub(crate) fn note(
         &mut self,
         store: &Store,
         path: &str,
+        old_nodes: &[Node],
         new: Option<(Language, &SourceText, &[Node])>,
     ) -> Result<()> {
         let old_row = read_row(store, path)?;
@@ -117,7 +147,13 @@ impl GoChanges {
             Some((language, source, nodes)) => row_of(language, source, nodes),
             None => None,
         };
-        if old_row.is_none() && new_row.is_none() {
+        let old_methods = go_methods(old_nodes);
+        let new_methods = new.map_or_else(BTreeSet::new, |(_, _, nodes)| go_methods(nodes));
+        if old_row.is_none()
+            && new_row.is_none()
+            && old_methods.is_empty()
+            && new_methods.is_empty()
+        {
             return Ok(());
         }
         // A file changed twice in one sync keeps what it held before the
@@ -127,9 +163,11 @@ impl GoChanges {
             .entry(path.to_string())
             .or_insert_with(|| Change {
                 old_row,
+                old_methods,
                 ..Change::default()
             });
         change.new_row = new_row;
+        change.new_methods = new_methods;
         Ok(())
     }
 }
@@ -142,6 +180,9 @@ pub(crate) struct GoRefresh {
     /// Names to touch for the name lane: those of the methods of the types
     /// whose embeddings, or whose fields' and embeddings' types, moved.
     pub(crate) names: BTreeSet<String>,
+    /// Calls in unchanged files to retry at their sites: those waiting for a
+    /// method a type came to declare or no longer declares.
+    pub(crate) sites: Vec<FileReferenceSite>,
     /// Rows to write once the sync's resolution is persisted (`None`
     /// deletes).
     rows: BTreeMap<String, Option<HeadRow>>,
@@ -284,7 +325,8 @@ pub(crate) fn go_refresh(
         }
     }
     let seeds = seeds(changes);
-    if seeds.is_empty() {
+    let moved = moved_methods(changes);
+    if seeds.is_empty() && moved.is_empty() {
         return Ok(refresh);
     }
     let stored: Vec<HeadRow> = store
@@ -296,6 +338,19 @@ pub(crate) fn go_refresh(
         })
         .filter_map(|(_, value)| HeadRow::decode(&value))
         .collect();
+    if !moved.is_empty() {
+        let rows = stored.iter().chain(
+            changes
+                .changes
+                .values()
+                .flat_map(|change| change.old_row.iter().chain(&change.new_row)),
+        );
+        refresh.sites =
+            waiting_sites(store, project_root, max_file_size, rows, &moved, &unchanged)?;
+    }
+    if seeds.is_empty() {
+        return Ok(refresh);
+    }
     let before = embeddings(
         stored.iter().chain(
             changes
@@ -339,6 +394,278 @@ pub(crate) fn go_refresh(
     Ok(refresh)
 }
 
+/// The methods a sync's changed files came to declare or no longer declare,
+/// by name, with the types that declare them (`Fetch` -> `Store`).
+fn moved_methods(changes: &GoChanges) -> BTreeMap<String, BTreeSet<String>> {
+    let mut moved: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for change in changes.changes.values() {
+        for qualified in change.old_methods.symmetric_difference(&change.new_methods) {
+            if let Some((owner, name)) = qualified.rsplit_once("::") {
+                moved
+                    .entry(name.to_string())
+                    .or_default()
+                    .insert(owner.to_string());
+            }
+        }
+    }
+    moved
+}
+
+/// The type and value names whose declarations reach a type, read from the
+/// head rows: through what they embed, without end, and a field or value
+/// declared with the type, one hop of a receiver's chain at a time.
+struct Reach<'r> {
+    embedded_by: HashMap<&'r str, Vec<&'r str>>,
+    mentioned_by: HashMap<&'r str, Vec<&'r str>>,
+    layers: HashMap<String, Vec<BTreeSet<String>>>,
+}
+
+impl<'r> Reach<'r> {
+    fn of(rows: impl IntoIterator<Item = &'r HeadRow>) -> Self {
+        let mut embedded_by: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut mentioned_by: HashMap<&str, Vec<&str>> = HashMap::new();
+        for row in rows {
+            for entry in &row.entries {
+                for embedded in &entry.embeds {
+                    embedded_by
+                        .entry(embedded.as_str())
+                        .or_default()
+                        .push(entry.name.as_str());
+                }
+                for mentioned in &entry.mentions {
+                    mentioned_by
+                        .entry(mentioned.as_str())
+                        .or_default()
+                        .push(entry.name.as_str());
+                }
+            }
+        }
+        Self {
+            embedded_by,
+            mentioned_by,
+            layers: HashMap::new(),
+        }
+    }
+
+    /// `names` and every type that embeds one of them, transitively.
+    fn embedding_closure(&self, names: BTreeSet<String>) -> BTreeSet<String> {
+        let mut reached = BTreeSet::new();
+        let mut queue: VecDeque<String> = names.into_iter().collect();
+        while let Some(name) = queue.pop_front() {
+            if reached.contains(&name) {
+                continue;
+            }
+            if let Some(by) = self.embedded_by.get(name.as_str()) {
+                queue.extend(by.iter().map(|s| (*s).to_string()));
+            }
+            reached.insert(name);
+        }
+        reached
+    }
+
+    /// Layer `depth` of the names that reach a method of `owner`: `owner`
+    /// and what embeds it at 0, then each layer adding what declares a field
+    /// or a value with a name of the layer before it, and what embeds that.
+    fn layer(&mut self, owner: &str, depth: usize) -> &BTreeSet<String> {
+        if !self.layers.contains_key(owner) {
+            let first = self.embedding_closure(BTreeSet::from([owner.to_string()]));
+            self.layers.insert(owner.to_string(), vec![first]);
+        }
+        while self.layers[owner].len() <= depth {
+            let last = self.layers[owner].last().expect("a first layer");
+            let mut next = last.clone();
+            for name in last {
+                if let Some(by) = self.mentioned_by.get(name.as_str()) {
+                    next.extend(by.iter().map(|s| (*s).to_string()));
+                }
+            }
+            let next = self.embedding_closure(next);
+            let settled = &next == last;
+            let layers = self.layers.get_mut(owner).expect("layers");
+            layers.push(next);
+            if settled {
+                // Every deeper layer is this one.
+                let last = layers.last().cloned().expect("a layer");
+                while layers.len() <= depth {
+                    layers.push(last.clone());
+                }
+            }
+        }
+        &self.layers[owner][depth]
+    }
+}
+
+/// What the lane reads of a file a waiting call is written in: the words of
+/// its text and, on demand, its scopes; `None` for one it can't read.
+struct WaitingFile {
+    words: HashSet<String>,
+    text: String,
+    scopes: Option<GoFileScopes>,
+}
+
+impl WaitingFile {
+    fn of(text: String) -> Self {
+        let mut words = HashSet::new();
+        let bytes = text.as_bytes();
+        let mut at = 0;
+        while at < bytes.len() {
+            if bytes[at].is_ascii_alphabetic() || bytes[at] == b'_' {
+                let start = at;
+                while at < bytes.len() && (bytes[at].is_ascii_alphanumeric() || bytes[at] == b'_') {
+                    at += 1;
+                }
+                if start == 0 || !bytes[start - 1].is_ascii_digit() {
+                    words.insert(text[start..at].to_string());
+                }
+            } else {
+                at += 1;
+            }
+        }
+        Self {
+            words,
+            text,
+            scopes: None,
+        }
+    }
+
+    fn scopes(&mut self) -> &GoFileScopes {
+        self.scopes
+            .get_or_insert_with(|| GoFileScopes::read(&self.text))
+    }
+
+    fn names_any(&self, names: &BTreeSet<String>) -> bool {
+        if names.len() < self.words.len() {
+            names.iter().any(|name| self.words.contains(name))
+        } else {
+            self.words.iter().any(|word| names.contains(word))
+        }
+    }
+}
+
+/// The functions and methods a receiver calls on its way (`newStore` in
+/// `newStore()`, `Open` in `db.Open().Tx()`).
+fn called_names(receiver: &str) -> Vec<&str> {
+    let bytes = receiver.as_bytes();
+    let mut out = Vec::new();
+    for (at, _) in receiver.match_indices('(') {
+        let mut start = at;
+        while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+            start -= 1;
+        }
+        if start < at {
+            out.push(&receiver[start..at]);
+        }
+    }
+    out
+}
+
+/// The sites of the unresolved Go calls of a method in `moved` (by name,
+/// with the types that came to declare it or no longer do) in unchanged
+/// files that resolution may now settle otherwise, however many share the
+/// name. A call is retried when its receiver may be read as a type reaching
+/// the method: its file names a type or value of [`Reach::layer`] for its
+/// receiver's dots (a parameter, local, method receiver or assertion
+/// written with the type, a package-level value or field declared with it,
+/// a type embedding it), a call on its way returns such a type, or its
+/// receiver shares a word with the type's name (a guess by the receiver's
+/// name); and when its receiver is a local named like a standard-library
+/// package, which calls the project's one method of the name whatever its
+/// type ([`GoFileScopes::is_stdlib_named_local_call`]). Each file is read
+/// once, through the scope reader resolution uses.
+fn waiting_sites<'r>(
+    store: &Store,
+    project_root: &Path,
+    max_file_size: u64,
+    rows: impl IntoIterator<Item = &'r HeadRow>,
+    moved: &BTreeMap<String, BTreeSet<String>>,
+    unchanged: &impl Fn(&str) -> bool,
+) -> Result<Vec<FileReferenceSite>> {
+    let members: Vec<String> = moved.keys().cloned().collect();
+    let waiting: Vec<_> = store
+        .unresolved_refs_of_language_by_members(Language::Go, &members)?
+        .into_iter()
+        .filter(|reference| unchanged(&reference.file_path))
+        .collect();
+    let mut sites = Vec::new();
+    if waiting.is_empty() {
+        return Ok(sites);
+    }
+    let mut reach = Reach::of(rows);
+    let mut files: HashMap<String, Option<WaitingFile>> = HashMap::new();
+    let mut results: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for reference in waiting {
+        let Some((receiver, member)) = reference.reference_name.rsplit_once('.') else {
+            continue;
+        };
+        let Some(owners) = moved.get(member) else {
+            continue;
+        };
+        let file = files.entry(reference.file_path.clone()).or_insert_with(|| {
+            read_text(project_root, &reference.file_path, max_file_size).map(WaitingFile::of)
+        });
+        // A file the lane can't read is retried: resolution reads what it
+        // can of it.
+        let mut retry = match file.as_mut() {
+            None => true,
+            Some(file) => file.scopes().is_stdlib_named_local_call(
+                &reference.reference_name,
+                reference.line,
+                reference.col,
+            ),
+        };
+        // A receiver of `n` dots is declared with a type `n + 1` layers out:
+        // `s` holds a type of the first layer, or is a value declared with
+        // one, which is in the second.
+        let depth = receiver.matches('.').count() + 1;
+        for owner in owners {
+            if retry {
+                break;
+            }
+            if go_receiver_may_name_type(receiver, owner) {
+                retry = true;
+                break;
+            }
+            let layer = reach.layer(owner, depth);
+            if file.as_ref().is_some_and(|file| file.names_any(layer)) {
+                retry = true;
+                break;
+            }
+            for called in called_names(receiver) {
+                if !results.contains_key(called) {
+                    let returned = store
+                        .nodes_by_name(called)?
+                        .into_iter()
+                        .filter(|node| {
+                            node.language == Language::Go
+                                && matches!(node.kind, NodeKind::Function | NodeKind::Method)
+                        })
+                        .filter_map(|node| node.return_type)
+                        .collect();
+                    results.insert(called.to_string(), returned);
+                }
+                if results[called]
+                    .iter()
+                    .any(|returned| layer.contains(returned))
+                {
+                    retry = true;
+                    break;
+                }
+            }
+        }
+        if retry {
+            sites.push(FileReferenceSite {
+                file_path: reference.file_path,
+                site: Some(ReferenceSite {
+                    from_node_id: reference.from_node_id,
+                    line: reference.line,
+                    col: reference.col,
+                }),
+            });
+        }
+    }
+    Ok(sites)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -366,6 +693,7 @@ mod tests {
             Change {
                 old_row: old,
                 new_row: new,
+                ..Change::default()
             },
         );
         changes
@@ -400,6 +728,44 @@ mod tests {
             closure(&embeds, &BTreeSet::from(["server".to_string()])),
             BTreeSet::from(["BaseAPI", "Logger", "server"].map(str::to_string))
         );
+    }
+
+    #[test]
+    fn the_reach_follows_embeddings_whole_and_one_field_or_value_a_layer() {
+        let rows = [
+            row(vec![
+                entry("Store", &[], &["Store"], "a"),
+                entry("Mid", &["Store"], &["Mid", "Store"], "b"),
+                entry("Outer", &["Mid"], &["Mid", "Outer"], "c"),
+                entry("Server", &[], &["Server", "Store"], "d"),
+                entry("App", &[], &["App", "Server"], "e"),
+                entry("st", &[], &["Store"], "f"),
+            ]),
+            row(vec![entry("Other", &[], &["Other"], "g")]),
+        ];
+        let mut reach = Reach::of(rows.iter());
+        let names = |set: &BTreeSet<String>| set.iter().cloned().collect::<Vec<_>>();
+        assert_eq!(names(reach.layer("Store", 0)), ["Mid", "Outer", "Store"]);
+        assert_eq!(
+            names(reach.layer("Store", 1)),
+            ["Mid", "Outer", "Server", "Store", "st"]
+        );
+        assert_eq!(
+            names(reach.layer("Store", 2)),
+            ["App", "Mid", "Outer", "Server", "Store", "st"]
+        );
+        assert_eq!(
+            names(reach.layer("Store", 5)),
+            names(reach.layer("Store", 2))
+        );
+        assert_eq!(names(reach.layer("Other", 3)), ["Other"]);
+    }
+
+    #[test]
+    fn a_receiver_calls_the_names_before_its_parentheses() {
+        assert_eq!(called_names("openDB()"), ["openDB"]);
+        assert_eq!(called_names("db.Open().Tx()"), ["Open", "Tx"]);
+        assert!(called_names("s.db").is_empty());
     }
 
     #[test]

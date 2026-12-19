@@ -8263,18 +8263,19 @@ pub fn go_receiver_named_after_its_type_reaches_a_method_the_type_gains_past_the
 }
 
 /// A call on what a function of the package returns reaches the method the
-/// result's type gains, however many parked calls share the tail.
+/// result's type gains, however many parked calls share the tail. The
+/// function's name shares no word with the type's.
 pub fn go_call_result_receiver_reaches_a_method_its_type_gains_past_the_tail_ceiling() -> Case {
     Case::new(Change::AddCompetitor, &[Language::Go])
         .file("go.mod", "module example.com/app\n\ngo 1.22\n")
         .file("remote/remote.go", GO_REMOTE_FETCH)
         .file(
             "h/store.go",
-            "package h\n\ntype Store struct{}\n\nfunc newStore() *Store { return nil }\n",
+            "package h\n\ntype Store struct{}\n\nfunc openDB() *Store { return nil }\n",
         )
         .file(
             "h/use.go",
-            "package h\n\nfunc Use() {\n\tnewStore().Fetch()\n}\n",
+            "package h\n\nfunc Use() {\n\topenDB().Fetch()\n}\n",
         )
         .file("noise/noise.go", UNTYPED_FETCH_CALLS.as_str())
         .write("h/fetch.go", "package h\n\nfunc (s *Store) Fetch() {}\n")

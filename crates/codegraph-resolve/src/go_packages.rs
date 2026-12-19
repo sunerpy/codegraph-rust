@@ -1472,6 +1472,46 @@ pub(crate) fn is_go_asserted_local(
         .is_some_and(|written| go_written_type(&written, reference, context).is_some())
 }
 
+/// A Go file's parameters and locals as resolution reads them, from the same
+/// scope reader resolution builds for the file's text, for a sync's Go lane:
+/// which calls go through a local named like a standard-library package, a
+/// call [`match_go_stdlib_named_local_call`] resolves by the methods the
+/// project declares, not by the local's type.
+pub struct GoFileScopes {
+    index: crate::go_scope::GoScopeIndex,
+}
+
+impl GoFileScopes {
+    /// Read a Go file's text.
+    pub fn read(source: &str) -> Self {
+        Self {
+            index: crate::go_scope::GoScopeIndex::read(source),
+        }
+    }
+
+    /// Whether a dotted call `reference_name` written at `line` (1-based),
+    /// `column` goes through a parameter or local named like a
+    /// standard-library package ([`is_go_project_local_call`]'s first test:
+    /// `context` in `context.IsAuthenticated()` after `context :=
+    /// NewSecurityContext()`).
+    pub fn is_stdlib_named_local_call(&self, reference_name: &str, line: i64, column: i64) -> bool {
+        reference_name.split_once('.').is_some_and(|(name, _)| {
+            !name.is_empty()
+                && crate::resolver::is_go_stdlib_package(name)
+                && self.index.local_decl(name, line, column).is_some()
+        })
+    }
+}
+
+/// Whether a Go call written through `receiver` may be guessed by its name
+/// to be a method of the type `owner`: the receiver shares a word with the
+/// type's name, the test every guess by the receiver's name makes first
+/// (`receiver_names_owner`, receiver words).
+pub fn go_receiver_may_name_type(receiver: &str, owner: &str) -> bool {
+    let owner = crate::kotlin_scope::OwnerWords::of(owner);
+    crate::kotlin_scope::shares_owner_word(receiver, &owner)
+}
+
 /// The project packages a Go file dot-imports (`import .
 /// "example.com/app/storage"`), by directory: their names it reads bare
 /// (upstream `goDotImportDirs`).
