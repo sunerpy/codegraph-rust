@@ -2358,9 +2358,10 @@ pub fn head_row_key(file_path: &str) -> String {
 
 /// One Go type declaration as resolution reads its text: what it embeds (by
 /// name), every name it mentions, a digest of the text itself, so a sync
-/// tells a changed field type from an unchanged one, and the import path
-/// each package qualifier it writes (`dep` in `dep.Manager`) binds in its
-/// file, so a sync tells a retargeted import too.
+/// tells a changed field type from an unchanged one, and the import paths
+/// each package qualifier it writes (`dep` in `dep.Manager`) is bound to in
+/// its file, so a sync tells a retargeted import too, and a second import
+/// listed under the qualifier.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct HeadEntry {
     pub name: String,
@@ -2407,12 +2408,7 @@ impl HeadRow {
                 embeds.dedup();
                 let mut imports: Vec<String> = written_qualifiers(&declaration)
                     .into_iter()
-                    .filter_map(|qualifier| {
-                        file_imports
-                            .iter()
-                            .find(|import| import.local_name == qualifier)
-                            .map(|import| format!("{qualifier}={}", import.source))
-                    })
+                    .flat_map(|qualifier| bound_imports(qualifier, &file_imports))
                     .collect();
                 imports.sort();
                 imports.dedup();
@@ -2451,12 +2447,7 @@ impl HeadRow {
                 .join("\n");
             let mut imports: Vec<String> = written_qualifiers(&spec)
                 .into_iter()
-                .filter_map(|qualifier| {
-                    file_imports
-                        .iter()
-                        .find(|import| import.local_name == qualifier)
-                        .map(|import| format!("{qualifier}={}", import.source))
-                })
+                .flat_map(|qualifier| bound_imports(qualifier, &file_imports))
                 .collect();
             imports.sort();
             imports.dedup();
@@ -2484,6 +2475,17 @@ impl HeadRow {
     pub fn decode(value: &str) -> Option<Self> {
         serde_json::from_str(value).ok()
     }
+}
+
+/// `qualifier=import path` for each of a file's imports listed under
+/// `qualifier`: every one, since a name more than one import is listed
+/// under names no package from outside the project.
+fn bound_imports(qualifier: &str, file_imports: &[ImportMapping]) -> Vec<String> {
+    file_imports
+        .iter()
+        .filter(|import| import.local_name == qualifier)
+        .map(|import| format!("{qualifier}={}", import.source))
+        .collect()
 }
 
 /// The identifiers a declaration's text writes right before a `.` and
@@ -2704,6 +2706,26 @@ mod tests {
         let retargeted = HeadRow::of(&text.replace("store1", "store2"), &nodes);
         assert_eq!(retargeted.entries[0].digest, row.entries[0].digest);
         assert_ne!(retargeted.entries[0], row.entries[0]);
+        // A second import listed under the qualifier is another entry too.
+        let twice = HeadRow::of(
+            &text.replace(
+                "import dep \"example.com/app/store1\"",
+                "import (\n\tdep \"example.com/app/store1\"\n\tdep \"example.com/app/store2\"\n)",
+            ),
+            &nodes
+                .iter()
+                .cloned()
+                .map(|mut node| {
+                    node.start_line += 3;
+                    node.end_line += 3;
+                    node
+                })
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            twice.entries[0].imports,
+            ["dep=example.com/app/store1", "dep=example.com/app/store2"]
+        );
         assert_eq!(HeadRow::decode(&row.encode()), Some(row));
     }
 
