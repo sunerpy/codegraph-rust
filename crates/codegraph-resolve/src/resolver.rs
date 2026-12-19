@@ -1499,6 +1499,7 @@ pub(crate) fn target_is_visible_across_files(
             | Language::CSharp
             | Language::Swift
             | Language::Scala
+            | Language::Dart
             | Language::Php
     ) && target.visibility.as_deref() == Some("private")
     {
