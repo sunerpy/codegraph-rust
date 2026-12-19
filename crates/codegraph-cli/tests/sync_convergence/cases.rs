@@ -9062,6 +9062,44 @@ pub fn go_stdlib_named_local_call_drops_its_method_once_its_sources_dot_import_m
         .no_edge_after("function stop", "calls", "method Logger::Info")
 }
 
+const GO_GET_SLOGGER_NON_ASCII_PROJECT: &str =
+    "package global\n\nfunc GetSloggerÜ() *Logger { return nil }\n";
+
+const GO_GET_SLOGGER_NON_ASCII_OUTSIDE: &str = "package global\n\nimport \"go.uber.org/zap\"\n\nfunc GetSloggerÜ() *zap.SugaredLogger { return nil }\n";
+
+/// A local bound on a line of several statements from a function whose
+/// name holds a letter outside ASCII after its first.
+const GO_STOP_LOGGING_NON_ASCII: &str = "package cmd\n\nimport \"example.com/app/global\"\n\nfunc stop() {\n\ta, b := 1, 2; _ = a + b; log := global.GetSloggerÜ(); log.Info(\"stopped\")\n}\n";
+
+/// A local named like a standard-library package, bound from a function
+/// whose name holds a letter outside ASCII, drops its package's method once
+/// that function is declared to return a type from outside the project.
+pub fn go_stdlib_named_local_from_a_non_ascii_function_drops_its_method_once_its_source_returns_an_outside_type()
+-> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("global/logger.go", GO_GLOBAL_LOGGER)
+        .file("global/get.go", GO_GET_SLOGGER_NON_ASCII_PROJECT)
+        .file("cmd/web.go", GO_STOP_LOGGING_NON_ASCII)
+        .write("global/get.go", GO_GET_SLOGGER_NON_ASCII_OUTSIDE)
+        .edge_before("function stop", "calls", "method Logger::Info")
+        .no_edge_after("function stop", "calls", "method Logger::Info")
+}
+
+/// The same local reaches the method once the function is declared to
+/// return the project's type in place of an outside one.
+pub fn go_stdlib_named_local_from_a_non_ascii_function_reaches_its_method_once_its_source_returns_a_project_type()
+-> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("global/logger.go", GO_GLOBAL_LOGGER)
+        .file("global/get.go", GO_GET_SLOGGER_NON_ASCII_OUTSIDE)
+        .file("cmd/web.go", GO_STOP_LOGGING_NON_ASCII)
+        .write("global/get.go", GO_GET_SLOGGER_NON_ASCII_PROJECT)
+        .no_edge_before("function stop", "calls", "method Logger::Info")
+        .edge_after("function stop", "calls", "method Logger::Info")
+}
+
 /// Upstream #2150 (W4-SW-04): a message to `self` reaches the sender's
 /// hierarchy, so it follows a middle class's superclass changed in another
 /// file.

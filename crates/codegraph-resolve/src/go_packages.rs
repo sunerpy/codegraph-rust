@@ -2885,6 +2885,10 @@ mod tests {
             "package cmd\n\nfunc f() {\n\tvar (\n\t\tlog, err = global.Pair()\n\t\tpath = filepath.Join(\"a\")\n\t)\n\tvar context, cancel = global.WithCancel(); _ = cancel\n}\n",
             "package cmd\n\nfunc f() {\n\tif log := newLogger(); log != nil {\n\t\tlog.Info()\n\t}\n\tfor context := range global.All() {\n\t}\n\tbytes := bufio.NewScanner(r); sort := own()\n}\n",
             "package cmd\n\nvar (\n\tlog = global.GetSlogger()\n\ttime, errors = global.Clock(), 1\n)\n",
+            // Function names with a letter, a combining mark or a full-width
+            // digit outside ASCII after their first letter.
+            "package cmd\n\nfunc f() {\n\ta, b := 1, 2; _ = a + b; log := global.GetSloggerÜ(); log.Info(\"x\")\n}\n",
+            "package cmd\n\nfunc f() {\n\tcontext := global.Ope\u{301}n１(); _ = context\n\tvar url = newURLÜ()\n\tsort := própria(); _ = sort\n}\n",
         ];
         let mut records = 0;
         for text in texts {
@@ -2909,7 +2913,7 @@ mod tests {
             }
         }
         // The texts hold the bindings they are written for.
-        assert!(records >= 15, "{records} records");
+        assert!(records >= 19, "{records} records");
         // And it reads no binding where the line writes none.
         let functions = std::collections::BTreeSet::from(["New".to_string(), "Get".to_string()]);
         for text in [
