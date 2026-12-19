@@ -278,7 +278,8 @@ fn detach(command: &mut Command) {
 /// inheritable for that one spawn and never reads the flag of the originals.
 /// So the flag is never restored (restoring it would let a spawn on another
 /// thread inherit the pipes again). libuv's `uv_disable_stdio_inheritance` does
-/// the same. A failure leaves the handle as it was.
+/// the same for the standard handles (it also clears the CRT descriptors passed
+/// in `lpReserved2`). A failure leaves the handle as it was.
 #[cfg(windows)]
 fn keep_standard_handles_out_of_children() {
     use std::os::windows::io::AsRawHandle as _;

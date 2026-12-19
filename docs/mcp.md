@@ -1387,14 +1387,16 @@ The daemon exits when its real host (the IDE or agent running `serve --mcp`)
 dies, detected via `host_pid` liveness; raw parent-pid divergence is not used
 for this check because a deliberately daemonized process legitimately reparents
 to `init`. The daemon's standard streams are the null device and the daemon
-log, so it holds none of the pipes the host gave the session that started it.
+log, so it holds none of the pipes the host gave the session that started it
+for its standard streams. Other descriptors the session inherited from the host
+without close-on-exec still pass to the daemon, and stay open until it exits.
 
 On Windows the daemon starts detached, with no console and in a process group
 of its own. Before it starts the daemon, the session makes its own standard
 handles uninheritable, so the daemon holds none of the pipes the host gave the
-session either: the host sees them close when the session exits while the
-daemon runs on. Other handles the host let the session inherit still pass to
-the daemon, and stay open until it exits.
+session for its standard streams: the host sees them close when the session
+exits while the daemon runs on. Other handles the host let the session inherit
+still pass to the daemon, and stay open until it exits.
 
 On Windows a session has no parent pid to watch, so a proxied session ends when
 its host closes its stdin; a host pid of 0 is never taken for a host that
