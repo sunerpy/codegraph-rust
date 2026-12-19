@@ -2026,7 +2026,43 @@ to match.
   pascal golden pins one such edge: `Begins.pas`'s `Paint(1)` in `Click`
   links `Marks.pas`'s `TEditor::Paint` (0.9, `exact-match`), where colby at
   `73c6cff6` leaves `Paint` unresolved. Porting #3471 removes it, and the
-  pascal golden is regenerated with that port.
+  pascal golden is regenerated with that port. On HeidiSQL `48aaabb0`
+  (fresh indexes before and after a routine's implementation stopped
+  making a second node, G19), 733 of the exact-match calls that rose to
+  0.9 (536 from 0.4, 197 from 0.7) reach a unit the calling file does not
+  `uses`, and no ancestor of the calling class: RTL and Windows names
+  (`Point`, `Assert`, `StringReplace`, `MulDiv`) link namesakes, most of
+  them in `VirtualTrees.FMX.pas` and `SynEditMiscProcs.pas`. Their targets
+  were the same before, at 0.4 or 0.7; they rose because the name now has
+  one node. A Pascal 0.9 says that the name has one node in the project,
+  not that its unit is visible from the call. Two limitations shared with
+  colby at `461a5d87` touch the same calls. A class or record helper's
+  methods (`TFormStyleHookHelper = class helper for TFormStyleHook`) have
+  no node: the helper's declaration makes none for them, and their dotted
+  implementations make none either, so a call to one stays unresolved (101
+  methods on HeidiSQL without any node, 97 of them helpers'). And the
+  file's routine index is built once, at its first routine body, so a
+  class declared after that is not in it: its method's body falls back to
+  the short name and goes to another class's namesake
+  (`TWideCharPropertyFiler.WriteData`'s body under
+  `TUnicodeStrings::WriteData`; 27 call lines on HeidiSQL, `walker.rs`).
+- **Pascal class heads (G20).** A class or interface head the tree reads
+  with an error names no parent, also when a comment or a `{$…}` directive
+  comes before the error: `class sealed(TBase)` (`tree-sitter-pascal` has
+  no `sealed`), `class {$IFDEF X}sealed{$ENDIF}(TBase)` and a parent list a
+  conditional splits, `class({$IFDEF X}TA{$ELSE}TB{$ENDIF})`. colby at
+  `461a5d87` names every parent `typeref` the tree still finds in such a
+  head, the first as `extends` (`extends TBase`, and `extends TB` for the
+  conditional list). An error in the class body after a clean head leaves
+  the head's parents in both. An interface head's parent is `extends`
+  (`IChild = interface(IParent)`) in the port, where colby reads parents
+  only from a class head. A generic parent is named without its type
+  arguments (`TList<Integer>` is `TList`), where colby names the parent's
+  text with them. The trade-off: the port loses a real parent where the
+  grammar misreads only a modifier (`sealed`), and in return names no
+  parent from a head the tree recovered from, such as the one branch of a
+  conditional list it happened to keep (`walker.rs`,
+  `pascal_head_reads_cleanly`, `pascal_parent_name`).
 
 ### Synthesis
 
