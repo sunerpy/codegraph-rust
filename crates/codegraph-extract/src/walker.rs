@@ -231,33 +231,30 @@ fn is_member_shaped_callee(node: SyntaxNode<'_>) -> bool {
 }
 
 /// The name of a Swift member call written after an infix `+`, `-`, `*`,
-/// `/` or `%`, or after a prefix operator (`a + b.c()`, `!flag.b()`), named
-/// as tree-sitter-swift 0.7.3 named it. 0.7.4 parses such a call as a call
-/// of the operator expression whose right operand is the member access
-/// (`(a + b.c)()`, `(!flag.b)()`), and, after `try`, `try?` or `try!` and an
-/// infix operator, as a call of the `try` expression around it
-/// (`(try a + b.c)()`); 0.7.3 parsed
-/// it as a member access on that expression (`(a + b).c()`, `(!flag).b()`,
-/// `(try a + b).c()`), so the call kept the method's name, with the last
-/// segment of a receiver chain before it (`a + b.c.d()` calls `c.d`) and
-/// never the name written right after the operator, which was part of that
-/// expression. `None` for any other callee: one with no such operator (a
-/// `try` alone), one whose right operand is no member access
-/// (`!isReady()`), and an implicit member's `.success(x)`, a prefix
-/// expression with no operator.
+/// `/` or `%` (`a + b.c()`, `a + -b.c()`), named as tree-sitter-swift 0.7.3
+/// named it. 0.7.4 parses such a call as a call of the operator expression
+/// whose right operand is the member access (`(a + b.c)()`), and, after
+/// `try`, `try?` or `try!`, as a call of the `try` expression around it
+/// (`(try a + b.c)()`, the `try` stripped before this reads it,
+/// [`peel_swift_call_wrappers`]); 0.7.3 parsed it as a member access on that
+/// expression (`(a + b).c()`), so the call kept the method's name, with the
+/// last segment of a receiver chain before it (`a + b.c.d()` calls `c.d`)
+/// and never the name written right after the operator, which was part of
+/// that expression. A prefix operator after the infix one (`a + -b.c()`) is
+/// read through. `None` for any other callee: one with no infix operator,
+/// and one whose right operand is no member access (`a + f()`).
 fn swift_call_after_operator(func: SyntaxNode<'_>, source: &str) -> Option<String> {
     let mut operand = func;
     let mut after_operator = false;
     loop {
         operand = match operand.kind() {
-            // The `try` comes before the operators it covers.
-            "try_expression" if !after_operator => child_by_field(operand, "expr")?,
             "additive_expression" | "multiplicative_expression" => {
                 after_operator = true;
                 child_by_field(operand, "rhs")?
             }
-            "prefix_expression" if child_by_field(operand, "operation").is_some() => {
-                after_operator = true;
+            "prefix_expression"
+                if after_operator && child_by_field(operand, "operation").is_some() =>
+            {
                 child_by_field(operand, "target")?
             }
             _ => break,
@@ -277,6 +274,42 @@ fn swift_call_after_operator(func: SyntaxNode<'_>, source: &str) -> Option<Strin
         Some(segment) => format!("{segment}.{method}"),
         None => method,
     })
+}
+
+/// Whether `node` is a Swift wrapper that leaves a call's target the same
+/// (upstream #2686 `isSwiftCallWrapper`): `try`, `await`, or a prefix
+/// operator other than an implicit member's `.` (`.success(x)`, whose dot is
+/// part of the name). tree-sitter-swift 0.7.4 wraps a prefix operator around
+/// the member access or name written after it (`!store.contains(id)` is a
+/// call of `!store.contains`), and `try` / `await` before a chain around the
+/// part before its last call (`try! A().b()` is `.b()` on `try! A()`).
+fn is_swift_call_wrapper(node: SyntaxNode<'_>) -> bool {
+    match node.kind() {
+        "try_expression" | "await_expression" => true,
+        "prefix_expression" => {
+            child_by_field(node, "operation").is_some_and(|operation| operation.kind() != ".")
+        }
+        _ => false,
+    }
+}
+
+/// [`is_swift_call_wrapper`] wrappers stripped off a Swift callee or
+/// receiver (upstream `peelSwiftCallWrappers`): each step goes one node down,
+/// so the work is bounded by the expression's depth.
+fn peel_swift_call_wrappers(node: SyntaxNode<'_>) -> SyntaxNode<'_> {
+    let mut current = node;
+    while is_swift_call_wrapper(current) {
+        let field = if current.kind() == "prefix_expression" {
+            "target"
+        } else {
+            "expr"
+        };
+        let Some(inner) = child_by_field(current, field) else {
+            break;
+        };
+        current = inner;
+    }
+    current
 }
 
 /// A Dart member access through `?.` (`x?.m`), whose `object` and
@@ -7299,9 +7332,23 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
         } else {
             node
         };
-        // A Swift member call after an infix or prefix operator, which
-        // tree-sitter-swift 0.7.4 parses as a call of the operator expression
-        // or, after an infix operator, of the `try` before it.
+        // #2686 — a Swift call through a prefix operator, `try` or `await`
+        // calls what it would without them: `!isReady()` calls `isReady`,
+        // `!store.contains(id)` calls `store.contains`. An operator applied
+        // to a parenthesized value (`-(a + b)`) leaves the call no callee
+        // node, only its arguments, which name nothing it calls; `!(x)`
+        // keeps its `!` callee (a project may declare a `prefix func !`).
+        let func = if self.spec.language() == Language::Swift {
+            if func.is_some_and(|func| func.kind() == "call_suffix") {
+                return;
+            }
+            func.map(peel_swift_call_wrappers)
+        } else {
+            func
+        };
+        // A Swift member call after an infix operator, which
+        // tree-sitter-swift 0.7.4 parses as a call of the operator
+        // expression, after `try` too (the wrappers above stripped).
         if self.spec.language() == Language::Swift
             && let Some(name) = func.and_then(|func| swift_call_after_operator(func, self.source))
         {
@@ -7336,6 +7383,10 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                         .map(|receiver| {
                             if ts_js {
                                 peel_ts_js_receiver(receiver)
+                            } else if self.spec.language() == Language::Swift {
+                                // #2686 — `try! A().b()` is `.b()` on
+                                // `try! A()`: the receiver is `A()`.
+                                peel_swift_call_wrappers(receiver)
                             } else if self.spec.language() == Language::Dart {
                                 // `(ref) => ref.read(p)`, read as `.read(p)` on
                                 // `(ref) => ref` (upstream #2375 `dartReceiverOf`).
