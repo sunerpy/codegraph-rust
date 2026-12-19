@@ -61,6 +61,7 @@ reextract_corpora!(
     mobile,
     nix,
     objc,
+    pascal,
     php,
     python,
     python_bases,
