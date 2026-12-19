@@ -160,8 +160,8 @@ and ambiguous receiver shapes remain unresolved.
 
 15 of the 17 supported languages produce edge sets BYTE-IDENTICAL to colby 1.0.1
 for the function_ref feature (TS/JS/TSX/JSX, Python, Go, Rust, C, C++, Java,
-Kotlin, Ruby, PHP, C#, Swift, Scala, Lua/Luau). The following two carry minor,
-pre-existing grammar-modeling divergences ORTHOGONAL to function_ref:
+Kotlin, Ruby, PHP, C#, Swift, Scala, Lua/Luau). Dart carries a minor,
+pre-existing grammar-modeling divergence ORTHOGONAL to function_ref:
 
 - **Dart** — colby's Dart extractor sets `functionTypes: ['function_signature']`,
   so its generic walker descends into a `function_declaration`'s body at FILE
@@ -171,20 +171,17 @@ pre-existing grammar-modeling divergences ORTHOGONAL to function_ref:
   enclosing-function fnRef edge. This is a function-node-modeling difference that
   predates function_ref; forcing the duplicate would require remodeling Dart
   function extraction (regression risk on existing Dart goldens).
-- **Pascal** — in `tree-sitter-pascal` a `defProc` nests the `declProc` header and
-  the `block` body as SIBLINGS, and `PascalSpec` has no `resolve_body` override
-  that reaches the sibling block, so procedure bodies are not walked under the
-  procedure's node-stack scope. A `@Handler` callback inside a procedure body is
-  therefore attributed to the FILE node rather than the enclosing procedure
-  (colby attributes it to the procedure). This is the same pre-existing
-  body-resolution limitation that leaves the port's regular Pascal in-body
-  `calls` edges unextracted — orthogonal to function_ref. colby left them
-  unextracted too at 1.0.1, but it now walks a routine's body under the routine
-  (G19 of the 2026-10-22 audit; rows 3 and 8 of
-  [`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md)).
 
-Neither is a Tier-3 allowlist rule on the validated mini golden (mini is
-TS/Python with no callbacks); they are recorded here as scoped follow-ups.
+Pascal differed here until a routine's body was walked under the routine (G19
+of the 2026-10-22 audit; rows 3 and 8 of
+[`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md)): in
+`tree-sitter-pascal` a `defProc` nests the `declProc` header and the `block`
+body as siblings, and the walker now reads that `block` under the routine's
+node, so a `@Handler` callback inside a procedure body is attributed to the
+procedure, as colby attributes it.
+
+It is not a Tier-3 allowlist rule on the validated mini golden (mini is
+TS/Python with no callbacks); it is recorded here as a scoped follow-up.
 
 ## Task 22 — MCP tool output (Tier-2 text-formatting differences)
 

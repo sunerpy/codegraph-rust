@@ -121,6 +121,20 @@ classifications:
   newline appended, which only the parser reads, because the grammar's 1.1.0
   scanner does not return on a trailing `@` or annotation; node positions and
   text still come from the original;
+- Pascal source (`.pas`, `.dpr`, `.dpk`, `.lpr` and a Pascal `.inc`) passes a
+  preparse that blanks, byte for byte with line breaks kept, the Delphi syntax
+  `tree-sitter-pascal` does not read: a routine parameter's attribute
+  (`const [ref] A`), a `for var` loop's inline variable and its type, a
+  property override without a type (`property OwnsObjects;`), the directives
+  of a conditional after a routine's header that holds no whole body, a
+  second branch's `begin` that a conditional opens twice and an assembler
+  body beside a Pascal one, an anonymous record's fields (its `record` written
+  over by `string`), a re-raise and a label that ends its block; the
+  directives of alternative statements where one goes become `begin`, `;`
+  and `end`. Offsets and lines are kept, a node id's UTF-16 column is counted
+  in the source as written, and a signature shows the attribute; a text whose
+  fixes would cost more steps than a budget in proportion to its length is
+  parsed as written; revisit it when the grammar learns them;
 - a JavaScript or JSX file whose leading comments carry Flow's `@flow` pragma
   (not `@noflow`) is TSX, parsed with the TSX grammar after the TypeScript
   spec's preparse blanks Flow-only syntax in `.js`, `.jsx`, `.mjs` and `.cjs`
