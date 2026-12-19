@@ -98,9 +98,12 @@ thread_local! {
 /// builds compile nothing. A loop over a file's nodes, offsets or texts
 /// counts each item, one over a node's scopes each scope, one over the
 /// targets or namesakes of a name each of them, and a text read counts its
-/// bytes. The tests bound the steps by the files and namesakes, and a
-/// line's joining by its text, so a test whose counted steps grow faster
-/// fails however loaded the machine is.
+/// bytes. The joined reading's test adds the steps the resolver counts in
+/// its `test-hooks` build (`codegraph_resolve::name_matcher::take_steps`:
+/// its word scans, and what `CppDeclarationsBegunAbove::first_line` reads
+/// of the line before a name). The tests bound the steps by the files and
+/// namesakes, and a line's joining by its text, so a test whose counted
+/// steps grow faster fails however loaded the machine is.
 macro_rules! step {
     ($n:expr) => {
         #[cfg(test)]
@@ -6088,14 +6091,17 @@ pub(crate) mod tests {
         }
     }
 
-    /// The steps [`receivers_reading`] takes on a function under six lines
-    /// whose seeded line writes `statements` names, each one of `names`
-    /// names of one width: after a `->` (`Iterator* q = nullptr; q->Next();
-    /// v00000->Next(); …`, every name past a `>` that closes no `<` of the
-    /// lines above, so none joins them), or listed after a type a line above
-    /// opens (`std::unique_ptr<ns::inner::` above `Iterator> it, v00000, …;`,
-    /// every name joining that line).
-    fn joining_steps(listed: bool, statements: usize, names: usize) -> usize {
+    /// The steps [`receivers_reading`] takes, with those the resolver
+    /// counts for it, on a function under six lines whose seeded line
+    /// writes `statements` names, each one of `names` names of one width:
+    /// after a `->` (`Iterator* q = nullptr; q->Next(); v00000->Next(); …`,
+    /// every name past a `>` that closes no `<` of the lines above, so none
+    /// joins them), or listed after a type a line above opens
+    /// (`std::unique_ptr<ns::inner::` above `Iterator> it, v00000, …;`,
+    /// every name joining that line). A block comment of `lead` bytes
+    /// starts the seeded line when `lead` is not 0 (white space as the line
+    /// is read).
+    fn joining_steps(listed: bool, statements: usize, names: usize, lead: usize) -> usize {
         let mut seeds = Seeds::default();
         seeds
             .targets
@@ -6103,22 +6109,29 @@ pub(crate) mod tests {
             .or_default()
             .push(target("ns::inner::Iterator", "ns/inner/iter2.h"));
         let name = |i: usize| format!("v{:05}", i % names);
+        let comment = if lead == 0 {
+            String::new()
+        } else {
+            format!("/*{}*/ ", "c".repeat(lead.saturating_sub(5)))
+        };
         let text = if listed {
             let list: String = (0..statements).map(|i| format!(", {}", name(i))).collect();
             format!(
-                "// one\n// two\n// three\n// four\nvoid Walk() {{\n  std::unique_ptr<ns::inner::\n      Iterator> it{list};\n}}\n"
+                "// one\n// two\n// three\n// four\nvoid Walk() {{\n  std::unique_ptr<ns::inner::\n      {comment}Iterator> it{list};\n}}\n"
             )
         } else {
             let calls: String = (0..statements)
                 .map(|i| format!(" {}->Next();", name(i)))
                 .collect();
             format!(
-                "#include \"glob.h\"\n// one\n// two\n// three\n// four\n// five\nvoid Walk() {{\n  Iterator* q = nullptr; q->Next();{calls}\n}}\n"
+                "#include \"glob.h\"\n// one\n// two\n// three\n// four\n// five\nvoid Walk() {{\n  {comment}Iterator* q = nullptr; q->Next();{calls}\n}}\n"
             )
         };
         STEPS.with(|steps| steps.set(0));
+        codegraph_resolve::name_matcher::take_steps();
         let receivers = receivers_reading(&[text.as_str()], &seeds);
-        let steps = STEPS.with(std::cell::Cell::get);
+        let steps =
+            STEPS.with(std::cell::Cell::get) + codegraph_resolve::name_matcher::take_steps();
         // Every name is given its line's reading, and a listed one the
         // joined text's too.
         for i in [0, names - 1] {
@@ -6150,17 +6163,27 @@ pub(crate) mod tests {
         for listed in [false, true] {
             // The same line with twice the names: about the same steps.
             let (half, whole) = (
-                joining_steps(listed, 4_000, 500),
-                joining_steps(listed, 4_000, 1_000),
+                joining_steps(listed, 4_000, 500, 0),
+                joining_steps(listed, 4_000, 1_000, 0),
             );
             assert!(
                 whole <= half * 5 / 4,
                 "{half} steps for 500 names, {whole} for 1000 (listed: {listed})"
             );
+            // So too after a long comment that starts the line, which is
+            // white space before every name.
+            let (half, whole) = (
+                joining_steps(listed, 4_000, 500, 64_000),
+                joining_steps(listed, 4_000, 1_000, 64_000),
+            );
+            assert!(
+                whole <= half * 5 / 4,
+                "{half} steps for 500 names after a comment, {whole} for 1000 (listed: {listed})"
+            );
             // Twice the names on a line twice as long: about twice the steps.
             let (half, whole) = (
-                joining_steps(listed, 1_000, 1_000),
-                joining_steps(listed, 2_000, 2_000),
+                joining_steps(listed, 1_000, 1_000, 0),
+                joining_steps(listed, 2_000, 2_000, 0),
             );
             assert!(
                 whole <= half * 5 / 2,

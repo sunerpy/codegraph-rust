@@ -52,6 +52,33 @@ use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
+#[cfg(feature = "test-hooks")]
+thread_local! {
+    /// The steps counted on this thread ([`step!`], [`take_steps`]).
+    static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts `$n` steps of the C/C++ line reading the sync's lane tests bound,
+/// in a `test-hooks` build only; other builds compile nothing. A scan of a
+/// text for a word ([`occurrences`]) counts the bytes it reads, and
+/// [`CppDeclarationsBegunAbove::first_line`] each byte it reads of the line
+/// before a receiver.
+macro_rules! step {
+    ($n:expr) => {
+        #[cfg(feature = "test-hooks")]
+        STEPS.with(|steps| steps.set(steps.get().saturating_add($n)));
+    };
+}
+
+/// The steps counted on this thread since the last call (`step!`), which
+/// starts the count again: the sync's C/C++ lane tests add them to their own,
+/// so the work the lane leaves to the resolver for each name counts too.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn take_steps() -> usize {
+    STEPS.with(|steps| steps.replace(0))
+}
+
 /// Ceiling on same-name candidates a proximity-SCORED strategy will rank
 /// (`AMBIGUOUS_NAME_CEILING`, upstream name-matcher; override
 /// `CODEGRAPH_AMBIGUOUS_NAME_CEILING`). Above it the scored strategies DECLINE
@@ -6173,10 +6200,10 @@ impl<'l> CppDeclarationsBegunAbove<'l> {
         } else {
             word_occurrences(line, receiver).next()?
         };
-        if line.as_bytes()[..at]
-            .iter()
-            .all(|&byte| byte.is_ascii_whitespace() || matches!(byte, b'*' | b'&'))
-        {
+        if line.as_bytes()[..at].iter().all(|&byte| {
+            step!(1);
+            byte.is_ascii_whitespace() || matches!(byte, b'*' | b'&')
+        }) {
             let above = index - 1;
             let type_line = *self
                 .type_line_above
@@ -7475,7 +7502,9 @@ pub(crate) fn occurrences<'t>(text: &'t str, needle: &'t str) -> impl Iterator<I
         if needle.is_empty() || from > text.len() {
             return None;
         }
-        let at = from + text[from..].find(needle)?;
+        let found = text[from..].find(needle);
+        step!(found.map_or(text.len() - from, |found| found + needle.len()));
+        let at = from + found?;
         from = at + step;
         Some(at)
     })
