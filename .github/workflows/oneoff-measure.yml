@@ -1,0 +1,309 @@
+# One-off measurement, never merged. .github/oneoff/change.bundle carries the
+# commits under test. Release builds of the base, round 4's candidate (prev,
+# attribution only) and the candidate are timed with bench --ab (cold init,
+# sync-edit:1, and the cold init with 32 threads, recorded; each session run
+# again with prev as the baseline, recorded) and with ws_sync.py (each
+# corpus's three Go source edits, made and taken back, the most expensive
+# one judged, prev an attribution arm; and, recorded, every second .go file
+# removed and written back), and lane_first_sync_go.py times the
+# candidate's first sync on the base's index (the go_heads lane's VERSION
+# 1 -> 2, recorded, OD-C99), on two Go corpora (gin and prometheus
+# discovery/, added to the bench registry in this checkout only), each
+# corpus's cells split over two jobs; each corpus gets a fresh init with each
+# build (database sizes recorded), the canonical diff of the base's and the
+# candidate's graphs with every row named, prev's against the candidate's and
+# the base's against prev's, a sync with no change against each judged side's
+# fresh init, the sync-edit:1 file's comment edit and every one of the three
+# Go edits (made and taken back) against fresh inits of the same trees; and
+# round 5's review constructs, generated Go trees whose type gains a method
+# that waiting calls name (recorded). Round 5 is a narrow confirmation: the
+# matrix names only some of these cells. The logs and reports are the
+# artifacts.
+name: One-off measurement
+
+on:
+  push:
+    branches: ["perf/b-go1-ab-*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: oneoff-b-go1-ab
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: never
+  ONEOFF_ANCHOR: 60af4c66382d3e27507ee19da44d194665259862
+  ONEOFF_BASE: 991877cb1677d1e33cb9b47de27196a15e991d2f
+  ONEOFF_PREV: d354a759e09b4c82ad5f12e902c49d4304ba3543
+  ONEOFF_HEAD: 64372c3fe5609529dbc3829b951d67d87aabf265
+  ONEOFF_BUNDLE_SHA256: d20c844d32e8ca1f681ea8828a79c31e4baface649f786a5073b8007adbec0a5
+
+jobs:
+  build:
+    name: release build (${{ matrix.side }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [parent, prev, candidate]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-09-12
+        with:
+          toolchain: 1.98.0
+          components: rustfmt,clippy,llvm-tools-preview
+
+      - name: Prepare
+        run: bash .github/oneoff/measure.sh prepare
+
+      - name: Build
+        run: bash .github/oneoff/measure.sh build-release "${{ matrix.side }}"
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bins-${{ matrix.side }}
+          path: ${{ env.ONEOFF_ROOT }}/bins-${{ matrix.side }}.tar
+          retention-days: 2
+          compression-level: 1
+          if-no-files-found: error
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: buildlog-${{ matrix.side }}-a${{ github.run_attempt }}
+          path: ${{ env.ONEOFF_ROOT }}/out
+          retention-days: 7
+          if-no-files-found: warn
+
+  measure:
+    name: ${{ matrix.tag }}
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tag: gin
+            corpus: gin
+            cells: graph,sync,abprev,conv
+            conv: sync
+            construct: none
+          - tag: gin-edit
+            corpus: gin
+            cells: bigfn,newmeth
+            conv: none
+            construct: none
+          - tag: prometheus
+            corpus: prometheus
+            cells: graph,sync,abprev,conv
+            conv: sync
+            construct: none
+          - tag: prometheus-edit
+            corpus: prometheus
+            cells: newmeth
+            conv: none
+            construct: none
+          - tag: construct-20000
+            corpus: none
+            cells: construct
+            conv: none
+            construct: distinct:20000
+          - tag: construct-small
+            corpus: none
+            cells: construct
+            conv: none
+            construct: distinct:5000,wide:100
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Prepare
+        run: bash .github/oneoff/measure.sh prepare
+
+      - name: Download the parent's build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bins-parent
+          path: ${{ runner.temp }}/dl/parent
+
+      - name: Download round 4's candidate's build (attribution)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bins-prev
+          path: ${{ runner.temp }}/dl/prev
+
+      - name: Download the candidate's build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bins-candidate
+          path: ${{ runner.temp }}/dl/candidate
+
+      - name: Unpack
+        run: bash .github/oneoff/measure.sh unpack "$RUNNER_TEMP/dl"
+
+      - name: Fetch the corpus
+        if: matrix.corpus != 'none'
+        run: bash .github/oneoff/measure.sh fetch "${{ matrix.corpus }}"
+
+      - name: Graph diff
+        if: contains(format(',{0},', matrix.cells), ',graph,')
+        run: |
+          set +e
+          bash .github/oneoff/measure.sh graph "${{ matrix.corpus }}"
+          echo "graph exit $?"
+          exit 0
+
+      - name: A/B cold init
+        if: contains(format(',{0},', matrix.cells), ',init,')
+        run: |
+          set +e
+          bash .github/oneoff/measure.sh abcell "${{ matrix.corpus }}" init
+          echo "ab init exit $?"
+          exit 0
+
+      - name: A/B cold init with 32 threads (recorded, peak RSS)
+        if: contains(format(',{0},', matrix.cells), ',init32r,')
+        run: |
+          set +e
+          bash .github/oneoff/measure.sh abcell "${{ matrix.corpus }}" init32r
+          echo "ab init32r exit $?"
+          exit 0
+
+      - name: A/B sync-edit:1
+        if: contains(format(',{0},', matrix.cells), ',sync,')
+        run: |
+          set +e
+          bash .github/oneoff/measure.sh abcell "${{ matrix.corpus }}" sync
+          echo "ab sync exit $?"
+          exit 0
+
+      - name: A/B sync-edit:1 on the first Go file (recorded)
+        if: contains(format(',{0},', matrix.cells), ',syncgo,')
+        run: |
+          set +e
+          bash .github/oneoff/measure.sh abcell "${{ matrix.corpus }}" syncgo
+          echo "ab syncgo exit $?"
+          exit 0
+
+      - name: A/B sessions again with round 4's candidate as the baseline (attribution, recorded)
+        if: contains(format(',{0},', matrix.cells), ',abprev,')
+        env:
+          CELLS: ${{ matrix.cells }}
+          CORPUS: ${{ matrix.corpus }}
+        run: |
+          set +e
+          for tag in init init32r sync syncgo; do
+            case ",$CELLS," in
+              *",$tag,"*) ;;
+              *) continue ;;
+            esac
+            bash .github/oneoff/measure.sh abprev "$CORPUS" "$tag"
+            echo "ab $tag-prev exit $?"
+          done
+          exit 0
+
+      - name: Source edit, a package-level var of the most-mentioned type's file changes its type, made and taken back
+        if: contains(format(',{0},', matrix.cells), ',pkgvar,')
+        run: |
+          set +e
+          bash .github/oneoff/measure.sh semedit "${{ matrix.corpus }}" pkgvar
+          echo "semedit pkgvar exit $?"
+          exit 0
+
+      - name: Source edit, the most-imported package's struct gains a method of the most-parked call name, made and taken back
+        if: contains(format(',{0},', matrix.cells), ',newmeth,')
+        run: |
+          set +e
+          bash .github/oneoff/measure.sh semedit "${{ matrix.corpus }}" newmeth
+          echo "semedit newmeth exit $?"
+          exit 0
+
+      - name: Source edit, the largest .go file gains a one-line function, made and taken back
+        if: contains(format(',{0},', matrix.cells), ',bigfn,')
+        run: |
+          set +e
+          bash .github/oneoff/measure.sh semedit "${{ matrix.corpus }}" bigfn
+          echo "semedit bigfn exit $?"
+          exit 0
+
+      - name: Bulk delete, every second .go file removed and written back (recorded)
+        if: contains(format(',{0},', matrix.cells), ',delhalf,')
+        run: |
+          set +e
+          bash .github/oneoff/measure.sh semedit "${{ matrix.corpus }}" delhalf
+          echo "semedit delhalf exit $?"
+          exit 0
+
+      - name: First sync after the go_heads lane's VERSION change on the base's index, against the cold init (recorded, OD-C99)
+        if: contains(format(',{0},', matrix.cells), ',lanefirst,')
+        run: |
+          set +e
+          bash .github/oneoff/measure.sh lanefirst "${{ matrix.corpus }}"
+          echo "lanefirst exit $?"
+          exit 0
+
+      - name: Every Go edit, made and taken back, against fresh inits
+        if: contains(format(',{0},', matrix.cells), ',semconv,')
+        run: |
+          set +e
+          bash .github/oneoff/measure.sh semconv "${{ matrix.corpus }}"
+          echo "semconv exit $?"
+          exit 0
+
+      - name: Sync-edit files against fresh init
+        if: contains(format(',{0},', matrix.cells), ',conv,')
+        run: |
+          set +e
+          bash .github/oneoff/measure.sh conv "${{ matrix.corpus }}" "${{ matrix.conv }}"
+          echo "conv exit $?"
+          exit 0
+
+      - name: Constructed Go trees, a type gains the method waiting calls name in a new file, made and taken back (recorded)
+        if: contains(format(',{0},', matrix.cells), ',construct,')
+        env:
+          CONSTRUCT: ${{ matrix.construct }}
+        run: |
+          set +e
+          for spec in ${CONSTRUCT//,/ }; do
+            bash .github/oneoff/measure.sh construct "${spec%%:*}" "${spec##*:}"
+            echo "construct $spec exit $?"
+          done
+          exit 0
+
+      - name: Summarize
+        if: always()
+        run: |
+          set +e
+          if [ -z "${ONEOFF_ROOT:-}" ]; then
+            echo "::error::prepare did not finish"
+            exit 1
+          fi
+          bash .github/oneoff/measure.sh summarize measure "${{ matrix.cells }}" "${{ matrix.construct }}"
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: measure-${{ matrix.tag }}-a${{ github.run_attempt }}
+          path: ${{ env.ONEOFF_ROOT }}/out
+          retention-days: 7
+          if-no-files-found: warn
