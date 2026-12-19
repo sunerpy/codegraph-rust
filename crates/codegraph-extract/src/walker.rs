@@ -524,13 +524,18 @@ fn pascal_routine_index(nodes: &[Node]) -> HashMap<String, String> {
 /// a missing token or an error inside one: its children up to the `)` that
 /// closes its parent list, or, with no list, up to its first member. The
 /// body is not the head: a member the grammar does not read (`procedure
-/// Exec; safecall;`) leaves the parents the head names.
+/// Exec; safecall;`) leaves the parents the head names. A comment or a
+/// `{$…}` directive is no member: it is checked and passed over, so an
+/// error after it in the head still counts.
 fn pascal_head_reads_cleanly(node: SyntaxNode<'_>) -> bool {
     let mut cursor = node.walk();
     let mut in_parents = false;
     for child in node.children(&mut cursor) {
         if child.is_error() || child.is_missing() || child.has_error() {
             return false;
+        }
+        if child.is_extra() {
+            continue;
         }
         match child.kind() {
             "(" => in_parents = true,
