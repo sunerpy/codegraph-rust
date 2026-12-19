@@ -12719,6 +12719,12 @@ mod tests {
     /// `wty` and `sbg`, every step taken at once beside the project. Every
     /// link reads as before: the links are not read from a walk and a scan
     /// again, and nothing syncs or is watched again.
+    ///
+    /// notify 9's FSEvents backend may report the three links, made before
+    /// the watcher started, after it did: each such report reads the links
+    /// from a walk again and finds them as they were. So the walks are
+    /// counted from a baseline taken once the walk count stayed the same
+    /// for two rounds in a row.
     #[cfg(unix)]
     #[test]
     fn symlink_recheck_reads_nothing_new_of_a_link_led_to_a_target_pruned_alike() {
@@ -12730,8 +12736,17 @@ mod tests {
         }
         let (watcher, synced, full, counts, heard) = rechecking_watcher(dir.path());
         let rounds = || counts.rounds.load(AtomicOrdering::SeqCst);
-        let from = rounds();
-        let idle = wait_until(|| rounds() >= from + 2);
+        let walks = || counts.walks.load(AtomicOrdering::SeqCst);
+        // The round and the walk count when the count last changed.
+        let mut steady = (rounds(), walks());
+        let idle = wait_until(|| {
+            let walked = walks();
+            if walked != steady.1 {
+                steady = (rounds(), walked);
+            }
+            rounds() >= steady.0 + 2
+        });
+        let baseline = steady.1;
         fs::create_dir(outside.0.join("bz.next")).unwrap();
         fs::rename(outside.0.join("bz.next"), outside.0.join("bz")).unwrap();
         fs::write(outside.0.join("sbf.next"), "not a directory\n").unwrap();
@@ -12744,7 +12759,10 @@ mod tests {
         let from = rounds();
         let retargeted = wait_until(|| rounds() >= from + 5);
         watcher.stop();
-        assert!(idle && remade && retargeted, "the recheck ran");
+        assert!(
+            idle && remade && retargeted,
+            "the recheck ran, its walk count steady first"
+        );
         let reads = counts.reads.lock().unwrap().clone();
         for link in TARGET_PRUNED_LINKS {
             assert!(
@@ -12758,9 +12776,10 @@ mod tests {
             "every link reads as before"
         );
         assert_eq!(
-            counts.walks.load(AtomicOrdering::SeqCst),
+            walks() - baseline,
             0,
-            "the links were not read from a walk and a scan again"
+            "the links were not read from a walk and a scan again after the \
+             {baseline} walks before the targets changed"
         );
         assert_eq!(full.load(AtomicOrdering::SeqCst), 0, "no full sync");
         assert_eq!(syncs_past_the_fence(&synced), Vec::<Vec<String>>::new());
