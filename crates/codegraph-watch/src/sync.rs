@@ -11386,7 +11386,9 @@ pub(crate) mod tests {
 
     /// Rewrite the `js` control row of the index at `db` as an older engine
     /// wrote it: each file input that has a digest, by the sha256 of the
-    /// file's whole text.
+    /// file's whole text. A [`crate::control_inputs::TRIGGER`] and the
+    /// workspace member map are no file's digest, and an older engine wrote
+    /// them as this one does.
     fn write_whole_text_js_row(root: &Path, db: &Path) {
         let key = crate::control_inputs::ControlKind::Js.row_key();
         let store = Store::open(db).unwrap();
@@ -11396,7 +11398,12 @@ pub(crate) mod tests {
             .expect("the JS row");
         let mut row: BTreeMap<String, Option<String>> = serde_json::from_str(&row).unwrap();
         for (input, digest) in &mut row {
-            if digest.is_none() || input.starts_with("dir:") || Path::new(input).is_absolute() {
+            if digest.is_none()
+                || digest.as_deref() == Some(crate::control_inputs::TRIGGER)
+                || input == crate::control_inputs::WORKSPACE_MEMBERS_KEY
+                || input.starts_with("dir:")
+                || Path::new(input).is_absolute()
+            {
                 continue;
             }
             let text = fs::read(root.join(input)).unwrap();
