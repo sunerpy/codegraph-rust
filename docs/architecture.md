@@ -1227,7 +1227,10 @@ before it read both as global (past a keyword, `static ::ns::Slice`) and through
 that name, a variable right after `auto` taking its
 initializer's type rather than one,
 with the line after it and the lines a template argument list left open since
-the last statement end runs on to, through a typedef or using alias the file
+the last statement end runs on to, a declaration whose type a line above opens
+read also as the text receiver inference joins for it (by the resolver's own
+joining of up to six lines, so a qualifier that ends a line above counts),
+through a typedef or using alias the file
 writes of it, and on through the range-`for` loops over `auto` elements of
 such a receiver, a loop over a name taking the readings of that name's own
 declaration as the first template argument of a container, looked up from
@@ -1253,7 +1256,8 @@ Unicode white space count): a file is left alone when none of its or its same-st
 headers' nodes is in the type's namespace, no text writes a path through the
 namespace to the type or ends a using or a namespace alias with the
 namespace, no text writes the type `::`-qualified alone, as a template's
-member or after a first segment an alias or a using may bring in, and no
+member or after a first segment an alias or a using may bring in (that
+qualifier read on the name's own line), and no
 function, class or alias outside every scope that holds an unchanged C++
 class of the name in a header writes the name alone on its lines; when its
 own text writes the name next to a member access or as a qualifier of a name
