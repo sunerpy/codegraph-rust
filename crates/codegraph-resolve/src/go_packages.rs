@@ -204,42 +204,189 @@ pub(crate) fn go_module_package_dir(
     owning_go_module(import_path, modules, own).map(|module| package_dir_in(import_path, module))
 }
 
+/// The import a Go file binds a package name to, of `imports` (the file's
+/// mappings, as the import reader lists them). Go binds a name to one import
+/// of a file, and a file listing two under one name compiles only when one of
+/// them is not a package of that name: an unaliased `"math/rand/v2"` is
+/// package `rand`, so beside the project's unaliased `".../site/v2"` both are
+/// listed under `v2`, and `v2.` is the project's. So:
+/// - one import listed under the name is the one it binds;
+/// - of several, the one `is_project` takes binds it, and when none is, the
+///   first, since each is a package from outside the project;
+/// - two or more that `is_project` takes leave it [`GoBound::Ambiguous`]
+///   (KEEP-RUST: upstream takes the first listed).
+pub(crate) fn go_bound_import<'i>(
+    name: &str,
+    imports: &'i [ImportMapping],
+    is_project: impl Fn(&ImportMapping) -> bool,
+) -> GoBound<'i> {
+    let mut listed = imports.iter().filter(|import| import.local_name == name);
+    let Some(first) = listed.next() else {
+        return GoBound::Unbound;
+    };
+    let rest: Vec<&ImportMapping> = listed.collect();
+    if rest.is_empty() {
+        return GoBound::Import(first);
+    }
+    let mut project = std::iter::once(first)
+        .chain(rest)
+        .filter(|import| is_project(import));
+    match (project.next(), project.next()) {
+        (None, _) => GoBound::Import(first),
+        (Some(only), None) => GoBound::Import(only),
+        (Some(_), Some(_)) => GoBound::Ambiguous,
+    }
+}
+
+/// What [`go_bound_import`] finds a name bound to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GoBound<'i> {
+    /// No import is listed under the name.
+    Unbound,
+    /// The import the name binds.
+    Import(&'i ImportMapping),
+    /// Two or more imports of the project's packages are listed under it:
+    /// which one it binds can't be told, so nothing is linked through the
+    /// name, it is not taken for a package from outside the project, and no
+    /// type written through it is looked up by its name alone.
+    Ambiguous,
+}
+
+/// [`go_bound_import`] of `file_path`'s imports, owned: an import of one of
+/// the project's packages is one [`is_go_outside_import`] does not take for
+/// one from outside the project.
+pub(crate) fn go_qualifier_import(
+    name: &str,
+    file_path: &str,
+    context: &dyn ResolutionContext,
+) -> GoBinding {
+    let imports = context.get_import_mappings(file_path, Language::Go);
+    match go_bound_import(name, &imports, |import| {
+        !is_go_outside_import(import, file_path, context)
+    }) {
+        GoBound::Unbound => GoBinding::Unbound,
+        GoBound::Import(import) => GoBinding::Import(import.clone()),
+        GoBound::Ambiguous => GoBinding::Ambiguous,
+    }
+}
+
+/// [`GoBound`], owned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GoBinding {
+    Unbound,
+    Import(ImportMapping),
+    Ambiguous,
+}
+
+/// What a qualifier of a Go file names, by package directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GoQualifierDir {
+    /// No import of the file is listed under it.
+    Unbound,
+    /// The import it binds is no package of the project's modules.
+    NotProject,
+    /// The directory of the project package it binds.
+    Dir(String),
+    /// Two or more imports of the project's packages are listed under it
+    /// ([`GoBound::Ambiguous`]).
+    Ambiguous,
+}
+
+impl GoQualifierDir {
+    /// The project package's directory, when the qualifier binds one.
+    pub(crate) fn dir(self) -> Option<String> {
+        match self {
+            Self::Dir(dir) => Some(dir),
+            _ => None,
+        }
+    }
+}
+
 /// The project directory of the package `file_path` imports as `qualifier`
-/// (upstream `goImportPackageDir`): `None` when the file has no such import,
-/// `Some(None)` when the import is no package of the project's modules.
+/// (upstream `goImportPackageDir`), through the import the name binds
+/// ([`go_qualifier_import`]).
 pub(crate) fn go_qualifier_package_dir(
     qualifier: &str,
     file_path: &str,
     context: &dyn ResolutionContext,
-) -> Option<Option<String>> {
-    let imports = context.get_import_mappings(file_path, Language::Go);
-    let import = imports
-        .iter()
-        .find(|import| import.local_name == qualifier)?;
-    Some(go_import_package_dir(
-        &import.source,
-        Some(file_path),
-        context,
-    ))
+) -> GoQualifierDir {
+    match go_qualifier_import(qualifier, file_path, context) {
+        GoBinding::Unbound => GoQualifierDir::Unbound,
+        GoBinding::Ambiguous => GoQualifierDir::Ambiguous,
+        GoBinding::Import(import) => {
+            match go_import_package_dir(&import.source, Some(file_path), context) {
+                Some(dir) => GoQualifierDir::Dir(dir),
+                None => GoQualifierDir::NotProject,
+            }
+        }
+    }
+}
+
+/// Which package declares a Go type as a declaration spells it
+/// ([`go_declared_type_package`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GoDeclaredPackage {
+    /// It can't be told: no type is written, it is written through a name
+    /// none of the file's imports is listed under, through an import the
+    /// project's modules don't place that may be the project's own (a
+    /// relative or `/internal/` path, or any path in a project with no
+    /// `go.mod`). Resolution goes on as it did.
+    Unknown,
+    /// The directory of the package declaring it: the file's own for a bare
+    /// name, the imported project package for a qualified one.
+    Dir(String),
+    /// No project package: an import of a package from outside the
+    /// project's modules, a name two of the project's imports share, or an
+    /// imported project package that declares no type of the name. No
+    /// method of the project is reached through it, and none is looked up
+    /// by the type's name elsewhere.
+    NoProjectType,
 }
 
 /// The package directory that declares a Go type spelled `raw` in
 /// `file_path` (upstream `goDeclaredTypePackage`): the file's own for a bare
 /// name (`server`, `*Store`), the imported package for a qualified one
-/// (`store.Manager`) when it is a project package. `None` when that cannot be
-/// told, which leaves resolution as it was.
+/// (`store.Manager`) when it is a project package that declares the type
+/// ([`GoDeclaredPackage`]).
 pub(crate) fn go_declared_type_package(
     raw: Option<&str>,
     file_path: &str,
     context: &dyn ResolutionContext,
-) -> Option<String> {
-    let name: String = raw?
+) -> GoDeclaredPackage {
+    let Some(raw) = raw else {
+        return GoDeclaredPackage::Unknown;
+    };
+    let name: String = raw
         .chars()
         .filter(|c| !matches!(c, '*' | '&') && !c.is_whitespace())
         .collect();
-    match name.split_once('.') {
-        None => Some(package_dir_of(file_path)),
-        Some((qualifier, _)) => go_qualifier_package_dir(qualifier, file_path, context).flatten(),
+    let Some((qualifier, type_name)) = name.split_once('.') else {
+        return GoDeclaredPackage::Dir(package_dir_of(file_path));
+    };
+    match go_qualifier_import(qualifier, file_path, context) {
+        GoBinding::Unbound => GoDeclaredPackage::Unknown,
+        GoBinding::Ambiguous => GoDeclaredPackage::NoProjectType,
+        GoBinding::Import(import) => {
+            match go_import_package_dir(&import.source, Some(file_path), context) {
+                Some(dir) => {
+                    let type_name = &type_name[..type_name
+                        .bytes()
+                        .position(|b| !is_word_byte(b))
+                        .unwrap_or(type_name.len())];
+                    if package_types(type_name, &dir, context).is_empty() {
+                        GoDeclaredPackage::NoProjectType
+                    } else {
+                        GoDeclaredPackage::Dir(dir)
+                    }
+                }
+                None if is_go_outside_import(&import, file_path, context)
+                    && !context.get_go_modules().is_empty() =>
+                {
+                    GoDeclaredPackage::NoProjectType
+                }
+                None => GoDeclaredPackage::Unknown,
+            }
+        }
     }
 }
 
@@ -422,6 +569,10 @@ pub(crate) struct GoQualification {
     /// := &atomic.Bool{}` — or its value comes from: `reflect` in `value :=
     /// reflect.New(t)`.
     pub(crate) type_package: Option<ImportMapping>,
+    /// Whether the package name written is one two or more of the project's
+    /// imports are listed under ([`GoBound::Ambiguous`]): nothing is linked
+    /// through it.
+    pub(crate) ambiguous: bool,
 }
 
 /// What a Go reference is written through (upstream `goRefQualification`):
@@ -439,12 +590,12 @@ pub(crate) fn go_ref_qualification(
     let Some(written) = go_written_qualifier(reference, context) else {
         return GoQualification::default();
     };
-    let imports = context.get_import_mappings(&reference.file_path, Language::Go);
-    let imported = imports
-        .iter()
-        .find(|import| import.local_name == written)
-        .cloned();
-    if imported.is_some()
+    let (imported, ambiguous) = match go_qualifier_import(&written, &reference.file_path, context) {
+        GoBinding::Unbound => (None, false),
+        GoBinding::Import(import) => (Some(import), false),
+        GoBinding::Ambiguous => (None, true),
+    };
+    if (imported.is_some() || ambiguous)
         && reference.reference_name.contains('.')
         && reference.reference_kind == EdgeKind::Calls
         && let Some(local) = context
@@ -464,21 +615,23 @@ pub(crate) fn go_ref_qualification(
             .and_then(written_type_package)
             .or(local.from.as_deref());
         let type_package = qualifier.and_then(|qualifier| {
-            imports
-                .iter()
-                .find(|import| import.local_name == qualifier)
-                .cloned()
+            match go_qualifier_import(qualifier, &reference.file_path, context) {
+                GoBinding::Import(import) => Some(import),
+                GoBinding::Unbound | GoBinding::Ambiguous => None,
+            }
         });
         return GoQualification {
             written: None,
             imported: None,
             type_package,
+            ambiguous: false,
         };
     }
     GoQualification {
         written: Some(written),
         imported,
         type_package: None,
+        ambiguous,
     }
 }
 
@@ -569,23 +722,22 @@ pub(crate) fn go_type_position_target(
     // project, `None` for a qualifier that is none of the file's imports as
     // indexed.
     let mut bare = false;
-    let pkg_dir: Option<Option<String>> = match qualifier {
+    let pkg_dir = match qualifier {
         Some(qualifier) => go_qualifier_package_dir(qualifier, &reference.file_path, context),
         None => match go_written_qualifier(reference, context) {
             None => {
                 bare = true;
-                Some(Some(package_dir_of(&reference.file_path)))
+                GoQualifierDir::Dir(package_dir_of(&reference.file_path))
             }
-            Some(written) => context
-                .get_import_mappings(&reference.file_path, Language::Go)
-                .iter()
-                .find(|import| import.local_name == written)
-                .map(|import| {
-                    go_import_package_dir(&import.source, Some(&reference.file_path), context)
-                }),
+            Some(written) => go_qualifier_package_dir(&written, &reference.file_path, context),
         },
     };
-    let pkg_dir = pkg_dir.flatten();
+    // A name two of the project's imports share names no type that can be
+    // told, the one found by its name least of all.
+    if pkg_dir == GoQualifierDir::Ambiguous {
+        return None;
+    }
+    let pkg_dir = pkg_dir.dir();
     if is_type && (!bare || pkg_dir.as_deref() == Some(package_dir_of(&target.file_path).as_str()))
     {
         return Some(result);
@@ -670,8 +822,10 @@ pub(crate) fn go_written_type(
     let declares = |dir: &str| !package_types(name, dir, context).is_empty();
     let dir = match qualifier {
         Some(qualifier) => {
+            // Through a name two of the project's imports share, no method
+            // the project declares can be told to be the type's.
             let Some(dir) =
-                go_qualifier_package_dir(qualifier, &reference.file_path, context).flatten()
+                go_qualifier_package_dir(qualifier, &reference.file_path, context).dir()
             else {
                 return Some(None);
             };
@@ -796,7 +950,7 @@ pub(crate) fn go_has_no_project_methods(
     }
     if let Some((qualifier, _)) = named.split_once('.')
         && go_qualifier_package_dir(qualifier, &reference.file_path, context)
-            .flatten()
+            .dir()
             .is_none()
     {
         return false;
@@ -861,20 +1015,18 @@ fn is_go_outside_import(
 
 /// Whether `name` is the file's import of a package from outside the project
 /// (upstream `isGoOutsidePackage`): `context` in `context.WithTimeout(…)`.
-/// A name two of the file's imports are listed under — the standard
-/// library's `"math/rand/v2"` and a project's `".../site/v2"`, neither
-/// aliased — names a package that can't be told, which is no outside one
-/// (KEEP-RUST: upstream takes the first).
+/// The import is the one the name binds ([`go_qualifier_import`]): beside
+/// the project's `".../site/v2"`, the standard library's `"math/rand/v2"`
+/// binds `rand`, not `v2` (KEEP-RUST: upstream takes the first listed); a
+/// name two of the project's imports share is no outside one.
 pub(crate) fn is_go_outside_package(
     name: &str,
     file_path: &str,
     context: &dyn ResolutionContext,
 ) -> bool {
-    let imports = context.get_import_mappings(file_path, Language::Go);
-    let mut named = imports.iter().filter(|import| import.local_name == name);
-    match (named.next(), named.next()) {
-        (Some(import), None) => is_go_outside_import(import, file_path, context),
-        _ => false,
+    match go_qualifier_import(name, file_path, context) {
+        GoBinding::Import(import) => is_go_outside_import(&import, file_path, context),
+        GoBinding::Unbound | GoBinding::Ambiguous => false,
     }
 }
 
@@ -1124,6 +1276,15 @@ fn go_value_type(
     if qualifier.is_some_and(|qualifier| is_go_outside_package(qualifier, file_path, context)) {
         return Some(PackageValueType::NoProjectMethod);
     }
+    // Nor is anything linked through a name two of the project's imports
+    // share.
+    let dir = match qualifier {
+        Some(qualifier) => match go_qualifier_package_dir(qualifier, file_path, context) {
+            GoQualifierDir::Ambiguous => return Some(PackageValueType::NoProjectMethod),
+            found => found.dir(),
+        },
+        None => Some(package_dir_of(file_path)),
+    };
     let written = qualifier.map_or_else(
         || name.to_string(),
         |qualifier| format!("{qualifier}.{name}"),
@@ -1141,10 +1302,7 @@ fn go_value_type(
         );
     }
     // A call is a conversion when it names a type of its package.
-    let dir = match qualifier {
-        Some(qualifier) => go_qualifier_package_dir(qualifier, file_path, context).flatten(),
-        None => Some(package_dir_of(file_path)),
-    }?;
+    let dir = dir?;
     (!package_types(name, &dir, context).is_empty()).then(|| PackageValueType::Written {
         written,
         file: file_path.to_string(),
@@ -1283,7 +1441,12 @@ pub(crate) fn match_go_package_value_call(
         return Some(None);
     }
     let pkg_dir = match qualifier {
-        Some(qualifier) => go_qualifier_package_dir(qualifier, &file, context).flatten()?,
+        Some(qualifier) => match go_qualifier_package_dir(qualifier, &file, context) {
+            GoQualifierDir::Dir(dir) => dir,
+            // Through a name two of the project's imports share, nothing.
+            GoQualifierDir::Ambiguous => return Some(None),
+            GoQualifierDir::Unbound | GoQualifierDir::NotProject => return None,
+        },
         None => package_dir_of(&file),
     };
     if package_types(name, &pkg_dir, context).is_empty() {
@@ -1343,11 +1506,14 @@ pub(crate) fn go_local_value(
     if let Some(call) = &local.source_call {
         let dir = match &call.qualifier {
             Some(qualifier) => go_qualifier_package_dir(qualifier, &reference.file_path, context),
-            None => Some(Some(package_dir_of(&reference.file_path))),
+            None => GoQualifierDir::Dir(package_dir_of(&reference.file_path)),
         };
         match dir {
-            Some(None) => return None,
-            Some(Some(dir))
+            // A value an outside package's function hands out, or one
+            // through a name two of the project's imports share, through
+            // which nothing is linked.
+            GoQualifierDir::NotProject | GoQualifierDir::Ambiguous => return None,
+            GoQualifierDir::Dir(dir)
                 if call.result == 0
                     && go_first_result_has_no_project_methods(
                         &call.function,
@@ -1362,17 +1528,19 @@ pub(crate) fn go_local_value(
         }
     }
     let origin = if local.callee.is_some() {
-        Some(Some(package_dir_of(&reference.file_path)))
+        GoQualifierDir::Dir(package_dir_of(&reference.file_path))
     } else {
         local
             .from
             .as_deref()
-            .and_then(|from| go_qualifier_package_dir(from, &reference.file_path, context))
+            .map_or(GoQualifierDir::Unbound, |from| {
+                go_qualifier_package_dir(from, &reference.file_path, context)
+            })
     };
     match origin {
-        Some(None) => None,
-        Some(Some(dir)) => Some(GoLocalValue::Origin(Some(dir))),
-        None => Some(GoLocalValue::Origin(None)),
+        GoQualifierDir::NotProject | GoQualifierDir::Ambiguous => None,
+        GoQualifierDir::Dir(dir) => Some(GoLocalValue::Origin(Some(dir))),
+        GoQualifierDir::Unbound => Some(GoLocalValue::Origin(None)),
     }
 }
 
@@ -1757,7 +1925,12 @@ pub(crate) fn is_in_go_qualifier_package(
     {
         return true;
     }
-    let Some(import) = go_ref_qualifier(reference, context) else {
+    let qualification = go_ref_qualification(reference, context);
+    // Through a name two of the project's imports share, no package's.
+    if qualification.ambiguous {
+        return false;
+    }
+    let Some(import) = qualification.imported else {
         return true;
     };
     go_import_package_dir(&import.source, Some(&reference.file_path), context)
@@ -1921,7 +2094,7 @@ pub(crate) fn embedded_types(
         for (qualifier, name) in written_embeddings(&declaration.join("\n")) {
             let pkg_dir = match qualifier {
                 Some(qualifier) => {
-                    go_qualifier_package_dir(&qualifier, &type_node.file_path, context).flatten()
+                    go_qualifier_package_dir(&qualifier, &type_node.file_path, context).dir()
                 }
                 None => Some(package_dir_of(&type_node.file_path)),
             };
@@ -2062,7 +2235,7 @@ fn alias_target(type_node: &Node, context: &dyn ResolutionContext) -> Option<Opt
     Some(alias_named_type(rest).and_then(|(qualifier, name)| {
         let pkg_dir = match &qualifier {
             Some(qualifier) => {
-                go_qualifier_package_dir(qualifier, &type_node.file_path, context).flatten()
+                go_qualifier_package_dir(qualifier, &type_node.file_path, context).dir()
             }
             None => Some(package_dir_of(&type_node.file_path)),
         }?;
@@ -2317,7 +2490,11 @@ pub(crate) fn go_field_chain_call(
     // same-named struct with a same-named field is not this one (#2323).
     let base_pkg = match &asserted {
         Some(asserted) => Some(asserted.dir.clone()),
-        None => go_declared_type_package(Some(&written), &reference.file_path, context),
+        None => match go_declared_type_package(Some(&written), &reference.file_path, context) {
+            GoDeclaredPackage::Unknown => None,
+            GoDeclaredPackage::Dir(dir) => Some(dir),
+            GoDeclaredPackage::NoProjectType => return None,
+        },
     };
     if let Some(base_pkg) = base_pkg {
         let declared: Vec<Arc<Node>> = structs
@@ -2349,8 +2526,7 @@ pub(crate) fn go_field_chain_call(
             // is followed only when it is one of the project's packages.
             let pkg_dir = match raw_type.split_once('.') {
                 Some((qualifier, _)) => {
-                    match go_qualifier_package_dir(qualifier, &declaration.file_path, context)
-                        .flatten()
+                    match go_qualifier_package_dir(qualifier, &declaration.file_path, context).dir()
                     {
                         Some(dir) => dir,
                         None => continue,
@@ -2592,6 +2768,40 @@ mod tests {
             module_path: path.to_string(),
             dir: dir.to_string(),
         }
+    }
+
+    /// A name one import is listed under binds it; of several, the one of a
+    /// project package, or the first when every one is from outside the
+    /// project; two of the project's leave it ambiguous.
+    #[test]
+    fn a_name_binds_the_one_project_import_listed_under_it() {
+        let text = "package w\n\nimport (\n\t\"math/rand/v2\"\n\t\"golang.org/x/exp/v2\"\n\n\t\"example.com/app/site/v2\"\n\t\"example.com/app/api/v3\"\n\t\"example.com/app/old/v3\"\n\tz \"go.uber.org/zap\"\n)\n";
+        let imports = crate::import_resolver::extract_import_mappings(text, Language::Go);
+        let project = |import: &ImportMapping| import.source.starts_with("example.com/app/");
+        let source = |bound: GoBound<'_>| match bound {
+            GoBound::Import(import) => Some(import.source.clone()),
+            GoBound::Unbound | GoBound::Ambiguous => None,
+        };
+        assert_eq!(
+            source(go_bound_import("v2", &imports, project)).as_deref(),
+            Some("example.com/app/site/v2")
+        );
+        assert_eq!(
+            source(go_bound_import("z", &imports, project)).as_deref(),
+            Some("go.uber.org/zap")
+        );
+        assert_eq!(
+            source(go_bound_import("rand", &imports, project)).as_deref(),
+            Some("math/rand/v2")
+        );
+        assert_eq!(go_bound_import("v3", &imports, project), GoBound::Ambiguous);
+        assert_eq!(go_bound_import("fmt", &imports, project), GoBound::Unbound);
+        // Every import under the name from outside the project: the first.
+        let outside = |_: &ImportMapping| false;
+        assert_eq!(
+            source(go_bound_import("v2", &imports, outside)).as_deref(),
+            Some("math/rand/v2")
+        );
     }
 
     /// Upstream #2667's spec reading: a spec's own line, a constant alone in

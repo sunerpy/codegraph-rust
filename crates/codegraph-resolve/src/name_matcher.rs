@@ -7775,11 +7775,20 @@ pub fn match_method_call(
             let imported_fqn = if matches!(reference.language, Language::Java | Language::Kotlin) {
                 imported_fqn_of(&inferred, reference, context)
             } else if reference.language == Language::Go {
-                crate::go_packages::go_declared_type_package(
+                // A type whose package is known calls only that package's
+                // methods: one from outside the project, one written through
+                // a name two of the project's imports share, or one its
+                // project package doesn't declare calls none, and is not
+                // looked up by its name elsewhere.
+                match crate::go_packages::go_declared_type_package(
                     go_written.as_deref(),
                     &reference.file_path,
                     context,
-                )
+                ) {
+                    crate::go_packages::GoDeclaredPackage::Unknown => None,
+                    crate::go_packages::GoDeclaredPackage::Dir(dir) => Some(dir),
+                    crate::go_packages::GoDeclaredPackage::NoProjectType => return None,
+                }
             } else {
                 None
             };

@@ -8658,11 +8658,6 @@ pub fn go_receiver_through_a_shared_import_name_drops_a_method_its_type_loses() 
             "method Job::Stop @site/v2/types.go",
         )
         .no_edge_after("function run", "calls", "method Job::Stop @b/b.go")
-        .no_edge_after(
-            "function run",
-            "calls",
-            "method Job::Stop @site/v2/types.go",
-        )
 }
 
 /// A file importing `site/v2` alone that comes to import `"math/rand/v2"`

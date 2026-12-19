@@ -110,12 +110,17 @@ pub(crate) fn match_member_function_ref(
         if let Some((type_name, written)) =
             crate::name_matcher::infer_local_receiver_declaration(receiver, reference, context)
         {
-            // The package declaring the receiver's type (upstream #2323).
-            let pkg_dir = crate::go_packages::go_declared_type_package(
+            // The package declaring the receiver's type (upstream #2323);
+            // none of the project's holds no method to take.
+            let pkg_dir = match crate::go_packages::go_declared_type_package(
                 Some(&written),
                 &reference.file_path,
                 context,
-            );
+            ) {
+                crate::go_packages::GoDeclaredPackage::Unknown => None,
+                crate::go_packages::GoDeclaredPackage::Dir(dir) => Some(dir),
+                crate::go_packages::GoDeclaredPackage::NoProjectType => return None,
+            };
             return go_method_value(&type_name, member, pkg_dir.as_deref(), reference, context);
         }
         let types = context

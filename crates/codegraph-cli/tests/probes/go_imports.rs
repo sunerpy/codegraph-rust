@@ -262,10 +262,9 @@ fn pr2660_a_go_receiver_written_through_an_alias_beside_a_standard_versioned_imp
 
 /// The standard library's `"math/rand/v2"` and the project's `site/v2`,
 /// both unaliased, so both are listed under `v2`, the standard library's
-/// first as gofmt sorts it. Which package `v2.` names can't be told from
-/// the imports, so no type written through it is taken for one from
-/// outside the project: the receivers are typed by their declarations, as
-/// a type written through a package the imports can't place is.
+/// first as gofmt sorts it. The standard library's is package `rand`, so
+/// `v2.` binds the project's `site/v2`: the receivers are typed by their
+/// declarations through it.
 const TWO_V2: &[(&str, &str)] = &[
     (
         "go.mod",
@@ -307,7 +306,7 @@ func run(s v2.Site, op *v2.Op) {
 ];
 
 /// A parameter declared through a package name two unaliased imports share
-/// is not judged a type from outside the project: `op.Run()` and
+/// is a type of the project package the name binds: `op.Run()` and
 /// `s.Download()` call the project methods of the types they are declared
 /// with (the base linked `Op::Run` alone, at 0.8, by the receiver patterns).
 #[test]
