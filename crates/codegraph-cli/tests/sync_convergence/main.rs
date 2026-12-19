@@ -2100,6 +2100,8 @@ matrix! {
     cpp_base_through_a_spaced_global_namespace_alias_loses_a_class_past_the_tail_ceiling,
     cpp_base_through_its_own_global_namespace_alias_gains_a_class_past_the_tail_ceiling,
     cpp_base_through_its_own_global_namespace_alias_loses_a_class_past_the_tail_ceiling,
+    cpp_qualified_call_past_a_spliced_string_gains_a_class_past_the_tail_ceiling,
+    cpp_qualified_call_past_a_spliced_string_loses_a_class_past_the_tail_ceiling,
     cpp_construction_through_an_alias_gains_a_rival_owner,
     cpp_construction_through_an_alias_loses_a_rival_owner,
     cpp_construction_through_a_typedef_of_two_declarators_gains_a_rival_owner,

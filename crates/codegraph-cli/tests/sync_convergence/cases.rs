@@ -7816,6 +7816,39 @@ pub fn cpp_base_through_a_global_namespace_alias_loses_a_class_past_the_tail_cei
     )
 }
 
+// A backslash ending a line inside a string literal splices the next line
+// into the literal (`"a\` + `//"`), whose `//` then opens no comment: the
+// qualified call past the literal is code to the extractor.
+const CPP_QUALIFIED_CALL_PAST_A_SPLICED_STRING: &str = "#include \"glob.h\"\n#include \"ns/holder.h\"\nusing namespace ns::inner;\nvoid Walk() {\n  const char* t = \"a\\\n//\"; Iterator::Next();\n  (void)t;\n}\n";
+const CPP_INNER_ITERATOR_WITH_A_STATIC_NEXT: &str = "namespace ns {\nnamespace inner {\nclass Iterator {\n public:\n  static void Next() {}\n};\n}  // namespace inner\n}  // namespace ns\n";
+
+/// A class with a static `Next` comes into `ns::inner`, which the walker
+/// uses: its `Iterator::Next()` past a string literal a backslash splices
+/// over two lines reaches the method however many parked calls share its
+/// tail, as on a fresh index.
+pub fn cpp_qualified_call_past_a_spliced_string_gains_a_class_past_the_tail_ceiling() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp, Language::Python])
+        .file("glob.h", CPP_GLOBAL_ITERATOR_WITHOUT_NEXT)
+        .file("ns/holder.h", CPP_INNER_HOLDER)
+        .file("walk.cc", CPP_QUALIFIED_CALL_PAST_A_SPLICED_STRING)
+        .file("noise.py", UNTYPED_PYTHON_NEXT_CALLS.as_str())
+        .write("ns/inner/iter2.h", CPP_INNER_ITERATOR_WITH_A_STATIC_NEXT)
+        .edge_after("function Walk", "calls", "method ns::inner::Iterator::Next")
+}
+
+/// [`cpp_qualified_call_past_a_spliced_string_gains_a_class_past_the_tail_ceiling`]
+/// the other way.
+pub fn cpp_qualified_call_past_a_spliced_string_loses_a_class_past_the_tail_ceiling() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp, Language::Python])
+        .file("glob.h", CPP_GLOBAL_ITERATOR_WITHOUT_NEXT)
+        .file("ns/holder.h", CPP_INNER_HOLDER)
+        .file("walk.cc", CPP_QUALIFIED_CALL_PAST_A_SPLICED_STRING)
+        .file("noise.py", UNTYPED_PYTHON_NEXT_CALLS.as_str())
+        .file("ns/inner/iter2.h", CPP_INNER_ITERATOR_WITH_A_STATIC_NEXT)
+        .remove("ns/inner/iter2.h")
+        .edge_before("function Walk", "calls", "method ns::inner::Iterator::Next")
+}
+
 /// A base written `::ni::Iterator` through the walker's own alias,
 /// written over two lines.
 pub fn cpp_base_through_its_own_global_namespace_alias_gains_a_class_past_the_tail_ceiling() -> Case
