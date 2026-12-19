@@ -2087,17 +2087,48 @@ to match.
   (`log := global.Slogger`) or from a method (`log := app.Logger()`). A
   sync re-resolves the files binding such a local once the function's
   first result, or the import its qualifier is bound to, moves and may name
-  no project type before or after (`go_packages.rs`, `go_scope.rs`,
-  `go_heads.rs`).
-- **A Go package name two unaliased imports share.** When two of a file's
-  imports are listed under one name, neither aliased (`"math/rand/v2"` and
-  `"example.com/app/site/v2"`, both `v2`), a type or value written through
-  that name is not taken for one from outside the project, so a parameter
-  `op *v2.Op` calls the project's `Op::Run`. colby's `isGoOutsidePackage`
-  takes the first import of the name, the standard library's as gofmt sorts
-  them, and links nothing. Which package the name means stays untold, so
-  the package directory such a name gives is still the first import's
+  no project type before or after, or once an alias the result names,
+  declared in another file, changes or becomes or stops being an alias
+  (`go_packages.rs`, `go_scope.rs`, `go_heads.rs`).
+- **A Go package name several imports are listed under.** The import
+  reader lists an unaliased import under its path's last element, so the
+  standard library's `"math/rand/v2"` (package `rand`) and the project's
+  `"example.com/app/site/v2"` are both listed under `v2`. Go binds a name to
+  one import of a file, so the name binds the one import of a project
+  package, the first when every one is from outside the project, and none
+  when two or more are the project's. The readers of a qualifier go through
+  that one answer: the package directory, the outside-package test, a
+  declared or asserted receiver's type, a package-level value's type, a
+  local's source call, a reference's qualification and the func-field
+  synthesis stage. So `op *v2.Op`, `var Default *v2.Op`, a parameter
+  `context *v2.Op`, `x.(*v2.Op).Run()` and `log := v2.NewOp()` call
+  `site/v2`'s methods, as through `site/v2` imported alone, and never
+  another package's `Op::Run`. colby takes the first import listed, the
+  standard library's as gofmt sorts them, and links nothing. Through a name
+  two of the project's imports share (Go would not compile the file),
+  nothing links, nothing is taken for a package from outside the project,
+  and no type is looked up by its name alone; an alias declared through
+  such a name reads as an alias of no project type. Four readers keep the
+  listing: the standard-library-name test asks whether any import listed
+  under the name is a project package's, which is the import it binds when
+  one is; a package-level value is not read for a name any import is
+  listed under; the Go head rows and the sync lane's result facts record
+  every import listed under a qualifier, since they are written without
+  the module table, so a change to any of them moves the entry; and the
+  synthesis stage's opaque embedding keys (implicit interfaces) read the
+  first import listed, for embeddings resolution left unresolved
   (`go_packages.rs`).
+- **A Go receiver whose type's package is known calls only that package's
+  methods.** A receiver typed through an import of a package from outside
+  the project's modules, in a project with a `go.mod`, or through a
+  project package that declares no type of the name (`r *v2.Rand` where
+  `site/v2` has no `Rand`), links no method, where colby looks the type up
+  by its name across the project (`gen.Rand::IntN`). A bare type name, a
+  qualifier none of the file's imports is listed under, and an import the
+  project's modules do not place but that may be the project's own (a
+  relative or `/internal/` path, any path in a project with no `go.mod`)
+  keep that lookup (`go_packages.rs`, `name_matcher.rs`,
+  `member_value.rs`).
 - **A Go local declared as an anonymous struct (#2706, upstream-equal).** Not
   a difference from colby but a recall loss the port took with it: a call
   through a local whose declaration writes a struct type literal (`var raw

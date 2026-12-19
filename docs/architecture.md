@@ -1354,10 +1354,12 @@ through an import of a package from outside the project, which no project
 method settles; the types that moved one method are read together, so each such
 call is tested once; a Go file whose functions' first results moved, of those
 that may name no project type before or after (a predeclared type, a type
-through an outside import, an alias), re-resolves whole every unchanged Go file
-binding such a local from a call of one of them, a file read for its scopes only
-once a line of it holds the function's name, an `=` and a standard-library
-package's name; these questions are put to the resolver's own readers over the
+through an outside import, an alias), or whose type alias moved (its head entry
+changed, or it became or stopped being an alias), which the functions returning
+the alias read, re-resolves whole every unchanged Go file binding such a local
+from a call of one of them, a file read for its scopes only once one of its `:=`
+or `=` has a standard-library package's name among the names right before it
+and the function's name after it on its line; these questions are put to the resolver's own readers over the
 synced store; the `go_heads_version` marker is withdrawn and restored with the others;
 a PHP file whose head row moved (a type came, went or changed kind, or its `extends` or
 trait `use`s name other types, read through its file's imports) touches the names of the
