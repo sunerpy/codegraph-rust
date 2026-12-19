@@ -12,13 +12,16 @@
 //! text is gone once a file changes on disk, so every full index and
 //! migration writes a row per Go file with an entry per type declaration and
 //! per package-level value ([`HeadRow`]: what it embeds, every name it
-//! mentions, a digest of its text). A sync compares a changed
-//! file's row with its new text: a type whose entries changed, and every name
-//! its old or new declaration mentions, seed the embedding closures above
-//! them, before the change and after it. Every method of a type of those
-//! closures is touched for the name lane, and the unchanged Go files holding
-//! an unresolved call written with a receiver ending in one re-resolve whole,
-//! however many there are.
+//! mentions, a digest of its text, the imports its qualifiers are bound
+//! to). A sync compares a changed file's row with its new text: a type
+//! whose entries changed, and every name its old or new declaration
+//! mentions, seed the embedding closures above them, before the change and
+//! after it. Every method of a type of those closures is touched for the
+//! name lane, and the unchanged Go files holding an unresolved call written
+//! with a receiver ending in one re-resolve whole, however many there are.
+//! A package-level value whose entries changed is read only by the calls
+//! written through it in its own package, which are retried at their sites
+//! ([`moved_values`]).
 //!
 //! A method a type comes to declare or no longer declares settles calls parked
 //! on its name (upstream #2489, #2706): the name lane retries a parked call
@@ -28,9 +31,10 @@
 //! like a standard-library package, which calls the project's one method of
 //! the name ([`waiting_sites`]). Such a local whose value a function hands
 //! out calls none of the project's methods when the function is declared to
-//! return a type from outside the project: a function whose result, or
-//! whose file's imports, changed re-resolves whole each unchanged file that
-//! binds such a local from it ([`source_dependents`]).
+//! return first a type from outside the project or a predeclared one: a
+//! function whose first result moved, and may name no project type before
+//! or after, re-resolves whole each unchanged file that binds such a local
+//! from it ([`source_dependents`]).
 //!
 //! The rows are written last, with the other rows. An index without the
 //! marker at [`VERSION`] re-resolves every Go file once and rebuilds the

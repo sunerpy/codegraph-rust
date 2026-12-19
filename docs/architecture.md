@@ -1332,24 +1332,33 @@ Objective-C files with unresolved messages written with a receiver ending in
 one down the whole-file lane however many there are, since a message to `self`
 or `super`, an untyped receiver and a typed local read a hierarchy from the
 heads' text; the `objc_heads_version` marker is withdrawn and restored with the
-others; a Go file whose head row moved (a type declaration or a package-level
-variable or constant came or went, or its text changed) touches the methods of
-every type its old and new declarations mention and of the types those embed,
-before the change and after it, sending the unchanged Go files with unresolved
-calls written with a receiver ending in one down the whole-file lane however
-many there are, since a receiver's embeddings, an alias's target, a field
-chain's field type and the type of a package-level value a call goes through
-are read from the declarations' text; a Go file whose methods came or went
-retries at its site every unresolved Go call of such a method's name in an
-unchanged file, however many there are, whose receiver may be read as a type
-reaching the method (its file names the type, one embedding it, or a field or
-package-level value declared with one, a layer further out for each dot of the
-receiver; a call on its way returns such a type; or the receiver shares a word
-with the type's name) or is a parameter or local named like a standard-library
-package, read with the resolver's scope reader, since such a call waits for the
-project's one method of the name; a Go file whose functions' declared results
-or whose imports changed re-resolves whole every unchanged Go file binding such
-a local from a call of one of them; the `go_heads_version` marker is withdrawn and restored with the others;
+others; a Go file whose head row moved for a type declaration (it came or went,
+or its text or the imports its qualifiers are bound to changed) touches the
+methods of every type its old and new declarations mention and of the types
+those embed, before the change and after it, sending the unchanged Go files with
+unresolved calls written with a receiver ending in one down the whole-file lane
+however many there are, since a receiver's embeddings, an alias's target and a
+field chain's field type are read from the declarations' text; one whose row
+moved for a package-level variable or constant retries, at their sites, the
+calls written through that value in the unchanged Go files of its package, the
+only ones that read its spec (each such file whole when the stored references do
+not stand in for extraction); a Go file whose methods came or went retries at
+its site every unresolved Go call of such a method's name in an unchanged file,
+however many there are, whose receiver may be read as a type reaching the method
+(its file names the type, one embedding it, or a field or package-level value
+declared with one, a layer further out for each dot of the receiver; a call on
+its way returns such a type; or the receiver shares a word with the type's name)
+or is a parameter or local named like a standard-library package, since such a
+call waits for the project's one method of the name, but never one written
+through an import of a package from outside the project, which no project
+method settles; the types that moved one method are read together, so each such
+call is tested once; a Go file whose functions' first results moved, of those
+that may name no project type before or after (a predeclared type, a type
+through an outside import, an alias), re-resolves whole every unchanged Go file
+binding such a local from a call of one of them, a file read for its scopes only
+once a line of it holds the function's name, an `=` and a standard-library
+package's name; these questions are put to the resolver's own readers over the
+synced store; the `go_heads_version` marker is withdrawn and restored with the others;
 a PHP file whose head row moved (a type came, went or changed kind, or its `extends` or
 trait `use`s name other types, read through its file's imports) touches the names of the
 methods of every type a changed type's ancestry gained or lost and of a type that changed kind,

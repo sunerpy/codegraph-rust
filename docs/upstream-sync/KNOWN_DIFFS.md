@@ -2072,11 +2072,32 @@ to match.
   `*zap.SugaredLogger`, `log, err := global.Open()` returning `(*zap.Logger,
   error)`), where colby's `matchGoStdlibNamedLocalCall` still takes a method
   of that function's package (0.8) or the project's one method of the name
-  (0.7): `log.Info(…)` reached an adapter's `Info`. A result of the
-  project's own type, a later name of the declaration and a function whose
-  result the node does not record (a slice, a map) keep colby's reading. A
+  (0.7): `log.Info(…)` reached an adapter's `Info`. The same holds for such
+  a local declared by a `var` spec that writes no type (`var log =
+  global.GetSlogger()`, in a function or a `var ( … )` group) and for a
+  generic function's instance (`log := global.Get[int]()`), and a `var`
+  spec whose value a function of a package from outside the project hands
+  out (`var log = zap.NewExample()`) links nothing, as the `:=` form already
+  did, where colby takes the project's one method of the name (0.7). A
+  result of the project's own type, a later name of the
+  declaration and a function whose result the node does not record (a
+  slice, a map) keep colby's reading, and a `var` spec still gives no
+  package to prefer, so its project result takes the project's one method
+  of the name (0.7). Not read: a value taken from a package-level variable
+  (`log := global.Slogger`) or from a method (`log := app.Logger()`). A
   sync re-resolves the files binding such a local once the function's
-  result or its file's imports change (`go_packages.rs`, `go_heads.rs`).
+  first result, or the import its qualifier is bound to, moves and may name
+  no project type before or after (`go_packages.rs`, `go_scope.rs`,
+  `go_heads.rs`).
+- **A Go package name two unaliased imports share.** When two of a file's
+  imports are listed under one name, neither aliased (`"math/rand/v2"` and
+  `"example.com/app/site/v2"`, both `v2`), a type or value written through
+  that name is not taken for one from outside the project, so a parameter
+  `op *v2.Op` calls the project's `Op::Run`. colby's `isGoOutsidePackage`
+  takes the first import of the name, the standard library's as gofmt sorts
+  them, and links nothing. Which package the name means stays untold, so
+  the package directory such a name gives is still the first import's
+  (`go_packages.rs`).
 - **A Go local declared as an anonymous struct (#2706, upstream-equal).** Not
   a difference from colby but a recall loss the port took with it: a call
   through a local whose declaration writes a struct type literal (`var raw
