@@ -32,10 +32,11 @@
 //! the name ([`waiting_sites`]). Such a local whose value a function hands
 //! out calls none of the project's methods when the function is declared to
 //! return first a type from outside the project or a predeclared one: a
-//! function whose first result moved, and may name no project type before
-//! or after, or whose result is an alias another file's change moved
-//! ([`moved_aliases`]), re-resolves whole each unchanged file that binds
-//! such a local from it ([`source_dependents`]).
+//! function whose first result moved (a bare one read through its file's
+//! dot imports too), and may name no project type before or after, or whose
+//! result is an alias another file's change moved, in its own package or
+//! one its file dot-imports ([`moved_aliases`]), re-resolves whole each
+//! unchanged file that binds such a local from it ([`source_dependents`]).
 //!
 //! The rows are written last, with the other rows. An index without the
 //! marker at [`VERSION`] re-resolves every Go file once and rebuilds the

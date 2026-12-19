@@ -2086,10 +2086,12 @@ to match.
   of the name (0.7). Not read: a value taken from a package-level variable
   (`log := global.Slogger`) or from a method (`log := app.Logger()`). A
   sync re-resolves the files binding such a local once the function's
-  first result, or the import its qualifier is bound to, moves and may name
-  no project type before or after, or once an alias the result names,
-  declared in another file, changes or becomes or stops being an alias
-  (`go_packages.rs`, `go_scope.rs`, `go_heads.rs`).
+  first result, the import its qualifier is bound to, or for a bare result
+  the imports its file dot-imports, moves and may name no project type
+  before or after, or once an alias the result names, declared in another
+  file of the function's package or of a package its file dot-imports,
+  changes or becomes or stops being an alias (`go_packages.rs`,
+  `go_scope.rs`, `go_heads.rs`).
 - **A Go package name several imports are listed under.** The import
   reader lists an unaliased import under its path's last element, so the
   standard library's `"math/rand/v2"` (package `rand`) and the project's
@@ -2118,16 +2120,30 @@ to match.
   synthesis stage's opaque embedding keys (implicit interfaces) read the
   first import listed, for embeddings resolution left unresolved
   (`go_packages.rs`).
-- **A Go receiver whose type's package is known calls only that package's
-  methods.** A receiver typed through an import of a package from outside
-  the project's modules, in a project with a `go.mod`, or through a
-  project package that declares no type of the name (`r *v2.Rand` where
-  `site/v2` has no `Rand`), links no method, where colby looks the type up
-  by its name across the project (`gen.Rand::IntN`). A bare type name, a
-  qualifier none of the file's imports is listed under, and an import the
-  project's modules do not place but that may be the project's own (a
-  relative or `/internal/` path, any path in a project with no `go.mod`)
-  keep that lookup (`go_packages.rs`, `name_matcher.rs`,
+- **A Go receiver declared with a type whose package is known calls only
+  that package's methods.** A call or a method value through a parameter or
+  local declared with a type (`r *v2.Rand`, `req := &pb.Request{}`), the
+  receiver itself and not a field chain or an embedding, links no method
+  when the type is written through an import of a package from outside the
+  project's modules, in a project with a `go.mod`. Through a project package
+  whose indexed files declare no type of the name, it links only a method
+  the package declares on the name, as colby does first: `pb/ext.go`'s
+  `func (r *Request) Validate()` when `pb/types.pb.go`, which declares
+  `Request`, is over `max_file_size` or excluded. When the package declares
+  no method of the name on it, nothing links, where colby looks the method
+  up by the type's name across the project (`r.IntN(3)` where `site/v2` has
+  no `Rand`: `gen.Rand::IntN`; `req.Reset()`: another package's
+  `Request::Reset`). A field chain through such a receiver links nothing,
+  its struct being unread. A field
+  chain whose struct declares the field with such a type (`h.op.Run()`,
+  `type H struct{ op *v2.Op }`) and a method promoted through such an
+  embedding (`type W struct{ *v2.Op }`, then `w.Run()`) still look the
+  method up by the type's name, as colby and the port did before this
+  rule, so `site/v2` without an `Op` gives `a.Op::Run` (0.85, 0.9). A bare
+  type name, a qualifier none of the file's imports is listed under, and an
+  import the project's modules do not place but that may be the project's
+  own (a relative or `/internal/` path, any path in a project with no
+  `go.mod`) keep the lookup (`go_packages.rs`, `name_matcher.rs`,
   `member_value.rs`).
 - **A Go local declared as an anonymous struct (#2706, upstream-equal).** Not
   a difference from colby but a recall loss the port took with it: a call
