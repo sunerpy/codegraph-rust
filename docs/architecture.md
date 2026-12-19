@@ -1339,7 +1339,17 @@ before the change and after it, sending the unchanged Go files with unresolved
 calls written with a receiver ending in one down the whole-file lane however
 many there are, since a receiver's embeddings, an alias's target, a field
 chain's field type and the type of a package-level value a call goes through
-are read from the declarations' text; the `go_heads_version` marker is withdrawn and restored with the others;
+are read from the declarations' text; a Go file whose methods came or went
+retries at its site every unresolved Go call of such a method's name in an
+unchanged file, however many there are, whose receiver may be read as a type
+reaching the method (its file names the type, one embedding it, or a field or
+package-level value declared with one, a layer further out for each dot of the
+receiver; a call on its way returns such a type; or the receiver shares a word
+with the type's name) or is a parameter or local named like a standard-library
+package, read with the resolver's scope reader, since such a call waits for the
+project's one method of the name; a Go file whose functions' declared results
+or whose imports changed re-resolves whole every unchanged Go file binding such
+a local from a call of one of them; the `go_heads_version` marker is withdrawn and restored with the others;
 a PHP file whose head row moved (a type came, went or changed kind, or its `extends` or
 trait `use`s name other types, read through its file's imports) touches the names of the
 methods of every type a changed type's ancestry gained or lost and of a type that changed kind,

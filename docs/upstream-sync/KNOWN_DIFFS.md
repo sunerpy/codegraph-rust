@@ -2063,6 +2063,28 @@ to match.
   parent from a head the tree recovered from, such as the one branch of a
   conditional list it happened to keep (`walker.rs`,
   `pascal_head_reads_cleanly`, `pascal_parent_name`).
+- **A Go local named like a standard-library package whose source returns
+  an outside type (#2489).** A call through a parameter or local named like
+  a standard-library package (`log`, `context`) whose value a function of
+  the project hands out links nothing when that function's node says its
+  first result is a type from outside the project or a predeclared one,
+  read in the function's own file (`log := global.GetSlogger()` returning
+  `*zap.SugaredLogger`, `log, err := global.Open()` returning `(*zap.Logger,
+  error)`), where colby's `matchGoStdlibNamedLocalCall` still takes a method
+  of that function's package (0.8) or the project's one method of the name
+  (0.7): `log.Info(…)` reached an adapter's `Info`. A result of the
+  project's own type, a later name of the declaration and a function whose
+  result the node does not record (a slice, a map) keep colby's reading. A
+  sync re-resolves the files binding such a local once the function's
+  result or its file's imports change (`go_packages.rs`, `go_heads.rs`).
+- **A Go local declared as an anonymous struct (#2706, upstream-equal).** Not
+  a difference from colby but a recall loss the port took with it: a call
+  through a local whose declaration writes a struct type literal (`var raw
+  struct{ rawGroup; Extra int }`, then `raw.summary()`) links nothing, as
+  colby's `goNamedType` reads no type from a type literal, where the port
+  before #2706 linked the promoted `rawGroup::summary` by name at 0.65.
+  Reading the literal's embedded fields for promoted methods is a candidate
+  for a later round (`go_packages.rs`).
 
 ### Synthesis
 
