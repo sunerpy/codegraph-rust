@@ -1897,7 +1897,8 @@ pub fn go_qualifier_names_a_dir(
 /// line: `cleanup := func() { log := global.GetSlogger(); … }`). So each
 /// `:=` and `=` of a line (not `==`, `!=`, `<=` or `>=`) is read: a name of a
 /// standard-library package among the names before it, and one of
-/// `functions` after it on the line.
+/// `functions` after it on the line, a word as the scope reader's patterns
+/// read one ([`crate::go_scope::go_words`]: `GetSloggerÜ` is one word).
 pub fn go_text_may_bind_stdlib_named_local_from(
     text: &str,
     functions: &std::collections::BTreeSet<String>,
@@ -1919,11 +1920,9 @@ fn line_may_bind_stdlib_named_local_from(
     functions: &std::collections::BTreeSet<String>,
 ) -> bool {
     let bytes = line.as_bytes();
-    let calls_one = |from: usize| {
-        line[from..]
-            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .any(|word| functions.contains(word))
-    };
+    // A source function's name is read as the scope reader reads it.
+    let calls_one =
+        |from: usize| crate::go_scope::go_words(&line[from..]).any(|word| functions.contains(word));
     for at in 0..bytes.len() {
         if bytes[at] != b'='
             || bytes.get(at + 1) == Some(&b'=')

@@ -631,6 +631,18 @@ fn short_variable_declarations(code: &str, add: &mut impl FnMut(&str, GoDecl)) {
     }
 }
 
+/// The words the scope reader's patterns read a name as: each run of
+/// `\w`, the class the `[A-Za-z_]\w*` of `source_call_in` continues a
+/// name with, of the same regex engine (a letter, a mark, a decimal digit
+/// or a connector of any script). A name such a pattern captures, which
+/// nothing of that class is written right before or after, is one of them.
+pub(crate) fn go_words(text: &str) -> impl Iterator<Item = &str> {
+    static WORD: OnceLock<Regex> = OnceLock::new();
+    WORD.get_or_init(|| Regex::new(r"\w+").expect("go word"))
+        .find_iter(text)
+        .map(|found| found.as_str())
+}
+
 /// The function a declaration's value `rhs` (what follows its `:=` or `=`)
 /// calls, with the package it is called through: `(Some("global"),
 /// "GetSlogger")` for `global.GetSlogger()`, `(Some("global"), "Get")` for
