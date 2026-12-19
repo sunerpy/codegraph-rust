@@ -3941,6 +3941,8 @@ impl Store {
         )?;
         let mut out = BTreeSet::new();
         for name in names {
+            #[cfg(test)]
+            THROUGH_NAMES_READS.with(|reads| reads.set(reads.get() + 1));
             let prefix = format!("{name}.");
             let width = i64::try_from(prefix.chars().count()).unwrap_or(i64::MAX);
             let rows = stmt.query_map(params![file_path, prefix, width], |row| {
@@ -5341,6 +5343,13 @@ fn edge_kind_of(raw_kind: &str) -> rusqlite::Result<EdgeKind> {
 /// The columns `unresolved_refs` and `resolved_refs` share, in table order.
 const UNRESOLVED_REF_COLUMNS: &str = "id, from_node_id, reference_name, reference_kind, line, col, \
      candidates, file_path, language, reference_subkind";
+// Test builds only: the reads of a file's stored references that
+// `Store::stored_refs_through_names` has made on this thread.
+#[cfg(test)]
+thread_local! {
+    static THROUGH_NAMES_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Where [`UNRESOLVED_REF_COLUMNS`] puts `reference_name`.
 const REF_NAME_COLUMN: usize = 2;
 /// Where [`UNRESOLVED_REF_COLUMNS`] puts `line` and `col`.
@@ -10447,6 +10456,127 @@ mod tests {
         assert!(in_file(Language::Php, "b.rb").is_empty());
         assert_eq!(in_file(Language::Ruby, "b.rb"), ["page.save"]);
         assert_eq!(in_file(Language::Php, "a.php").len(), 6);
+    }
+
+    /// A file's stored references through several names come from one read
+    /// of the file's references, however many names: the sites of the
+    /// references of both tables, of every kind but `imports`, whose name
+    /// starts with one of the names and a `.`, as each name's own prefix
+    /// query reads them.
+    #[test]
+    fn a_files_references_through_names_are_read_once_for_all_the_names() {
+        let mut store = store("through-names");
+        store
+            .upsert_nodes(&[
+                node("function:a", "a", "a.go"),
+                node("function:b", "b", "b.go"),
+            ])
+            .unwrap();
+        let mk = |from: &str, name: &str, kind: EdgeKind, line: i64, file: &str| UnresolvedRef {
+            id: None,
+            from_node_id: from.to_string(),
+            reference_name: name.to_string(),
+            reference_kind: kind,
+            line,
+            col: 1,
+            candidates: None,
+            file_path: file.to_string(),
+            language: Language::Go,
+            is_function_ref: false,
+            reference_subkind: None,
+        };
+        let mut refs: Vec<UnresolvedRef> = (0..40)
+            .map(|i| mk("function:a", &format!("v{i}.M"), EdgeKind::Calls, i, "a.go"))
+            .collect();
+        for (line, name, kind) in [
+            (100, "v1.x.y", EdgeKind::Calls),
+            (101, "v10x.M", EdgeKind::Calls),
+            (102, "w.v1.M", EdgeKind::Calls),
+            (103, "v1", EdgeKind::References),
+            (104, "ü.M", EdgeKind::Calls),
+            (105, "v2.M", EdgeKind::Imports),
+            (106, ".M", EdgeKind::Calls),
+            (107, "w.x", EdgeKind::References),
+        ] {
+            refs.push(mk("function:a", name, kind, line, "a.go"));
+        }
+        refs.push(mk("function:b", "v1.M", EdgeKind::Calls, 1, "b.go"));
+        store.insert_unresolved_refs(&refs).unwrap();
+        // Every other row moves into `resolved_refs`; one site keeps a row
+        // in each table.
+        let moved: Vec<i64> = store
+            .all_unresolved_refs()
+            .unwrap()
+            .into_iter()
+            .filter_map(|reference| reference.id)
+            .filter(|id| id % 2 == 0)
+            .collect();
+        store.delete_resolved_unresolved_refs(&moved).unwrap();
+        store
+            .insert_unresolved_refs(&[mk("function:a", "v1.M", EdgeKind::Calls, 1, "a.go")])
+            .unwrap();
+        let by_prefix = |names: &BTreeSet<String>| -> Vec<ReferenceSite> {
+            let mut stmt = store
+                .conn
+                .prepare(
+                    "SELECT from_node_id, line, col FROM resolved_refs \
+                     WHERE file_path = ?1 AND reference_kind != 'imports' \
+                       AND substr(reference_name, 1, ?3) = ?2 \
+                     UNION SELECT from_node_id, line, col FROM unresolved_refs \
+                     WHERE file_path = ?1 AND reference_kind != 'imports' \
+                       AND substr(reference_name, 1, ?3) = ?2",
+                )
+                .unwrap();
+            let mut out = BTreeSet::new();
+            for name in names {
+                let prefix = format!("{name}.");
+                let width = i64::try_from(prefix.chars().count()).unwrap();
+                for site in stmt
+                    .query_map(params!["a.go", prefix, width], |row| {
+                        Ok(ReferenceSite {
+                            from_node_id: row.get(0)?,
+                            line: row.get(1)?,
+                            col: row.get(2)?,
+                        })
+                    })
+                    .unwrap()
+                {
+                    out.insert(site.unwrap());
+                }
+            }
+            out.into_iter().collect()
+        };
+        let names = |names: &[&str]| -> BTreeSet<String> {
+            names.iter().map(|name| (*name).to_string()).collect()
+        };
+        let all: BTreeSet<String> = (0..40).map(|i| format!("v{i}")).collect();
+        for names in [
+            names(&["v1"]),
+            names(&["v1", "v10x"]),
+            names(&["v1.x", "w"]),
+            names(&["ü", ""]),
+            names(&["v2", "v1.x.y", "x"]),
+            names(&[]),
+            all.clone(),
+        ] {
+            assert_eq!(
+                store.stored_refs_through_names("a.go", &names).unwrap(),
+                by_prefix(&names),
+                "{names:?}"
+            );
+        }
+        // Each `vI.M`, the site of `v1.M` in both tables once, and `v1.x.y`.
+        assert_eq!(
+            store.stored_refs_through_names("a.go", &all).unwrap().len(),
+            41
+        );
+        THROUGH_NAMES_READS.with(|reads| reads.set(0));
+        store.stored_refs_through_names("a.go", &all).unwrap();
+        let reads = THROUGH_NAMES_READS.with(|reads| reads.replace(0));
+        assert_eq!(
+            reads, 1,
+            "{reads} reads of one file's references for 40 names"
+        );
     }
 
     #[test]
