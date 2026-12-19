@@ -605,9 +605,11 @@ fn resolve_link_answers_what_the_scan_follows() {
 /// The scan lists every link it meets and does not follow, below a followed
 /// link as well, with the kind it read: none for a broken link, or for a
 /// directory link it went on to follow and could not (`up`, to an ancestor
-/// of the project). It never meets a link it prunes by its name: `NamePrune`
-/// answers exactly which of the tree's links the scan never meets, a JVM
-/// package `build` that leads to a directory kept.
+/// of the project). It never meets a link it prunes by its name alone:
+/// `NamePrune` answers exactly which of the tree's links the scan never meets.
+/// A JVM package `build` that leads to a directory is kept and followed; one
+/// that leads to a file or nowhere, which the scan prunes for what it leads
+/// to, is met, in the project and below a followed link.
 #[test]
 fn the_scan_lists_the_links_it_meets_without_following_them() {
     let base = sandbox("unfollowed");
@@ -616,6 +618,7 @@ fn the_scan_lists_the_links_it_meets_without_following_them() {
     touch(&project, ".gitignore", "skipped/\n");
     fs::create_dir_all(project.join("src/main/java/com")).unwrap();
     fs::create_dir_all(project.join("src/main/java/org")).unwrap();
+    fs::create_dir_all(project.join("src/main/java/net")).unwrap();
     touch(&base, "out/lib/x.ts", "export const x = 1;\n");
     touch(&base, "out/notes.txt", "notes\n");
     touch(&base, "out/deps/pkg/index.ts", "export {};\n");
@@ -645,6 +648,16 @@ fn the_scan_lists_the_links_it_meets_without_following_them() {
             base.join("out/notes.txt"),
             false,
         ),
+        (
+            project.join("src/main/java/net/build"),
+            base.join("out/none"),
+            true,
+        ),
+        (
+            base.join("out/lib/src/main/java/com/build"),
+            base.join("out/none"),
+            true,
+        ),
     ] {
         if !link(&target, &at, dir) {
             let _ = fs::remove_dir_all(&base);
@@ -660,10 +673,12 @@ fn the_scan_lists_the_links_it_meets_without_following_them() {
         "lib",
         "lib/gone",
         "lib/node_modules",
+        "lib/src/main/java/com/build",
         "node_modules",
         "notes.txt",
         "skipped",
         "src/main/java/com/build",
+        "src/main/java/net/build",
         "src/main/java/org/build",
         "up",
         "zagain",
@@ -690,8 +705,11 @@ fn the_scan_lists_the_links_it_meets_without_following_them() {
         vec![
             ("dangling", None),
             ("lib/gone", None),
+            ("lib/src/main/java/com/build", None),
             ("notes.txt", Some(LinkKind::File)),
             ("skipped", Some(LinkKind::Dir)),
+            ("src/main/java/net/build", None),
+            ("src/main/java/org/build", Some(LinkKind::File)),
             ("up", None),
             ("zagain", Some(LinkKind::Dir)),
         ],
@@ -703,6 +721,9 @@ fn the_scan_lists_the_links_it_meets_without_following_them() {
                 .unfollowed_links
                 .iter()
                 .any(|link| link.relative == relative);
-        assert_eq!(pruned, !met, "{relative}: pruned by name, and never met");
+        assert_eq!(
+            pruned, !met,
+            "{relative}: pruned by its name alone, and never met"
+        );
     }
 }
