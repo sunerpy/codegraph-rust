@@ -8601,6 +8601,131 @@ pub fn go_stdlib_named_var_in_a_package_variables_literal_reaches_its_method_onc
         .edge_after("variable hook", "calls", "method Logger::Info")
 }
 
+/// The project's `site/v2` with `Op::Run` and a `Job` with `Start`, and
+/// packages `a` and `b`, which no caller imports, declaring `Op::Run` and
+/// `Job::Start`/`Job::Stop`.
+const GO_SITE_V2_JOB: &str = "package v2\n\ntype Op struct{}\n\nfunc (o *Op) Run() {}\n\ntype Job struct{}\n\nfunc (j *Job) Start() {}\n\nfunc NewOp() *Op { return &Op{} }\n";
+
+const GO_SITE_V2_JOB_STOP: &str = "package v2\n\ntype Op struct{}\n\nfunc (o *Op) Run() {}\n\ntype Job struct{}\n\nfunc (j *Job) Start() {}\n\nfunc (j *Job) Stop() {}\n\nfunc NewOp() *Op { return &Op{} }\n";
+
+const GO_NAMESAKE_OP: &str = "package a\n\ntype Op struct{}\n\nfunc (o *Op) Run() {}\n";
+
+const GO_NAMESAKE_JOB: &str =
+    "package b\n\ntype Job struct{}\n\nfunc (j *Job) Start() {}\n\nfunc (j *Job) Stop() {}\n";
+
+/// Calls through `v2.`, which the standard library's `"math/rand/v2"`
+/// (package `rand`) and the project's `site/v2` are both listed under.
+const GO_SHARED_V2_CALLS: &str = "package w\n\nimport (\n\t\"math/rand/v2\"\n\n\t\"example.com/app/site/v2\"\n)\n\nvar Default *v2.Op\n\nfunc run(op *v2.Op, j *v2.Job) {\n\top.Run()\n\tj.Start()\n\tj.Stop()\n\t_ = rand.IntN(2)\n}\n\nfunc shapes(context *v2.Op, x any) {\n\tDefault.Run()\n\tcontext.Run()\n\tx.(*v2.Op).Run()\n\to := x.(*v2.Op)\n\to.Run()\n\tlog := v2.NewOp()\n\tlog.Run()\n}\n";
+
+/// The same calls with `site/v2` imported alone.
+const GO_SITE_V2_CALLS: &str = "package w\n\nimport \"example.com/app/site/v2\"\n\nvar Default *v2.Op\n\nfunc run(op *v2.Op, j *v2.Job) {\n\top.Run()\n\tj.Start()\n\tj.Stop()\n}\n\nfunc shapes(context *v2.Op, x any) {\n\tDefault.Run()\n\tcontext.Run()\n\tx.(*v2.Op).Run()\n\to := x.(*v2.Op)\n\to.Run()\n\tlog := v2.NewOp()\n\tlog.Run()\n}\n";
+
+/// A receiver declared through a name an unaliased standard-library import
+/// shares with the project's `site/v2` reaches the method `site/v2`'s type
+/// gains, never the namesake another package declares.
+pub fn go_receiver_through_a_shared_import_name_reaches_a_method_its_type_gains() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("site/v2/types.go", GO_SITE_V2_JOB)
+        .file("a/a.go", GO_NAMESAKE_OP)
+        .file("b/b.go", GO_NAMESAKE_JOB)
+        .file("w/w.go", GO_SHARED_V2_CALLS)
+        .write("site/v2/types.go", GO_SITE_V2_JOB_STOP)
+        .edge_before("function run", "calls", "method Op::Run @site/v2/types.go")
+        .no_edge_before("function run", "calls", "method Job::Stop @b/b.go")
+        .no_edge_before("function run", "calls", "method Op::Run @a/a.go")
+        .edge_after(
+            "function run",
+            "calls",
+            "method Job::Stop @site/v2/types.go",
+        )
+        .no_edge_after("function run", "calls", "method Job::Stop @b/b.go")
+}
+
+/// The same receiver drops the method once `site/v2`'s type no longer
+/// declares it, and does not fall back to the namesake.
+pub fn go_receiver_through_a_shared_import_name_drops_a_method_its_type_loses() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("site/v2/types.go", GO_SITE_V2_JOB_STOP)
+        .file("a/a.go", GO_NAMESAKE_OP)
+        .file("b/b.go", GO_NAMESAKE_JOB)
+        .file("w/w.go", GO_SHARED_V2_CALLS)
+        .write("site/v2/types.go", GO_SITE_V2_JOB)
+        .edge_before(
+            "function run",
+            "calls",
+            "method Job::Stop @site/v2/types.go",
+        )
+        .no_edge_after("function run", "calls", "method Job::Stop @b/b.go")
+        .no_edge_after(
+            "function run",
+            "calls",
+            "method Job::Stop @site/v2/types.go",
+        )
+}
+
+/// A file importing `site/v2` alone that comes to import `"math/rand/v2"`
+/// too keeps every call on `site/v2`'s methods.
+pub fn go_calls_keep_the_project_package_once_a_standard_import_shares_its_name() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("site/v2/types.go", GO_SITE_V2_JOB)
+        .file("a/a.go", GO_NAMESAKE_OP)
+        .file("b/b.go", GO_NAMESAKE_JOB)
+        .file("w/w.go", GO_SITE_V2_CALLS)
+        .write("w/w.go", GO_SHARED_V2_CALLS)
+        .edge_before("function run", "calls", "method Op::Run @site/v2/types.go")
+        .edge_before(
+            "function shapes",
+            "calls",
+            "method Op::Run @site/v2/types.go",
+        )
+        .edge_after("function run", "calls", "method Op::Run @site/v2/types.go")
+        .edge_after(
+            "function run",
+            "calls",
+            "method Job::Start @site/v2/types.go",
+        )
+        .edge_after(
+            "function shapes",
+            "calls",
+            "method Op::Run @site/v2/types.go",
+        )
+        .edge_after(
+            "function shapes",
+            "calls",
+            "function NewOp @site/v2/types.go",
+        )
+        .no_edge_after("function run", "calls", "method Op::Run @a/a.go")
+        .no_edge_after("function run", "calls", "method Job::Stop @b/b.go")
+}
+
+/// The reverse: the standard library's import leaves, and every call stays
+/// on `site/v2`'s methods.
+pub fn go_calls_keep_the_project_package_once_a_standard_import_sharing_its_name_leaves() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("site/v2/types.go", GO_SITE_V2_JOB)
+        .file("a/a.go", GO_NAMESAKE_OP)
+        .file("b/b.go", GO_NAMESAKE_JOB)
+        .file("w/w.go", GO_SHARED_V2_CALLS)
+        .write("w/w.go", GO_SITE_V2_CALLS)
+        .edge_before("function run", "calls", "method Op::Run @site/v2/types.go")
+        .edge_before(
+            "function shapes",
+            "calls",
+            "function NewOp @site/v2/types.go",
+        )
+        .no_edge_before("function run", "calls", "method Op::Run @a/a.go")
+        .edge_after("function run", "calls", "method Op::Run @site/v2/types.go")
+        .edge_after(
+            "function shapes",
+            "calls",
+            "method Op::Run @site/v2/types.go",
+        )
+}
+
 /// Upstream #2150 (W4-SW-04): a message to `self` reaches the sender's
 /// hierarchy, so it follows a middle class's superclass changed in another
 /// file.

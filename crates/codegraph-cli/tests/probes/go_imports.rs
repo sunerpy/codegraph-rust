@@ -339,3 +339,326 @@ fn a_go_type_written_through_a_name_two_unaliased_imports_share_is_not_taken_for
         }
     }
 }
+
+// ----- the import a shared name binds -----------------------------------------
+
+/// `api/v1` and `api/v2` each declare `Request` with `Validate`, and the
+/// handler imports `"math/rand/v2"` (package `rand`) and the project's
+/// `api/v2`, neither aliased: `v2.` is the project's `api/v2`, the one of
+/// the two imports that can be package `v2`.
+const API_VERSIONS: &[(&str, &str)] = &[
+    (
+        "go.mod",
+        r#"module example.com/app
+
+go 1.22
+"#,
+    ),
+    (
+        "api/v1/req.go",
+        r#"package v1
+
+type Request struct{}
+
+func (r *Request) Validate() error { return nil }
+"#,
+    ),
+    (
+        "api/v2/req.go",
+        r#"package v2
+
+type Request struct{}
+
+func (r *Request) Validate() error { return nil }
+"#,
+    ),
+    (
+        "svc/handler.go",
+        r#"package svc
+
+import (
+	"math/rand/v2"
+
+	"example.com/app/api/v2"
+)
+
+func handle(req *v2.Request) error {
+	_ = rand.IntN(10)
+	return req.Validate()
+}
+"#,
+    ),
+];
+
+/// A receiver declared through a name an unaliased standard-library import
+/// shares with one project import calls the method of the project
+/// package's type, never another package's type of the name.
+#[test]
+fn a_go_receiver_written_through_a_shared_import_name_calls_the_project_packages_method() {
+    for eol in ["\n", "\r\n"] {
+        let project = index(API_VERSIONS, eol);
+        let graph = project.graph();
+        let label = if eol == "\n" { "LF" } else { "CRLF" };
+        let links = links_from(graph, "svc/handler.go", "handle");
+        assert!(
+            links.contains(&"calls api/v2/req.go:Request::Validate".to_string()),
+            "{label}\n{}",
+            graph.report()
+        );
+        assert!(
+            links.iter().all(|link| !link.contains("api/v1/")),
+            "{label} {links:?}\n{}",
+            graph.report()
+        );
+        assert_eq!(
+            call_metadata(graph, "svc/handler.go", "handle", "Request::Validate"),
+            ["instance-method 0.9"],
+            "{label}\n{}",
+            graph.report()
+        );
+    }
+}
+
+/// The project's `site/v2` declares `Op` with `Run` and `Job` with `Start`
+/// but no `Stop`; packages `a` and `b`, which the callers don't import,
+/// declare `Op::Run` and `Job::Start`/`Job::Stop`. `w/w.go` imports
+/// `"math/rand/v2"` and `site/v2` unaliased; `ctl/ctl.go` imports `site/v2`
+/// alone and makes the same calls.
+const SITE_AND_NAMESAKES: &[(&str, &str)] = &[
+    (
+        "go.mod",
+        r#"module example.com/app
+
+go 1.22
+"#,
+    ),
+    (
+        "site/v2/types.go",
+        r#"package v2
+
+type Op struct{}
+
+func (o *Op) Run() {}
+
+type Job struct{}
+
+func (j *Job) Start() {}
+
+func NewOp() *Op { return &Op{} }
+"#,
+    ),
+    (
+        "a/a.go",
+        r#"package a
+
+type Op struct{}
+
+func (o *Op) Run() {}
+"#,
+    ),
+    (
+        "b/b.go",
+        r#"package b
+
+type Job struct{}
+
+func (j *Job) Start() {}
+
+func (j *Job) Stop() {}
+"#,
+    ),
+    (
+        "w/w.go",
+        r#"package w
+
+import (
+	"math/rand/v2"
+
+	"example.com/app/site/v2"
+)
+
+var Default *v2.Op
+
+func run(op *v2.Op, j *v2.Job) {
+	op.Run()
+	j.Start()
+	j.Stop()
+	_ = rand.IntN(2)
+}
+
+func shapes(context *v2.Op, x any) {
+	Default.Run()
+	context.Run()
+	x.(*v2.Op).Run()
+	o := x.(*v2.Op)
+	o.Run()
+	log := v2.NewOp()
+	log.Run()
+}
+"#,
+    ),
+    (
+        "ctl/ctl.go",
+        r#"package ctl
+
+import "example.com/app/site/v2"
+
+var Default *v2.Op
+
+func run(op *v2.Op, j *v2.Job) {
+	op.Run()
+	j.Start()
+	j.Stop()
+}
+
+func shapes(context *v2.Op, x any) {
+	Default.Run()
+	context.Run()
+	x.(*v2.Op).Run()
+	o := x.(*v2.Op)
+	o.Run()
+	log := v2.NewOp()
+	log.Run()
+}
+"#,
+    ),
+];
+
+/// Through the shared name, the declared receivers, a package-level value,
+/// a parameter named like a standard-library package, an asserted value, an
+/// asserted local and a local a function of the package hands out all call
+/// `site/v2`'s methods, as the file importing `site/v2` alone does; `j.Stop()`
+/// links nothing, since `site/v2`'s `Job` has no `Stop`, and nothing reaches
+/// packages `a` and `b`.
+#[test]
+fn go_calls_through_a_shared_import_name_answer_as_through_the_project_import_alone() {
+    for eol in ["\n", "\r\n"] {
+        let project = index(SITE_AND_NAMESAKES, eol);
+        let graph = project.graph();
+        let label = if eol == "\n" { "LF" } else { "CRLF" };
+        let calls = |file: &str, name: &str| -> Vec<String> {
+            links_from(graph, file, name)
+                .into_iter()
+                .filter(|link| link.starts_with("calls "))
+                .collect()
+        };
+        for file in ["ctl/ctl.go", "w/w.go"] {
+            assert_eq!(
+                calls(file, "run"),
+                [
+                    "calls site/v2/types.go:Job::Start",
+                    "calls site/v2/types.go:Op::Run"
+                ],
+                "{label} {file}\n{}",
+                graph.report()
+            );
+            assert_eq!(
+                calls(file, "shapes"),
+                [
+                    "calls site/v2/types.go:NewOp",
+                    "calls site/v2/types.go:Op::Run"
+                ],
+                "{label} {file}\n{}",
+                graph.report()
+            );
+            for name in ["run", "shapes"] {
+                let links = links_from(graph, file, name);
+                assert!(
+                    links
+                        .iter()
+                        .all(|link| !link.contains(" a/") && !link.contains(" b/")),
+                    "{label} {file} {name} {links:?}\n{}",
+                    graph.report()
+                );
+            }
+        }
+        for (name, target) in [
+            ("run", "Op::Run"),
+            ("run", "Job::Start"),
+            ("shapes", "Op::Run"),
+            ("shapes", "NewOp"),
+        ] {
+            let mut shared = call_metadata(graph, "w/w.go", name, target);
+            let mut alone = call_metadata(graph, "ctl/ctl.go", name, target);
+            shared.sort();
+            alone.sort();
+            assert_eq!(shared, alone, "{label} {name} {target}\n{}", graph.report());
+        }
+        let mut alone = call_metadata(graph, "ctl/ctl.go", "shapes", "Op::Run");
+        alone.sort();
+        assert_eq!(
+            alone,
+            [
+                "instance-method 0.8",
+                "instance-method 0.9",
+                "instance-method 0.9",
+                "instance-method 0.9",
+                "instance-method 0.9"
+            ],
+            "{label}\n{}",
+            graph.report()
+        );
+    }
+}
+
+/// Two imports of the project's packages listed under one name (`api/v2`
+/// and `site/v2`, both unaliased; Go would not compile the file): which
+/// package `v2.` names can't be told, so nothing is linked through it,
+/// neither by the package nor by the type's name anywhere in the project.
+const TWO_PROJECT_V2: &[(&str, &str)] = &[
+    (
+        "go.mod",
+        r#"module example.com/app
+
+go 1.22
+"#,
+    ),
+    (
+        "api/v2/req.go",
+        r#"package v2
+
+type Request struct{}
+
+func (r *Request) Validate() error { return nil }
+"#,
+    ),
+    (
+        "site/v2/types.go",
+        r#"package v2
+
+type Op struct{}
+
+func (o *Op) Run() {}
+"#,
+    ),
+    (
+        "w/w.go",
+        r#"package w
+
+import (
+	"example.com/app/api/v2"
+	"example.com/app/site/v2"
+)
+
+func run(req *v2.Request, op *v2.Op) {
+	req.Validate()
+	op.Run()
+}
+"#,
+    ),
+];
+
+/// Through a name two project imports share, no call links.
+#[test]
+fn a_go_name_two_project_imports_share_links_no_call() {
+    for eol in ["\n", "\r\n"] {
+        let project = index(TWO_PROJECT_V2, eol);
+        let graph = project.graph();
+        let label = if eol == "\n" { "LF" } else { "CRLF" };
+        let calls: Vec<String> = links_from(graph, "w/w.go", "run")
+            .into_iter()
+            .filter(|link| link.starts_with("calls "))
+            .collect();
+        assert!(calls.is_empty(), "{label} {calls:?}\n{}", graph.report());
+    }
+}
