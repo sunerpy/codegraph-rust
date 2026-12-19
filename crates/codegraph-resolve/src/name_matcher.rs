@@ -60,9 +60,9 @@ thread_local! {
 
 /// Counts `$n` steps of the C/C++ line reading the sync's lane tests bound,
 /// in a `test-hooks` build only; other builds compile nothing. A scan of a
-/// text for a word ([`occurrences`]) counts the bytes it reads, and
-/// [`CppDeclarationsBegunAbove::first_line`] each byte it reads of the line
-/// before a receiver.
+/// text for a word ([`occurrences`]) counts the bytes it reads, as
+/// [`CppDeclarationsBegunAbove::first_line`] scans a line for a receiver
+/// that is no run of word characters.
 macro_rules! step {
     ($n:expr) => {
         #[cfg(feature = "test-hooks")]
@@ -6110,11 +6110,13 @@ pub fn cpp_declaration_text_begun_above(
 
 /// [`cpp_declaration_text_begun_above`] of line `index` of `lines` for
 /// every receiver the line writes, the line and the lines above it read
-/// once: a receiver then costs a lookup however long the line, and the
-/// receivers whose declarations join the same lines share their text
-/// ([`Self::first_line`], [`Self::text`]). It reads what that scan reads:
-/// where the receiver is first written as a `\b`-bounded word, whether only
-/// white space, `*` and `&` come before it (then a type line alone above
+/// once: a receiver of word characters then costs a lookup however long
+/// the line (any other receiver a scan of the line for its first writing),
+/// and the receivers whose declarations join the same lines share their
+/// text ([`Self::first_line`], [`Self::text`]). It reads what that scan
+/// reads: where the receiver is first written as a `\b`-bounded word,
+/// whether only white space, `*` and `&` come before it (the line's first
+/// byte that is none of them is past it; then a type line alone above
 /// counts), and how many `>`s before it close no `<` (the places where the
 /// line's `>`s first close one, two, … more than its `<`s open) against the
 /// `<`s the lines above leave open ([`crate::cpp_receivers::CppAngles`]).
@@ -6134,6 +6136,9 @@ pub struct CppDeclarationsBegunAbove<'l> {
     left_open: Vec<Option<usize>>,
     /// Whether the line above is a type line alone.
     type_line_above: OnceCell<bool>,
+    /// How many bytes start the line that are white space, `*` or `&`:
+    /// only those come before a receiver written up to there.
+    lead: usize,
 }
 
 impl<'l> CppDeclarationsBegunAbove<'l> {
@@ -6142,8 +6147,13 @@ impl<'l> CppDeclarationsBegunAbove<'l> {
         let mut first = HashMap::new();
         let mut closes = Vec::new();
         let mut left_open = Vec::new();
+        let mut lead = 0;
         if let Some(index) = index {
             let line = lines[index].as_str();
+            lead = line
+                .bytes()
+                .position(|byte| !(byte.is_ascii_whitespace() || matches!(byte, b'*' | b'&')))
+                .unwrap_or(line.len());
             let mut run: Option<usize> = None;
             for (at, c) in line.char_indices() {
                 if is_regex_word_char(c) {
@@ -6184,12 +6194,16 @@ impl<'l> CppDeclarationsBegunAbove<'l> {
             closes,
             left_open,
             type_line_above: OnceCell::new(),
+            lead,
         }
     }
 
     /// The first of the lines [`cpp_declaration_text_begun_above`] joins for
     /// a declaration of `receiver` (the line itself last), `None` when it
-    /// joins none.
+    /// joins none: a lookup of where the receiver is first written (a scan
+    /// of the line for a receiver holding a character that is no word
+    /// character), then reads of what [`Self::new`] read, wherever the
+    /// receiver is.
     pub fn first_line(&self, receiver: &str) -> Option<usize> {
         let index = self.index?;
         let line = self.lines[index].as_str();
@@ -6200,10 +6214,7 @@ impl<'l> CppDeclarationsBegunAbove<'l> {
         } else {
             word_occurrences(line, receiver).next()?
         };
-        if line.as_bytes()[..at].iter().all(|&byte| {
-            step!(1);
-            byte.is_ascii_whitespace() || matches!(byte, b'*' | b'&')
-        }) {
+        if at <= self.lead {
             let above = index - 1;
             let type_line = *self
                 .type_line_above
