@@ -8115,6 +8115,232 @@ pub fn go_type_position_reaches_a_type_its_package_gains() -> Case {
         )
 }
 
+/// 501 untyped calls `n{i}.{method}()` in a package of their own, past the
+/// tail ceiling of a sync's name lane.
+fn go_untyped_calls(method: &str) -> String {
+    let mut text = String::from("package noise\n\nfunc noise() {\n");
+    for index in 0..501 {
+        text.push_str(&format!("\tn{index}.{method}()\n"));
+    }
+    text.push_str("}\n");
+    text
+}
+
+static UNTYPED_IS_AUTHENTICATED_CALLS: LazyLock<String> =
+    LazyLock::new(|| go_untyped_calls("IsAuthenticated"));
+
+static UNTYPED_FETCH_CALLS: LazyLock<String> = LazyLock::new(|| go_untyped_calls("Fetch"));
+
+const GO_GUARD: &str =
+    "package a\n\ntype Guard struct{}\n\nfunc (g *Guard) IsAuthenticated() bool { return true }\n";
+
+const GO_SECURITY_CHECK: &str = "package svc\n\nfunc NewSecurityContext() {}\n\nfunc Check() bool {\n\tcontext := NewSecurityContext()\n\treturn context.IsAuthenticated()\n}\n";
+
+/// Upstream #2489: a call through a local named like a standard-library
+/// package, whose value no type the scope reader reads, waits for a method
+/// no other type of the project declares; it settles once the other type's
+/// namesake is renamed, however many parked calls share the tail.
+pub fn go_stdlib_named_local_call_settles_once_a_namesake_is_renamed_past_the_tail_ceiling() -> Case
+{
+    Case::new(Change::RenameSymbol, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("a/guard.go", GO_GUARD)
+        .file(
+            "b/other.go",
+            "package b\n\ntype Other struct{}\n\nfunc (o *Other) IsAuthenticated() bool { return false }\n",
+        )
+        .file("svc/svc.go", GO_SECURITY_CHECK)
+        .file("noise/noise.go", UNTYPED_IS_AUTHENTICATED_CALLS.as_str())
+        .write(
+            "b/other.go",
+            "package b\n\ntype Other struct{}\n\nfunc (o *Other) isAuthenticated() bool { return false }\n",
+        )
+        .no_edge_before("function Check", "calls", "method Guard::IsAuthenticated")
+        .edge_after("function Check", "calls", "method Guard::IsAuthenticated")
+}
+
+/// Upstream #2489: the same call drops the method once another type comes
+/// to declare a namesake, however many parked calls share the tail.
+pub fn go_stdlib_named_local_call_drops_its_method_once_a_namesake_appears_past_the_tail_ceiling()
+-> Case {
+    Case::new(Change::AddCompetitor, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("a/guard.go", GO_GUARD)
+        .file(
+            "b/other.go",
+            "package b\n\ntype Other struct{}\n\nfunc (o *Other) isAuthenticated() bool { return false }\n",
+        )
+        .file("svc/svc.go", GO_SECURITY_CHECK)
+        .file("noise/noise.go", UNTYPED_IS_AUTHENTICATED_CALLS.as_str())
+        .write(
+            "b/other.go",
+            "package b\n\ntype Other struct{}\n\nfunc (o *Other) IsAuthenticated() bool { return false }\n",
+        )
+        .edge_before("function Check", "calls", "method Guard::IsAuthenticated")
+        .no_edge_after("function Check", "calls", "method Guard::IsAuthenticated")
+}
+
+/// Upstream #2489: a call through such a local whose value a function of
+/// its own package hands out waits for the one method of the name there; it
+/// settles once the package's other namesake is renamed, however many parked
+/// calls share the tail.
+pub fn go_stdlib_named_local_call_settles_on_its_packages_method_past_the_tail_ceiling() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("a/guard.go", GO_GUARD)
+        .file(
+            "svc/session.go",
+            "package svc\n\ntype session struct{}\n\nfunc (s *session) IsAuthenticated() bool { return true }\n\ntype token struct{}\n\nfunc (t *token) IsAuthenticated() bool { return false }\n",
+        )
+        .file("svc/svc.go", GO_SECURITY_CHECK)
+        .file("noise/noise.go", UNTYPED_IS_AUTHENTICATED_CALLS.as_str())
+        .write(
+            "svc/session.go",
+            "package svc\n\ntype session struct{}\n\nfunc (s *session) IsAuthenticated() bool { return true }\n\ntype token struct{}\n\nfunc (t *token) isAuthenticated() bool { return false }\n",
+        )
+        .no_edge_before("function Check", "calls", "method session::IsAuthenticated")
+        .edge_after("function Check", "calls", "method session::IsAuthenticated")
+        .no_edge_after("function Check", "calls", "method Guard::IsAuthenticated")
+}
+
+const GO_REMOTE_FETCH: &str =
+    "package remote\n\ntype Remote struct{}\n\nfunc (r *Remote) Fetch() {}\n";
+
+/// A call through a parameter declared with a type of its package reaches
+/// the method another file of the package gives the type, however many
+/// parked calls share the tail.
+pub fn go_typed_receiver_reaches_a_method_its_type_gains_past_the_tail_ceiling() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("remote/remote.go", GO_REMOTE_FETCH)
+        .file("h/store.go", "package h\n\ntype Store struct{}\n")
+        .file(
+            "h/handler.go",
+            "package h\n\nfunc Handle(s *Store) {\n\ts.Fetch()\n}\n",
+        )
+        .file("noise/noise.go", UNTYPED_FETCH_CALLS.as_str())
+        .write("h/fetch.go", "package h\n\nfunc (s *Store) Fetch() {}\n")
+        .no_edge_before("function Handle", "calls", "method Remote::Fetch")
+        .edge_after("function Handle", "calls", "method Store::Fetch")
+        .no_edge_after("function Handle", "calls", "method Remote::Fetch")
+}
+
+/// The same call drops the method once the type's file renames it, however
+/// many parked calls share the tail.
+pub fn go_typed_receiver_drops_a_method_its_type_loses_past_the_tail_ceiling() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("remote/remote.go", GO_REMOTE_FETCH)
+        .file("h/store.go", "package h\n\ntype Store struct{}\n")
+        .file("h/fetch.go", "package h\n\nfunc (s *Store) Fetch() {}\n")
+        .file(
+            "h/handler.go",
+            "package h\n\nfunc Handle(s *Store) {\n\ts.Fetch()\n}\n",
+        )
+        .file("noise/noise.go", UNTYPED_FETCH_CALLS.as_str())
+        .write("h/fetch.go", "package h\n\nfunc (s *Store) fetch() {}\n")
+        .edge_before("function Handle", "calls", "method Store::Fetch")
+        .no_edge_after("function Handle", "calls", "method Remote::Fetch")
+}
+
+/// A call through a receiver no declaration types, named after a type of
+/// the project, reaches the method that type gains, however many parked
+/// calls share the tail.
+pub fn go_receiver_named_after_its_type_reaches_a_method_the_type_gains_past_the_tail_ceiling()
+-> Case {
+    Case::new(Change::AddCompetitor, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("remote/remote.go", GO_REMOTE_FETCH)
+        .file("h/store.go", "package h\n\ntype Store struct{}\n")
+        .file(
+            "h/use.go",
+            "package h\n\nfunc Use() {\n\tstore.Fetch()\n}\n",
+        )
+        .file("noise/noise.go", UNTYPED_FETCH_CALLS.as_str())
+        .write("h/fetch.go", "package h\n\nfunc (s *Store) Fetch() {}\n")
+        .no_edge_before("function Use", "calls", "method Remote::Fetch")
+        .edge_after("function Use", "calls", "method Store::Fetch")
+}
+
+/// A call on what a function of the package returns reaches the method the
+/// result's type gains, however many parked calls share the tail.
+pub fn go_call_result_receiver_reaches_a_method_its_type_gains_past_the_tail_ceiling() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("remote/remote.go", GO_REMOTE_FETCH)
+        .file(
+            "h/store.go",
+            "package h\n\ntype Store struct{}\n\nfunc newStore() *Store { return nil }\n",
+        )
+        .file(
+            "h/use.go",
+            "package h\n\nfunc Use() {\n\tnewStore().Fetch()\n}\n",
+        )
+        .file("noise/noise.go", UNTYPED_FETCH_CALLS.as_str())
+        .write("h/fetch.go", "package h\n\nfunc (s *Store) Fetch() {}\n")
+        .no_edge_before("function Use", "calls", "method Remote::Fetch")
+        .edge_after("function Use", "calls", "method Store::Fetch")
+}
+
+/// Upstream #2667: a call through a package-level variable another file
+/// declares with a type reaches the method the type gains, however many
+/// parked calls share the tail.
+pub fn go_package_value_call_reaches_a_method_its_type_gains_past_the_tail_ceiling() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("remote/remote.go", GO_REMOTE_FETCH)
+        .file("h/store.go", "package h\n\ntype Store struct{}\n")
+        .file("h/vars.go", "package h\n\nvar st *Store\n")
+        .file("h/use.go", "package h\n\nfunc Use() {\n\tst.Fetch()\n}\n")
+        .file("noise/noise.go", UNTYPED_FETCH_CALLS.as_str())
+        .write("h/fetch.go", "package h\n\nfunc (s *Store) Fetch() {}\n")
+        .no_edge_before("function Use", "calls", "method Remote::Fetch")
+        .edge_after("function Use", "calls", "method Store::Fetch")
+}
+
+/// A call through a receiver whose type embeds, two levels down, a type
+/// that gains the method reaches the promoted method, however many parked
+/// calls share the tail.
+pub fn go_embedding_receiver_reaches_a_method_an_embedded_type_gains_past_the_tail_ceiling() -> Case
+{
+    Case::new(Change::AddCompetitor, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("remote/remote.go", GO_REMOTE_FETCH)
+        .file(
+            "h/store.go",
+            "package h\n\ntype Store struct{}\n\ntype Mid struct {\n\t*Store\n}\n\ntype Outer struct {\n\tMid\n}\n",
+        )
+        .file(
+            "h/use.go",
+            "package h\n\nfunc (o *Outer) Run() {\n\to.Fetch()\n}\n",
+        )
+        .file("noise/noise.go", UNTYPED_FETCH_CALLS.as_str())
+        .write("h/fetch.go", "package h\n\nfunc (s *Store) Fetch() {}\n")
+        .no_edge_before("method Outer::Run", "calls", "method Remote::Fetch")
+        .edge_after("method Outer::Run", "calls", "method Store::Fetch")
+}
+
+/// Upstream #2361: a call through a field another file declares with a type
+/// reaches the method the type gains, however many parked calls share the
+/// tail.
+pub fn go_field_chain_reaches_a_method_the_fields_type_gains_past_the_tail_ceiling() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("remote/remote.go", GO_REMOTE_FETCH)
+        .file(
+            "h/store.go",
+            "package h\n\ntype Store struct{}\n\ntype Server struct {\n\tdb *Store\n}\n",
+        )
+        .file(
+            "h/use.go",
+            "package h\n\nfunc (s *Server) Run() {\n\ts.db.Fetch()\n}\n",
+        )
+        .file("noise/noise.go", UNTYPED_FETCH_CALLS.as_str())
+        .write("h/fetch.go", "package h\n\nfunc (s *Store) Fetch() {}\n")
+        .no_edge_before("method Server::Run", "calls", "method Remote::Fetch")
+        .edge_after("method Server::Run", "calls", "method Store::Fetch")
+}
+
 /// Upstream #2150 (W4-SW-04): a message to `self` reaches the sender's
 /// hierarchy, so it follows a middle class's superclass changed in another
 /// file.
