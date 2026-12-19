@@ -10559,6 +10559,220 @@ pub fn typescript_tsconfig_extends_target_appears() -> Case {
         .edge_after("file:src/main.ts", "imports", "function double")
 }
 
+/// `src/main.ts` importing `double` through `@lib/math`, and the module
+/// `@lib/*` reaches as `src/lib/*`: the files the `tsconfig.json` cases
+/// below share.
+fn tsconfig_alias_files(case: Case) -> Case {
+    case.file(
+        "src/lib/math.ts",
+        "export function double(value: number): number {\n  return value * 2;\n}\n",
+    )
+    .file(
+        "src/main.ts",
+        "import { double } from '@lib/math';\n\nexport function run(): number {\n  return double(2);\n}\n",
+    )
+}
+
+/// A `tsconfig.json` whose `paths` send `@lib/*` to `src/lib/*`.
+const TSCONFIG_LIB: &str =
+    "{\"compilerOptions\":{\"baseUrl\":\".\",\"paths\":{\"@lib/*\":[\"src/lib/*\"]}}}\n";
+/// The same, sending `@lib/*` to `src/xyz/*`, which holds nothing.
+const TSCONFIG_XYZ: &str =
+    "{\"compilerOptions\":{\"baseUrl\":\".\",\"paths\":{\"@lib/*\":[\"src/xyz/*\"]}}}\n";
+/// [`TSCONFIG_LIB`] cut short of its last brace: its parser refuses it, so
+/// no alias reader reads a config from it.
+const TSCONFIG_LIB_UNPARSEABLE: &str =
+    "{\"compilerOptions\":{\"baseUrl\":\".\",\"paths\":{\"@lib/*\":[\"src/lib/*\"]}}\n";
+/// [`TSCONFIG_LIB`] behind a byte-order mark, which its parser refuses too.
+const TSCONFIG_LIB_BOM: &str =
+    "\u{feff}{\"compilerOptions\":{\"baseUrl\":\".\",\"paths\":{\"@lib/*\":[\"src/lib/*\"]}}}\n";
+/// `paths` sending `@lib/*` to `lib/*` from the `baseUrl` `src`, which
+/// reaches the module.
+const TSCONFIG_BASE_SRC: &str =
+    "{\"compilerOptions\":{\"baseUrl\":\"src\",\"paths\":{\"@lib/*\":[\"lib/*\"]}}}\n";
+/// The same from the `baseUrl` `.`, which does not.
+const TSCONFIG_BASE_ROOT: &str =
+    "{\"compilerOptions\":{\"baseUrl\":\".\",\"paths\":{\"@lib/*\":[\"lib/*\"]}}}\n";
+/// A config under `configs/` whose `paths` reach the module.
+const TSCONFIG_EXTENDED_LIB: &str =
+    "{\"compilerOptions\":{\"baseUrl\":\"..\",\"paths\":{\"@lib/*\":[\"src/lib/*\"]}}}\n";
+/// A config under `configs/` whose `paths` do not.
+const TSCONFIG_EXTENDED_XYZ: &str =
+    "{\"compilerOptions\":{\"baseUrl\":\"..\",\"paths\":{\"@lib/*\":[\"src/xyz/*\"]}}}\n";
+/// A `tsconfig.json` extending `configs/base.json` with an option of its
+/// own.
+const TSCONFIG_EXTENDS_BASE: &str =
+    "{\"extends\":\"./configs/base.json\",\"compilerOptions\":{\"strict\":true}}\n";
+
+/// A `tsconfig.json` gains an option no alias reader reads: the sync runs
+/// no synthesis, and the import keeps its target, as a fresh index has it.
+pub fn typescript_tsconfig_gains_an_option_no_alias_reader_reads() -> Case {
+    tsconfig_alias_files(Case::new(Change::ControlFile, &[Language::TypeScript]))
+        .file("tsconfig.json", TSCONFIG_LIB)
+        .write(
+            "tsconfig.json",
+            "{\"compilerOptions\":{\"baseUrl\":\".\",\"removeComments\":true,\"paths\":{\"@lib/*\":[\"src/lib/*\"]}}}\n",
+        )
+        .edge_throughout("file:src/main.ts", "imports", "function double")
+        .leaves_stage()
+}
+
+/// A `tsconfig.json` gains comments and whitespace, and nothing else.
+pub fn typescript_tsconfig_gains_comments_and_whitespace() -> Case {
+    tsconfig_alias_files(Case::new(Change::ControlFile, &[Language::TypeScript]))
+        .file("tsconfig.json", TSCONFIG_LIB)
+        .write(
+            "tsconfig.json",
+            "// The app.\r\n{\r\n  \"compilerOptions\": {\r\n    /* The library. */\r\n    \"baseUrl\": \".\",\r\n    \"paths\": { \"@lib/*\": [\"src/lib/*\"] }\r\n  }\r\n}\r\n",
+        )
+        .edge_throughout("file:src/main.ts", "imports", "function double")
+        .leaves_stage()
+}
+
+/// A JSONC `tsconfig.json`, comments and trailing commas in it, gains an
+/// option no alias reader reads.
+pub fn typescript_jsonc_tsconfig_gains_an_option_no_alias_reader_reads() -> Case {
+    tsconfig_alias_files(Case::new(Change::ControlFile, &[Language::TypeScript]))
+        .file(
+            "tsconfig.json",
+            "{\n  // Builds.\n  \"compilerOptions\": {\n    \"baseUrl\": \".\",\n    \"paths\": { \"@lib/*\": [\"src/lib/*\",], },\n  },\n}\n",
+        )
+        .write(
+            "tsconfig.json",
+            "{\n  // Builds.\n  \"compilerOptions\": {\n    \"strict\": true,\n    \"baseUrl\": \".\",\n    \"paths\": { \"@lib/*\": [\"src/lib/*\",], },\n  },\n}\n",
+        )
+        .edge_throughout("file:src/main.ts", "imports", "function double")
+        .leaves_stage()
+}
+
+/// `paths` come to send the alias where the module is.
+pub fn typescript_tsconfig_paths_come_to_reach_the_module() -> Case {
+    tsconfig_alias_files(Case::new(Change::ControlFile, &[Language::TypeScript]))
+        .file("tsconfig.json", TSCONFIG_XYZ)
+        .write("tsconfig.json", TSCONFIG_LIB)
+        .edge_after("file:src/main.ts", "imports", "function double")
+}
+
+/// `paths` come to send the alias where nothing is.
+pub fn typescript_tsconfig_paths_stop_reaching_the_module() -> Case {
+    tsconfig_alias_files(Case::new(Change::ControlFile, &[Language::TypeScript]))
+        .file("tsconfig.json", TSCONFIG_LIB)
+        .write("tsconfig.json", TSCONFIG_XYZ)
+        .edge_before("file:src/main.ts", "imports", "function double")
+        .no_edge_after("file:src/main.ts", "imports", "function double")
+}
+
+/// `baseUrl` alone moves, and the same `paths` come to reach the module.
+pub fn typescript_tsconfig_base_url_comes_to_reach_the_module() -> Case {
+    tsconfig_alias_files(Case::new(Change::ControlFile, &[Language::TypeScript]))
+        .file("tsconfig.json", TSCONFIG_BASE_ROOT)
+        .write("tsconfig.json", TSCONFIG_BASE_SRC)
+        .edge_after("file:src/main.ts", "imports", "function double")
+}
+
+/// `baseUrl` alone moves, and the same `paths` stop reaching the module.
+pub fn typescript_tsconfig_base_url_stops_reaching_the_module() -> Case {
+    tsconfig_alias_files(Case::new(Change::ControlFile, &[Language::TypeScript]))
+        .file("tsconfig.json", TSCONFIG_BASE_SRC)
+        .write("tsconfig.json", TSCONFIG_BASE_ROOT)
+        .edge_before("file:src/main.ts", "imports", "function double")
+        .no_edge_after("file:src/main.ts", "imports", "function double")
+}
+
+/// `extends` comes to name the config whose `paths` reach the module; both
+/// configs are there throughout.
+pub fn typescript_tsconfig_extends_comes_to_name_the_reaching_config() -> Case {
+    tsconfig_alias_files(Case::new(Change::ControlFile, &[Language::TypeScript]))
+        .file("configs/lib.json", TSCONFIG_EXTENDED_LIB)
+        .file("configs/xyz.json", TSCONFIG_EXTENDED_XYZ)
+        .file("tsconfig.json", "{\"extends\":\"./configs/xyz.json\"}\n")
+        .write("tsconfig.json", "{\"extends\":\"./configs/lib.json\"}\n")
+        .edge_after("file:src/main.ts", "imports", "function double")
+}
+
+/// `extends` comes to name the config whose `paths` do not.
+pub fn typescript_tsconfig_extends_stops_naming_the_reaching_config() -> Case {
+    tsconfig_alias_files(Case::new(Change::ControlFile, &[Language::TypeScript]))
+        .file("configs/lib.json", TSCONFIG_EXTENDED_LIB)
+        .file("configs/xyz.json", TSCONFIG_EXTENDED_XYZ)
+        .file("tsconfig.json", "{\"extends\":\"./configs/lib.json\"}\n")
+        .write("tsconfig.json", "{\"extends\":\"./configs/xyz.json\"}\n")
+        .edge_before("file:src/main.ts", "imports", "function double")
+        .no_edge_after("file:src/main.ts", "imports", "function double")
+}
+
+/// The config `tsconfig.json` extends comes to send the alias where the
+/// module is; `tsconfig.json` itself is unchanged.
+pub fn typescript_extended_config_paths_come_to_reach_the_module() -> Case {
+    tsconfig_alias_files(Case::new(Change::ControlFile, &[Language::TypeScript]))
+        .file("tsconfig.json", TSCONFIG_EXTENDS_BASE)
+        .file("configs/base.json", TSCONFIG_EXTENDED_XYZ)
+        .write("configs/base.json", TSCONFIG_EXTENDED_LIB)
+        .edge_after("file:src/main.ts", "imports", "function double")
+}
+
+/// The config `tsconfig.json` extends comes to send the alias where
+/// nothing is.
+pub fn typescript_extended_config_paths_stop_reaching_the_module() -> Case {
+    tsconfig_alias_files(Case::new(Change::ControlFile, &[Language::TypeScript]))
+        .file("tsconfig.json", TSCONFIG_EXTENDS_BASE)
+        .file("configs/base.json", TSCONFIG_EXTENDED_LIB)
+        .write("configs/base.json", TSCONFIG_EXTENDED_XYZ)
+        .edge_before("file:src/main.ts", "imports", "function double")
+        .no_edge_after("file:src/main.ts", "imports", "function double")
+}
+
+/// `tsconfig.json` comes to be cut short: its parser refuses it, so its
+/// alias goes, as a fresh index has it.
+pub fn typescript_tsconfig_stops_parsing() -> Case {
+    tsconfig_alias_files(Case::new(Change::ControlFile, &[Language::TypeScript]))
+        .file("tsconfig.json", TSCONFIG_LIB)
+        .write("tsconfig.json", TSCONFIG_LIB_UNPARSEABLE)
+        .edge_before("file:src/main.ts", "imports", "function double")
+        .no_edge_after("file:src/main.ts", "imports", "function double")
+}
+
+/// A `tsconfig.json` its parser refused is completed, and its alias comes.
+pub fn typescript_tsconfig_starts_parsing() -> Case {
+    tsconfig_alias_files(Case::new(Change::ControlFile, &[Language::TypeScript]))
+        .file("tsconfig.json", TSCONFIG_LIB_UNPARSEABLE)
+        .write("tsconfig.json", TSCONFIG_LIB)
+        .edge_after("file:src/main.ts", "imports", "function double")
+}
+
+/// A `tsconfig.json` its parser refuses is edited and still refused: no
+/// field of it can be read, so the edit counts as a change and the sync
+/// runs the stage whole.
+pub fn typescript_unparseable_tsconfig_is_edited() -> Case {
+    tsconfig_alias_files(Case::new(Change::ControlFile, &[Language::TypeScript]))
+        .file("tsconfig.json", TSCONFIG_LIB_UNPARSEABLE)
+        .write(
+            "tsconfig.json",
+            "{\"compilerOptions\":{\"strict\":true,\"baseUrl\":\".\",\"paths\":{\"@lib/*\":[\"src/lib/*\"]}}\n",
+        )
+        .edge_throughout("file:src/lib/math.ts", "contains", "function double")
+        .no_edge_after("file:src/main.ts", "imports", "function double")
+        .whole_stage()
+}
+
+/// `tsconfig.json` gains a byte-order mark, which its parser refuses: its
+/// alias goes, as a fresh index has it.
+pub fn typescript_tsconfig_gains_a_byte_order_mark() -> Case {
+    tsconfig_alias_files(Case::new(Change::ControlFile, &[Language::TypeScript]))
+        .file("tsconfig.json", TSCONFIG_LIB)
+        .write("tsconfig.json", TSCONFIG_LIB_BOM)
+        .edge_before("file:src/main.ts", "imports", "function double")
+        .no_edge_after("file:src/main.ts", "imports", "function double")
+}
+
+/// `tsconfig.json` loses its byte-order mark, and its alias comes.
+pub fn typescript_tsconfig_loses_its_byte_order_mark() -> Case {
+    tsconfig_alias_files(Case::new(Change::ControlFile, &[Language::TypeScript]))
+        .file("tsconfig.json", TSCONFIG_LIB_BOM)
+        .write("tsconfig.json", TSCONFIG_LIB)
+        .edge_after("file:src/main.ts", "imports", "function double")
+}
+
 /// The two `format` modules an app's `@/lib/format` import may name: the
 /// root's alias sends it to `shared/`, the app's own to its `src/`.
 fn app_alias_files(case: Case) -> Case {
@@ -21503,6 +21717,66 @@ pub fn go_root_module_file_deleted_unlinks_a_cross_package_call() -> Case {
         .edge_before("function main", "calls", "function Go @util/util.go")
         .remove("go.mod")
         .no_edge_after("function main", "calls", "function Go @util/util.go")
+}
+
+/// A nested module's `main.go` calling `Go` of the module's `util` package.
+const GO_SVC_MAIN: &str =
+    "package main\n\nimport \"example.com/svc/util\"\n\nfunc main() { util.Go() }\n";
+/// The nested module's `go.mod`.
+const GO_SVC_MOD: &str = "module example.com/svc\n\ngo 1.22\n";
+
+/// A nested module's `go.mod` gains a requirement: its `module` path, the
+/// one line of it a reader reads, is unchanged, so the sync runs no
+/// synthesis and the call keeps its target.
+pub fn go_nested_go_mod_gains_a_requirement() -> Case {
+    Case::new(Change::ControlFile, &[Language::Go])
+        .file("svc/go.mod", GO_SVC_MOD)
+        .file("svc/main.go", GO_SVC_MAIN)
+        .file("svc/util/util.go", GO_UTIL)
+        .write(
+            "svc/go.mod",
+            "module example.com/svc\n\ngo 1.22\n\nrequire golang.org/x/text v0.14.0\n",
+        )
+        .edge_throughout("function main", "calls", "function Go @svc/util/util.go")
+        .leaves_stage()
+}
+
+/// A nested module's `module` path renamed: the import it named is outside
+/// the project, though no `.go` file changed.
+pub fn go_nested_go_mod_module_path_is_renamed() -> Case {
+    Case::new(Change::ControlFile, &[Language::Go])
+        .file("svc/go.mod", GO_SVC_MOD)
+        .file("svc/main.go", GO_SVC_MAIN)
+        .file("svc/util/util.go", GO_UTIL)
+        .write("svc/go.mod", "module example.com/other\n\ngo 1.22\n")
+        .edge_before("function main", "calls", "function Go @svc/util/util.go")
+        .no_edge_after("function main", "calls", "function Go @svc/util/util.go")
+}
+
+/// A nested module's `module` path comes to be the one the import names.
+pub fn go_nested_go_mod_module_path_comes_to_match_the_import() -> Case {
+    Case::new(Change::ControlFile, &[Language::Go])
+        .file("svc/go.mod", "module example.com/other\n\ngo 1.22\n")
+        .file("svc/main.go", GO_SVC_MAIN)
+        .file("svc/util/util.go", GO_UTIL)
+        .write("svc/go.mod", GO_SVC_MOD)
+        .edge_after("function main", "calls", "function Go @svc/util/util.go")
+}
+
+/// The root `go.mod` gains a requirement: framework detection reads the
+/// root's whole text, so the edit counts as a change and the sync runs the
+/// stage whole; the call keeps its target.
+pub fn go_root_go_mod_gains_a_requirement() -> Case {
+    Case::new(Change::ControlFile, &[Language::Go])
+        .file("go.mod", "module example.com/shop\n\ngo 1.22\n")
+        .file("main.go", GO_SHOP_MAIN)
+        .file("util/util.go", GO_UTIL)
+        .write(
+            "go.mod",
+            "module example.com/shop\n\ngo 1.22\n\nrequire golang.org/x/text v0.14.0\n",
+        )
+        .edge_throughout("function main", "calls", "function Go @util/util.go")
+        .whole_stage()
 }
 
 /// `discovery/refresh/refresh.go` of upstream's `go-func-field-dispatch.test.ts`:

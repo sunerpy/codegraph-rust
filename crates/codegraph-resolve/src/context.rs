@@ -1318,19 +1318,23 @@ fn load_go_module_in(project_root: &str, dir: &str) -> Option<GoModule> {
         codegraph_core::source_file::CONFIG_READ_LIMIT,
     )
     .ok()?;
-    for line in text.lines() {
-        let trimmed = line.trim_start();
-        if let Some(rest) = trimmed.strip_prefix("module") {
-            let module_path = rest.trim();
-            if !module_path.is_empty() {
-                return Some(GoModule {
-                    module_path: module_path.to_string(),
-                    dir: dir.to_string(),
-                });
-            }
-        }
-    }
-    None
+    go_module_path(&text).map(|module_path| GoModule {
+        module_path: module_path.to_string(),
+        dir: dir.to_string(),
+    })
+}
+
+/// The module path a `go.mod` whose text is `text` declares, as
+/// [`load_go_module_in`] reads it, the only thing it reads there: the first
+/// line that starts with `module`, leading whitespace aside, and has a path
+/// after it. A sync compares it to tell an edit that moves a module from one
+/// that moves nothing the module readers read, such as a requirement
+/// (upstream #2977).
+pub fn go_module_path(text: &str) -> Option<&str> {
+    text.lines().find_map(|line| {
+        let module_path = line.trim_start().strip_prefix("module")?.trim();
+        (!module_path.is_empty()).then_some(module_path)
+    })
 }
 
 /// Every Go module reachable from the indexed `.go` files, nearest-`go.mod`-first
@@ -1597,6 +1601,29 @@ mod tests {
         std::fs::write(root.join("go.mod"), "module\n").unwrap();
         assert!(load_go_module(root.to_str().unwrap()).is_none());
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// The module path a sync compares is the one line the module readers
+    /// read: the first `module` line with a path, whatever else the file
+    /// holds.
+    #[test]
+    fn go_module_path_is_the_first_module_line_with_a_path() {
+        assert_eq!(
+            go_module_path("module example.com/app\n\ngo 1.22\n"),
+            Some("example.com/app")
+        );
+        assert_eq!(
+            go_module_path(
+                "// a comment\r\n  module\texample.com/app  \r\n\ngo 1.22\n\nrequire golang.org/x/text v0.14.0\n"
+            ),
+            Some("example.com/app")
+        );
+        assert_eq!(
+            go_module_path("module\nmodule example.com/later\nmodule example.com/last\n"),
+            Some("example.com/later")
+        );
+        assert_eq!(go_module_path("go 1.22\n"), None);
+        assert_eq!(go_module_path("module\n"), None);
     }
 
     #[test]

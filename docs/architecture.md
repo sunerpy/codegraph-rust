@@ -1455,7 +1455,8 @@ Vapor is (`Package.swift`, indexed or not); and the
 frameworks it detects. Each reader reports what it read or probed in the same
 traversal, and every index and sync keeps a `control_inputs:` row per kind
 (`js`, `csharp`, `rust`, `go`, `python`, `jvm`, `php`, `ruby`, `dotnet`, `swift`) holding each input's digest by path (the sha256 of
-its text, or of a listed folder's names; `null` for a missing one, or for a
+its text or, for the configs below, of what its readers read of it; of a listed
+folder's names; `null` for a missing one, or for a
 project path that could leave the root and that none of its readers reads; one outside
 the project by the absolute path its reader used), and a `frameworks_detected`
 row (the detected frameworks, sorted, and, when a framework runs only in its
@@ -1465,6 +1466,25 @@ and the `package.json` files framework detection reads are probed only where
 first segment shaped like a Windows drive (`C:web`) on every host. A workspace
 member's `package.json` keeps its digest there, since the workspace loader reads
 it without that rule.
+A `tsconfig.json`, a `jsconfig.json` or a config an `extends` chain reaches is
+digested by what the alias loaders read of it, parsed as they parse it (comments
+and trailing commas stripped, then JSON whose top level is an object): its
+`extends` parents, `compilerOptions.baseUrl` and `compilerOptions.paths`, as
+`fields1:` and the sha256 of those values (`alias_config_fields`). A `go.mod`
+below the root is digested the same way by its module path, the one line the
+module readers read (`go_module_path`). An edit that moves none of them, such as
+a `strict` flag, a comment, a line-ending change or a requirement, moves no row:
+nothing re-resolves and the synthesis stage does not run. The root `go.mod`
+keeps its whole text's digest, since framework detection reads all of it
+(GoFrame's requirement, Go's non-empty file), and so does a config the loaders
+cannot parse (a byte-order mark, a missing brace), a file that is not UTF-8,
+and a config another JavaScript reader records too (an `extends` that names a
+`package.json`): any edit to one of them counts. A digest without the prefix
+is of the whole text, as engines before this one recorded every file's: a sync
+counts one that still matches the file's text as unchanged and rewrites the
+row in the new digests, also in a sync that writes no other row; once the text
+moved, the input counts as changed, so the first such edit after an upgrade
+re-resolves the kind once.
 A sync re-reads a kind's inputs (a CLI sync always; a watcher's when a
 path it was handed is a recorded input, a control file of the kind, or a folder
 coming into a workspace glob's listing, or when a file of the kind came, went
