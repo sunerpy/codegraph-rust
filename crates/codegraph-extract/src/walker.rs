@@ -496,6 +496,30 @@ fn class_expression_head(
     Some(head.trim_end_matches([' ', '\t', '\r', '\n']).to_string())
 }
 
+/// A Pascal file's routines by the names an implementation's header can
+/// write them with, lowercased (upstream `methodIndex`): each method and
+/// function by its name, the first of a name kept, and each method by every
+/// dotted suffix of its qualified name (`TAuthService.Login`), a later one
+/// taking a suffix over.
+fn pascal_routine_index(nodes: &[Node]) -> HashMap<String, String> {
+    let mut index = HashMap::new();
+    for node in nodes {
+        if !matches!(node.kind, NodeKind::Method | NodeKind::Function) {
+            continue;
+        }
+        index
+            .entry(node.name.to_lowercase())
+            .or_insert_with(|| node.id.clone());
+        if node.kind == NodeKind::Method {
+            let parts: Vec<&str> = node.qualified_name.split("::").collect();
+            for from in 0..parts.len().saturating_sub(1) {
+                index.insert(parts[from..].join(".").to_lowercase(), node.id.clone());
+            }
+        }
+    }
+    index
+}
+
 /// [`utf16_column`] of the byte at 1-based `line` and byte `column`.
 fn utf16_column_at(source: &str, line: i64, column: i64) -> u32 {
     let line_start = source
@@ -699,6 +723,12 @@ pub struct TreeSitterWalker<'a, 'tree> {
     /// a plain string literal is an import, as `require` is. None by
     /// default.
     lua_loaders: &'a crate::lua_loaders::LuaLoaders,
+    /// A Pascal file's routines by the names an implementation's header
+    /// writes them with, lowercased (upstream `methodIndex`): built from the
+    /// method and function nodes the walk has made when it reaches the
+    /// file's first `defProc`, then given each routine an implementation
+    /// mints ([`Self::extract_pascal_def_proc`]).
+    pascal_routines: Option<HashMap<String, String>>,
 }
 
 /// The signature of a function node minted for an RTK Query generated hook
@@ -755,6 +785,7 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             raw_source: source,
             cpp_local_fn_ptrs: HashMap::new(),
             lua_loaders: crate::lua_loaders::LuaLoaders::unconfigured(),
+            pascal_routines: None,
         }
     }
 
@@ -1252,7 +1283,110 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             Language::Terraform => self.visit_terraform_node(node),
             Language::Erlang => self.visit_erlang_node(node),
             Language::Cfml => self.visit_cfml_node(node),
+            Language::Pascal => self.visit_pascal_node(node),
             _ => false,
+        }
+    }
+
+    /// Pascal extraction beyond the spec's type sets: a routine's
+    /// implementation (`defProc`), whose `block` body tree-sitter-pascal
+    /// puts beside its `declProc` header, not in it (G19, upstream
+    /// `extractPascalDefProc`).
+    fn visit_pascal_node(&mut self, node: SyntaxNode<'tree>) -> bool {
+        if node.kind() == "defProc" {
+            self.extract_pascal_def_proc(node);
+            return true;
+        }
+        false
+    }
+
+    /// A Pascal routine's implementation: its body is walked for calls under
+    /// the routine's node, the one its declaration made. That node is found
+    /// by the name the header writes (`TAuthService.Login`, then `Login`), in
+    /// any case; an implementation of a routine nothing declared and whose
+    /// name has no `.` (`procedure Helper;` only in `implementation`) makes
+    /// it, a function on the header's line. Anything else's body is the
+    /// enclosing scope's, the file's. An implementation makes no second node
+    /// for a declared routine.
+    fn extract_pascal_def_proc(&mut self, node: SyntaxNode<'tree>) {
+        let Some(header) = node
+            .named_children(&mut node.walk())
+            .find(|child| child.kind() == "declProc")
+        else {
+            return;
+        };
+        let Some(name_node) = child_by_field(header, "name") else {
+            return;
+        };
+        let full_name = node_text(name_node, self.source).trim().to_string();
+        let short_name = full_name.rsplit('.').next().unwrap_or(&full_name);
+        let full_key = full_name.to_lowercase();
+        let short_key = short_name.to_lowercase();
+        let index = self
+            .pascal_routines
+            .get_or_insert_with(|| pascal_routine_index(&self.nodes));
+        let mut routine = index
+            .get(&full_key)
+            .or_else(|| index.get(&short_key))
+            .cloned();
+        if routine.is_none() && !full_name.contains('.') {
+            let made = self.nodes.len();
+            self.extract_function(header, None);
+            let minted = self
+                .nodes
+                .get(made)
+                .filter(|minted| minted.kind == NodeKind::Function)
+                .map(|minted| minted.id.clone());
+            if let Some(id) = minted {
+                let index = self.pascal_routines.get_or_insert_with(HashMap::new);
+                index.insert(full_key, id.clone());
+                index.entry(short_key).or_insert_with(|| id.clone());
+                routine = Some(id);
+            }
+        }
+        let Some(routine) = routine.or_else(|| self.node_stack.last().cloned()) else {
+            return;
+        };
+        self.walk_pascal_routine(node, routine);
+    }
+
+    /// A routine's body, walked for its calls with `routine` as their
+    /// caller (upstream `walkPascalRoutine`). Only its first `block` is: a
+    /// `{$IFDEF}` around two bodies leaves a second. A routine nested in it,
+    /// before its body, is an implementation of its own, read the same way
+    /// at the routine's own level. Where the routine's tree has errors, its
+    /// parse can swallow the routines after it, which start their lines
+    /// where it does or further left: those, and any routine after its
+    /// body, are the enclosing scope's, read once its body is.
+    fn walk_pascal_routine(&mut self, node: SyntaxNode<'tree>, routine: String) {
+        let broken = node.has_error();
+        let column = node.start_position().column;
+        let mut block = None;
+        let mut nested = Vec::new();
+        let mut misplaced = Vec::new();
+        for child in node.named_children(&mut node.walk()) {
+            match child.kind() {
+                "defProc" => {
+                    if block.is_some() || (broken && child.start_position().column <= column) {
+                        misplaced.push(child);
+                    } else {
+                        nested.push(child);
+                    }
+                }
+                "block" if block.is_none() => block = Some(child),
+                _ => {}
+            }
+        }
+        for child in nested {
+            self.extract_pascal_def_proc(child);
+        }
+        if let Some(block) = block {
+            self.node_stack.push(routine);
+            self.visit_function_body(block);
+            self.node_stack.pop();
+        }
+        for child in misplaced {
+            self.extract_pascal_def_proc(child);
         }
     }
 
