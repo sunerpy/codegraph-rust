@@ -257,3 +257,79 @@ fn pr2660_a_go_receiver_written_through_an_alias_beside_a_standard_versioned_imp
         );
     }
 }
+
+// ----- two unaliased imports with one last element -------------------------
+
+/// The standard library's `"math/rand/v2"` and the project's `site/v2`,
+/// both unaliased, so both are listed under `v2`, the standard library's
+/// first as gofmt sorts it. Which package `v2.` names can't be told from
+/// the imports, so no type written through it is taken for one from
+/// outside the project: the receivers keep the calls they had before the
+/// outside-type gate.
+const TWO_V2: &[(&str, &str)] = &[
+    (
+        "go.mod",
+        r#"module example.com/app
+
+go 1.22
+"#,
+    ),
+    (
+        "site/v2/types.go",
+        r#"package v2
+
+type Site interface {
+	Download(id string) ([]byte, error)
+}
+
+type Op struct{}
+
+func (o *Op) Run() {}
+"#,
+    ),
+    (
+        "watch/w.go",
+        r#"package watch
+
+import (
+	"math/rand/v2"
+
+	"example.com/app/site/v2"
+)
+
+func run(s v2.Site, op *v2.Op) {
+	s.Download("x")
+	op.Run()
+	_ = rand.IntN(2)
+}
+"#,
+    ),
+];
+
+/// A parameter declared through a package name two unaliased imports share
+/// is not judged a type from outside the project: `op.Run()` keeps the
+/// project method.
+#[test]
+fn a_go_type_written_through_a_name_two_unaliased_imports_share_is_not_taken_for_an_outside_one() {
+    for eol in ["\n", "\r\n"] {
+        let project = index(TWO_V2, eol);
+        let graph = project.graph();
+        let label = if eol == "\n" { "LF" } else { "CRLF" };
+        let calls: Vec<String> = links_from(graph, "watch/w.go", "run")
+            .into_iter()
+            .filter(|link| link.starts_with("calls "))
+            .collect();
+        assert_eq!(
+            calls,
+            ["calls site/v2/types.go:Op::Run"],
+            "{label}\n{}",
+            graph.report()
+        );
+        assert_eq!(
+            call_metadata(graph, "watch/w.go", "run", "Op::Run"),
+            ["instance-method 0.8"],
+            "{label}\n{}",
+            graph.report()
+        );
+    }
+}
