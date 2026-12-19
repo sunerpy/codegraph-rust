@@ -45,11 +45,25 @@ pub(crate) struct GoDecl {
     /// The function of the file's own package a `:=` takes its value from:
     /// `newStore` in `store := newStore(…)` (upstream #2489).
     pub(crate) callee: Option<String>,
-    /// The function a `:=` calls for its value, of its own package or
-    /// another, and which of its results the name gets, counted from 0:
-    /// `GetSlogger` and 0 for `log` in `log := global.GetSlogger()`, `Open`
-    /// and 1 for `err` in `log, err := global.Open()`.
-    pub(crate) source_call: Option<(String, usize)>,
+    /// The function a `:=` or a `var` spec that writes no type calls for
+    /// its value, of its own package or another, generic or not, and which
+    /// of its results the name gets: `GetSlogger` through `global` and 0 for
+    /// `log` in `log := global.GetSlogger()` or `var log =
+    /// global.GetSlogger()`, `Open` and 1 for `err` in `log, err :=
+    /// global.Open()`, `Get` for `log := global.Get[int]()`.
+    pub(crate) source_call: Option<GoSourceCall>,
+}
+
+/// The function a Go declaration calls for its value (KEEP-RUST: upstream
+/// reads none).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GoSourceCall {
+    /// The package it is called through, `global` in `global.GetSlogger()`;
+    /// `None` for a function of the file's own package.
+    pub(crate) qualifier: Option<String>,
+    pub(crate) function: String,
+    /// Which of its results the name gets, counted from 0.
+    pub(crate) result: usize,
 }
 
 type Scope = (usize, usize, GoDecl);
@@ -591,13 +605,9 @@ fn short_variable_declarations(code: &str, add: &mut impl FnMut(&str, GoDecl)) {
             .then(|| call_re.captures(rhs).map(|caps| caps[1].to_string()))
             .flatten()
             .filter(|call| !is_go_predeclared_call(call));
-        // `pkg.F(` calls a function of another package, `F(` one of its
-        // own; `pkg.T{` is a composite literal.
-        let called = from_caps
-            .as_ref()
-            .filter(|caps| &caps[3] == "(")
-            .map(|caps| caps[2].to_string())
-            .or_else(|| callee.clone());
+        // `pkg.F(` and `pkg.F[T](` call a function of another package,
+        // `F(` one of its own; `pkg.T{` is a composite literal.
+        let called = source_call_in(rhs);
         // The names were read right to left.
         let count = names.len();
         for (index, (name, at)) in names.into_iter().enumerate() {
@@ -610,11 +620,43 @@ fn short_variable_declarations(code: &str, add: &mut impl FnMut(&str, GoDecl)) {
                     declared_type: declared_type.clone(),
                     from: from.clone(),
                     callee: callee.clone(),
-                    source_call: called.clone().map(|function| (function, count - 1 - index)),
+                    source_call: called.clone().map(|(qualifier, function)| GoSourceCall {
+                        qualifier,
+                        function,
+                        result: count - 1 - index,
+                    }),
                 },
             );
         }
     }
+}
+
+/// The function a declaration's value `rhs` (what follows its `:=` or `=`)
+/// calls, with the package it is called through: `(Some("global"),
+/// "GetSlogger")` for `global.GetSlogger()`, `(Some("global"), "Get")` for
+/// `global.Get[int]()`, `(None, "newStore")` for `newStore()`. `None` for a
+/// composite literal, a builtin or a conversion to a predeclared type, and
+/// for anything else.
+fn source_call_in(rhs: &str) -> Option<(Option<String>, String)> {
+    static QUALIFIED: OnceLock<Regex> = OnceLock::new();
+    static OWN: OnceLock<Regex> = OnceLock::new();
+    let qualified = QUALIFIED.get_or_init(|| {
+        Regex::new(
+            r"^[ \t]*&?[ \t]*([A-Za-z_]\w*)\.([A-Za-z_]\w*)[ \t]*(?:\[(?:[^\[\]\n]|\[[^\[\]\n]*\])*\][ \t]*)?\(",
+        )
+        .expect("go qualified source call")
+    });
+    let own = OWN.get_or_init(|| {
+        Regex::new(r"^[ \t]*([A-Za-z_]\w*)[ \t]*(?:\[(?:[^\[\]\n]|\[[^\[\]\n]*\])*\][ \t]*)?\(")
+            .expect("go own source call")
+    });
+    if let Some(caps) = qualified.captures(rhs) {
+        return Some((Some(caps[1].to_string()), caps[2].to_string()));
+    }
+    own.captures(rhs)
+        .map(|caps| caps[1].to_string())
+        .filter(|call| !is_go_predeclared_call(call))
+        .map(|call| (None, call))
 }
 
 /// `var x T`, `var a, b = …`, `const (…)`: names before a type, an `=` or the
@@ -719,7 +761,15 @@ fn add_spec(code: &str, at: usize, add: &mut impl FnMut(&str, GoDecl)) {
     let declared_type = type_re
         .captures(slice_at(code, end, 160))
         .map(|caps| caps[1].to_string());
-    for (name, name_at) in names {
+    // A spec that writes no type takes it from its value: `var log =
+    // global.GetSlogger()` calls the function `:=` would.
+    let called = declared_type
+        .is_none()
+        .then(|| spaced.strip_prefix('='))
+        .flatten()
+        .filter(|value| !value.starts_with('='))
+        .and_then(|value| source_call_in(slice_at(value, 0, 160)));
+    for (index, (name, name_at)) in names.into_iter().enumerate() {
         add(
             name,
             GoDecl {
@@ -729,7 +779,11 @@ fn add_spec(code: &str, at: usize, add: &mut impl FnMut(&str, GoDecl)) {
                 declared_type: declared_type.clone(),
                 from: None,
                 callee: None,
-                source_call: None,
+                source_call: called.clone().map(|(qualifier, function)| GoSourceCall {
+                    qualifier,
+                    function,
+                    result: index,
+                }),
             },
         );
     }
@@ -1120,6 +1174,43 @@ mod tests {
         let clock = decl("clock", "clock.Now()");
         assert_eq!(clock.from.as_deref(), Some("clocktesting"));
         assert_eq!(clock.callee, None);
+    }
+
+    /// The function a `:=` or a `var` spec that writes no type calls for its
+    /// value, through its package or not, generic or not, and the result
+    /// each name gets; a spec that writes its type, a composite literal, a
+    /// builtin call and a comparison none.
+    #[test]
+    fn a_local_records_the_function_its_value_comes_from() {
+        let source = "package p\n\nvar top = global.GetSlogger()\n\nfunc f() {\n\tlog := global.GetSlogger()\n\tlog.A()\n\tvar inside = global.Open()\n\tinside.B()\n\tvar (\n\t\tgrouped, err = global.Pair()\n\t)\n\tgrouped.C()\n\terr.D()\n\tgen := global.Get[int]()\n\tgen.E()\n\tvar own = newLogger()\n\town.F()\n\tvar typed *zap.Logger = global.Open()\n\ttyped.G()\n\tlit := global.T{}\n\tlit.H()\n\tvar n = len(x)\n\tn.I()\n\tvar eq == 1\n\teq.J()\n}\n";
+        let index = GoScopeIndex::read(source);
+        let call = |name: &str, needle: &str| {
+            let (line, column) = at(&index, needle);
+            index
+                .local_decl(name, line, column)
+                .and_then(|decl| decl.source_call)
+                .map(|call| (call.qualifier, call.function, call.result))
+        };
+        let global = |function: &str, result: usize| {
+            Some((Some("global".to_string()), function.to_string(), result))
+        };
+        assert_eq!(call("top", "top"), None);
+        assert_eq!(call("log", "log.A()"), global("GetSlogger", 0));
+        assert_eq!(call("inside", "inside.B()"), global("Open", 0));
+        assert_eq!(call("grouped", "grouped.C()"), global("Pair", 0));
+        assert_eq!(call("err", "err.D()"), global("Pair", 1));
+        assert_eq!(call("gen", "gen.E()"), global("Get", 0));
+        assert_eq!(
+            call("own", "own.F()"),
+            Some((None, "newLogger".to_string(), 0))
+        );
+        assert_eq!(call("typed", "typed.G()"), None);
+        assert_eq!(call("lit", "lit.H()"), None);
+        assert_eq!(call("n", "n.I()"), None);
+        assert_eq!(call("eq", "eq.J()"), None);
+        // A package-level `var` is no local of the functions after it.
+        let (line, column) = at(&index, "log.A()");
+        assert!(index.local_decl("top", line, column).is_none());
     }
 
     #[test]

@@ -1333,6 +1333,34 @@ pub(crate) fn go_local_value(
     if let Some(told) = written.and_then(|written| go_written_type(&written, reference, context)) {
         return told.map(GoLocalValue::Type);
     }
+    // The function the declaration calls for its value, `:=` or `var` spec,
+    // generic or not: one of a package from outside the project hands out
+    // none of the project's methods, and what a function of the project
+    // hands out is what its declaration says it returns, so a first result
+    // of a type from outside the project or a predeclared one has none
+    // either, however few of them bear the name called (`log :=
+    // global.GetSlogger()` returning `*zap.SugaredLogger`).
+    if let Some(call) = &local.source_call {
+        let dir = match &call.qualifier {
+            Some(qualifier) => go_qualifier_package_dir(qualifier, &reference.file_path, context),
+            None => Some(Some(package_dir_of(&reference.file_path))),
+        };
+        match dir {
+            Some(None) => return None,
+            Some(Some(dir))
+                if call.result == 0
+                    && go_first_result_has_no_project_methods(
+                        &call.function,
+                        &dir,
+                        reference,
+                        context,
+                    ) =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+    }
     let origin = if local.callee.is_some() {
         Some(Some(package_dir_of(&reference.file_path)))
     } else {
@@ -1343,24 +1371,6 @@ pub(crate) fn go_local_value(
     };
     match origin {
         Some(None) => None,
-        // What a function of the project hands out is what its declaration
-        // says it returns: a type from outside the project or a predeclared
-        // one has none of the project's methods, however few of them bear
-        // the name called (`log := global.GetSlogger()` returning
-        // `*zap.SugaredLogger`).
-        Some(Some(dir))
-            if local
-                .source_call
-                .as_ref()
-                .is_some_and(|(function, result)| {
-                    *result == 0
-                        && go_first_result_has_no_project_methods(
-                            function, &dir, reference, context,
-                        )
-                }) =>
-        {
-            None
-        }
         Some(Some(dir)) => Some(GoLocalValue::Origin(Some(dir))),
         None => Some(GoLocalValue::Origin(None)),
     }
@@ -1606,8 +1616,9 @@ impl GoFileScopes {
 
     /// Whether a parameter or local named like a standard-library package
     /// takes its value from a call of one of `functions` (`log :=
-    /// global.GetSlogger()`): what the function is declared to return
-    /// decides whether a call through it may reach the project's methods.
+    /// global.GetSlogger()`, `var log = global.GetSlogger()`): what the
+    /// function is declared to return decides whether a call through it may
+    /// reach the project's methods.
     pub fn takes_stdlib_named_local_from(
         &self,
         functions: &std::collections::BTreeSet<String>,
@@ -1617,7 +1628,7 @@ impl GoFileScopes {
                 && decls.iter().any(|decl| {
                     decl.source_call
                         .as_ref()
-                        .is_some_and(|(function, _)| functions.contains(function))
+                        .is_some_and(|call| functions.contains(&call.function))
                 })
         })
     }
