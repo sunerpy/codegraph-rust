@@ -2014,6 +2014,19 @@ to match.
   class declares itself is still reached, through the class that module
   names. The walk stays off until a sync can follow those import answers
   (`name_matcher.rs`).
+- **A bare Pascal call reaches a namesake its scope does not declare (known
+  gap).** A Pascal call written with its arguments and no receiver
+  (`Paint(1)`) is matched by exact name across the project, so a free
+  procedure's call reaches a method of a class its unit never names, at
+  0.9 when that method is the only node of the name. colby at `461a5d87`
+  links the same; since `8763586c` (#3471) colby links such a call only to
+  what a scope of the call declares (a `with` subject's type first, then
+  the calling routine, its class, its unit and the units it uses) and
+  leaves the rest unresolved, as upstream `main` at `73c6cff6` does. The
+  pascal golden pins one such edge: `Begins.pas`'s `Paint(1)` in `Click`
+  links `Marks.pas`'s `TEditor::Paint` (0.9, `exact-match`), where colby at
+  `73c6cff6` leaves `Paint` unresolved. Porting #3471 removes it, and the
+  pascal golden is regenerated with that port.
 
 ### Synthesis
 

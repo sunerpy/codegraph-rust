@@ -1328,8 +1328,10 @@ for the routine bodies and class heads no upstream test holds. It pins:
   a re-raise, a label before `end` and alternative statements keep their
   nodes;
 - `Begins.pas`'s bare `Paint(1)` links `Marks.pas`'s `TEditor::Paint` by
-  exact name (0.9): a call does not resolve through the names its unit's
-  scope reaches yet.
+  exact name (0.9), as colby at `461a5d87` does: a bare call is not yet held
+  to the names its scope declares, which colby does since #3471
+  ([KNOWN_DIFFS](upstream-sync/KNOWN_DIFFS.md), "A bare Pascal call reaches
+  a namesake its scope does not declare").
 
 A paren-less call (`Self.Before;`, `lItem.DropIfEmpty;`) records no call, so
 `Min.pas`, `Loop.pas` and `Recv.pas` hold no `calls` edge.
