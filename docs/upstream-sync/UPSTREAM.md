@@ -381,11 +381,11 @@ re-resolved the imports a changed tsconfig, jsconfig, `extends` chain or
 control-input rows), and upstream's cases ended where a fresh index does. What
 was left was the cost: each input's digest covered its whole text, so an edit
 that moves no mapping re-resolved every file of the language and ran the
-synthesis stage whole (on typescript-large, a `removeComments` flag in
-`src/compiler/tsconfig.json` re-resolved every TypeScript file: a sync of
-50.9 s at 32 threads on `72d89faa`, 50.5 s of it in resolution). The
-review half of `80f6b505`, a digest of what resolution reads, is ported. It is
-on the branch and unreleased.
+synthesis stage whole: a `removeComments` flag added to a `tsconfig.json`, an
+option resolution does not read, re-resolved every TypeScript file. The review
+half of `80f6b505`, a digest of what resolution reads, is ported, so a sync now
+re-resolves those files and runs the stage again only when a field resolution
+reads moves. It is on the branch and unreleased.
 
 | Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
 | --- | --- | --- | --- | --- | --- |
