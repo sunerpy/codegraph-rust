@@ -41,10 +41,10 @@ use std::path::Path;
 
 use anyhow::Result;
 use codegraph_core::source_file::{SourceText, read_stored_source};
-use codegraph_core::types::{Language, Node, NodeKind};
+use codegraph_core::types::{Language, Node, NodeKind, UnresolvedRef};
 use codegraph_resolve::go_packages::{
     GoFileScopes, HEAD_ROW_KEY_PREFIX, HeadEntry, HeadRow, go_receiver_may_name_type, head_row_key,
-    is_go_stdlib_package_name,
+    is_go_stdlib_package_name, package_dir_of,
 };
 use codegraph_store::Store;
 use codegraph_store::queries::{FileReferenceSite, ReferenceSite};
@@ -80,6 +80,20 @@ pub(crate) fn take_steps() -> usize {
 #[cfg(test)]
 pub(crate) fn take_waiting_sites() -> usize {
     WAITING_SITES.with(|sites| sites.replace(0))
+}
+
+/// The parked references a Go lane asks for by their member (the part
+/// after the last `.`), with no ceiling: a few members are matched in SQL,
+/// many in one pass over the Go references' names. The same rows either
+/// way, in id order.
+fn go_refs_by_members(store: &Store, members: &BTreeSet<String>) -> Result<Vec<UnresolvedRef>> {
+    const SQL_MEMBERS: usize = 32;
+    if members.len() <= SQL_MEMBERS {
+        let members: Vec<String> = members.iter().cloned().collect();
+        return Ok(store.unresolved_refs_of_language_by_members(Language::Go, &members)?);
+    }
+    let members: HashSet<String> = members.iter().cloned().collect();
+    Ok(store.unresolved_refs_of_language_by_member_set(Language::Go, &members)?)
 }
 
 /// Metadata key present when no sync left a Go dependent unrefreshed.
@@ -144,6 +158,13 @@ fn read_row(store: &Store, path: &str) -> Result<Option<HeadRow>> {
 struct Change {
     old_row: Option<HeadRow>,
     new_row: Option<HeadRow>,
+    /// The names of the package-level variables and constants, and of the
+    /// types, the file declared before the change and after it: which of
+    /// its entries are values.
+    old_values: BTreeSet<String>,
+    new_values: BTreeSet<String>,
+    old_types: BTreeSet<String>,
+    new_types: BTreeSet<String>,
     /// The Go methods the file declared before the change and after it, by
     /// qualified name (`Store::Fetch`).
     old_methods: BTreeSet<String>,
@@ -276,15 +297,47 @@ impl GoChanges {
             .entry(path.to_string())
             .or_insert_with(|| Change {
                 old_row,
+                old_values: go_names(old_nodes, is_go_value_kind),
+                old_types: go_names(old_nodes, is_go_head_type_kind),
                 old_methods,
                 old_results,
                 ..Change::default()
             });
         change.new_row = new_row;
+        if let Some((_, _, nodes)) = new {
+            change.new_values = go_names(nodes, is_go_value_kind);
+            change.new_types = go_names(nodes, is_go_head_type_kind);
+        } else {
+            change.new_values.clear();
+            change.new_types.clear();
+        }
         change.new_methods = new_methods;
         change.new_results = new_results;
         Ok(())
     }
+}
+
+/// Whether a node of this kind is a package-level variable or constant,
+/// whose head entry types the calls made through it.
+fn is_go_value_kind(kind: NodeKind) -> bool {
+    matches!(kind, NodeKind::Variable | NodeKind::Constant)
+}
+
+/// Whether a node of this kind is a type declaration with a head entry.
+fn is_go_head_type_kind(kind: NodeKind) -> bool {
+    matches!(
+        kind,
+        NodeKind::Struct | NodeKind::Interface | NodeKind::TypeAlias
+    )
+}
+
+/// The names of the Go nodes among `nodes` whose kind `of` takes.
+fn go_names(nodes: &[Node], of: fn(NodeKind) -> bool) -> BTreeSet<String> {
+    nodes
+        .iter()
+        .filter(|node| node.language == Language::Go && of(node.kind))
+        .map(|node| node.name.clone())
+        .collect()
 }
 
 /// What a sync's Go lane calls for.
@@ -345,7 +398,8 @@ fn entries_by_name(row: Option<&HeadRow>) -> BTreeMap<&str, Vec<&HeadEntry>> {
 
 /// The type names a changed file's rows move: each type whose entries
 /// changed (it came, went, or its declaration's text did), and every name
-/// its old or new declaration mentions.
+/// its old or new declaration mentions. A package-level value's entry
+/// seeds nothing here: what reads it is [`moved_values`]'s.
 fn seeds(changes: &GoChanges) -> BTreeSet<String> {
     let mut seeds = BTreeSet::new();
     for change in changes.changes.values() {
@@ -353,7 +407,7 @@ fn seeds(changes: &GoChanges) -> BTreeSet<String> {
         let new = entries_by_name(change.new_row.as_ref());
         for name in old.keys().chain(new.keys()) {
             let (before, after) = (old.get(name), new.get(name));
-            if before == after {
+            if before == after || !change.is_type(name) {
                 continue;
             }
             seeds.insert((*name).to_string());
@@ -363,6 +417,80 @@ fn seeds(changes: &GoChanges) -> BTreeSet<String> {
         }
     }
     seeds
+}
+
+impl Change {
+    /// Whether the file's entry `name` is, or may be, a type's: a name the
+    /// file declares no value of, before or after, is one.
+    fn is_type(&self, name: &str) -> bool {
+        self.old_types.contains(name)
+            || self.new_types.contains(name)
+            || !(self.old_values.contains(name) || self.new_values.contains(name))
+    }
+
+    /// Whether the file's entry `name` is a package-level value's.
+    fn is_value(&self, name: &str) -> bool {
+        self.old_values.contains(name) || self.new_values.contains(name)
+    }
+}
+
+/// The package-level values whose entries a sync's changed files moved (a
+/// value came, went, or the text its type is read from or its file's
+/// package clause did), by the directory of the package that declares
+/// them. A call through one is read by those entries only in the files of
+/// that package ([`codegraph_resolve::go_packages`]'s package-value
+/// reading: a plain receiver no local, parameter or import binds), so
+/// those are the calls they move.
+fn moved_values(changes: &GoChanges) -> BTreeMap<String, BTreeSet<String>> {
+    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (path, change) in &changes.changes {
+        let old = entries_by_name(change.old_row.as_ref());
+        let new = entries_by_name(change.new_row.as_ref());
+        for name in old.keys().chain(new.keys()) {
+            if old.get(name) != new.get(name) && change.is_value(name) {
+                out.entry(package_dir_of(path))
+                    .or_default()
+                    .insert((*name).to_string());
+            }
+        }
+    }
+    out
+}
+
+/// The calls written through a value of `values` in the unchanged Go files
+/// of its package, at their sites, when the stored references stand in for
+/// the files' extraction; otherwise each such file that holds the name goes
+/// whole. As many as there are calls through the values.
+fn value_sites(
+    store: &Store,
+    project_root: &Path,
+    max_file_size: u64,
+    values: &BTreeMap<String, BTreeSet<String>>,
+    unchanged: &impl Fn(&str) -> bool,
+    stored_refs: bool,
+    refresh: &mut GoRefresh,
+) -> Result<()> {
+    for file in store.file_paths_of_language(Language::Go)? {
+        let Some(names) = values.get(&package_dir_of(&file)) else {
+            continue;
+        };
+        if !unchanged(&file) {
+            continue;
+        }
+        if stored_refs {
+            for site in store.stored_refs_through_names(&file, names)? {
+                refresh.sites.push(FileReferenceSite {
+                    file_path: file.clone(),
+                    site: Some(site),
+                });
+            }
+        } else if read_text(project_root, &file, max_file_size)
+            .is_none_or(|text| names.iter().any(|name| text.contains(name.as_str())))
+        {
+            refresh.files.insert(file);
+        }
+    }
+    Ok(())
 }
 
 /// What the type entries of `rows` embed, by type name.
@@ -400,7 +528,10 @@ fn closure(embeds: &HashMap<&str, Vec<&str>>, seeds: &BTreeSet<String>) -> BTree
 /// Read what the Go lane calls for, after every changed file is re-extracted
 /// (the store holds the new nodes; the rows are still the old ones). With
 /// `bootstrap`, every row is rebuilt from disk instead and every Go file
-/// re-resolves.
+/// re-resolves. `stored_refs` says whether an unchanged file's stored
+/// references stand in for its extraction, so that its calls can be
+/// retried at their sites.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn go_refresh(
     store: &Store,
     project_root: &Path,
@@ -408,6 +539,7 @@ pub(crate) fn go_refresh(
     changes: &GoChanges,
     reindexed: &HashSet<String>,
     removed: &BTreeSet<String>,
+    stored_refs: bool,
     bootstrap: bool,
 ) -> Result<GoRefresh> {
     let mut refresh = GoRefresh::default();
@@ -438,6 +570,18 @@ pub(crate) fn go_refresh(
         if change.old_row.is_some() || change.new_row.is_some() {
             refresh.rows.insert(path.clone(), change.new_row.clone());
         }
+    }
+    let values = moved_values(changes);
+    if !values.is_empty() {
+        value_sites(
+            store,
+            project_root,
+            max_file_size,
+            &values,
+            &unchanged,
+            stored_refs,
+            &mut refresh,
+        )?;
     }
     let seeds = seeds(changes);
     let moved = moved_methods(changes);
@@ -475,8 +619,14 @@ pub(crate) fn go_refresh(
                 .values()
                 .flat_map(|change| change.old_row.iter().chain(&change.new_row)),
         );
-        refresh.sites =
-            waiting_sites(store, project_root, max_file_size, rows, &moved, &unchanged)?;
+        refresh.sites.extend(waiting_sites(
+            store,
+            project_root,
+            max_file_size,
+            rows,
+            &moved,
+            &unchanged,
+        )?);
     }
     if seeds.is_empty() {
         return Ok(refresh);
@@ -510,13 +660,8 @@ pub(crate) fn go_refresh(
     // A call written with a receiver waits for its tail, which the shared
     // tail lookup caps: the unchanged files holding one re-resolve whole.
     if !refresh.names.is_empty() {
-        for reference in store.unresolved_refs_of_language(Language::Go)? {
-            if reference
-                .reference_name
-                .rsplit_once('.')
-                .is_some_and(|(_, tail)| refresh.names.contains(tail))
-                && unchanged(&reference.file_path)
-            {
+        for reference in go_refs_by_members(store, &refresh.names)? {
+            if unchanged(&reference.file_path) {
                 refresh.files.insert(reference.file_path);
             }
         }
@@ -904,6 +1049,49 @@ mod tests {
             Some(row(vec![entry("server", &[], &["server"], "a")])),
         );
         assert!(seeds(&same).is_empty());
+    }
+
+    /// A package-level value's entry seeds no type: the calls through the
+    /// value, in its package, are what it moves; a type's entry beside it
+    /// still seeds.
+    #[test]
+    fn a_retyped_package_value_moves_its_packages_calls_and_seeds_no_type() {
+        let mut retyped = change(
+            Some(row(vec![
+                entry("DefaultSDConfig", &[], &["SDConfig"], "a"),
+                entry("server", &[], &["server"], "b"),
+            ])),
+            Some(row(vec![
+                entry("DefaultSDConfig", &[], &["ECSDiscovery", "SDConfig"], "c"),
+                entry("server", &[], &["server"], "b"),
+            ])),
+        );
+        let file = retyped
+            .changes
+            .get_mut("internal/handlers/server.go")
+            .expect("the change");
+        file.old_values = BTreeSet::from(["DefaultSDConfig".to_string()]);
+        file.new_values = file.old_values.clone();
+        file.old_types = BTreeSet::from(["server".to_string()]);
+        file.new_types = file.old_types.clone();
+        assert!(seeds(&retyped).is_empty());
+        assert_eq!(
+            moved_values(&retyped),
+            BTreeMap::from([(
+                "internal/handlers".to_string(),
+                BTreeSet::from(["DefaultSDConfig".to_string()])
+            )])
+        );
+        // A name the file declares no value of is a type's.
+        let typed = change(
+            Some(row(vec![entry("server", &[], &["store"], "a")])),
+            Some(row(vec![entry("server", &[], &["cache"], "b")])),
+        );
+        assert_eq!(
+            seeds(&typed),
+            BTreeSet::from(["cache", "server", "store"].map(str::to_string))
+        );
+        assert!(moved_values(&typed).is_empty());
     }
 
     #[test]

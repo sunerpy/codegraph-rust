@@ -2620,6 +2620,41 @@ impl Store {
         Ok(out.into_values().collect())
     }
 
+    /// [`Self::unresolved_refs_of_language_by_members`] in one pass over the
+    /// language's names, for a lane with many members: each name's part
+    /// after its last `.` is looked up in `members`, where the `GLOB` form
+    /// matches every row against every member, and a row is read whole
+    /// only once it matches. The same rows, in id order.
+    pub fn unresolved_refs_of_language_by_member_set(
+        &self,
+        language: Language,
+        members: &HashSet<String>,
+    ) -> rusqlite::Result<Vec<UnresolvedRef>> {
+        let mut ids = Vec::new();
+        {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT id, reference_name FROM unresolved_refs \
+                 WHERE language = ?1 AND instr(reference_name, '.') > 0 ORDER BY id",
+            )?;
+            let mut rows = stmt.query([language.as_str()])?;
+            while let Some(row) = rows.next()? {
+                let name = text_column(row, 1)?;
+                if name
+                    .rsplit_once('.')
+                    .is_some_and(|(_, member)| !member.is_empty() && members.contains(member))
+                {
+                    ids.push(row.get::<_, i64>(0)?);
+                }
+            }
+        }
+        let mut by_id = self
+            .conn
+            .prepare_cached("SELECT * FROM unresolved_refs WHERE id = ?1")?;
+        ids.into_iter()
+            .map(|id| by_id.query_row([id], row_to_unresolved_ref))
+            .collect()
+    }
+
     /// The unresolved references written in `language` through one of
     /// `receivers`, named `<receiver>.<…>` (`Provider.autoDispose`), in id
     /// order: a sync retries those whose receiver's type came or went
@@ -10189,11 +10224,18 @@ mod tests {
                 mk("function:src2", "page.save", "b.rb", Language::Ruby),
             ])
             .unwrap();
+        // The one-pass form reads the same rows, in the same order.
         let names = |members: &[&str]| -> Vec<String> {
             let members: Vec<String> = members.iter().map(|m| (*m).to_string()).collect();
-            store
+            let found: Vec<UnresolvedRef> = store
                 .unresolved_refs_of_language_by_members(Language::Php, &members)
-                .unwrap()
+                .unwrap();
+            let set: HashSet<String> = members.iter().cloned().collect();
+            let scanned = store
+                .unresolved_refs_of_language_by_member_set(Language::Php, &set)
+                .unwrap();
+            assert_eq!(found, scanned, "{members:?}");
+            found
                 .into_iter()
                 .map(|reference| reference.reference_name)
                 .collect()

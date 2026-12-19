@@ -2103,6 +2103,7 @@ fn sync_paths_with_store(
             &changed_names.go,
             &reindexed,
             &changed_names.removed_files,
+            stored_refs_marker.is_some(),
             go_bootstrap,
         )?;
         for file in &go.files {
