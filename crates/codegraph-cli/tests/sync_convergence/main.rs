@@ -2232,6 +2232,7 @@ matrix! {
     dart_part_leaves_its_library_with_its_private_name,
     dart_part_moves_to_another_library_with_its_private_name,
     dart_private_method_leaves_a_call_through_a_receiver_with_its_part,
+    dart_library_renamed_away_leaves_its_unchanged_parts_private_call,
     dart_typedef_follows_its_aliased_type,
     dart_typedef_reaches_an_aliased_class_that_appears,
     dart_named_primary_constructor_appears_for_an_unchanged_call,
