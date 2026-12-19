@@ -30,6 +30,7 @@ mod luau;
 mod nix;
 mod objc;
 mod pascal;
+mod pascal_preparse;
 mod php;
 mod python;
 mod r;

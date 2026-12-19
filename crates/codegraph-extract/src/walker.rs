@@ -827,12 +827,26 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
         self
     }
 
-    /// The text a callable's signature is sliced from: a Kotlin file's source
-    /// as written, whose pre-parse rewrites keep every offset, so none of
-    /// their blanks or `;` shows in a stored signature; the parsed text for
+    /// The text a callable's signature is sliced from: a Kotlin or Pascal
+    /// file's source as written, whose pre-parse rewrites keep every offset,
+    /// so none of their blanks or `;` shows in a stored signature (a Delphi
+    /// parameter attribute stays in it, upstream #2778); the parsed text for
     /// every other language.
     fn signature_source(&self) -> &'a str {
-        if self.spec.language() == Language::Kotlin {
+        if matches!(self.spec.language(), Language::Kotlin | Language::Pascal) {
+            self.raw_source
+        } else {
+            self.source
+        }
+    }
+
+    /// The text a node id's UTF-16 column is counted in: a Pascal file's
+    /// source as written, whose pre-parse blanks a character byte by byte
+    /// (a two-byte `é` becomes two spaces), so a column counted after one
+    /// on its line is the column of the text as written; the parsed text for
+    /// every other language.
+    fn column_source(&self) -> &'a str {
+        if self.spec.language() == Language::Pascal {
             self.raw_source
         } else {
             self.source
@@ -3831,7 +3845,7 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             kind,
             name,
             start_line,
-            utf16_column(self.source, clamped_start_byte(node, self.source)),
+            utf16_column(self.column_source(), clamped_start_byte(node, self.source)),
         );
         let mut new_node = Node {
             id: id.clone(),
