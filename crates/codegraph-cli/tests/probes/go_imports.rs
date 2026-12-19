@@ -661,3 +661,67 @@ fn a_go_name_two_project_imports_share_links_no_call() {
         assert!(calls.is_empty(), "{label} {calls:?}\n{}", graph.report());
     }
 }
+
+/// `site/v2` declares no `Rand`; package `gen`, which the caller doesn't
+/// import, declares `Rand::IntN`. The file would not compile.
+const UNDECLARED_IN_ITS_PACKAGE: &[(&str, &str)] = &[
+    (
+        "go.mod",
+        r#"module example.com/app
+
+go 1.22
+"#,
+    ),
+    (
+        "site/v2/types.go",
+        r#"package v2
+
+type Op struct{}
+
+func (o *Op) Run() {}
+"#,
+    ),
+    (
+        "gen/rand.go",
+        r#"package gen
+
+type Rand struct{}
+
+func (r *Rand) IntN(n int) int { return n }
+"#,
+    ),
+    (
+        "w/w.go",
+        r#"package w
+
+import "example.com/app/site/v2"
+
+func pick(r *v2.Rand, op *v2.Op) int {
+	op.Run()
+	return r.IntN(3)
+}
+"#,
+    ),
+];
+
+/// A receiver typed through a project package that declares no type of the
+/// name calls no method: its type is not looked up by its name in another
+/// package.
+#[test]
+fn a_go_receiver_whose_project_package_declares_no_such_type_calls_no_method() {
+    for eol in ["\n", "\r\n"] {
+        let project = index(UNDECLARED_IN_ITS_PACKAGE, eol);
+        let graph = project.graph();
+        let label = if eol == "\n" { "LF" } else { "CRLF" };
+        let calls: Vec<String> = links_from(graph, "w/w.go", "pick")
+            .into_iter()
+            .filter(|link| link.starts_with("calls "))
+            .collect();
+        assert_eq!(
+            calls,
+            ["calls site/v2/types.go:Op::Run"],
+            "{label}\n{}",
+            graph.report()
+        );
+    }
+}
