@@ -277,15 +277,17 @@ fn swift_call_after_operator(func: SyntaxNode<'_>, source: &str) -> Option<Strin
 }
 
 /// Whether `node` is a Swift wrapper that leaves a call's target the same
-/// (upstream #2686 `isSwiftCallWrapper`): `try`, `await`, or a prefix
-/// operator other than an implicit member's `.` (`.success(x)`, whose dot is
-/// part of the name). tree-sitter-swift 0.7.4 wraps a prefix operator around
-/// the member access or name written after it (`!store.contains(id)` is a
-/// call of `!store.contains`), and `try` / `await` before a chain around the
-/// part before its last call (`try! A().b()` is `.b()` on `try! A()`).
+/// (upstream #2686 `isSwiftCallWrapper`): `try`, `await`, Swift 6.2's
+/// `unsafe`, or a prefix operator other than an implicit member's `.`
+/// (`.success(x)`, whose dot is part of the name). tree-sitter-swift 0.7.4
+/// wraps a prefix operator around the member access or name written after it
+/// (`!store.contains(id)` is a call of `!store.contains`), and `try` /
+/// `await` / `unsafe` before a chain around the part before its last call
+/// (`try! A().b()` is `.b()` on `try! A()`, `unsafe A().b()` `.b()` on
+/// `unsafe A()`).
 fn is_swift_call_wrapper(node: SyntaxNode<'_>) -> bool {
     match node.kind() {
-        "try_expression" | "await_expression" => true,
+        "try_expression" | "await_expression" | "unsafe_expression" => true,
         "prefix_expression" => {
             child_by_field(node, "operation").is_some_and(|operation| operation.kind() != ".")
         }
@@ -7470,12 +7472,13 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
         } else {
             node
         };
-        // #2686 — a Swift call through a prefix operator, `try` or `await`
-        // calls what it would without them: `!isReady()` calls `isReady`,
-        // `!store.contains(id)` calls `store.contains`. An operator applied
-        // to a parenthesized value (`-(a + b)`) leaves the call no callee
-        // node, only its arguments, which name nothing it calls; `!(x)`
-        // keeps its `!` callee (a project may declare a `prefix func !`).
+        // #2686 — a Swift call through a prefix operator, `try`, `await` or
+        // `unsafe` calls what it would without them: `!isReady()` calls
+        // `isReady`, `!store.contains(id)` calls `store.contains`. An
+        // operator applied to a parenthesized value (`-(a + b)`) leaves the
+        // call no callee node, only its arguments, which name nothing it
+        // calls; `!(x)` keeps its `!` callee (a project may declare a
+        // `prefix func !`).
         let func = if self.spec.language() == Language::Swift {
             if func.is_some_and(|func| func.kind() == "call_suffix") {
                 return;
@@ -7523,7 +7526,8 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                                 peel_ts_js_receiver(receiver)
                             } else if self.spec.language() == Language::Swift {
                                 // #2686 — `try! A().b()` is `.b()` on
-                                // `try! A()`: the receiver is `A()`.
+                                // `try! A()`: the receiver is `A()`, as
+                                // through `await` or `unsafe`.
                                 peel_swift_call_wrappers(receiver)
                             } else if self.spec.language() == Language::Dart {
                                 // `(ref) => ref.read(p)`, read as `.read(p)` on

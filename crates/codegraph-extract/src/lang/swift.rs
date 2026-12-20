@@ -452,7 +452,6 @@ mod tests {
     /// `(unsafe Foo.make()).bar()`, and upstream reads the chain through the
     /// wrapper, as it reads one through `try` and `await`.
     #[test]
-    #[ignore = "B-SW1: a call's receiver is read through try, await and unsafe (upstream #2686)"]
     fn the_calls_in_the_other_conditions_and_through_unsafe_are_read() {
         let mut names = calls(OTHERS);
         names.sort();
@@ -472,10 +471,10 @@ mod tests {
         );
     }
 
-    /// The part of upstream's assertion this extractor holds now: each call
-    /// of the other conditions and the ones `unsafe` wraps are recorded by
-    /// their names, none by source text. The chain's last call is recorded
-    /// as well; its name is the wrapper's (B-SW1).
+    /// Each call of the other conditions and the ones `unsafe` wraps is
+    /// recorded by its name, none by source text; the chain's last call is
+    /// recorded as well, under the name the test above reads through the
+    /// wrapper.
     #[test]
     fn the_calls_in_the_other_conditions_and_through_unsafe_are_recorded_by_name() {
         let names = calls(OTHERS);
