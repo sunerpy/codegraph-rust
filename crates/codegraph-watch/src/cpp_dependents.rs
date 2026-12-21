@@ -2523,7 +2523,11 @@ fn name_may_change_file<'u>(
             let start = node
                 .start_line
                 .saturating_sub(i64::try_from(DECLARATION_LINES).unwrap_or(i64::MAX));
-            if lines.iter().any(|&line| start <= line && line <= end) {
+            if lines.iter().any(|&line| {
+                // A line compared.
+                step!(1);
+                start <= line && line <= end
+            }) {
                 return true;
             }
         }
@@ -6905,6 +6909,55 @@ pub(crate) mod tests {
             );
         }
         STEPS.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn the_file_test_tells_each_node_by_the_lines_near_it_in_proportion_to_both() {
+        // `k` functions writing no `Iterator`, then `k` globals declared
+        // through it alone, far from them, and no unchanged `Iterator`: no
+        // node holds a line the only-namesake fallback reads, so the file
+        // is left alone, each node told by the lines near it.
+        let mut seeds = Seeds::default();
+        seeds
+            .targets
+            .entry("Iterator".to_string())
+            .or_default()
+            .push(target("ns::inner::Iterator", "ns/inner/iter2.h"));
+        let lookups = lookups(&[]);
+        let tests = seeds.name_tests(&lookups);
+        let cost = |k: usize| {
+            let path = "walk.cc".to_string();
+            let functions: String = (0..k).map(|i| format!("void W{i}() {{}}\n")).collect();
+            let globals: String = (0..k).map(|i| format!("Iterator* g{i};\n")).collect();
+            let text = format!("{functions}{}{globals}", "\n".repeat(DECLARATION_LINES + 1));
+            let span = |kind: NodeKind, name: String, line: usize| {
+                let line = i64::try_from(line).unwrap();
+                codegraph_store::queries::NodeNamesSpan {
+                    id: format!("{}:{name}", kind.as_str()),
+                    kind,
+                    qualified_name: name.clone(),
+                    name,
+                    start_line: line,
+                    end_line: line,
+                }
+            };
+            let mut spans = vec![span(NodeKind::File, path.clone(), 1)];
+            spans.extend((0..k).map(|i| span(NodeKind::Function, format!("W{i}"), i + 1)));
+            let nodes: HashMap<String, Vec<codegraph_store::queries::NodeNamesSpan>> =
+                [(path.clone(), spans)].into();
+            STEPS.with(|steps| steps.set(0));
+            let test =
+                seeds.file_test(&lookups, &tests, &[path.as_str()], &[text.as_str()], &nodes);
+            (STEPS.with(std::cell::Cell::get), test, text.len())
+        };
+        let (half, test, _) = cost(1_000);
+        assert_eq!(test, FileTest::Unchanged);
+        let (whole, test, bytes) = cost(2_000);
+        assert_eq!(test, FileTest::Unchanged);
+        assert!(
+            whole <= half * 5 / 2 && whole <= 4 * bytes,
+            "{half} steps for 1000 nodes and lines, {whole} for 2000 ({bytes} bytes)"
+        );
     }
 
     #[test]
