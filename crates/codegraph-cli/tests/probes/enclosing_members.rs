@@ -187,40 +187,45 @@ fn same_named_nested_java_types_inherit_only_from_their_own_header() {
 /// Upstream "Python: a base named like types in other files is not taken for
 /// the one another file declares". The walk climbs the resolved edges, so
 /// the call reaches the base above the middle class, decided (0.9) rather
-/// than guessed.
+/// than guessed. The two same-named classes' folders are swapped in a
+/// second tree, so the answer is not the first namesake's in path order.
 #[test]
 fn a_python_base_named_like_another_files_type_is_not_taken_for_it() {
-    let indexed = Project::new()
-        .file(
-            "a/base.py",
-            "class BaseEditor:\n    def execute(self, sql):\n        return sql\n",
-        )
-        .file(
-            "b/pg.py",
-            "from a.base import BaseEditor\n\nclass DatabaseSchemaEditor(BaseEditor):\n    def execute(self, sql):\n        return super().execute(sql)\n",
-        )
-        .file(
-            "c/lite.py",
-            "from a.base import BaseEditor\n\nclass DatabaseSchemaEditor(BaseEditor):\n    sql_create = \"x\"\n",
-        )
-        .file(
-            "d/gis.py",
-            "from c.lite import DatabaseSchemaEditor\n\nclass GisEditor(DatabaseSchemaEditor):\n    def drop(self):\n        return self.execute(\"drop\")\n",
-        )
-        .index();
-    let graph = indexed.graph();
-    let out = callees_in(graph, "GisEditor::drop");
-    assert!(
-        !out.contains(&"DatabaseSchemaEditor::execute@b/pg.py".to_string()),
-        "{out:?}\n{}",
-        graph.report()
-    );
-    assert_eq!(
-        scored_callees_in(graph, "GisEditor::drop"),
-        ["BaseEditor::execute@a/base.py 0.9 exact-match"],
-        "{}",
-        graph.report()
-    );
+    for (pg, lite) in [("b", "c"), ("c", "b")] {
+        let indexed = Project::new()
+            .file(
+                "a/base.py",
+                "class BaseEditor:\n    def execute(self, sql):\n        return sql\n",
+            )
+            .file(
+                &format!("{pg}/pg.py"),
+                "from a.base import BaseEditor\n\nclass DatabaseSchemaEditor(BaseEditor):\n    def execute(self, sql):\n        return super().execute(sql)\n",
+            )
+            .file(
+                &format!("{lite}/lite.py"),
+                "from a.base import BaseEditor\n\nclass DatabaseSchemaEditor(BaseEditor):\n    sql_create = \"x\"\n",
+            )
+            .file(
+                "d/gis.py",
+                &format!(
+                    "from {lite}.lite import DatabaseSchemaEditor\n\nclass GisEditor(DatabaseSchemaEditor):\n    def drop(self):\n        return self.execute(\"drop\")\n"
+                ),
+            )
+            .index();
+        let graph = indexed.graph();
+        let out = callees_in(graph, "GisEditor::drop");
+        assert!(
+            !out.contains(&format!("DatabaseSchemaEditor::execute@{pg}/pg.py")),
+            "{out:?}\n{}",
+            graph.report()
+        );
+        assert_eq!(
+            scored_callees_in(graph, "GisEditor::drop"),
+            ["BaseEditor::execute@a/base.py 0.9 exact-match"],
+            "{}",
+            graph.report()
+        );
+    }
 }
 
 /// Upstream "Python: the first base listed that has the member is the one
