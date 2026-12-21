@@ -95,9 +95,11 @@ thread_local! {
 }
 
 /// Counts `$n` steps of the file-level test ([`Seeds::file_test`]), of
-/// [`receivers_reading`] and of the site tests' joining and lookups of its
-/// readings ([`site_may_change`], [`element_may_change`]), in a test build
-/// only; other builds compile nothing. A loop over a file's nodes, offsets,
+/// [`receivers_reading`] and of the site tests' telling and lookups of its
+/// readings ([`site_may_change`], [`element_may_change`]: each name's
+/// declarations told apart once, [`NameIndex`], and each declaration told
+/// for a calling node, [`NameReads`]), in a test build only; other builds
+/// compile nothing. A loop over a file's nodes, offsets,
 /// texts, lines, names or readings counts each item, one over a node's
 /// scopes each scope, one over the targets or namesakes of a name each of
 /// them, and a text read or copied counts its bytes (a writing's paths: the
@@ -4687,8 +4689,10 @@ struct Flow<'t> {
 /// a set ([`auto_variables`]); and what its writings read back and copy
 /// into their paths ([`written_path`]), and what a run of lines carries
 /// down into each line's reading, stays within [`COPY_BUDGET`] bytes for
-/// each of their bytes, past which the rest reads as any. Work that counts
-/// no step is outside that account.
+/// each of their bytes, past which the rest reads as any. A range-`for`'s
+/// range is read only for a loop whose flow fires, once, its parentheses
+/// paired in one pass ([`range_name`]). Work that counts no step is outside
+/// that account.
 fn receivers_reading(texts: &[&str], seeds: &Seeds) -> HashMap<String, Vec<Given>> {
     let mut receivers: HashMap<String, Vec<Given>> = HashMap::new();
     let give = |receivers: &mut HashMap<String, Vec<Given>>,
