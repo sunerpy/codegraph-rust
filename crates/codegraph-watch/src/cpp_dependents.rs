@@ -3289,6 +3289,7 @@ fn range_name(lines: &[String], colon: usize) -> Option<String> {
     'lines: for (offset, line) in lines.iter().take(RANGE_LINES).enumerate() {
         let from = if offset == 0 { colon + 1 } else { 0 };
         for c in line.get(from..)?.chars() {
+            step!(c.len_utf8());
             match c {
                 '"' | '\'' => return None,
                 '(' => depth += 1,
@@ -3312,6 +3313,7 @@ fn range_name(lines: &[String], colon: usize) -> Option<String> {
         if text.starts_with('(') && text.ends_with(')') {
             let mut open = 0usize;
             let closes_first = text.char_indices().all(|(at, c)| {
+                step!(c.len_utf8());
                 match c {
                     '(' => open += 1,
                     ')' => open -= 1,
@@ -7781,6 +7783,58 @@ pub(crate) mod tests {
         assert!(
             changed > asked / 10 && changed < asked * 9 / 10,
             "{changed} of {asked} loops may change"
+        );
+    }
+
+    #[test]
+    fn a_loop_s_range_is_read_once_for_its_parentheses_and_only_when_it_hands_a_type_on() {
+        let mut seeds = Seeds::default();
+        seeds
+            .targets
+            .entry("Iterator".to_string())
+            .or_default()
+            .push(target("ns::inner::Iterator", "ns/inner/iter2.h"));
+        let parens = |n: usize| format!("{}v{}", "(".repeat(n), ")".repeat(n));
+        // A loop over `v` in `n` parentheses that types its variable from
+        // the range's declaration.
+        let handed = |n: usize| {
+            format!(
+                "void Walk() {{\n  std::vector<Iterator*> v;\n  for (auto x : {}) x->Next();\n}}\n",
+                parens(n)
+            )
+        };
+        // One in a macro, over a name no line gives a type.
+        let unread = |n: usize| {
+            format!(
+                "#define LOOP for (auto x : {}) {{}}\nvoid Walk() {{\n  Iterator* q = nullptr; q->Next();\n}}\n",
+                parens(n)
+            )
+        };
+        let cost = |text: &str| {
+            let (steps, _, receivers) = reading_cost(text);
+            (steps, receivers, text.len())
+        };
+        let (half, receivers, _) = cost(&handed(2_000));
+        assert_eq!(
+            receivers["x"][0].readings.elements,
+            [("v".to_string(), 0, 3)]
+        );
+        let (whole, receivers, bytes) = cost(&handed(4_000));
+        assert_eq!(
+            receivers["x"][0].readings.elements,
+            [("v".to_string(), 0, 3)]
+        );
+        assert!(
+            whole <= half * 5 / 2 && whole <= 3 * bytes,
+            "handed: {half} steps for 2000 parentheses, {whole} for 4000 ({bytes} bytes)"
+        );
+        let (half, receivers, _) = cost(&unread(2_000));
+        assert!(!receivers.contains_key("x"));
+        let (whole, receivers, _) = cost(&unread(4_000));
+        assert!(!receivers.contains_key("x"));
+        assert_eq!(
+            whole, half,
+            "unread: {half} steps for 2000 parentheses, {whole} for 4000"
         );
     }
 
