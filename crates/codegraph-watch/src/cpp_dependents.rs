@@ -4480,7 +4480,9 @@ fn open_template_arguments(line: &str, mut open: usize) -> usize {
 /// surely lacks a method waits unresolved (upstream #2530); the sync's
 /// retry by a name's tail wakes at most a ceiling of such calls, so this
 /// lane takes every one, and re-resolves only those. `read` reads a file's
-/// text.
+/// text. A file's texts are read once ([`TextsRead`]) and for each set of
+/// classes that gained a method it calls only at the lines that write one of
+/// them, an alias of one, or a declaration they begin.
 fn gained_method_sites(
     store: &Store,
     gained: &BTreeMap<String, Seeds>,
