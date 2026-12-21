@@ -1230,7 +1230,9 @@ with the line after it and the lines a template argument list left open since
 the last statement end runs on to, a declaration whose type a line above opens
 read also as the text receiver inference joins for it (by the resolver's own
 joining of up to six lines, read once for all the names of a line, so a
-qualifier that ends a line above counts),
+qualifier that ends a line above counts), a line or a run of lines that a
+declaration runs on over reading as any declaration past sixteen bytes of
+written paths read back and copied for each of its bytes,
 through a typedef or using alias the file
 writes of it, and on through the range-`for` loops over `auto` elements of
 such a receiver, a loop over a name taking the readings of that name's own

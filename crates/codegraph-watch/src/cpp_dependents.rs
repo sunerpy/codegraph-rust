@@ -94,18 +94,20 @@ thread_local! {
     static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Counts `$n` steps of the file-level test ([`Seeds::file_test`]) and of
-/// [`receivers_reading`]'s joined reading, in a test build only; other
-/// builds compile nothing. A loop over a file's nodes, offsets or texts
-/// counts each item, one over a node's scopes each scope, one over the
-/// targets or namesakes of a name each of them, and a text read counts its
-/// bytes. The joined reading's test adds the steps the resolver counts in
-/// its `test-hooks` build (`codegraph_resolve::name_matcher::take_steps`:
-/// the bytes its word scans read, as `CppDeclarationsBegunAbove::first_line`
-/// scans a line for a name that is no run of word characters). The tests
-/// bound the steps by the files and namesakes, and a line's joining by its
-/// text, so a test whose counted steps grow faster fails however loaded the
-/// machine is.
+/// Counts `$n` steps of the file-level test ([`Seeds::file_test`]), of
+/// [`receivers_reading`] and of the site tests' joining and lookups of its
+/// readings ([`site_may_change`], [`element_may_change`]), in a test build
+/// only; other builds compile nothing. A loop over a file's nodes, offsets,
+/// texts, lines, names or readings counts each item, one over a node's
+/// scopes each scope, one over the targets or namesakes of a name each of
+/// them, and a text read or copied counts its bytes (a writing's paths: the
+/// bytes read back past its qualifiers and those copied). The reading's
+/// tests add the steps the resolver counts in its `test-hooks` build
+/// (`codegraph_resolve::name_matcher::take_steps`: the bytes its word scans
+/// read, as `CppDeclarationsBegunAbove::first_line` scans a line for a name
+/// that is no run of word characters). The tests bound the steps by the
+/// files and namesakes, and a line's reading by its text, so a test whose
+/// counted steps grow faster fails however loaded the machine is.
 macro_rules! step {
     ($n:expr) => {
         #[cfg(test)]
@@ -4438,7 +4440,17 @@ struct Flow<'t> {
 /// [`DECLARATION_LINES`] lines above it, and once for each text its names
 /// join (at most that many), however many names the line gives, where a
 /// name is first written and whether only white space, `*` and `&` come
-/// before it found by a lookup, wherever the name is.
+/// before it found by a lookup, wherever the name is. The rest of a line's
+/// reading is linear in the line too, as the step model counts it
+/// ([`step!`], [`held!`]): the names a line gives a reading share one copy
+/// of it ([`Given`]); its writings are told sequences' elements or not in
+/// one pass over the line ([`SequenceArguments`]); its `auto`s' variables
+/// are read once, each `[` to its `]` once, and told from its other names by
+/// a set ([`auto_variables`]); and what its writings read back and copy
+/// into their paths ([`written_path`]), and what a run of lines carries
+/// down into each line's reading, stays within [`COPY_BUDGET`] bytes for
+/// each of their bytes, past which the rest reads as any. Work that counts
+/// no step is outside that account.
 fn receivers_reading(texts: &[&str], seeds: &Seeds) -> HashMap<String, Vec<Given>> {
     let mut receivers: HashMap<String, Vec<Given>> = HashMap::new();
     let give = |receivers: &mut HashMap<String, Vec<Given>>,
