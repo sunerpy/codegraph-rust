@@ -183,7 +183,9 @@ which a compiler with a 32-bit `long` folds to 0). The grammar is regenerated:
 an infix operator (`a + b.c()`) is a call of the operator expression, which the
 walker names as 0.7.3's tree named it; after a prefix operator (`!a.b()`),
 `try`, `await` or `unsafe`, the walker strips the wrapper and names the call as
-written without it. The probe
+written without it, a wrapper that 0.7.4 binds to a type's factory call inside a
+chain included (`!Config.make().isOn()` parses as `.isOn()` on
+`(!Config.make)()`). The probe
 `pr2683_a_call_after_try_bang_links_what_it_calls` runs on every platform.
 
 `tree-sitter-scala` is held at 0.26.3. The later releases change two node
