@@ -993,8 +993,12 @@ mod tests {
         );
     }
 
-    /// What a lookup answered, comparably.
-    fn answer(written: &CppWrittenClass) -> (u8, String, bool) {
+    /// What a lookup answered, comparably: found, no class or not found, the
+    /// node found and whether exactly.
+    type Answer = (u8, String, bool);
+
+    /// [`Answer`] of a lookup.
+    fn answer(written: &CppWrittenClass) -> Answer {
         match written {
             CppWrittenClass::Found { node, exact } => (0, node.id.clone(), *exact),
             CppWrittenClass::NoClass => (1, String::new(), false),
@@ -1148,7 +1152,7 @@ mod tests {
         );
         let context = crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
         let (site, reference) = site_in("walk.cc", "Walk", 4);
-        let found: Vec<(String, (u8, String, bool), (u8, String, bool))> = ["b::Y", "Y"]
+        let found: Vec<(String, Answer, Answer)> = ["b::Y", "Y"]
             .iter()
             .map(|name| {
                 let indexed = cpp_class_written(name, &site, &reference, &context);
