@@ -7382,6 +7382,88 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_chain_of_loops_reads_each_range_s_declarations_once_for_a_call() {
+        let mut seeds = Seeds::default();
+        seeds
+            .targets
+            .entry("Iterator".to_string())
+            .or_default()
+            .push(target("ns::inner::Iterator", "ns/inner/iter2.h"));
+        // `std::vector<Iterator*> w;`, then `n` range-`for`s over `auto` at
+        // each of `levels` levels, each level's variable the next one's
+        // range (`for (auto v1 : w) {}`, `for (auto v2 : v1) {}`, …), and one
+        // call through the last level's variable.
+        let shape = |n: usize, levels: usize| {
+            let mut names = vec!["w".to_string()];
+            names.extend((1..levels).map(|level| format!("v{level}")));
+            names.push("a".to_string());
+            let mut body = String::from("  std::vector<Iterator*> w;\n");
+            for level in 0..levels {
+                for _ in 0..n {
+                    body.push_str(&format!(
+                        "  for (auto {} : {}) {{}}\n",
+                        names[level + 1],
+                        names[level]
+                    ));
+                }
+            }
+            body.push_str("  a->Next();\n");
+            let text = format!("void Walk() {{\n{body}}}\n");
+            let line = i64::try_from(text.lines().count() - 1).unwrap();
+            (text, line)
+        };
+        let cost = |n: usize, levels: usize, lookups: &Lookups| {
+            let (text, line) = shape(n, levels);
+            let lines = i64::try_from(text.lines().count()).unwrap();
+            let reads = FileReads {
+                receivers: receivers_reading(&[text.as_str()], &seeds),
+                ..FileReads::default()
+            };
+            let nodes = [FileNodes {
+                functions: vec![(1, lines, "Walk".to_string())],
+                ..FileNodes::default()
+            }];
+            let from = FromNode {
+                qualified: "Walk".to_string(),
+                is_file: false,
+                function_start: Some(1),
+            };
+            STEPS.with(|steps| steps.set(0));
+            let changed = site_may_change(
+                &seeds,
+                lookups,
+                &reads,
+                &nodes,
+                "walk.cc",
+                "a->Next",
+                EdgeKind::Calls,
+                Some(&from),
+                line,
+            );
+            (STEPS.with(std::cell::Cell::get), changed, text.len())
+        };
+        // A global `Iterator` every unqualified lookup finds first.
+        let global = lookups(&[("Iterator", "glob.h")]);
+        let none = lookups(&[]);
+        for (levels, n) in [(3usize, 40usize), (4, 16)] {
+            let (half, changed, _) = cost(n, levels, &global);
+            assert!(!changed, "{levels} levels");
+            let (whole, changed, bytes) = cost(2 * n, levels, &global);
+            assert!(!changed, "{levels} levels");
+            assert!(
+                whole <= half * 5 / 2 && whole <= bytes,
+                "{levels} levels: {half} steps for n={n}, {whole} for n={} ({bytes} bytes)",
+                2 * n
+            );
+            // The chain reaches `w`'s declaration, whose lookup finds the
+            // class when nothing else is found first.
+            assert!(cost(2, levels, &none).1, "{levels} levels");
+        }
+        // Loops nested deeper than the resolver reads ranges read as any.
+        assert!(cost(2, 5, &global).1);
+    }
+
+    #[test]
     fn a_file_is_read_once_for_all_the_methods_its_receivers_class_gained() {
         let dir = std::env::temp_dir().join(format!(
             "cg-cpp-gained-reads-{}-{}",
