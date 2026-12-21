@@ -3509,8 +3509,8 @@ fn usings_of(text: &str) -> Usings {
     usings_from(&cpp_usings_of_source(text), true)
 }
 
-/// [`Usings`] of a text's `usings` ([`cpp_usings_of_source`]), with the
-/// sure ones when `sure`.
+/// [`Usings`] of a text's `usings` ([`cpp_usings_of_source`], in line
+/// order), with the sure ones when `sure`, in line order too.
 fn usings_from(usings: &[CppUsing], sure: bool) -> Usings {
     let mut out = Usings::default();
     for using in usings {
@@ -3534,6 +3534,7 @@ fn usings_from(usings: &[CppUsing], sure: bool) -> Usings {
             }
         }
     }
+    debug_assert!(out.sure.is_sorted_by_key(|(line, _, _)| *line));
     out
 }
 
@@ -3762,13 +3763,13 @@ impl Lookups {
         // Innermost first, the global scope last (`scopes_within`).
         let scopes: Vec<&str> = scopes_around(scope).collect();
         // Or one a using the file surely writes before the site spells: the
-        // site may be on its line at the latest.
+        // site may be on its line at the latest. The usings are in line
+        // order ([`usings_from`]), so the first that spells one is on it.
         let first_using = || {
             usings
                 .sure
                 .iter()
-                .filter(|(_, directive, path)| {
-                    // A using told.
+                .find(|(_, directive, path)| {
                     step!(1);
                     let global = path.starts_with("::");
                     let path = path.trim_start_matches("::");
@@ -3785,9 +3786,7 @@ impl Lookups {
                             .iter()
                             .any(|at| !at.is_empty() && held_spelled(at, spelled))
                 })
-                .map(|(at_line, _, _)| *at_line)
-                .min()
-                .unwrap_or(i64::MAX)
+                .map_or(i64::MAX, |(at_line, _, _)| *at_line)
         };
         if enclosing.is_empty() {
             // A global class: unless one short of the global scope, or one
