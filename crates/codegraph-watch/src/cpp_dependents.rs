@@ -2507,13 +2507,14 @@ fn writes_namespace_path(text: &str, last: &str, name: &str) -> NamespaceWriting
     let bytes = text.as_bytes();
     let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
     let mut out = NamespaceWriting::default();
+    let ends = CommentEnds::of(bytes);
     for at in name_offsets(text, last) {
-        let after = skip_using_space(text, at + last.len());
+        let after = skip_using_space(text, &ends, at + last.len());
         if !bytes[after..].starts_with(b"::") {
             out.may_end |= bytes[after..].starts_with(b";");
             continue;
         }
-        let rest = &bytes[skip_using_space(text, after + 2)..];
+        let rest = &bytes[skip_using_space(text, &ends, after + 2)..];
         out.path |= rest.starts_with(name.as_bytes())
             && rest.get(name.len()).is_none_or(|&byte| !is_name(byte));
     }
@@ -2522,10 +2523,10 @@ fn writes_namespace_path(text: &str, last: &str, name: &str) -> NamespaceWriting
 
 /// [`skip_code_space`] past white space as the resolver's `\s` reads it
 /// besides: a vertical tab, and a character outside ASCII that is.
-fn skip_using_space(text: &str, mut at: usize) -> usize {
+fn skip_using_space(text: &str, ends: &CommentEnds<'_>, mut at: usize) -> usize {
     let bytes = text.as_bytes();
     loop {
-        at = skip_code_space(bytes, at);
+        at = skip_code_space(bytes, ends, at);
         match bytes.get(at) {
             Some(0x0b) => at += 1,
             Some(byte) if !byte.is_ascii() => match text[at..].chars().next() {
@@ -2561,29 +2562,64 @@ fn skip_space(text: &str, mut at: usize) -> usize {
     at
 }
 
+/// Where a text's comments end, found once for all the skips past them a
+/// reading of the text makes ([`skip_code_space`]): the bytes a `*/`
+/// starts at, and the line breaks, in order.
+struct CommentEnds<'t> {
+    bytes: &'t [u8],
+    closes: std::cell::OnceCell<Vec<usize>>,
+    breaks: std::cell::OnceCell<Vec<usize>>,
+}
+
+impl<'t> CommentEnds<'t> {
+    fn of(bytes: &'t [u8]) -> Self {
+        Self {
+            bytes,
+            closes: std::cell::OnceCell::new(),
+            breaks: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// The first `*/` that starts at `from` or after it.
+    fn close(&self, from: usize) -> Option<usize> {
+        let closes = self.closes.get_or_init(|| {
+            step!(self.bytes.len());
+            (0..self.bytes.len().saturating_sub(1))
+                .filter(|&at| &self.bytes[at..at + 2] == b"*/")
+                .collect()
+        });
+        step!(1);
+        closes.get(closes.partition_point(|&at| at < from)).copied()
+    }
+
+    /// The first line break at `from` or after it.
+    fn line_break(&self, from: usize) -> Option<usize> {
+        let breaks = self.breaks.get_or_init(|| {
+            step!(self.bytes.len());
+            (0..self.bytes.len())
+                .filter(|&at| self.bytes[at] == b'\n')
+                .collect()
+        });
+        step!(1);
+        breaks.get(breaks.partition_point(|&at| at < from)).copied()
+    }
+}
+
 /// Past white space and comments from `at` on: a line comment to its
 /// line's end, a block comment past its close (or to the end), none of
-/// which a qualified name the resolver reads holds.
-fn skip_code_space(bytes: &[u8], mut at: usize) -> usize {
+/// which a qualified name the resolver reads holds. Where each comment ends
+/// is looked up in `ends` (`bytes`'), so the skips of one reading read each
+/// comment once however many start in it.
+fn skip_code_space(bytes: &[u8], ends: &CommentEnds<'_>, mut at: usize) -> usize {
     loop {
         while at < bytes.len() && bytes[at].is_ascii_whitespace() {
             at += 1;
         }
         let rest = bytes.get(at..).unwrap_or_default();
         if rest.starts_with(b"//") {
-            let end = rest
-                .iter()
-                .position(|&byte| byte == b'\n')
-                .map_or(bytes.len(), |offset| at + offset);
-            step!(end - at);
-            at = end;
+            at = ends.line_break(at).unwrap_or(bytes.len());
         } else if rest.starts_with(b"/*") {
-            let end = rest[2..]
-                .windows(2)
-                .position(|pair| pair == b"*/")
-                .map_or(bytes.len(), |offset| at + 2 + offset + 2);
-            step!(end - at);
-            at = end;
+            at = ends.close(at + 2).map_or(bytes.len(), |close| close + 2);
         } else {
             return at;
         }
@@ -8741,6 +8777,95 @@ pub(crate) mod tests {
             assert_eq!(closed.open, alone.open, "{bases:?} {aliases:?}");
         }
         assert!(joined > DIFFERENTIAL_CASES / 10, "{joined} joined");
+    }
+
+    /// [`writes_namespace_path`] as each skip read the comment it met to its
+    /// end: the account its comment ends found once are held to.
+    fn writes_namespace_path_alone(text: &str, last: &str, name: &str) -> NamespaceWriting {
+        let bytes = text.as_bytes();
+        let code_space = |mut at: usize| loop {
+            while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+                at += 1;
+            }
+            let rest = bytes.get(at..).unwrap_or_default();
+            if rest.starts_with(b"//") {
+                at = rest
+                    .iter()
+                    .position(|&byte| byte == b'\n')
+                    .map_or(bytes.len(), |offset| at + offset);
+            } else if rest.starts_with(b"/*") {
+                at = rest[2..]
+                    .windows(2)
+                    .position(|pair| pair == b"*/")
+                    .map_or(bytes.len(), |offset| at + 2 + offset + 2);
+            } else {
+                return at;
+            }
+        };
+        let using_space = |mut at: usize| loop {
+            at = code_space(at);
+            match bytes.get(at) {
+                Some(0x0b) => at += 1,
+                Some(byte) if !byte.is_ascii() => match text[at..].chars().next() {
+                    Some(c) if c.is_whitespace() => at += c.len_utf8(),
+                    _ => return at,
+                },
+                _ => return at,
+            }
+        };
+        let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
+        let mut out = NamespaceWriting::default();
+        for at in name_offsets(text, last) {
+            let after = using_space(at + last.len());
+            if !bytes[after..].starts_with(b"::") {
+                out.may_end |= bytes[after..].starts_with(b";");
+                continue;
+            }
+            let rest = &bytes[using_space(after + 2)..];
+            out.path |= rest.starts_with(name.as_bytes())
+                && rest.get(name.len()).is_none_or(|&byte| !is_name(byte));
+        }
+        out
+    }
+
+    #[test]
+    fn a_namespace_s_writings_read_past_comments_once_are_those_read_one_by_one() {
+        let code = [
+            "inner",
+            "inner ",
+            "::",
+            ":: ",
+            ";",
+            "Iterator",
+            "x",
+            "/*",
+            "*/",
+            "/* c */",
+            "*",
+            "/",
+            "//",
+            "// c\n",
+            "\n",
+            " ",
+            "inner::Iterator",
+        ];
+        let mut texts = RandomTexts(0xa54f_f53a_5f1d_36f1);
+        let (mut paths, mut ends) = (0usize, 0usize);
+        for _ in 0..DIFFERENTIAL_CASES {
+            let text = texts.text(&code, &NOISE, 24);
+            let alone = writes_namespace_path_alone(&text, "inner", "Iterator");
+            paths += usize::from(alone.path);
+            ends += usize::from(alone.may_end);
+            assert_eq!(
+                writes_namespace_path(&text, "inner", "Iterator"),
+                alone,
+                "{text:?}"
+            );
+        }
+        assert!(
+            paths > DIFFERENTIAL_CASES / 100 && ends > DIFFERENTIAL_CASES / 100,
+            "{paths} paths, {ends} ends"
+        );
     }
 
     #[test]
