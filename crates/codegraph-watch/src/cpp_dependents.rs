@@ -112,6 +112,29 @@ macro_rules! step {
     };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The readings [`receivers_reading`]'s givens hold on this thread
+    /// ([`held!`]): how many, and their entries.
+    static HELD: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Counts a reading the givens of [`receivers_reading`] hold, once however
+/// many names share it, with its entries (written paths and elements), in a
+/// test build only; other builds compile nothing.
+macro_rules! held {
+    ($readings:expr) => {
+        #[cfg(test)]
+        HELD.with(|held| {
+            let (copies, entries) = held.get();
+            held.set((
+                copies + 1,
+                entries + $readings.written.len() + $readings.elements.len(),
+            ));
+        });
+    };
+}
+
 /// The lines a declaration whose type a line opens may run on to, past that
 /// line: a declaration begun above is read over six lines at most
 /// (`cpp_receivers::cpp_declaration_begun_above`).
@@ -3013,6 +3036,7 @@ fn in_sequence_argument(line: &str, start: usize) -> bool {
     let mut at = start.min(bytes.len());
     while at > 0 {
         at -= 1;
+        step!(1);
         match bytes[at] {
             b'>' => depth += 1,
             b'<' if depth > 0 => depth -= 1,
@@ -3025,6 +3049,7 @@ fn in_sequence_argument(line: &str, start: usize) -> bool {
                 while begin > 0 && is_name(bytes[begin - 1]) {
                     begin -= 1;
                 }
+                step!(at - begin);
                 if first && SEQUENCES.contains(&&line[begin..end]) {
                     return true;
                 }
@@ -3285,6 +3310,7 @@ fn site_may_change(
         return false;
     }
     let written_may_change = |written: &str, scope: &str, exclude: Option<&str>| {
+        step!(1);
         let name = written
             .rsplit("::")
             .map(str::trim)
@@ -3394,6 +3420,7 @@ fn site_may_change(
         }
         for given in reads.receivers.get(*head).into_iter().flatten() {
             if may_read(nodes, from, head, given, line) {
+                step!(1 + given.readings.written.len() + given.readings.elements.len());
                 readings.add(&given.readings);
                 reached = true;
             }
@@ -3461,6 +3488,7 @@ fn element_may_change(
     let mut read = false;
     for given in reads.receivers.get(range.as_str()).into_iter().flatten() {
         if may_read(nodes, Some(from), range, given, *line) {
+            step!(1 + given.readings.written.len() + given.readings.elements.len());
             declared.add(&given.readings);
             read = true;
         }
@@ -3470,6 +3498,7 @@ fn element_may_change(
     }
     let scopes = [from.qualified.as_str(), parent_scope(&from.qualified)];
     declared.written.iter().any(|written| {
+        step!(1);
         let name = written
             .rsplit("::")
             .map(str::trim)
@@ -4043,9 +4072,9 @@ fn seeds_written(line: &str, words: &[&str], seeds: &Seeds, local: &HashSet<&str
             match written_path(line, start, start + word.len()) {
                 Some(paths) => {
                     written.non_element |= !in_sequence_argument(line, start);
-                    written
-                        .written
-                        .insert(contiguous_path(line, start, start + word.len()));
+                    let contiguous = contiguous_path(line, start, start + word.len());
+                    step!(contiguous.len() + paths.iter().map(String::len).sum::<usize>());
+                    written.written.insert(contiguous);
                     written.written.extend(paths);
                 }
                 None => written.any = true,
@@ -4106,6 +4135,7 @@ fn receivers_reading(texts: &[&str], seeds: &Seeds) -> HashMap<String, Vec<Given
                 index: usize,
                 readings: &Readings| {
         for word in words {
+            held!(readings);
             receivers
                 .entry((*word).to_string())
                 .or_default()
@@ -4132,6 +4162,7 @@ fn receivers_reading(texts: &[&str], seeds: &Seeds) -> HashMap<String, Vec<Given
         // on.
         let mut local: HashSet<&str> = HashSet::new();
         for (index, line) in lines.iter().enumerate() {
+            step!(1);
             open = open_template_arguments(line, open);
             // A line past every reach that writes no seed, no alias of one,
             // no `for` and no `auto` gives and carries nothing.
@@ -4192,11 +4223,20 @@ fn receivers_reading(texts: &[&str], seeds: &Seeds) -> HashMap<String, Vec<Given
                 words[from..]
                     .iter()
                     .copied()
-                    .filter(|word| !autos.contains(word))
+                    .filter(|word| {
+                        step!(
+                            autos
+                                .iter()
+                                .position(|auto| auto == word)
+                                .map_or(autos.len(), |at| at + 1)
+                        );
+                        !autos.contains(word)
+                    })
                     .collect()
             };
             let given = if index < reach {
                 let given = declared(0);
+                step!(carried.written.iter().map(String::len).sum::<usize>());
                 let mut readings = carried.clone();
                 readings.add(&written);
                 readings.any |= unread_auto;
@@ -4417,20 +4457,25 @@ fn auto_variables(line: &str) -> Option<Vec<&str>> {
     let bytes = line.as_bytes();
     let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
     let mut variables = Vec::new();
+    step!(line.len());
     for word in identifiers(line).filter(|word| *word == "auto") {
         let mut at = word.as_ptr() as usize - line.as_ptr() as usize + word.len();
         loop {
+            #[cfg(test)]
+            let from = at;
             while at < bytes.len()
                 && (bytes[at].is_ascii_whitespace() || matches!(bytes[at], b'*' | b'&'))
             {
                 at += 1;
             }
+            step!(at - from);
             match bytes.get(at) {
                 Some(&byte) if byte == b'_' || byte.is_ascii_alphabetic() => {
                     let start = at;
                     while at < bytes.len() && is_name(bytes[at]) {
                         at += 1;
                     }
+                    step!(at - start);
                     let name = &line[start..at];
                     if !matches!(name, "const" | "volatile" | "__restrict" | "__restrict__") {
                         variables.push(name);
@@ -4439,6 +4484,7 @@ fn auto_variables(line: &str) -> Option<Vec<&str>> {
                 }
                 Some(b'[') => {
                     let close = line[at..].find(']')? + at;
+                    step!(2 * (close - at));
                     variables.extend(identifiers(&line[at + 1..close]));
                     break;
                 }
@@ -6193,6 +6239,403 @@ pub(crate) mod tests {
                 "{half} steps for 1000 names, {whole} for 2000 (listed: {listed})"
             );
         }
+    }
+
+    /// The steps [`receivers_reading`] takes on `text`, with those the
+    /// resolver counts for it, the readings its givens hold ([`held!`]) and
+    /// the receivers, when `ns::inner::Iterator` came.
+    fn reading_cost(text: &str) -> (usize, (usize, usize), HashMap<String, Vec<Given>>) {
+        let mut seeds = Seeds::default();
+        seeds
+            .targets
+            .entry("Iterator".to_string())
+            .or_default()
+            .push(target("ns::inner::Iterator", "ns/inner/iter2.h"));
+        STEPS.with(|steps| steps.set(0));
+        HELD.with(|held| held.set((0, 0)));
+        codegraph_resolve::name_matcher::take_steps();
+        let receivers = receivers_reading(&[text], &seeds);
+        let steps =
+            STEPS.with(std::cell::Cell::get) + codegraph_resolve::name_matcher::take_steps();
+        (steps, HELD.with(std::cell::Cell::get), receivers)
+    }
+
+    /// A function whose seeded line is `Iterator* q = nullptr; q->Next();`,
+    /// then `body`, then a call through an undeclared receiver.
+    fn one_line_walk(body: &str) -> String {
+        format!(
+            "// one\n// two\n// three\nvoid Walk() {{\n  Iterator* q = nullptr; q->Next();{body} z0->Next();\n}}\n"
+        )
+    }
+
+    /// Whether `receivers` give `name` a reading of `path`, or one read as
+    /// any.
+    fn reads_path(receivers: &HashMap<String, Vec<Given>>, name: &str, path: &str) -> bool {
+        receivers.get(name).is_some_and(|given| {
+            given
+                .iter()
+                .any(|given| given.readings.any || given.readings.written.contains(path))
+        })
+    }
+
+    #[test]
+    fn a_line_s_names_share_its_readings_however_many_it_gives() {
+        // `n` declarations through a namespace each, three names apiece,
+        // each given the line's reading of `n + 1` paths; and `n` names
+        // listed after a type a line above opens, each given the joined
+        // text's reading too.
+        let paths = |n: usize| {
+            one_line_walk(
+                &(0..n)
+                    .map(|i| format!(" n{i}::Iterator* a{i};"))
+                    .collect::<String>(),
+            )
+        };
+        let listed = |n: usize| {
+            let names: String = (0..n).map(|i| format!(", a{i}")).collect();
+            format!(
+                "// one\n// two\n// three\n// four\nvoid Walk() {{\n  std::unique_ptr<ns::inner::\n      Iterator> it{names};\n}}\n"
+            )
+        };
+        for (label, shape, path) in [
+            (
+                "paths",
+                &paths as &dyn Fn(usize) -> String,
+                "n999::Iterator",
+            ),
+            ("listed", &listed, "ns::inner::Iterator"),
+        ] {
+            let (_, (half_copies, half_entries), receivers) = reading_cost(&shape(1_000));
+            assert!(reads_path(&receivers, "a999", path), "{label}");
+            let whole = shape(2_000);
+            let (_, (whole_copies, whole_entries), receivers) = reading_cost(&whole);
+            assert!(reads_path(&receivers, "a999", path), "{label}");
+            assert!(reads_path(&receivers, "a1999", "Iterator"), "{label}");
+            // As many readings held for twice the names, and about twice
+            // their entries.
+            assert_eq!(
+                half_copies, whole_copies,
+                "{label}: {half_copies} readings held for 1000 names a line, {whole_copies} for 2000"
+            );
+            assert!(
+                whole_entries <= half_entries * 5 / 2 && whole_entries <= whole.len(),
+                "{label}: {half_entries} entries held for 1000 names, {whole_entries} for 2000 ({} bytes)",
+                whole.len()
+            );
+        }
+    }
+
+    #[test]
+    fn a_line_s_writings_are_read_in_proportion_to_it_not_to_their_number() {
+        // `n` writings in one template argument list, after one that is no
+        // sequence's element; `n` in a sequence's first argument, each an
+        // element; `n` qualifying each other, each a seed's.
+        let tuple = |n: usize| {
+            one_line_walk(&format!(
+                " std::tuple<{}> t;",
+                vec!["Iterator"; n].join(", ")
+            ))
+        };
+        let elements = |n: usize| {
+            format!(
+                "void Walk() {{\n  std::vector<std::tuple<{}>> v; v.size();\n}}\n",
+                vec!["Iterator"; n].join(", ")
+            )
+        };
+        let chain =
+            |n: usize| one_line_walk(&format!(" {}Iterator* a;", "Iterator::".repeat(n - 1)));
+        // One writing past `n` qualifiers white space parts from their
+        // `::`s, each a path of its own.
+        let spaced = |n: usize| one_line_walk(&format!(" {}Iterator* a;", "b ::".repeat(n)));
+        // The chain after a comment, white space as the line is read, that
+        // each writing reads back to past the chain's start.
+        let led = |n: usize| {
+            one_line_walk(&format!(
+                " /*{}*/ {}Iterator* a;",
+                "c".repeat(64_000),
+                "Iterator::".repeat(n - 1)
+            ))
+        };
+        // The chain's and the spaced writings copy their qualifiers: fewer
+        // of them, so that copying them for each name stays in memory.
+        for (label, shape, name, n) in [
+            ("tuple", &tuple as &dyn Fn(usize) -> String, "q", 2_000),
+            ("elements", &elements, "v", 2_000),
+            ("chain", &chain, "a", 200),
+            ("spaced", &spaced, "a", 200),
+            ("led", &led, "a", 200),
+        ] {
+            let (half, _, _) = reading_cost(&shape(n));
+            let text = shape(2 * n);
+            let (whole, _, receivers) = reading_cost(&text);
+            assert!(reads_path(&receivers, name, "Iterator"), "{label}");
+            // The last writing's whole path, or any.
+            let last = match label {
+                "chain" | "led" => format!("{}Iterator", "Iterator::".repeat(2 * n - 1)),
+                "spaced" => format!("{}Iterator", "b::".repeat(2 * n)),
+                _ => "Iterator".to_string(),
+            };
+            assert!(reads_path(&receivers, name, &last), "{label}");
+            assert!(
+                whole <= half * 5 / 2 && whole <= text.len() * 24,
+                "{label}: {half} steps for {n} writings, {whole} for {} ({} bytes)",
+                2 * n,
+                text.len()
+            );
+        }
+    }
+
+    #[test]
+    fn a_line_s_autos_are_read_once_however_many_it_writes() {
+        // `n` `auto [` before one `]`, and `n` `auto` declarations.
+        let bound = |n: usize| {
+            one_line_walk(&format!(
+                " {} ] = f();",
+                (0..n).map(|i| format!("auto [a{i},")).collect::<String>()
+            ))
+        };
+        let autos = |n: usize| {
+            one_line_walk(
+                &(0..n)
+                    .map(|i| format!(" auto a{i} = f();"))
+                    .collect::<String>(),
+            )
+        };
+        for (label, shape) in [
+            ("bound", &bound as &dyn Fn(usize) -> String),
+            ("autos", &autos),
+        ] {
+            let (half, _, _) = reading_cost(&shape(2_000));
+            let text = shape(4_000);
+            let (whole, _, receivers) = reading_cost(&text);
+            // The variables after an `auto` carry and are read for no
+            // lookup; the line's seed's name is read.
+            assert!(
+                !receivers.contains_key("a0") && !receivers.contains_key("a3999"),
+                "{label}"
+            );
+            assert!(reads_path(&receivers, "q", "Iterator"), "{label}");
+            assert!(
+                whole <= half * 5 / 2 && whole <= text.len() * 8,
+                "{label}: {half} steps for 2000 autos, {whole} for 4000 ({} bytes)",
+                text.len()
+            );
+        }
+    }
+
+    #[test]
+    fn a_run_of_lines_copies_what_it_carries_in_proportion_to_its_bytes() {
+        // A parameter list over `n` lines, each writing the seed through a
+        // namespace of its own and ending no statement.
+        let run = |n: usize| {
+            format!(
+                "void Walk(\n{}    int z) {{\n  Iterator* q = nullptr; q->Next();\n}}\n",
+                (0..n)
+                    .map(|i| format!("    n{i}::Iterator* a{i},\n"))
+                    .collect::<String>()
+            )
+        };
+        let (half_steps, (_, half_entries), _) = reading_cost(&run(1_000));
+        let text = run(2_000);
+        let (whole_steps, (_, whole_entries), receivers) = reading_cost(&text);
+        for i in [0, 999, 1_999] {
+            assert!(reads_path(
+                &receivers,
+                &format!("a{i}"),
+                &format!("n{i}::Iterator")
+            ));
+        }
+        // What the run's first line wrote, or any, comes down to its last.
+        assert!(reads_path(&receivers, "a1999", "n0::Iterator"));
+        assert!(reads_path(&receivers, "q", "Iterator"));
+        assert!(
+            whole_entries <= half_entries * 5 / 2
+                && whole_entries <= text.len()
+                && whole_steps <= half_steps * 5 / 2,
+            "{half_entries} entries held ({half_steps} steps) for 1000 lines, {whole_entries} ({whole_steps}) for 2000 ({} bytes)",
+            text.len()
+        );
+    }
+
+    #[test]
+    fn the_sites_reading_one_line_s_declarations_look_its_paths_up_once() {
+        let mut seeds = Seeds::default();
+        seeds
+            .targets
+            .entry("Iterator".to_string())
+            .or_default()
+            .push(target("ns::inner::Iterator", "ns/inner/iter2.h"));
+        // A global `Iterator` every unqualified lookup finds first.
+        let lookups = lookups(&[("Iterator", "glob.h")]);
+        // One line declaring `n` names through a namespace each, then a
+        // call through each on a line of its own; one declaring a range and
+        // `n` containers of `n` paths, then `n` loops over the range, each
+        // through a variable of its own.
+        let calls = |n: usize| {
+            let line: String = (0..n).map(|i| format!(" n{i}::Iterator* a{i};")).collect();
+            let calls: String = (0..n).map(|i| format!("  a{i}->Next();\n")).collect();
+            let sites = (0..n).map(|i| (format!("a{i}->Next"), i + 3)).collect();
+            (format!("void Walk() {{\n {line}\n{calls}}}\n"), sites)
+        };
+        let loops = |n: usize| {
+            let line: String = (0..n)
+                .map(|i| format!(" std::vector<n{i}::Iterator*> a{i};"))
+                .collect();
+            let loops: String = (0..n)
+                .map(|i| format!("  for (auto* x{i} : v) x{i}->Next();\n"))
+                .collect();
+            let sites = (0..n).map(|i| (format!("x{i}->Next"), i + 3)).collect();
+            (
+                format!("void Walk() {{\n  std::vector<Iterator*> v;{line}\n{loops}}}\n"),
+                sites,
+            )
+        };
+        for (label, shape) in [
+            (
+                "calls",
+                &calls as &dyn Fn(usize) -> (String, Vec<(String, usize)>),
+            ),
+            ("loops", &loops),
+        ] {
+            let cost = |n: usize| {
+                let (text, sites) = shape(n);
+                let lines = i64::try_from(text.lines().count()).unwrap();
+                let reads = FileReads {
+                    receivers: receivers_reading(&[text.as_str()], &seeds),
+                    ..FileReads::default()
+                };
+                let nodes = [FileNodes {
+                    functions: vec![(1, lines, "Walk".to_string())],
+                    ..FileNodes::default()
+                }];
+                let from = FromNode {
+                    qualified: "Walk".to_string(),
+                    is_file: false,
+                    function_start: Some(1),
+                };
+                STEPS.with(|steps| steps.set(0));
+                let changed = sites
+                    .iter()
+                    .filter(|(name, line)| {
+                        site_may_change(
+                            &seeds,
+                            &lookups,
+                            &reads,
+                            &nodes,
+                            "walk.cc",
+                            name,
+                            EdgeKind::Calls,
+                            Some(&from),
+                            i64::try_from(*line).unwrap(),
+                        )
+                    })
+                    .count();
+                (STEPS.with(std::cell::Cell::get), changed, text.len())
+            };
+            let (half, changed, _) = cost(1_000);
+            // No lookup of a path the declarations write finds the class.
+            assert_eq!(changed, 0, "{label}");
+            let (whole, changed, bytes) = cost(2_000);
+            assert_eq!(changed, 0, "{label}");
+            assert!(
+                whole <= half * 5 / 2 && whole <= bytes,
+                "{label}: {half} steps for 1000 sites, {whole} for 2000 ({bytes} bytes)"
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_is_read_once_for_all_the_methods_its_receivers_class_gained() {
+        let dir = std::env::temp_dir().join(format!(
+            "cg-cpp-gained-reads-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let mut store = Store::open(&dir.join("index.db")).expect("open");
+        // A file calling `k` methods `ns::inner::Iterator` gained, each
+        // through one declared receiver on a line of its own, each call
+        // parked unresolved.
+        let mut cost = |k: usize| {
+            let file = format!("walk{k}.cc");
+            let text = format!(
+                "void Walk() {{\n  ns::inner::Iterator* it = nullptr;\n{}}}\n",
+                (0..k)
+                    .map(|i| format!("  it->M{i}();\n"))
+                    .collect::<String>()
+            );
+            let walk = Node {
+                id: format!("function:{file}:Walk"),
+                kind: NodeKind::Function,
+                name: "Walk".to_string(),
+                qualified_name: "Walk".to_string(),
+                file_path: file.clone(),
+                language: Language::Cpp,
+                start_line: 1,
+                end_line: i64::try_from(k + 3).unwrap(),
+                start_column: 0,
+                end_column: 0,
+                docstring: None,
+                signature: None,
+                visibility: None,
+                is_exported: false,
+                is_async: false,
+                is_static: false,
+                is_abstract: false,
+                decorators: Vec::new(),
+                type_parameters: Vec::new(),
+                return_type: None,
+                updated_at: 0,
+            };
+            let refs: Vec<codegraph_core::types::UnresolvedRef> = (0..k)
+                .map(|i| codegraph_core::types::UnresolvedRef {
+                    id: None,
+                    from_node_id: walk.id.clone(),
+                    reference_name: format!("it.M{i}"),
+                    reference_kind: EdgeKind::Calls,
+                    line: i64::try_from(i + 3).unwrap(),
+                    col: 2,
+                    candidates: None,
+                    file_path: file.clone(),
+                    language: Language::Cpp,
+                    is_function_ref: false,
+                    reference_subkind: None,
+                })
+                .collect();
+            store.upsert_nodes(&[walk]).expect("nodes");
+            store.insert_unresolved_refs(&refs).expect("refs");
+            let gained: BTreeMap<String, Seeds> = (0..k)
+                .map(|i| {
+                    let mut gainer = target("ns::inner::Iterator", "ns/inner/iter2.h");
+                    gainer.members = [format!("M{i}")].into();
+                    let seeds = Seeds {
+                        targets: [("Iterator".to_string(), vec![gainer])].into(),
+                        open: HashSet::new(),
+                    };
+                    (format!("M{i}"), seeds)
+                })
+                .collect();
+            STEPS.with(|steps| steps.set(0));
+            let sites = gained_method_sites(&store, &gained, &Lookups::default(), |path: &str| {
+                (path == file).then(|| text.clone())
+            })
+            .expect("sites");
+            let found = sites.get(&file).map_or(0, BTreeSet::len);
+            (STEPS.with(std::cell::Cell::get), found, text.len())
+        };
+        let (half, found, _) = cost(500);
+        assert_eq!(found, 500);
+        let (whole, found, bytes) = cost(1_000);
+        assert_eq!(found, 1_000);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            whole <= half * 5 / 2 && whole <= bytes * 4,
+            "{half} steps for 500 methods, {whole} for 1000 ({bytes} bytes)"
+        );
     }
 
     #[test]
