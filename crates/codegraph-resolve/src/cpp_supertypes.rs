@@ -1128,4 +1128,42 @@ mod tests {
             "{compared} lookups, {moved} answered otherwise past the usings, {kinds:?} found, no class, not found"
         );
     }
+
+    /// `a::b` derives from `X`, which nests `Y`: past `using namespace a;`
+    /// the name `b::Y` is `X::Y`, and past `using namespace a::b;` so is `Y`,
+    /// each found through the base, whose qualified name writes neither `a`
+    /// nor `b`. The indexed usings tell both directives for both names, as
+    /// going over every using does.
+    #[test]
+    fn a_directive_reaching_a_member_through_a_base_is_told_by_the_index() {
+        let header = "class X { public: class Y {}; };\nnamespace a { class b : public X {}; }\n";
+        let source =
+            "#include \"ns.h\"\nusing namespace a;\nusing namespace a::b;\nvoid Walk() {}\n";
+        let (root, store) = indexed_cpp_files(
+            "base-member",
+            &[
+                ("ns.h", header.to_string()),
+                ("walk.cc", source.to_string()),
+            ],
+        );
+        let context = crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+        let (site, reference) = site_in("walk.cc", "Walk", 4);
+        let found: Vec<(String, (u8, String, bool), (u8, String, bool))> = ["b::Y", "Y"]
+            .iter()
+            .map(|name| {
+                let indexed = cpp_class_written(name, &site, &reference, &context);
+                let alone = cpp_class_written_alone(name, &site, &reference, &context);
+                let qualified = match &indexed {
+                    CppWrittenClass::Found { node, exact: true } => node.qualified_name.clone(),
+                    other => format!("{other:?}"),
+                };
+                (qualified, answer(&indexed), answer(&alone))
+            })
+            .collect();
+        let _ = std::fs::remove_dir_all(&root);
+        for (qualified, indexed, alone) in found {
+            assert_eq!(qualified, "X::Y");
+            assert_eq!(indexed, alone);
+        }
+    }
 }
