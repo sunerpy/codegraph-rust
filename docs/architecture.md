@@ -1412,10 +1412,13 @@ re-resolves every Dart file;
 a Dart file whose library row moved, or a Dart file added or removed, has the sync read the Dart
 library model twice, from the rows before the change and after it: an unchanged Dart file whose
 scope (its library and the files its imports apply from), imported libraries (an unprefixed import
-naming no project library left out) or directive targets moved re-resolves whole, and so does every
-unchanged Dart file of a library whose files changed, before and after, and every unchanged Dart
-file whose library changed, read from `part` and `part of` alone, pubspec or none, since a `_name`
-is its library's (upstream #2832), and, library by
+naming no project library left out) or directive targets moved re-resolves whole; since a `_name`
+is its library's, read from `part` and `part of` alone, pubspec or none (upstream #2832), so does
+every unchanged Dart file that joined or left a library or whose library changed, and in every
+unchanged Dart file that stays in a library whose files changed the references naming a `_name`
+declared in the files that joined or left re-resolve at their sites (from the stored references, or
+the file's extraction when those are not its extraction's; when a file that joined or left was
+itself changed, added or removed, the staying files re-resolve whole); and, library by
 library, every name a namespace brings in or lets out before against after (a file joining or
 leaving it touches its top-level names and its unnamed extensions' members) is touched for the
 name lane, since a receiver-less Dart name reaches what its library and the libraries it imports

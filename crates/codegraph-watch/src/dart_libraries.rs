@@ -18,10 +18,15 @@
 //!   takes its last, re-resolves every Dart file: an importer of any library
 //!   on an export chain through it can see other names;
 //! - a library whose files change (a `part` or `part of` added, removed or
-//!   naming another file), with a pubspec.yaml or without one, re-resolves
-//!   every unchanged file of it before and after, and an unchanged file
-//!   whose library changed re-resolves too: a `_name` is its library's
-//!   (upstream #2832);
+//!   naming another file), with a pubspec.yaml or without one: a `_name` is
+//!   its library's (upstream #2832), so an unchanged file that joined or left
+//!   it, or whose library changed, re-resolves whole, and in each unchanged
+//!   file that stays in it the references naming a `_name` declared in the
+//!   files that joined or left are retried at their sites (a chain's later
+//!   links share the site of its first, and a declaration's type is read by
+//!   name with no privacy gate); when one of the files that joined or left
+//!   was itself changed, added or removed, what it declared before is not at
+//!   hand, and the files that stay re-resolve whole;
 //! - a change to a file's imports alone re-resolves the files whose scope
 //!   takes its imports, the parts below it (the file itself re-resolves as
 //!   every changed file does);
@@ -256,6 +261,10 @@ pub(crate) struct DartLibraryRefresh {
     pub(crate) names: BTreeSet<String>,
     /// Parked imports in unchanged files to retry at their sites.
     pub(crate) sites: Vec<FileReferenceSite>,
+    /// Unchanged files that stay in a library whose files changed, with the
+    /// `_name`s the files that joined or left it declare: the references
+    /// naming one are retried at their sites (upstream #2832).
+    pub(crate) private_sites: BTreeMap<String, BTreeSet<String>>,
     /// Rows to write once the sync's resolution is persisted (`None`
     /// deletes).
     rows: BTreeMap<String, Option<LibraryRow>>,
@@ -316,6 +325,15 @@ fn is_dart_path(path: &str) -> bool {
     path.ends_with(".dart")
 }
 
+/// Whether a reference's name writes one of `names` as one of its
+/// identifiers (`_helper`, `g._local`, `_Impl.make().run`, `_Mode.on`): the
+/// name split at every character no Dart identifier holds.
+pub(crate) fn names_one_of(reference_name: &str, names: &BTreeSet<String>) -> bool {
+    reference_name
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+        .any(|segment| !segment.is_empty() && names.contains(segment))
+}
+
 /// The last segment of an import's URI: the file name of every project file
 /// it can name.
 fn uri_file_name(uri: &str) -> &str {
@@ -341,6 +359,7 @@ pub(crate) fn dart_library_refresh(
 ) -> Result<DartLibraryRefresh> {
     let unchanged = |path: &str| !reindexed.contains(path) && !removed.contains(path);
     if bootstrap {
+        eprintln!("DBG dart library bootstrap");
         return rebuild(store, project_root, max_file_size, changes, &unchanged);
     }
     let mut refresh = DartLibraryRefresh {
@@ -439,21 +458,61 @@ pub(crate) fn dart_library_refresh(
             )
             .collect();
         // A `_name` is its library's, read from `part` and `part of` alone,
-        // with a pubspec.yaml or without one (upstream #2832): a library
-        // whose files changed sees other private names in them, so every
-        // unchanged file of it, before and after, re-resolves whole; so does
-        // an unchanged file whose library changed.
+        // with a pubspec.yaml or without one (upstream #2832). A file that
+        // joined or left a library sees other private names, and is seen by
+        // other files, so it re-resolves whole. A file that stays sees other
+        // private names only where it names one the files that joined or
+        // left declare: those references are retried at their sites. The
+        // private names of a file the sync changed, added or removed are the
+        // store's new ones or none, not what it declared before, so then the
+        // files that stay re-resolve whole.
         for library in &libraries {
             let (old, new) = (
                 before.library_members(library, &context),
                 after.library_members(library, &context),
             );
-            if old != new {
-                for path in old.iter().chain(new.iter()) {
-                    if unchanged(path) && is_dart_path(path) {
-                        refresh.files.insert(path.clone());
+            if old == new {
+                continue;
+            }
+            let moved: BTreeSet<&String> = old.symmetric_difference(&new).collect();
+            for path in &moved {
+                if unchanged(path) && is_dart_path(path) {
+                    refresh.files.insert((*path).clone());
+                }
+            }
+            let stays: Vec<&String> = old
+                .intersection(&new)
+                .filter(|path| unchanged(path) && is_dart_path(path))
+                .collect();
+            if stays.is_empty() {
+                continue;
+            }
+            eprintln!(
+                "DBG library {library} old={old:?} new={new:?} moved={moved:?} stays={stays:?}"
+            );
+            if moved.iter().any(|path| !unchanged(path)) {
+                for path in stays {
+                    refresh.files.insert(path.clone());
+                }
+                continue;
+            }
+            let mut private: BTreeSet<String> = BTreeSet::new();
+            for path in moved.iter().filter(|path| is_dart_path(path)) {
+                for node in store.nodes_by_file_path(path)? {
+                    if node.language == Language::Dart && node.name.starts_with('_') {
+                        private.insert(node.name);
                     }
                 }
+            }
+            if private.is_empty() {
+                continue;
+            }
+            for path in stays {
+                refresh
+                    .private_sites
+                    .entry(path.clone())
+                    .or_default()
+                    .extend(private.iter().cloned());
             }
         }
         for path in after_files.iter().filter(|path| unchanged(path)) {

@@ -2280,6 +2280,16 @@ fn sync_paths_with_store(
                 );
             }
         }
+        dart_private_sites(
+            project_root,
+            store,
+            scope,
+            &resolver,
+            &dart_libraries.private_sites,
+            stored_refs_marker.is_some(),
+            &mut dependent_sites,
+            &mut dependent_fallbacks,
+        )?;
         changed_names.note_all(dart_libraries.names.iter().cloned());
         // What a later link of a Dart call chain in an unchanged file read of
         // a changed file's declarations, or of a library's visibility: by the
@@ -3303,6 +3313,62 @@ fn java_span_sites(
                     site: Some(site),
                 },
             );
+        }
+    }
+    Ok(())
+}
+
+/// The Dart library lane's private sites (upstream #2832): in each unchanged
+/// file that stays in a library whose files changed, the references that
+/// name one of the `_name`s the files that joined or left it declare,
+/// retried at their sites. They are read from the file's stored references
+/// while those are its extraction's (the stored-references marker holds and
+/// no framework's extraction of it reads other files), else from its
+/// extraction, as `refresh_dependent_refs` reads a dependent's. A file going
+/// whole already is skipped, as is one gone, unreadable or outside the root:
+/// its own sync refreshes it.
+#[allow(clippy::too_many_arguments)]
+fn dart_private_sites(
+    project_root: &Path,
+    store: &Store,
+    scope: &ProjectScope,
+    resolver: &ReferenceResolver,
+    files: &BTreeMap<String, BTreeSet<String>>,
+    stored_refs: bool,
+    dependent_sites: &mut BTreeMap<String, BTreeSet<ReferenceSite>>,
+    dependent_fallbacks: &mut BTreeSet<String>,
+) -> Result<()> {
+    for (file, names) in files {
+        if dependent_fallbacks.contains(file)
+            // A stored row outside the root is never probed (S1f).
+            || !is_stored_form(file)
+            || !project_root.join(file).exists()
+        {
+            continue;
+        }
+        let refs = if stored_refs && !resolver.framework_extraction_reads_other_files(file) {
+            store.stored_refs_of_file(file)?
+        } else {
+            let Some(refs) = extract_dependent_refs(project_root, file, scope, resolver) else {
+                continue;
+            };
+            refs
+        };
+        for reference in refs {
+            if crate::dart_libraries::names_one_of(&reference.reference_name, names) {
+                merge_dependent_site(
+                    dependent_sites,
+                    dependent_fallbacks,
+                    FileReferenceSite {
+                        file_path: file.clone(),
+                        site: Some(ReferenceSite {
+                            from_node_id: reference.from_node_id,
+                            line: reference.line,
+                            col: reference.col,
+                        }),
+                    },
+                );
+            }
         }
     }
     Ok(())
