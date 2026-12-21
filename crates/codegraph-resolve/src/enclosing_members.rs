@@ -386,60 +386,89 @@ pub(crate) fn match_enclosing_scope_member(
 }
 
 /// The candidates declared directly in a type or scope, by the qualified
-/// name of what declares them, read once: a ubiquitous name brings hundreds,
-/// and the walk asks about several scopes and supertypes. Each owner's
-/// candidates are a chain through `next`, in the candidates' order, so
-/// reading them allocates nothing per owner.
+/// name of what declares them: a ubiquitous name brings hundreds, and the
+/// walk asks about several scopes and supertypes. The first few questions
+/// scan the candidates, comparing lengths before text, which costs little,
+/// and most calls end at their own class; a walk that asks more reads them
+/// once into one chain per owner, in the candidates' order, allocating
+/// nothing per owner.
 struct Members<'c> {
+    name: &'c str,
     candidates: &'c [Arc<Node>],
-    /// Each owner's first and last candidate.
-    chains: HashMap<&'c str, (u32, u32)>,
-    /// The candidate after each in its owner's chain, `u32::MAX` at the end.
+    /// The questions asked before the chains are read.
+    scans: std::cell::Cell<usize>,
+    chains: std::cell::OnceCell<Chains<'c>>,
+}
+
+/// Each owner's first and last candidate, and the candidate after each in
+/// its owner's chain (`u32::MAX` at the end).
+struct Chains<'c> {
+    ends: HashMap<&'c str, (u32, u32)>,
     next: Vec<u32>,
 }
 
+/// How many questions scan the candidates before they are read into chains.
+const SCANS: usize = 4;
+
+/// The owner of `candidate` when it is a member named `name`.
+fn owner_of<'c>(candidate: &'c Node, name: &str) -> Option<&'c str> {
+    let qualified = candidate.qualified_name.as_str();
+    let cut = qualified.len().checked_sub(name.len() + 2)?;
+    (cut > 0
+        && qualified.is_char_boundary(cut)
+        && qualified[cut..].strip_prefix("::") == Some(name))
+    .then(|| &qualified[..cut])
+}
+
 impl<'c> Members<'c> {
-    fn of(name: &str, candidates: &'c [Arc<Node>]) -> Self {
-        step!(candidates.len());
-        let mut chains: HashMap<&'c str, (u32, u32)> = HashMap::with_capacity(candidates.len());
-        let mut next = vec![u32::MAX; candidates.len()];
-        for (at, candidate) in candidates.iter().enumerate() {
-            let Ok(at) = u32::try_from(at) else {
-                break;
-            };
-            let Some(cut) = candidate.qualified_name.rfind("::").filter(|&cut| cut > 0) else {
-                continue;
-            };
-            if &candidate.qualified_name[cut + 2..] != name {
-                continue;
-            }
-            chains
-                .entry(&candidate.qualified_name[..cut])
-                .and_modify(|(_, last)| {
-                    next[*last as usize] = at;
-                    *last = at;
-                })
-                .or_insert((at, at));
-        }
+    fn of(name: &'c str, candidates: &'c [Arc<Node>]) -> Self {
         Self {
+            name,
             candidates,
-            chains,
-            next,
+            scans: std::cell::Cell::new(0),
+            chains: std::cell::OnceCell::new(),
         }
     }
 
+    /// Whether no candidate is a member of anything.
     fn is_empty(&self) -> bool {
-        self.chains.is_empty()
+        step!(self.candidates.len());
+        !self
+            .candidates
+            .iter()
+            .any(|candidate| owner_of(candidate, self.name).is_some())
+    }
+
+    fn chains(&self) -> &Chains<'c> {
+        self.chains.get_or_init(|| {
+            step!(self.candidates.len());
+            let mut ends: HashMap<&'c str, (u32, u32)> =
+                HashMap::with_capacity(self.candidates.len());
+            let mut next = vec![u32::MAX; self.candidates.len()];
+            for (at, candidate) in self.candidates.iter().enumerate() {
+                let (Ok(at), Some(owner)) = (u32::try_from(at), owner_of(candidate, self.name))
+                else {
+                    continue;
+                };
+                ends.entry(owner)
+                    .and_modify(|(_, last)| {
+                        next[*last as usize] = at;
+                        *last = at;
+                    })
+                    .or_insert((at, at));
+            }
+            Chains { ends, next }
+        })
     }
 
     /// How many owners the candidates name.
     fn owners(&self) -> usize {
-        self.chains.len()
+        self.chains().ends.len()
     }
 
     /// The owners the candidates name, in no order.
     fn owner_names(&self) -> impl Iterator<Item = &'c str> + '_ {
-        self.chains.keys().copied()
+        self.chains().ends.keys().copied()
     }
 
     /// What `owner` declares under the name: its methods and functions
@@ -447,27 +476,100 @@ impl<'c> Members<'c> {
     /// declares a value of the name, each kind in the candidates' order.
     /// `Owner::Owner` is a constructor: a bare `Owner(…)` builds an instance,
     /// it calls no inherited or enclosing member.
-    fn of_owner<'m>(&'m self, owner: &str, name: &str) -> impl Iterator<Item = &'c Arc<Node>> + 'm {
-        let constructor = owner == name
+    fn of_owner<'m>(&'m self, owner: &'m str) -> Owned<'m, 'c> {
+        let constructor = owner == self.name
             || owner
-                .strip_suffix(name)
+                .strip_suffix(self.name)
                 .is_some_and(|rest| rest.ends_with("::"));
-        let first = if constructor {
-            None
+        let cursor = if constructor {
+            Cursor::Done
+        } else if self.chains.get().is_none() && self.scans.get() < SCANS {
+            self.scans.set(self.scans.get() + 1);
+            step!(self.candidates.len());
+            Cursor::Scan(0)
         } else {
-            self.chains.get(owner).map(|&(first, _)| first)
+            match self.chains().ends.get(owner) {
+                Some(&(first, _)) => Cursor::Chain(first),
+                None => Cursor::Done,
+            }
         };
-        let chain = move || {
-            std::iter::successors(first, move |&at| {
-                Some(self.next[at as usize]).filter(|&next| next != u32::MAX)
-            })
-            .map(move |at| &self.candidates[at as usize])
-        };
-        let callable =
-            |node: &&Arc<Node>| matches!(node.kind, NodeKind::Method | NodeKind::Function);
-        chain()
-            .filter(callable)
-            .chain(chain().filter(move |node| !callable(node)))
+        Owned {
+            members: self,
+            owner,
+            callables: true,
+            start: cursor,
+            cursor,
+        }
+    }
+}
+
+/// Where [`Owned`] reads next.
+#[derive(Clone, Copy)]
+enum Cursor {
+    /// The candidates from this index, each tested against the owner.
+    Scan(usize),
+    /// An owner's chain at this candidate.
+    Chain(u32),
+    Done,
+}
+
+/// An owner's members ([`Members::of_owner`]): the callables, then the rest.
+struct Owned<'m, 'c> {
+    members: &'m Members<'c>,
+    owner: &'m str,
+    callables: bool,
+    start: Cursor,
+    cursor: Cursor,
+}
+
+impl<'c> Iterator for Owned<'_, 'c> {
+    type Item = &'c Arc<Node>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let members = self.members;
+        loop {
+            let found = match self.cursor {
+                Cursor::Done => None,
+                Cursor::Scan(at) => {
+                    let found = members.candidates[at..].iter().position(|candidate| {
+                        owner_of(candidate, members.name) == Some(self.owner)
+                    });
+                    match found {
+                        Some(offset) => {
+                            self.cursor = Cursor::Scan(at + offset + 1);
+                            Some(at + offset)
+                        }
+                        None => {
+                            self.cursor = Cursor::Done;
+                            None
+                        }
+                    }
+                }
+                Cursor::Chain(at) => {
+                    let next = members.chains().next[at as usize];
+                    self.cursor = if next == u32::MAX {
+                        Cursor::Done
+                    } else {
+                        Cursor::Chain(next)
+                    };
+                    Some(at as usize)
+                }
+            };
+            match found {
+                Some(at) => {
+                    let candidate = &members.candidates[at];
+                    let callable = matches!(candidate.kind, NodeKind::Method | NodeKind::Function);
+                    if callable == self.callables {
+                        return Some(candidate);
+                    }
+                }
+                None if self.callables => {
+                    self.callables = false;
+                    self.cursor = self.start;
+                }
+                None => return None,
+            }
+        }
     }
 }
 
@@ -497,7 +599,7 @@ impl Walk<'_> {
                 if self.receiver != Receiver::Bare {
                     continue;
                 }
-                if let Some(local) = self.members.of_owner(scope, self.name).find(|node| {
+                if let Some(local) = self.members.of_owner(scope).find(|node| {
                     node.file_path == self.reference.file_path
                         && matches!(node.kind, NodeKind::Method | NodeKind::Function)
                 }) {
@@ -550,18 +652,13 @@ impl Walk<'_> {
     fn pick(&self, scope: &str, types: &[Arc<Node>]) -> Option<Arc<Node>> {
         if let Some(local) = self
             .members
-            .of_owner(scope, self.name)
+            .of_owner(scope)
             .find(|node| node.file_path == self.reference.file_path)
         {
             return Some(Arc::clone(local));
         }
         (types.len() == 1)
-            .then(|| {
-                self.members
-                    .of_owner(scope, self.name)
-                    .next()
-                    .map(Arc::clone)
-            })
+            .then(|| self.members.of_owner(scope).next().map(Arc::clone))
             .flatten()
     }
 
@@ -641,7 +738,7 @@ impl Walk<'_> {
         }
         let declares_only = matches!(supertype.kind, NodeKind::Interface | NodeKind::Protocol);
         self.members
-            .of_owner(&supertype.qualified_name, self.name)
+            .of_owner(&supertype.qualified_name)
             .find(|node| {
                 node.file_path == supertype.file_path
                     && !(self.receiver == Receiver::Super && (node.is_abstract || declares_only))

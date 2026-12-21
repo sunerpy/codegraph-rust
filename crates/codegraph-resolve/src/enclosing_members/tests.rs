@@ -761,11 +761,11 @@ fn a_wide_implements_list_is_walked_in_steps_bounded_by_the_budget() {
             }
             // The first call climbs the supertypes (each read once, every
             // level's types visited once); every call reads the candidates
-            // into chains, its short line, its scopes and the supertypes
-            // walked, at most the budget.
+            // a few times (scans, then chains), its short line, its scopes
+            // and the supertypes walked, at most the budget.
             let climb = if first { 2 * walked + 2 } else { 0 };
             assert!(
-                taken <= candidates.len() + walked + climb + 128,
+                taken <= (SCANS + 2) * candidates.len() + walked + climb + 128,
                 "{n} (first call {first}): {taken} steps"
             );
         }
@@ -814,7 +814,7 @@ fn a_deep_chain_is_climbed_four_levels() {
         let answer = match_enclosing_scope_member(&reference, &candidates, &ctx);
         assert_eq!(answer.is_some(), reaches, "{n}");
         assert!(
-            steps() <= candidates.len() + SUPERTYPE_LEVELS + 5 * RECEIVER_WINDOW + 16,
+            steps() <= (SCANS + 2) * candidates.len() + SUPERTYPE_LEVELS + 5 * RECEIVER_WINDOW + 16,
             "{n}: {} steps",
             steps()
         );
@@ -857,7 +857,7 @@ fn many_namesakes_are_read_once_into_the_map() {
                 Some("Own::render".to_string())
             );
             assert!(
-                steps() <= candidates.len() + 5 * RECEIVER_WINDOW + 16,
+                steps() <= (SCANS + 2) * candidates.len() + 5 * RECEIVER_WINDOW + 16,
                 "{n}: {} steps",
                 steps()
             );
@@ -924,7 +924,7 @@ fn a_long_qualified_name_is_walked_at_most_the_scope_budget_deep() {
             reset_steps();
             assert!(match_enclosing_scope_member(&reference, &candidates, &ctx).is_none());
             assert!(
-                steps() <= candidates.len() + SCOPE_BUDGET + 128,
+                steps() <= (SCANS + 2) * candidates.len() + SCOPE_BUDGET + 128,
                 "{segments}: {} steps",
                 steps()
             );
@@ -1049,4 +1049,58 @@ fn both_readings_of_the_supertypes_agree() {
         answered > 300 && compared - answered > 300,
         "{answered} of {compared}"
     );
+}
+
+/// An owner's members read by a scan and through the chains are the same,
+/// in the same order: callables first, each kind in the candidates' order;
+/// a constructor's owner none.
+#[test]
+fn an_owners_members_read_by_scan_and_by_chain_agree() {
+    let j = Language::Java;
+    let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+    for _ in 0..500 {
+        let owners = ["A", "B", "p::A", "A::B", "render", "x::render", "Ab"];
+        let candidates: Vec<Arc<Node>> = (0..rng.below(40))
+            .map(|i| {
+                let owner = owners[rng.below(owners.len())];
+                let name = if rng.below(8) == 0 { "other" } else { "render" };
+                let kind = [
+                    NodeKind::Method,
+                    NodeKind::Function,
+                    NodeKind::Field,
+                    NodeKind::Class,
+                ][rng.below(4)];
+                let mut n = node(
+                    kind,
+                    &format!("{owner}::{name}"),
+                    &format!("f{}.java", rng.below(3)),
+                    (i as i64, i as i64),
+                    j,
+                );
+                n.id = format!("n{i}");
+                Arc::new(n)
+            })
+            .collect();
+        for owner in owners {
+            let scanned: Vec<&str> = Members::of("render", &candidates)
+                .of_owner(owner)
+                .map(|n| n.id.as_str())
+                .collect();
+            let members = Members::of("render", &candidates);
+            let _ = members.owners();
+            let chained: Vec<&str> = members.of_owner(owner).map(|n| n.id.as_str()).collect();
+            assert_eq!(scanned, chained, "{owner}");
+            let mut want: Vec<&Arc<Node>> = candidates
+                .iter()
+                .filter(|n| n.qualified_name == format!("{owner}::render"))
+                .collect();
+            want.sort_by_key(|n| !matches!(n.kind, NodeKind::Method | NodeKind::Function));
+            let want: Vec<&str> = if owner == "render" || owner.ends_with("::render") {
+                Vec::new()
+            } else {
+                want.iter().map(|n| n.id.as_str()).collect()
+            };
+            assert_eq!(scanned, want, "{owner}");
+        }
+    }
 }
