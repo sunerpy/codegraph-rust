@@ -49,7 +49,7 @@
 //! `crate::cpp_receivers`).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use codegraph_core::types::{EdgeKind, Language, Node};
 use regex::Regex;
@@ -284,14 +284,15 @@ fn class_written_through(
         }
         // `using namespace ROCKSDB_NAMESPACE;` … `public EventListener`: the
         // directives a lookup of the name can find something through.
-        let directives = if scan {
-            scanned
-                .iter()
-                .copied()
-                .filter(|using| using.kind == UsingKind::Directive)
-                .collect()
+        let directives: Box<dyn Iterator<Item = &CppUsing> + '_> = if scan {
+            Box::new(
+                scanned
+                    .iter()
+                    .copied()
+                    .filter(|using| using.kind == UsingKind::Directive),
+            )
         } else {
-            read.directives(written, before, context, &visible)
+            Box::new(read.directives(written, before, context, &visible))
         };
         for using in directives {
             if let Some(hit) = spelled_from(format!("{}::{written}", using.path)) {
@@ -578,9 +579,11 @@ fn directive_steps(n: usize) {
 /// later segment of the path or of the name writes that first segment in its
 /// qualified name ([`crate::cpp_type_aliases::cpp_segment_declarations`]),
 /// so such directives are kept by their first segment and told only for the
-/// names whose declarations write it; the others are told for every name.
-/// What a lookup reads is then the nearby usings and the declarations of the
-/// name's segments, not every directive of the file.
+/// names whose declarations write it (gathered once a pass for each name the
+/// file looks up); the others are told for every name. A lookup tells them
+/// the nearest first and stops at the first that finds the name. What it
+/// reads is then the nearby usings and, once for the name, the declarations
+/// of its segments, not every directive of the file.
 #[derive(Debug)]
 pub(crate) struct CppUsingsRead {
     /// The file's usings, in line order.
@@ -598,6 +601,8 @@ pub(crate) struct CppUsingsRead {
     by_first: HashMap<String, Vec<usize>>,
     /// The first of those, or `usize::MAX`.
     first_closed: usize,
+    /// [`Self::candidates`] by the name written.
+    candidates: RwLock<HashMap<String, Arc<Vec<usize>>>>,
 }
 
 impl CppUsingsRead {
@@ -620,6 +625,7 @@ impl CppUsingsRead {
             open: Vec::new(),
             by_first: HashMap::new(),
             first_closed: usize::MAX,
+            candidates: RwLock::default(),
         };
         for (at, using) in usings.iter().enumerate() {
             match using.kind {
@@ -662,17 +668,66 @@ impl CppUsingsRead {
 
     /// The using-directives among the first `before` usings that a lookup of
     /// `written` (from a site seeing what `visible` lets it) may find
-    /// something through, the nearest first.
-    fn directives(
-        &self,
+    /// something through, the nearest first, one at a time: the lookup stops
+    /// at the first that finds the name.
+    fn directives<'r>(
+        &'r self,
         written: &str,
         before: usize,
         context: &dyn ResolutionContext,
         visible: &dyn Fn(&Node) -> bool,
-    ) -> Vec<&CppUsing> {
-        let mut found: Vec<usize> = Self::among(&self.open, before).to_vec();
-        directive_steps(found.len());
-        if self.first_closed < before {
+    ) -> impl Iterator<Item = &'r CppUsing> + 'r {
+        let open = Self::among(&self.open, before);
+        let closed = if self.first_closed < before {
+            self.candidates(written, context, visible)
+        } else {
+            Arc::default()
+        };
+        let (mut open_end, mut closed_end) =
+            (open.len(), closed.partition_point(|&at| at < before));
+        std::iter::from_fn(move || {
+            let nearest_open = open_end.checked_sub(1).map(|end| open[end]);
+            let nearest_closed = closed_end.checked_sub(1).map(|end| closed[end]);
+            let at = match (nearest_open, nearest_closed) {
+                (Some(open_at), Some(closed_at)) if open_at > closed_at => {
+                    open_end -= 1;
+                    open_at
+                }
+                (_, Some(closed_at)) => {
+                    closed_end -= 1;
+                    closed_at
+                }
+                (Some(open_at), None) => {
+                    open_end -= 1;
+                    open_at
+                }
+                (None, None) => return None,
+            };
+            directive_steps(1);
+            Some(&self.usings[at])
+        })
+    }
+
+    /// The directives a lookup of any name may not find something through
+    /// that a lookup of `written` may: those whose path's first segment the
+    /// qualified name of a declaration named like a segment of `written`
+    /// writes, every one when `written` is no plain type name. In line order,
+    /// read once a pass for each name the file looks up.
+    fn candidates(
+        &self,
+        written: &str,
+        context: &dyn ResolutionContext,
+        visible: &dyn Fn(&Node) -> bool,
+    ) -> Arc<Vec<usize>> {
+        if let Some(hit) = self
+            .candidates
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(written)
+        {
+            return Arc::clone(hit);
+        }
+        let mut found: Vec<usize> =
             match crate::cpp_type_aliases::cpp_segment_declarations(written, context, visible) {
                 Some(declarations) => {
                     let words: HashSet<&str> = declarations
@@ -681,32 +736,32 @@ impl CppUsingsRead {
                         .inspect(|_| directive_steps(1))
                         .collect();
                     if words.len() <= self.by_first.len() {
-                        for word in words {
-                            if let Some(at) = self.by_first.get(word) {
-                                directive_steps(1 + Self::among(at, before).len());
-                                found.extend_from_slice(Self::among(at, before));
-                            }
-                        }
+                        words
+                            .iter()
+                            .filter_map(|word| self.by_first.get(*word))
+                            .flatten()
+                            .copied()
+                            .collect()
                     } else {
-                        for (first, at) in &self.by_first {
-                            directive_steps(1);
-                            if words.contains(first.as_str()) {
-                                directive_steps(Self::among(at, before).len());
-                                found.extend_from_slice(Self::among(at, before));
-                            }
-                        }
+                        self.by_first
+                            .iter()
+                            .filter(|(first, _)| words.contains(first.as_str()))
+                            .flat_map(|(_, at)| at)
+                            .copied()
+                            .collect()
                     }
                 }
                 // No lookup of it finds anything; told as before.
-                None => {
-                    for at in self.by_first.values() {
-                        found.extend_from_slice(Self::among(at, before));
-                    }
-                }
-            }
-        }
-        found.sort_unstable_by(|a, b| b.cmp(a));
-        found.into_iter().map(|at| &self.usings[at]).collect()
+                None => self.by_first.values().flatten().copied().collect(),
+            };
+        directive_steps(found.len());
+        found.sort_unstable();
+        let found = Arc::new(found);
+        self.candidates
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(written.to_string(), Arc::clone(&found));
+        found
     }
 
     /// The indexes in `at` (ascending) below `before`.
