@@ -848,6 +848,8 @@ impl CppChanges {
             .iter()
             .chain(self.derivations_after.values().flatten())
             .collect();
+        // What the closures join through, built once for all of them.
+        let joins = Joins::of(&bases, &aliases);
         // A type that came or went under any name, with the classes deriving
         // from it (whose base's lookup may find it, or no longer) and the
         // aliases naming it.
@@ -881,7 +883,7 @@ impl CppChanges {
         }
         // Each base's file read once for all its bases ([`BaseText`]).
         let mut base_texts: HashMap<String, Option<BaseText>> = HashMap::new();
-        declared.close(&bases, &aliases, Some(&lookups), &mut |targets, base| {
+        declared.close_with(&joins, Some(&lookups), &mut |targets, base| {
             step!(1);
             if targets.targets.is_empty() {
                 return false;
@@ -929,46 +931,70 @@ impl CppChanges {
         // A class that gained a method, with the classes deriving from it
         // (whose base edges reach it: a base the index doesn't link is one
         // no method walk follows) and the aliases naming them.
-        let mut gained: BTreeMap<String, Seeds> = BTreeMap::new();
-        for (method, owners) in gained_methods {
-            // A name past an owner reaches a member of its last name only
-            // (`Foo::Make`): the method it gained.
-            let members: BTreeSet<String> = [method.clone()].into();
-            let seeds = gained.entry(method).or_default();
-            for owner in owners {
-                let mut files: Vec<String> = snapshot
-                    .declarations
-                    .get(&owner)
-                    .into_iter()
-                    .flatten()
-                    .map(|declaration| declaration.file.clone())
-                    .collect();
-                files.extend(
-                    self.after
-                        .iter()
-                        .filter(|(_, surface)| {
-                            surface
-                                .types
-                                .iter()
-                                .any(|(_, qualified, _)| *qualified == owner)
-                        })
-                        .map(|(path, _)| path.clone()),
-                );
-                files.sort();
-                files.dedup();
-                let file_names: Vec<&str> = files.iter().map(String::as_str).collect();
-                let (narrowable, macro_prefixed) = is_narrowable(&owner, &file_names, false)?;
-                let name = owner.rsplit("::").next().unwrap_or(&owner).to_string();
-                seeds.targets.entry(name).or_default().push(Target {
-                    qualified: owner.clone(),
-                    files,
-                    narrowable,
-                    macro_prefixed,
-                    came: true,
-                    members: members.clone(),
-                });
+        // Each class read once for every method it gained: the files
+        // declaring it (the changed files' by their types, indexed once) and
+        // its lookup flags.
+        let mut after_types: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (path, surface) in &self.after {
+            for (_, qualified, _) in &surface.types {
+                step!(1);
+                after_types
+                    .entry(qualified.as_str())
+                    .or_default()
+                    .push(path.as_str());
             }
-            seeds.close(&bases, &aliases, None, &mut |targets, base| {
+        }
+        let mut owner_targets: HashMap<String, (String, Target)> = HashMap::new();
+        // The methods one set of classes gained share one closure of their
+        // seeds, and its open names.
+        let mut by_owners: BTreeMap<BTreeSet<String>, Vec<String>> = BTreeMap::new();
+        for (method, owners) in gained_methods {
+            step!(1);
+            by_owners.entry(owners).or_default().push(method);
+        }
+        let mut gained: BTreeMap<String, Seeds> = BTreeMap::new();
+        for (owners, methods) in by_owners {
+            let mut seeds = Seeds::default();
+            for owner in &owners {
+                step!(1);
+                if !owner_targets.contains_key(owner) {
+                    let mut files: Vec<String> = snapshot
+                        .declarations
+                        .get(owner)
+                        .into_iter()
+                        .flatten()
+                        .map(|declaration| declaration.file.clone())
+                        .collect();
+                    files.extend(
+                        after_types
+                            .get(owner.as_str())
+                            .into_iter()
+                            .flatten()
+                            .map(|path| (*path).to_string()),
+                    );
+                    files.sort();
+                    files.dedup();
+                    let file_names: Vec<&str> = files.iter().map(String::as_str).collect();
+                    let (narrowable, macro_prefixed) = is_narrowable(owner, &file_names, false)?;
+                    let name = owner.rsplit("::").next().unwrap_or(owner).to_string();
+                    let target = Target {
+                        qualified: owner.clone(),
+                        files,
+                        narrowable,
+                        macro_prefixed,
+                        came: true,
+                        members: BTreeSet::new(),
+                    };
+                    owner_targets.insert(owner.clone(), (name, target));
+                }
+                let (name, target) = &owner_targets[owner];
+                seeds
+                    .targets
+                    .entry(name.clone())
+                    .or_default()
+                    .push(target.clone());
+            }
+            seeds.close_with(&joins, None, &mut |targets, base| {
                 step!(1);
                 targets.wide
                     || base
@@ -976,6 +1002,30 @@ impl CppChanges {
                         .as_deref()
                         .is_some_and(|reached| targets.qualified.contains(reached))
             });
+            for method in methods {
+                // A name past an owner reaches a member of its last name only
+                // (`Foo::Make`): the method it gained.
+                let members: BTreeSet<String> = [method.clone()].into();
+                let targets = seeds
+                    .targets
+                    .iter()
+                    .map(|(name, targets)| {
+                        let targets = targets
+                            .iter()
+                            .map(|target| {
+                                step!(1);
+                                Target {
+                                    members: members.clone(),
+                                    ..target.clone()
+                                }
+                            })
+                            .collect();
+                        (name.clone(), targets)
+                    })
+                    .collect();
+                let open = Arc::clone(&seeds.open);
+                gained.insert(method, Seeds { targets, open });
+            }
         }
         Ok(Touched {
             names,
@@ -1275,8 +1325,9 @@ pub(crate) struct Seeds {
     /// The classes by their names.
     targets: HashMap<String, Vec<Target>>,
     /// The names whose every mention counts: a class deriving from a target,
-    /// an alias whose declaration may name one.
-    open: HashSet<String>,
+    /// an alias whose declaration may name one. Shared by the seeds of the
+    /// methods one set of classes gained ([`CppChanges::touched_names`]).
+    open: Arc<HashSet<String>>,
 }
 
 impl Seeds {
@@ -1289,15 +1340,20 @@ impl Seeds {
     }
 
     fn names(&self) -> HashSet<String> {
-        self.targets.keys().chain(&self.open).cloned().collect()
+        self.targets
+            .keys()
+            .chain(self.open.iter())
+            .cloned()
+            .collect()
     }
 
     /// What [`receivers_reading`] reads of the seeds (their names) and what
     /// the lookups of its readings read of them ([`FileReads::paths_may_change`]:
     /// the names whose every mention counts, and each target's name,
-    /// qualified name, files and lookup flags, not the members past it):
-    /// seeds alike in it read a file alike.
-    fn reading_key(&self) -> String {
+    /// qualified name, files and lookup flags, not the members past it),
+    /// in two parts, the targets' here and the open names'
+    /// ([`Self::open_key`]): seeds alike in both read a file alike.
+    fn targets_key(&self) -> String {
         let mut targets: Vec<(&str, &str, &[String], bool, bool)> = self
             .targets
             .iter()
@@ -1314,23 +1370,18 @@ impl Seeds {
             })
             .collect();
         targets.sort_unstable();
-        let mut open: Vec<&str> = self.open.iter().map(String::as_str).collect();
-        open.sort_unstable();
-        format!("{targets:?} {open:?}")
+        format!("{targets:?}")
     }
 
-    /// Add the classes deriving from a seed and the aliases whose
-    /// declarations may name one, until none is added. A class deriving
-    /// from an open seed joins; one deriving from a target when `base_joins`
-    /// says its base clause's answer may move with it. An alias's type is
-    /// the class C++ lookup finds from the alias's own scope (`class_named`,
-    /// no file's `using` read, no namesake taken), so an alias names a
-    /// narrowable target only when its declaration writes the target's
-    /// qualified name past one of the scopes around the alias; with
-    /// `owners`, the lookups a construction's owner choice reads, also when
-    /// a construction through it may pick the target or stop picking it
-    /// ([`alias_may_own`]). Each base and alias is told once by the targets,
-    /// and again only when a name it may join through opens.
+    /// [`Self::targets_key`]'s other part: the open names.
+    fn open_key(&self) -> String {
+        let mut open: Vec<&str> = self.open.iter().map(String::as_str).collect();
+        open.sort_unstable();
+        format!("{open:?}")
+    }
+
+    /// [`Self::close_with`] through the joins of `bases` and `aliases`.
+    #[cfg(test)]
     fn close(
         &mut self,
         bases: &[&Derivation],
@@ -1338,10 +1389,104 @@ impl Seeds {
         owners: Option<&Lookups>,
         base_joins: &mut dyn FnMut(&NameTargets<'_>, &Derivation) -> bool,
     ) {
-        // What may join once a name opens: the bases of that name, and the
-        // aliases whose declarations write it.
+        self.close_with(&Joins::of(bases, aliases), owners, base_joins);
+    }
+
+    /// Add the classes deriving from a seed and the aliases whose
+    /// declarations may name one, until none is added. A class deriving
+    /// from an open seed joins; one deriving from a target when `base_joins`
+    /// says, of the targets of its base's name ([`NameTargets`]), its base
+    /// clause's answer may move with one. An alias's type is
+    /// the class C++ lookup finds from the alias's own scope (`class_named`,
+    /// no file's `using` read, no namesake taken), so an alias names a
+    /// narrowable target only when its declaration writes the target's
+    /// qualified name past one of the scopes around the alias; with
+    /// `owners`, the lookups a construction's owner choice reads, also when
+    /// a construction through it may pick the target or stop picking it
+    /// ([`alias_may_own`]). `joins` are built once for every closure of a
+    /// sync. Only a base of a target's name and an alias writing one may
+    /// join by the targets, so only those are told by them, each once; what
+    /// joins through a name that opens joins as the name opens.
+    fn close_with(
+        &mut self,
+        joins: &Joins<'_>,
+        owners: Option<&Lookups>,
+        base_joins: &mut dyn FnMut(&NameTargets<'_>, &Derivation) -> bool,
+    ) {
+        let targets = &self.targets;
+        let open = Arc::make_mut(&mut self.open);
+        let contains =
+            |open: &HashSet<String>, name: &str| targets.contains_key(name) || open.contains(name);
+        // The targets of the names the bases and aliases write, indexed once
+        // for all of them ([`AliasTargets`]).
+        let mut told = AliasTargets::new(targets);
+        let mut opened: Vec<String> = open.iter().cloned().collect();
+        let mut names: Vec<&str> = targets.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        for &name in &names {
+            for base in joins.bases_of.get(name).into_iter().flatten() {
+                step!(1);
+                if contains(open, &base.class_name) {
+                    continue;
+                }
+                if open.contains(&base.base_name) || base_joins(told.name(name), base) {
+                    open.insert(base.class_name.clone());
+                    opened.push(base.class_name.clone());
+                }
+            }
+        }
+        let mut writing: Vec<usize> = names
+            .iter()
+            .flat_map(|name| joins.aliases_of.get(name).into_iter().flatten().copied())
+            .collect();
+        writing.sort_unstable();
+        writing.dedup();
+        for at in writing {
+            step!(1);
+            let (qualified, name, declaration) = &joins.aliases[at];
+            if contains(open, name) {
+                continue;
+            }
+            if identifiers(declaration).any(|word| open.contains(word))
+                || told.may_reach(qualified, name, declaration, owners)
+            {
+                open.insert(name.clone());
+                opened.push(name.clone());
+            }
+        }
+        while let Some(name) = opened.pop() {
+            for base in joins.bases_of.get(name.as_str()).into_iter().flatten() {
+                step!(1);
+                if !contains(open, &base.class_name) {
+                    open.insert(base.class_name.clone());
+                    opened.push(base.class_name.clone());
+                }
+            }
+            for &at in joins.aliases_of.get(name.as_str()).into_iter().flatten() {
+                step!(1);
+                let alias = &joins.aliases[at].1;
+                if !contains(open, alias) {
+                    open.insert(alias.clone());
+                    opened.push(alias.clone());
+                }
+            }
+        }
+    }
+}
+
+/// The bases and aliases [`Seeds::close`] joins through, with what may join
+/// once a name opens: the bases of that name, and the aliases whose
+/// declarations write it. Built once for every closure of a sync.
+struct Joins<'a> {
+    aliases: &'a [(String, String, String)],
+    bases_of: HashMap<&'a str, Vec<&'a Derivation>>,
+    aliases_of: HashMap<&'a str, Vec<usize>>,
+}
+
+impl<'a> Joins<'a> {
+    fn of(bases: &[&'a Derivation], aliases: &'a [(String, String, String)]) -> Self {
         let mut bases_of: HashMap<&str, Vec<&Derivation>> = HashMap::new();
-        for base in bases {
+        for &base in bases {
             step!(1);
             bases_of
                 .entry(base.base_name.as_str())
@@ -1358,55 +1503,10 @@ impl Seeds {
                 aliases_of.entry(word).or_default().push(at);
             }
         }
-        // One pass over them all, each told by what is open and by the
-        // targets of its name (indexed once for all the bases and aliases
-        // naming them, [`AliasTargets`]), then each name that opens joins
-        // what it may, once.
-        let targets = &self.targets;
-        let mut told = AliasTargets::new(targets);
-        let mut opened: Vec<String> = self.open.iter().cloned().collect();
-        for base in bases {
-            step!(1);
-            if self.contains(&base.class_name) {
-                continue;
-            }
-            let joins = self.open.contains(&base.base_name)
-                || targets
-                    .get_key_value(base.base_name.as_str())
-                    .is_some_and(|(name, _)| base_joins(told.name(name), base));
-            if joins {
-                self.open.insert(base.class_name.clone());
-                opened.push(base.class_name.clone());
-            }
-        }
-        for (qualified, name, declaration) in aliases {
-            step!(1);
-            if self.contains(name) {
-                continue;
-            }
-            let names_one = identifiers(declaration).any(|word| self.open.contains(word))
-                || told.may_reach(qualified, name, declaration, owners);
-            if names_one {
-                self.open.insert(name.clone());
-                opened.push(name.clone());
-            }
-        }
-        while let Some(name) = opened.pop() {
-            for base in bases_of.get(name.as_str()).into_iter().flatten() {
-                step!(1);
-                if !self.contains(&base.class_name) {
-                    self.open.insert(base.class_name.clone());
-                    opened.push(base.class_name.clone());
-                }
-            }
-            for &at in aliases_of.get(name.as_str()).into_iter().flatten() {
-                step!(1);
-                let alias = &aliases[at].1;
-                if !self.contains(alias) {
-                    self.open.insert(alias.clone());
-                    opened.push(alias.clone());
-                }
-            }
+        Self {
+            aliases,
+            bases_of,
+            aliases_of,
         }
     }
 }
@@ -5211,12 +5311,29 @@ fn gained_method_sites(
                 .push((tail, reference));
         }
     }
-    let seed_names: HashSet<String> = gained.values().flat_map(Seeds::names).collect();
-    // Methods gained by the same classes read a file alike: once for all.
-    let keys: HashMap<&str, String> = gained
-        .iter()
-        .map(|(method, seeds)| (method.as_str(), seeds.reading_key()))
-        .collect();
+    // Methods gained by the same classes read a file alike: once for all
+    // ([`Seeds::targets_key`], its open names read once for every method's
+    // seeds sharing them).
+    let mut seed_names: HashSet<String> = HashSet::new();
+    let mut opens: HashMap<*const HashSet<String>, usize> = HashMap::new();
+    let mut open_keys: HashMap<String, usize> = HashMap::new();
+    let mut keys: HashMap<&str, (String, usize)> = HashMap::new();
+    for (method, seeds) in gained {
+        step!(1);
+        seed_names.extend(seeds.targets.keys().cloned());
+        let shared = Arc::as_ptr(&seeds.open);
+        let open = match opens.get(&shared) {
+            Some(&open) => open,
+            None => {
+                seed_names.extend(seeds.open.iter().cloned());
+                let next = open_keys.len();
+                let open = *open_keys.entry(seeds.open_key()).or_insert(next);
+                opens.insert(shared, open);
+                open
+            }
+        };
+        keys.insert(method.as_str(), (seeds.targets_key(), open));
+    }
     for (file, references) in by_file {
         let Some(own) = read(&file) else {
             continue;
@@ -5241,12 +5358,12 @@ fn gained_method_sites(
         // The texts' lines read once for every set of classes.
         let code = texts_code(&texts);
         let read_texts = TextsRead::of(&code);
-        let mut reads: HashMap<&str, FileReads> = HashMap::new();
+        let mut reads: HashMap<&(String, usize), FileReads> = HashMap::new();
         for (tail, reference) in references {
             let Some((method, classes)) = gained.get_key_value(&tail) else {
                 continue;
             };
-            let key = keys[method.as_str()].as_str();
+            let key = &keys[method.as_str()];
             let read = reads.entry(key).or_insert_with(|| FileReads {
                 receivers: receivers_reading_in(&read_texts, classes),
                 usings: usings.clone(),
@@ -5672,7 +5789,7 @@ fn receivers_reading_in(read: &TextsRead<'_>, seeds: &Seeds) -> HashMap<String, 
         let mut pending: BTreeSet<usize> = seeds
             .targets
             .keys()
-            .chain(&seeds.open)
+            .chain(seeds.open.iter())
             .filter_map(|word| lines_of.get(word.as_str()))
             .flatten()
             .copied()
@@ -6210,7 +6327,7 @@ pub(crate) mod tests {
     fn open_seeds(names: &[&str]) -> Seeds {
         Seeds {
             targets: HashMap::new(),
-            open: names.iter().map(|name| (*name).to_string()).collect(),
+            open: Arc::new(names.iter().map(|name| (*name).to_string()).collect()),
         }
     }
 
@@ -6283,7 +6400,7 @@ pub(crate) mod tests {
                 vec![target("ns::inner::Iterator", "ns/inner/iter.h")],
             )]
             .into(),
-            open: HashSet::new(),
+            open: Arc::default(),
         };
         let qualified = |name: &str| {
             site_may_change(
@@ -7794,7 +7911,7 @@ pub(crate) mod tests {
                 vec![target("ns1::Iterator", "ns1/iter.h")],
             )]
             .into(),
-            open: HashSet::new(),
+            open: Arc::default(),
         };
         let lookups = lookups(&[("ns2::Iterator", "h/ns2.h"), ("ns4::Iterator", "h/ns4.h")]);
         let text = "Iterator* g = nullptr;\nnamespace ns1 {\nvoid F() { g->Next(); }\n}\nnamespace ns2 {\nvoid G() { g->Next(); }\n}\nvoid H() {\n  g->Next();\n  using namespace ns4;\n  g->Next();\n}\n";
@@ -8929,7 +9046,7 @@ pub(crate) mod tests {
                 vec![target("ns::inner::Iterator", "ns/inner/iter2.h")],
             )]
             .into(),
-            open: HashSet::new(),
+            open: Arc::default(),
         };
         let all_lookups = [
             lookups(&[]),
@@ -9127,7 +9244,7 @@ pub(crate) mod tests {
                 vec![target("ns::inner::Iterator", "ns/inner/iter2.h")],
             )]
             .into(),
-            open: HashSet::new(),
+            open: Arc::default(),
         };
         let all_lookups = [
             lookups(&[]),
@@ -9384,7 +9501,7 @@ pub(crate) mod tests {
                         targets.iter().any(|target| base_joins(target, base))
                     });
                 if joins {
-                    seeds.open.insert(base.class_name.clone());
+                    Arc::make_mut(&mut seeds.open).insert(base.class_name.clone());
                 }
             }
             for (qualified, name, declaration) in aliases {
@@ -9411,7 +9528,7 @@ pub(crate) mod tests {
                         })
                 });
                 if names_one {
-                    seeds.open.insert(name.clone());
+                    Arc::make_mut(&mut seeds.open).insert(name.clone());
                 }
             }
             if seeds.open.len() == before {
@@ -9470,9 +9587,9 @@ pub(crate) mod tests {
                 ]
                 .into(),
                 open: if open == "E" || open == "D" {
-                    [open.to_string()].into()
+                    Arc::new([open.to_string()].into())
                 } else {
-                    HashSet::new()
+                    Arc::default()
                 },
             };
             let bases: Vec<&Derivation> = bases.iter().collect();
@@ -9598,7 +9715,7 @@ pub(crate) mod tests {
             let owners = (case % 2 == 0).then_some(&lookups);
             let start = || Seeds {
                 targets: targets.clone(),
-                open: HashSet::new(),
+                open: Arc::default(),
             };
             let (mut closed, mut alone) = (start(), start());
             closed.close(&[], &aliases, owners, &mut |_, _| true);
@@ -9747,7 +9864,7 @@ pub(crate) mod tests {
                 vec![target("ns::inner::Iterator", "ns/inner/iter2.h")],
             )]
             .into(),
-            open: HashSet::new(),
+            open: Arc::default(),
         };
         let name = |prefix: &str, i: usize| format!("{prefix}{i:07}");
         let aliases = |k: usize| -> Vec<(String, String, String)> {
@@ -9813,7 +9930,7 @@ pub(crate) mod tests {
                     .collect(),
             )]
             .into(),
-            open: HashSet::new(),
+            open: Arc::default(),
         };
         let aliases = |n: usize| -> Vec<(String, String, String)> {
             (0..n)
@@ -10290,7 +10407,7 @@ pub(crate) mod tests {
                     gainer.members = [format!("M{i}")].into();
                     let seeds = Seeds {
                         targets: [("Iterator".to_string(), vec![gainer])].into(),
-                        open: HashSet::new(),
+                        open: Arc::default(),
                     };
                     (format!("M{i}"), seeds)
                 })
@@ -10359,7 +10476,7 @@ pub(crate) mod tests {
                 gainer.members = [method.to_string()].into();
                 let seeds = Seeds {
                     targets: [(class.to_string(), vec![gainer])].into(),
-                    open: HashSet::new(),
+                    open: Arc::default(),
                 };
                 (method.to_string(), seeds)
             })
@@ -10792,11 +10909,11 @@ pub(crate) mod tests {
                     vec![target("ns::inner::Iterator", "ns/inner/iter2.h")],
                 )]
                 .into(),
-                open: HashSet::new(),
+                open: Arc::default(),
             },
             Seeds {
                 targets: [("Slice".to_string(), vec![target("ns::Slice", "ns/slice.h")])].into(),
-                open: ["Opened".to_string()].into(),
+                open: Arc::new(["Opened".to_string()].into()),
             },
             Seeds {
                 targets: [
@@ -10807,7 +10924,7 @@ pub(crate) mod tests {
                     ("Slice".to_string(), vec![target("ns::Slice", "ns/slice.h")]),
                 ]
                 .into(),
-                open: HashSet::new(),
+                open: Arc::default(),
             },
             Seeds::default(),
         ];
@@ -10904,7 +11021,7 @@ pub(crate) mod tests {
                     gainer.members = [format!("M{i}")].into();
                     let seeds = Seeds {
                         targets: [(format!("C{i}"), vec![gainer])].into(),
-                        open: HashSet::new(),
+                        open: Arc::default(),
                     };
                     (format!("M{i}"), seeds)
                 })
@@ -11439,7 +11556,7 @@ pub(crate) mod tests {
                 vec![target("ns::inner::Iterator", "ns/inner/iter.h")],
             )]
             .into(),
-            open: HashSet::new(),
+            open: Arc::default(),
         };
         let text = "void W() {\n  std::vector<Iterator*> its;\n  for (auto* it : its) it->Next();\n  auto all = Get();\n  for (auto* a : all) a->Next();\n}\n";
         let receivers = receivers_reading(&[text], &seeds);
