@@ -4935,6 +4935,7 @@ fn site_may_change(
         }
         let mut until = None;
         for target in seeds.targets.get(name).into_iter().flatten() {
+            step!(1);
             until = until.max(lookups.may_find_until(
                 target,
                 written,
@@ -12821,6 +12822,77 @@ pub(crate) mod tests {
         assert!(
             grew > cases / 10,
             "{grew} of {cases} closures added more than one alias"
+        );
+    }
+
+    /// `n` namespaces each bring an `Iterator`, and a function declares `n`
+    /// receivers `e{i}::Iterator* a{i}`, each called: each call's reading
+    /// writes a qualified path that one target's qualified name ends in, and
+    /// is told by the targets that path can name, not by every target of
+    /// the name, so the steps grow with the receivers and the targets, not
+    /// their product.
+    #[test]
+    fn qualified_receivers_of_a_name_many_targets_share_are_told_in_proportion_to_both() {
+        let steps = |n: usize| -> (usize, usize, usize) {
+            let seeds = Seeds {
+                targets: [(
+                    "Iterator".to_string(),
+                    (0..n)
+                        .map(|i| target(&format!("e{i}::Iterator"), "ns/inner/iter2.h"))
+                        .collect(),
+                )]
+                .into(),
+                open: Arc::default(),
+            };
+            let lookups = lookups(&[]);
+            let mut text = String::from("void Walk() {\n");
+            for i in 0..n {
+                text.push_str(&format!("  e{i}::Iterator* a{i} = nullptr;\n"));
+            }
+            for i in 0..n {
+                text.push_str(&format!("  a{i}->Next();\n"));
+            }
+            text.push_str("}\n");
+            let reads = FileReads {
+                receivers: receivers_reading(&[&text], &seeds),
+                usings: Arc::new(usings_of(&text)),
+                ..FileReads::default()
+            };
+            let last = i64::try_from(2 * n + 2).expect("lines");
+            let nodes = [FileNodes {
+                functions: vec![(1, last, "Walk".to_string())],
+                ..FileNodes::default()
+            }];
+            let from = FromNode {
+                qualified: "Walk".to_string(),
+                is_file: false,
+                function_start: Some(1),
+            };
+            STEPS.with(|steps| steps.set(0));
+            let mut changed = 0usize;
+            for i in 0..n {
+                let line = i64::try_from(n + 2 + i).expect("line");
+                changed += usize::from(site_may_change(
+                    &seeds,
+                    &lookups,
+                    &reads,
+                    &nodes,
+                    "a.cc",
+                    &format!("a{i}->Next"),
+                    EdgeKind::Calls,
+                    Some(&from),
+                    line,
+                ));
+            }
+            (STEPS.with(std::cell::Cell::get), changed, text.len())
+        };
+        let (half, changed, _) = steps(300);
+        assert_eq!(changed, 300, "every call's receiver names a target");
+        let (whole, changed, bytes) = steps(600);
+        assert_eq!(changed, 600, "every call's receiver names a target");
+        assert!(
+            whole <= half * 5 / 2 && whole <= 4 * bytes,
+            "{half} steps for 300 receivers and targets, {whole} for 600 ({bytes} bytes)"
         );
     }
 }
