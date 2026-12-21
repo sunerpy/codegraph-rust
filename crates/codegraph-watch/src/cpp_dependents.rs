@@ -1326,31 +1326,16 @@ impl Seeds {
                 opened.push(base.class_name.clone());
             }
         }
+        // The targets of the names the aliases write, indexed once for all
+        // of them ([`AliasTargets`]).
+        let mut told = AliasTargets::new(&self.targets);
         for (qualified, name, declaration) in aliases {
             step!(1);
             if self.contains(name) {
                 continue;
             }
-            let names_one = identifiers(declaration).any(|word| {
-                self.open.contains(word)
-                    || self.targets.get(word).is_some_and(|targets| {
-                        targets.iter().any(|target| {
-                            // A target told reads the declaration.
-                            step!(1 + declaration.len());
-                            !target.narrowable
-                                || alias_may_name(&target.qualified, qualified, declaration)
-                                || owners.is_some_and(|lookups| {
-                                    alias_may_own(
-                                        lookups,
-                                        &target.qualified,
-                                        qualified,
-                                        name,
-                                        declaration,
-                                    )
-                                })
-                        })
-                    })
-            });
+            let names_one = identifiers(declaration).any(|word| self.open.contains(word))
+                || told.may_reach(qualified, name, declaration, owners);
             if names_one {
                 self.open.insert(name.clone());
                 opened.push(name.clone());
@@ -2733,13 +2718,29 @@ fn qualified_writing_may_reach(text: &str, name: &str, named: &dyn Fn(&str) -> b
 /// the class `target` (qualified): for a scope around the alias, the
 /// declaration writes the target's name past it (`Slice` in
 /// `ns::blob_db` for `ns::blob_db::Slice`, `blob_db::Slice` in `ns`).
+#[cfg(test)]
 fn alias_may_name(target: &str, alias: &str, declaration: &str) -> bool {
-    let squashed: String = declaration
+    alias_writes(
+        &squashed(declaration),
+        &scopes_within(parent_scope(alias)),
+        target,
+    )
+}
+
+/// A declaration with the white space around its `::`s dropped, as
+/// [`alias_may_name`] reads it.
+fn squashed(declaration: &str) -> String {
+    declaration
         .split("::")
         .map(str::trim)
         .collect::<Vec<_>>()
-        .join("::");
-    scopes_within(parent_scope(alias)).iter().any(|scope| {
+        .join("::")
+}
+
+/// Whether `squashed` (a declaration, [`squashed`]) writes `target` past
+/// one of `scopes` (those around the alias, [`scopes_within`]).
+fn alias_writes(squashed: &str, scopes: &[String], target: &str) -> bool {
+    scopes.iter().any(|scope| {
         let rest = if scope.is_empty() {
             Some(target)
         } else {
@@ -2747,8 +2748,320 @@ fn alias_may_name(target: &str, alias: &str, declaration: &str) -> bool {
                 .strip_prefix(scope.as_str())
                 .and_then(|rest| rest.strip_prefix("::"))
         };
-        rest.is_some_and(|rest| writes_path(&squashed, rest))
+        rest.is_some_and(|rest| writes_path(squashed, rest))
     })
+}
+
+/// Whether `qualified` is names (`[A-Za-z0-9_]+`) parted by single `::`s:
+/// then a `::` in it parts two of its names, and a text writes it as a
+/// whole ([`writes_path`]) exactly where a run of names parted by `::`s
+/// spells it.
+fn is_plain_path(qualified: &str) -> bool {
+    !qualified.is_empty()
+        && qualified.split("::").all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .bytes()
+                    .all(|byte| byte == b'_' || byte.is_ascii_alphanumeric())
+        })
+}
+
+/// What [`Seeds::close`] tells an alias by of one name's targets, built
+/// once for every alias writing the name.
+#[derive(Debug, Default)]
+struct NameTargets<'s> {
+    /// A target that is not narrowable: every alias writing the name may
+    /// name it.
+    wide: bool,
+    /// A narrowable one.
+    narrow: bool,
+    /// The narrowable ones' qualified names.
+    qualified: HashSet<&'s str>,
+    /// Each tail at a `::` of the plain ones ([`is_plain_path`]): the
+    /// spellings [`ends_in`] finds in them.
+    tails: HashSet<&'s str>,
+    /// The narrowable ones that are no plain path, told one by one.
+    odd: Vec<&'s str>,
+}
+
+impl<'s> NameTargets<'s> {
+    fn of(targets: &'s [Target]) -> Self {
+        let mut out = Self::default();
+        for target in targets {
+            step!(1);
+            if !target.narrowable {
+                out.wide = true;
+                continue;
+            }
+            out.narrow = true;
+            let qualified = target.qualified.as_str();
+            out.qualified.insert(qualified);
+            if is_plain_path(qualified) {
+                out.tails.insert(qualified);
+                for (at, _) in qualified.match_indices("::") {
+                    step!(1);
+                    out.tails.insert(&qualified[at + 2..]);
+                }
+            } else {
+                out.odd.push(qualified);
+            }
+        }
+        out
+    }
+}
+
+/// How a construction through an alias may pick its owner, read once for
+/// the alias ([`alias_may_own`]): never, whatever the class, or a class
+/// of the spelling the alias's type has when no unchanged class around
+/// the alias but it has that spelling (`blockers`, those that do).
+#[derive(Debug)]
+enum AliasOwner {
+    Never,
+    Any,
+    Spelled {
+        spelled: String,
+        blockers: Vec<String>,
+    },
+}
+
+impl AliasOwner {
+    fn of(lookups: &Lookups, alias: &str, name: &str, declaration: &str) -> Self {
+        // The resolver's reading of the declaration (a pattern built from
+        // the alias's name): once for the alias.
+        step!(declaration.len());
+        // The type the alias declares, as the resolver reads it
+        // (`aliased_type_in`): none for a typedef whose first declarator is
+        // no name ending in the alias's (`typedef R (*F)(…)`, an array's,
+        // `typedef T* P, A;` for `A`), which no construction follows.
+        let Some(written) = aliased_type_in(declaration, name) else {
+            return Self::Never;
+        };
+        // The class the type names, as `cpp_type_name` reads it (past its
+        // template arguments, cv-qualifiers, `typename`, an elaborated
+        // keyword, pointers and references); one that is no plain path may.
+        let Some(segments) = cpp_type_segments(&written) else {
+            return Self::Any;
+        };
+        let spelled = segments.join("::");
+        let last = spelled.rsplit("::").next().unwrap_or(&spelled);
+        let blockers = scopes_within(parent_scope(alias))
+            .iter()
+            .filter_map(|scope| {
+                step!(1);
+                let candidate = if scope.is_empty() {
+                    last.to_string()
+                } else {
+                    format!("{scope}::{last}")
+                };
+                (spelling_matches(&spelled, &candidate)
+                    && lookups
+                        .unchanged
+                        .get(&candidate)
+                        .is_some_and(|declarations| {
+                            declarations
+                                .iter()
+                                .any(|declaration| declaration.cpp && declaration.class_like)
+                        }))
+                .then_some(candidate)
+            })
+            .collect();
+        Self::Spelled { spelled, blockers }
+    }
+
+    /// [`alias_may_own`] of the class `target` (qualified).
+    fn may_own(&self, target: &str) -> bool {
+        match self {
+            Self::Never => false,
+            Self::Any => true,
+            Self::Spelled { spelled, blockers } => {
+                spelling_matches(spelled, target) && blockers.iter().all(|other| other == target)
+            }
+        }
+    }
+
+    /// Whether it may own a narrowable target of `targets` that is a plain
+    /// path (the odd ones are told one by one): the only blocker, or, with
+    /// none, one the spelling ends in.
+    fn may_own_one(&self, targets: &NameTargets<'_>) -> bool {
+        match self {
+            Self::Never => false,
+            Self::Any => targets.narrow,
+            Self::Spelled { spelled, blockers } => match blockers.as_slice() {
+                [] => targets.tails.contains(spelled.as_str()),
+                [only] => targets.qualified.contains(only.as_str()),
+                _ => false,
+            },
+        }
+    }
+}
+
+/// Whether qualified name `qualified` has the type spelling `spelled` of
+/// [`alias_may_own`]: ends in it, or, spelled with no `::`, has it as its
+/// last name.
+fn spelling_matches(spelled: &str, qualified: &str) -> bool {
+    if spelled.contains("::") {
+        ends_in(qualified, spelled)
+    } else {
+        qualified.rsplit("::").next() == Some(spelled)
+    }
+}
+
+/// The targets [`Seeds::close`] tells the aliases by: each name's
+/// ([`NameTargets`]) and the plain narrowable ones by qualified name with
+/// the names they are targets of, with the most `::` segments one has,
+/// each built on first use. An alias is told by them in proportion to its
+/// declaration, not to its names' targets.
+struct AliasTargets<'s> {
+    targets: &'s HashMap<String, Vec<Target>>,
+    names: HashMap<&'s str, NameTargets<'s>>,
+    paths: Option<(HashMap<&'s str, Vec<&'s str>>, usize)>,
+}
+
+impl<'s> AliasTargets<'s> {
+    fn new(targets: &'s HashMap<String, Vec<Target>>) -> Self {
+        Self {
+            targets,
+            names: HashMap::new(),
+            paths: None,
+        }
+    }
+
+    fn name(&mut self, name: &'s str) -> &NameTargets<'s> {
+        let targets = self.targets;
+        self.names
+            .entry(name)
+            .or_insert_with(|| NameTargets::of(targets.get(name).map_or(&[][..], Vec::as_slice)))
+    }
+
+    /// Whether the alias `alias` (qualified, named `name`) declared as
+    /// `declaration` may name a target of a name it writes, or, with
+    /// `owners`, own one: `!narrowable`, [`alias_may_name`] or
+    /// [`alias_may_own`] for one of them, as [`Seeds::close`] told each.
+    fn may_reach(
+        &mut self,
+        alias: &str,
+        name: &str,
+        declaration: &'s str,
+        owners: Option<&Lookups>,
+    ) -> bool {
+        let targets = self.targets;
+        let mut written: Vec<&'s str> = identifiers(declaration)
+            .filter(|word| {
+                step!(1);
+                targets.contains_key(*word)
+            })
+            .collect();
+        written.sort_unstable();
+        written.dedup();
+        if written.is_empty() {
+            return false;
+        }
+        let mut narrow = false;
+        for word in &written {
+            let targets = self.name(word);
+            if targets.wide {
+                return true;
+            }
+            narrow |= targets.narrow;
+        }
+        if !narrow {
+            return false;
+        }
+        step!(declaration.len());
+        let squashed = squashed(declaration);
+        let scopes = scopes_within(parent_scope(alias));
+        let owner = owners.map(|lookups| AliasOwner::of(lookups, alias, name, declaration));
+        // The odd targets one by one.
+        for word in &written {
+            for &odd in &self.name(word).odd {
+                step!(1);
+                if alias_writes(&squashed, &scopes, odd)
+                    || owner.as_ref().is_some_and(|owner| owner.may_own(odd))
+                {
+                    return true;
+                }
+            }
+        }
+        if owner.as_ref().is_some_and(|owner| {
+            written
+                .iter()
+                .any(|word| owner.may_own_one(&self.names[word]))
+        }) {
+            return true;
+        }
+        self.writes_a_path(&squashed, &scopes, &written)
+    }
+
+    /// Whether `squashed` writes a plain narrowable target of one of the
+    /// names `written` (sorted) past one of `scopes`: the target is a scope
+    /// joined to a run of names parted by `::`s the declaration writes
+    /// (each such run spells a path written as a whole, [`writes_path`]),
+    /// of no more segments than a target has.
+    fn writes_a_path(&mut self, squashed: &str, scopes: &[String], written: &[&str]) -> bool {
+        let targets = self.targets;
+        let (paths, most) = self.paths.get_or_insert_with(|| {
+            let mut paths: HashMap<&str, Vec<&str>> = HashMap::new();
+            let mut most = 0usize;
+            for (name, targets) in targets {
+                for target in targets {
+                    step!(1);
+                    if target.narrowable && is_plain_path(&target.qualified) {
+                        paths
+                            .entry(target.qualified.as_str())
+                            .or_default()
+                            .push(name.as_str());
+                        most = most.max(target.qualified.matches("::").count() + 1);
+                    }
+                }
+            }
+            (paths, most)
+        });
+        let bytes = squashed.as_bytes();
+        let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
+        // The runs of name bytes, each with where it starts and ends.
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut at = 0usize;
+        while at < bytes.len() {
+            if is_name(bytes[at]) {
+                let start = at;
+                while at < bytes.len() && is_name(bytes[at]) {
+                    at += 1;
+                }
+                runs.push((start, at));
+            } else {
+                at += 1;
+            }
+        }
+        let mut spelled = String::new();
+        for end in 0..runs.len() {
+            let mut start = end;
+            for _ in 0..*most {
+                let rest = &squashed[runs[start].0..runs[end].1];
+                for scope in scopes {
+                    step!(1);
+                    let candidate = if scope.is_empty() {
+                        rest
+                    } else {
+                        spelled.clear();
+                        spelled.push_str(scope);
+                        spelled.push_str("::");
+                        spelled.push_str(rest);
+                        spelled.as_str()
+                    };
+                    if paths.get(candidate).is_some_and(|names| {
+                        names.iter().any(|name| written.binary_search(name).is_ok())
+                    }) {
+                        return true;
+                    }
+                }
+                if start == 0 || &squashed[runs[start - 1].1..runs[start].0] != "::" {
+                    break;
+                }
+                start -= 1;
+            }
+        }
+        false
+    }
 }
 
 /// Whether a construction through the alias `alias` (qualified, named
@@ -2763,6 +3076,7 @@ fn alias_may_name(target: &str, alias: &str, declaration: &str) -> bool {
 /// declaration whose type is no plain path may; one the resolver reads no
 /// type of for the alias (a typedef whose first declarator is no name ending
 /// in the alias's) can't.
+#[cfg(test)]
 fn alias_may_own(
     lookups: &Lookups,
     target: &str,
@@ -8850,6 +9164,119 @@ pub(crate) mod tests {
             );
             joined += alone.open.len();
             assert_eq!(closed.open, alone.open, "{bases:?} {aliases:?}");
+        }
+        assert!(joined > DIFFERENTIAL_CASES / 10, "{joined} joined");
+    }
+
+    #[test]
+    fn aliases_told_by_an_index_of_their_names_targets_are_those_told_by_each_target() {
+        // Many targets of a few names, qualified as plain paths and not
+        // (`ns:::Iterator`, `ns:Iterator`), some not narrowable; aliases in
+        // scopes around and apart from them, declaring paths spelled with
+        // white space, leading `::`s, digits, template arguments, pointers
+        // and other declarators; unchanged classes of the spellings around
+        // them. With the owners and without, the open seeds are those
+        // [`close_alone`] gives, telling each alias by each target.
+        let names = ["Iterator", "Slice", "A"];
+        let qualified = [
+            "Iterator",
+            "ns::Iterator",
+            "ns::inner::Iterator",
+            "e1::Iterator",
+            "x::y::Iterator",
+            "ns:::Iterator",
+            "ns:Iterator",
+            "Slice",
+            "ns::Slice",
+            "x::Slice",
+            "ns::inner::A",
+            "A",
+        ];
+        let scopes = [
+            "",
+            "ns",
+            "ns::inner",
+            "e1",
+            "x::y",
+            "x",
+            "ns::inner::deep",
+            "q",
+        ];
+        let written = [
+            "Iterator",
+            "ns::Iterator",
+            "ns :: inner ::Iterator",
+            "::ns::inner::Iterator",
+            "inner::Iterator",
+            "y::Iterator",
+            "x::y::Iterator",
+            "e1::Iterator<int>",
+            "1ns::Iterator",
+            "const ns::Slice*",
+            "Slice",
+            "x:::Slice",
+            "ns:Iterator",
+            "inner::A",
+            "A",
+            "std::vector<A>",
+            "Iterator::Iterator",
+        ];
+        let mut texts = RandomTexts(0x5be0_cd19_137e_2179);
+        let mut pick = |len: usize| usize::try_from(texts.next()).unwrap_or(0) % len;
+        let mut joined = 0usize;
+        for case in 0..DIFFERENTIAL_CASES / 10 {
+            let mut targets: HashMap<String, Vec<Target>> = HashMap::new();
+            for _ in 0..1 + pick(6) {
+                let at = qualified[pick(qualified.len())];
+                let name = if pick(8) == 0 {
+                    names[pick(names.len())]
+                } else {
+                    at.rsplit(':').next().unwrap_or(at)
+                };
+                targets.entry(name.to_string()).or_default().push(Target {
+                    narrowable: pick(10) != 0,
+                    ..target(at, "ns/inner/iter2.h")
+                });
+            }
+            let aliases: Vec<(String, String, String)> = (0..1 + pick(6))
+                .map(|i| {
+                    let scope = scopes[pick(scopes.len())];
+                    let name = format!("T{i}");
+                    let path = written[pick(written.len())];
+                    let declaration = match pick(4) {
+                        0 => format!("using {name} = {path}"),
+                        1 => format!("typedef {path}* P, {name}"),
+                        2 => format!("typedef {path} (*{name})(int)"),
+                        _ => format!("typedef {path} {name}"),
+                    };
+                    let qualified = if scope.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{scope}::{name}")
+                    };
+                    (qualified, name, declaration)
+                })
+                .collect();
+            let unchanged: Vec<(&str, &str)> = qualified
+                .iter()
+                .chain(&["q::Iterator", "x::y::Slice", "ns::inner::Iterator"])
+                .filter(|_| pick(3) == 0)
+                .map(|qualified| (*qualified, "glob.h"))
+                .collect();
+            let lookups = lookups(&unchanged);
+            let owners = (case % 2 == 0).then_some(&lookups);
+            let start = || Seeds {
+                targets: targets.clone(),
+                open: HashSet::new(),
+            };
+            let (mut closed, mut alone) = (start(), start());
+            closed.close(&[], &aliases, owners, &mut |_, _| true);
+            close_alone(&mut alone, &[], &aliases, owners, &mut |_, _| true);
+            joined += alone.open.len();
+            assert_eq!(
+                closed.open, alone.open,
+                "{targets:?} {aliases:?} {unchanged:?}"
+            );
         }
         assert!(joined > DIFFERENTIAL_CASES / 10, "{joined} joined");
     }
