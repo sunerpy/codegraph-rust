@@ -841,6 +841,7 @@ impl CppChanges {
             unchanged,
             alias_names: alias_names.iter().map(|name| (*name).to_string()).collect(),
             namespace_aliases,
+            ..Lookups::default()
         };
         // Every base the classes write, before the change and after it.
         let bases: Vec<&Derivation> = snapshot
@@ -3660,7 +3661,169 @@ pub(crate) struct Lookups {
     /// Every namespace alias's name the project's rows and the changed
     /// files record.
     namespace_aliases: HashSet<String>,
+    /// The unchanged classes by their last segment, built on first use.
+    by_last: std::sync::OnceLock<HashMap<String, Vec<String>>>,
+    /// Each name's unchanged classes by the tails a using spells them with
+    /// ([`NameTails`]), built on first use.
+    name_tails: std::sync::Mutex<HashMap<String, Arc<NameTails>>>,
 }
+
+/// The unchanged classes of one name (those of [`Lookups::unchanged`]
+/// whose last segment it is, every class a sure using may spell for a
+/// lookup of the name, [`Lookups::may_find_until`]) by the tails a using
+/// spells: each tail of a class past a `::`, and the whole, read from the
+/// last segment back (`tails`, the root 0 no tail), with the classes it ends
+/// and the scope before its `::` as a node of the scopes' prefixes
+/// (`prefixes`, split at `::`s as a site's scopes are, `scopes_within`; the
+/// root 0 for the whole class, spelled past no scope). A segment with a `:`
+/// in it is none a using spells, so a tail stops before one. Built once a
+/// sync for each name, in proportion to its classes' bytes (a class with
+/// `:::` in it, whose cuts from the right are not those from the left, reads
+/// each scope before a tail again).
+#[derive(Debug, Default)]
+struct NameTails {
+    classes: Vec<String>,
+    segments: HashMap<String, u32>,
+    tails: HashMap<(u32, u32), u32>,
+    ends: Vec<Vec<(u32, u32)>>,
+    prefixes: HashMap<(u32, u32), u32>,
+    prefix_nodes: u32,
+}
+
+impl NameTails {
+    fn of(classes: Vec<String>) -> Self {
+        let mut out = Self {
+            ends: vec![Vec::new()],
+            prefix_nodes: 1,
+            ..Self::default()
+        };
+        for (at, class) in classes.iter().enumerate() {
+            let at = u32::try_from(at).unwrap_or(u32::MAX);
+            // The scope node before each cut, the cuts from the right.
+            let cuts: Vec<usize> = class.rmatch_indices("::").map(|(cut, _)| cut).collect();
+            let scopes: Vec<u32> = if class.contains(":::") {
+                cuts.iter()
+                    .map(|&cut| out.scope_node(&class[..cut]))
+                    .collect()
+            } else {
+                // The cuts from the left are the same: the scopes are a
+                // run of nodes from the root, read once.
+                let mut node = 0u32;
+                let mut nodes = Vec::with_capacity(cuts.len());
+                let mut from = 0usize;
+                for &cut in cuts.iter().rev() {
+                    node = out.prefix(node, &class[from..cut]);
+                    nodes.push(node);
+                    from = cut + 2;
+                }
+                nodes.reverse();
+                nodes
+            };
+            let mut tail = 0u32;
+            let mut end = class.len();
+            let mut whole = true;
+            for (&cut, &scope) in cuts.iter().zip(&scopes) {
+                let segment = &class[cut + 2..end];
+                if segment.is_empty() || segment.contains(':') {
+                    whole = false;
+                    break;
+                }
+                tail = out.tail_node(tail, segment);
+                out.ends[tail as usize].push((scope, at));
+                end = cut;
+            }
+            let segment = &class[..end];
+            if whole && !segment.is_empty() && !segment.contains(':') {
+                tail = out.tail_node(tail, segment);
+                out.ends[tail as usize].push((0, at));
+            }
+        }
+        out.classes = classes;
+        out
+    }
+
+    fn segment(&mut self, segment: &str) -> u32 {
+        step!(1);
+        let next = u32::try_from(self.segments.len()).unwrap_or(u32::MAX);
+        *self.segments.entry(segment.to_string()).or_insert(next)
+    }
+
+    fn prefix(&mut self, node: u32, segment: &str) -> u32 {
+        let id = self.segment(segment);
+        let next = self.prefix_nodes;
+        let child = *self.prefixes.entry((node, id)).or_insert(next);
+        if child == next {
+            self.prefix_nodes += 1;
+        }
+        child
+    }
+
+    fn scope_node(&mut self, scope: &str) -> u32 {
+        scope
+            .split("::")
+            .fold(0u32, |node, segment| self.prefix(node, segment))
+    }
+
+    fn tail_node(&mut self, tail: u32, segment: &str) -> u32 {
+        let id = self.segment(segment);
+        let next = u32::try_from(self.ends.len()).unwrap_or(u32::MAX);
+        let child = *self.tails.entry((tail, id)).or_insert(next);
+        if child == next {
+            self.ends.push(Vec::new());
+        }
+        child
+    }
+
+    /// The tail `segment` written before `tail` (the root for none) is.
+    fn tail(&self, tail: u32, segment: &str) -> Option<u32> {
+        step!(1);
+        self.segments
+            .get(segment)
+            .and_then(|id| self.tails.get(&(tail, *id)))
+            .copied()
+    }
+
+    /// The nodes of the scopes a candidate is spelled past from a site in
+    /// `scope`: none (the root) and each of `scope`'s prefixes at a `::`
+    /// and the whole that is a scope before a class's tail, but an empty
+    /// one (`scopes_within`, its empty scopes but the first skipped).
+    fn scopes_of(&self, scope: &str) -> Vec<u32> {
+        let mut out = vec![0u32];
+        if scope.is_empty() {
+            return out;
+        }
+        let mut node = 0u32;
+        for (at, segment) in scope.split("::").enumerate() {
+            step!(1);
+            let Some(next) = self
+                .segments
+                .get(segment)
+                .and_then(|id| self.prefixes.get(&(node, *id)))
+            else {
+                break;
+            };
+            node = *next;
+            if !(at == 0 && segment.is_empty()) {
+                out.push(node);
+            }
+        }
+        out
+    }
+}
+
+/// What a file's sure usings spell of one name's classes ([`NameTails`])
+/// for its lookups past a class they can't find: by the node of the scope
+/// a class is spelled past, the first two classes a using spells there, by
+/// line, the second another class. Told once for every scope the name is
+/// looked up from ([`Lookups::may_find_until`]).
+#[derive(Debug, Default)]
+struct Spelled {
+    by_scope: HashMap<u32, [Option<(i64, u32)>; 2]>,
+}
+
+/// A lookup [`UsingsIndex::spelled`] keeps what the usings spell by: the
+/// name, the class it can't find and the file.
+type SpelledKey = (String, Option<String>, String);
 
 /// Whether qualified name `long` is `short` or ends in `::short`.
 fn ends_in(long: &str, short: &str) -> bool {
@@ -3717,6 +3880,7 @@ struct UsingsIndex {
     directives: HashSet<String>,
     declarations: HashMap<String, HashSet<String>>,
     firsts: std::sync::Mutex<HashMap<FirstsKey, FirstUsing>>,
+    spelled: std::sync::Mutex<HashMap<SpelledKey, Arc<Spelled>>>,
 }
 
 /// The first sure using that spells a class a lookup finds first: its line,
@@ -3940,6 +4104,122 @@ impl Lookups {
         !(scopes.iter().any(|at| held_at(at)) || held_through_usings())
     }
 
+    /// The unchanged classes of `name` by their tails ([`NameTails`]),
+    /// built once for each name.
+    fn name_tails(&self, name: &str) -> Arc<NameTails> {
+        let mut tails = self
+            .name_tails
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(known) = tails.get(name) {
+            return Arc::clone(known);
+        }
+        let by_last = self.by_last.get_or_init(|| {
+            let mut by_last: HashMap<String, Vec<String>> = HashMap::new();
+            for qualified in self.unchanged.keys() {
+                step!(1);
+                let last = qualified.rsplit("::").next().unwrap_or_default();
+                by_last
+                    .entry(last.to_string())
+                    .or_default()
+                    .push(qualified.clone());
+            }
+            for classes in by_last.values_mut() {
+                classes.sort_unstable();
+            }
+            by_last
+        });
+        let known = Arc::new(NameTails::of(
+            by_last.get(name).cloned().unwrap_or_default(),
+        ));
+        tails.insert(name.to_string(), Arc::clone(&known));
+        known
+    }
+
+    /// What `usings` (a file's, sure ones in line order) spell of `name`'s
+    /// classes `tails` that a lookup from `file` past `exclude` finds
+    /// ([`Spelled`]), told once for every scope: each using read back from
+    /// its last segment while it is a class's tail, and the classes that
+    /// tail ends, each once for the tail (a later using of it spells them
+    /// later), past the scopes before them (a using written with a leading
+    /// `::` past none).
+    fn spelled(
+        &self,
+        usings: &Usings,
+        tails: &NameTails,
+        name: &str,
+        exclude: Option<&str>,
+        file: &str,
+    ) -> Arc<Spelled> {
+        let index = usings.index();
+        let key = (
+            name.to_string(),
+            exclude.map(str::to_string),
+            file.to_string(),
+        );
+        let mut known = index
+            .spelled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(spelled) = known.get(&key) {
+            return Arc::clone(spelled);
+        }
+        let visible = |path: &str| path == file || !is_source_file(path);
+        let mut found: HashMap<u32, bool> = HashMap::new();
+        let mut told: HashSet<(u32, bool)> = HashSet::new();
+        let mut spelled = Spelled::default();
+        for (line, directive, path) in &usings.sure {
+            step!(1);
+            let global = path.starts_with("::");
+            let path = path.trim_start_matches("::");
+            let mut tail = 0u32;
+            if *directive {
+                let Some(next) = tails.tail(0, name) else {
+                    continue;
+                };
+                tail = next;
+            } else if path.rsplit("::").next() != Some(name) {
+                continue;
+            }
+            let Some(tail) = path
+                .rsplit("::")
+                .try_fold(tail, |tail, segment| tails.tail(tail, segment))
+            else {
+                continue;
+            };
+            if !told.insert((tail, global)) {
+                continue;
+            }
+            for &(scope, class) in &tails.ends[tail as usize] {
+                step!(1);
+                if global && scope != 0 {
+                    continue;
+                }
+                let found = *found.entry(class).or_insert_with(|| {
+                    let qualified = tails.classes[class as usize].as_str();
+                    exclude != Some(qualified)
+                        && self.unchanged.get(qualified).is_some_and(|declarations| {
+                            declarations.iter().any(|d| visible(&d.file))
+                        })
+                });
+                if !found {
+                    continue;
+                }
+                let firsts = spelled.by_scope.entry(scope).or_default();
+                match firsts {
+                    [None, _] => firsts[0] = Some((*line, class)),
+                    [Some((_, first)), None] if *first != class => {
+                        firsts[1] = Some((*line, class));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let spelled = Arc::new(spelled);
+        known.insert(key, Arc::clone(&spelled));
+        spelled
+    }
+
     /// The last line a site the lookup of [`Self::may_find`] is made from
     /// may be on for it to find `target` or find it no more, `None` when it
     /// can't from any line: the lookup reads its site's line only for the
@@ -4060,74 +4340,48 @@ impl Lookups {
                 exclude.map(str::to_string),
                 file.to_string(),
             );
-            let mut firsts = index
+            if let Some(known) = index
                 .firsts
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(known) = firsts.get(&key) {
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&key)
+            {
                 return known.until(qualified);
             }
-            let found = |candidate: &str| {
-                exclude != Some(candidate)
-                    && self
-                        .unchanged
-                        .get(candidate)
-                        .is_some_and(|declarations| declarations.iter().any(|d| visible(&d.file)))
-            };
-            let spell = |at: &str, spelled: &[&str]| {
-                let mut candidate = String::new();
-                for part in std::iter::once(at).chain(spelled.iter().copied()) {
-                    if part.is_empty() {
-                        continue;
-                    }
-                    if !candidate.is_empty() {
-                        candidate.push_str("::");
-                    }
-                    candidate.push_str(part);
-                }
-                candidate
-            };
+            let tails = self.name_tails(name);
+            let spelled = self.spelled(usings, &tails, name, exclude, file);
+            // The classes spelled past the scopes around the site.
+            let mut spells: Vec<(i64, u32)> = tails
+                .scopes_of(scope)
+                .iter()
+                .filter_map(|node| spelled.by_scope.get(node))
+                .flatten()
+                .flatten()
+                .copied()
+                .collect();
+            spells.sort_unstable();
             let mut known = FirstUsing::default();
-            for (at_line, directive, path) in &usings.sure {
-                step!(1);
-                let global = path.starts_with("::");
-                let path = path.trim_start_matches("::");
-                let spelled: &[&str] = if *directive {
-                    &[path, name]
-                } else if path.rsplit("::").next() == Some(name) {
-                    &[path]
+            if let Some(&(first, class)) = spells.first() {
+                let only = spells
+                    .iter()
+                    .take_while(|(line, _)| *line == first)
+                    .all(|(_, other)| *other == class);
+                if only {
+                    known.first = Some((first, Some(tails.classes[class as usize].clone())));
+                    known.other = spells
+                        .iter()
+                        .find(|(_, other)| *other != class)
+                        .map(|(line, _)| *line);
                 } else {
-                    continue;
-                };
-                let from: &[&str] = if global { &[] } else { &scopes };
-                // The classes it spells that the lookup finds: two tell it.
-                let mut spells: Vec<String> = Vec::new();
-                for at in std::iter::once(&"").chain(from.iter().filter(|at| !at.is_empty())) {
-                    step!(1);
-                    let candidate = spell(at, spelled);
-                    if found(&candidate) && !spells.contains(&candidate) {
-                        spells.push(candidate);
-                        if spells.len() == 2 {
-                            break;
-                        }
-                    }
-                }
-                match (&known.first, spells.len()) {
-                    (_, 0) => {}
-                    (None, 1) => known.first = Some((*at_line, spells.pop())),
-                    (None, _) => {
-                        known.first = Some((*at_line, None));
-                        break;
-                    }
-                    (Some((_, Some(only))), _) if spells.iter().any(|other| other != only) => {
-                        known.other = Some(*at_line);
-                        break;
-                    }
-                    (Some(_), _) => {}
+                    known.first = Some((first, None));
                 }
             }
             let until = known.until(qualified);
-            firsts.insert(key, known);
+            index
+                .firsts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(key, known);
             until
         };
         if enclosing.is_empty() {
@@ -12956,6 +13210,109 @@ pub(crate) mod tests {
                 for line in (0..9).chain([i64::MAX]) {
                     let each =
                         lookups.may_find(target, written, scope, file, line, &usings, exclude);
+                    asked += 1;
+                    found += usize::from(each);
+                    assert_eq!(
+                        until.is_some_and(|until| line <= until),
+                        each,
+                        "{target:?} {written:?} {scope:?} {file:?} {line} {text:?} {unchanged:?} {exclude:?}"
+                    );
+                }
+            }
+        }
+        assert!(
+            found > asked / 10 && found < asked * 9 / 10,
+            "{found} of {asked} found"
+        );
+        assert!(bounded > DIFFERENTIAL_CASES / 1_000, "{bounded} bounded");
+    }
+
+    #[test]
+    fn a_lookup_s_last_line_from_many_scopes_past_one_file_s_usings_is_where_each_stops() {
+        // One file's usings (directives and declarations, some led by `::`,
+        // of paths drawn from a few segments) read by lookups of a few names
+        // from many scopes drawn from the same segments, some led by `::`,
+        // some with `:::`; unchanged classes of those names in scopes of
+        // the same segments, some with `:::` or led by `::`, a header's or
+        // a source's, some the targets; a class excluded or none: from each
+        // line, and from no
+        // line, the lookup may find the target exactly when that line is at
+        // most the last line [`Lookups::may_find_until`] gives, what the
+        // usings spell told once for every scope.
+        let segments = ["a", "b", "u", "ns", "Iterator", "Slice"];
+        let files = ["glob.h", "a.cc", "b.cc"];
+        let mut texts = RandomTexts(0x6a09_e667_f3bc_c908);
+        let mut pick = |len: usize| usize::try_from(texts.next()).unwrap_or(0) % len;
+        let (mut asked, mut found, mut bounded) = (0usize, 0usize, 0usize);
+        for _ in 0..DIFFERENTIAL_CASES / 20 {
+            let path = |pick: &mut dyn FnMut(usize) -> usize, most: usize| -> String {
+                let mut out = String::new();
+                for at in 0..pick(most + 1) {
+                    if at > 0 {
+                        out.push_str(if pick(16) == 0 { ":::" } else { "::" });
+                    }
+                    out.push_str(segments[pick(4)]);
+                }
+                out
+            };
+            let mut text = String::new();
+            for _ in 0..pick(8) {
+                let lead = if pick(5) == 0 { "::" } else { "" };
+                let mut written = path(&mut pick, 3);
+                if written.is_empty() || written.contains(":::") {
+                    written = segments[pick(4)].to_string();
+                }
+                text.push_str(&match pick(3) {
+                    0 => format!("using {lead}{written}::{};\n", segments[4 + pick(2)]),
+                    _ => format!("using namespace {lead}{written};\n"),
+                });
+            }
+            let usings = usings_of(&text);
+            let unchanged: Vec<(String, &str)> = (0..pick(8))
+                .map(|_| {
+                    let scope = path(&mut pick, 4);
+                    let name = segments[4 + pick(2)];
+                    let lead = if pick(12) == 0 { "::" } else { "" };
+                    let qualified = if scope.is_empty() {
+                        name.to_string()
+                    } else {
+                        format!("{lead}{scope}::{name}")
+                    };
+                    (qualified, files[pick(files.len())])
+                })
+                .collect();
+            let unchanged: Vec<(&str, &str)> = unchanged
+                .iter()
+                .map(|(qualified, file)| (qualified.as_str(), *file))
+                .collect();
+            let lookups = lookups(&unchanged);
+            let file = files[pick(files.len())];
+            let exclude = unchanged.get(pick(unchanged.len() + 2)).map(|(q, _)| *q);
+            // Some targets among the unchanged classes: a lookup of one
+            // reads past the first using spelling it alone.
+            let targets: Vec<Target> = (0..2)
+                .map(|_| {
+                    let scope = path(&mut pick, 3);
+                    let name = segments[4 + pick(2)];
+                    let qualified = match unchanged.get(pick(2 * unchanged.len() + 1)) {
+                        Some((qualified, _)) => (*qualified).to_string(),
+                        None if scope.is_empty() => name.to_string(),
+                        None => format!("{scope}::{name}"),
+                    };
+                    target(&qualified, files[pick(files.len())])
+                })
+                .collect();
+            // Many scopes past the same usings, each target's name.
+            for _ in 0..6 {
+                let lead = if pick(10) == 0 { "::" } else { "" };
+                let scope = format!("{lead}{}", path(&mut pick, 4));
+                let target = &targets[pick(targets.len())];
+                let written = target.qualified.rsplit("::").next().unwrap_or_default();
+                let until = lookups.may_find_until(target, written, &scope, file, &usings, exclude);
+                bounded += usize::from(until.is_some_and(|until| until < i64::MAX));
+                for line in (0..10).chain([i64::MAX]) {
+                    let each =
+                        lookups.may_find(target, written, &scope, file, line, &usings, exclude);
                     asked += 1;
                     found += usize::from(each);
                     assert_eq!(
