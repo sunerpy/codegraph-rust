@@ -1024,7 +1024,14 @@ impl CppChanges {
                     })
                     .collect();
                 let open = Arc::clone(&seeds.open);
-                gained.insert(method, Seeds { targets, open });
+                gained.insert(
+                    method,
+                    Seeds {
+                        targets,
+                        open,
+                        qualified: std::sync::OnceLock::new(),
+                    },
+                );
             }
         }
         Ok(Touched {
@@ -1328,9 +1335,24 @@ pub(crate) struct Seeds {
     /// an alias whose declaration may name one. Shared by the seeds of the
     /// methods one set of classes gained ([`CppChanges::touched_names`]).
     open: Arc<HashSet<String>>,
+    /// Each name's targets as a lookup of a qualified name tells them
+    /// ([`QualifiedTargets`]), built on first use.
+    qualified: std::sync::OnceLock<HashMap<String, QualifiedTargets>>,
 }
 
 impl Seeds {
+    /// The targets of `name` as a lookup of a qualified name tells them.
+    fn qualified_targets(&self, name: &str) -> Option<&QualifiedTargets> {
+        self.qualified
+            .get_or_init(|| {
+                self.targets
+                    .iter()
+                    .map(|(name, targets)| (name.clone(), QualifiedTargets::of(targets)))
+                    .collect()
+            })
+            .get(name)
+    }
+
     fn is_empty(&self) -> bool {
         self.targets.is_empty() && self.open.is_empty()
     }
@@ -4767,6 +4789,159 @@ fn constructor_spelling(reference_name: &str) -> Option<&str> {
         .map(|(spelled, _)| spelled)
 }
 
+/// The last line a site may be on for a path a reading writes (`written`,
+/// from `scope` in `file`) to be found otherwise: the most of
+/// [`Lookups::may_find_until`] over the targets of its name. A qualified or
+/// global path is told by the targets whose qualified name it can name
+/// ([`QualifiedTargets`]) when there are more than a few: a lookup of it
+/// finds no other one.
+fn written_until(
+    seeds: &Seeds,
+    lookups: &Lookups,
+    usings: &Usings,
+    scope: &str,
+    file: &str,
+    written: &str,
+) -> Option<i64> {
+    step!(1);
+    let name = written
+        .rsplit("::")
+        .map(str::trim)
+        .find(|segment| !segment.is_empty())
+        .unwrap_or_default();
+    if seeds.open.contains(name) {
+        return Some(i64::MAX);
+    }
+    let targets = seeds.targets.get(name).map_or(&[][..], Vec::as_slice);
+    let told: Vec<usize> = match (targets.len() > SCOPES_COMPARED)
+        .then(|| seeds.qualified_targets(name))
+        .flatten()
+        .and_then(|index| index.told(written, lookups, usings))
+    {
+        Some(told) => told,
+        None => (0..targets.len()).collect(),
+    };
+    let mut until = None;
+    for at in told {
+        step!(1);
+        until = until.max(lookups.may_find_until(&targets[at], written, scope, file, usings, None));
+        if until == Some(i64::MAX) {
+            break;
+        }
+    }
+    until
+}
+
+/// [`written_until`] telling every target of the name, as it did before:
+/// what the tests check it against.
+#[cfg(test)]
+fn written_until_alone(
+    seeds: &Seeds,
+    lookups: &Lookups,
+    usings: &Usings,
+    scope: &str,
+    file: &str,
+    written: &str,
+) -> Option<i64> {
+    let name = written
+        .rsplit("::")
+        .map(str::trim)
+        .find(|segment| !segment.is_empty())
+        .unwrap_or_default();
+    if seeds.open.contains(name) {
+        return Some(i64::MAX);
+    }
+    seeds
+        .targets
+        .get(name)
+        .into_iter()
+        .flatten()
+        .map(|target| lookups.may_find_until(target, written, scope, file, usings, None))
+        .max()
+        .flatten()
+}
+
+/// The targets of one name (indexes into [`Seeds::targets`]' list of it) by
+/// what a lookup of a qualified or global name compares of them
+/// ([`Lookups::may_find_until`]: `ends_in` either way): each plain one
+/// ([`is_plain_path`]) by its qualified name and by each tail of that at a
+/// `::`; the others (not narrowable, behind a namespace macro's prefix, or
+/// of no plain path) told whatever is written. Built once for the seeds, in
+/// proportion to the targets and their names.
+#[derive(Debug, Default)]
+struct QualifiedTargets {
+    aside: Vec<usize>,
+    by_qualified: HashMap<String, Vec<usize>>,
+    by_tail: HashMap<String, Vec<usize>>,
+    /// The longest qualified name.
+    longest: usize,
+}
+
+impl QualifiedTargets {
+    fn of(targets: &[Target]) -> Self {
+        let mut out = Self::default();
+        for (at, target) in targets.iter().enumerate() {
+            step!(1);
+            let qualified = target.qualified.as_str();
+            if !target.narrowable || target.macro_prefixed || !is_plain_path(qualified) {
+                out.aside.push(at);
+                continue;
+            }
+            out.longest = out.longest.max(qualified.len());
+            out.by_qualified
+                .entry(qualified.to_string())
+                .or_default()
+                .push(at);
+            out.by_tail
+                .entry(qualified.to_string())
+                .or_default()
+                .push(at);
+            for (colons, _) in qualified.match_indices("::") {
+                step!(1);
+                out.by_tail
+                    .entry(qualified[colons + 2..].to_string())
+                    .or_default()
+                    .push(at);
+            }
+        }
+        out
+    }
+
+    /// The targets a lookup of `written` may find, in order: `None` when
+    /// `written` is no qualified or global path, or a namespace alias or a
+    /// using of its first segment may make it any.
+    fn told(&self, written: &str, lookups: &Lookups, usings: &Usings) -> Option<Vec<usize>> {
+        let global = written.trim_start().starts_with("::");
+        let segments: Vec<&str> = written
+            .split("::")
+            .map(str::trim)
+            .filter(|segment| !segment.is_empty())
+            .collect();
+        if segments.is_empty()
+            || !(segments.len() > 1 || global)
+            || lookups.namespace_aliases.contains(segments[0])
+            || usings.aliases.contains(segments[0])
+            || (!global && usings.names.contains(segments[0]))
+        {
+            return None;
+        }
+        let path = segments.join("::");
+        step!(path.len());
+        let mut told = self.aside.clone();
+        // `ends_in(qualified, path)`.
+        told.extend(self.by_tail.get(&path).into_iter().flatten());
+        // `ends_in(path, qualified)`.
+        for at in std::iter::once(0).chain(path.match_indices("::").map(|(at, _)| at + 2)) {
+            if path.len() - at <= self.longest {
+                told.extend(self.by_qualified.get(&path[at..]).into_iter().flatten());
+            }
+        }
+        told.sort_unstable();
+        told.dedup();
+        Some(told)
+    }
+}
+
 /// Whether the reference `reference_name` (of `kind`) in `file`, made from
 /// `from`, may resolve otherwise once `seeds` came, went or gained a
 /// method, as the site lanes read it:
@@ -4923,33 +5098,8 @@ fn site_may_change(
     // The last line a site may be on for a path a reading writes to be
     // found otherwise: the lookup reads the site's line only for the sure
     // usings before it ([`Lookups::may_find_until`]).
-    let written_until = |written: &str| {
-        step!(1);
-        let name = written
-            .rsplit("::")
-            .map(str::trim)
-            .find(|segment| !segment.is_empty())
-            .unwrap_or_default();
-        if seeds.open.contains(name) {
-            return Some(i64::MAX);
-        }
-        let mut until = None;
-        for target in seeds.targets.get(name).into_iter().flatten() {
-            step!(1);
-            until = until.max(lookups.may_find_until(
-                target,
-                written,
-                scope,
-                file,
-                &reads.usings,
-                None,
-            ));
-            if until == Some(i64::MAX) {
-                break;
-            }
-        }
-        until
-    };
+    let written_until =
+        |written: &str| written_until(seeds, lookups, &reads.usings, scope, file, written);
     let reading_until = |reading: &Readings| {
         if reading.any {
             return Some(i64::MAX);
@@ -6929,6 +7079,7 @@ pub(crate) mod tests {
         Seeds {
             targets: HashMap::new(),
             open: Arc::new(names.iter().map(|name| (*name).to_string()).collect()),
+            qualified: std::sync::OnceLock::new(),
         }
     }
 
@@ -7002,6 +7153,7 @@ pub(crate) mod tests {
             )]
             .into(),
             open: Arc::default(),
+            qualified: std::sync::OnceLock::new(),
         };
         let qualified = |name: &str| {
             site_may_change(
@@ -8562,6 +8714,7 @@ pub(crate) mod tests {
             )]
             .into(),
             open: Arc::default(),
+            qualified: std::sync::OnceLock::new(),
         };
         let lookups = lookups(&[("ns2::Iterator", "h/ns2.h"), ("ns4::Iterator", "h/ns4.h")]);
         let text = "Iterator* g = nullptr;\nnamespace ns1 {\nvoid F() { g->Next(); }\n}\nnamespace ns2 {\nvoid G() { g->Next(); }\n}\nvoid H() {\n  g->Next();\n  using namespace ns4;\n  g->Next();\n}\n";
@@ -9978,6 +10131,7 @@ pub(crate) mod tests {
             )]
             .into(),
             open: Arc::default(),
+            qualified: std::sync::OnceLock::new(),
         };
         let all_lookups = [
             lookups(&[]),
@@ -10176,6 +10330,7 @@ pub(crate) mod tests {
             )]
             .into(),
             open: Arc::default(),
+            qualified: std::sync::OnceLock::new(),
         };
         let all_lookups = [
             lookups(&[]),
@@ -10522,6 +10677,7 @@ pub(crate) mod tests {
                 } else {
                     Arc::default()
                 },
+                qualified: std::sync::OnceLock::new(),
             };
             let bases: Vec<&Derivation> = bases.iter().collect();
             let joins = |target: &Target, base: &Derivation| {
@@ -10647,6 +10803,7 @@ pub(crate) mod tests {
             let start = || Seeds {
                 targets: targets.clone(),
                 open: Arc::default(),
+                qualified: std::sync::OnceLock::new(),
             };
             let (mut closed, mut alone) = (start(), start());
             closed.close(&[], &aliases, owners, &mut |_, _| true);
@@ -10796,6 +10953,7 @@ pub(crate) mod tests {
             )]
             .into(),
             open: Arc::default(),
+            qualified: std::sync::OnceLock::new(),
         };
         let name = |prefix: &str, i: usize| format!("{prefix}{i:07}");
         let aliases = |k: usize| -> Vec<(String, String, String)> {
@@ -10862,6 +11020,7 @@ pub(crate) mod tests {
             )]
             .into(),
             open: Arc::default(),
+            qualified: std::sync::OnceLock::new(),
         };
         let aliases = |n: usize| -> Vec<(String, String, String)> {
             (0..n)
@@ -11339,6 +11498,7 @@ pub(crate) mod tests {
                     let seeds = Seeds {
                         targets: [(format!("C{i}"), vec![gainer])].into(),
                         open: Arc::default(),
+                        qualified: std::sync::OnceLock::new(),
                     };
                     (format!("M{i}"), seeds)
                 })
@@ -11433,6 +11593,7 @@ pub(crate) mod tests {
                     let seeds = Seeds {
                         targets: [("Iterator".to_string(), vec![gainer])].into(),
                         open: Arc::default(),
+                        qualified: std::sync::OnceLock::new(),
                     };
                     (format!("M{i}"), seeds)
                 })
@@ -11502,6 +11663,7 @@ pub(crate) mod tests {
                 let seeds = Seeds {
                     targets: [(class.to_string(), vec![gainer])].into(),
                     open: Arc::default(),
+                    qualified: std::sync::OnceLock::new(),
                 };
                 (method.to_string(), seeds)
             })
@@ -11935,10 +12097,12 @@ pub(crate) mod tests {
                 )]
                 .into(),
                 open: Arc::default(),
+                qualified: std::sync::OnceLock::new(),
             },
             Seeds {
                 targets: [("Slice".to_string(), vec![target("ns::Slice", "ns/slice.h")])].into(),
                 open: Arc::new(["Opened".to_string()].into()),
+                qualified: std::sync::OnceLock::new(),
             },
             Seeds {
                 targets: [
@@ -11950,6 +12114,7 @@ pub(crate) mod tests {
                 ]
                 .into(),
                 open: Arc::default(),
+                qualified: std::sync::OnceLock::new(),
             },
             Seeds::default(),
         ];
@@ -12047,6 +12212,7 @@ pub(crate) mod tests {
                     let seeds = Seeds {
                         targets: [(format!("C{i}"), vec![gainer])].into(),
                         open: Arc::default(),
+                        qualified: std::sync::OnceLock::new(),
                     };
                     (format!("M{i}"), seeds)
                 })
@@ -12699,6 +12865,7 @@ pub(crate) mod tests {
             )]
             .into(),
             open: Arc::default(),
+            qualified: std::sync::OnceLock::new(),
         };
         let text = "void W() {\n  std::vector<Iterator*> its;\n  for (auto* it : its) it->Next();\n  auto all = Get();\n  for (auto* a : all) a->Next();\n}\n";
         let receivers = receivers_reading(&[text], &seeds);
@@ -12843,6 +13010,7 @@ pub(crate) mod tests {
                 )]
                 .into(),
                 open: Arc::default(),
+                qualified: std::sync::OnceLock::new(),
             };
             let lookups = lookups(&[]);
             let mut text = String::from("void Walk() {\n");
@@ -12893,6 +13061,86 @@ pub(crate) mod tests {
         assert!(
             whole <= half * 5 / 2 && whole <= 4 * bytes,
             "{half} steps for 300 receivers and targets, {whole} for 600 ({bytes} bytes)"
+        );
+    }
+
+    /// Random lists of targets of one name (more than a few or not; plain,
+    /// odd, behind a namespace macro's prefix or not narrowable; in headers
+    /// or sources) and paths a reading writes, qualified, global or plain,
+    /// past usings that bring a name or an alias of a first segment in:
+    /// the last line told by the targets the path can name is the one told
+    /// by every target of the name.
+    #[test]
+    fn a_path_told_by_the_targets_it_can_name_ends_where_every_target_tells() {
+        let qualified = [
+            "Iterator",
+            "e1::Iterator",
+            "ns::Iterator",
+            "ns::inner::Iterator",
+            "x::y::Iterator",
+            "a::ns::Iterator",
+            "ns:::Iterator",
+        ];
+        let files = ["glob.h", "ns/inner/iter2.h", "a.cc", "b.cc"];
+        let written = [
+            "Iterator",
+            "ns::Iterator",
+            "::ns::Iterator",
+            "inner::Iterator",
+            "ns::inner::Iterator",
+            "y::Iterator",
+            "x :: y::Iterator",
+            "cg::Iterator",
+            "u::Iterator",
+            "::Iterator",
+            "b::a::ns::Iterator",
+        ];
+        let usings_texts = [
+            "namespace cg = ns::inner;\n",
+            "using q::u;\n",
+            "using namespace ns;\n",
+            "int x;\n",
+        ];
+        let mut texts = RandomTexts(0x3c6e_f372_fe94_f82b);
+        let mut pick = |len: usize| usize::try_from(texts.next()).unwrap_or(0) % len;
+        let (mut indexed, mut found) = (0usize, 0usize);
+        for _ in 0..DIFFERENTIAL_CASES / 10 {
+            let count = pick(20);
+            let targets: Vec<Target> = (0..count)
+                .map(|_| {
+                    let mut target =
+                        target(qualified[pick(qualified.len())], files[pick(files.len())]);
+                    target.narrowable = pick(12) != 0;
+                    target.macro_prefixed = pick(15) == 0;
+                    target
+                })
+                .collect();
+            let seeds = Seeds {
+                targets: [("Iterator".to_string(), targets)].into(),
+                open: Arc::default(),
+                qualified: std::sync::OnceLock::new(),
+            };
+            let mut text = String::new();
+            for _ in 0..pick(3) {
+                text.push_str(usings_texts[pick(usings_texts.len())]);
+            }
+            let usings = usings_of(&text);
+            let lookups = lookups(&[]);
+            let written = written[pick(written.len())];
+            let scope = ["", "ns", "F"][pick(3)];
+            let file = files[pick(files.len())];
+            let told = written_until(&seeds, &lookups, &usings, scope, file, written);
+            let every = written_until_alone(&seeds, &lookups, &usings, scope, file, written);
+            assert_eq!(
+                told, every,
+                "{written:?} from {scope:?} in {file} past {text:?}: {seeds:?}"
+            );
+            indexed += usize::from(count > SCOPES_COMPARED && written.contains("::"));
+            found += usize::from(every.is_some());
+        }
+        assert!(
+            indexed > DIFFERENTIAL_CASES / 50 && found > DIFFERENTIAL_CASES / 50,
+            "{indexed} indexed, {found} found"
         );
     }
 }
