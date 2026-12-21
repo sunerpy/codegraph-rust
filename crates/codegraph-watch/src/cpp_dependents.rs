@@ -2523,11 +2523,10 @@ fn name_may_change_file<'u>(
             let start = node
                 .start_line
                 .saturating_sub(i64::try_from(DECLARATION_LINES).unwrap_or(i64::MAX));
-            if lines.iter().any(|&line| {
-                // A line compared.
-                step!(1);
-                start <= line && line <= end
-            }) {
+            // The first line from the node's start on (the lines ascend).
+            step!(1);
+            let first = lines.partition_point(|&line| line < start);
+            if lines.get(first).is_some_and(|&line| line <= end) {
                 return true;
             }
         }
