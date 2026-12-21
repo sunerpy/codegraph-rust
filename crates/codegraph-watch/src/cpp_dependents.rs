@@ -12340,7 +12340,10 @@ pub(crate) mod tests {
         // with random usings (sure ones between the lines), unchanged classes
         // and a class excluded or none: from each line, and from no line, the
         // lookup may find the target exactly when that line is at most the
-        // last line [`Lookups::may_find_until`] gives.
+        // last line [`Lookups::may_find_until`] gives. Some usings spell two
+        // classes the lookup finds from the scopes around the site (`u` in
+        // `ns` and globally), some the target itself among the unchanged
+        // classes, and the next using another.
         let qualified = [
             "Iterator",
             "ns::Iterator",
@@ -12374,6 +12377,9 @@ pub(crate) mod tests {
             "using ::q::Iterator;\n",
             "using namespace ::e1;\n",
             "namespace cg = ns::inner;\n",
+            "using ns::Iterator;\n",
+            "using namespace inner;\n",
+            "using namespace r;\n",
             "int x;\n",
         ];
         let unchanged_pool = [
@@ -12384,6 +12390,11 @@ pub(crate) mod tests {
             "u::Iterator",
             "x::Iterator",
             "e1::G::Iterator",
+            "ns::u::Iterator",
+            "ns::inner::Iterator",
+            "ns::Iterator",
+            "q::r::Iterator",
+            "r::Iterator",
         ];
         let mut texts = RandomTexts(0x1f83_d9ab_fb41_bd6b);
         let mut pick = |len: usize| usize::try_from(texts.next()).unwrap_or(0) % len;
