@@ -432,6 +432,16 @@ impl<'c> Members<'c> {
         self.chains.is_empty()
     }
 
+    /// How many owners the candidates name.
+    fn owners(&self) -> usize {
+        self.chains.len()
+    }
+
+    /// The owners the candidates name, in no order.
+    fn owner_names(&self) -> impl Iterator<Item = &'c str> + '_ {
+        self.chains.keys().copied()
+    }
+
     /// What `owner` declares under the name: its methods and functions
     /// first, as a method is the likelier target where a scope also
     /// declares a value of the name, each kind in the candidates' order.
@@ -580,24 +590,34 @@ impl Walk<'_> {
     /// reaches neither. `Some(None)` when none has it, `None` when the walk
     /// was cut at its budget before a class's member was found.
     fn inherited(&self, ancestry: &Ancestry) -> Option<Option<Arc<Node>>> {
-        let mut declared: Option<Arc<Node>> = None;
-        for supertype in &ancestry.types {
-            step!(1);
-            if supertype.name == self.name {
-                continue;
+        // The member each supertype that has one offers, by the supertype's
+        // place in the walk: read from the supertypes' side, or, when the
+        // candidates name fewer owners than there are supertypes, from the
+        // candidates' side through the walk's index of places by name.
+        let mut offered: Vec<(usize, &Arc<Node>)> = Vec::new();
+        if member_side(self.members.owners(), ancestry.types.len()) {
+            for owner in self.members.owner_names() {
+                step!(1);
+                for &at in ancestry.places.get(owner).map_or(&[][..], Vec::as_slice) {
+                    step!(1);
+                    if let Some(found) = self.offered_by(&ancestry.types[at]) {
+                        offered.push((at, found));
+                    }
+                }
             }
+            offered.sort_unstable_by_key(|&(at, _)| at);
+        } else {
+            for (at, supertype) in ancestry.types.iter().enumerate() {
+                step!(1);
+                if let Some(found) = self.offered_by(supertype) {
+                    offered.push((at, found));
+                }
+            }
+        }
+        let mut declared: Option<Arc<Node>> = None;
+        for (at, found) in offered {
+            let supertype = &ancestry.types[at];
             let declares_only = matches!(supertype.kind, NodeKind::Interface | NodeKind::Protocol);
-            let Some(found) = self
-                .members
-                .of_owner(&supertype.qualified_name, self.name)
-                .find(|node| {
-                    node.file_path == supertype.file_path
-                        && !(self.receiver == Receiver::Super
-                            && (node.is_abstract || declares_only))
-                })
-            else {
-                continue;
-            };
             if !declares_only && !found.is_abstract {
                 return Some(Some(Arc::clone(found)));
             }
@@ -610,6 +630,39 @@ impl Walk<'_> {
         }
         Some(declared)
     }
+
+    /// The member `supertype` offers the call: the first the candidates
+    /// hold under its qualified name in its own file, never an interface's
+    /// or an abstract one for a `super.` call. A supertype named like the
+    /// call is constructed by it, and offers nothing.
+    fn offered_by(&self, supertype: &Node) -> Option<&Arc<Node>> {
+        if supertype.name == self.name {
+            return None;
+        }
+        let declares_only = matches!(supertype.kind, NodeKind::Interface | NodeKind::Protocol);
+        self.members
+            .of_owner(&supertype.qualified_name, self.name)
+            .find(|node| {
+                node.file_path == supertype.file_path
+                    && !(self.receiver == Receiver::Super && (node.is_abstract || declares_only))
+            })
+    }
+}
+
+/// Whether a walk reads its supertypes' members from the candidates' side:
+/// when they name fewer owners than the walk has supertypes.
+fn member_side(owners: usize, supertypes: usize) -> bool {
+    #[cfg(test)]
+    if let Some(forced) = FORCE_MEMBER_SIDE.with(std::cell::Cell::get) {
+        return forced;
+    }
+    owners < supertypes
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice of [`member_side`], to compare the two readings.
+    static FORCE_MEMBER_SIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// The supertypes a type's resolved `extends` and `implements` edges lead
@@ -624,6 +677,8 @@ pub(crate) struct Ancestry {
     direct: usize,
     /// Whether the walk had more than [`WALK_BUDGET`].
     cut: bool,
+    /// The places in `types` of each qualified name.
+    places: HashMap<String, Vec<usize>>,
 }
 
 /// `type_decl`'s [`Ancestry`], read once a pass.
@@ -654,6 +709,11 @@ fn climb(type_decl: &Node, context: &dyn ResolutionContext) -> Ancestry {
                     ancestry.cut = true;
                     return ancestry;
                 }
+                ancestry
+                    .places
+                    .entry(supertype.qualified_name.clone())
+                    .or_default()
+                    .push(ancestry.types.len());
                 ancestry.types.push(Arc::clone(&supertype));
                 if level == 0 {
                     ancestry.direct += 1;

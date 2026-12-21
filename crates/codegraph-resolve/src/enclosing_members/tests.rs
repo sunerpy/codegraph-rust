@@ -931,3 +931,122 @@ fn a_long_qualified_name_is_walked_at_most_the_scope_budget_deep() {
         }
     }
 }
+
+/// Random hierarchies (cycles, namesakes in other files, interfaces,
+/// abstract members, types named like the call): reading the supertypes'
+/// members from the supertypes' side and from the candidates' side gives
+/// the same answer for a bare, `this.` and `super.` call.
+#[test]
+fn both_readings_of_the_supertypes_agree() {
+    let j = Language::Java;
+    let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+    let mut compared = 0;
+    let mut answered = 0;
+    for _ in 0..1500 {
+        let types = 2 + rng.below(30);
+        let mut ctx = Ctx::default();
+        for t in 0..types {
+            let kind = if rng.below(3) == 0 {
+                NodeKind::Interface
+            } else {
+                NodeKind::Class
+            };
+            // A few namesakes: the same qualified name in another file.
+            let qualified = if rng.below(6) == 0 {
+                format!("T{}", rng.below(types))
+            } else {
+                format!("T{t}")
+            };
+            let name = if rng.below(15) == 0 {
+                "render".to_string()
+            } else {
+                qualified.clone()
+            };
+            let file = format!("F{t}.java");
+            let mut declared = node(kind, &name, &file, (1, 1), j);
+            declared.id = format!("type:{t}");
+            declared.qualified_name = qualified.clone();
+            ctx = ctx.with(declared);
+            if rng.below(2) == 0 {
+                let mut member = node(
+                    NodeKind::Method,
+                    &format!("{qualified}::render"),
+                    &file,
+                    (1, 1),
+                    j,
+                );
+                member.id = format!("member:{t}");
+                member.is_abstract = rng.below(3) == 0;
+                ctx = ctx.with(member);
+            }
+        }
+        for t in 0..types {
+            for _ in 0..rng.below(4) {
+                let to = rng.below(types);
+                ctx.supertypes
+                    .entry(format!("type:{t}"))
+                    .or_default()
+                    .push(format!("type:{to}"));
+            }
+        }
+        let line = [
+            "  String show() { return render(); }",
+            "  String show() { return this.render(); }",
+            "  String show() { return super.render(); }",
+        ][rng.below(3)];
+        let caller_type = rng.below(types);
+        let owner = ctx
+            .nodes
+            .iter()
+            .find(|n| n.id == format!("type:{caller_type}"))
+            .map(|n| n.qualified_name.clone())
+            .unwrap_or_default();
+        let file = format!("F{caller_type}.java");
+        ctx = ctx.file(&file, &format!("x\n{line}\n"));
+        let mut show = node(
+            NodeKind::Method,
+            &format!("{owner}::show"),
+            &file,
+            (2, 2),
+            j,
+        );
+        show.id = "caller".to_string();
+        ctx = ctx.with(show);
+        for node in &mut ctx.nodes {
+            if node.id == format!("type:{caller_type}") {
+                node.start_line = 1;
+                node.end_line = 3;
+            }
+        }
+        let reference = RefView {
+            row_id: None,
+            from_node_id: "caller".to_string(),
+            reference_name: "render".to_string(),
+            reference_kind: EdgeKind::Calls,
+            line: 2,
+            column: 25,
+            file_path: file.clone(),
+            language: j,
+            is_function_ref: false,
+            reference_subkind: None,
+        };
+        for candidates in both_orders(&ctx, "render") {
+            let mut answers = Vec::new();
+            for forced in [false, true] {
+                FORCE_MEMBER_SIDE.with(|force| force.set(Some(forced)));
+                answers.push(
+                    match_enclosing_scope_member(&reference, &candidates, &ctx)
+                        .map(|n| n.id.clone()),
+                );
+            }
+            FORCE_MEMBER_SIDE.with(|force| force.set(None));
+            assert_eq!(answers[0], answers[1], "{line} in {owner}");
+            compared += 1;
+            answered += usize::from(answers[0].is_some());
+        }
+    }
+    assert!(
+        answered > 300 && compared - answered > 300,
+        "{answered} of {compared}"
+    );
+}
