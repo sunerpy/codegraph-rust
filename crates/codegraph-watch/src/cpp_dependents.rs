@@ -1279,7 +1279,8 @@ impl Seeds {
     /// qualified name past one of the scopes around the alias; with
     /// `owners`, the lookups a construction's owner choice reads, also when
     /// a construction through it may pick the target or stop picking it
-    /// ([`alias_may_own`]).
+    /// ([`alias_may_own`]). Each base and alias is told once by the targets,
+    /// and again only when a name it may join through opens.
     fn close(
         &mut self,
         bases: &[&Derivation],
@@ -1287,50 +1288,87 @@ impl Seeds {
         owners: Option<&Lookups>,
         base_joins: &mut dyn FnMut(&Target, &Derivation) -> bool,
     ) {
-        loop {
-            let before = self.open.len();
-            for base in bases {
+        // What may join once a name opens: the bases of that name, and the
+        // aliases whose declarations write it.
+        let mut bases_of: HashMap<&str, Vec<&Derivation>> = HashMap::new();
+        for base in bases {
+            step!(1);
+            bases_of
+                .entry(base.base_name.as_str())
+                .or_default()
+                .push(base);
+        }
+        let mut aliases_of: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (at, (_, _, declaration)) in aliases.iter().enumerate() {
+            let mut words: Vec<&str> = identifiers(declaration).collect();
+            words.sort_unstable();
+            words.dedup();
+            for word in words {
                 step!(1);
-                if self.contains(&base.class_name) {
-                    continue;
-                }
-                let joins = self.open.contains(&base.base_name)
-                    || self.targets.get(&base.base_name).is_some_and(|targets| {
-                        targets.iter().any(|target| base_joins(target, base))
-                    });
-                if joins {
-                    self.open.insert(base.class_name.clone());
-                }
+                aliases_of.entry(word).or_default().push(at);
             }
-            for (qualified, name, declaration) in aliases {
-                step!(1);
-                if self.contains(name) {
-                    continue;
-                }
-                let names_one = identifiers(declaration).any(|word| {
-                    self.open.contains(word)
-                        || self.targets.get(word).is_some_and(|targets| {
-                            targets.iter().any(|target| {
-                                !target.narrowable
-                                    || alias_may_name(&target.qualified, qualified, declaration)
-                                    || owners.is_some_and(|lookups| {
-                                        alias_may_own(
-                                            lookups,
-                                            &target.qualified,
-                                            qualified,
-                                            name,
-                                            declaration,
-                                        )
-                                    })
-                            })
+        }
+        // One pass over them all, each told by what is open and by the
+        // targets, then each name that opens joins what it may, once.
+        let mut opened: Vec<String> = self.open.iter().cloned().collect();
+        for base in bases {
+            step!(1);
+            if self.contains(&base.class_name) {
+                continue;
+            }
+            let joins = self.open.contains(&base.base_name)
+                || self
+                    .targets
+                    .get(&base.base_name)
+                    .is_some_and(|targets| targets.iter().any(|target| base_joins(target, base)));
+            if joins {
+                self.open.insert(base.class_name.clone());
+                opened.push(base.class_name.clone());
+            }
+        }
+        for (qualified, name, declaration) in aliases {
+            step!(1);
+            if self.contains(name) {
+                continue;
+            }
+            let names_one = identifiers(declaration).any(|word| {
+                self.open.contains(word)
+                    || self.targets.get(word).is_some_and(|targets| {
+                        targets.iter().any(|target| {
+                            !target.narrowable
+                                || alias_may_name(&target.qualified, qualified, declaration)
+                                || owners.is_some_and(|lookups| {
+                                    alias_may_own(
+                                        lookups,
+                                        &target.qualified,
+                                        qualified,
+                                        name,
+                                        declaration,
+                                    )
+                                })
                         })
-                });
-                if names_one {
-                    self.open.insert(name.clone());
+                    })
+            });
+            if names_one {
+                self.open.insert(name.clone());
+                opened.push(name.clone());
+            }
+        }
+        while let Some(name) = opened.pop() {
+            for base in bases_of.get(name.as_str()).into_iter().flatten() {
+                step!(1);
+                if !self.contains(&base.class_name) {
+                    self.open.insert(base.class_name.clone());
+                    opened.push(base.class_name.clone());
                 }
             }
-            if self.open.len() == before {
-                break;
+            for &at in aliases_of.get(name.as_str()).into_iter().flatten() {
+                step!(1);
+                let alias = &aliases[at].1;
+                if !self.contains(alias) {
+                    self.open.insert(alias.clone());
+                    opened.push(alias.clone());
+                }
             }
         }
     }
@@ -8561,6 +8599,143 @@ pub(crate) mod tests {
             names > DIFFERENTIAL_CASES / 50 && stripped > DIFFERENTIAL_CASES / 200,
             "{names} names, {stripped} past parentheses or `*`s"
         );
+    }
+
+    /// [`Seeds::close`] as it passed over every base and alias until none
+    /// joined: the account its telling once is held to.
+    fn close_alone(
+        seeds: &mut Seeds,
+        bases: &[&Derivation],
+        aliases: &[(String, String, String)],
+        owners: Option<&Lookups>,
+        base_joins: &mut dyn FnMut(&Target, &Derivation) -> bool,
+    ) {
+        loop {
+            let before = seeds.open.len();
+            for base in bases {
+                step!(1);
+                if seeds.contains(&base.class_name) {
+                    continue;
+                }
+                let joins = seeds.open.contains(&base.base_name)
+                    || seeds.targets.get(&base.base_name).is_some_and(|targets| {
+                        targets.iter().any(|target| base_joins(target, base))
+                    });
+                if joins {
+                    seeds.open.insert(base.class_name.clone());
+                }
+            }
+            for (qualified, name, declaration) in aliases {
+                step!(1);
+                if seeds.contains(name) {
+                    continue;
+                }
+                let names_one = identifiers(declaration).any(|word| {
+                    seeds.open.contains(word)
+                        || seeds.targets.get(word).is_some_and(|targets| {
+                            targets.iter().any(|target| {
+                                !target.narrowable
+                                    || alias_may_name(&target.qualified, qualified, declaration)
+                                    || owners.is_some_and(|lookups| {
+                                        alias_may_own(
+                                            lookups,
+                                            &target.qualified,
+                                            qualified,
+                                            name,
+                                            declaration,
+                                        )
+                                    })
+                            })
+                        })
+                });
+                if names_one {
+                    seeds.open.insert(name.clone());
+                }
+            }
+            if seeds.open.len() == before {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn seeds_closed_by_telling_each_base_and_alias_once_are_those_closed_by_passes() {
+        // Bases and aliases over a few names, the targets', some open, in
+        // random orders, with a base's answer and an alias's lookups of
+        // their own: the open seeds are those the passes give.
+        let names = ["A", "B", "C", "D", "E", "Iterator", "Slice"];
+        let lookups = lookups(&[("A", "a.h"), ("ns::B", "b.h")]);
+        let mut texts = RandomTexts(0x3c6e_f372_fe94_f82b);
+        let mut joined = 0usize;
+        for _ in 0..DIFFERENTIAL_CASES / 10 {
+            let mut pick = || names[usize::try_from(texts.next()).unwrap_or(0) % names.len()];
+            let bases: Vec<Derivation> = (0..6)
+                .map(|line| Derivation {
+                    class: format!("ns::{}", pick()),
+                    class_name: pick().to_string(),
+                    file: "chain.h".to_string(),
+                    base_name: pick().to_string(),
+                    target: None,
+                    line,
+                    col: 0,
+                })
+                .collect();
+            let aliases: Vec<(String, String, String)> = (0..6)
+                .map(|_| {
+                    let (name, written) = (pick(), pick());
+                    let declaration = if written == "Iterator" {
+                        format!("typedef ns::inner::Iterator {name}")
+                    } else {
+                        format!("using {name} = {written}")
+                    };
+                    (format!("ns::{name}"), name.to_string(), declaration)
+                })
+                .collect();
+            let open = pick();
+            let start = || Seeds {
+                targets: [
+                    (
+                        "Iterator".to_string(),
+                        vec![target("ns::inner::Iterator", "ns/inner/iter2.h")],
+                    ),
+                    (
+                        "Slice".to_string(),
+                        vec![Target {
+                            narrowable: false,
+                            ..target("ns::Slice", "ns/slice.h")
+                        }],
+                    ),
+                ]
+                .into(),
+                open: if open == "E" || open == "D" {
+                    [open.to_string()].into()
+                } else {
+                    HashSet::new()
+                },
+            };
+            let bases: Vec<&Derivation> = bases.iter().collect();
+            let joins = |target: &Target, base: &Derivation| {
+                (target.qualified.len()
+                    + base.class_name.len()
+                    + usize::try_from(base.line).unwrap())
+                    % 3
+                    != 0
+            };
+            let (mut closed, mut alone) = (start(), start());
+            closed.close(&bases, &aliases, Some(&lookups), &mut |target, base| {
+                joins(target, base)
+            });
+            close_alone(
+                &mut alone,
+                &bases,
+                &aliases,
+                Some(&lookups),
+                &mut |target, base| joins(target, base),
+            );
+            joined += alone.open.len();
+            assert_eq!(closed.open, alone.open, "{bases:?} {aliases:?}");
+        }
+        assert!(joined > DIFFERENTIAL_CASES / 10, "{joined} joined");
     }
 
     #[test]
