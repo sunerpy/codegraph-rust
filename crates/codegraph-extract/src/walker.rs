@@ -295,23 +295,58 @@ fn is_swift_call_wrapper(node: SyntaxNode<'_>) -> bool {
     }
 }
 
+/// The operand an [`is_swift_call_wrapper`] wrapper wraps (upstream
+/// `swiftWrappedOperand`): a prefix operator's `target`, else `expr`.
+fn swift_wrapped_operand(node: SyntaxNode<'_>) -> Option<SyntaxNode<'_>> {
+    let field = if node.kind() == "prefix_expression" {
+        "target"
+    } else {
+        "expr"
+    };
+    child_by_field(node, field)
+}
+
 /// [`is_swift_call_wrapper`] wrappers stripped off a Swift callee or
 /// receiver (upstream `peelSwiftCallWrappers`): each step goes one node down,
 /// so the work is bounded by the expression's depth.
 fn peel_swift_call_wrappers(node: SyntaxNode<'_>) -> SyntaxNode<'_> {
     let mut current = node;
     while is_swift_call_wrapper(current) {
-        let field = if current.kind() == "prefix_expression" {
-            "target"
-        } else {
-            "expr"
-        };
-        let Some(inner) = child_by_field(current, field) else {
+        let Some(inner) = swift_wrapped_operand(current) else {
             break;
         };
         current = inner;
     }
     current
+}
+
+/// A Swift receiver's text from its innermost wrapped operand on (upstream
+/// `swiftUnwrappedText`): the wrappers sit on the chain's left edge, so the
+/// callee `!Config.make` of `!Config.make().isOn()`, which tree-sitter-swift
+/// 0.7.4 parses as `.isOn()` on `(!Config.make)()`, reads `Config.make`, and
+/// `try! Foo.make().bar` reads `Foo.make().bar`. The walk goes down the first
+/// child of each member access and call and through each wrapper, one node a
+/// step, so the work is bounded by the expression's depth.
+fn swift_unwrapped_text(node: SyntaxNode<'_>, source: &str) -> String {
+    let mut start = node.start_byte();
+    let mut current = Some(node);
+    while let Some(cur) = current {
+        if is_swift_call_wrapper(cur) {
+            current = swift_wrapped_operand(cur);
+            if let Some(inner) = current {
+                start = inner.start_byte();
+            }
+        } else if matches!(cur.kind(), "navigation_expression" | "call_expression") {
+            current = cur.named_child(0);
+        } else {
+            break;
+        }
+    }
+    let start = start.min(source.len());
+    source
+        .get(start..crate::engine::clamped_end_byte(node, source).max(start))
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// A Dart member access through `?.` (`x?.m`), whose `object` and
@@ -7566,11 +7601,20 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                             // factory calls `Foo.getInstance().bar()` re-encode
                             // as `<inner>().<method>` ONLY when the inner
                             // callee starts with a capitalized type; lowercase
-                            // instance chains keep the bare method name.
+                            // instance chains keep the bare method name. A
+                            // Swift inner callee is read without the wrappers
+                            // on its left edge (#2686): `!Config.make().isOn()`
+                            // is `Config.make().isOn`.
+                            let swift = self.spec.language() == Language::Swift;
                             let inner = receiver
                                 .named_child(0)
                                 .map(|inner| {
-                                    node_text(inner, self.source).replace(char::is_whitespace, "")
+                                    let text = if swift {
+                                        swift_unwrapped_text(inner, self.source)
+                                    } else {
+                                        node_text(inner, self.source)
+                                    };
+                                    text.replace(char::is_whitespace, "")
                                 })
                                 .unwrap_or_default();
                             let reencode =
