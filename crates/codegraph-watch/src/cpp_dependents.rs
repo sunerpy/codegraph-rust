@@ -8725,6 +8725,103 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_file_is_read_in_proportion_to_it_for_the_methods_many_classes_gained() {
+        let dir = std::env::temp_dir().join(format!(
+            "cg-cpp-gained-sets-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let mut store = Store::open(&dir.join("index.db")).expect("open");
+        // A file calling `k` methods, each gained by a class of its own,
+        // each through a receiver of that class declared on a line of its
+        // own, each call parked unresolved.
+        let mut cost = |k: usize| {
+            let file = format!("sets{k}.cc");
+            let text = format!(
+                "void Walk() {{\n{}{}}}\n",
+                (0..k)
+                    .map(|i| format!("  ns::inner::C{i}* c{i} = nullptr;\n"))
+                    .collect::<String>(),
+                (0..k)
+                    .map(|i| format!("  c{i}->M{i}();\n"))
+                    .collect::<String>()
+            );
+            let walk = Node {
+                id: format!("function:{file}:Walk"),
+                kind: NodeKind::Function,
+                name: "Walk".to_string(),
+                qualified_name: "Walk".to_string(),
+                file_path: file.clone(),
+                language: Language::Cpp,
+                start_line: 1,
+                end_line: i64::try_from(2 * k + 2).unwrap(),
+                start_column: 0,
+                end_column: 0,
+                docstring: None,
+                signature: None,
+                visibility: None,
+                is_exported: false,
+                is_async: false,
+                is_static: false,
+                is_abstract: false,
+                decorators: Vec::new(),
+                type_parameters: Vec::new(),
+                return_type: None,
+                updated_at: 0,
+            };
+            let refs: Vec<codegraph_core::types::UnresolvedRef> = (0..k)
+                .map(|i| codegraph_core::types::UnresolvedRef {
+                    id: None,
+                    from_node_id: walk.id.clone(),
+                    reference_name: format!("c{i}.M{i}"),
+                    reference_kind: EdgeKind::Calls,
+                    line: i64::try_from(k + i + 2).unwrap(),
+                    col: 2,
+                    candidates: None,
+                    file_path: file.clone(),
+                    language: Language::Cpp,
+                    is_function_ref: false,
+                    reference_subkind: None,
+                })
+                .collect();
+            store.upsert_nodes(&[walk]).expect("nodes");
+            store.insert_unresolved_refs(&refs).expect("refs");
+            let gained: BTreeMap<String, Seeds> = (0..k)
+                .map(|i| {
+                    let mut gainer = target(&format!("ns::inner::C{i}"), "ns/inner/c.h");
+                    gainer.members = [format!("M{i}")].into();
+                    let seeds = Seeds {
+                        targets: [(format!("C{i}"), vec![gainer])].into(),
+                        open: HashSet::new(),
+                    };
+                    (format!("M{i}"), seeds)
+                })
+                .collect();
+            STEPS.with(|steps| steps.set(0));
+            let sites = gained_method_sites(&store, &gained, &Lookups::default(), |path: &str| {
+                (path == file).then(|| text.clone())
+            })
+            .expect("sites");
+            let found = sites.get(&file).map_or(0, BTreeSet::len);
+            (STEPS.with(std::cell::Cell::get), found, text.len())
+        };
+        let (half, found, _) = cost(500);
+        assert_eq!(found, 500);
+        let (whole, found, bytes) = cost(1_000);
+        assert_eq!(found, 1_000);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            whole <= half * 5 / 2 && whole <= bytes * 4,
+            "{half} steps for 500 classes, {whole} for 1000 ({bytes} bytes)"
+        );
+    }
+
+    #[test]
     fn usings_are_read_wherever_they_are_written() {
         let usings = usings_of(
             "using namespace a::b;\nnamespace {\n  using ::c::Slice;\n}\nnamespace io = d::e;\nusing Alias = Slice;\n// using namespace f;\nusing namespace g  // c\n  ;\nusing /* c */ h:: /* c */ Iter;\nconst char* s = \"using namespace k;\";\nconst char* u = \"a//b\"; using namespace m;\n",
