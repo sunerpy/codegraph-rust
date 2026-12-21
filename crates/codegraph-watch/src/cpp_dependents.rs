@@ -7828,13 +7828,14 @@ pub(crate) mod tests {
             whole <= half * 5 / 2 && whole <= 3 * bytes,
             "handed: {half} steps for 2000 parentheses, {whole} for 4000 ({bytes} bytes)"
         );
-        let (half, receivers, _) = cost(&unread(2_000));
+        // Each byte the deeper parentheses add is read once, as code.
+        let (half, receivers, fewer) = cost(&unread(2_000));
         assert!(!receivers.contains_key("x"));
-        let (whole, receivers, _) = cost(&unread(4_000));
+        let (whole, receivers, bytes) = cost(&unread(4_000));
         assert!(!receivers.contains_key("x"));
-        assert_eq!(
-            whole, half,
-            "unread: {half} steps for 2000 parentheses, {whole} for 4000"
+        assert!(
+            whole <= half + (bytes - fewer),
+            "unread: {half} steps for 2000 parentheses, {whole} for 4000 ({fewer} and {bytes} bytes)"
         );
     }
 
