@@ -484,6 +484,8 @@ fn base_written_at(text: &str, line: i64, col: i64) -> Option<String> {
     let line = text
         .split('\n')
         .nth(usize::try_from(line).ok()?.checked_sub(1)?)?;
+    // The text is read up to the line.
+    step!(line.as_ptr() as usize - text.as_ptr() as usize);
     let rest = line.get(usize::try_from(col).ok()?..)?;
     let bytes = rest.as_bytes();
     let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
@@ -848,6 +850,7 @@ impl CppChanges {
         // Each base's file's usings, read once.
         let mut usings: HashMap<String, Usings> = HashMap::new();
         declared.close(&bases, &aliases, Some(&lookups), &mut |target, base| {
+            step!(1);
             // A base whose edge reaches the type, or reaches nothing; once
             // the type comes, one that may find it instead.
             if !target.narrowable
@@ -862,6 +865,8 @@ impl CppChanges {
             let Some(text) = text_of(&base.file) else {
                 return true;
             };
+            // The text is copied.
+            step!(text.len());
             // What the text writes at the base's column, when it names the
             // base the store holds (a parser's recovery may name another).
             let Some(written) = base_written_at(&text, base.line, base.col)
@@ -9635,6 +9640,138 @@ pub(crate) mod tests {
         assert!(
             whole <= half * 5 / 2 && whole <= 2_000 * 8,
             "{half} steps for 1000 types, {whole} for 2000"
+        );
+    }
+
+    /// A store holding the global class `Iterator` (`glob.h`) and `k`
+    /// classes `D_i` deriving from it, one a line of `bases.h` (`struct D_i :
+    /// Iterator {};`, its edge reaching the class), with the text of
+    /// `bases.h`, for [`CppChanges::touched_names`].
+    fn derived_from_global(dir: &Path, k: usize) -> (Store, String) {
+        let mut store = Store::open(&dir.join("index.db")).expect("open");
+        let node = |file: &str, qualified: String, line: i64| Node {
+            id: format!("class:{file}:{qualified}"),
+            kind: NodeKind::Struct,
+            name: qualified
+                .rsplit("::")
+                .next()
+                .unwrap_or_default()
+                .to_string(),
+            qualified_name: qualified,
+            file_path: file.to_string(),
+            language: Language::Cpp,
+            start_line: line,
+            end_line: line,
+            start_column: 0,
+            end_column: 0,
+            docstring: None,
+            signature: None,
+            visibility: None,
+            is_exported: false,
+            is_async: false,
+            is_static: false,
+            is_abstract: false,
+            decorators: Vec::new(),
+            type_parameters: Vec::new(),
+            return_type: None,
+            updated_at: 0,
+        };
+        let global = node("glob.h", "Iterator".to_string(), 1);
+        let derived: Vec<Node> = (0..k)
+            .map(|i| node("bases.h", format!("D{i:06}"), i64::try_from(i + 1).unwrap()))
+            .collect();
+        let edges: Vec<codegraph_core::types::Edge> = derived
+            .iter()
+            .map(|class| codegraph_core::types::Edge {
+                id: None,
+                source: class.id.clone(),
+                target: global.id.clone(),
+                kind: EdgeKind::Extends,
+                metadata: None,
+                line: Some(class.start_line),
+                col: Some(17),
+                provenance: None,
+            })
+            .collect();
+        store.upsert_nodes(&[global]).expect("global");
+        store.upsert_nodes(&derived).expect("derived");
+        store.insert_edges(&edges).expect("edges");
+        let text: String = (0..k)
+            .map(|i| format!("struct D{i:06} : Iterator {{}};\n"))
+            .collect();
+        (store, text)
+    }
+
+    #[test]
+    fn the_bases_of_a_name_many_types_came_under_are_told_in_proportion_to_both() {
+        // `k` namespaces each bring an `Iterator`, and `k` classes of an
+        // unchanged header derive from the global `Iterator`, which their
+        // base clauses' lookups find first: no class joins, each base told
+        // by every type that came under its name.
+        let cost = |k: usize| {
+            let dir = std::env::temp_dir().join(format!(
+                "cg-cpp-base-targets-{}-{k}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock after epoch")
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            let (mut store, text) = derived_from_global(&dir, k);
+            let file = "ns/inner/iter2.h".to_string();
+            let mut changes = CppChanges::default();
+            changes.before_change(&store, &file, true).expect("before");
+            let came: Vec<Node> = (0..k)
+                .map(|i| Node {
+                    id: format!("class:{file}:e{i}::Iterator"),
+                    kind: NodeKind::Class,
+                    name: "Iterator".to_string(),
+                    qualified_name: format!("e{i}::Iterator"),
+                    file_path: file.clone(),
+                    language: Language::Cpp,
+                    start_line: i64::try_from(i + 1).unwrap(),
+                    end_line: i64::try_from(i + 1).unwrap(),
+                    start_column: 0,
+                    end_column: 0,
+                    docstring: None,
+                    signature: None,
+                    visibility: None,
+                    is_exported: false,
+                    is_async: false,
+                    is_static: false,
+                    is_abstract: false,
+                    decorators: Vec::new(),
+                    type_parameters: Vec::new(),
+                    return_type: None,
+                    updated_at: 0,
+                })
+                .collect();
+            store.upsert_nodes(&came).expect("came");
+            changes
+                .after_change(&store, &file, true, true)
+                .expect("after");
+            STEPS.with(|steps| steps.set(0));
+            let touched = changes
+                .touched_names(&store, |path| (path == "bases.h").then(|| text.clone()))
+                .expect("touched");
+            let steps = STEPS.with(std::cell::Cell::get);
+            assert_eq!(
+                touched.declared.targets.get("Iterator").map_or(0, Vec::len),
+                k
+            );
+            let joined = touched.declared.open.len();
+            drop(store);
+            let _ = std::fs::remove_dir_all(&dir);
+            (steps, joined, text.len())
+        };
+        let (half, joined, _) = cost(300);
+        assert_eq!(joined, 0);
+        let (whole, joined, bytes) = cost(600);
+        assert_eq!(joined, 0);
+        assert!(
+            whole <= half * 5 / 2 && whole <= 4 * (bytes + 600),
+            "{half} steps for 300 bases and types, {whole} for 600 ({bytes} bytes)"
         );
     }
 
