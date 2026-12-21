@@ -10102,6 +10102,126 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_methods_one_class_gained_share_one_closure_of_its_seeds() {
+        // `ns::inner::Iterator` gains `k` methods, and an unchanged header
+        // declares `k` aliases of no class (`typedef int A_i;`), or `k`
+        // classes deriving from it: each method's seeds are the class and,
+        // with the classes, every one of them.
+        let cost = |k: usize, derived: bool| {
+            let dir = std::env::temp_dir().join(format!(
+                "cg-cpp-gained-close-{}-{k}-{derived}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock after epoch")
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            let mut store = Store::open(&dir.join("index.db")).expect("open");
+            let node = |kind: NodeKind, file: &str, qualified: String, line: usize| Node {
+                id: format!("{}:{file}:{qualified}", kind.as_str()),
+                kind,
+                name: qualified
+                    .rsplit("::")
+                    .next()
+                    .unwrap_or_default()
+                    .to_string(),
+                qualified_name: qualified,
+                file_path: file.to_string(),
+                language: Language::Cpp,
+                start_line: i64::try_from(line).unwrap(),
+                end_line: i64::try_from(line).unwrap(),
+                start_column: 0,
+                end_column: 0,
+                docstring: None,
+                signature: None,
+                visibility: None,
+                is_exported: false,
+                is_async: false,
+                is_static: false,
+                is_abstract: false,
+                decorators: Vec::new(),
+                type_parameters: Vec::new(),
+                return_type: None,
+                updated_at: 0,
+            };
+            let file = "ns/inner/iter2.h";
+            let class = node(NodeKind::Class, file, "ns::inner::Iterator".to_string(), 1);
+            store
+                .upsert_nodes(std::slice::from_ref(&class))
+                .expect("class");
+            if derived {
+                let classes: Vec<Node> = (0..k)
+                    .map(|i| node(NodeKind::Struct, "bases.h", format!("D{i:06}"), i + 1))
+                    .collect();
+                let edges: Vec<codegraph_core::types::Edge> = classes
+                    .iter()
+                    .map(|derived| codegraph_core::types::Edge {
+                        id: None,
+                        source: derived.id.clone(),
+                        target: class.id.clone(),
+                        kind: EdgeKind::Extends,
+                        metadata: None,
+                        line: Some(derived.start_line),
+                        col: Some(17),
+                        provenance: None,
+                    })
+                    .collect();
+                store.upsert_nodes(&classes).expect("classes");
+                store.insert_edges(&edges).expect("edges");
+            } else {
+                let aliases: Vec<Node> = (0..k)
+                    .map(|i| {
+                        let name = format!("A{i:06}");
+                        Node {
+                            signature: Some(format!("typedef int {name}")),
+                            ..node(NodeKind::TypeAlias, "aliases.h", name, i + 1)
+                        }
+                    })
+                    .collect();
+                store.upsert_nodes(&aliases).expect("aliases");
+            }
+            let mut changes = CppChanges::default();
+            changes.before_change(&store, file, true).expect("before");
+            let methods: Vec<Node> = (0..k)
+                .map(|i| {
+                    node(
+                        NodeKind::Method,
+                        file,
+                        format!("ns::inner::Iterator::M{i}"),
+                        i + 2,
+                    )
+                })
+                .collect();
+            store.upsert_nodes(&methods).expect("methods");
+            changes
+                .after_change(&store, file, true, true)
+                .expect("after");
+            STEPS.with(|steps| steps.set(0));
+            let touched = changes.touched_names(&store, |_| None).expect("touched");
+            let steps = STEPS.with(std::cell::Cell::get);
+            assert_eq!(touched.gained.len(), k);
+            for (method, seeds) in &touched.gained {
+                let targets = &seeds.targets["Iterator"];
+                assert_eq!(targets.len(), 1);
+                assert_eq!(targets[0].qualified, "ns::inner::Iterator");
+                assert_eq!(targets[0].members, [method.clone()].into());
+                assert_eq!(seeds.open.len(), if derived { k } else { 0 });
+            }
+            drop(store);
+            let _ = std::fs::remove_dir_all(&dir);
+            steps
+        };
+        for derived in [false, true] {
+            let (half, whole) = (cost(1_000, derived), cost(2_000, derived));
+            assert!(
+                whole <= half * 5 / 2 && whole <= 2_000 * 16,
+                "derived {derived}: {half} steps for 1000 methods, {whole} for 2000"
+            );
+        }
+    }
+
+    #[test]
     fn a_file_is_read_once_for_all_the_methods_its_receivers_class_gained() {
         let dir = std::env::temp_dir().join(format!(
             "cg-cpp-gained-reads-{}-{}",
