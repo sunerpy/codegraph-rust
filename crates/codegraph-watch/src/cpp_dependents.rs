@@ -2564,6 +2564,7 @@ fn qualified_writing<'t>(text: &'t str, offsets: &[usize]) -> Option<BTreeSet<&'
     let comment_ends = |at: usize| at >= 2 && &bytes[at - 2..at] == b"*/";
     for &at in offsets {
         let mut cursor = back(at);
+        step!(at - cursor);
         let mut first: Option<&str> = None;
         // A reading may begin at any `::` white space parts from the name
         // before it: receiver inference's declarator pattern reads
@@ -2581,6 +2582,7 @@ fn qualified_writing<'t>(text: &'t str, offsets: &[usize]) -> Option<BTreeSet<&'
                 break;
             }
             let before = back(cursor - 2);
+            step!(cursor - before);
             if comment_ends(before) || (before > 0 && bytes[before - 1] == b'>') {
                 return None;
             }
@@ -2606,6 +2608,7 @@ fn qualified_writing<'t>(text: &'t str, offsets: &[usize]) -> Option<BTreeSet<&'
             first = Some(&text[start..before]);
             right = start;
             cursor = back(start);
+            step!(before - cursor);
         }
         firsts.extend(first);
     }
@@ -6231,6 +6234,56 @@ pub(crate) mod tests {
             assert!(
                 whole <= half * 5 / 2,
                 "{half} steps for 500 qualifiers, {whole} for 1000 (stored references: {refs})"
+            );
+        }
+    }
+
+    #[test]
+    fn a_text_s_qualified_writings_are_read_back_once_however_many_names_they_qualify() {
+        // `n` writings of the seed qualifying each other, the chain after
+        // 64,000 bytes of white space (a block comment in the code views),
+        // and one with white space after each `::`: every writing's reading
+        // back reaches the chain's start.
+        let chain = |n: usize| {
+            format!(
+                "void W() {{\n  {}Iterator* a;\n}}\n",
+                "Iterator::".repeat(n - 1)
+            )
+        };
+        let led = |n: usize| {
+            format!(
+                "void W() {{\n{}{}Iterator* a;\n}}\n",
+                " ".repeat(64_000),
+                "Iterator::".repeat(n - 1)
+            )
+        };
+        let spaced = |n: usize| {
+            format!(
+                "void W() {{\n  {}Iterator* a;\n}}\n",
+                "Iterator:: ".repeat(n - 1)
+            )
+        };
+        let steps = |text: &str| {
+            let offsets: Vec<usize> = name_offsets(text, "Iterator").collect();
+            STEPS.with(|steps| steps.set(0));
+            let firsts: Option<Vec<String>> = qualified_writing(text, &offsets)
+                .map(|firsts| firsts.into_iter().map(str::to_string).collect());
+            (STEPS.with(std::cell::Cell::get), firsts)
+        };
+        for (label, shape) in [
+            ("chain", &chain as &dyn Fn(usize) -> String),
+            ("led", &led),
+            ("spaced", &spaced),
+        ] {
+            let (half, firsts) = steps(&shape(1_000));
+            assert_eq!(firsts, Some(vec!["Iterator".to_string()]), "{label}");
+            let text = shape(2_000);
+            let (whole, firsts) = steps(&text);
+            assert_eq!(firsts, Some(vec!["Iterator".to_string()]), "{label}");
+            assert!(
+                whole <= half * 5 / 2 && whole <= text.len() * 4,
+                "{label}: {half} steps for 1000 writings, {whole} for 2000 ({} bytes)",
+                text.len()
             );
         }
     }
