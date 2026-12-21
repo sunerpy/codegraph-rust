@@ -7470,6 +7470,69 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_calls_of_one_function_read_a_receiver_s_declarations_once() {
+        let mut seeds = Seeds::default();
+        seeds
+            .targets
+            .entry("Iterator".to_string())
+            .or_default()
+            .push(target("ns::inner::Iterator", "ns/inner/iter2.h"));
+        // A global `Iterator` every unqualified lookup finds first.
+        let lookups = lookups(&[("Iterator", "glob.h")]);
+        // One function declaring `it` through a namespace of its own on
+        // each of `n` lines, each line then calling through it.
+        let shape = |n: usize| {
+            let body: String = (0..n)
+                .map(|i| format!("  n{i}::Iterator* it = nullptr; it->Next();\n"))
+                .collect();
+            format!("void Walk() {{\n{body}}}\n")
+        };
+        let cost = |n: usize| {
+            let text = shape(n);
+            let lines = i64::try_from(text.lines().count()).unwrap();
+            let reads = FileReads {
+                receivers: receivers_reading(&[text.as_str()], &seeds),
+                ..FileReads::default()
+            };
+            let nodes = [FileNodes {
+                functions: vec![(1, lines, "Walk".to_string())],
+                ..FileNodes::default()
+            }];
+            let from = FromNode {
+                qualified: "Walk".to_string(),
+                is_file: false,
+                function_start: Some(1),
+            };
+            STEPS.with(|steps| steps.set(0));
+            let changed = (0..n)
+                .filter(|&i| {
+                    site_may_change(
+                        &seeds,
+                        &lookups,
+                        &reads,
+                        &nodes,
+                        "walk.cc",
+                        "it->Next",
+                        EdgeKind::Calls,
+                        Some(&from),
+                        i64::try_from(i + 2).unwrap(),
+                    )
+                })
+                .count();
+            (STEPS.with(std::cell::Cell::get), changed, text.len())
+        };
+        let (half, changed, _) = cost(1_000);
+        // No lookup of a path the declarations write finds the class.
+        assert_eq!(changed, 0);
+        let (whole, changed, bytes) = cost(2_000);
+        assert_eq!(changed, 0);
+        assert!(
+            whole <= half * 5 / 2 && whole <= bytes,
+            "{half} steps for 1000 calls, {whole} for 2000 ({bytes} bytes)"
+        );
+    }
+
+    #[test]
     fn a_chain_of_loops_reads_each_range_s_declarations_once_for_a_call() {
         let mut seeds = Seeds::default();
         seeds
