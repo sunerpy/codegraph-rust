@@ -818,6 +818,9 @@ impl CppChanges {
         // from it (whose base's lookup may find it, or no longer) and the
         // aliases naming it.
         let mut declared = Seeds::default();
+        // Each file's members by owner, before the change and after it, read
+        // once for all the types the file declares.
+        let mut owners: HashMap<(bool, &str), BTreeMap<&str, Vec<&str>>> = HashMap::new();
         for (qualified, name, file, came) in &changed_types {
             let (narrowable, macro_prefixed) = is_narrowable(qualified, &[file.as_str()], true)?;
             let held = if *came {
@@ -825,17 +828,10 @@ impl CppChanges {
             } else {
                 &self.members_before
             };
-            let inside = format!("{qualified}::");
-            let members = held
-                .get(file)
-                .into_iter()
-                .flatten()
-                .filter(|(owner, _)| {
-                    step!(1);
-                    owner == qualified || owner.starts_with(&inside)
-                })
-                .map(|(_, member)| member.clone())
-                .collect();
+            let by_owner = owners
+                .entry((*came, file.as_str()))
+                .or_insert_with(|| members_by_owner(held.get(file).map_or(&[][..], Vec::as_slice)));
+            let members = members_of_type(by_owner, qualified);
             declared
                 .targets
                 .entry(name.clone())
@@ -2751,6 +2747,43 @@ fn writes_path(text: &str, path: &str) -> bool {
 
 /// [`members_of_file`]: a file's methods, then the members of its nodes.
 type FileMembers = (BTreeSet<(String, String)>, Vec<(String, String)>);
+
+/// A file's members (`(owner's qualified name, name)`, [`members_of_file`])
+/// by owner, for the lookups of all the types the file declares
+/// ([`members_of_type`]).
+fn members_by_owner(members: &[(String, String)]) -> BTreeMap<&str, Vec<&str>> {
+    let mut by_owner: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (owner, member) in members {
+        step!(1);
+        by_owner
+            .entry(owner.as_str())
+            .or_default()
+            .push(member.as_str());
+    }
+    by_owner
+}
+
+/// The members of the type `qualified` among a file's
+/// ([`members_by_owner`]): its own and those of the scopes inside it, whose
+/// owners sort right after `qualified::`.
+fn members_of_type(by_owner: &BTreeMap<&str, Vec<&str>>, qualified: &str) -> BTreeSet<String> {
+    let inside = format!("{qualified}::");
+    by_owner
+        .get(qualified)
+        .into_iter()
+        .chain(
+            by_owner
+                .range::<&str, _>(inside.as_str()..)
+                .take_while(|(owner, _)| owner.starts_with(&inside))
+                .map(|(_, members)| members),
+        )
+        .flatten()
+        .map(|member| {
+            step!(1);
+            (*member).to_string()
+        })
+        .collect()
+}
 
 /// What a changed C/C++ file holds for the site lanes, as the store holds
 /// it: `(owner's qualified name, method name)` of each method it declares
@@ -8415,6 +8448,43 @@ pub(crate) mod tests {
             names > DIFFERENTIAL_CASES / 50 && stripped > DIFFERENTIAL_CASES / 200,
             "{names} names, {stripped} past parentheses or `*`s"
         );
+    }
+
+    #[test]
+    fn a_type_s_members_by_owner_are_those_its_owners_filter_gives() {
+        // Owners of random scopes, some the type's, some inside it, some
+        // sharing its prefix without a `::` (`a::bc`, `a:`): the members
+        // looked up by owner are those the owners' filter gives.
+        let scopes = [
+            "a", "a::b", "a::bc", "a::b::c", "ab", "a:", "a::", "b", "", "a::b::",
+        ];
+        let mut texts = RandomTexts(0x6a09_e667_f3bc_c908);
+        let mut found = 0usize;
+        for _ in 0..DIFFERENTIAL_CASES / 10 {
+            let count = usize::try_from(texts.next()).unwrap_or(0) % 12;
+            let members: Vec<(String, String)> = (0..count)
+                .map(|i| {
+                    let at = usize::try_from(texts.next()).unwrap_or(0) % scopes.len();
+                    (scopes[at].to_string(), format!("m{i}"))
+                })
+                .collect();
+            let by_owner = members_by_owner(&members);
+            for qualified in scopes {
+                let inside = format!("{qualified}::");
+                let filtered: BTreeSet<String> = members
+                    .iter()
+                    .filter(|(owner, _)| owner == qualified || owner.starts_with(&inside))
+                    .map(|(_, member)| member.clone())
+                    .collect();
+                found += filtered.len();
+                assert_eq!(
+                    members_of_type(&by_owner, qualified),
+                    filtered,
+                    "{members:?} {qualified:?}"
+                );
+            }
+        }
+        assert!(found > DIFFERENTIAL_CASES / 2, "{found} members found");
     }
 
     #[test]
