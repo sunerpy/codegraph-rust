@@ -3768,6 +3768,8 @@ impl Lookups {
                 .sure
                 .iter()
                 .filter(|(_, directive, path)| {
+                    // A using told.
+                    step!(1);
                     let global = path.starts_with("::");
                     let path = path.trim_start_matches("::");
                     let spelled: &[&str] = if *directive {
@@ -9411,6 +9413,76 @@ pub(crate) mod tests {
                 "{label}: {half_kept} answers kept for 1000 declarations and calls, {whole_kept} for 2000"
             );
         }
+    }
+
+    #[test]
+    fn calls_past_usings_of_classes_found_first_tell_each_using_once() {
+        let mut seeds = Seeds::default();
+        seeds
+            .targets
+            .entry("Iterator".to_string())
+            .or_default()
+            .push(target("ns::inner::Iterator", "ns/inner/iter2.h"));
+        // One function declaring `it` through the bare name on each of `n`
+        // lines, each followed by a using-directive of a namespace holding
+        // an unchanged `Iterator`, which the lookup finds first from the
+        // next line on, and a call through it.
+        let cost = |n: usize| {
+            let held: Vec<(String, String)> = (0..n)
+                .map(|i| (format!("u{i}::Iterator"), "held.h".to_string()))
+                .collect();
+            let held: Vec<(&str, &str)> = held
+                .iter()
+                .map(|(qualified, file)| (qualified.as_str(), file.as_str()))
+                .collect();
+            let lookups = lookups(&held);
+            let body: String = (0..n)
+                .map(|i| {
+                    format!("  Iterator* it = nullptr;\n  using namespace u{i};\n  it->Next();\n")
+                })
+                .collect();
+            let text = format!("void Walk() {{\n{body}}}\n");
+            let reads = FileReads {
+                receivers: receivers_reading(&[text.as_str()], &seeds),
+                usings: Arc::new(usings_of(&text)),
+                ..FileReads::default()
+            };
+            let nodes = [FileNodes {
+                functions: vec![(1, i64::try_from(3 * n + 2).unwrap(), "Walk".to_string())],
+                ..FileNodes::default()
+            }];
+            let from = FromNode {
+                qualified: "Walk".to_string(),
+                is_file: false,
+                function_start: Some(1),
+            };
+            STEPS.with(|steps| steps.set(0));
+            let changed = (0..n)
+                .filter(|&i| {
+                    site_may_change(
+                        &seeds,
+                        &lookups,
+                        &reads,
+                        &nodes,
+                        "walk.cc",
+                        "it->Next",
+                        EdgeKind::Calls,
+                        Some(&from),
+                        i64::try_from(3 * i + 4).unwrap(),
+                    )
+                })
+                .count();
+            (STEPS.with(std::cell::Cell::get), changed, text.len())
+        };
+        let (half, changed, _) = cost(1_000);
+        // Each call is past the first using, whose class comes first.
+        assert_eq!(changed, 0);
+        let (whole, changed, bytes) = cost(2_000);
+        assert_eq!(changed, 0);
+        assert!(
+            whole <= half * 5 / 2 && whole <= bytes,
+            "{half} steps for 1000 usings and calls, {whole} for 2000 ({bytes} bytes)"
+        );
     }
 
     #[test]
