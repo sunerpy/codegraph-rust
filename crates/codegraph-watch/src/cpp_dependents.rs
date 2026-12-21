@@ -3042,6 +3042,9 @@ pub(crate) struct FileReads {
     ranges: std::cell::RefCell<HashMap<RangeKey, NameReads>>,
     /// What the declarations of a receiver give a call ([`site_may_change`]).
     sites: std::cell::RefCell<HashMap<SiteKey, NameReads>>,
+    /// Each name's declarations as [`may_read`] tells them apart, built on
+    /// first use ([`FileReads::name_index`]).
+    names: std::cell::RefCell<HashMap<String, std::rc::Rc<NameIndex>>>,
 }
 
 /// The range, the calling node (its name and first line) and the depth the
@@ -3054,6 +3057,20 @@ type RangeKey = (String, String, Option<i64>, u32);
 type SiteKey = (String, String, Option<i64>, bool, usize);
 
 impl FileReads {
+    /// The [`NameIndex`] of `word`'s declarations, with `nodes` the texts'
+    /// (the same for every call on one `FileReads`).
+    fn name_index(&self, nodes: &[FileNodes], word: &str) -> std::rc::Rc<NameIndex> {
+        if let Some(index) = self.names.borrow().get(word) {
+            return std::rc::Rc::clone(index);
+        }
+        let givens = self.receivers.get(word).map_or(&[][..], Vec::as_slice);
+        let index = std::rc::Rc::new(NameIndex::of(nodes, word, givens));
+        self.names
+            .borrow_mut()
+            .insert(word.to_string(), std::rc::Rc::clone(&index));
+        index
+    }
+
     /// Whether some path `reading` writes may be found otherwise from
     /// `scope` (the calling node's; with the scope around it, through
     /// [`FileReads::loose`], for an `auto` loop's element when `loose`),
@@ -3484,7 +3501,10 @@ impl FileNodes {
 /// gives nothing, unless it is that function's own name (a return type a
 /// member access reads). A line in no function (a data member's, which a
 /// class's members are read from wherever they are, or a global's) and a
-/// call from no function are taken as maybe read.
+/// call from no function are taken as maybe read. The site tests read it
+/// through each name's [`NameIndex`] and [`NameReads`], for all of a
+/// node's calls at once; this is the tests' account of what they read.
+#[cfg(test)]
 fn may_read(
     nodes: &[FileNodes],
     from: Option<&FromNode>,
@@ -3693,25 +3713,23 @@ fn site_may_change(
             from.is_file,
             sure,
         );
-        let known = reads.sites.borrow().get(&key).copied();
-        let read = known.unwrap_or_else(|| {
-            let givens = reads.receivers.get(*head).map_or(&[][..], Vec::as_slice);
-            let read = name_reads(nodes, from, head, givens, |reading| {
-                reading.any
-                    || reads.paths_may_change(reading, scope, sure, false, || {
-                        reading
-                            .written
-                            .iter()
-                            .any(|written| written_may_change(written, scope, None))
-                    })
-                    || reading.elements.iter().any(|element| {
-                        element_may_change(seeds, lookups, reads, nodes, file, from, element, 0)
-                    })
-            });
-            reads.sites.borrow_mut().insert(key, read);
-            read
+        let givens = reads.receivers.get(*head).map_or(&[][..], Vec::as_slice);
+        let index = reads.name_index(nodes, head);
+        let mut read = reads.sites.borrow_mut().remove(&key).unwrap_or_default();
+        let (_, changes) = read.read(&index, givens, from, line, |reading| {
+            reading.any
+                || reads.paths_may_change(reading, scope, sure, false, || {
+                    reading
+                        .written
+                        .iter()
+                        .any(|written| written_may_change(written, scope, None))
+                })
+                || reading.elements.iter().any(|element| {
+                    element_may_change(seeds, lookups, reads, nodes, file, from, element, 0)
+                })
         });
-        read.changes(line)
+        reads.sites.borrow_mut().insert(key, read);
+        changes
     })
 }
 
@@ -3761,133 +3779,227 @@ fn element_may_change(
         from.function_start,
         depth,
     );
-    let known = reads.ranges.borrow().get(&key).copied();
-    let read = known.unwrap_or_else(|| {
-        let read = range_reads(seeds, lookups, reads, nodes, file, from, range, depth);
-        reads.ranges.borrow_mut().insert(key, read);
-        read
+    let givens = reads
+        .receivers
+        .get(range.as_str())
+        .map_or(&[][..], Vec::as_slice);
+    let index = reads.name_index(nodes, range);
+    let mut read = reads.ranges.borrow_mut().remove(&key).unwrap_or_default();
+    let (reached, changes) = read.read(&index, givens, from, *line, |reading| {
+        range_reading_may_change(seeds, lookups, reads, nodes, file, from, reading, depth)
     });
-    !read.reads(*line) || read.changes(*line)
+    reads.ranges.borrow_mut().insert(key, read);
+    !reached || changes
 }
 
-/// What the declarations of a name give a call from one node, for a call
-/// (or a loop) on any line: [`may_read`] reads a declaration from every
-/// line, or only from its own line on (one of the calling function's, or of
-/// its class's body, in the file), or never; so the declarations a call on a
-/// line reads are those read from every line and those read from their lines
-/// on up to its own, and a later call reads all an earlier one does. Whether
-/// one may change is told with no line: a site's lookup reads its line only
-/// for the sure usings before it, which the key holds
-/// ([`FileReads::sites`]); a loop's element is looked up from where its
-/// range is declared, past no sure using ([`FileReads::loose`],
+/// How [`may_read`] tells a name's declarations apart for the calls from
+/// any function ([`NameReads`]): read by every such call (one in a text
+/// with no nodes, or on a line no function holds but one named as the
+/// name), or held by the classes whose bodies hold its line, and the file's
+/// own ones by line. Indexes into the name's [`Given`]s.
+#[derive(Debug, Default)]
+struct NameIndex {
+    /// Read by a call from any function, from every line.
+    free: Vec<usize>,
+    /// The file's own others, by line.
+    own: Vec<usize>,
+    /// For each class whose body holds one of the others, the file's own
+    /// ones it holds, by line, and the headers' ones.
+    classes: HashMap<String, (Vec<usize>, Vec<usize>)>,
+}
+
+impl NameIndex {
+    fn of(nodes: &[FileNodes], word: &str, givens: &[Given]) -> Self {
+        let mut out = Self::default();
+        for (index, given) in givens.iter().enumerate() {
+            step!(1);
+            let Some(text) = nodes.get(given.text) else {
+                out.free.push(index);
+                continue;
+            };
+            let (functions, classes) = text.at_line(given.line);
+            if !functions
+                .iter()
+                .any(|&function| text.functions[function].2 != word)
+            {
+                out.free.push(index);
+                continue;
+            }
+            for &class in classes {
+                let (own, other) = out
+                    .classes
+                    .entry(text.classes[class].2.clone())
+                    .or_default();
+                if given.text == 0 {
+                    own.push(index);
+                } else {
+                    other.push(index);
+                }
+            }
+            if given.text == 0 {
+                out.own.push(index);
+            }
+        }
+        let line = |index: &usize| givens[*index].line;
+        out.own.sort_by_key(line);
+        for (own, _) in out.classes.values_mut() {
+            own.sort_by_key(line);
+        }
+        out
+    }
+}
+
+/// What the declarations of a name give the calls from one node, told for
+/// a call (or a loop) on any line ([`NameReads::read`]): [`may_read`] reads
+/// a declaration from every line (a free one, [`NameIndex`], or a header's
+/// in a class body of the caller's class), or only from its own line on (one
+/// of the file's own from the calling function's first line on, or in a
+/// class body of the caller's class before it), or never. So a call on a
+/// line reads those read from every line and those read from their lines on
+/// up to its own, and a later call reads all an earlier one does; the latter
+/// are told in line order up to the latest call asked, once, and up to the
+/// first that may change. Whether one may change is told with no line: a
+/// site's lookup reads its line only for the sure usings before it, which
+/// the key holds ([`FileReads::sites`]); a loop's element is looked up from
+/// where its range is declared, past no sure using ([`FileReads::loose`],
 /// [`element_may_change`]).
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default)]
 struct NameReads {
-    /// A declaration read from every line.
+    started: bool,
+    /// A declaration read from every line, and one of those that may change.
     always: bool,
-    /// One of those that may change.
     always_changes: bool,
-    /// The first line of a declaration read from its line on.
+    /// The next of the class's own declarations before the calling
+    /// function's first line to tell, where they end, and the next of the
+    /// file's own from that line on.
+    class_at: usize,
+    class_end: usize,
+    own_at: usize,
+    /// The first line of one read from its line on told, and of one of those
+    /// that may change.
     first: Option<i64>,
-    /// The first line of one of those that may change.
     first_change: Option<i64>,
 }
 
 impl NameReads {
-    /// Whether a call on `line` reads a declaration.
-    fn reads(&self, line: i64) -> bool {
-        self.always || self.first.is_some_and(|first| first <= line)
-    }
-
-    /// Whether a call on `line` reads one that may change.
-    fn changes(&self, line: i64) -> bool {
-        self.always_changes || self.first_change.is_some_and(|first| first <= line)
-    }
-}
-
-/// [`NameReads`] of the declarations `givens` of `word` for a call from
-/// `from`, `may_change` telling whether one's readings may change.
-fn name_reads(
-    nodes: &[FileNodes],
-    from: &FromNode,
-    word: &str,
-    givens: &[Given],
-    may_change: impl Fn(&Readings) -> bool,
-) -> NameReads {
-    let mut out = NameReads::default();
-    let mut from_line: Vec<&Given> = Vec::new();
-    for given in givens {
-        step!(1);
-        if may_read(nodes, Some(from), word, given, i64::MIN) {
-            out.always = true;
-            out.always_changes = out.always_changes || may_change(&given.readings);
-        } else if may_read(nodes, Some(from), word, given, i64::MAX) {
-            out.first = Some(out.first.map_or(given.line, |first| first.min(given.line)));
-            from_line.push(given);
+    /// Whether a call from `from` on `line` reads a declaration of the name
+    /// (`index`, `givens`), and whether it reads one `may_change` tells may
+    /// change.
+    fn read(
+        &mut self,
+        index: &NameIndex,
+        givens: &[Given],
+        from: &FromNode,
+        line: i64,
+        may_change: impl Fn(&Readings) -> bool,
+    ) -> (bool, bool) {
+        // From no function, every declaration is read.
+        let Some(start) = from.function_start else {
+            if !self.started {
+                self.started = true;
+                self.always = !givens.is_empty();
+                self.always_changes = givens.iter().any(|given| {
+                    step!(1);
+                    may_change(&given.readings)
+                });
+            }
+            return (self.always, self.always_changes);
+        };
+        let held = index.classes.get(parent_scope(&from.qualified));
+        let (held_own, held_other) = held.map_or((&[][..], &[][..]), |(own, other)| {
+            (own.as_slice(), other.as_slice())
+        });
+        if !self.started {
+            self.started = true;
+            self.always = !index.free.is_empty() || !held_other.is_empty();
+            self.always_changes = index.free.iter().chain(held_other).any(|&at| {
+                step!(1);
+                may_change(&givens[at].readings)
+            });
+            self.class_end = held_own.partition_point(|&at| givens[at].line < start);
+            self.own_at = index.own.partition_point(|&at| givens[at].line < start);
         }
+        if !self.always_changes {
+            while self.first_change.is_none() {
+                let next = if self.class_at < self.class_end {
+                    held_own[self.class_at]
+                } else if let Some(&at) = index.own.get(self.own_at) {
+                    at
+                } else {
+                    break;
+                };
+                let given = &givens[next];
+                if given.line > line {
+                    break;
+                }
+                step!(1);
+                if self.class_at < self.class_end {
+                    self.class_at += 1;
+                } else {
+                    self.own_at += 1;
+                }
+                self.first.get_or_insert(given.line);
+                if may_change(&given.readings) {
+                    self.first_change = Some(given.line);
+                }
+            }
+        }
+        let by = |first: Option<i64>| first.is_some_and(|first| first <= line);
+        (
+            self.always || by(self.first),
+            self.always_changes || by(self.first_change),
+        )
     }
-    if !out.always_changes {
-        from_line.sort_by_key(|given| given.line);
-        out.first_change = from_line
-            .iter()
-            .find(|given| may_change(&given.readings))
-            .map(|given| given.line);
-    }
-    out
 }
 
-/// [`NameReads`] of `range` for a call from `from` (a function's node) at
-/// `depth`: whether one of its declarations' readings is any, no
-/// sequence's element, a path found otherwise or an element that may
-/// change.
+/// Whether a reading of a range's declaration, for a call from `from` (a
+/// function's node) with the range read at `depth`, may change the loop's
+/// element: it is any, no sequence's element, a path it writes is found
+/// otherwise, or an element it has may.
 #[allow(clippy::too_many_arguments)]
-fn range_reads(
+fn range_reading_may_change(
     seeds: &Seeds,
     lookups: &Lookups,
     reads: &FileReads,
     nodes: &[FileNodes],
     file: &str,
     from: &FromNode,
-    range: &str,
+    reading: &Readings,
     depth: u32,
-) -> NameReads {
+) -> bool {
     debug_assert!(reads.loose.sure.is_empty());
     let scopes = [from.qualified.as_str(), parent_scope(&from.qualified)];
-    let may_change = |reading: &Readings| {
-        reading.any
-            || reading.non_element
-            || reads.paths_may_change(reading, &from.qualified, 0, true, || {
-                reading.written.iter().any(|written| {
-                    step!(1);
-                    let name = written
-                        .rsplit("::")
-                        .map(str::trim)
-                        .find(|segment| !segment.is_empty())
-                        .unwrap_or_default();
-                    seeds.open.contains(name)
-                        || seeds.targets.get(name).is_some_and(|targets| {
-                            targets.iter().any(|target| {
-                                scopes.iter().any(|scope| {
-                                    lookups.may_find(
-                                        target,
-                                        written,
-                                        scope,
-                                        file,
-                                        i64::MAX,
-                                        &reads.loose,
-                                        None,
-                                    )
-                                })
+    reading.any
+        || reading.non_element
+        || reads.paths_may_change(reading, &from.qualified, 0, true, || {
+            reading.written.iter().any(|written| {
+                step!(1);
+                let name = written
+                    .rsplit("::")
+                    .map(str::trim)
+                    .find(|segment| !segment.is_empty())
+                    .unwrap_or_default();
+                seeds.open.contains(name)
+                    || seeds.targets.get(name).is_some_and(|targets| {
+                        targets.iter().any(|target| {
+                            scopes.iter().any(|scope| {
+                                lookups.may_find(
+                                    target,
+                                    written,
+                                    scope,
+                                    file,
+                                    i64::MAX,
+                                    &reads.loose,
+                                    None,
+                                )
                             })
                         })
-                })
+                    })
             })
-            || reading.elements.iter().any(|inner| {
-                element_may_change(seeds, lookups, reads, nodes, file, from, inner, depth + 1)
-            })
-    };
-    let givens = reads.receivers.get(range).map_or(&[][..], Vec::as_slice);
-    name_reads(nodes, from, range, givens, may_change)
+        })
+        || reading.elements.iter().any(|inner| {
+            element_may_change(seeds, lookups, reads, nodes, file, from, inner, depth + 1)
+        })
 }
 
 /// [`Usings`] of `texts` together, none of them surely read.
@@ -4083,6 +4195,7 @@ fn declared_type_reads(
                     paths: std::cell::RefCell::default(),
                     ranges: std::cell::RefCell::default(),
                     sites: std::cell::RefCell::default(),
+                    names: std::cell::RefCell::default(),
                 },
             );
         }
@@ -4360,6 +4473,7 @@ fn gained_method_sites(
                 paths: std::cell::RefCell::default(),
                 ranges: std::cell::RefCell::default(),
                 sites: std::cell::RefCell::default(),
+                names: std::cell::RefCell::default(),
             });
             if site_may_change(
                 classes,
