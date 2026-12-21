@@ -12974,6 +12974,69 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_lookup_s_first_using_is_told_in_proportion_to_its_scopes_and_usings() {
+        // A file writes `k` using-directives of namespaces holding nothing,
+        // then `k` functions each in its own namespace look `Iterator` up
+        // (`ns::inner::Iterator` came; `g::Iterator` is unchanged): no
+        // directive spells a class the lookups find, so each finds the
+        // target from every line. With `u_last::Iterator` unchanged, the
+        // last directive spells it from every scope, and with
+        // `m_i::u_last::Iterator` too, from each function's namespace a
+        // second class: each lookup finds the target up to that line.
+        let target = target("ns::inner::Iterator", "ns/inner/iter2.h");
+        let cost = |k: usize, spelled: usize| {
+            let text: String = (0..k)
+                .map(|i| format!("using namespace u{i:06};\n"))
+                .collect();
+            let usings = usings_of(&text);
+            let last = format!("u{:06}", k - 1);
+            let mut unchanged: Vec<String> = vec!["g::Iterator".to_string()];
+            if spelled > 0 {
+                unchanged.push(format!("{last}::Iterator"));
+            }
+            if spelled > 1 {
+                unchanged.extend((0..k).map(|i| format!("m{i:06}::{last}::Iterator")));
+            }
+            let unchanged: Vec<(&str, &str)> = unchanged
+                .iter()
+                .map(|qualified| (qualified.as_str(), "glob.h"))
+                .collect();
+            let lookups = lookups(&unchanged);
+            STEPS.with(|steps| steps.set(0));
+            let untils: Vec<Option<i64>> = (0..k)
+                .map(|i| {
+                    lookups.may_find_until(
+                        &target,
+                        "Iterator",
+                        &format!("m{i:06}::W"),
+                        "walk.cc",
+                        &usings,
+                        None,
+                    )
+                })
+                .collect();
+            (STEPS.with(std::cell::Cell::get), untils)
+        };
+        for spelled in 0..3 {
+            let line = |k: usize| {
+                if spelled == 0 {
+                    i64::MAX
+                } else {
+                    i64::try_from(k).unwrap()
+                }
+            };
+            let (half, untils) = cost(1_000, spelled);
+            assert!(untils.iter().all(|until| *until == Some(line(1_000))));
+            let (whole, untils) = cost(2_000, spelled);
+            assert!(untils.iter().all(|until| *until == Some(line(2_000))));
+            assert!(
+                whole <= half * 5 / 2 && whole <= 2_000 * 40,
+                "spelled {spelled}: {half} steps for 1000 scopes and usings, {whole} for 2000"
+            );
+        }
+    }
+
+    #[test]
     fn a_construction_may_pick_a_class_as_the_owner_choice_reads_it() {
         let held = lookups(&[("leveldb::Slice", "include/slice.h")]);
         let probe = target("leveldb::cgprobe::Slice", "include/env.h");
