@@ -658,6 +658,156 @@ int draw() => Bar.zero().v + Point(1, 2).sum() + Spot.at(Offset()).hashCode + Pi
     checks.done(graph);
 }
 
+/// Extension types whose header names a constructor or type parameters
+/// (`extension type const Meters.of(…)`, `extension type Wrap<T>(…)`): the
+/// type is named by its identifier alone, as upstream names it, and a named
+/// representation is the type's named constructor, as a class's named
+/// primary constructor is (`class const Origin.zero(…)`). KEEP-RUST: upstream
+/// mints no node for the representation's name, so `Meters.of(…)` stays
+/// unresolved there.
+#[test]
+fn dart_an_extension_type_is_named_by_its_type_and_its_named_representation_constructs_it() {
+    let project = index(&[
+        ("pubspec.yaml", "name: app\n"),
+        (
+            "lib/types.dart",
+            "extension type const Meters.of(final double value) {}
+
+extension type Wrap<T>(T value) {}
+
+extension type const Token._(String raw) {}
+
+extension type Yards._(int v) {
+  factory Yards.parse(String s) => Yards._(int.parse(s));
+}
+",
+        ),
+        (
+            "lib/use.dart",
+            "import 'types.dart';
+
+Meters total(Meters a) => Meters.of(a.value + 1);
+
+Wrap<int> wrap(int x) => Wrap(x);
+
+Token? keep(Token t) => t;
+
+Yards yards(String s) => Yards.parse(s);
+",
+        ),
+    ]);
+    let graph = project.graph();
+    // The qualified names the `kind` edges from the node `file:qualified_name`
+    // reach, or a line saying there is no such node.
+    let names = |file: &str, qualified_name: &str, kind: &str| -> Vec<String> {
+        let from: Vec<&NodeRow> = graph
+            .nodes
+            .iter()
+            .filter(|n| {
+                n.file_path == file && n.qualified_name == qualified_name && n.kind != "import"
+            })
+            .collect();
+        let [from] = from.as_slice() else {
+            return vec![format!("{} nodes {qualified_name}", from.len())];
+        };
+        let mut found: Vec<String> = graph
+            .edges
+            .iter()
+            .filter(|e| e.source == from.id && e.kind == kind)
+            .filter_map(|e| graph.node(&e.target))
+            .map(|n| n.qualified_name.clone())
+            .collect();
+        found.sort();
+        found.dedup();
+        found
+    };
+    let mut checks = Checks::default();
+    let mut declared: Vec<String> = graph
+        .nodes
+        .iter()
+        .filter(|n| {
+            n.file_path == "lib/types.dart" && matches!(n.kind.as_str(), "class" | "method")
+        })
+        .map(|n| format!("{} {}", n.kind, n.qualified_name))
+        .collect();
+    declared.sort();
+    checks.eq(
+        "types.dart",
+        declared,
+        strings(&[
+            "class Meters",
+            "class Token",
+            "class Wrap",
+            "class Yards",
+            "method Meters::of",
+            "method Token::_",
+            "method Yards::_",
+            "method Yards::parse",
+        ]),
+    );
+    for (label, file, from, kind, want) in [
+        (
+            "Yards::parse calls",
+            "lib/types.dart",
+            "Yards::parse",
+            "calls",
+            &["Yards::_"][..],
+        ),
+        (
+            "total references",
+            "lib/use.dart",
+            "total",
+            "references",
+            &["Meters"],
+        ),
+        (
+            "total calls",
+            "lib/use.dart",
+            "total",
+            "calls",
+            &["Meters::of"],
+        ),
+        (
+            "wrap references",
+            "lib/use.dart",
+            "wrap",
+            "references",
+            &["Wrap"],
+        ),
+        (
+            "wrap instantiates",
+            "lib/use.dart",
+            "wrap",
+            "instantiates",
+            &["Wrap"],
+        ),
+        (
+            "keep references",
+            "lib/use.dart",
+            "keep",
+            "references",
+            &["Token"],
+        ),
+        (
+            "yards references",
+            "lib/use.dart",
+            "yards",
+            "references",
+            &["Yards"],
+        ),
+        (
+            "yards calls",
+            "lib/use.dart",
+            "yards",
+            "calls",
+            &["Yards::parse"],
+        ),
+    ] {
+        checks.eq(label, names(file, from, kind), strings(want));
+    }
+    checks.done(graph);
+}
+
 // ----- dart-generic-constructor-calls (#3406) ------------------------------
 
 /// Upstream #3406: a named constructor called with type arguments links
