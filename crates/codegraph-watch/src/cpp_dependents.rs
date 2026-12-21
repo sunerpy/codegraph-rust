@@ -11059,6 +11059,98 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_aliases_deep_in_namespaces_are_told_in_proportion_to_their_scopes_and_paths() {
+        // `T` comes in `a::…::a` (`d` segments), and `n` aliases in
+        // `q::…::q` (`d` segments) each write `b::a::…::a::T` (`d - 1`
+        // `a`s): no scope around an alias joined to a run of the names its
+        // declaration writes is the target, so none joins. An alias in
+        // `a::…::a` (`k` segments) writing the rest of the target's path, a
+        // path ending in it, or the whole of it with a leading `::`, joins;
+        // one writing a segment too few, or one in a scope that is no prefix
+        // of the target's, does not.
+        let deep = |segment: &str, k: usize| vec![segment; k].join("::");
+        let seeds = |d: usize| Seeds {
+            targets: [(
+                "T".to_string(),
+                vec![target(&format!("{}::T", deep("a", d)), "deep.h")],
+            )]
+            .into(),
+            open: Arc::default(),
+            qualified: std::sync::OnceLock::new(),
+        };
+        let cost = |n: usize, d: usize| {
+            let aliases: Vec<(String, String, String)> = (0..n)
+                .map(|i| {
+                    let name = format!("X{i:06}");
+                    (
+                        format!("{}::{name}", deep("q", d)),
+                        name.clone(),
+                        format!("typedef b::{}::T {name}", deep("a", d - 1)),
+                    )
+                })
+                .collect();
+            let mut closed = seeds(d);
+            STEPS.with(|steps| steps.set(0));
+            closed.close(&[], &aliases, None, &mut |_, _| true);
+            let bytes: usize = aliases
+                .iter()
+                .map(|(qualified, _, declaration)| qualified.len() + declaration.len())
+                .sum();
+            (STEPS.with(std::cell::Cell::get), closed.open.len(), bytes)
+        };
+        let (half, joined, _) = cost(4, 40);
+        assert_eq!(joined, 0);
+        let (many, joined, many_bytes) = cost(8, 40);
+        assert_eq!(joined, 0);
+        let (deeper, joined, deeper_bytes) = cost(4, 80);
+        assert_eq!(joined, 0);
+        assert!(
+            many <= half * 5 / 2
+                && deeper <= half * 5 / 2
+                && many <= 4 * many_bytes
+                && deeper <= 4 * deeper_bytes,
+            "{half} steps for 4 aliases 40 deep, {many} for 8 ({many_bytes} bytes), \
+             {deeper} for 4 aliases 80 deep ({deeper_bytes} bytes)"
+        );
+        let joins = |scope: String, written: String| {
+            let mut closed = seeds(40);
+            let alias = (
+                if scope.is_empty() {
+                    "A".to_string()
+                } else {
+                    format!("{scope}::A")
+                },
+                "A".to_string(),
+                format!("typedef {written} A"),
+            );
+            closed.close(&[], &[alias], None, &mut |_, _| true);
+            closed.open.contains("A")
+        };
+        for k in [0, 1, 20, 39, 40] {
+            let rest = format!("{}::T", deep("a", 40 - k))
+                .trim_start_matches("::")
+                .to_string();
+            assert!(joins(deep("a", k), rest.clone()), "{k} past a::…::a");
+            assert!(
+                joins(deep("a", k), format!("b::{rest}")),
+                "{k} ending in it"
+            );
+            assert!(
+                joins(deep("a", k), format!("::{}::T", deep("a", 40))),
+                "{k} past ::"
+            );
+            if k > 0 {
+                let short = rest.split_once("::").map_or("", |(_, short)| short);
+                assert!(
+                    !joins(deep("a", k), short.to_string()),
+                    "{k} a segment short"
+                );
+                assert!(!joins(deep("q", k), rest.clone()), "{k} in q::…::q");
+            }
+        }
+    }
+
+    #[test]
     fn a_type_s_members_by_owner_are_those_its_owners_filter_gives() {
         // Owners of random scopes, some the type's, some inside it, some
         // sharing its prefix without a `::` (`a::bc`, `a:`): the members
