@@ -7546,6 +7546,79 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_calls_of_many_functions_read_their_own_declarations() {
+        let mut seeds = Seeds::default();
+        seeds
+            .targets
+            .entry("Iterator".to_string())
+            .or_default()
+            .push(target("ns::inner::Iterator", "ns/inner/iter2.h"));
+        // A global `Iterator` every unqualified lookup finds first.
+        let lookups = lookups(&[("Iterator", "glob.h")]);
+        // `n` functions, each declaring `it` through a namespace of its own
+        // and calling through it; and `n` functions, each declaring a range
+        // `v` of its own and calling through a loop over it.
+        let calls = |i: usize| format!("  n{i}::Iterator* it = nullptr;\n  it->Next();\n");
+        let loops = |i: usize| {
+            format!("  std::vector<n{i}::Iterator*> v;\n  for (auto* x : v) x->Next();\n")
+        };
+        for (label, body, name) in [
+            ("calls", &calls as &dyn Fn(usize) -> String, "it->Next"),
+            ("loops", &loops, "x->Next"),
+        ] {
+            let cost = |n: usize| {
+                let text: String = (0..n)
+                    .map(|i| format!("void W{i}() {{\n{}}}\n", body(i)))
+                    .collect();
+                let reads = FileReads {
+                    receivers: receivers_reading(&[text.as_str()], &seeds),
+                    ..FileReads::default()
+                };
+                // Function `i` takes lines 4i + 1 to 4i + 4, its call on the
+                // third.
+                let line = |i: usize| i64::try_from(4 * i).unwrap();
+                let nodes = [FileNodes {
+                    functions: (0..n)
+                        .map(|i| (line(i) + 1, line(i) + 4, format!("W{i}")))
+                        .collect(),
+                    ..FileNodes::default()
+                }];
+                STEPS.with(|steps| steps.set(0));
+                let changed = (0..n)
+                    .filter(|&i| {
+                        let from = FromNode {
+                            qualified: format!("W{i}"),
+                            is_file: false,
+                            function_start: Some(line(i) + 1),
+                        };
+                        site_may_change(
+                            &seeds,
+                            &lookups,
+                            &reads,
+                            &nodes,
+                            "walk.cc",
+                            name,
+                            EdgeKind::Calls,
+                            Some(&from),
+                            line(i) + 3,
+                        )
+                    })
+                    .count();
+                (STEPS.with(std::cell::Cell::get), changed, text.len())
+            };
+            let (half, changed, _) = cost(1_000);
+            // No lookup of a path the declarations write finds the class.
+            assert_eq!(changed, 0, "{label}");
+            let (whole, changed, bytes) = cost(2_000);
+            assert_eq!(changed, 0, "{label}");
+            assert!(
+                whole <= half * 5 / 2 && whole <= bytes,
+                "{label}: {half} steps for 1000 functions, {whole} for 2000 ({bytes} bytes)"
+            );
+        }
+    }
+
+    #[test]
     fn a_chain_of_loops_reads_each_range_s_declarations_once_for_a_call() {
         let mut seeds = Seeds::default();
         seeds
