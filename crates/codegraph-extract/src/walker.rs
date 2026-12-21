@@ -6252,19 +6252,37 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
     /// x)` (upstream #3406), is the type's named constructor, as
     /// `Point.origin(…)` in its body would be: a method named `origin` that
     /// returns the type, which a call `Point.origin(…)` links. An unnamed
-    /// one, like `Point()`, mints no node.
+    /// one, like `Point()`, mints no node. An extension type's named
+    /// representation, `extension type const Meters.of(final double value)`,
+    /// is one too: its node spans `.of(final double value)`, as a class's
+    /// spans `.origin(final int x)`, where the resolver reads it as a
+    /// constructor.
     fn extract_dart_named_primary_ctor(&mut self, node: SyntaxNode<'tree>, type_name: &str) {
         if self.spec.language() != Language::Dart {
             return;
         }
-        let Some(ctor) = crate::lang::dart_primary_constructor(node) else {
-            return;
-        };
-        let Some(name) = child_by_field(ctor, "name").filter(|name| name.kind() == "identifier")
-        else {
-            return;
-        };
-        let signature = child_by_field(ctor, "parameters")
+        let mut end = None;
+        let (name, ctor, parameters) =
+            if let Some(name) = crate::lang::dart_extension_type_constructor_name(node) {
+                let Some(representation) = child_by_field(node, "representation") else {
+                    return;
+                };
+                let end_at = crate::engine::clamped_end_position(representation, self.source);
+                end = Some((end_at.row as i64 + 1, end_at.column as i64));
+                let dot = name.prev_sibling().filter(|dot| dot.kind() == ".");
+                (name, dot.unwrap_or(name), Some(representation))
+            } else {
+                let Some(ctor) = crate::lang::dart_primary_constructor(node) else {
+                    return;
+                };
+                let Some(name) =
+                    child_by_field(ctor, "name").filter(|name| name.kind() == "identifier")
+                else {
+                    return;
+                };
+                (name, ctor, child_by_field(ctor, "parameters"))
+            };
+        let signature = parameters
             .map(|parameters| node_text(parameters, self.source).trim().to_string())
             .filter(|signature| !signature.is_empty());
         self.create_node(
@@ -6275,6 +6293,7 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                 signature,
                 visibility: Some("public".to_string()),
                 return_type: Some(type_name.to_string()),
+                end,
                 ..NodeExtra::default()
             },
         );

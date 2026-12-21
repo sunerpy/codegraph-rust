@@ -201,6 +201,9 @@ impl LanguageSpec for DartSpec {
     }
 
     fn resolve_name(&self, node: Node<'_>, _source: &str) -> Option<String> {
+        if node.kind() == "extension_type_declaration" {
+            return dart_type_name_node(node).map(|name| node_text(name, _source));
+        }
         // #2145 — `class A = B with C;`, a mixin application, names its class
         // inside the `mixin_application_class`, not in a `name` field.
         if node.kind() == "class_declaration" {
@@ -614,11 +617,45 @@ fn dart_enclosing_type_name(node: Node<'_>, source: &str) -> Option<String> {
                 | "extension_type_declaration"
                 | "enum_declaration"
         ) {
-            return child_by_field(current, "name").map(|name| node_text(name, source));
+            return dart_type_name_node(current).map(|name| node_text(name, source));
         }
         parent = current.parent();
     }
     None
+}
+
+/// The identifier a Dart type declaration is named by: its `name` field, or
+/// for an extension type the first identifier of that field's
+/// `extension_type_name`, which in tree-sitter-dart 0.3.0 also holds the
+/// type's parameters and a named representation's name (`Meters.of`,
+/// `Wrap<T>`, `Token._` name `Meters`, `Wrap` and `Token`, as upstream's
+/// grammar names them).
+pub(crate) fn dart_type_name_node(declaration: Node<'_>) -> Option<Node<'_>> {
+    let name = child_by_field(declaration, "name")?;
+    if name.kind() == "extension_type_name" {
+        return name
+            .named_children(&mut name.walk())
+            .find(|child| child.kind() == "identifier");
+    }
+    Some(name)
+}
+
+/// The name of an extension type's named representation, `of` in
+/// `extension type const Meters.of(final double value)`: the type's named
+/// constructor, as a class's named primary constructor is (`class const
+/// Origin.zero(…)`, upstream #3406). `None` for an unnamed representation
+/// (`extension type Wrap<T>(T value)`) and for any other declaration.
+pub(crate) fn dart_extension_type_constructor_name(declaration: Node<'_>) -> Option<Node<'_>> {
+    if declaration.kind() != "extension_type_declaration" {
+        return None;
+    }
+    let name = child_by_field(declaration, "name")?;
+    if name.kind() != "extension_type_name" {
+        return None;
+    }
+    name.named_children(&mut name.walk())
+        .filter(|child| child.kind() == "identifier")
+        .nth(1)
 }
 
 fn dart_ctor_info(node: Node<'_>, source: &str) -> Option<(String, String)> {
