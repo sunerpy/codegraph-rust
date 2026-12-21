@@ -554,6 +554,20 @@ fn usings_in(facts: &SourceFacts) -> Arc<Vec<CppUsing>> {
     facts.cpp_usings(cpp_usings_of_source)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The words and directive positions [`CppUsingsRead::directives`] told
+    /// on this thread.
+    static DIRECTIVE_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts what [`CppUsingsRead::directives`] tells, in a test build only.
+fn directive_steps(n: usize) {
+    #[cfg(test)]
+    DIRECTIVE_STEPS.with(|steps| steps.set(steps.get().saturating_add(n)));
+    let _ = n;
+}
+
 /// A file's `using`s as [`cpp_class_written`] reads them from a site in it,
 /// indexed once a pass (they and the nodes don't change during one): those
 /// before the site's line, the nearest first, are the namespace aliases and
@@ -657,22 +671,27 @@ impl CppUsingsRead {
         visible: &dyn Fn(&Node) -> bool,
     ) -> Vec<&CppUsing> {
         let mut found: Vec<usize> = Self::among(&self.open, before).to_vec();
+        directive_steps(found.len());
         if self.first_closed < before {
             match crate::cpp_type_aliases::cpp_segment_declarations(written, context, visible) {
                 Some(declarations) => {
                     let words: HashSet<&str> = declarations
                         .iter()
                         .flat_map(|node| words_of(&node.qualified_name))
+                        .inspect(|_| directive_steps(1))
                         .collect();
                     if words.len() <= self.by_first.len() {
                         for word in words {
                             if let Some(at) = self.by_first.get(word) {
+                                directive_steps(1 + Self::among(at, before).len());
                                 found.extend_from_slice(Self::among(at, before));
                             }
                         }
                     } else {
                         for (first, at) in &self.by_first {
+                            directive_steps(1);
                             if words.contains(first.as_str()) {
+                                directive_steps(Self::among(at, before).len());
                                 found.extend_from_slice(Self::among(at, before));
                             }
                         }
@@ -1169,5 +1188,56 @@ mod tests {
             assert_eq!(qualified, "X::Y");
             assert_eq!(indexed, alone);
         }
+    }
+
+    /// A header of `n` namespaces `u{i}` each declaring an `Iterator`, and a
+    /// source file writing `using namespace u{i};` for each: `Iterator` looked
+    /// up after each directive is the nearest's. Each lookup tells the
+    /// directives the name's declarations may be found through once for the
+    /// name and then the nearest of them, not every declaration's words and
+    /// every directive before it, so the words and directives told grow in
+    /// proportion to the namespaces, not their square.
+    #[test]
+    fn a_name_past_many_directives_of_namespaces_holding_it_tells_the_nearest() {
+        let steps = |n: usize| -> usize {
+            let header: String = (0..n)
+                .map(|i| format!("namespace u{i} {{ class Iterator {{}}; }}\n"))
+                .collect();
+            let source = format!(
+                "#include \"ns.h\"\n{}void Walk() {{}}\n",
+                (0..n)
+                    .map(|i| format!("using namespace u{i};\n"))
+                    .collect::<String>()
+            );
+            let (root, store) =
+                indexed_cpp_files("holding", &[("ns.h", header), ("walk.cc", source)]);
+            let context =
+                crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+            DIRECTIVE_STEPS.with(|steps| steps.set(0));
+            let mut wrong = None;
+            for i in 0..n {
+                let line = i64::try_from(i + 3).expect("line");
+                let (site, reference) = site_in("walk.cc", "Walk", line);
+                match cpp_class_written("Iterator", &site, &reference, &context) {
+                    CppWrittenClass::Found { node, exact: true }
+                        if node.qualified_name == format!("u{i}::Iterator") => {}
+                    other => {
+                        wrong = Some(format!("Iterator on line {line}: {other:?}"));
+                        break;
+                    }
+                }
+            }
+            let told = DIRECTIVE_STEPS.with(std::cell::Cell::get);
+            let _ = std::fs::remove_dir_all(&root);
+            if let Some(why) = wrong {
+                panic!("{why}");
+            }
+            told
+        };
+        let (half, whole) = (steps(300), steps(600));
+        assert!(
+            whole <= half * 5 / 2 && whole <= 8 * 600,
+            "the lookups told {half} words and directives for 300 namespaces, {whole} for 600"
+        );
     }
 }
