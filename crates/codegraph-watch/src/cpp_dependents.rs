@@ -4497,6 +4497,9 @@ fn gained_method_sites(
         for header in &header_paths {
             nodes.push(file_nodes(store, header, false)?);
         }
+        // The texts' lines read once for every set of classes.
+        let code = texts_code(&texts);
+        let read_texts = TextsRead::of(&code);
         let mut reads: HashMap<&str, FileReads> = HashMap::new();
         for (tail, reference) in references {
             let Some((method, classes)) = gained.get_key_value(&tail) else {
@@ -4504,7 +4507,7 @@ fn gained_method_sites(
             };
             let key = keys[method.as_str()].as_str();
             let read = reads.entry(key).or_insert_with(|| FileReads {
-                receivers: receivers_reading(&texts, classes),
+                receivers: receivers_reading_in(&read_texts, classes),
                 usings: usings.clone(),
                 headers: header_paths.clone(),
                 loose: loose.clone(),
@@ -4730,6 +4733,158 @@ struct Flow<'t> {
 /// paired in one pass ([`range_name`]). Work that counts no step is outside
 /// that account.
 fn receivers_reading(texts: &[&str], seeds: &Seeds) -> HashMap<String, Vec<Given>> {
+    let code = texts_code(texts);
+    receivers_reading_in(&TextsRead::of(&code), seeds)
+}
+
+/// Each text's lines as receiver inference reads them
+/// ([`resolver_code_lines`]), which [`TextsRead`] reads.
+fn texts_code(texts: &[&str]) -> Vec<Vec<String>> {
+    texts.iter().map(|text| resolver_code_lines(text)).collect()
+}
+
+/// What [`receivers_reading`] reads of a file's texts whatever the seeds,
+/// read once however many sets of seeds the texts are read for
+/// ([`gained_method_sites`]): the lines each word is written on, the
+/// template argument lists open after each line, and what each range-`for`
+/// and `auto` line hands a type on from and to ([`Flow`]). A line past every
+/// reach that writes no seed and no alias of one gives and carries nothing,
+/// so a set of seeds reads only the lines that write them, their aliases'
+/// and the lines a declaration they begin runs on to.
+struct TextsRead<'c> {
+    code: &'c [Vec<String>],
+    /// For each text, the lines each word is written on, in order.
+    lines_of: Vec<HashMap<&'c str, Vec<usize>>>,
+    /// For each text, the template argument lists open after each line
+    /// ([`open_template_arguments`]).
+    opens: Vec<Vec<usize>>,
+    flows: Vec<Flow<'c>>,
+    /// The flows reading each word.
+    by_word: HashMap<&'c str, Vec<usize>>,
+}
+
+impl<'c> TextsRead<'c> {
+    fn of(code: &'c [Vec<String>]) -> Self {
+        let mut lines_of = Vec::with_capacity(code.len());
+        let mut opens = Vec::with_capacity(code.len());
+        let mut flows: Vec<Flow<'c>> = Vec::new();
+        for (text, lines) in code.iter().enumerate() {
+            let mut of: HashMap<&'c str, Vec<usize>> = HashMap::new();
+            let mut after = Vec::with_capacity(lines.len());
+            let mut open = 0usize;
+            for (index, line) in lines.iter().enumerate() {
+                step!(1);
+                open = open_template_arguments(line, open);
+                after.push(open);
+                let all: Vec<&'c str> = identifiers(line).collect();
+                for word in &all {
+                    let at = of.entry(*word).or_default();
+                    if at.last() != Some(&index) {
+                        at.push(index);
+                    }
+                }
+                let is_for = all.contains(&"for");
+                let is_auto = all.contains(&"auto");
+                if !(is_for || is_auto) {
+                    continue;
+                }
+                let words: Vec<&'c str> = all
+                    .iter()
+                    .copied()
+                    .filter(|word| !NOT_RECEIVERS.contains(word))
+                    .collect();
+                if is_for {
+                    // The range runs on past the line only while the header's
+                    // parentheses stay open.
+                    let parens_open = line.bytes().filter(|&byte| byte == b'(').count()
+                        > line.bytes().filter(|&byte| byte == b')').count();
+                    let lines_read = if parens_open { RANGE_LINES } else { 1 };
+                    let header = &lines[index..lines.len().min(index + lines_read)];
+                    // Only a range-`for` (a `:` that is no half of `::`, after
+                    // `for`) over `auto` elements types its variables, the names
+                    // before the colon, from its range; one that writes their
+                    // type is read as any declaration is.
+                    let single_colon = |line: &str| {
+                        let bytes = line.as_bytes();
+                        (0..bytes.len()).find(|&at| {
+                            bytes[at] == b':'
+                                && (at == 0 || bytes[at - 1] != b':')
+                                && bytes.get(at + 1) != Some(&b':')
+                        })
+                    };
+                    let from = line.find("for").unwrap_or(0);
+                    let mut variables: Vec<&str> = Vec::new();
+                    let mut ranged = false;
+                    let mut range_colon = None;
+                    for (offset, header_line) in header.iter().enumerate() {
+                        let start = if offset == 0 { from } else { 0 };
+                        let part = header_line.get(start..).unwrap_or("");
+                        match single_colon(part) {
+                            Some(colon) => {
+                                variables.extend(identifiers(&part[..colon]));
+                                ranged = true;
+                                // Receiver inference reads a loop whose `:` is on
+                                // the line it declares its variable on.
+                                if offset == 0 {
+                                    range_colon = Some(start + colon);
+                                }
+                                break;
+                            }
+                            None => variables.extend(identifiers(part)),
+                        }
+                    }
+                    if ranged && variables.contains(&"auto") {
+                        let range_words = header
+                            .iter()
+                            .flat_map(|line| identifiers(line))
+                            .filter(|word| !NOT_RECEIVERS.contains(word))
+                            .collect();
+                        let given = variables
+                            .into_iter()
+                            .filter(|word| !NOT_RECEIVERS.contains(word))
+                            .collect();
+                        flows.push(Flow {
+                            given,
+                            reads: range_words,
+                            ranged: true,
+                            colon: range_colon,
+                            text,
+                            index,
+                        });
+                    }
+                }
+                if is_auto && !is_for {
+                    flows.push(Flow {
+                        given: words.clone(),
+                        reads: words,
+                        ranged: false,
+                        colon: None,
+                        text,
+                        index,
+                    });
+                }
+            }
+            lines_of.push(of);
+            opens.push(after);
+        }
+        let mut by_word: HashMap<&'c str, Vec<usize>> = HashMap::new();
+        for (at, flow) in flows.iter().enumerate() {
+            for word in &flow.reads {
+                by_word.entry(*word).or_default().push(at);
+            }
+        }
+        Self {
+            code,
+            lines_of,
+            opens,
+            flows,
+            by_word,
+        }
+    }
+}
+
+/// [`receivers_reading`] of the texts `read` reads.
+fn receivers_reading_in(read: &TextsRead<'_>, seeds: &Seeds) -> HashMap<String, Vec<Given>> {
     let mut receivers: HashMap<String, Vec<Given>> = HashMap::new();
     let give = |receivers: &mut HashMap<String, Vec<Given>>,
                 words: &[&str],
@@ -4747,8 +4902,8 @@ fn receivers_reading(texts: &[&str], seeds: &Seeds) -> HashMap<String, Vec<Given
                 });
         }
     };
-    let code: Vec<Vec<String>> = texts.iter().map(|text| resolver_code_lines(text)).collect();
-    let mut flows: Vec<Flow> = Vec::new();
+    let code = read.code;
+    let flows = &read.flows;
     // The names an `auto` gives a type to: receiver inference types them
     // from their initializers, by no class lookup, but a range-`for` over
     // one reads its element type from there (upstream #2492).
@@ -4763,26 +4918,42 @@ fn receivers_reading(texts: &[&str], seeds: &Seeds) -> HashMap<String, Vec<Given
         let mut budget = 0usize;
         let mut carried_bytes = 0usize;
         let mut spent = false;
-        let mut open = 0usize;
         // The aliases the text declares of a seed (`typedef Iterator It;`,
         // `using It = Iterator;`), which receiver inference follows from the
         // calling function's own lines and no node holds: seeds from there
         // on.
         let mut local: HashSet<&str> = HashSet::new();
-        for (index, line) in lines.iter().enumerate() {
+        let lines_of = &read.lines_of[text];
+        // The lines past every reach that write a seed or an alias of one;
+        // the others give and carry nothing (a `for` or `auto` line hands a
+        // type on by its flow, [`TextsRead::flows`]).
+        let mut pending: BTreeSet<usize> = seeds
+            .targets
+            .keys()
+            .chain(&seeds.open)
+            .filter_map(|word| lines_of.get(word.as_str()))
+            .flatten()
+            .copied()
+            .collect();
+        let mut next = 0usize;
+        loop {
+            let index = if next < reach.min(lines.len()) {
+                next
+            } else if let Some(&at) = pending.range(next..).next() {
+                at
+            } else {
+                break;
+            };
+            next = index + 1;
+            let line = &lines[index];
             step!(1);
-            open = open_template_arguments(line, open);
-            // A line past every reach that writes no seed, no alias of one,
-            // no `for` and no `auto` gives and carries nothing.
+            let open = read.opens[text][index];
             if index >= reach
-                && !identifiers(line).any(|word| {
-                    word == "for" || word == "auto" || local.contains(word) || seeds.contains(word)
-                })
+                && !identifiers(line).any(|word| local.contains(word) || seeds.contains(word))
             {
                 continue;
             }
             let all: Vec<&str> = identifiers(line).collect();
-            let is_for = all.contains(&"for");
             let is_auto = all.contains(&"auto");
             let words: Vec<&str> = all
                 .iter()
@@ -4798,14 +4969,29 @@ fn receivers_reading(texts: &[&str], seeds: &Seeds) -> HashMap<String, Vec<Given
                 .iter()
                 .position(|word| seeds.contains(word) || local.contains(word));
             if let Some(seed) = seeded {
+                let mut aliases: Vec<&str> = Vec::new();
                 if let Some(alias) = words.iter().position(|word| *word == "using")
                     && line.contains('=')
                     && let Some(name) = words.get(alias + 1)
                 {
-                    local.insert(*name);
+                    aliases.push(*name);
                 }
                 if words.contains(&"typedef") {
-                    local.extend(words[seed + 1..].iter().copied());
+                    aliases.extend(words[seed + 1..].iter().copied());
+                }
+                // An alias is a seed from here on: the lines below that
+                // write it are read.
+                for alias in aliases {
+                    if local.insert(alias) {
+                        pending.extend(
+                            lines_of
+                                .get(alias)
+                                .into_iter()
+                                .flatten()
+                                .copied()
+                                .filter(|&at| at > index),
+                        );
+                    }
                 }
             }
             // The variables right after an `auto` take their types from their
@@ -4945,95 +5131,20 @@ fn receivers_reading(texts: &[&str], seeds: &Seeds) -> HashMap<String, Vec<Given
                     reach = reach.max(index + 1 + DECLARATION_LINES);
                 }
             }
-            if is_for {
-                // The range runs on past the line only while the header's
-                // parentheses stay open.
-                let parens_open = line.bytes().filter(|&byte| byte == b'(').count()
-                    > line.bytes().filter(|&byte| byte == b')').count();
-                let lines_read = if parens_open { RANGE_LINES } else { 1 };
-                let header = &lines[index..lines.len().min(index + lines_read)];
-                // Only a range-`for` (a `:` that is no half of `::`, after
-                // `for`) over `auto` elements types its variables, the names
-                // before the colon, from its range; one that writes their
-                // type is read as any declaration is.
-                let single_colon = |line: &str| {
-                    let bytes = line.as_bytes();
-                    (0..bytes.len()).find(|&at| {
-                        bytes[at] == b':'
-                            && (at == 0 || bytes[at - 1] != b':')
-                            && bytes.get(at + 1) != Some(&b':')
-                    })
-                };
-                let from = line.find("for").unwrap_or(0);
-                let mut variables: Vec<&str> = Vec::new();
-                let mut ranged = false;
-                let mut range_colon = None;
-                for (offset, header_line) in header.iter().enumerate() {
-                    let start = if offset == 0 { from } else { 0 };
-                    let part = header_line.get(start..).unwrap_or("");
-                    match single_colon(part) {
-                        Some(colon) => {
-                            variables.extend(identifiers(&part[..colon]));
-                            ranged = true;
-                            // Receiver inference reads a loop whose `:` is on
-                            // the line it declares its variable on.
-                            if offset == 0 {
-                                range_colon = Some(start + colon);
-                            }
-                            break;
-                        }
-                        None => variables.extend(identifiers(part)),
-                    }
-                }
-                if ranged && variables.contains(&"auto") {
-                    let range_words = header
-                        .iter()
-                        .flat_map(|line| identifiers(line))
-                        .filter(|word| !NOT_RECEIVERS.contains(word))
-                        .collect();
-                    let given = variables
-                        .into_iter()
-                        .filter(|word| !NOT_RECEIVERS.contains(word))
-                        .collect();
-                    flows.push(Flow {
-                        given,
-                        reads: range_words,
-                        ranged: true,
-                        colon: range_colon,
-                        text,
-                        index,
-                    });
-                }
-            }
-            if is_auto && !is_for {
-                flows.push(Flow {
-                    given: words.clone(),
-                    reads: words,
-                    ranged: false,
-                    colon: None,
-                    text,
-                    index,
-                });
-            }
         }
     }
-    let mut by_word: HashMap<&str, Vec<usize>> = HashMap::new();
-    for (at, flow) in flows.iter().enumerate() {
-        for word in &flow.reads {
-            by_word.entry(*word).or_default().push(at);
-        }
-    }
+    let by_word = &read.by_word;
     // A range-`for`'s variable has the element type of what it reads,
     // looked up where that is written: the element of the name the range is
     // (its declarations' readings, [`element_may_change`]), else read as any;
     // an `auto` line hands a type on to the loops over what it declares.
-    let mut fired = vec![false; flows.len()];
+    let mut fired: HashSet<usize> = HashSet::new();
     let mut typed: HashSet<String> = receivers.keys().chain(&carriers).cloned().collect();
     let mut queue: Vec<String> = typed.iter().cloned().collect();
     let mut loops = Vec::new();
     while let Some(word) = queue.pop() {
         for &at in by_word.get(word.as_str()).into_iter().flatten() {
-            if std::mem::replace(&mut fired[at], true) {
+            if !fired.insert(at) {
                 continue;
             }
             let flow = &flows[at];
@@ -8722,6 +8833,461 @@ pub(crate) mod tests {
             whole <= half * 5 / 2 && whole <= bytes * 4,
             "{half} steps for 500 methods, {whole} for 1000 ({bytes} bytes)"
         );
+    }
+
+    /// [`receivers_reading`] as it read every line of the texts for each set
+    /// of seeds, and built each line's flows with it: the account its reading
+    /// of [`TextsRead`] is held to.
+    fn receivers_reading_alone(texts: &[&str], seeds: &Seeds) -> HashMap<String, Vec<Given>> {
+        let mut receivers: HashMap<String, Vec<Given>> = HashMap::new();
+        let give = |receivers: &mut HashMap<String, Vec<Given>>,
+                    words: &[&str],
+                    text: usize,
+                    index: usize,
+                    readings: &Arc<Readings>| {
+            for word in words {
+                receivers
+                    .entry((*word).to_string())
+                    .or_default()
+                    .push(Given {
+                        text,
+                        line: i64::try_from(index + 1).unwrap_or(i64::MAX),
+                        readings: Arc::clone(readings),
+                    });
+            }
+        };
+        let code: Vec<Vec<String>> = texts.iter().map(|text| resolver_code_lines(text)).collect();
+        let mut flows: Vec<Flow> = Vec::new();
+        // The names an `auto` gives a type to: receiver inference types them
+        // from their initializers, by no class lookup, but a range-`for` over
+        // one reads its element type from there (upstream #2492).
+        let mut carriers: HashSet<String> = HashSet::new();
+        for (text, lines) in code.iter().enumerate() {
+            let mut reach = 0usize;
+            let mut carried = Readings::default();
+            // What the run of lines `carried` comes down may still copy of it
+            // into its lines' readings ([`COPY_BUDGET`]), the bytes of the
+            // paths carried, and whether the run spent it: from there on it
+            // carries any.
+            let mut budget = 0usize;
+            let mut carried_bytes = 0usize;
+            let mut spent = false;
+            let mut open = 0usize;
+            // The aliases the text declares of a seed (`typedef Iterator It;`,
+            // `using It = Iterator;`), which receiver inference follows from the
+            // calling function's own lines and no node holds: seeds from there
+            // on.
+            let mut local: HashSet<&str> = HashSet::new();
+            for (index, line) in lines.iter().enumerate() {
+                step!(1);
+                open = open_template_arguments(line, open);
+                // A line past every reach that writes no seed, no alias of one,
+                // no `for` and no `auto` gives and carries nothing.
+                if index >= reach
+                    && !identifiers(line).any(|word| {
+                        word == "for"
+                            || word == "auto"
+                            || local.contains(word)
+                            || seeds.contains(word)
+                    })
+                {
+                    continue;
+                }
+                let all: Vec<&str> = identifiers(line).collect();
+                let is_for = all.contains(&"for");
+                let is_auto = all.contains(&"auto");
+                let words: Vec<&str> = all
+                    .iter()
+                    .copied()
+                    .filter(|word| !NOT_RECEIVERS.contains(word))
+                    .collect();
+                // How the line writes its seeds.
+                let written = seeds_written(line, &all, seeds, &local);
+                // A line a declaration begun above runs on to names its
+                // variables anywhere; on the line a type is written, they come
+                // after it, unless an `auto` initializer names the type.
+                let seeded = words
+                    .iter()
+                    .position(|word| seeds.contains(word) || local.contains(word));
+                if let Some(seed) = seeded {
+                    if let Some(alias) = words.iter().position(|word| *word == "using")
+                        && line.contains('=')
+                        && let Some(name) = words.get(alias + 1)
+                    {
+                        local.insert(*name);
+                    }
+                    if words.contains(&"typedef") {
+                        local.extend(words[seed + 1..].iter().copied());
+                    }
+                }
+                // The variables right after an `auto` take their types from their
+                // initializers, by no class lookup: carriers only. The line's
+                // other names are read as on a line without `auto` (a lambda's
+                // parameter, a parameter of a function whose return type is
+                // `auto` or trails, a declaration after another); all of them
+                // carry, and read as any, when a name after an `auto` can't be
+                // told (`decltype(auto)`).
+                let mut autos: HashSet<&str> = HashSet::new();
+                let mut unread_auto = false;
+                if is_auto && (index < reach || seeded.is_some()) {
+                    match auto_variables(line) {
+                        Some(variables) => autos = variables.into_iter().collect(),
+                        None => {
+                            unread_auto = true;
+                            carriers.extend(words.iter().map(|word| (*word).to_string()));
+                        }
+                    }
+                    carriers.extend(autos.iter().map(|word| (*word).to_string()));
+                }
+                let declared = |from: usize| -> Vec<&str> {
+                    words[from..]
+                        .iter()
+                        .copied()
+                        .filter(|word| {
+                            step!(1);
+                            !autos.contains(word)
+                        })
+                        .collect()
+                };
+                if index < reach || seeded.is_some() {
+                    budget = budget.saturating_add(COPY_BUDGET * line.len());
+                }
+                let given = if index < reach {
+                    let given = declared(0);
+                    // A run that copied what it carries into its lines' readings
+                    // for as many bytes as its own reads the rest as any.
+                    if !spent && carried_bytes > budget {
+                        spent = true;
+                        carried = Readings {
+                            any: true,
+                            ..Readings::default()
+                        };
+                        carried_bytes = 0;
+                    }
+                    budget = budget.saturating_sub(carried_bytes);
+                    step!(carried_bytes);
+                    let mut readings = carried.clone();
+                    readings.add(&written);
+                    readings.any |= unread_auto;
+                    give(&mut receivers, &given, text, index, &shared(readings));
+                    given
+                } else if let Some(seed) = seeded {
+                    let given = declared(seed);
+                    let mut readings = written.clone();
+                    readings.any |= unread_auto;
+                    give(&mut receivers, &given, text, index, &shared(readings));
+                    given
+                } else {
+                    Vec::new()
+                };
+                // A name whose declaration's type a line above opens (a `>`
+                // before it closing a `<` written there) is also given what the
+                // text receiver inference joins for it writes, by the resolver's
+                // own joining (`cpp_declaration_text_begun_above`, read for all
+                // the line's names at once by `CppDeclarationsBegunAbove`): a
+                // qualifier may end a line above, the type's name starting this
+                // one (`std::unique_ptr<ns::inner::` above `Iterator> it;`). A
+                // line with no `>` is joined only to a type line alone above a
+                // name starting it, whose seeds the reach already carries here.
+                // The line and the lines above it are read once, and each text
+                // its names join, named by its first line, once.
+                if line.contains('>') && !given.is_empty() {
+                    step!(
+                        lines[index.saturating_sub(DECLARATION_LINES)..=index]
+                            .iter()
+                            .map(String::len)
+                            .sum::<usize>()
+                    );
+                    let begun = codegraph_resolve::name_matcher::CppDeclarationsBegunAbove::new(
+                        lines, index,
+                    );
+                    let mut tried: HashSet<&str> = HashSet::new();
+                    let mut joined: HashMap<usize, Arc<Readings>> = HashMap::new();
+                    for &word in &given {
+                        if !tried.insert(word) {
+                            continue;
+                        }
+                        step!(1);
+                        let Some(first) = begun.first_line(word) else {
+                            continue;
+                        };
+                        let readings = joined.entry(first).or_insert_with(|| {
+                            let joined = begun.text(first);
+                            step!(joined.len());
+                            let words: Vec<&str> = identifiers(&joined).collect();
+                            let mut readings = seeds_written(&joined, &words, seeds, &local);
+                            readings.any |= unread_auto;
+                            shared(readings)
+                        });
+                        if readings.any || !readings.written.is_empty() {
+                            give(&mut receivers, &[word], text, index, readings);
+                        }
+                    }
+                }
+                if seeded.is_some() {
+                    if index >= reach {
+                        carried = Readings::default();
+                        budget = COPY_BUDGET * line.len();
+                        carried_bytes = 0;
+                        spent = false;
+                    }
+                    if spent {
+                        carried.any |= written.any;
+                        carried.non_element |= written.non_element;
+                    } else {
+                        for path in &written.written {
+                            if !carried.written.contains(path) {
+                                carried_bytes += path.len();
+                            }
+                        }
+                        carried.add(&written);
+                    }
+                    if is_auto {
+                        carried.any = true;
+                    }
+                    // A type line ends no statement.
+                    reach = reach.max(if line.contains(';') {
+                        index + 1
+                    } else {
+                        index + 2
+                    });
+                    // The receiver's own line is read with at most six above
+                    // (`cpp_declaration_begun_above`), so it is at most six
+                    // below a type line inside an open list.
+                    if open > 0 {
+                        reach = reach.max(index + 1 + DECLARATION_LINES);
+                    }
+                }
+                if is_for {
+                    // The range runs on past the line only while the header's
+                    // parentheses stay open.
+                    let parens_open = line.bytes().filter(|&byte| byte == b'(').count()
+                        > line.bytes().filter(|&byte| byte == b')').count();
+                    let lines_read = if parens_open { RANGE_LINES } else { 1 };
+                    let header = &lines[index..lines.len().min(index + lines_read)];
+                    // Only a range-`for` (a `:` that is no half of `::`, after
+                    // `for`) over `auto` elements types its variables, the names
+                    // before the colon, from its range; one that writes their
+                    // type is read as any declaration is.
+                    let single_colon = |line: &str| {
+                        let bytes = line.as_bytes();
+                        (0..bytes.len()).find(|&at| {
+                            bytes[at] == b':'
+                                && (at == 0 || bytes[at - 1] != b':')
+                                && bytes.get(at + 1) != Some(&b':')
+                        })
+                    };
+                    let from = line.find("for").unwrap_or(0);
+                    let mut variables: Vec<&str> = Vec::new();
+                    let mut ranged = false;
+                    let mut range_colon = None;
+                    for (offset, header_line) in header.iter().enumerate() {
+                        let start = if offset == 0 { from } else { 0 };
+                        let part = header_line.get(start..).unwrap_or("");
+                        match single_colon(part) {
+                            Some(colon) => {
+                                variables.extend(identifiers(&part[..colon]));
+                                ranged = true;
+                                // Receiver inference reads a loop whose `:` is on
+                                // the line it declares its variable on.
+                                if offset == 0 {
+                                    range_colon = Some(start + colon);
+                                }
+                                break;
+                            }
+                            None => variables.extend(identifiers(part)),
+                        }
+                    }
+                    if ranged && variables.contains(&"auto") {
+                        let range_words = header
+                            .iter()
+                            .flat_map(|line| identifiers(line))
+                            .filter(|word| !NOT_RECEIVERS.contains(word))
+                            .collect();
+                        let given = variables
+                            .into_iter()
+                            .filter(|word| !NOT_RECEIVERS.contains(word))
+                            .collect();
+                        flows.push(Flow {
+                            given,
+                            reads: range_words,
+                            ranged: true,
+                            colon: range_colon,
+                            text,
+                            index,
+                        });
+                    }
+                }
+                if is_auto && !is_for {
+                    flows.push(Flow {
+                        given: words.clone(),
+                        reads: words,
+                        ranged: false,
+                        colon: None,
+                        text,
+                        index,
+                    });
+                }
+            }
+        }
+        let mut by_word: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (at, flow) in flows.iter().enumerate() {
+            for word in &flow.reads {
+                by_word.entry(*word).or_default().push(at);
+            }
+        }
+        // A range-`for`'s variable has the element type of what it reads,
+        // looked up where that is written: the element of the name the range is
+        // (its declarations' readings, [`element_may_change`]), else read as any;
+        // an `auto` line hands a type on to the loops over what it declares.
+        let mut fired = vec![false; flows.len()];
+        let mut typed: HashSet<String> = receivers.keys().chain(&carriers).cloned().collect();
+        let mut queue: Vec<String> = typed.iter().cloned().collect();
+        let mut loops = Vec::new();
+        while let Some(word) = queue.pop() {
+            for &at in by_word.get(word.as_str()).into_iter().flatten() {
+                if std::mem::replace(&mut fired[at], true) {
+                    continue;
+                }
+                let flow = &flows[at];
+                if flow.ranged {
+                    loops.push(at);
+                }
+                for given in &flow.given {
+                    if !flow.ranged {
+                        carriers.insert((*given).to_string());
+                    }
+                    if typed.insert((*given).to_string()) {
+                        queue.push((*given).to_string());
+                    }
+                }
+            }
+        }
+        // An `auto` local's type comes from its initializer, read from wherever
+        // it is written: a range over one is read as any. A loop's range is read
+        // only here, for the loops that hand a type on.
+        for at in loops {
+            let Flow {
+                given,
+                colon,
+                text,
+                index,
+                ..
+            } = &flows[at];
+            let range = colon.and_then(|colon| range_name(&code[*text][*index..], colon));
+            let readings = match range {
+                Some(range) if !carriers.contains(&range) => Readings {
+                    elements: vec![(range, *text, i64::try_from(index + 1).unwrap_or(i64::MAX))],
+                    ..Readings::default()
+                },
+                _ => Readings {
+                    any: true,
+                    ..Readings::default()
+                },
+            };
+            give(&mut receivers, given, *text, *index, &shared(readings));
+        }
+        receivers
+    }
+
+    /// `receivers` as sets of `(name, text, line, readings)`, the order of a
+    /// name's givens aside.
+    fn receivers_set(receivers: &HashMap<String, Vec<Given>>) -> BTreeSet<String> {
+        receivers
+            .iter()
+            .flat_map(|(name, given)| {
+                given.iter().map(move |given| {
+                    format!("{name} {} {} {:?}", given.text, given.line, given.readings)
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_text_read_once_for_every_set_of_seeds_gives_what_each_set_reads_alone() {
+        // Texts of declarations of seeds and of other classes, aliases,
+        // declarations over lines, template argument lists left open,
+        // `auto` lines and range-`for`s, a file's and a header's, read for
+        // seeds of their own, an open one, and none, against the reading of
+        // every line for each set.
+        let lines = [
+            "void F() {",
+            "}",
+            "  Iterator* it;",
+            "  ns::Iterator* a, *b;",
+            "  std::map<int,",
+            "      Iterator> m;",
+            "  std::unique_ptr<ns::inner::",
+            "  Iterator> u; u->Next();",
+            "  typedef Iterator It;",
+            "  using Al = Slice;",
+            "  It* x;",
+            "  Al y;",
+            "  auto z = it;",
+            "  for (auto w : m) {}",
+            "  for (auto* v :",
+            "       u) {}",
+            "  for (auto& [k, q] : it) {}",
+            "  auto [r, t] = Make();",
+            "  Slice s(",
+            "      1);",
+            "  Opened o;",
+            "  int n = 0;",
+            "  x->Next(); y.Next();",
+            "  Box<Box<Iterator>> bb;",
+            "  const auto& c = bb;",
+            "  Iterator",
+            "  *p = nullptr;",
+            "void G(Iterator* i,",
+            "       Slice* j) {",
+            "  std::vector<Slice*> vs; for (auto* e : vs) e->Next();",
+        ];
+        let noise = ["", "  // Iterator* hidden;"];
+        let seed_sets = [
+            Seeds {
+                targets: [(
+                    "Iterator".to_string(),
+                    vec![target("ns::inner::Iterator", "ns/inner/iter2.h")],
+                )]
+                .into(),
+                open: HashSet::new(),
+            },
+            Seeds {
+                targets: [("Slice".to_string(), vec![target("ns::Slice", "ns/slice.h")])].into(),
+                open: ["Opened".to_string()].into(),
+            },
+            Seeds {
+                targets: [
+                    (
+                        "Iterator".to_string(),
+                        vec![target("ns::inner::Iterator", "ns/inner/iter2.h")],
+                    ),
+                    ("Slice".to_string(), vec![target("ns::Slice", "ns/slice.h")]),
+                ]
+                .into(),
+                open: HashSet::new(),
+            },
+            Seeds::default(),
+        ];
+        let mut texts = RandomTexts(0xbb67_ae85_84ca_a73b);
+        let mut given = 0usize;
+        for _ in 0..DIFFERENTIAL_CASES / 20 {
+            let own = random_lines(&mut texts, &lines, &noise, 40);
+            let header = random_lines(&mut texts, &lines, &noise, 10);
+            let both = [own.as_str(), header.as_str()];
+            let code = texts_code(&both);
+            let read = TextsRead::of(&code);
+            for seeds in &seed_sets {
+                let alone = receivers_set(&receivers_reading_alone(&both, seeds));
+                given += alone.len();
+                assert_eq!(
+                    receivers_set(&receivers_reading_in(&read, seeds)),
+                    alone,
+                    "{own:?} with {header:?}"
+                );
+            }
+        }
+        assert!(given > DIFFERENTIAL_CASES, "{given} givens");
     }
 
     #[test]
