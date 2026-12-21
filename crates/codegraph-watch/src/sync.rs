@@ -3765,6 +3765,8 @@ fn extract_dependent_refs(
 
 /// A reference's source and coordinate, as a [`ReferenceSite`] holds them.
 fn reference_coordinate(reference: &codegraph_core::types::UnresolvedRef) -> (&str, i64, i64) {
+    #[cfg(test)]
+    tests::note_site_match_steps(1);
     (
         reference.from_node_id.as_str(),
         reference.line,
@@ -3774,6 +3776,8 @@ fn reference_coordinate(reference: &codegraph_core::types::UnresolvedRef) -> (&s
 
 /// A site's source and coordinate ([`reference_coordinate`]).
 fn site_coordinate(site: &ReferenceSite) -> (&str, i64, i64) {
+    #[cfg(test)]
+    tests::note_site_match_steps(1);
     (site.from_node_id.as_str(), site.line, site.col)
 }
 
@@ -5875,6 +5879,10 @@ pub(crate) mod tests {
         /// dependent file they refreshed at its sites.
         static DEPENDENT_SITES: std::cell::RefCell<Vec<(String, usize)>> =
             const { std::cell::RefCell::new(Vec::new()) };
+        /// The steps the dependents' refresh on this thread took matching
+        /// references to their sites: a comparison of one reference with one
+        /// site, or one site key held or looked up.
+        static SITE_MATCH_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         /// What lane B (W7-31) did with each importer on this thread: the
         /// number of sites it selected, or `None` when the importer went
         /// whole.
@@ -6042,6 +6050,15 @@ pub(crate) mod tests {
             *out.entry(file).or_default() += sites;
         }
         out
+    }
+
+    pub(crate) fn note_site_match_steps(steps: usize) {
+        SITE_MATCH_STEPS.with(|taken| taken.set(taken.get() + steps));
+    }
+
+    /// The site matching steps since the last call.
+    fn take_site_match_steps() -> usize {
+        SITE_MATCH_STEPS.with(|taken| taken.replace(0))
     }
 
     /// The dependent refreshes since the last call, sorted by file.
@@ -15853,6 +15870,62 @@ pub(crate) mod tests {
                     CPP_DB_TABLE_ITERATOR
                 ]
             )
+        );
+    }
+
+    /// A dependent refreshed at many sites matches its references to them
+    /// once each: a file of twice the receivers of a type a using-directive
+    /// may now bring, each called through, costs at most 5/2 of the matching
+    /// steps and a few steps a receiver, and the graph is still a fresh
+    /// index's.
+    #[test]
+    fn a_dependent_refreshed_at_many_sites_matches_each_reference_to_them_once() {
+        let iterator = (
+            "iterator.h",
+            "class Iterator {\n public:\n  void Next() {}\n};\n",
+        );
+        let inner = (
+            "ns/inner/iterator.h",
+            "namespace ns {\nnamespace inner {\nclass Iterator {\n public:\n  void Next() {}\n};\n}  // namespace inner\n}  // namespace ns\n",
+        );
+        let steps = |n: usize| {
+            let mut walk = String::from(
+                "#include \"iterator.h\"\nusing namespace ns::inner;\nvoid Walk() {\n",
+            );
+            for i in 0..n {
+                walk.push_str(&format!("  Iterator* a{i} = nullptr;\n"));
+            }
+            for i in 0..n {
+                walk.push_str(&format!("  a{i}->Next();\n"));
+            }
+            walk.push_str("}\n");
+            let files = [iterator, ("walk.cc", walk.as_str())];
+            let (dir, db) = fully_indexed(&format!("cpp-many-sites-{n}"), &files);
+            take_dependent_refreshes();
+            take_site_match_steps();
+
+            write_files(dir.path(), &[inner]);
+            sync_changed_paths(dir.path(), &db, [inner.0]).unwrap();
+
+            let steps = take_site_match_steps();
+            assert_eq!(
+                take_dependent_refreshes(),
+                [refresh("walk.cc", true, false)]
+            );
+            assert_eq!(
+                edge_projection(&db),
+                fresh_edges(
+                    &format!("cpp-many-sites-{n}-fresh"),
+                    &[iterator, ("walk.cc", walk.as_str()), inner]
+                )
+            );
+            steps
+        };
+        let (small, large) = (steps(100), steps(200));
+        assert!(small > 0, "the refresh matched no site");
+        assert!(
+            large * 2 <= small * 5 && large <= 200 * 8,
+            "{small} steps for 100 receivers, {large} for 200"
         );
     }
 
