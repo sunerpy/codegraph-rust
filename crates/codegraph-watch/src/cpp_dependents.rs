@@ -67,6 +67,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::Result;
 use codegraph_core::source_file::{SourceText, read_stored_source};
@@ -134,6 +135,21 @@ macro_rules! held {
         });
     };
 }
+
+/// The bytes a line's writings of a seed may read back and copy into their
+/// written paths for each byte of the line ([`seeds_written`],
+/// [`written_path`]), and those a run of lines that hand a type on may copy
+/// into its lines' readings for each byte of the run
+/// ([`receivers_reading`]): past them the rest is read as any. A line's
+/// writings read back and copy their own qualifiers, a few times the line
+/// at most, unless seeds qualify seeds over and over
+/// (`Iterator::Iterator:: … ::Iterator`, every prefix a path, each writing
+/// reading the chain and the white space before it again) or many
+/// qualifiers are parted from their `::`s by white space
+/// (`a ::b ::c ::Slice`, a path for each); a run copies what its lines above
+/// wrote into each line, which outgrows its bytes only when many of its
+/// lines write paths no line above wrote.
+const COPY_BUDGET: usize = 16;
 
 /// The lines a declaration whose type a line opens may run on to, past that
 /// line: a declaration begun above is read over six lines at most
@@ -1221,6 +1237,33 @@ impl Seeds {
 
     fn names(&self) -> HashSet<String> {
         self.targets.keys().chain(&self.open).cloned().collect()
+    }
+
+    /// What [`receivers_reading`] reads of the seeds (their names) and what
+    /// the lookups of its readings read of them ([`FileReads::paths_may_change`]:
+    /// the names whose every mention counts, and each target's name,
+    /// qualified name, files and lookup flags, not the members past it):
+    /// seeds alike in it read a file alike.
+    fn reading_key(&self) -> String {
+        let mut targets: Vec<(&str, &str, &[String], bool, bool)> = self
+            .targets
+            .iter()
+            .flat_map(|(name, targets)| {
+                targets.iter().map(move |target| {
+                    (
+                        name.as_str(),
+                        target.qualified.as_str(),
+                        target.files.as_slice(),
+                        target.narrowable,
+                        target.macro_prefixed,
+                    )
+                })
+            })
+            .collect();
+        targets.sort_unstable();
+        let mut open: Vec<&str> = self.open.iter().map(String::as_str).collect();
+        open.sort_unstable();
+        format!("{targets:?} {open:?}")
     }
 
     /// Add the classes deriving from a seed and the aliases whose
@@ -2963,6 +3006,41 @@ pub(crate) struct FileReads {
     /// for an `auto` loop's element, which is looked up where its range is
     /// declared, in the file or in a header ([`element_may_change`]).
     loose: Usings,
+    /// Whether some path a shared reading writes may be found otherwise, by
+    /// the reading (its address), the calling scope, the sure usings before
+    /// the line looked from and the lookup ([`FileReads::paths_may_change`]).
+    paths: std::cell::RefCell<HashMap<(usize, String, usize, bool), bool>>,
+}
+
+impl FileReads {
+    /// Whether some path `reading` writes may be found otherwise from
+    /// `scope` (the calling node's; with the scope around it, through
+    /// [`FileReads::loose`], for an `auto` loop's element when `loose`),
+    /// past the first `sure` sure usings ([`Usings::sure`]), which is all the
+    /// line looked from changes of the lookup (`may_find`): `read` tells it,
+    /// once for each, and the answer is kept, so the sites that read one
+    /// line's reading look its paths up once together.
+    fn paths_may_change(
+        &self,
+        reading: &Readings,
+        scope: &str,
+        sure: usize,
+        loose: bool,
+        read: impl FnOnce() -> bool,
+    ) -> bool {
+        let key = (
+            std::ptr::from_ref(reading).addr(),
+            scope.to_string(),
+            sure,
+            loose,
+        );
+        if let Some(&known) = self.paths.borrow().get(&key) {
+            return known;
+        }
+        let known = read();
+        self.paths.borrow_mut().insert(key, known);
+        known
+    }
 }
 
 /// How a receiver's declarations write a seed: each written path ending in
@@ -3027,7 +3105,10 @@ const SEQUENCES: &[&str] = &[
 /// templates around it (`std::vector<Slice*>`,
 /// `autovector<std::unique_ptr<Slice>>`): what an `auto` loop over a range
 /// of such a type has as its element, as `cpp_range_element_of` reads it,
-/// written where the range's type is. The list must open on the line.
+/// written where the range's type is. The list must open on the line. Read
+/// back from `start`, the tests' account of what [`SequenceArguments`]
+/// reads for all of a line's writings at once.
+#[cfg(test)]
 fn in_sequence_argument(line: &str, start: usize) -> bool {
     let bytes = line.as_bytes();
     let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
@@ -3036,7 +3117,6 @@ fn in_sequence_argument(line: &str, start: usize) -> bool {
     let mut at = start.min(bytes.len());
     while at > 0 {
         at -= 1;
-        step!(1);
         match bytes[at] {
             b'>' => depth += 1,
             b'<' if depth > 0 => depth -= 1,
@@ -3049,7 +3129,6 @@ fn in_sequence_argument(line: &str, start: usize) -> bool {
                 while begin > 0 && is_name(bytes[begin - 1]) {
                     begin -= 1;
                 }
-                step!(at - begin);
                 if first && SEQUENCES.contains(&&line[begin..end]) {
                     return true;
                 }
@@ -3063,6 +3142,106 @@ fn in_sequence_argument(line: &str, start: usize) -> bool {
         }
     }
     false
+}
+
+/// [`in_sequence_argument`] for each writing of one line, the line read once
+/// from its start however many writings ask: for the template argument
+/// lists open where it has read to, innermost last, what the reading back
+/// from a writing there finds of each (a `<` that a later `>` closes, read
+/// back, is matched by it; the first left unmatched opens the list around
+/// the writing).
+struct SequenceArguments<'l> {
+    line: &'l str,
+    /// The bytes read.
+    at: usize,
+    open: Vec<OpenList>,
+}
+
+/// A template argument list [`SequenceArguments`] has open.
+#[derive(Debug, Clone, Copy)]
+struct OpenList {
+    /// The template is a sequence ([`SEQUENCES`]).
+    sequence: bool,
+    /// A `,` the list holds itself (in no list it holds) came: what comes
+    /// after it is no first argument.
+    past_first: bool,
+    /// A `;`, `{`, `}`, `(`, `)` or `=` the list holds itself came, which
+    /// the reading back stops at.
+    stopped: bool,
+    /// The reading of a writing in the list around this one, where this one
+    /// opens: what the reading back finds past its template's name.
+    around: bool,
+}
+
+impl<'l> SequenceArguments<'l> {
+    fn new(line: &'l str) -> Self {
+        Self {
+            line,
+            at: 0,
+            open: Vec::new(),
+        }
+    }
+
+    /// [`in_sequence_argument`] of `line` at `start`. The line is read on to
+    /// `start`, so writings asked in order read it once; one before what is
+    /// read reads it again from its start.
+    fn holds(&mut self, start: usize) -> bool {
+        let bytes = self.line.as_bytes();
+        let start = start.min(bytes.len());
+        if start < self.at {
+            *self = Self::new(self.line);
+        }
+        let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
+        step!(start - self.at);
+        while self.at < start {
+            match bytes[self.at] {
+                b'<' => {
+                    // The template's name, past white space.
+                    let mut end = self.at;
+                    while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+                        end -= 1;
+                    }
+                    let mut begin = end;
+                    while begin > 0 && is_name(bytes[begin - 1]) {
+                        begin -= 1;
+                    }
+                    step!(self.at - begin);
+                    let around = self.reading();
+                    self.open.push(OpenList {
+                        sequence: SEQUENCES.contains(&&self.line[begin..end]),
+                        past_first: false,
+                        stopped: false,
+                        around,
+                    });
+                }
+                b'>' => {
+                    self.open.pop();
+                }
+                b',' => {
+                    if let Some(list) = self.open.last_mut() {
+                        list.past_first = true;
+                    }
+                }
+                b';' | b'{' | b'}' | b'(' | b')' | b'=' => {
+                    if let Some(list) = self.open.last_mut() {
+                        list.stopped = true;
+                    }
+                }
+                _ => {}
+            }
+            self.at += 1;
+        }
+        self.reading()
+    }
+
+    /// The reading of a writing where the line is read to: in no list,
+    /// none; in a list stopped at, none; in its first argument, its
+    /// template's; else the list around it's.
+    fn reading(&self) -> bool {
+        self.open.last().is_some_and(|list| {
+            !list.stopped && ((!list.past_first && list.sequence) || list.around)
+        })
+    }
 }
 
 /// The name an `auto` range-`for`'s range is, when it is one
@@ -3128,11 +3307,55 @@ fn range_name(lines: &[String], colon: usize) -> Option<String> {
 
 /// A line that gives a receiver [`Readings`]: line `line` (1-based) of
 /// text `text` (0 the file's own, then its headers', [`FileReads::headers`]).
+/// The names a line gives a reading share it.
 #[derive(Debug, Clone)]
 struct Given {
     text: usize,
     line: i64,
-    readings: Readings,
+    readings: Arc<Readings>,
+}
+
+/// `readings` as the names a line gives it share them ([`Given`]), counted
+/// once ([`held!`]).
+fn shared(readings: Readings) -> Arc<Readings> {
+    held!(readings);
+    Arc::new(readings)
+}
+
+/// The readings of the givens a reference may read, together, as
+/// [`Readings::add`] would join them, read where they are: each shared
+/// reading once (its paths looked up once for all the sites that read it,
+/// [`FileReads::paths_may_change`]), and each element once, none copied.
+#[derive(Default)]
+struct ReadTogether<'r> {
+    readings: Vec<&'r Readings>,
+    seen: HashSet<*const Readings>,
+}
+
+impl<'r> ReadTogether<'r> {
+    fn push(&mut self, readings: &'r Arc<Readings>) {
+        step!(1);
+        if self.seen.insert(Arc::as_ptr(readings)) {
+            self.readings.push(readings);
+        }
+    }
+
+    fn any(&self) -> bool {
+        self.readings.iter().any(|readings| readings.any)
+    }
+
+    fn non_element(&self) -> bool {
+        self.readings.iter().any(|readings| readings.non_element)
+    }
+
+    /// Each element once.
+    fn elements(&self) -> impl Iterator<Item = &'r (String, usize, i64)> + '_ {
+        let mut seen: HashSet<&(String, usize, i64)> = HashSet::new();
+        self.readings
+            .iter()
+            .flat_map(|readings| readings.elements.iter())
+            .filter(move |element| seen.insert(element))
+    }
 }
 
 /// The node a reference is made from, as a site lane reads it.
@@ -3410,7 +3633,7 @@ fn site_may_change(
     }
     // A receiver is a name a member access follows (`it.Next`, `a.b->c`),
     // not a qualifier (`leveldb::Options`).
-    let mut readings = Readings::default();
+    let mut readings = ReadTogether::default();
     let mut reached = false;
     for head in heads {
         let at = head.as_ptr() as usize - reference_name.as_ptr() as usize;
@@ -3420,8 +3643,7 @@ fn site_may_change(
         }
         for given in reads.receivers.get(*head).into_iter().flatten() {
             if may_read(nodes, from, head, given, line) {
-                step!(1 + given.readings.written.len() + given.readings.elements.len());
-                readings.add(&given.readings);
+                readings.push(&given.readings);
                 reached = true;
             }
         }
@@ -3437,14 +3659,24 @@ fn site_may_change(
     } else {
         from.qualified.as_str()
     };
-    readings.any
+    // The lookup reads the site's line only for the sure usings before it.
+    let sure = reads
+        .usings
+        .sure
+        .iter()
+        .filter(|(at_line, _, _)| *at_line < line)
+        .count();
+    readings.any()
+        || readings.readings.iter().any(|reading| {
+            reads.paths_may_change(reading, scope, sure, false, || {
+                reading
+                    .written
+                    .iter()
+                    .any(|written| written_may_change(written, scope, None))
+            })
+        })
         || readings
-            .written
-            .iter()
-            .any(|written| written_may_change(written, scope, None))
-        || readings
-            .elements
-            .iter()
+            .elements()
             .any(|element| element_may_change(seeds, lookups, reads, nodes, file, from, element, 0))
 }
 
@@ -3484,37 +3716,53 @@ fn element_may_change(
     if from.function_start.is_none() || depth >= 4 {
         return true;
     }
-    let mut declared = Readings::default();
+    let mut declared = ReadTogether::default();
     let mut read = false;
     for given in reads.receivers.get(range.as_str()).into_iter().flatten() {
         if may_read(nodes, Some(from), range, given, *line) {
-            step!(1 + given.readings.written.len() + given.readings.elements.len());
-            declared.add(&given.readings);
+            declared.push(&given.readings);
             read = true;
         }
     }
-    if !read || declared.any || declared.non_element {
+    if !read || declared.any() || declared.non_element() {
         return true;
     }
     let scopes = [from.qualified.as_str(), parent_scope(&from.qualified)];
-    declared.written.iter().any(|written| {
-        step!(1);
-        let name = written
-            .rsplit("::")
-            .map(str::trim)
-            .find(|segment| !segment.is_empty())
-            .unwrap_or_default();
-        seeds.open.contains(name)
-            || seeds.targets.get(name).is_some_and(|targets| {
-                targets.iter().any(|target| {
-                    scopes.iter().any(|scope| {
-                        lookups.may_find(target, written, scope, file, *line, &reads.loose, None)
-                    })
-                })
-            })
-    }) || declared
-        .elements
+    let sure = reads
+        .loose
+        .sure
         .iter()
+        .filter(|(at_line, _, _)| at_line < line)
+        .count();
+    declared.readings.iter().any(|reading| {
+        reads.paths_may_change(reading, &from.qualified, sure, true, || {
+            reading.written.iter().any(|written| {
+                step!(1);
+                let name = written
+                    .rsplit("::")
+                    .map(str::trim)
+                    .find(|segment| !segment.is_empty())
+                    .unwrap_or_default();
+                seeds.open.contains(name)
+                    || seeds.targets.get(name).is_some_and(|targets| {
+                        targets.iter().any(|target| {
+                            scopes.iter().any(|scope| {
+                                lookups.may_find(
+                                    target,
+                                    written,
+                                    scope,
+                                    file,
+                                    *line,
+                                    &reads.loose,
+                                    None,
+                                )
+                            })
+                        })
+                    })
+            })
+        })
+    }) || declared
+        .elements()
         .any(|inner| element_may_change(seeds, lookups, reads, nodes, file, from, inner, depth + 1))
 }
 
@@ -3708,6 +3956,7 @@ fn declared_type_reads(
                     } else {
                         Usings::default()
                     },
+                    paths: std::cell::RefCell::default(),
                 },
             );
         }
@@ -3945,6 +4194,11 @@ fn gained_method_sites(
         }
     }
     let seed_names: HashSet<String> = gained.values().flat_map(Seeds::names).collect();
+    // Methods gained by the same classes read a file alike: once for all.
+    let keys: HashMap<&str, String> = gained
+        .iter()
+        .map(|(method, seeds)| (method.as_str(), seeds.reading_key()))
+        .collect();
     for (file, references) in by_file {
         let Some(own) = read(&file) else {
             continue;
@@ -3971,11 +4225,13 @@ fn gained_method_sites(
             let Some((method, classes)) = gained.get_key_value(&tail) else {
                 continue;
             };
-            let read = reads.entry(method.as_str()).or_insert_with(|| FileReads {
+            let key = keys[method.as_str()].as_str();
+            let read = reads.entry(key).or_insert_with(|| FileReads {
                 receivers: receivers_reading(&texts, classes),
                 usings: usings.clone(),
                 headers: header_paths.clone(),
                 loose: loose.clone(),
+                paths: std::cell::RefCell::default(),
             });
             if site_may_change(
                 classes,
@@ -4025,55 +4281,111 @@ fn contiguous_path(line: &str, start: usize, end: usize) -> String {
 /// `::ns::Slice`) or a qualifier (`ns ::Slice`, read `ns::Slice`), as
 /// receiver inference's list declarator reads them: both are given, the
 /// global one first. `None` when a qualifier is a template's
-/// (`Box<T>::Slice`), whose lookup no file writes alone.
-fn written_path(line: &str, start: usize, end: usize) -> Option<Vec<String>> {
+/// (`Box<T>::Slice`), whose lookup no file writes alone, and when reading
+/// the qualifiers back and copying the paths would take more than `budget`
+/// bytes ([`COPY_BUDGET`]); with the bytes it took. A path is spelled from
+/// the names and `::`s read back (the line's text there with no white
+/// space), so the line is read back once, past the white space right
+/// before the name and then each qualifier's bytes; but each path copies
+/// those before it, so `k` qualifiers that white space parts from their
+/// `::`s copy some `k * k` bytes, and a writing that a seed's writing
+/// qualifies reads that one's qualifiers again.
+fn written_path(
+    line: &str,
+    start: usize,
+    end: usize,
+    budget: usize,
+) -> (Option<Vec<String>>, usize) {
     let bytes = line.as_bytes();
     let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
-    let spelled = |begin: usize| line[begin..end].split_whitespace().collect::<String>();
+    // The names and `::`s read back, the name first, and their bytes.
+    let mut tokens: Vec<&str> = vec![&line[start..end]];
+    let mut spelled = end - start;
+    let spell = |tokens: &[&str]| tokens.iter().rev().copied().collect::<String>();
     let mut paths = Vec::new();
     let mut begin = start;
+    let mut took = 0usize;
     loop {
         let at = back_space(line, begin);
+        if begin != start {
+            took += begin - at;
+        }
         if at < 2 || &bytes[at - 2..at] != b"::" {
             break;
         }
         let mut before = back_space(line, at - 2);
+        took += at - before;
         if before > 0 && is_name(bytes[before - 1]) {
+            tokens.push("::");
+            spelled += 2;
             if before != at - 2 {
-                paths.push(spelled(at - 2));
+                took += spelled;
+                if took > budget {
+                    return (None, took);
+                }
+                paths.push(spell(&tokens));
             }
+            let name_end = before;
             while before > 0 && is_name(bytes[before - 1]) {
                 before -= 1;
             }
+            took += name_end - before;
+            if took > budget {
+                return (None, took);
+            }
+            tokens.push(&line[before..name_end]);
+            spelled += name_end - before;
             begin = before;
             continue;
         }
         if before > 0 && bytes[before - 1] == b'>' {
-            return None;
+            return (None, took);
         }
-        begin = at - 2;
+        tokens.push("::");
+        spelled += 2;
         break;
     }
-    paths.push(spelled(begin));
-    Some(paths)
+    took += spelled;
+    if took > budget {
+        return (None, took);
+    }
+    paths.push(spell(&tokens));
+    (Some(paths), took)
 }
 
-/// How `line` (code, `words` its identifiers) writes `seeds`: the paths
-/// it writes each with ([`written_path`], [`contiguous_path`]), or `any`
-/// for an alias the text declares (`local`), a seed whose every mention
-/// counts, or a template's member.
+/// How `line` (code, `words` its identifiers, in order) writes `seeds`:
+/// the paths it writes each with ([`written_path`], [`contiguous_path`]),
+/// or `any` for an alias the text declares (`local`), a seed whose every
+/// mention counts, or a template's member. Whether a writing is a
+/// sequence's element is read for all of them in one reading of the line
+/// ([`SequenceArguments`]), until one is none. A writing read back to its
+/// qualifiers' start copies them into its paths: once the line's writings
+/// have read and copied [`COPY_BUDGET`] bytes for each of its bytes, the
+/// one past it and the rest are read as any.
 fn seeds_written(line: &str, words: &[&str], seeds: &Seeds, local: &HashSet<&str>) -> Readings {
     let mut written = Readings::default();
+    let mut sequences = SequenceArguments::new(line);
+    let mut budget = COPY_BUDGET * line.len();
     for word in words {
         if local.contains(word) || seeds.open.contains(*word) {
             written.any = true;
         } else if seeds.targets.contains_key(*word) {
+            if budget == 0 {
+                written.any = true;
+                continue;
+            }
             let start = word.as_ptr() as usize - line.as_ptr() as usize;
-            match written_path(line, start, start + word.len()) {
+            let (paths, took) = written_path(line, start, start + word.len(), budget);
+            step!(took);
+            budget = budget.saturating_sub(took);
+            match paths {
                 Some(paths) => {
-                    written.non_element |= !in_sequence_argument(line, start);
+                    if !written.non_element {
+                        written.non_element = !sequences.holds(start);
+                    }
                     let contiguous = contiguous_path(line, start, start + word.len());
-                    step!(contiguous.len() + paths.iter().map(String::len).sum::<usize>());
+                    step!(contiguous.len());
+                    budget = budget.saturating_sub(contiguous.len());
                     written.written.insert(contiguous);
                     written.written.extend(paths);
                 }
@@ -4133,16 +4445,15 @@ fn receivers_reading(texts: &[&str], seeds: &Seeds) -> HashMap<String, Vec<Given
                 words: &[&str],
                 text: usize,
                 index: usize,
-                readings: &Readings| {
+                readings: &Arc<Readings>| {
         for word in words {
-            held!(readings);
             receivers
                 .entry((*word).to_string())
                 .or_default()
                 .push(Given {
                     text,
                     line: i64::try_from(index + 1).unwrap_or(i64::MAX),
-                    readings: readings.clone(),
+                    readings: Arc::clone(readings),
                 });
         }
     };
@@ -4155,6 +4466,13 @@ fn receivers_reading(texts: &[&str], seeds: &Seeds) -> HashMap<String, Vec<Given
     for (text, lines) in code.iter().enumerate() {
         let mut reach = 0usize;
         let mut carried = Readings::default();
+        // What the run of lines `carried` comes down may still copy of it
+        // into its lines' readings ([`COPY_BUDGET`]), the bytes of the
+        // paths carried, and whether the run spent it: from there on it
+        // carries any.
+        let mut budget = 0usize;
+        let mut carried_bytes = 0usize;
+        let mut spent = false;
         let mut open = 0usize;
         // The aliases the text declares of a seed (`typedef Iterator It;`,
         // `using It = Iterator;`), which receiver inference follows from the
@@ -4207,11 +4525,11 @@ fn receivers_reading(texts: &[&str], seeds: &Seeds) -> HashMap<String, Vec<Given
             // `auto` or trails, a declaration after another); all of them
             // carry, and read as any, when a name after an `auto` can't be
             // told (`decltype(auto)`).
-            let mut autos: Vec<&str> = Vec::new();
+            let mut autos: HashSet<&str> = HashSet::new();
             let mut unread_auto = false;
             if is_auto && (index < reach || seeded.is_some()) {
                 match auto_variables(line) {
-                    Some(variables) => autos = variables,
+                    Some(variables) => autos = variables.into_iter().collect(),
                     None => {
                         unread_auto = true;
                         carriers.extend(words.iter().map(|word| (*word).to_string()));
@@ -4224,29 +4542,38 @@ fn receivers_reading(texts: &[&str], seeds: &Seeds) -> HashMap<String, Vec<Given
                     .iter()
                     .copied()
                     .filter(|word| {
-                        step!(
-                            autos
-                                .iter()
-                                .position(|auto| auto == word)
-                                .map_or(autos.len(), |at| at + 1)
-                        );
+                        step!(1);
                         !autos.contains(word)
                     })
                     .collect()
             };
+            if index < reach || seeded.is_some() {
+                budget = budget.saturating_add(COPY_BUDGET * line.len());
+            }
             let given = if index < reach {
                 let given = declared(0);
-                step!(carried.written.iter().map(String::len).sum::<usize>());
+                // A run that copied what it carries into its lines' readings
+                // for as many bytes as its own reads the rest as any.
+                if !spent && carried_bytes > budget {
+                    spent = true;
+                    carried = Readings {
+                        any: true,
+                        ..Readings::default()
+                    };
+                    carried_bytes = 0;
+                }
+                budget = budget.saturating_sub(carried_bytes);
+                step!(carried_bytes);
                 let mut readings = carried.clone();
                 readings.add(&written);
                 readings.any |= unread_auto;
-                give(&mut receivers, &given, text, index, &readings);
+                give(&mut receivers, &given, text, index, &shared(readings));
                 given
             } else if let Some(seed) = seeded {
                 let given = declared(seed);
                 let mut readings = written.clone();
                 readings.any |= unread_auto;
-                give(&mut receivers, &given, text, index, &readings);
+                give(&mut receivers, &given, text, index, &shared(readings));
                 given
             } else {
                 Vec::new()
@@ -4272,7 +4599,7 @@ fn receivers_reading(texts: &[&str], seeds: &Seeds) -> HashMap<String, Vec<Given
                 let begun =
                     codegraph_resolve::name_matcher::CppDeclarationsBegunAbove::new(lines, index);
                 let mut tried: HashSet<&str> = HashSet::new();
-                let mut joined: HashMap<usize, Readings> = HashMap::new();
+                let mut joined: HashMap<usize, Arc<Readings>> = HashMap::new();
                 for &word in &given {
                     if !tried.insert(word) {
                         continue;
@@ -4287,7 +4614,7 @@ fn receivers_reading(texts: &[&str], seeds: &Seeds) -> HashMap<String, Vec<Given
                         let words: Vec<&str> = identifiers(&joined).collect();
                         let mut readings = seeds_written(&joined, &words, seeds, &local);
                         readings.any |= unread_auto;
-                        readings
+                        shared(readings)
                     });
                     if readings.any || !readings.written.is_empty() {
                         give(&mut receivers, &[word], text, index, readings);
@@ -4297,8 +4624,21 @@ fn receivers_reading(texts: &[&str], seeds: &Seeds) -> HashMap<String, Vec<Given
             if seeded.is_some() {
                 if index >= reach {
                     carried = Readings::default();
+                    budget = COPY_BUDGET * line.len();
+                    carried_bytes = 0;
+                    spent = false;
                 }
-                carried.add(&written);
+                if spent {
+                    carried.any |= written.any;
+                    carried.non_element |= written.non_element;
+                } else {
+                    for path in &written.written {
+                        if !carried.written.contains(path) {
+                            carried_bytes += path.len();
+                        }
+                    }
+                    carried.add(&written);
+                }
                 if is_auto {
                     carried.any = true;
                 }
@@ -4444,7 +4784,7 @@ fn receivers_reading(texts: &[&str], seeds: &Seeds) -> HashMap<String, Vec<Given
                 ..Readings::default()
             },
         };
-        give(&mut receivers, given, *text, *index, &readings);
+        give(&mut receivers, given, *text, *index, &shared(readings));
     }
     receivers
 }
@@ -4453,10 +4793,15 @@ fn receivers_reading(texts: &[&str], seeds: &Seeds) -> HashMap<String, Vec<Given
 /// auto& x`, `auto* const x`, `auto [a, b]`), whose types receiver
 /// inference reads from their initializers; `None` when what follows an
 /// `auto` is no such name (`decltype(auto)`, an `auto` ending the line).
+/// The callers read them as a set: a `[` before the `]` that closed the
+/// last one read closes there too, its names among those read, so it reads
+/// nothing again, and the line is read once.
 fn auto_variables(line: &str) -> Option<Vec<&str>> {
     let bytes = line.as_bytes();
     let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
     let mut variables = Vec::new();
+    // Past the `]` of the last `[` read.
+    let mut read_to = 0usize;
     step!(line.len());
     for word in identifiers(line).filter(|word| *word == "auto") {
         let mut at = word.as_ptr() as usize - line.as_ptr() as usize + word.len();
@@ -4482,10 +4827,12 @@ fn auto_variables(line: &str) -> Option<Vec<&str>> {
                         break;
                     }
                 }
+                Some(b'[') if at < read_to => break,
                 Some(b'[') => {
                     let close = line[at..].find(']')? + at;
                     step!(2 * (close - at));
                     variables.extend(identifiers(&line[at + 1..close]));
+                    read_to = close;
                     break;
                 }
                 _ => return None,
@@ -4763,6 +5110,7 @@ pub(crate) mod tests {
             usings: Usings::default(),
             headers: Vec::new(),
             loose: Usings::default(),
+            ..FileReads::default()
         };
         let from = FromNode {
             qualified: "ns::F".to_string(),
@@ -5614,7 +5962,7 @@ pub(crate) mod tests {
                 // What the lane reads of that text on one line, which the
                 // line differential above holds to receiver inference's
                 // reading, it reads for the name on its own line.
-                let alone: Vec<Readings> = receivers_reading(&[joined.as_str()], &seeds)
+                let alone: Vec<Arc<Readings>> = receivers_reading(&[joined.as_str()], &seeds)
                     .remove("it")
                     .into_iter()
                     .flatten()
@@ -5931,6 +6279,279 @@ pub(crate) mod tests {
         assert_eq!(any("hit"), Some(true));
     }
 
+    /// [`auto_variables`] as it read each `auto` on its own, every `[` to
+    /// the `]` after it: the account its reading once for a line is held to.
+    fn auto_variables_alone(line: &str) -> Option<Vec<&str>> {
+        let bytes = line.as_bytes();
+        let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
+        let mut variables = Vec::new();
+        for word in identifiers(line).filter(|word| *word == "auto") {
+            let mut at = word.as_ptr() as usize - line.as_ptr() as usize + word.len();
+            loop {
+                while at < bytes.len()
+                    && (bytes[at].is_ascii_whitespace() || matches!(bytes[at], b'*' | b'&'))
+                {
+                    at += 1;
+                }
+                match bytes.get(at) {
+                    Some(&byte) if byte == b'_' || byte.is_ascii_alphabetic() => {
+                        let start = at;
+                        while at < bytes.len() && is_name(bytes[at]) {
+                            at += 1;
+                        }
+                        let name = &line[start..at];
+                        if !matches!(name, "const" | "volatile" | "__restrict" | "__restrict__") {
+                            variables.push(name);
+                            break;
+                        }
+                    }
+                    Some(b'[') => {
+                        let close = line[at..].find(']')? + at;
+                        variables.extend(identifiers(&line[at + 1..close]));
+                        break;
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        Some(variables)
+    }
+
+    #[test]
+    fn a_line_s_sequences_and_autos_read_at_once_are_those_read_one_by_one() {
+        // What `SequenceArguments` reads for each place of a line, asked in
+        // order and once more out of it, is what `in_sequence_argument`
+        // reads back from that place alone; the variables `auto_variables`
+        // reads once for a line are, as a set, those read for each `auto`
+        // on its own.
+        let code = [
+            "std::vector<",
+            "vector <",
+            "autovector<",
+            "std::set<",
+            "std::map<",
+            "std::tuple<",
+            "std::unique_ptr<",
+            "Box<",
+            "<",
+            ">",
+            ">>",
+            "> ",
+            ",",
+            ", ",
+            ";",
+            "{",
+            "}",
+            "(",
+            ")",
+            "=",
+            " ",
+            "Slice",
+            "Slice*",
+            "&",
+            "::",
+            "->",
+            "auto ",
+            "auto [",
+            "auto& [",
+            "auto* const ",
+            "const auto ",
+            "[",
+            "]",
+            "a",
+            "b, ",
+            "decltype(auto)",
+        ];
+        let mut texts = RandomTexts(0x5851_f42d_4c95_7f2d);
+        let (mut elements, mut variables, mut skipped) = (0usize, 0usize, 0usize);
+        for _ in 0..DIFFERENTIAL_CASES {
+            let line = texts.text(&code, &NOISE, 24);
+            let starts: Vec<usize> = (0..=line.len())
+                .filter(|&at| line.is_char_boundary(at))
+                .collect();
+            let mut sequences = SequenceArguments::new(&line);
+            for &start in &starts {
+                let alone = in_sequence_argument(&line, start);
+                elements += usize::from(alone);
+                assert_eq!(sequences.holds(start), alone, "{line:?} at {start}");
+            }
+            let back = starts[starts.len() / 2];
+            assert_eq!(
+                sequences.holds(back),
+                in_sequence_argument(&line, back),
+                "{line:?} at {back}, asked again"
+            );
+        }
+        // Lines of `auto` declarations and bindings, some left open, with
+        // white space (a code line holds no comment).
+        let autos = [
+            "auto [",
+            "auto& [",
+            "const auto& [",
+            "auto* const x = p; ",
+            "auto y = f(); ",
+            "auto",
+            "a, ",
+            "b",
+            "c",
+            "]",
+            "] = f(); ",
+            "[",
+            "(",
+            "*",
+            "&",
+            " ",
+        ];
+        for _ in 0..DIFFERENTIAL_CASES {
+            let line = texts.text(&autos, &["\t", "\u{a0}", " é"], 24);
+            let (alone, at_once) = (auto_variables_alone(&line), auto_variables(&line));
+            // A `[` read again by the reading of each `auto` on its own.
+            skipped += usize::from(
+                alone.as_ref().map_or(0, Vec::len) > at_once.as_ref().map_or(0, Vec::len),
+            );
+            let alone: Option<BTreeSet<&str>> = alone.map(|found| found.into_iter().collect());
+            let at_once: Option<BTreeSet<&str>> = at_once.map(|found| found.into_iter().collect());
+            variables += alone.as_ref().map_or(0, BTreeSet::len);
+            assert_eq!(at_once, alone, "{line:?}");
+        }
+        // The texts reach both readings, and lines whose `[`s are read once.
+        assert!(
+            elements > DIFFERENTIAL_CASES
+                && variables > DIFFERENTIAL_CASES / 2
+                && skipped > DIFFERENTIAL_CASES / 50,
+            "{elements} places in a sequence's element, {variables} variables, {skipped} lines with a `[` read once"
+        );
+    }
+
+    /// [`written_path`] as it spelled each path from the line's text: the
+    /// account its spelling from the names read back is held to.
+    fn written_path_alone(line: &str, start: usize, end: usize) -> Option<Vec<String>> {
+        let bytes = line.as_bytes();
+        let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
+        let spelled = |begin: usize| line[begin..end].split_whitespace().collect::<String>();
+        let mut paths = Vec::new();
+        let mut begin = start;
+        loop {
+            let at = back_space(line, begin);
+            if at < 2 || &bytes[at - 2..at] != b"::" {
+                break;
+            }
+            let mut before = back_space(line, at - 2);
+            if before > 0 && is_name(bytes[before - 1]) {
+                if before != at - 2 {
+                    paths.push(spelled(at - 2));
+                }
+                while before > 0 && is_name(bytes[before - 1]) {
+                    before -= 1;
+                }
+                begin = before;
+                continue;
+            }
+            if before > 0 && bytes[before - 1] == b'>' {
+                return None;
+            }
+            begin = at - 2;
+            break;
+        }
+        paths.push(spelled(begin));
+        Some(paths)
+    }
+
+    #[test]
+    fn a_writing_s_paths_spelled_from_what_is_read_back_are_those_spelled_from_the_line() {
+        // Qualifiers parted from their `::`s by white space of every kind,
+        // a line break, keywords, templates and a global `::`: each
+        // writing's paths are those spelled from the line's text, unless
+        // they take more than the budget, then none.
+        let code = [
+            "Slice", "Slice::", "ns::", "ns ::", "a :: ", "ns", "a", "::", ":: ", " ::", "static ",
+            "const ", "Box<T>", "<", ">", "*", "&", ";", "(", " ", "\t", "\u{a0}", "\u{3000}",
+            "\u{2028}", "\n", "é",
+        ];
+        let mut texts = RandomTexts(0x1f83_d9ab_fb41_bd6b);
+        let (mut paths, mut parted, mut over) = (0usize, 0usize, 0usize);
+        for case in 0..DIFFERENTIAL_CASES {
+            let line = texts.text(&code, &[], 24);
+            for word in identifiers(&line).filter(|word| *word == "Slice") {
+                let start = word.as_ptr() as usize - line.as_ptr() as usize;
+                let end = start + word.len();
+                let alone = written_path_alone(&line, start, end);
+                let (read, took) = written_path(&line, start, end, usize::MAX);
+                assert_eq!(read, alone, "{line:?} at {start}");
+                paths += read.as_ref().map_or(0, Vec::len);
+                parted += usize::from(read.as_ref().is_some_and(|read| read.len() > 1));
+                // Short of what it took, none.
+                let budget = case % (took + 1);
+                let (cut, _) = written_path(&line, start, end, budget);
+                if budget < took {
+                    assert_eq!(cut, None, "{line:?} at {start}, {budget} of {took}");
+                    over += 1;
+                } else {
+                    assert_eq!(cut, alone, "{line:?} at {start}, {budget} of {took}");
+                }
+            }
+        }
+        assert!(
+            paths > DIFFERENTIAL_CASES / 2
+                && parted > DIFFERENTIAL_CASES / 20
+                && over > DIFFERENTIAL_CASES / 4,
+            "{paths} paths, {parted} writings with a qualifier parted from its `::`, {over} writings over their budget"
+        );
+    }
+
+    #[test]
+    fn a_shared_reading_is_looked_up_from_each_scope_and_past_each_using_on_its_own() {
+        // One global declaration's reading, read by calls from a scope
+        // around the class, which finds it; from another namespace, which
+        // finds its own class first; and from one function before and after
+        // a using that brings another class in, found only before.
+        let seeds = Seeds {
+            targets: [(
+                "Iterator".to_string(),
+                vec![target("ns1::Iterator", "ns1/iter.h")],
+            )]
+            .into(),
+            open: HashSet::new(),
+        };
+        let lookups = lookups(&[("ns2::Iterator", "h/ns2.h"), ("ns4::Iterator", "h/ns4.h")]);
+        let text = "Iterator* g = nullptr;\nnamespace ns1 {\nvoid F() { g->Next(); }\n}\nnamespace ns2 {\nvoid G() { g->Next(); }\n}\nvoid H() {\n  g->Next();\n  using namespace ns4;\n  g->Next();\n}\n";
+        let reads = FileReads {
+            receivers: receivers_reading(&[text], &seeds),
+            usings: usings_of(text),
+            ..FileReads::default()
+        };
+        let nodes = [FileNodes {
+            functions: vec![
+                (3, 3, "F".to_string()),
+                (6, 6, "G".to_string()),
+                (8, 12, "H".to_string()),
+            ],
+            ..FileNodes::default()
+        }];
+        let changes = |qualified: &str, start: i64, line: i64| {
+            let from = FromNode {
+                qualified: qualified.to_string(),
+                is_file: false,
+                function_start: Some(start),
+            };
+            site_may_change(
+                &seeds,
+                &lookups,
+                &reads,
+                &nodes,
+                "a.cc",
+                "g->Next",
+                EdgeKind::Calls,
+                Some(&from),
+                line,
+            )
+        };
+        assert!(changes("ns1::F", 3, 3));
+        assert!(!changes("ns2::G", 6, 6));
+        assert!(changes("H", 8, 9));
+        assert!(!changes("H", 8, 11));
+    }
+
     #[test]
     fn a_receiver_reads_the_declarations_its_call_may_read() {
         let seeds = open_seeds(&["Iterator"]);
@@ -5943,6 +6564,7 @@ pub(crate) mod tests {
             usings: Usings::default(),
             headers: vec!["a.h".to_string()],
             loose: Usings::default(),
+            ..FileReads::default()
         };
         let spans = |spans: &[(i64, i64, &str)]| {
             spans
@@ -6029,7 +6651,7 @@ pub(crate) mod tests {
     fn a_declaration_writes_the_path_through_the_seed() {
         let path = |line: &str, word: &str| {
             let start = line.find(word).unwrap();
-            written_path(line, start, start + word.len())
+            written_path(line, start, start + word.len(), usize::MAX).0
         };
         assert_eq!(
             path("const leveldb::Slice& key", "Slice").unwrap(),
