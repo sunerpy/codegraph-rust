@@ -11073,6 +11073,201 @@ pub fn typescript_static_call_through_an_imported_subclass_reads_no_head() -> Ca
         .edge_throughout("function make", "instantiates", "class User")
 }
 
+// ----- a call on the caller's own class and what it inherits (upstream `25776014`) -----
+//
+// A bare Java or Scala call and a `self.`/`this.`/`super.` call reach the
+// caller's own class's member, then what it inherits through its resolved
+// `extends` and `implements` edges, before the ranking: a supertype edge
+// changed in another file moves the call in an unchanged one.
+
+const ENCLOSING_PY_FIRST: &str =
+    "class First:\n    def describe(self):\n        return \"first\"\n";
+const ENCLOSING_PY_SECOND: &str =
+    "class Second:\n    def describe(self):\n        return \"second\"\n";
+const ENCLOSING_PY_USER: &str = "from pkg.mid import Mid\n\n\nclass User(Mid):\n    def show(self):\n        return self.describe()\n\n\nclass Sib:\n    def describe(self):\n        return \"sib\"\n";
+
+/// A Python middle class's base changed in its own file moves `self.`
+/// calls of a class below it, in an unchanged file, to the new base's
+/// method, past a nearer sibling's.
+pub fn python_base_class_changes_enclosing_call() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Python])
+        .file("pkg/first.py", ENCLOSING_PY_FIRST)
+        .file("pkg/second.py", ENCLOSING_PY_SECOND)
+        .file(
+            "pkg/mid.py",
+            "from pkg.first import First\nfrom pkg.second import Second\n\n\nclass Mid(First):\n    pass\n",
+        )
+        .file("pkg/user.py", ENCLOSING_PY_USER)
+        .write(
+            "pkg/mid.py",
+            "from pkg.first import First\nfrom pkg.second import Second\n\n\nclass Mid(Second):\n    pass\n",
+        )
+        .edge_before("method User::show", "calls", "method First::describe")
+        .edge_after("method User::show", "calls", "method Second::describe")
+}
+
+/// The other direction: a middle class that gains a base gives the call
+/// below it the base's method, where the ranking had guessed the nearer
+/// sibling's.
+pub fn python_base_class_gained_moves_enclosing_call() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Python])
+        .file("pkg/first.py", ENCLOSING_PY_FIRST)
+        .file(
+            "pkg/mid.py",
+            "from pkg.first import First\n\n\nclass Mid:\n    pass\n",
+        )
+        .file("pkg/user.py", ENCLOSING_PY_USER)
+        .write(
+            "pkg/mid.py",
+            "from pkg.first import First\n\n\nclass Mid(First):\n    pass\n",
+        )
+        .edge_before("method User::show", "calls", "method Sib::describe")
+        .edge_after("method User::show", "calls", "method First::describe")
+}
+
+/// A head that reads the same, `class Mid(First)`, whose import now binds
+/// `First` to another module's class moves the call below it to that
+/// class's method.
+pub fn python_base_import_change_moves_enclosing_call() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Python])
+        .file("pkg/a.py", ENCLOSING_PY_FIRST)
+        .file("pkg/b.py", ENCLOSING_PY_FIRST)
+        .file(
+            "pkg/mid.py",
+            "from pkg.a import First\n\n\nclass Mid(First):\n    pass\n",
+        )
+        .file("pkg/user.py", ENCLOSING_PY_USER)
+        .write(
+            "pkg/mid.py",
+            "from pkg.b import First\n\n\nclass Mid(First):\n    pass\n",
+        )
+        .edge_before(
+            "method User::show",
+            "calls",
+            "method First::describe @pkg/a.py",
+        )
+        .edge_after(
+            "method User::show",
+            "calls",
+            "method First::describe @pkg/b.py",
+        )
+}
+
+const ENCLOSING_JAVA_A: &str = "package p;\n\ninterface AOrBuilder { String describe(); }\n";
+const ENCLOSING_JAVA_B: &str = "package p;\n\ninterface BOrBuilder { String describe(); }\n";
+/// Same-named nested `Builder`s, each implementing its own interface: the
+/// Java scope keeps every one's `describe` for a bare call in any of them.
+const ENCLOSING_JAVA_MSG: &str = "package p;\n\nclass A {\n  static class Builder implements AOrBuilder {\n    public String describe() { return \"a\"; }\n  }\n}\nclass B {\n  static class Builder implements BOrBuilder {\n    public String describe() { return \"b\"; }\n  }\n}\nclass C {\n  static abstract class Builder implements COrBuilder {\n    String show() { return describe(); }\n  }\n}\n";
+
+/// A Java bare call in a nested `Builder` reaches what its own head's
+/// interface extends: that interface's `extends` changed in its own file
+/// moves the call in an unchanged file, past the other `Builder`s'.
+pub fn java_extends_changes_enclosing_call() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Java])
+        .file("src/p/AOrBuilder.java", ENCLOSING_JAVA_A)
+        .file("src/p/BOrBuilder.java", ENCLOSING_JAVA_B)
+        .file(
+            "src/p/COrBuilder.java",
+            "package p;\n\ninterface COrBuilder extends AOrBuilder {}\n",
+        )
+        .file("src/p/Msg.java", ENCLOSING_JAVA_MSG)
+        .write(
+            "src/p/COrBuilder.java",
+            "package p;\n\ninterface COrBuilder extends BOrBuilder {}\n",
+        )
+        .edge_before(
+            "method p::C::Builder::show",
+            "calls",
+            "method p::AOrBuilder::describe",
+        )
+        .edge_after(
+            "method p::C::Builder::show",
+            "calls",
+            "method p::BOrBuilder::describe",
+        )
+}
+
+/// The other direction: the interface gains its `extends`, and the call the
+/// ranking had guessed reaches the interface's method.
+pub fn java_extends_gained_moves_enclosing_call() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Java])
+        .file("src/p/AOrBuilder.java", ENCLOSING_JAVA_A)
+        .file("src/p/BOrBuilder.java", ENCLOSING_JAVA_B)
+        .file(
+            "src/p/COrBuilder.java",
+            "package p;\n\ninterface COrBuilder {}\n",
+        )
+        .file("src/p/Msg.java", ENCLOSING_JAVA_MSG)
+        .write(
+            "src/p/COrBuilder.java",
+            "package p;\n\ninterface COrBuilder extends AOrBuilder {}\n",
+        )
+        .no_edge_before(
+            "method p::C::Builder::show",
+            "calls",
+            "method p::AOrBuilder::describe",
+        )
+        .edge_after(
+            "method p::C::Builder::show",
+            "calls",
+            "method p::AOrBuilder::describe",
+        )
+}
+
+/// `pkg/user.py` with 510 generated classes declaring `render` after the
+/// caller's: the ranking declines the name past its 500-candidate ceiling.
+static ENCLOSING_PY_CROWDED_USER: LazyLock<String> = LazyLock::new(|| {
+    let mut text = String::from(
+        "from pkg.mid import Mid\n\n\nclass User(Mid):\n    def show(self):\n        return self.render()\n\n\n",
+    );
+    for i in 0..510 {
+        text.push_str(&format!(
+            "class Gen{i}:\n    def render(self):\n        return {i}\n\n\n"
+        ));
+    }
+    text
+});
+
+const ENCLOSING_PY_RENDER_BASE: &str =
+    "class First:\n    def render(self):\n        return \"first\"\n";
+
+/// Past the ceiling the call stays unresolved until a middle class gains a
+/// base declaring the member: the unresolved call, in an unchanged file
+/// with more than 500 namesakes, is retried and reaches it.
+pub fn python_enclosing_call_past_the_ceiling_follows_a_gained_base() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Python])
+        .file("pkg/first.py", ENCLOSING_PY_RENDER_BASE)
+        .file(
+            "pkg/mid.py",
+            "from pkg.first import First\n\n\nclass Mid:\n    pass\n",
+        )
+        .file("pkg/user.py", ENCLOSING_PY_CROWDED_USER.as_str())
+        .write(
+            "pkg/mid.py",
+            "from pkg.first import First\n\n\nclass Mid(First):\n    pass\n",
+        )
+        .no_edge_before("method User::show", "calls", "method First::render")
+        .edge_after("method User::show", "calls", "method First::render")
+}
+
+/// The other direction: the base removed, the call past the ceiling is
+/// unresolved again.
+pub fn python_enclosing_call_past_the_ceiling_loses_a_removed_base() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Python])
+        .file("pkg/first.py", ENCLOSING_PY_RENDER_BASE)
+        .file(
+            "pkg/mid.py",
+            "from pkg.first import First\n\n\nclass Mid(First):\n    pass\n",
+        )
+        .file("pkg/user.py", ENCLOSING_PY_CROWDED_USER.as_str())
+        .write(
+            "pkg/mid.py",
+            "from pkg.first import First\n\n\nclass Mid:\n    pass\n",
+        )
+        .edge_before("method User::show", "calls", "method First::render")
+        .no_edge_after("method User::show", "calls", "method First::render")
+}
+
 // ----- the TypeScript and JavaScript type hierarchy (upstream #2726, #2648) -----
 //
 // An interface's `extends` is an edge, a JavaScript class's `extends` too, and
