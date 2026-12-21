@@ -3040,10 +3040,8 @@ struct NameTargets<'s> {
     narrow: bool,
     /// The narrowable ones' qualified names.
     qualified: HashSet<&'s str>,
-    /// Each tail at a `::` of the plain ones ([`is_plain_path`]): the
-    /// spellings [`ends_in`] finds in them.
-    tails: HashSet<&'s str>,
-    /// The narrowable ones that are no plain path, told one by one.
+    /// The narrowable ones that are no plain path, told one by one (the
+    /// plain ones by [`TargetPaths`]).
     odd: Vec<&'s str>,
     /// All of them, and the narrowable ones that came, indexed for a class
     /// lookup on first use ([`Self::came`]).
@@ -3066,13 +3064,7 @@ impl<'s> NameTargets<'s> {
             out.narrow = true;
             let qualified = target.qualified.as_str();
             out.qualified.insert(qualified);
-            if is_plain_path(qualified) {
-                out.tails.insert(qualified);
-                for (at, _) in qualified.match_indices("::") {
-                    step!(1);
-                    out.tails.insert(&qualified[at + 2..]);
-                }
-            } else {
+            if !is_plain_path(qualified) {
                 out.odd.push(qualified);
             }
         }
@@ -3162,13 +3154,17 @@ impl AliasOwner {
 
     /// Whether it may own a narrowable target of `targets` that is a plain
     /// path (the odd ones are told one by one): the only blocker, or, with
-    /// none, one the spelling ends in.
-    fn may_own_one(&self, targets: &NameTargets<'_>) -> bool {
+    /// none, one the spelling ends in (`ends_in_one`, told of the spelling).
+    fn may_own_one(
+        &self,
+        targets: &NameTargets<'_>,
+        ends_in_one: impl FnOnce(&str) -> bool,
+    ) -> bool {
         match self {
             Self::Never => false,
             Self::Any => targets.narrow,
             Self::Spelled { spelled, blockers } => match blockers.as_slice() {
-                [] => targets.tails.contains(spelled.as_str()),
+                [] => ends_in_one(spelled),
                 [only] => targets.qualified.contains(only.as_str()),
                 _ => false,
             },
@@ -3188,14 +3184,148 @@ fn spelling_matches(spelled: &str, qualified: &str) -> bool {
 }
 
 /// The targets [`Seeds::close`] tells the aliases by: each name's
-/// ([`NameTargets`]) and the plain narrowable ones by qualified name with
-/// the names they are targets of, with the most `::` segments one has,
-/// each built on first use. An alias is told by them in proportion to its
-/// declaration, not to its names' targets.
+/// ([`NameTargets`]) and the plain narrowable ones by their segments
+/// ([`TargetPaths`]), each built on first use. An alias is told by them in
+/// proportion to its declaration and its scope, not to its names' targets.
 struct AliasTargets<'s> {
     targets: &'s HashMap<String, Vec<Target>>,
     names: HashMap<&'s str, NameTargets<'s>>,
-    paths: Option<(HashMap<&'s str, Vec<&'s str>>, usize)>,
+    paths: Option<TargetPaths<'s>>,
+}
+
+/// The plain narrowable targets of [`AliasTargets`] by their segments
+/// ([`PathTrie`]), with the names each is a target of.
+struct TargetPaths<'s> {
+    trie: PathTrie<'s>,
+    names: Vec<Vec<&'s str>>,
+}
+
+/// Plain paths ([`is_plain_path`]) indexed segment by segment both ways:
+/// each prefix before a `::` of one (a node of `prefixes`, the empty prefix
+/// the root, 0) and each tail after one or the whole (a node of `tails`,
+/// read from the last segment back; the root, 0, no tail), with, for each
+/// tail, the paths it ends and the prefix before it (`ends`), and the path
+/// a prefix and a tail join to (`joined`). Each path's segments are read
+/// once, so it is built in proportion to the paths' bytes; a path written
+/// as a run of names parted by `::`s is read back one name at a time
+/// ([`Self::tail`]), so telling whether a prefix of a scope joined to it is
+/// a path costs the run's names and the smaller of the paths it ends and
+/// the scope's prefixes, never a spelled-out candidate.
+#[derive(Debug, Default)]
+struct PathTrie<'p> {
+    segments: HashMap<&'p str, u32>,
+    prefixes: HashMap<(u32, u32), u32>,
+    tails: HashMap<(u32, u32), u32>,
+    ends: Vec<Vec<(u32, u32)>>,
+    joined: HashMap<(u32, u32), u32>,
+}
+
+impl<'p> PathTrie<'p> {
+    /// The trie of `paths`, each plain and given once: a path is told by
+    /// its place among them.
+    fn of(paths: impl Iterator<Item = &'p str>) -> Self {
+        let mut out = Self {
+            ends: vec![Vec::new()],
+            ..Self::default()
+        };
+        let mut prefix_nodes = 1u32;
+        for (at, path) in paths.enumerate() {
+            let at = u32::try_from(at).unwrap_or(u32::MAX);
+            let mut ids: Vec<u32> = Vec::new();
+            for segment in path.split("::") {
+                step!(1);
+                let next = u32::try_from(out.segments.len()).unwrap_or(u32::MAX);
+                ids.push(*out.segments.entry(segment).or_insert(next));
+            }
+            // The prefixes before each `::`: of one to all but one segment.
+            let mut prefixes = vec![0u32];
+            for &id in &ids[..ids.len() - 1] {
+                step!(1);
+                let parent = *prefixes.last().unwrap_or(&0);
+                let node = *out.prefixes.entry((parent, id)).or_insert_with(|| {
+                    prefix_nodes += 1;
+                    prefix_nodes - 1
+                });
+                prefixes.push(node);
+            }
+            // The tails, the last segment first: of one to all segments.
+            let mut tail = 0u32;
+            for (length, &id) in ids.iter().rev().enumerate() {
+                step!(1);
+                let next = u32::try_from(out.ends.len()).unwrap_or(u32::MAX);
+                tail = *out.tails.entry((tail, id)).or_insert(next);
+                if tail == next {
+                    out.ends.push(Vec::new());
+                }
+                // The tail of `length + 1` segments follows the prefix of
+                // the others.
+                let prefix = prefixes[ids.len() - 1 - length];
+                out.ends[tail as usize].push((prefix, at));
+                out.joined.insert((prefix, tail), at);
+            }
+        }
+        out
+    }
+
+    /// The nodes of the prefixes of `scope` (split at its `::`s) that are
+    /// prefixes of a path, the empty one first: those of a path's prefix
+    /// before `::` are a run from the root.
+    fn prefixes_of(&self, scope: &str) -> Vec<u32> {
+        let mut out = vec![0u32];
+        if scope.is_empty() {
+            return out;
+        }
+        for segment in scope.split("::") {
+            step!(1);
+            let parent = *out.last().unwrap_or(&0);
+            let Some(node) = self
+                .segments
+                .get(segment)
+                .and_then(|id| self.prefixes.get(&(parent, *id)))
+            else {
+                break;
+            };
+            out.push(*node);
+        }
+        out
+    }
+
+    /// The tail `segment` written before `tail` (the root for none) is,
+    /// when it is one.
+    fn tail(&self, tail: u32, segment: &str) -> Option<u32> {
+        step!(1);
+        self.segments
+            .get(segment)
+            .and_then(|id| self.tails.get(&(tail, *id)))
+            .copied()
+    }
+
+    /// Whether a path `keep` keeps is one of `prefixes` (a scope's,
+    /// [`Self::prefixes_of`], their set `marked`) joined to `tail`: the
+    /// paths the tail ends told one by one, or the prefixes, whichever are
+    /// fewer.
+    fn joins(
+        &self,
+        tail: u32,
+        prefixes: &[u32],
+        marked: &HashSet<u32>,
+        keep: &mut dyn FnMut(u32) -> bool,
+    ) -> bool {
+        let ends = &self.ends[tail as usize];
+        if ends.len() <= prefixes.len() {
+            ends.iter().any(|(prefix, path)| {
+                step!(1);
+                marked.contains(prefix) && keep(*path)
+            })
+        } else {
+            prefixes.iter().any(|prefix| {
+                step!(1);
+                self.joined
+                    .get(&(*prefix, tail))
+                    .is_some_and(|path| keep(*path))
+            })
+        }
+    }
 }
 
 impl<'s> AliasTargets<'s> {
@@ -3250,53 +3380,74 @@ impl<'s> AliasTargets<'s> {
         }
         step!(declaration.len());
         let squashed = squashed(declaration);
-        let scopes = scopes_within(parent_scope(alias));
         let owner = owners.map(|lookups| AliasOwner::of(lookups, alias, name, declaration));
-        // The odd targets one by one.
+        // The odd targets one by one, past each scope around the alias.
+        let mut scopes: Option<Vec<String>> = None;
         for word in &written {
             for &odd in &self.name(word).odd {
                 step!(1);
-                if alias_writes(&squashed, &scopes, odd)
+                let scopes = scopes.get_or_insert_with(|| scopes_within(parent_scope(alias)));
+                if alias_writes(&squashed, scopes, odd)
                     || owner.as_ref().is_some_and(|owner| owner.may_own(odd))
                 {
                     return true;
                 }
             }
         }
-        if owner.as_ref().is_some_and(|owner| {
-            written
-                .iter()
-                .any(|word| owner.may_own_one(&self.names[word]))
-        }) {
-            return true;
+        if let Some(owner) = &owner {
+            self.paths();
+            if let Some(paths) = &self.paths
+                && written.iter().any(|word| {
+                    owner.may_own_one(&self.names[word], |spelled| paths.ends(spelled, word))
+                })
+            {
+                return true;
+            }
         }
-        self.writes_a_path(&squashed, &scopes, &written)
+        self.writes_a_path(&squashed, parent_scope(alias), &written)
     }
 
-    /// Whether `squashed` writes a plain narrowable target of one of the
-    /// names `written` (sorted) past one of `scopes`: the target is a scope
-    /// joined to a run of names parted by `::`s the declaration writes
-    /// (each such run spells a path written as a whole, [`writes_path`]),
-    /// of no more segments than a target has.
-    fn writes_a_path(&mut self, squashed: &str, scopes: &[String], written: &[&str]) -> bool {
+    /// The plain narrowable targets by their segments, built on first use.
+    fn paths(&mut self) -> &TargetPaths<'s> {
         let targets = self.targets;
-        let (paths, most) = self.paths.get_or_insert_with(|| {
-            let mut paths: HashMap<&str, Vec<&str>> = HashMap::new();
-            let mut most = 0usize;
+        self.paths.get_or_insert_with(|| {
+            let mut names: HashMap<&str, Vec<&str>> = HashMap::new();
+            let mut order: Vec<&str> = Vec::new();
             for (name, targets) in targets {
                 for target in targets {
                     step!(1);
                     if target.narrowable && is_plain_path(&target.qualified) {
-                        paths
-                            .entry(target.qualified.as_str())
-                            .or_default()
-                            .push(name.as_str());
-                        most = most.max(target.qualified.matches("::").count() + 1);
+                        let qualified = target.qualified.as_str();
+                        let of = names.entry(qualified).or_insert_with(|| {
+                            order.push(qualified);
+                            Vec::new()
+                        });
+                        of.push(name.as_str());
                     }
                 }
             }
-            (paths, most)
-        });
+            TargetPaths {
+                trie: PathTrie::of(order.iter().copied()),
+                names: order
+                    .iter()
+                    .map(|qualified| names.remove(qualified).unwrap_or_default())
+                    .collect(),
+            }
+        })
+    }
+
+    /// Whether `squashed` writes a plain narrowable target of one of the
+    /// names `written` (sorted) past a scope around `scope` (the alias's, or
+    /// the global one): the target is a prefix of the scope (at a `::`)
+    /// joined to a run of names parted by `::`s the declaration writes (each
+    /// such run spells a path written as a whole, [`writes_path`]). Each run
+    /// is read back from its last name while its names are a tail of a
+    /// target ([`PathTrie::tail`]), and each tail it reads told once by the
+    /// prefixes of the scope that are a target's ([`PathTrie::joins`]).
+    fn writes_a_path(&mut self, squashed: &str, scope: &str, written: &[&str]) -> bool {
+        let paths = self.paths();
+        let prefixes = paths.trie.prefixes_of(scope);
+        let marked: HashSet<u32> = prefixes.iter().copied().collect();
         let bytes = squashed.as_bytes();
         let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
         // The runs of name bytes, each with where it starts and ends.
@@ -3313,27 +3464,22 @@ impl<'s> AliasTargets<'s> {
                 at += 1;
             }
         }
-        let mut spelled = String::new();
+        let mut keep = |path: u32| {
+            paths.names[path as usize]
+                .iter()
+                .any(|name| written.binary_search(name).is_ok())
+        };
+        let mut told: HashSet<u32> = HashSet::new();
         for end in 0..runs.len() {
             let mut start = end;
-            for _ in 0..*most {
-                let rest = &squashed[runs[start].0..runs[end].1];
-                for scope in scopes {
-                    step!(1);
-                    let candidate = if scope.is_empty() {
-                        rest
-                    } else {
-                        spelled.clear();
-                        spelled.push_str(scope);
-                        spelled.push_str("::");
-                        spelled.push_str(rest);
-                        spelled.as_str()
-                    };
-                    if paths.get(candidate).is_some_and(|names| {
-                        names.iter().any(|name| written.binary_search(name).is_ok())
-                    }) {
-                        return true;
-                    }
+            let mut tail = 0u32;
+            while let Some(next) = paths
+                .trie
+                .tail(tail, &squashed[runs[start].0..runs[start].1])
+            {
+                tail = next;
+                if told.insert(tail) && paths.trie.joins(tail, &prefixes, &marked, &mut keep) {
+                    return true;
                 }
                 if start == 0 || &squashed[runs[start - 1].1..runs[start].0] != "::" {
                     break;
@@ -3342,6 +3488,25 @@ impl<'s> AliasTargets<'s> {
             }
         }
         false
+    }
+}
+
+impl TargetPaths<'_> {
+    /// Whether `spelled` (a plain path) is a tail at a `::`, or the whole,
+    /// of a target of `name`.
+    fn ends(&self, spelled: &str, name: &str) -> bool {
+        let mut tail = 0u32;
+        for segment in spelled.rsplit("::") {
+            let Some(next) = self.trie.tail(tail, segment) else {
+                return false;
+            };
+            tail = next;
+        }
+        tail != 0
+            && self.trie.ends[tail as usize].iter().any(|(_, path)| {
+                step!(1);
+                self.names[*path as usize].contains(&name)
+            })
     }
 }
 
@@ -10815,6 +10980,105 @@ pub(crate) mod tests {
             );
         }
         assert!(joined > DIFFERENTIAL_CASES / 10, "{joined} joined");
+    }
+
+    #[test]
+    fn aliases_told_by_the_segments_of_their_names_targets_are_those_told_by_each_target() {
+        // Targets of a few names in random namespaces of a few segments, the
+        // aliases' scopes and the paths they write drawn from the same
+        // segments, so that a prefix of an alias's scope joined to a run of
+        // what it writes is often a target, and as often a segment off;
+        // runs parted by `::`, ` :: `, white space and other punctuation,
+        // some led by `::`; odd and wide targets among them. With the owners
+        // and without, the open seeds are those [`close_alone`] gives,
+        // telling each alias by each target past each scope around it.
+        let segments = ["a", "b", "q", "T", "U", "a1"];
+        let mut texts = RandomTexts(0x9b05_688c_2b3e_6c1f);
+        let mut pick = |len: usize| usize::try_from(texts.next()).unwrap_or(0) % len;
+        let mut joined = 0usize;
+        for case in 0..DIFFERENTIAL_CASES / 10 {
+            let path = |pick: &mut dyn FnMut(usize) -> usize, most: usize| {
+                (0..pick(most + 1))
+                    .map(|_| segments[pick(segments.len())])
+                    .collect::<Vec<_>>()
+                    .join("::")
+            };
+            let mut targets: HashMap<String, Vec<Target>> = HashMap::new();
+            for _ in 0..1 + pick(8) {
+                let name = ["T", "U"][pick(2)];
+                let scope = path(&mut pick, 5);
+                let qualified = match (scope.is_empty(), pick(12)) {
+                    (_, 0) => format!("{scope}:::{name}"),
+                    (true, _) => name.to_string(),
+                    (false, _) => format!("{scope}::{name}"),
+                };
+                targets.entry(name.to_string()).or_default().push(Target {
+                    narrowable: pick(16) != 0,
+                    ..target(&qualified, "deep.h")
+                });
+            }
+            let separators = ["::", "::", "::", " :: ", " ", "<", ", ", ":::"];
+            let aliases: Vec<(String, String, String)> = (0..1 + pick(5))
+                .map(|i| {
+                    let scope = path(&mut pick, 5);
+                    let name = format!("X{i}");
+                    let mut written = if pick(4) == 0 {
+                        "::".to_string()
+                    } else {
+                        String::new()
+                    };
+                    for at in 0..1 + pick(7) {
+                        if at > 0 {
+                            written.push_str(separators[pick(separators.len())]);
+                        }
+                        written.push_str(segments[pick(segments.len())]);
+                    }
+                    let declaration = if pick(2) == 0 {
+                        format!("typedef {written} {name}")
+                    } else {
+                        format!("using {name} = {written}")
+                    };
+                    let qualified = if scope.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{scope}::{name}")
+                    };
+                    (qualified, name, declaration)
+                })
+                .collect();
+            let unchanged: Vec<(String, &str)> = (0..pick(4))
+                .map(|_| {
+                    let scope = path(&mut pick, 3);
+                    let name = ["T", "U"][pick(2)];
+                    let qualified = if scope.is_empty() {
+                        name.to_string()
+                    } else {
+                        format!("{scope}::{name}")
+                    };
+                    (qualified, "glob.h")
+                })
+                .collect();
+            let unchanged: Vec<(&str, &str)> = unchanged
+                .iter()
+                .map(|(qualified, file)| (qualified.as_str(), *file))
+                .collect();
+            let lookups = lookups(&unchanged);
+            let owners = (case % 2 == 0).then_some(&lookups);
+            let start = || Seeds {
+                targets: targets.clone(),
+                open: Arc::default(),
+                qualified: std::sync::OnceLock::new(),
+            };
+            let (mut closed, mut alone) = (start(), start());
+            closed.close(&[], &aliases, owners, &mut |_, _| true);
+            close_alone(&mut alone, &[], &aliases, owners, &mut |_, _| true);
+            joined += alone.open.len();
+            assert_eq!(
+                closed.open, alone.open,
+                "{targets:?} {aliases:?} {unchanged:?}"
+            );
+        }
+        assert!(joined > DIFFERENTIAL_CASES / 50, "{joined} joined");
     }
 
     /// [`writes_namespace_path`] as each skip read the comment it met to its
