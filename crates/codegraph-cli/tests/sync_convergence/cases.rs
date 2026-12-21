@@ -26287,6 +26287,247 @@ pub fn dart_library_renamed_away_leaves_its_unchanged_parts_private_call() -> Ca
         .no_edge_after("function usesSeed", "calls", "function _seed")
 }
 
+const DART_USER_WITH_FREEZED: &str = "part 'user.freezed.dart';\npart 'user_ext.dart';\n\nclass User with _$User {\n  const User(this.name);\n  final String name;\n}\n";
+const DART_USER_WITHOUT_FREEZED: &str = "part 'user_ext.dart';\n\nclass User with _$User {\n  const User(this.name);\n  final String name;\n}\n";
+const DART_USER_ALONE_WITH_FREEZED: &str = "part 'user.freezed.dart';\n\nclass User with _$User {\n  const User(this.name);\n  final String name;\n}\n";
+const DART_USER_ALONE: &str =
+    "class User with _$User {\n  const User(this.name);\n  final String name;\n}\n";
+const DART_USER_FREEZED: &str = "part of 'user.dart';\n\nmixin _$User {\n  User copyWith({String? name}) => throw 0;\n  String describe() => '';\n}\n";
+const DART_USER_EXT: &str = "part of 'user.dart';\n\nString inPart(User u) => u.describe();\n";
+const DART_USER_IMPORTER: &str = "import 'user.dart';\n\nString show(User u) => u.describe();\n";
+
+/// Upstream #2832 without a pubspec: a library drops the generated part
+/// that declares its class's private mixin (`with _$User`, as freezed
+/// writes it), and an unchanged part's call to a member the class took
+/// from the mixin links nothing, the mixin now another library's.
+pub fn dart_part_dropped_with_a_private_mixin_leaves_a_staying_parts_inherited_call() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Dart])
+        .file("lib/user.dart", DART_USER_WITH_FREEZED)
+        .file("lib/user.freezed.dart", DART_USER_FREEZED)
+        .file("lib/user_ext.dart", DART_USER_EXT)
+        .write("lib/user.dart", DART_USER_WITHOUT_FREEZED)
+        .edge_before("function inPart", "calls", "method _$User::describe")
+        .no_edge_after("function inPart", "calls", "method _$User::describe")
+}
+
+/// The same part listed again: the unchanged part's call reaches the
+/// member the class takes from the mixin.
+pub fn dart_part_listed_with_a_private_mixin_gives_a_staying_part_its_inherited_call() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Dart])
+        .file("lib/user.dart", DART_USER_WITHOUT_FREEZED)
+        .file("lib/user.freezed.dart", DART_USER_FREEZED)
+        .file("lib/user_ext.dart", DART_USER_EXT)
+        .write("lib/user.dart", DART_USER_WITH_FREEZED)
+        .no_edge_before("function inPart", "calls", "method _$User::describe")
+        .edge_after("function inPart", "calls", "method _$User::describe")
+}
+
+/// Upstream #2832 without a pubspec, in another library: the generated part
+/// leaves, and an unchanged importer's call to a member the class took from
+/// its private mixin links nothing. No unchanged file stays in the library.
+pub fn dart_part_dropped_with_a_private_mixin_leaves_an_importers_inherited_call() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Dart])
+        .file("lib/user.dart", DART_USER_ALONE_WITH_FREEZED)
+        .file("lib/user.freezed.dart", DART_USER_FREEZED)
+        .file("lib/use.dart", DART_USER_IMPORTER)
+        .write("lib/user.dart", DART_USER_ALONE)
+        .edge_before("function show", "calls", "method _$User::describe")
+        .no_edge_after("function show", "calls", "method _$User::describe")
+}
+
+/// The same part listed again: the unchanged importer's call reaches the
+/// member.
+pub fn dart_part_listed_with_a_private_mixin_gives_an_importer_its_inherited_call() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Dart])
+        .file("lib/user.dart", DART_USER_ALONE)
+        .file("lib/user.freezed.dart", DART_USER_FREEZED)
+        .file("lib/use.dart", DART_USER_IMPORTER)
+        .write("lib/user.dart", DART_USER_ALONE_WITH_FREEZED)
+        .no_edge_before("function show", "calls", "method _$User::describe")
+        .edge_after("function show", "calls", "method _$User::describe")
+}
+
+/// The private mixin's part dropped under a pubspec.yaml: the staying part's
+/// and the importer's calls to its members link nothing.
+pub fn dart_part_dropped_with_a_private_mixin_under_a_pubspec_leaves_its_inherited_calls() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Dart])
+        .file("pubspec.yaml", "name: app\n")
+        .file("lib/user.dart", DART_USER_WITH_FREEZED)
+        .file("lib/user.freezed.dart", DART_USER_FREEZED)
+        .file("lib/user_ext.dart", DART_USER_EXT)
+        .file("lib/use.dart", DART_USER_IMPORTER)
+        .write("lib/user.dart", DART_USER_WITHOUT_FREEZED)
+        .edge_before("function inPart", "calls", "method _$User::describe")
+        .edge_before("function show", "calls", "method _$User::describe")
+        .no_edge_after("function inPart", "calls", "method _$User::describe")
+        .no_edge_after("function show", "calls", "method _$User::describe")
+}
+
+/// The same part listed again under a pubspec.yaml: both calls link.
+pub fn dart_part_listed_with_a_private_mixin_under_a_pubspec_gives_its_inherited_calls() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Dart])
+        .file("pubspec.yaml", "name: app\n")
+        .file("lib/user.dart", DART_USER_WITHOUT_FREEZED)
+        .file("lib/user.freezed.dart", DART_USER_FREEZED)
+        .file("lib/user_ext.dart", DART_USER_EXT)
+        .file("lib/use.dart", DART_USER_IMPORTER)
+        .write("lib/user.dart", DART_USER_WITH_FREEZED)
+        .no_edge_before("function inPart", "calls", "method _$User::describe")
+        .no_edge_before("function show", "calls", "method _$User::describe")
+        .edge_after("function inPart", "calls", "method _$User::describe")
+        .edge_after("function show", "calls", "method _$User::describe")
+}
+
+const DART_LIB_THREE_PARTS: &str = "part 'p1.dart';\npart 'p2.dart';\npart 'p4.dart';\n";
+const DART_LIB_WITHOUT_P2: &str = "part 'p1.dart';\npart 'p4.dart';\n";
+const DART_LIB_WITHOUT_P1: &str = "part 'p2.dart';\npart 'p4.dart';\n";
+const DART_SUBCLASSES: &str =
+    "part of 'l.dart';\n\nclass A extends _Base {}\n\nclass A3 with _Mx2 {}\n";
+const DART_SUBCLASSES_OF_M: &str =
+    "part of 'm.dart';\n\nclass A extends _Base {}\n\nclass A3 with _Mx2 {}\n";
+const DART_PRIVATE_BASES: &str =
+    "part of 'l.dart';\n\nclass _Base {\n  void bar() {}\n}\n\nmixin _Mx2 {\n  void mx() {}\n}\n";
+const DART_TYPED_CALLS: &str =
+    "part of 'l.dart';\n\nvoid typed(A a, A3 b) {\n  a.bar();\n  b.mx();\n}\n";
+const DART_TYPED_IMPORTER: &str =
+    "import 'l.dart';\n\nvoid z(A a, A3 b) {\n  a.bar();\n  b.mx();\n}\n";
+const DART_TYPED_IMPORTER_OF_BOTH: &str =
+    "import 'l.dart';\nimport 'm.dart';\n\nvoid z(A a, A3 b) {\n  a.bar();\n  b.mx();\n}\n";
+const DART_LIB_M: &str = "library;\n\nvoid m() {}\n";
+const DART_LIB_M_WITH_P1: &str = "library;\n\npart 'p1.dart';\n\nvoid m() {}\n";
+const DART_LIB_M_WITH_P2: &str = "library;\n\npart 'p2.dart';\n\nvoid m() {}\n";
+
+/// Upstream #2832 without a pubspec: a library drops the part declaring the
+/// private superclass and mixin its other part's classes extend, and the
+/// calls on receivers typed by those classes, in a staying part and in an
+/// importer, link nothing.
+pub fn dart_part_dropped_with_a_private_superclass_leaves_the_calls_it_lent() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Dart])
+        .file("lib/l.dart", DART_LIB_THREE_PARTS)
+        .file("lib/p1.dart", DART_SUBCLASSES)
+        .file("lib/p2.dart", DART_PRIVATE_BASES)
+        .file("lib/p4.dart", DART_TYPED_CALLS)
+        .file("lib/use.dart", DART_TYPED_IMPORTER)
+        .write("lib/l.dart", DART_LIB_WITHOUT_P2)
+        .edge_before("function typed", "calls", "method _Base::bar")
+        .edge_before("function z", "calls", "method _Mx2::mx")
+        .no_edge_after("function typed", "calls", "method _Base::bar")
+        .no_edge_after("function typed", "calls", "method _Mx2::mx")
+        .no_edge_after("function z", "calls", "method _Base::bar")
+        .no_edge_after("function z", "calls", "method _Mx2::mx")
+}
+
+/// The same part listed again: both calls reach the members again.
+pub fn dart_part_listed_with_a_private_superclass_lends_the_calls() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Dart])
+        .file("lib/l.dart", DART_LIB_WITHOUT_P2)
+        .file("lib/p1.dart", DART_SUBCLASSES)
+        .file("lib/p2.dart", DART_PRIVATE_BASES)
+        .file("lib/p4.dart", DART_TYPED_CALLS)
+        .file("lib/use.dart", DART_TYPED_IMPORTER)
+        .write("lib/l.dart", DART_LIB_THREE_PARTS)
+        .no_edge_before("function typed", "calls", "method _Base::bar")
+        .no_edge_before("function z", "calls", "method _Mx2::mx")
+        .edge_after("function typed", "calls", "method _Base::bar")
+        .edge_after("function typed", "calls", "method _Mx2::mx")
+        .edge_after("function z", "calls", "method _Base::bar")
+        .edge_after("function z", "calls", "method _Mx2::mx")
+}
+
+/// The private superclass's part dropped under a pubspec.yaml: the calls
+/// link nothing.
+pub fn dart_part_dropped_with_a_private_superclass_under_a_pubspec_leaves_the_calls_it_lent() -> Case
+{
+    Case::new(Change::ReexportEdit, &[Language::Dart])
+        .file("pubspec.yaml", "name: app\n")
+        .file("lib/l.dart", DART_LIB_THREE_PARTS)
+        .file("lib/p1.dart", DART_SUBCLASSES)
+        .file("lib/p2.dart", DART_PRIVATE_BASES)
+        .file("lib/p4.dart", DART_TYPED_CALLS)
+        .file("lib/use.dart", DART_TYPED_IMPORTER)
+        .write("lib/l.dart", DART_LIB_WITHOUT_P2)
+        .edge_before("function typed", "calls", "method _Base::bar")
+        .edge_before("function z", "calls", "method _Mx2::mx")
+        .no_edge_after("function typed", "calls", "method _Base::bar")
+        .no_edge_after("function z", "calls", "method _Mx2::mx")
+}
+
+/// Without a pubspec, the part declaring the private superclass and mixin
+/// moves to another library, though its own `part of` still names the
+/// first: the calls lent through them link nothing.
+pub fn dart_part_moved_with_a_private_superclass_leaves_the_calls_it_lent() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Dart])
+        .file("lib/l.dart", DART_LIB_THREE_PARTS)
+        .file("lib/m.dart", DART_LIB_M)
+        .file("lib/p1.dart", DART_SUBCLASSES)
+        .file("lib/p2.dart", DART_PRIVATE_BASES)
+        .file("lib/p4.dart", DART_TYPED_CALLS)
+        .file("lib/use.dart", DART_TYPED_IMPORTER)
+        .write("lib/l.dart", DART_LIB_WITHOUT_P2)
+        .write("lib/m.dart", DART_LIB_M_WITH_P2)
+        .edge_before("function typed", "calls", "method _Mx2::mx")
+        .edge_before("function z", "calls", "method _Base::bar")
+        .no_edge_after("function typed", "calls", "method _Mx2::mx")
+        .no_edge_after("function z", "calls", "method _Base::bar")
+}
+
+/// The same part moved back: the calls reach the members again.
+pub fn dart_part_moved_back_with_a_private_superclass_lends_the_calls() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Dart])
+        .file("lib/l.dart", DART_LIB_WITHOUT_P2)
+        .file("lib/m.dart", DART_LIB_M_WITH_P2)
+        .file("lib/p1.dart", DART_SUBCLASSES)
+        .file("lib/p2.dart", DART_PRIVATE_BASES)
+        .file("lib/p4.dart", DART_TYPED_CALLS)
+        .file("lib/use.dart", DART_TYPED_IMPORTER)
+        .write("lib/l.dart", DART_LIB_THREE_PARTS)
+        .write("lib/m.dart", DART_LIB_M)
+        .no_edge_before("function typed", "calls", "method _Mx2::mx")
+        .no_edge_before("function z", "calls", "method _Base::bar")
+        .edge_after("function typed", "calls", "method _Mx2::mx")
+        .edge_after("function z", "calls", "method _Base::bar")
+}
+
+/// Without a pubspec, the part whose classes extend a private superclass
+/// and mixin moves, with its own `part of`, to another library, and the
+/// calls on receivers typed by those classes link nothing: the classes no
+/// longer reach the members.
+pub fn dart_subclass_part_moved_from_its_private_superclass_leaves_the_inherited_calls() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Dart])
+        .file("lib/l.dart", DART_LIB_THREE_PARTS)
+        .file("lib/m.dart", DART_LIB_M)
+        .file("lib/p1.dart", DART_SUBCLASSES)
+        .file("lib/p2.dart", DART_PRIVATE_BASES)
+        .file("lib/p4.dart", DART_TYPED_CALLS)
+        .file("lib/use.dart", DART_TYPED_IMPORTER_OF_BOTH)
+        .write("lib/l.dart", DART_LIB_WITHOUT_P1)
+        .write("lib/m.dart", DART_LIB_M_WITH_P1)
+        .write("lib/p1.dart", DART_SUBCLASSES_OF_M)
+        .edge_before("function typed", "calls", "method _Base::bar")
+        .edge_before("function z", "calls", "method _Mx2::mx")
+        .no_edge_after("function typed", "calls", "method _Base::bar")
+        .no_edge_after("function z", "calls", "method _Mx2::mx")
+}
+
+/// The same part moved back: the calls reach the members again.
+pub fn dart_subclass_part_moved_back_to_its_private_superclass_reaches_the_inherited_calls() -> Case
+{
+    Case::new(Change::ReexportEdit, &[Language::Dart])
+        .file("lib/l.dart", DART_LIB_WITHOUT_P1)
+        .file("lib/m.dart", DART_LIB_M_WITH_P1)
+        .file("lib/p1.dart", DART_SUBCLASSES_OF_M)
+        .file("lib/p2.dart", DART_PRIVATE_BASES)
+        .file("lib/p4.dart", DART_TYPED_CALLS)
+        .file("lib/use.dart", DART_TYPED_IMPORTER_OF_BOTH)
+        .write("lib/l.dart", DART_LIB_THREE_PARTS)
+        .write("lib/m.dart", DART_LIB_M)
+        .write("lib/p1.dart", DART_SUBCLASSES)
+        .no_edge_before("function typed", "calls", "method _Base::bar")
+        .no_edge_before("function z", "calls", "method _Mx2::mx")
+        .edge_after("function typed", "calls", "method _Base::bar")
+        .edge_after("function z", "calls", "method _Mx2::mx")
+}
+
 /// Upstream #2763: a typedef's aliased type changes, and so do the types it
 /// references.
 pub fn dart_typedef_follows_its_aliased_type() -> Case {
