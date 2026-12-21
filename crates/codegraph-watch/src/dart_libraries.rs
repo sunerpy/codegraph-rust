@@ -359,7 +359,6 @@ pub(crate) fn dart_library_refresh(
 ) -> Result<DartLibraryRefresh> {
     let unchanged = |path: &str| !reindexed.contains(path) && !removed.contains(path);
     if bootstrap {
-        eprintln!("DBG dart library bootstrap");
         return rebuild(store, project_root, max_file_size, changes, &unchanged);
     }
     let mut refresh = DartLibraryRefresh {
@@ -487,9 +486,6 @@ pub(crate) fn dart_library_refresh(
             if stays.is_empty() {
                 continue;
             }
-            eprintln!(
-                "DBG library {library} old={old:?} new={new:?} moved={moved:?} stays={stays:?}"
-            );
             if moved.iter().any(|path| !unchanged(path)) {
                 for path in stays {
                     refresh.files.insert(path.clone());
