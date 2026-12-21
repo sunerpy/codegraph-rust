@@ -1290,6 +1290,7 @@ impl Seeds {
         loop {
             let before = self.open.len();
             for base in bases {
+                step!(1);
                 if self.contains(&base.class_name) {
                     continue;
                 }
@@ -1302,6 +1303,7 @@ impl Seeds {
                 }
             }
             for (qualified, name, declaration) in aliases {
+                step!(1);
                 if self.contains(name) {
                     continue;
                 }
@@ -8558,6 +8560,69 @@ pub(crate) mod tests {
         assert!(
             names > DIFFERENTIAL_CASES / 50 && stripped > DIFFERENTIAL_CASES / 200,
             "{names} names, {stripped} past parentheses or `*`s"
+        );
+    }
+
+    #[test]
+    fn a_chain_of_aliases_or_bases_closes_in_proportion_to_its_length() {
+        // `k` typedefs, each of the one before it, from one of the target,
+        // and `k` classes, each deriving from the one before it, from the
+        // target: written last to first, so a pass over them in order joins
+        // one at a time.
+        let seeds = || Seeds {
+            targets: [(
+                "Iterator".to_string(),
+                vec![target("ns::inner::Iterator", "ns/inner/iter2.h")],
+            )]
+            .into(),
+            open: HashSet::new(),
+        };
+        let name = |prefix: &str, i: usize| format!("{prefix}{i:07}");
+        let aliases = |k: usize| -> Vec<(String, String, String)> {
+            (0..=k)
+                .map(|i| {
+                    let declaration = if i == k {
+                        format!("typedef ns::inner::Iterator {}", name("T", i))
+                    } else {
+                        format!("typedef {} {}", name("T", i + 1), name("T", i))
+                    };
+                    (name("T", i), name("T", i), declaration)
+                })
+                .collect()
+        };
+        let bases = |k: usize| -> Vec<Derivation> {
+            (0..=k)
+                .map(|i| Derivation {
+                    class: name("D", i),
+                    class_name: name("D", i),
+                    file: "chain.h".to_string(),
+                    base_name: if i == k {
+                        "Iterator".to_string()
+                    } else {
+                        name("D", i + 1)
+                    },
+                    target: None,
+                    line: i64::try_from(i + 1).unwrap(),
+                    col: 0,
+                })
+                .collect()
+        };
+        let lookups = lookups(&[]);
+        let cost = |k: usize| {
+            let (aliases, bases) = (aliases(k), bases(k));
+            let bases: Vec<&Derivation> = bases.iter().collect();
+            let mut closed = seeds();
+            STEPS.with(|steps| steps.set(0));
+            closed.close(&bases, &aliases, Some(&lookups), &mut |_, _| true);
+            let steps = STEPS.with(std::cell::Cell::get);
+            assert!((0..=k).all(|i| closed.open.contains(&name("T", i))));
+            assert!((0..=k).all(|i| closed.open.contains(&name("D", i))));
+            steps
+        };
+        let (half, whole) = (cost(1_000), cost(2_000));
+        assert!(
+            whole <= half * 5 / 2 && whole <= 2_000 * 16,
+            "{half} steps for 1000, {whole} for 2000"
         );
     }
 
