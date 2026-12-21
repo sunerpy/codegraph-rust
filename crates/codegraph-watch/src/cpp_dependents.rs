@@ -3817,7 +3817,10 @@ fn site_may_change(
         .usings
         .sure
         .iter()
-        .filter(|(at_line, _, _)| *at_line < line)
+        .filter(|(at_line, _, _)| {
+            step!(1);
+            *at_line < line
+        })
         .count();
     // Each receiver's declarations are read once for the calling node and
     // the sure usings before the site, whatever line the site is on
@@ -7963,6 +7966,66 @@ pub(crate) mod tests {
                 "{label}: {half} steps for 1000 functions, {whole} for 2000 ({bytes} bytes)"
             );
         }
+    }
+
+    #[test]
+    fn the_calls_past_many_usings_count_the_usings_before_them_in_proportion() {
+        let mut seeds = Seeds::default();
+        seeds
+            .targets
+            .entry("Iterator".to_string())
+            .or_default()
+            .push(target("ns::inner::Iterator", "ns/inner/iter2.h"));
+        let lookups = lookups(&[("Iterator", "glob.h")]);
+        // `n` using-directives, then one line declaring `n` names through a
+        // namespace each, and a call through each on a line of its own.
+        let cost = |n: usize| {
+            let usings: String = (0..n).map(|i| format!("using namespace u{i};\n")).collect();
+            let line: String = (0..n).map(|i| format!(" n{i}::Iterator* a{i};")).collect();
+            let calls: String = (0..n).map(|i| format!("  a{i}->Next();\n")).collect();
+            let text = format!("{usings}void Walk() {{\n{line}\n{calls}}}\n");
+            let lines = i64::try_from(text.lines().count()).unwrap();
+            let reads = FileReads {
+                receivers: receivers_reading(&[text.as_str()], &seeds),
+                usings: usings_of(&text),
+                ..FileReads::default()
+            };
+            let start = i64::try_from(n + 1).unwrap();
+            let nodes = [FileNodes {
+                functions: vec![(start, lines, "Walk".to_string())],
+                ..FileNodes::default()
+            }];
+            let from = FromNode {
+                qualified: "Walk".to_string(),
+                is_file: false,
+                function_start: Some(start),
+            };
+            STEPS.with(|steps| steps.set(0));
+            let changed = (0..n)
+                .filter(|&i| {
+                    site_may_change(
+                        &seeds,
+                        &lookups,
+                        &reads,
+                        &nodes,
+                        "walk.cc",
+                        &format!("a{i}->Next"),
+                        EdgeKind::Calls,
+                        Some(&from),
+                        start + 2 + i64::try_from(i).unwrap(),
+                    )
+                })
+                .count();
+            (STEPS.with(std::cell::Cell::get), changed, text.len())
+        };
+        let (half, changed, _) = cost(1_000);
+        assert_eq!(changed, 0);
+        let (whole, changed, bytes) = cost(2_000);
+        assert_eq!(changed, 0);
+        assert!(
+            whole <= half * 5 / 2 && whole <= bytes,
+            "{half} steps for 1000 usings and calls, {whole} for 2000 ({bytes} bytes)"
+        );
     }
 
     #[test]
