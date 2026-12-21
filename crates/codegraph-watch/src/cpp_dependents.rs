@@ -5780,7 +5780,11 @@ fn gained_method_sites(
             let key = &keys[method.as_str()];
             let read = reads.entry(key).or_insert_with(|| FileReads {
                 receivers: receivers_reading_in(&read_texts, classes),
-                usings: usings.clone(),
+                usings: {
+                    // The file's usings copied.
+                    step!(usings.directives.len() + usings.declarations.len() + usings.sure.len());
+                    usings.clone()
+                },
                 headers: header_paths.clone(),
                 loose: loose.clone(),
                 paths: std::cell::RefCell::default(),
@@ -10944,6 +10948,100 @@ pub(crate) mod tests {
                 "derived {derived}: {half} steps for 1000 methods, {whole} for 2000"
             );
         }
+    }
+
+    #[test]
+    fn a_file_of_many_usings_is_read_once_for_the_methods_many_classes_gained() {
+        // `k` classes `g::C_i` each gain a method `M_i`, which a file of `k`
+        // using-directives calls through a receiver of each class.
+        let dir = std::env::temp_dir().join(format!(
+            "cg-cpp-gained-usings-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let mut store = Store::open(&dir.join("index.db")).expect("open");
+        let mut cost = |k: usize| {
+            let file = format!("walk{k}.cc");
+            let usings: String = (0..k).map(|i| format!("using namespace u{i};\n")).collect();
+            let declarations: String = (0..k)
+                .map(|i| format!("  g::C{i}* c{i} = nullptr;\n"))
+                .collect();
+            let calls: String = (0..k).map(|i| format!("  c{i}->M{i}();\n")).collect();
+            let text = format!("{usings}void Walk() {{\n{declarations}{calls}}}\n");
+            let start = i64::try_from(k + 1).unwrap();
+            let walk = Node {
+                id: format!("function:{file}:Walk"),
+                kind: NodeKind::Function,
+                name: "Walk".to_string(),
+                qualified_name: "Walk".to_string(),
+                file_path: file.clone(),
+                language: Language::Cpp,
+                start_line: start,
+                end_line: start + i64::try_from(2 * k + 1).unwrap(),
+                start_column: 0,
+                end_column: 0,
+                docstring: None,
+                signature: None,
+                visibility: None,
+                is_exported: false,
+                is_async: false,
+                is_static: false,
+                is_abstract: false,
+                decorators: Vec::new(),
+                type_parameters: Vec::new(),
+                return_type: None,
+                updated_at: 0,
+            };
+            let refs: Vec<codegraph_core::types::UnresolvedRef> = (0..k)
+                .map(|i| codegraph_core::types::UnresolvedRef {
+                    id: None,
+                    from_node_id: walk.id.clone(),
+                    reference_name: format!("c{i}.M{i}"),
+                    reference_kind: EdgeKind::Calls,
+                    line: start + i64::try_from(k + 1 + i).unwrap(),
+                    col: 2,
+                    candidates: None,
+                    file_path: file.clone(),
+                    language: Language::Cpp,
+                    is_function_ref: false,
+                    reference_subkind: None,
+                })
+                .collect();
+            store.upsert_nodes(&[walk]).expect("nodes");
+            store.insert_unresolved_refs(&refs).expect("refs");
+            let gained: BTreeMap<String, Seeds> = (0..k)
+                .map(|i| {
+                    let mut gainer = target(&format!("g::C{i}"), "g.h");
+                    gainer.members = [format!("M{i}")].into();
+                    let seeds = Seeds {
+                        targets: [(format!("C{i}"), vec![gainer])].into(),
+                        open: Arc::default(),
+                    };
+                    (format!("M{i}"), seeds)
+                })
+                .collect();
+            STEPS.with(|steps| steps.set(0));
+            let sites = gained_method_sites(&store, &gained, &Lookups::default(), |path: &str| {
+                (path == file).then(|| text.clone())
+            })
+            .expect("sites");
+            let found = sites.get(&file).map_or(0, BTreeSet::len);
+            (STEPS.with(std::cell::Cell::get), found, text.len())
+        };
+        let (half, found, _) = cost(500);
+        assert_eq!(found, 500);
+        let (whole, found, bytes) = cost(1_000);
+        assert_eq!(found, 1_000);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            whole <= half * 5 / 2 && whole <= bytes * 4,
+            "{half} steps for 500 classes and usings, {whole} for 1000 ({bytes} bytes)"
+        );
     }
 
     #[test]
