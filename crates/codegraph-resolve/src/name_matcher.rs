@@ -873,6 +873,12 @@ pub struct NameMatcherTables {
     /// The start and end lines of a file's functions and methods of a
     /// language ([`enclosing_scope_start_line`]).
     function_spans: Memo<(Language, String), FunctionSpans>,
+    /// The supertypes a type's resolved edges lead to, by the type's id
+    /// ([`crate::enclosing_members`]).
+    supertype_nodes: Memo<String, Arc<Vec<Arc<Node>>>>,
+    /// Whether a type's head names a supertype, by the type's id
+    /// ([`crate::enclosing_members`]).
+    declares_supertype: Memo<String, bool>,
 }
 
 /// Constants and variables by the path each is reached by, each path's in
@@ -1615,6 +1621,23 @@ impl NameMatcherTables {
         memo_or(&self.owners, (language, name.to_string()), || {
             Arc::new(compute())
         })
+    }
+
+    /// The supertypes the resolved edges of the type `id` lead to, read
+    /// once per pass: the wiring references are persisted before the calls
+    /// that read them are resolved, so they do not change while one is.
+    pub(crate) fn supertype_nodes(
+        &self,
+        id: &str,
+        compute: impl FnOnce() -> Vec<Arc<Node>>,
+    ) -> Arc<Vec<Arc<Node>>> {
+        memo_or_str(&self.supertype_nodes, id, || Arc::new(compute()))
+    }
+
+    /// Whether the head of the type `id` names a supertype, read once per
+    /// pass.
+    pub(crate) fn declares_supertype(&self, id: &str, compute: impl FnOnce() -> bool) -> bool {
+        memo_or_str(&self.declares_supertype, id, compute)
     }
 
     /// The lines of the JVM property the node `id` is filed under, computed
@@ -4135,12 +4158,41 @@ pub(crate) fn match_by_exact_name_as(
         ));
     }
 
+    // A member of the caller's own class, of what it inherits or of a class
+    // it is nested in is what the name means there, however far away it is
+    // declared (upstream `25776014`, `name-matcher.ts` at `461a5d87`,
+    // 16118-16136). The scope names the member, not the overload: when the
+    // class declares the name more than once, the ranking below chooses
+    // among those overloads only, so a sibling class's namesake stays out.
+    let mut pool: &[Arc<Node>] = &candidates;
+    let overloads: Vec<Arc<Node>>;
+    if let Some(member) =
+        crate::enclosing_members::match_enclosing_scope_member(reference, &candidates, context)
+    {
+        overloads = candidates
+            .iter()
+            .filter(|c| {
+                c.qualified_name == member.qualified_name && c.file_path == member.file_path
+            })
+            .cloned()
+            .collect();
+        if overloads.len() <= 1 {
+            return Some(ResolvedRef::new(
+                reference.clone(),
+                member.id.clone(),
+                0.9,
+                ResolvedBy::ExactMatch,
+            ));
+        }
+        pool = &overloads;
+    }
+
     // Multiple matches — narrow down (name-matcher.ts:194-206). Decline past the
     // ambiguity ceiling rather than proximity-rank a pathological candidate set.
-    if candidates.len() > ambiguous_name_ceiling() {
+    if pool.len() > ambiguous_name_ceiling() {
         return None;
     }
-    let best = find_best_match(reference, &candidates)?;
+    let best = find_best_match(reference, pool)?;
     // The pick the call site's own file settles scores as a lone candidate
     // does (upstream `cde4cd74`). When every candidate is a copy of one
     // symbol and this is the caller's own, the name is not in doubt, only

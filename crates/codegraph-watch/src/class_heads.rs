@@ -134,6 +134,14 @@ fn is_es_language(language: Language) -> bool {
     )
 }
 
+/// Whether a declaration of `language` has calls that climb its own
+/// `extends`/`implements` edges: a TS/JS one's typed calls, and a call on
+/// the caller's own class or what it inherits in Java, Scala, Python and
+/// TS/JS ([`codegraph_resolve::enclosing_members`]).
+fn climbs_edges(language: Language) -> bool {
+    is_es_language(language) || codegraph_resolve::enclosing_members::walks_language(language)
+}
+
 /// `source`'s row, `None` when it records nothing: a file no walk reads, one
 /// declaring no type, or one that is not text.
 pub fn row_of(language: Language, source: &SourceText, nodes: &[Node]) -> Option<HeadsRow> {
@@ -202,8 +210,9 @@ fn read_row(store: &Store, path: &str) -> Result<Option<HeadsRow>> {
 struct Change {
     old_row: Option<HeadsRow>,
     new_row: Option<HeadsRow>,
-    /// The nodes each TS/JS type of the old row reached through its
-    /// declarations' `extends` and `implements` edges before the change.
+    /// The nodes each type of the old row whose calls climb its edges
+    /// ([`climbs_edges`]) reached through its declarations' `extends` and
+    /// `implements` edges before the change.
     old_supertypes: BTreeMap<TypeKey, BTreeSet<String>>,
 }
 
@@ -211,8 +220,9 @@ struct Change {
 #[derive(Debug, Default)]
 pub(crate) struct ClassHeadChanges {
     changes: BTreeMap<String, Change>,
-    /// The `extends` and `implements` edges into the changed files' TS/JS
-    /// declarations before the change, by source node: each target and its
+    /// The `extends` and `implements` edges into the changed files'
+    /// declarations whose calls climb them ([`climbs_edges`]) before the
+    /// change, by source node: each target and its
     /// type. They went with the old nodes, and a dependent's walk climbed
     /// them.
     old_incoming: BTreeMap<String, BTreeSet<(String, TypeKey)>>,
@@ -242,11 +252,11 @@ impl ClassHeadChanges {
         }
         // A removed file's types are seeds already: they went.
         let old_supertypes = match (&old_row, &new_row) {
-            (Some(old_row), Some(_)) => es_supertype_targets(store, old_row, old_nodes)?,
+            (Some(old_row), Some(_)) => edge_supertype_targets(store, old_row, old_nodes)?,
             _ => BTreeMap::new(),
         };
         if let Some(old_row) = &old_row {
-            let declarations = es_declarations(old_row, old_nodes);
+            let declarations = edge_declarations(old_row, old_nodes);
             if !declarations.is_empty() {
                 let ids: Vec<String> = declarations.keys().map(|id| (*id).to_string()).collect();
                 for kind in [EdgeKind::Extends, EdgeKind::Implements] {
@@ -282,13 +292,24 @@ fn is_owner_kind(node: &Node) -> bool {
     )
 }
 
-/// The TS/JS types `row` declares, among `nodes`: each type's declarations
-/// by node id.
-fn es_declarations<'n>(row: &HeadsRow, nodes: &'n [Node]) -> HashMap<&'n str, TypeKey> {
+/// Whether `node` is a declaration whose edges a call climbs: one a row's
+/// entry records, or a Scala trait or object, an enum.
+fn is_edge_owner(node: &Node) -> bool {
+    is_owner_kind(node)
+        || (!is_es_language(node.language)
+            && matches!(
+                node.kind,
+                NodeKind::Trait | NodeKind::Enum | NodeKind::Module
+            ))
+}
+
+/// The types `row` declares whose calls climb their edges
+/// ([`climbs_edges`]), among `nodes`: each type's declarations by node id.
+fn edge_declarations<'n>(row: &HeadsRow, nodes: &'n [Node]) -> HashMap<&'n str, TypeKey> {
     let types: BTreeSet<TypeKey> = row
         .entries
         .iter()
-        .filter(|entry| is_es_language(entry.language))
+        .filter(|entry| climbs_edges(entry.language))
         .map(entry_key)
         .collect();
     if types.is_empty() {
@@ -296,7 +317,7 @@ fn es_declarations<'n>(row: &HeadsRow, nodes: &'n [Node]) -> HashMap<&'n str, Ty
     }
     nodes
         .iter()
-        .filter(|node| is_es_language(node.language) && is_owner_kind(node))
+        .filter(|node| climbs_edges(node.language) && is_edge_owner(node))
         .filter_map(|node| {
             let key = (node.language.as_str(), node.name.clone());
             types.contains(&key).then_some((node.id.as_str(), key))
@@ -304,15 +325,15 @@ fn es_declarations<'n>(row: &HeadsRow, nodes: &'n [Node]) -> HashMap<&'n str, Ty
         .collect()
 }
 
-/// The nodes each TS/JS type of `row` reaches through its declarations'
-/// `extends` and `implements` edges in the store, the declarations being
-/// among `nodes`.
-fn es_supertype_targets(
+/// The nodes each type of `row` whose calls climb its edges reaches
+/// through its declarations' `extends` and `implements` edges in the store,
+/// the declarations being among `nodes`.
+fn edge_supertype_targets(
     store: &Store,
     row: &HeadsRow,
     nodes: &[Node],
 ) -> Result<BTreeMap<TypeKey, BTreeSet<String>>> {
-    let declarations = es_declarations(row, nodes);
+    let declarations = edge_declarations(row, nodes);
     let mut out: BTreeMap<TypeKey, BTreeSet<String>> = BTreeMap::new();
     if declarations.is_empty() {
         return Ok(out);
@@ -533,7 +554,8 @@ fn member_owner_name(qualified_name: &str) -> &str {
         .unwrap_or_default()
 }
 
-/// The TS/JS types of the changed files whose heads read as before but whose
+/// The types of the changed files whose calls climb their edges
+/// ([`climbs_edges`]), whose heads read as before but whose
 /// `extends` or `implements` references now lead elsewhere, `resolver`
 /// asked over the store the sync has written (an import that names another
 /// module now, or one removed), each with the types its edges led to before
@@ -556,7 +578,7 @@ fn moved_supertypes(
         let kept: BTreeSet<TypeKey> = new_row
             .entries
             .iter()
-            .filter(|entry| is_es_language(entry.language))
+            .filter(|entry| climbs_edges(entry.language))
             .map(entry_key)
             .filter(|key| !seeds.contains(key) && old.get(key) == new.get(key))
             .collect();
@@ -564,7 +586,7 @@ fn moved_supertypes(
             continue;
         }
         let nodes = store.nodes_by_file_path(path)?;
-        let declarations = es_declarations(new_row, &nodes);
+        let declarations = edge_declarations(new_row, &nodes);
         let mut now: BTreeMap<TypeKey, BTreeSet<String>> = BTreeMap::new();
         if !declarations.is_empty() {
             let context = context.get_or_insert_with(|| resolver.store_context(store));
@@ -602,7 +624,8 @@ fn moved_supertypes(
     Ok(moved)
 }
 
-/// The TS/JS types of `dependents` (unchanged files the sync re-resolves
+/// The types of `dependents` whose calls climb their edges
+/// ([`climbs_edges`]; unchanged files the sync re-resolves
 /// whole, among them every importer of a barrel whose re-exports moved, or
 /// of a file that now answers its import) whose `extends` or `implements`
 /// references, `resolver` asked over the
@@ -629,15 +652,11 @@ fn moved_dependent_supertypes(
         let Some(row) = read_row(store, path)? else {
             continue;
         };
-        if !row
-            .entries
-            .iter()
-            .any(|entry| is_es_language(entry.language))
-        {
+        if !row.entries.iter().any(|entry| climbs_edges(entry.language)) {
             continue;
         }
         let nodes = store.nodes_by_file_path(path)?;
-        let declarations = es_declarations(&row, &nodes);
+        let declarations = edge_declarations(&row, &nodes);
         if declarations.is_empty() {
             continue;
         }
@@ -1055,6 +1074,50 @@ fn spread(
     for call in store.unresolved_calls_by_tails(&es_names, None)? {
         if call.reference_name.contains('.') && unchanged(&call.site.file_path) {
             refresh.sites.push(call.site);
+        }
+    }
+    // A call on the caller's own class or what it inherits climbs the
+    // resolved edges above its class (upstream `25776014`); one the ranking
+    // declined, past its 500-candidate ceiling, waits under its bare name.
+    // Those named like a target's method, made in a class whose walk reads
+    // a seed's head or in a class nested in one, are retried at their
+    // sites, however many share the name.
+    let walked: BTreeSet<(&str, &str)> = receivers
+        .iter()
+        .filter(|(language, _)| {
+            codegraph_resolve::enclosing_members::WALK_LANGUAGES
+                .iter()
+                .any(|walks| walks.as_str() == *language)
+        })
+        .map(|(language, name)| (*language, name.as_str()))
+        .collect();
+    if !walked.is_empty() && !refresh.names.is_empty() {
+        let names: Vec<String> = refresh.names.iter().cloned().collect();
+        for reference in store.unresolved_refs_by_names(&names)? {
+            if reference.reference_kind != EdgeKind::Calls
+                || !unchanged(&reference.file_path)
+                || !codegraph_resolve::enclosing_members::walks_language(reference.language)
+            {
+                continue;
+            }
+            let Some(caller) = store.node_by_id(&reference.from_node_id)? else {
+                continue;
+            };
+            let language = reference.language.as_str();
+            if caller
+                .qualified_name
+                .split("::")
+                .any(|segment| walked.contains(&(language, segment)))
+            {
+                refresh.sites.push(FileReferenceSite {
+                    file_path: reference.file_path,
+                    site: Some(ReferenceSite {
+                        from_node_id: reference.from_node_id,
+                        line: reference.line,
+                        col: reference.col,
+                    }),
+                });
+            }
         }
     }
     refresh.python_receivers = receivers

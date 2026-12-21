@@ -1,0 +1,876 @@
+use std::collections::HashMap;
+
+use codegraph_core::types::{EdgeKind, Language, Node, NodeKind};
+use regex::Regex;
+
+use super::*;
+use crate::name_matcher::NameMatcherTables;
+use crate::types::ImportMapping;
+
+fn steps() -> usize {
+    STEPS.with(std::cell::Cell::get)
+}
+
+fn reset_steps() {
+    STEPS.with(|steps| steps.set(0));
+}
+
+// ---- the receiver read back from the line -----------------------------------
+
+fn receiver(line: &str, name: &str, column: usize, language: Language) -> Option<Receiver> {
+    receiver_on_line(line, name, column as i64, language)
+}
+
+#[test]
+fn the_receiver_words_of_each_language() {
+    use Language::{Java, JavaScript, Python, Scala, TypeScript};
+    let cases: &[(&str, Language, Option<Receiver>)] = &[
+        (
+            "  int show() { return render(); }",
+            Java,
+            Some(Receiver::Bare),
+        ),
+        ("  def show() = render()", Scala, Some(Receiver::Bare)),
+        (
+            "  show() { return this.render(); }",
+            TypeScript,
+            Some(Receiver::Own),
+        ),
+        (
+            "  show() { return this?.render(); }",
+            TypeScript,
+            Some(Receiver::Own),
+        ),
+        (
+            "  show() { return this ?. render(); }",
+            TypeScript,
+            Some(Receiver::Own),
+        ),
+        ("        return self.render()", Python, Some(Receiver::Own)),
+        ("        return cls.render()", Python, Some(Receiver::Own)),
+        (
+            "        return super().render()",
+            Python,
+            Some(Receiver::Super),
+        ),
+        (
+            "        return super(Kid, self).render()",
+            Python,
+            Some(Receiver::Super),
+        ),
+        (
+            "  String render() { return super.render(); }",
+            Java,
+            Some(Receiver::Super),
+        ),
+        ("  def r = super[Base].render()", Scala, None),
+        ("  x = super<T>.render();", Java, Some(Receiver::Super)),
+        ("  x = super(f(a)).render();", Java, None),
+        // Another language's words are a variable here.
+        ("  return parent.render();", Java, None),
+        ("  return base.render();", Java, None),
+        ("  return cls.render();", Java, None),
+        ("  return static.render();", Python, None),
+        // A JS `self` is the browser's global unless the file binds it.
+        ("  return self.render();", JavaScript, None),
+        ("  return self.render();", Java, Some(Receiver::Own)),
+        // Any other receiver.
+        ("  return make().render();", Scala, None),
+        ("  return a.this.render();", Java, None),
+        ("  return $this.render();", JavaScript, None),
+        ("  return x->render();", Java, None),
+        ("  return A::render();", Java, None),
+        ("  return thisrender();", Java, None),
+        // White space, Unicode's included, and a CRLF line end.
+        (
+            "  return this\u{a0}.\u{feff}render();\r",
+            TypeScript,
+            Some(Receiver::Own),
+        ),
+        (
+            "  return super\u{2028}.render();\r",
+            Java,
+            Some(Receiver::Super),
+        ),
+        ("\u{3000}render();", Java, Some(Receiver::Bare)),
+        // `é` is no `[\w$]`, so it ends no word before `this`.
+        ("  é.this.render();", Java, None),
+        ("  éthis.render();", Java, Some(Receiver::Own)),
+    ];
+    for &(line, language, want) in cases {
+        let column = line.rfind("render").map_or(0, |at| {
+            line[..at]
+                .rfind([' ', '\u{3000}'])
+                .map_or(0, |space| space + 1)
+        });
+        assert_eq!(
+            receiver(line, "render", column, language),
+            want,
+            "{line:?} ({language:?}, column {column})"
+        );
+    }
+}
+
+#[test]
+fn the_name_is_read_where_the_column_points() {
+    let line = "  render(); this.render(); super.render();";
+    assert_eq!(
+        receiver(line, "render", 0, Language::Java),
+        Some(Receiver::Bare)
+    );
+    assert_eq!(
+        receiver(line, "render", 13, Language::Java),
+        Some(Receiver::Own)
+    );
+    assert_eq!(
+        receiver(line, "render", 27, Language::Java),
+        Some(Receiver::Super)
+    );
+    // Past every occurrence: the last one before the column.
+    assert_eq!(
+        receiver(line, "render", 99, Language::Java),
+        Some(Receiver::Super)
+    );
+    // A longer word holds no occurrence of the name.
+    assert_eq!(
+        receiver("  renders(); xrender();", "render", 0, Language::Java),
+        None
+    );
+    assert_eq!(receiver("  $render();", "render", 0, Language::Java), None);
+    assert_eq!(receiver("  render$();", "render", 0, Language::Java), None);
+    // A name the walk does not read.
+    assert_eq!(receiver("  a.b();", "a.b", 0, Language::Java), None);
+    assert_eq!(receiver("  é();", "é", 0, Language::Java), None);
+}
+
+#[test]
+fn a_line_too_long_around_the_column_names_no_receiver() {
+    let far = " ".repeat(RECEIVER_WINDOW + 1);
+    // The name past the window after the column, with more line after it.
+    let line = format!("x{far}render();{far}");
+    assert_eq!(receiver(&line, "render", 0, Language::Java), None);
+    // Within the window, a long line is read as any other.
+    let line = format!("  this.render();{far}");
+    assert_eq!(
+        receiver(&line, "render", 2, Language::Java),
+        Some(Receiver::Own)
+    );
+    // A run of white space longer than the window before the `.`.
+    let line = format!("this{far}.render();");
+    let at = line.find("render").unwrap_or_default();
+    assert_eq!(receiver(&line, "render", at, Language::Java), None);
+    // A `super(…)` argument list longer than the window.
+    let args = "a".repeat(RECEIVER_WINDOW + 1);
+    let line = format!("super({args}).render();");
+    let at = line.find("render").unwrap_or_default();
+    assert_eq!(receiver(&line, "render", at, Language::Python), None);
+}
+
+#[test]
+fn reading_a_receiver_takes_steps_bounded_by_the_window() {
+    // A minified line of a megabyte: each call's reading is bounded by the
+    // window, not by the line.
+    let line = "this.render();".repeat(80_000);
+    for column in [0, 400_000, line.len() - 14] {
+        reset_steps();
+        assert_eq!(
+            receiver(&line, "render", column, Language::TypeScript),
+            Some(Receiver::Own)
+        );
+        assert!(steps() <= 5 * RECEIVER_WINDOW, "{} steps", steps());
+    }
+    let line = " ".repeat(1 << 20) + ".render();";
+    reset_steps();
+    assert_eq!(receiver(&line, "render", 1 << 20, Language::Java), None);
+    assert!(steps() <= 5 * RECEIVER_WINDOW, "{} steps", steps());
+}
+
+/// Upstream's `callReceiverKind` (`name-matcher.ts` at `461a5d87`), read
+/// with its own regular expressions over a JS string's semantics (`\w` is
+/// ASCII, `\s` the JS white space), against which [`receiver_on_line`] is
+/// compared.
+struct Oracle {
+    super_: Regex,
+    this: Regex,
+    self_: Regex,
+    cls: Regex,
+    other: Regex,
+}
+
+const JS_SPACE: &str = r"[\t\n\x0B\x0C\r \u{A0}\u{1680}\u{2000}-\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}\u{FEFF}]";
+
+impl Oracle {
+    fn new() -> Self {
+        let s = JS_SPACE;
+        let pattern = |text: String| Regex::new(&text).expect("oracle pattern");
+        Self {
+            super_: pattern(format!(
+                r"(?:^|[^A-Za-z0-9_$.])super(?:{s}*\([^()]*\)|<[^<>]*>)?{s}*\.{s}*$"
+            )),
+            this: pattern(format!(r"(?:^|[^A-Za-z0-9_$.])this{s}*\??\.{s}*$")),
+            self_: pattern(format!(r"(?:^|[^A-Za-z0-9_$.])self{s}*\??\.{s}*$")),
+            cls: pattern(format!(r"(?:^|[^A-Za-z0-9_$.])cls{s}*\.{s}*$")),
+            other: pattern(format!(r"(?:\.|->|::){s}*$")),
+        }
+    }
+
+    fn read(&self, line: &str, name: &str, column: usize, language: Language) -> Option<Receiver> {
+        let word =
+            |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+        // `(?<![\w$])name(?![\w$])` over the whole line, in order.
+        let mut at = None;
+        for (start, _) in line.char_indices() {
+            if !line[start..].starts_with(name)
+                || word(line[..start].chars().next_back())
+                || word(line[start + name.len()..].chars().next())
+            {
+                continue;
+            }
+            at = Some(start);
+            if start >= column {
+                break;
+            }
+        }
+        let before = &line[..at?];
+        if self.super_.is_match(before) {
+            return Some(Receiver::Super);
+        }
+        if self.this.is_match(before) {
+            return Some(Receiver::Own);
+        }
+        if self.self_.is_match(before) {
+            return (!is_js_family(language)).then_some(Receiver::Own);
+        }
+        if language == Language::Python && self.cls.is_match(before) {
+            return Some(Receiver::Own);
+        }
+        if self.other.is_match(before) {
+            return None;
+        }
+        Some(Receiver::Bare)
+    }
+}
+
+/// A deterministic xorshift, so the differential cases are the same on every
+/// run.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+}
+
+#[test]
+fn the_receiver_reading_agrees_with_upstreams_patterns() {
+    const TOKENS: &[&str] = &[
+        "this",
+        "self",
+        "super",
+        "cls",
+        "parent",
+        "base",
+        "static",
+        "Self",
+        "render",
+        "renders",
+        "xrender",
+        "render_",
+        "$render",
+        "render$",
+        "describe",
+        "get",
+        ".",
+        ".",
+        ".",
+        "?.",
+        "?",
+        "->",
+        "::",
+        "(",
+        ")",
+        "()",
+        "(a, b)",
+        "(Kid, self)",
+        "<",
+        ">",
+        "<T>",
+        " ",
+        " ",
+        " ",
+        "\t",
+        "\u{a0}",
+        "\u{2028}",
+        "\u{feff}",
+        "\u{3000}",
+        "\u{85}",
+        "\r",
+        "//",
+        "/*",
+        "*/",
+        "#",
+        "\"",
+        "'",
+        "`",
+        "=",
+        ",",
+        ";",
+        "é",
+        "日本",
+        "return ",
+        "new ",
+        "a",
+        "_",
+        "0",
+        "{",
+        "}",
+        "[",
+        "]",
+        "!",
+        "$",
+        "@",
+        "\\",
+    ];
+    const NAMES: &[&str] = &["render", "describe", "get", "_x", "$y", "a1"];
+    const LANGUAGES: &[Language] = &[
+        Language::Java,
+        Language::Scala,
+        Language::Python,
+        Language::TypeScript,
+        Language::JavaScript,
+    ];
+    let oracle = Oracle::new();
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let mut cases = 0;
+    let mut read = [0usize; 4];
+    while cases < 200_000 {
+        let name = NAMES[rng.below(NAMES.len())];
+        let language = LANGUAGES[rng.below(LANGUAGES.len())];
+        let mut line = String::new();
+        let mut word_at = None;
+        let junk = |line: &mut String, rng: &mut Rng, most: usize| {
+            for _ in 0..rng.below(most) {
+                let token = if rng.below(4) == 0 {
+                    name
+                } else {
+                    TOKENS[rng.below(TOKENS.len())]
+                };
+                line.push_str(token);
+            }
+        };
+        if rng.below(2) == 0 {
+            junk(&mut line, &mut rng, 24);
+        } else {
+            // A receiver word, white space, an optional `?` or argument
+            // list, a `.` and the name, among other tokens.
+            const WORDS: &[&str] = &[
+                "this", "self", "super", "cls", "parent", "a.this", "$this", "éthis",
+            ];
+            const SPACE: &[&str] = &[
+                "", "", " ", "\t", "\u{a0}", "\u{feff}", "\u{2028}", "\r", "\u{85}",
+            ];
+            const BETWEEN: &[&str] = &[
+                "",
+                "",
+                "",
+                "?",
+                "()",
+                "(Kid, self)",
+                "(f(a))",
+                "<T>",
+                "<A<B>>",
+                "[T]",
+                " (x)",
+            ];
+            junk(&mut line, &mut rng, 6);
+            word_at = Some(line.len());
+            line.push_str(WORDS[rng.below(WORDS.len())]);
+            line.push_str(SPACE[rng.below(SPACE.len())]);
+            line.push_str(BETWEEN[rng.below(BETWEEN.len())]);
+            line.push_str(SPACE[rng.below(SPACE.len())]);
+            line.push_str(if rng.below(5) == 0 { "?." } else { "." });
+            line.push_str(SPACE[rng.below(SPACE.len())]);
+            line.push_str(name);
+            junk(&mut line, &mut rng, 6);
+        }
+        // A column at a char boundary, sometimes past the line's end.
+        let mut column = match word_at {
+            Some(at) if rng.below(2) == 0 => at,
+            _ => rng.below(line.len() + 3),
+        };
+        while column < line.len() && !line.is_char_boundary(column) {
+            column += 1;
+        }
+        let got = receiver_on_line(&line, name, column as i64, language);
+        let want = oracle.read(&line, name, column, language);
+        assert_eq!(
+            got, want,
+            "{line:?} name {name} column {column} {language:?}"
+        );
+        read[match got {
+            None => 0,
+            Some(Receiver::Bare) => 1,
+            Some(Receiver::Own) => 2,
+            Some(Receiver::Super) => 3,
+        }] += 1;
+        cases += 1;
+    }
+    // Every answer is exercised, each many times.
+    assert!(read.iter().all(|&count| count > 1_000), "{read:?}");
+}
+
+// ---- the walk ---------------------------------------------------------------
+
+/// A context of nodes, file texts and supertype edges, whose pass tables
+/// last as long as it does.
+#[derive(Default)]
+struct Ctx {
+    nodes: Vec<Node>,
+    files: HashMap<String, String>,
+    supertypes: HashMap<String, Vec<String>>,
+    tables: std::sync::OnceLock<Arc<NameMatcherTables>>,
+    supertype_reads: std::cell::Cell<usize>,
+}
+
+fn node(
+    kind: NodeKind,
+    qualified: &str,
+    file: &str,
+    lines: (i64, i64),
+    language: Language,
+) -> Node {
+    let name = qualified
+        .rsplit("::")
+        .next()
+        .unwrap_or(qualified)
+        .to_string();
+    Node {
+        id: format!("{}:{qualified}@{file}:{}", kind.as_str(), lines.0),
+        kind,
+        name,
+        qualified_name: qualified.to_string(),
+        file_path: file.to_string(),
+        language,
+        start_line: lines.0,
+        end_line: lines.1,
+        start_column: 0,
+        end_column: 0,
+        docstring: None,
+        signature: None,
+        visibility: None,
+        is_exported: false,
+        is_async: false,
+        is_static: false,
+        is_abstract: false,
+        decorators: Vec::new(),
+        type_parameters: Vec::new(),
+        return_type: None,
+        updated_at: 0,
+    }
+}
+
+impl Ctx {
+    fn with(mut self, node: Node) -> Self {
+        self.nodes.push(node);
+        self
+    }
+
+    fn file(mut self, path: &str, text: &str) -> Self {
+        self.files.insert(path.to_string(), text.to_string());
+        self
+    }
+
+    fn extends(mut self, from: &str, to: &str) -> Self {
+        let id = |qualified: &str| {
+            self.nodes
+                .iter()
+                .find(|node| node.qualified_name == qualified && owns_members(node.kind))
+                .map(|node| node.id.clone())
+                .unwrap_or_else(|| panic!("no type {qualified}"))
+        };
+        let (from, to) = (id(from), id(to));
+        self.supertypes.entry(from).or_default().push(to);
+        self
+    }
+
+    fn named(&self, qualified: &str) -> Arc<Node> {
+        Arc::new(
+            self.nodes
+                .iter()
+                .find(|node| node.qualified_name == qualified)
+                .unwrap_or_else(|| panic!("no node {qualified}"))
+                .clone(),
+        )
+    }
+}
+
+impl ResolutionContext for Ctx {
+    fn get_nodes_in_file(&self, file_path: &str) -> Vec<Node> {
+        self.nodes
+            .iter()
+            .filter(|node| node.file_path == file_path)
+            .cloned()
+            .collect()
+    }
+    fn get_nodes_by_name(&self, name: &str) -> Vec<Node> {
+        self.nodes
+            .iter()
+            .filter(|node| node.name == name)
+            .cloned()
+            .collect()
+    }
+    fn get_nodes_by_qualified_name(&self, qualified_name: &str) -> Vec<Node> {
+        self.nodes
+            .iter()
+            .filter(|node| node.qualified_name == qualified_name)
+            .cloned()
+            .collect()
+    }
+    fn get_nodes_by_kind(&self, kind: NodeKind) -> Vec<Node> {
+        self.nodes
+            .iter()
+            .filter(|node| node.kind == kind)
+            .cloned()
+            .collect()
+    }
+    fn file_exists(&self, file_path: &str) -> bool {
+        self.files.contains_key(file_path)
+    }
+    fn read_file(&self, file_path: &str) -> Option<String> {
+        self.files.get(file_path).cloned()
+    }
+    fn get_project_root(&self) -> &str {
+        "/proj"
+    }
+    fn get_all_files(&self) -> Vec<String> {
+        self.files.keys().cloned().collect()
+    }
+    fn get_nodes_by_lower_name(&self, _lower_name: &str) -> Vec<Node> {
+        Vec::new()
+    }
+    fn get_node_by_id(&self, id: &str) -> Option<Node> {
+        self.nodes.iter().find(|node| node.id == id).cloned()
+    }
+    fn get_import_mappings(&self, _file_path: &str, _language: Language) -> Vec<ImportMapping> {
+        Vec::new()
+    }
+    fn reads_supertype_nodes(&self) -> bool {
+        true
+    }
+    fn get_supertype_nodes(&self, id: &str) -> Vec<Arc<Node>> {
+        self.supertype_reads.set(self.supertype_reads.get() + 1);
+        self.supertypes
+            .get(id)
+            .into_iter()
+            .flatten()
+            .filter_map(|target| self.get_node_by_id(target).map(Arc::new))
+            .collect()
+    }
+    fn name_matcher_tables(&self) -> Arc<NameMatcherTables> {
+        Arc::clone(
+            self.tables
+                .get_or_init(|| Arc::new(NameMatcherTables::new())),
+        )
+    }
+}
+
+fn call(ctx: &Ctx, caller: &str, name: &str, line: i64, column: i64) -> RefView {
+    let caller = ctx.named(caller);
+    RefView {
+        row_id: None,
+        from_node_id: caller.id.clone(),
+        reference_name: name.to_string(),
+        reference_kind: EdgeKind::Calls,
+        line,
+        column,
+        file_path: caller.file_path.clone(),
+        language: caller.language,
+        is_function_ref: false,
+        reference_subkind: None,
+    }
+}
+
+/// The candidates named `name`, in node order, then reversed: the answer
+/// must not depend on which comes first.
+fn both_orders(ctx: &Ctx, name: &str) -> [Vec<Arc<Node>>; 2] {
+    let forward: Vec<Arc<Node>> = ctx
+        .nodes
+        .iter()
+        .filter(|node| node.name == name && node.kind == NodeKind::Method)
+        .cloned()
+        .map(Arc::new)
+        .collect();
+    let mut backward = forward.clone();
+    backward.reverse();
+    [forward, backward]
+}
+
+fn walk_answer(ctx: &Ctx, reference: &RefView) -> Vec<Option<String>> {
+    both_orders(ctx, &reference.reference_name)
+        .iter()
+        .map(|candidates| {
+            match_enclosing_scope_member(reference, candidates, ctx)
+                .map(|node| node.qualified_name.clone())
+        })
+        .collect()
+}
+
+/// `class Kid extends Base implements Face`, `Base extends Root`, and a
+/// sibling `Sib`, all declaring `render`; `Kid` declares `show` calling it.
+fn hierarchy(kid_body: &str) -> Ctx {
+    let text = format!(
+        "interface Face {{ String render(); }}\nclass Root {{ String render() {{ return \"r\"; }} }}\nclass Base extends Root {{ }}\nclass Kid extends Base implements Face {{\n  String show() {{ return {kid_body}; }}\n}}\nclass Sib {{ String render() {{ return \"s\"; }} }}\n"
+    );
+    let j = Language::Java;
+    let mut face_render = node(NodeKind::Method, "Face::render", "K.java", (1, 1), j);
+    face_render.is_abstract = true;
+    Ctx::default()
+        .file("K.java", &text)
+        .with(node(NodeKind::Interface, "Face", "K.java", (1, 1), j))
+        .with(face_render)
+        .with(node(NodeKind::Class, "Root", "K.java", (2, 2), j))
+        .with(node(NodeKind::Method, "Root::render", "K.java", (2, 2), j))
+        .with(node(NodeKind::Class, "Base", "K.java", (3, 3), j))
+        .with(node(NodeKind::Class, "Kid", "K.java", (4, 6), j))
+        .with(node(NodeKind::Method, "Kid::show", "K.java", (5, 5), j))
+        .with(node(NodeKind::Class, "Sib", "K.java", (7, 7), j))
+        .with(node(NodeKind::Method, "Sib::render", "K.java", (7, 7), j))
+        .extends("Kid", "Base")
+        .extends("Kid", "Face")
+        .extends("Base", "Root")
+}
+
+#[test]
+fn a_class_further_up_answers_before_an_interface_in_either_order() {
+    let ctx = hierarchy("render()");
+    let reference = call(&ctx, "Kid::show", "render", 5, 25);
+    assert_eq!(
+        walk_answer(&ctx, &reference),
+        [
+            Some("Root::render".to_string()),
+            Some("Root::render".to_string())
+        ]
+    );
+    // A `super.` call never reaches an interface's declaration either.
+    let ctx = hierarchy("super.render()");
+    let reference = call(&ctx, "Kid::show", "render", 5, 25);
+    assert_eq!(
+        walk_answer(&ctx, &reference),
+        [
+            Some("Root::render".to_string()),
+            Some("Root::render".to_string())
+        ]
+    );
+}
+
+#[test]
+fn an_interface_answers_when_no_class_up_the_chain_implements_the_member() {
+    let mut ctx = hierarchy("render()");
+    ctx.nodes
+        .retain(|node| node.qualified_name != "Root::render");
+    let reference = call(&ctx, "Kid::show", "render", 5, 25);
+    assert_eq!(
+        walk_answer(&ctx, &reference),
+        [
+            Some("Face::render".to_string()),
+            Some("Face::render".to_string())
+        ]
+    );
+    let mut ctx = hierarchy("super.render()");
+    ctx.nodes
+        .retain(|node| node.qualified_name != "Root::render");
+    let reference = call(&ctx, "Kid::show", "render", 5, 25);
+    assert_eq!(walk_answer(&ctx, &reference), [None, None]);
+}
+
+#[test]
+fn the_walk_reads_each_types_supertypes_once_a_pass() {
+    let ctx = hierarchy("render()");
+    let reference = call(&ctx, "Kid::show", "render", 5, 25);
+    let [candidates, _] = both_orders(&ctx, "render");
+    for _ in 0..100 {
+        assert!(match_enclosing_scope_member(&reference, &candidates, &ctx).is_some());
+    }
+    // Kid's, then Base's, where the walk finds Root's: read once each.
+    assert_eq!(ctx.supertype_reads.get(), 2);
+}
+
+/// `class Kid` implementing `n` interfaces, each declaring `render`, the
+/// last also implemented by a class it extends; `calls` calls of `render()`
+/// in `Kid::show`.
+fn wide(n: usize) -> Ctx {
+    let j = Language::Java;
+    let mut ctx = Ctx::default()
+        .file(
+            "W.java",
+            "class Kid {\n  String show() { return render(); }\n}\n",
+        )
+        .with(node(NodeKind::Class, "Kid", "W.java", (1, 3), j))
+        .with(node(NodeKind::Method, "Kid::show", "W.java", (2, 2), j));
+    for i in 0..n {
+        let face = format!("Face{i}");
+        let mut member = node(
+            NodeKind::Method,
+            &format!("{face}::render"),
+            &format!("F{i}.java"),
+            (1, 1),
+            j,
+        );
+        member.is_abstract = true;
+        ctx = ctx
+            .with(node(
+                NodeKind::Interface,
+                &face,
+                &format!("F{i}.java"),
+                (1, 1),
+                j,
+            ))
+            .with(member)
+            .extends("Kid", &face);
+    }
+    ctx
+}
+
+#[test]
+fn a_wide_implements_list_is_walked_in_steps_bounded_by_the_budget() {
+    for n in [100, 400, 1600, 6400] {
+        let ctx = wide(n);
+        let reference = call(&ctx, "Kid::show", "render", 2, 25);
+        let [candidates, _] = both_orders(&ctx, "render");
+        reset_steps();
+        let answer = match_enclosing_scope_member(&reference, &candidates, &ctx);
+        let taken = steps();
+        // Within the budget the first interface declaring it answers; past
+        // it the call is left to the ranking.
+        if n <= WALK_BUDGET {
+            assert_eq!(
+                answer.map(|node| node.qualified_name.clone()),
+                Some("Face0::render".to_string())
+            );
+        } else {
+            assert!(answer.is_none(), "{n}");
+        }
+        // The candidates read into the map, the line, the scopes and at
+        // most the budget of supertypes.
+        assert!(
+            taken <= candidates.len() + 2 * WALK_BUDGET + 5 * RECEIVER_WINDOW + 16,
+            "{n}: {taken} steps"
+        );
+    }
+}
+
+/// A chain of `n` classes, `C0 extends C1 extends …`, the last declaring
+/// `render`; `C0::show` calls it.
+fn deep(n: usize) -> Ctx {
+    let j = Language::Java;
+    let mut ctx = Ctx::default()
+        .file(
+            "D.java",
+            "class C0 {\n  String show() { return render(); }\n}\n",
+        )
+        .with(node(NodeKind::Method, "C0::show", "D.java", (2, 2), j));
+    for i in 0..n {
+        ctx = ctx.with(node(
+            NodeKind::Class,
+            &format!("C{i}"),
+            if i == 0 { "D.java" } else { "E.java" },
+            if i == 0 { (1, 3) } else { (i as i64, i as i64) },
+            j,
+        ));
+    }
+    ctx = ctx.with(node(
+        NodeKind::Method,
+        &format!("C{}::render", n - 1),
+        "E.java",
+        ((n - 1) as i64, (n - 1) as i64),
+        j,
+    ));
+    for i in 1..n {
+        ctx = ctx.extends(&format!("C{}", i - 1), &format!("C{i}"));
+    }
+    ctx
+}
+
+#[test]
+fn a_deep_chain_is_climbed_four_levels() {
+    for (n, reaches) in [(4, true), (5, true), (6, false), (1000, false)] {
+        let ctx = deep(n);
+        let reference = call(&ctx, "C0::show", "render", 2, 25);
+        let [candidates, _] = both_orders(&ctx, "render");
+        reset_steps();
+        let answer = match_enclosing_scope_member(&reference, &candidates, &ctx);
+        assert_eq!(answer.is_some(), reaches, "{n}");
+        assert!(
+            steps() <= candidates.len() + SUPERTYPE_LEVELS + 5 * RECEIVER_WINDOW + 16,
+            "{n}: {} steps",
+            steps()
+        );
+        assert!(ctx.supertype_reads.get() <= SUPERTYPE_LEVELS + 1, "{n}");
+    }
+}
+
+#[test]
+fn many_namesakes_are_read_once_into_the_map() {
+    for n in [500, 1000, 2000, 4000] {
+        let j = Language::Java;
+        let mut ctx = Ctx::default()
+            .file("N.java", "class Own {\n  String show() { return render(); }\n  String render() { return \"o\"; }\n}\n")
+            .with(node(NodeKind::Class, "Own", "N.java", (1, 4), j))
+            .with(node(NodeKind::Method, "Own::show", "N.java", (2, 2), j))
+            .with(node(NodeKind::Method, "Own::render", "N.java", (3, 3), j));
+        for i in 0..n {
+            ctx = ctx
+                .with(node(
+                    NodeKind::Class,
+                    &format!("S{i}"),
+                    "S.java",
+                    (i as i64 + 1, i as i64 + 1),
+                    j,
+                ))
+                .with(node(
+                    NodeKind::Method,
+                    &format!("S{i}::render"),
+                    "S.java",
+                    (i as i64 + 1, i as i64 + 1),
+                    j,
+                ));
+        }
+        let reference = call(&ctx, "Own::show", "render", 2, 25);
+        for candidates in both_orders(&ctx, "render") {
+            reset_steps();
+            let answer = match_enclosing_scope_member(&reference, &candidates, &ctx);
+            assert_eq!(
+                answer.map(|node| node.qualified_name.clone()),
+                Some("Own::render".to_string())
+            );
+            assert!(
+                steps() <= candidates.len() + 5 * RECEIVER_WINDOW + 16,
+                "{n}: {} steps",
+                steps()
+            );
+        }
+    }
+}
+
+#[test]
+fn c_c_plus_plus_and_objective_c_take_no_part() {
+    for language in [Language::C, Language::Cpp, Language::ObjC] {
+        assert!(!walks_language(language));
+        let mut ctx = hierarchy("render()");
+        for node in &mut ctx.nodes {
+            node.language = language;
+        }
+        let reference = call(&ctx, "Kid::show", "render", 5, 25);
+        assert_eq!(walk_answer(&ctx, &reference), [None, None], "{language:?}");
+    }
+    for language in WALK_LANGUAGES {
+        assert!(walks_language(language));
+    }
+}

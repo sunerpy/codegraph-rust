@@ -480,12 +480,15 @@ fn a_member_call_past_the_ambiguity_ceiling_reaches_the_callers_class() {
     );
 }
 
+/// The files of one C-family fixture, the caller and the callees pinned.
+type Fixture<'a> = (Vec<(&'a str, String)>, &'a str, Vec<&'a str>);
+
 /// C, C++ and Objective-C keep the ranking they had: the C++ cases of
 /// upstream's `OWN_CLASS` come with the C++ implicit-`this` lookup, which
 /// opens these languages. Pinned as indexed before the walk existed.
 #[test]
 fn c_family_calls_keep_their_ranking() {
-    let cases: [(Vec<(&str, String)>, &str, Vec<&str>); 4] = [
+    let cases: [Fixture<'_>; 4] = [
         (
             vec![(
                 "a.cpp",
