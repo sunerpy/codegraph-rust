@@ -1335,6 +1335,8 @@ impl Seeds {
                 self.open.contains(word)
                     || self.targets.get(word).is_some_and(|targets| {
                         targets.iter().any(|target| {
+                            // A target told reads the declaration.
+                            step!(1 + declaration.len());
                             !target.narrowable
                                 || alias_may_name(&target.qualified, qualified, declaration)
                                 || owners.is_some_and(|lookups| {
@@ -9036,6 +9038,59 @@ pub(crate) mod tests {
             whole <= half * 5 / 2 && whole <= 2_000 * 16,
             "{half} steps for 1000, {whole} for 2000"
         );
+    }
+
+    #[test]
+    fn the_aliases_of_a_name_many_targets_share_are_told_in_proportion_to_both() {
+        // `n` namespaces each bring an `Iterator`, and a header writes `n`
+        // `typedef Iterator A_i;` in the global scope, where the unchanged
+        // global `Iterator` is what each alias names: no alias may name a
+        // target or own one, so none joins. With no global `Iterator`, each
+        // may own every target, and each joins.
+        let seeds = |n: usize| Seeds {
+            targets: [(
+                "Iterator".to_string(),
+                (0..n)
+                    .map(|i| target(&format!("e{i}::Iterator"), "ns/inner/iter2.h"))
+                    .collect(),
+            )]
+            .into(),
+            open: HashSet::new(),
+        };
+        let aliases = |n: usize| -> Vec<(String, String, String)> {
+            (0..n)
+                .map(|i| {
+                    let name = format!("A{i:06}");
+                    (
+                        name.clone(),
+                        name.clone(),
+                        format!("typedef Iterator {name}"),
+                    )
+                })
+                .collect()
+        };
+        let cost = |n: usize, unchanged: &[(&str, &str)]| {
+            let (aliases, lookups) = (aliases(n), lookups(unchanged));
+            let mut closed = seeds(n);
+            STEPS.with(|steps| steps.set(0));
+            closed.close(&[], &aliases, Some(&lookups), &mut |_, _| true);
+            let bytes: usize = aliases
+                .iter()
+                .map(|(_, _, declaration)| declaration.len())
+                .sum();
+            (STEPS.with(std::cell::Cell::get), closed.open.len(), bytes)
+        };
+        let global = [("Iterator", "glob.h")];
+        let (half, joined, _) = cost(300, &global);
+        assert_eq!(joined, 0);
+        let (whole, joined, bytes) = cost(600, &global);
+        assert_eq!(joined, 0);
+        assert!(
+            whole <= half * 5 / 2 && whole <= 4 * (bytes + 600),
+            "{half} steps for 300 aliases and targets, {whole} for 600 ({bytes} bytes)"
+        );
+        let (_, joined, _) = cost(300, &[]);
+        assert_eq!(joined, 300);
     }
 
     #[test]
