@@ -1348,7 +1348,7 @@ impl Seeds {
     }
 
     /// What [`receivers_reading`] reads of the seeds (their names) and what
-    /// the lookups of its readings read of them ([`FileReads::paths_may_change`]:
+    /// the lookups of its readings read of them ([`FileReads::paths_until`]:
     /// the names whose every mention counts, and each target's name,
     /// qualified name, files and lookup flags, not the members past it),
     /// in two parts, the targets' here and the open names'
@@ -3662,6 +3662,144 @@ impl Lookups {
         !(scopes.iter().any(|at| held_at(at)) || held_through_usings())
     }
 
+    /// The last line a site the lookup of [`Self::may_find`] is made from
+    /// may be on for it to find `target` or find it no more, `None` when it
+    /// can't from any line: the lookup reads its site's line only for the
+    /// usings the file surely writes before it, so it may from every line up
+    /// to the first of a using that spells a class it finds first, and from
+    /// every line when none does (`i64::MAX`). `may_find(…, line)` is
+    /// `may_find_until(…)` at least `line`.
+    fn may_find_until(
+        &self,
+        target: &Target,
+        written: &str,
+        scope: &str,
+        file: &str,
+        usings: &Usings,
+        exclude: Option<&str>,
+    ) -> Option<i64> {
+        let every = |may: bool| may.then_some(i64::MAX);
+        if !target.narrowable {
+            return every(true);
+        }
+        let visible = |path: &str| path == file || !is_source_file(path);
+        // A class in another translation unit is none the file sees.
+        if !target.files.iter().any(|path| visible(path)) {
+            return None;
+        }
+        let global = written.trim_start().starts_with("::");
+        let segments: Vec<&str> = written
+            .split("::")
+            .map(str::trim)
+            .filter(|segment| !segment.is_empty())
+            .collect();
+        let Some(&name) = segments.last() else {
+            return every(true);
+        };
+        let qualified = target.qualified.as_str();
+        let enclosing = parent_scope(qualified);
+        if segments.len() > 1 || global {
+            // From a scope around the site, globally, by a namesake's
+            // qualified tail, or past a macro's prefix; through a namespace
+            // alias of its first segment (the file's or the project's, which
+            // `cpp_class_written` reads for `::a::name` too) or, written
+            // with no leading `::`, a using of it, anything.
+            let path = segments.join("::");
+            return every(
+                target.macro_prefixed
+                    || ends_in(qualified, &path)
+                    || ends_in(&path, qualified)
+                    || self.namespace_aliases.contains(segments[0])
+                    || usings.aliases.contains(segments[0])
+                    || (!global && usings.names.contains(segments[0])),
+            );
+        }
+        // In a scope around the site.
+        if !enclosing.is_empty()
+            && (scope == enclosing
+                || scope
+                    .strip_prefix(enclosing)
+                    .is_some_and(|rest| rest.starts_with("::")))
+        {
+            return every(true);
+        }
+        // Through what the file writes.
+        if usings.directives.iter().any(|directive| {
+            !enclosing.is_empty() && ends_in(enclosing, directive.trim_start_matches("::"))
+        }) || usings.declarations.iter().any(|declaration| {
+            declaration.rsplit("::").next() == Some(name)
+                && ends_in(qualified, declaration.trim_start_matches("::"))
+        }) {
+            return every(true);
+        }
+        // Another declaration of the name a scope around the site holds (or
+        // of `spelled` there), which the lookup finds first. The candidate's
+        // name is spelled into one buffer for every lookup.
+        let candidate = std::cell::RefCell::new(String::new());
+        let held_spelled = |at: &str, spelled: &[&str]| {
+            let mut candidate = candidate.borrow_mut();
+            candidate.clear();
+            for part in std::iter::once(at).chain(spelled.iter().copied()) {
+                if part.is_empty() {
+                    continue;
+                }
+                if !candidate.is_empty() {
+                    candidate.push_str("::");
+                }
+                candidate.push_str(part);
+            }
+            candidate.as_str() != qualified
+                && exclude != Some(candidate.as_str())
+                && self
+                    .unchanged
+                    .get(candidate.as_str())
+                    .is_some_and(|declarations| declarations.iter().any(|d| visible(&d.file)))
+        };
+        let held_at = |at: &str| held_spelled(at, &[name]);
+        // Innermost first, the global scope last (`scopes_within`).
+        let scopes: Vec<&str> = scopes_around(scope).collect();
+        // Or one a using the file surely writes before the site spells: the
+        // site may be on its line at the latest.
+        let first_using = || {
+            usings
+                .sure
+                .iter()
+                .filter(|(_, directive, path)| {
+                    let global = path.starts_with("::");
+                    let path = path.trim_start_matches("::");
+                    let spelled: &[&str] = if *directive {
+                        &[path, name]
+                    } else if path.rsplit("::").next() == Some(name) {
+                        &[path]
+                    } else {
+                        return false;
+                    };
+                    let from: &[&str] = if global { &[] } else { &scopes };
+                    held_spelled("", spelled)
+                        || from
+                            .iter()
+                            .any(|at| !at.is_empty() && held_spelled(at, spelled))
+                })
+                .map(|(at_line, _, _)| *at_line)
+                .min()
+                .unwrap_or(i64::MAX)
+        };
+        if enclosing.is_empty() {
+            // A global class: unless one short of the global scope, or one
+            // a using spells, comes first.
+            if scopes.iter().any(|at| !at.is_empty() && held_at(at)) {
+                return None;
+            }
+            return Some(first_using());
+        }
+        // Otherwise only the only-namesake fallback may: when no scope
+        // around the site holds one, nor a using spells one.
+        if scopes.iter().any(|at| held_at(at)) {
+            return None;
+        }
+        Some(first_using())
+    }
+
     /// Whether the lookup of [`Self::may_find`] may find one of `targets`
     /// (each narrowable), or find it no more: a few told one by one, more
     /// by what the lookup reads, looked up in their index ([`FindIndex`]):
@@ -3898,46 +4036,43 @@ pub(crate) struct FileReads {
     /// for an `auto` loop's element, which is looked up where its range is
     /// declared, in the file or in a header ([`element_may_change`]).
     loose: Usings,
-    /// Whether some path a shared reading writes may be found otherwise, by
-    /// the reading (its address), the calling scope, the sure usings before
-    /// the line looked from and the lookup ([`FileReads::paths_may_change`]).
-    paths: std::cell::RefCell<HashMap<(usize, String, usize, bool), bool>>,
+    /// The last line a site may be on for some path a shared reading writes
+    /// to be found otherwise, by the reading (its address), the calling
+    /// scope when the reading's lookups read it ([`FileReads::reads_site`])
+    /// and the lookup ([`FileReads::paths_until`]).
+    paths: std::cell::RefCell<HashMap<PathsKey, Option<i64>>>,
+    /// Whether a shared reading's lookups read where they are looked from,
+    /// by its address ([`FileReads::reads_site`]).
+    sited: std::cell::RefCell<HashMap<usize, bool>>,
     /// What the declarations of an `auto` loop's range give a call
     /// ([`element_may_change`]).
     ranges: std::cell::RefCell<HashMap<RangeKey, NameReads>>,
     /// What the declarations of a receiver give a call ([`site_may_change`]).
     sites: std::cell::RefCell<HashMap<SiteKey, NameReads>>,
+    /// What a name's declarations read alike from every calling node give
+    /// the calls of one lane (a range's, `true`, or a receiver's), told once
+    /// for all the nodes ([`SharedReads`]).
+    shared: std::cell::RefCell<HashMap<(bool, String), SharedReads>>,
     /// Each name's declarations as [`may_read`] tells them apart, built on
     /// first use ([`FileReads::name_index`]).
     names: std::cell::RefCell<HashMap<String, std::rc::Rc<NameIndex>>>,
-    /// The lines of the sure usings ([`Usings::sure`]), in order, read on
-    /// first use ([`FileReads::sure_before`]).
-    sure_lines: std::cell::OnceCell<Vec<i64>>,
 }
+
+/// A reading (its address), the calling scope when its lookups read it, and
+/// whether it is looked up for a loop's element, which
+/// [`FileReads::paths_until`] keeps its answer by.
+type PathsKey = (usize, Option<String>, bool);
 
 /// The range, the calling node (its name and first line) and the depth the
 /// range is read at, which a range's [`NameReads`] are kept by.
 type RangeKey = (String, String, Option<i64>, u32);
 
-/// The receiver, the calling node (its name, first line and whether it is a
-/// file) and the sure usings before the site ([`Usings::sure`]), which a
-/// receiver's [`NameReads`] are kept by.
-type SiteKey = (String, String, Option<i64>, bool, usize);
+/// The receiver and the calling node (its name, first line and whether it
+/// is a file), which a receiver's [`NameReads`] are kept by: the line a site
+/// is on is told from what they keep ([`Lookups::may_find_until`]).
+type SiteKey = (String, String, Option<i64>, bool);
 
 impl FileReads {
-    /// How many of the sure usings start before `line`, as the lookup from
-    /// a site on it reads them, by their lines in order.
-    fn sure_before(&self, line: i64) -> usize {
-        let lines = self.sure_lines.get_or_init(|| {
-            let mut lines: Vec<i64> = self.usings.sure.iter().map(|(at, _, _)| *at).collect();
-            step!(lines.len());
-            lines.sort_unstable();
-            lines
-        });
-        step!(1);
-        lines.partition_point(|&at| at < line)
-    }
-
     /// The [`NameIndex`] of `word`'s declarations, with `nodes` the texts'
     /// (the same for every call on one `FileReads`).
     fn name_index(&self, nodes: &[FileNodes], word: &str) -> std::rc::Rc<NameIndex> {
@@ -3952,25 +4087,54 @@ impl FileReads {
         index
     }
 
-    /// Whether some path `reading` writes may be found otherwise from
-    /// `scope` (the calling node's; with the scope around it, through
-    /// [`FileReads::loose`], for an `auto` loop's element when `loose`),
-    /// past the first `sure` sure usings ([`Usings::sure`]), which is all the
-    /// line looked from changes of the lookup (`may_find`): `read` tells it,
-    /// once for each, and the answer is kept, so the sites that read one
-    /// line's reading look its paths up once together.
-    fn paths_may_change(
+    /// Whether the lookups of the paths `reading` writes for `seeds` read
+    /// where they are looked from, the scope or the line: a path written
+    /// alone (no `::` in it or before it) whose name is a target's and not
+    /// open. The lookup of a qualified one reads neither
+    /// ([`Lookups::may_find`]), nor does an open name's, nor a name no
+    /// target has. Told once for each reading.
+    fn reads_site(&self, seeds: &Seeds, reading: &Readings) -> bool {
+        let address = std::ptr::from_ref(reading).addr();
+        if let Some(&known) = self.sited.borrow().get(&address) {
+            return known;
+        }
+        let known = reading.written.iter().any(|written| {
+            step!(1);
+            let mut segments = written
+                .split("::")
+                .map(str::trim)
+                .filter(|segment| !segment.is_empty());
+            let Some(name) = segments.next() else {
+                return false;
+            };
+            segments.next().is_none()
+                && !written.trim_start().starts_with("::")
+                && !seeds.open.contains(name)
+                && seeds.targets.contains_key(name)
+        });
+        self.sited.borrow_mut().insert(address, known);
+        known
+    }
+
+    /// The last line a site may be on for some path `reading` writes to be
+    /// found otherwise from `scope` (the calling node's; with the scope
+    /// around it, through [`FileReads::loose`], for an `auto` loop's element
+    /// when `loose`), `None` when from none: `read` tells it, once for each
+    /// reading, and for each scope only when the reading's lookups read it
+    /// ([`FileReads::reads_site`]); the answer is kept, so the sites that
+    /// read one line's reading look its paths up once together, from every
+    /// line.
+    fn paths_until(
         &self,
+        seeds: &Seeds,
         reading: &Readings,
         scope: &str,
-        sure: usize,
         loose: bool,
-        read: impl FnOnce() -> bool,
-    ) -> bool {
+        read: impl FnOnce() -> Option<i64>,
+    ) -> Option<i64> {
         let key = (
             std::ptr::from_ref(reading).addr(),
-            scope.to_string(),
-            sure,
+            self.reads_site(seeds, reading).then(|| scope.to_string()),
             loose,
         );
         if let Some(&known) = self.paths.borrow().get(&key) {
@@ -3979,6 +4143,26 @@ impl FileReads {
         let known = read();
         self.paths.borrow_mut().insert(key, known);
         known
+    }
+
+    /// How many answers the lanes keep for this file: the paths told, the
+    /// readings told whether they read the site, and the declarations each
+    /// node's and each name's reads keep.
+    #[cfg(test)]
+    fn kept(&self) -> usize {
+        fn reads<K>(reads: &HashMap<K, NameReads>) -> usize {
+            reads.values().map(|read| 1 + read.told.len()).sum()
+        }
+        self.paths.borrow().len()
+            + self.sited.borrow().len()
+            + reads(&self.ranges.borrow())
+            + reads(&self.sites.borrow())
+            + self
+                .shared
+                .borrow()
+                .values()
+                .map(SharedReads::kept)
+                .sum::<usize>()
     }
 }
 
@@ -4575,11 +4759,65 @@ fn site_may_change(
     } else {
         from.qualified.as_str()
     };
-    // The lookup reads the site's line only for the sure usings before it.
-    let sure = reads.sure_before(line);
-    // Each receiver's declarations are read once for the calling node and
-    // the sure usings before the site, whatever line the site is on
-    // ([`NameReads`]).
+    // The last line a site may be on for a path a reading writes to be
+    // found otherwise: the lookup reads the site's line only for the sure
+    // usings before it ([`Lookups::may_find_until`]).
+    let written_until = |written: &str| {
+        step!(1);
+        let name = written
+            .rsplit("::")
+            .map(str::trim)
+            .find(|segment| !segment.is_empty())
+            .unwrap_or_default();
+        if seeds.open.contains(name) {
+            return Some(i64::MAX);
+        }
+        let mut until = None;
+        for target in seeds.targets.get(name).into_iter().flatten() {
+            until = until.max(lookups.may_find_until(
+                target,
+                written,
+                scope,
+                file,
+                &reads.usings,
+                None,
+            ));
+            if until == Some(i64::MAX) {
+                break;
+            }
+        }
+        until
+    };
+    let reading_until = |reading: &Readings| {
+        if reading.any {
+            return Some(i64::MAX);
+        }
+        let paths = reads.paths_until(seeds, reading, scope, false, || {
+            let mut until = None;
+            for written in &reading.written {
+                until = until.max(written_until(written));
+                if until == Some(i64::MAX) {
+                    break;
+                }
+            }
+            until
+        });
+        if paths != Some(i64::MAX)
+            && reading.elements.iter().any(|element| {
+                element_may_change(seeds, lookups, reads, nodes, file, from, element, 0)
+            })
+        {
+            return Some(i64::MAX);
+        }
+        paths
+    };
+    // A reading whose answer reads nothing of the calling node, told once
+    // for all the nodes ([`SharedReads`]).
+    let fixed = |reading: &Readings| {
+        reading.any || (reading.elements.is_empty() && !reads.reads_site(seeds, reading))
+    };
+    // Each receiver's declarations are read once for the calling node,
+    // whatever line the site is on ([`NameReads`]).
     receivers.iter().any(|head| {
         step!(1);
         let key = (
@@ -4587,23 +4825,19 @@ fn site_may_change(
             from.qualified.clone(),
             from.function_start,
             from.is_file,
-            sure,
         );
         let givens = reads.receivers.get(*head).map_or(&[][..], Vec::as_slice);
         let index = reads.name_index(nodes, head);
         let mut read = reads.sites.borrow_mut().remove(&key).unwrap_or_default();
-        let (_, changes) = read.read(&index, givens, from, line, |reading| {
-            reading.any
-                || reads.paths_may_change(reading, scope, sure, false, || {
-                    reading
-                        .written
-                        .iter()
-                        .any(|written| written_may_change(written, scope, None))
-                })
-                || reading.elements.iter().any(|element| {
-                    element_may_change(seeds, lookups, reads, nodes, file, from, element, 0)
-                })
-        });
+        let (_, changes) = read.read(
+            (&reads.shared, false, head),
+            &index,
+            givens,
+            from,
+            line,
+            &fixed,
+            &reading_until,
+        );
         reads.sites.borrow_mut().insert(key, read);
         changes
     })
@@ -4661,9 +4895,26 @@ fn element_may_change(
         .map_or(&[][..], Vec::as_slice);
     let index = reads.name_index(nodes, range);
     let mut read = reads.ranges.borrow_mut().remove(&key).unwrap_or_default();
-    let (reached, changes) = read.read(&index, givens, from, *line, |reading| {
+    // A reading whose answer reads nothing of the calling node, told once
+    // for all the nodes and depths ([`SharedReads`]).
+    let fixed = |reading: &Readings| {
+        reading.any
+            || reading.non_element
+            || (reading.elements.is_empty() && !reads.reads_site(seeds, reading))
+    };
+    let until = |reading: &Readings| {
         range_reading_may_change(seeds, lookups, reads, nodes, file, from, reading, depth)
-    });
+            .then_some(i64::MAX)
+    };
+    let (reached, changes) = read.read(
+        (&reads.shared, true, range),
+        &index,
+        givens,
+        from,
+        *line,
+        &fixed,
+        &until,
+    );
     reads.ranges.borrow_mut().insert(key, read);
     !reached || changes
 }
@@ -4734,97 +4985,250 @@ impl NameIndex {
 /// line reads those read from every line and those read from their lines on
 /// up to its own, and a later call reads all an earlier one does; the latter
 /// are told in line order up to the latest call asked, once, and up to the
-/// first that may change. Whether one may change is told with no line: a
-/// site's lookup reads its line only for the sure usings before it, which
-/// the key holds ([`FileReads::sites`]); a loop's element is looked up from
-/// where its range is declared, past no sure using ([`FileReads::loose`],
-/// [`element_may_change`]).
+/// first that may change on any line. What one gives is the last line a
+/// site may be on for it to change (`None`: none, `i64::MAX`: any): a
+/// site's lookup reads its line only for the sure usings before it
+/// ([`Lookups::may_find_until`]); a loop's element is looked up from where
+/// its range is declared, past no sure using ([`FileReads::loose`],
+/// [`element_may_change`]), and changes on every line or none. Those whose
+/// answer reads nothing of the calling node are told once for every node
+/// ([`SharedReads`]).
 #[derive(Debug, Default)]
 struct NameReads {
     started: bool,
-    /// A declaration read from every line, and one of those that may change.
+    /// A declaration read from every line, and the last line those give.
     always: bool,
-    always_changes: bool,
-    /// The next of the class's own declarations before the calling
-    /// function's first line to tell, where they end, and the next of the
-    /// file's own from that line on.
-    class_at: usize,
-    class_end: usize,
+    always_until: Option<i64>,
+    /// The caller's class's ([`SharedReads::classes`]).
+    class: Option<std::rc::Rc<ClassReads>>,
+    /// Where the file's own declarations from the calling function's first
+    /// line on start ([`NameIndex::own`]), and the next of them to tell.
+    own_from: usize,
     own_at: usize,
-    /// The first line of one read from its line on told, and of one of those
-    /// that may change.
-    first: Option<i64>,
-    first_change: Option<i64>,
+    /// The next of the class's own declarations before that line whose
+    /// answer reads the node to tell ([`ClassReads::rest`]).
+    rest_at: usize,
+    /// The lines of those told, in order, each with the last line the ones
+    /// up to it give.
+    told: Vec<(i64, Option<i64>)>,
+    /// One told changes on every line.
+    any: bool,
 }
+
+/// The declarations [`SharedReads`] tells apart: those whose answer reads
+/// nothing of the calling node, told once (the last line the most of them
+/// give), and the others.
+#[derive(Debug, Default)]
+struct Split {
+    until: Option<i64>,
+    rest: Vec<usize>,
+}
+
+impl Split {
+    fn of(
+        at: impl Iterator<Item = usize>,
+        givens: &[Given],
+        fixed: &dyn Fn(&Readings) -> bool,
+        until: &dyn Fn(&Readings) -> Option<i64>,
+    ) -> Self {
+        let mut out = Self::default();
+        for at in at {
+            step!(1);
+            let readings = &givens[at].readings;
+            if !fixed(readings) {
+                out.rest.push(at);
+            } else if out.until != Some(i64::MAX) {
+                out.until = out.until.max(until(readings));
+            }
+        }
+        out
+    }
+}
+
+/// What the declarations of a class's body give every call from a method
+/// of it ([`SharedReads`]): the headers' ([`Split`]), and its own by line:
+/// the last line the first `i` of them give that read nothing of the
+/// calling node (`fixed[i]`), and the others.
+#[derive(Debug, Default)]
+struct ClassReads {
+    other: Split,
+    fixed: Vec<Option<i64>>,
+    rest: Vec<usize>,
+}
+
+/// What the declarations of a name read alike from every calling node give
+/// the calls of one lane, told once for all the nodes ([`NameReads`]): every
+/// declaration, for a call from no function; those a call from any
+/// function reads ([`NameIndex::free`]); and for each class, its body's.
+/// A reading's answer reads nothing of the node when the lookups of its
+/// paths read neither the scope nor the line ([`FileReads::reads_site`])
+/// and it has no element, whose range is read from the node.
+#[derive(Debug, Default)]
+struct SharedReads {
+    all: Option<std::rc::Rc<Split>>,
+    free: Option<std::rc::Rc<Split>>,
+    classes: HashMap<String, std::rc::Rc<ClassReads>>,
+}
+
+impl SharedReads {
+    /// The declarations it holds.
+    #[cfg(test)]
+    fn kept(&self) -> usize {
+        let split = |split: &Split| 1 + split.rest.len();
+        self.all.as_deref().map_or(0, split)
+            + self.free.as_deref().map_or(0, split)
+            + self
+                .classes
+                .values()
+                .map(|class| split(&class.other) + class.fixed.len() + class.rest.len())
+                .sum::<usize>()
+    }
+}
+
+/// The lane's [`SharedReads`] of a name: where they are kept, whether they
+/// are a range's, and the name.
+type Shared<'r> = (
+    &'r std::cell::RefCell<HashMap<(bool, String), SharedReads>>,
+    bool,
+    &'r str,
+);
 
 impl NameReads {
     /// Whether a call from `from` on `line` reads a declaration of the name
-    /// (`index`, `givens`), and whether it reads one `may_change` tells may
-    /// change.
+    /// (`index`, `givens`), and whether it reads one that may change on its
+    /// line: `until` tells the last line a site may be on for one to, and
+    /// `fixed` whether that reads nothing of the calling node, which
+    /// `shared` then keeps for every node.
+    #[allow(clippy::too_many_arguments)]
     fn read(
         &mut self,
+        shared: Shared<'_>,
         index: &NameIndex,
         givens: &[Given],
         from: &FromNode,
         line: i64,
-        may_change: impl Fn(&Readings) -> bool,
+        fixed: &dyn Fn(&Readings) -> bool,
+        until: &dyn Fn(&Readings) -> Option<i64>,
     ) -> (bool, bool) {
+        let (kept, lane, name) = shared;
+        let shared = |pick: &dyn Fn(&mut SharedReads) -> std::rc::Rc<Split>| {
+            let mut kept = kept.borrow_mut();
+            pick(kept.entry((lane, name.to_string())).or_default())
+        };
+        let rest_until = |rest: &[usize], mut known: Option<i64>| {
+            for &at in rest {
+                if known == Some(i64::MAX) {
+                    break;
+                }
+                step!(1);
+                known = known.max(until(&givens[at].readings));
+            }
+            known
+        };
         // From no function, every declaration is read.
         let Some(start) = from.function_start else {
             if !self.started {
                 self.started = true;
-                self.always = !givens.is_empty();
-                self.always_changes = givens.iter().any(|given| {
-                    step!(1);
-                    may_change(&given.readings)
+                let all = shared(&|reads| {
+                    std::rc::Rc::clone(reads.all.get_or_insert_with(|| {
+                        std::rc::Rc::new(Split::of(0..givens.len(), givens, fixed, until))
+                    }))
                 });
+                self.always = !givens.is_empty();
+                self.always_until = rest_until(&all.rest, all.until);
             }
-            return (self.always, self.always_changes);
+            return (self.always, self.always_until >= Some(line));
         };
-        let held = index.classes.get(parent_scope(&from.qualified));
+        let owner = parent_scope(&from.qualified);
+        let held = index.classes.get(owner);
         let (held_own, held_other) = held.map_or((&[][..], &[][..]), |(own, other)| {
             (own.as_slice(), other.as_slice())
         });
         if !self.started {
             self.started = true;
-            self.always = !index.free.is_empty() || !held_other.is_empty();
-            self.always_changes = index.free.iter().chain(held_other).any(|&at| {
-                step!(1);
-                may_change(&givens[at].readings)
+            let free = shared(&|reads| {
+                std::rc::Rc::clone(reads.free.get_or_insert_with(|| {
+                    std::rc::Rc::new(Split::of(index.free.iter().copied(), givens, fixed, until))
+                }))
             });
-            self.class_end = held_own.partition_point(|&at| givens[at].line < start);
-            self.own_at = index.own.partition_point(|&at| givens[at].line < start);
-        }
-        if !self.always_changes {
-            while self.first_change.is_none() {
-                let next = if self.class_at < self.class_end {
-                    held_own[self.class_at]
-                } else if let Some(&at) = index.own.get(self.own_at) {
-                    at
-                } else {
-                    break;
-                };
-                let given = &givens[next];
-                if given.line > line {
-                    break;
-                }
-                step!(1);
-                if self.class_at < self.class_end {
-                    self.class_at += 1;
-                } else {
-                    self.own_at += 1;
-                }
-                self.first.get_or_insert(given.line);
-                if may_change(&given.readings) {
-                    self.first_change = Some(given.line);
-                }
+            if held.is_some() {
+                let mut kept = kept.borrow_mut();
+                let reads = kept.entry((lane, name.to_string())).or_default();
+                let class = reads.classes.entry(owner.to_string()).or_insert_with(|| {
+                    let mut class = ClassReads {
+                        other: Split::of(held_other.iter().copied(), givens, fixed, until),
+                        fixed: vec![None],
+                        rest: Vec::new(),
+                    };
+                    let mut known = None;
+                    for &at in held_own {
+                        step!(1);
+                        let readings = &givens[at].readings;
+                        if !fixed(readings) {
+                            class.rest.push(at);
+                        } else if known != Some(i64::MAX) {
+                            known = known.max(until(readings));
+                        }
+                        class.fixed.push(known);
+                    }
+                    std::rc::Rc::new(class)
+                });
+                self.class = Some(std::rc::Rc::clone(class));
             }
+            self.always = !index.free.is_empty() || !held_other.is_empty();
+            let mut known = free.until;
+            if let Some(class) = &self.class {
+                known = known.max(class.other.until);
+                known = rest_until(&class.other.rest, known);
+            }
+            self.always_until = rest_until(&free.rest, known);
+            self.own_from = index.own.partition_point(|&at| givens[at].line < start);
+            self.own_at = self.own_from;
         }
-        let by = |first: Option<i64>| first.is_some_and(|first| first <= line);
-        (
-            self.always || by(self.first),
-            self.always_changes || by(self.first_change),
-        )
+        // The node's own telling, in line order: the class's own before the
+        // function's first line whose answer reads the node, then the
+        // file's own from that line on.
+        let class_rest = self
+            .class
+            .as_ref()
+            .map_or(&[][..], |class| class.rest.as_slice());
+        while !self.any {
+            let (next, in_class) = match class_rest.get(self.rest_at) {
+                Some(&at) if givens[at].line < start => (at, true),
+                _ => match index.own.get(self.own_at) {
+                    Some(&at) => (at, false),
+                    None => break,
+                },
+            };
+            let given = &givens[next];
+            if given.line > line {
+                break;
+            }
+            step!(1);
+            if in_class {
+                self.rest_at += 1;
+            } else {
+                self.own_at += 1;
+            }
+            let known = until(&given.readings).max(self.told.last().and_then(|(_, known)| *known));
+            self.told.push((given.line, known));
+            self.any = known == Some(i64::MAX);
+        }
+        // Read up to the line: the class's own before the function's first
+        // line, and the file's own from it.
+        let class_upto =
+            held_own.partition_point(|&at| givens[at].line < start.min(line.saturating_add(1)));
+        let own_upto = index.own.partition_point(|&at| givens[at].line <= line);
+        let reached = self.always || class_upto > 0 || own_upto > self.own_from;
+        let mut known = self.always_until;
+        if let Some(class) = &self.class {
+            known = known.max(class.fixed[class_upto]);
+        }
+        let told = self.told.partition_point(|(at, _)| *at <= line);
+        if told > 0 {
+            known = known.max(self.told[told - 1].1);
+        }
+        (reached, known >= Some(line))
     }
 }
 
@@ -4847,32 +5251,38 @@ fn range_reading_may_change(
     let scopes = [from.qualified.as_str(), parent_scope(&from.qualified)];
     reading.any
         || reading.non_element
-        || reads.paths_may_change(reading, &from.qualified, 0, true, || {
-            reading.written.iter().any(|written| {
-                step!(1);
-                let name = written
-                    .rsplit("::")
-                    .map(str::trim)
-                    .find(|segment| !segment.is_empty())
-                    .unwrap_or_default();
-                seeds.open.contains(name)
-                    || seeds.targets.get(name).is_some_and(|targets| {
-                        targets.iter().any(|target| {
-                            scopes.iter().any(|scope| {
-                                lookups.may_find(
-                                    target,
-                                    written,
-                                    scope,
-                                    file,
-                                    i64::MAX,
-                                    &reads.loose,
-                                    None,
-                                )
+        || reads
+            .paths_until(seeds, reading, &from.qualified, true, || {
+                reading
+                    .written
+                    .iter()
+                    .any(|written| {
+                        step!(1);
+                        let name = written
+                            .rsplit("::")
+                            .map(str::trim)
+                            .find(|segment| !segment.is_empty())
+                            .unwrap_or_default();
+                        seeds.open.contains(name)
+                            || seeds.targets.get(name).is_some_and(|targets| {
+                                targets.iter().any(|target| {
+                                    scopes.iter().any(|scope| {
+                                        lookups.may_find(
+                                            target,
+                                            written,
+                                            scope,
+                                            file,
+                                            i64::MAX,
+                                            &reads.loose,
+                                            None,
+                                        )
+                                    })
+                                })
                             })
-                        })
                     })
+                    .then_some(i64::MAX)
             })
-        })
+            .is_some()
         || reading.elements.iter().any(|inner| {
             element_may_change(seeds, lookups, reads, nodes, file, from, inner, depth + 1)
         })
@@ -5069,10 +5479,11 @@ fn declared_type_reads(
                         Usings::default()
                     },
                     paths: std::cell::RefCell::default(),
+                    sited: std::cell::RefCell::default(),
                     ranges: std::cell::RefCell::default(),
                     sites: std::cell::RefCell::default(),
+                    shared: std::cell::RefCell::default(),
                     names: std::cell::RefCell::default(),
-                    sure_lines: std::cell::OnceCell::new(),
                 },
             );
         }
@@ -5370,10 +5781,11 @@ fn gained_method_sites(
                 headers: header_paths.clone(),
                 loose: loose.clone(),
                 paths: std::cell::RefCell::default(),
+                sited: std::cell::RefCell::default(),
                 ranges: std::cell::RefCell::default(),
                 sites: std::cell::RefCell::default(),
+                shared: std::cell::RefCell::default(),
                 names: std::cell::RefCell::default(),
-                sure_lines: std::cell::OnceCell::new(),
             });
             if site_may_change(
                 classes,
@@ -8802,10 +9214,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// How many answers a file's site reads keep: the paths told and the
-    /// reads of each calling node's (and each range's) declarations.
+    /// How many answers a file's site reads keep ([`FileReads::kept`]).
     fn kept(reads: &FileReads) -> usize {
-        reads.paths.borrow().len() + reads.sites.borrow().len() + reads.ranges.borrow().len()
+        reads.kept()
     }
 
     #[test]
@@ -11452,6 +11863,101 @@ pub(crate) mod tests {
         }
         assert!(found > DIFFERENTIAL_CASES / 50, "{found} found");
         assert!(indexed > DIFFERENTIAL_CASES / 20, "{indexed} indexed");
+    }
+
+    #[test]
+    fn a_lookup_s_last_line_is_where_the_lookup_from_each_line_stops_finding() {
+        // Targets global and nested, a header's or a source's, looked up as
+        // written plain, through namespaces or globally, from random scopes,
+        // with random usings (sure ones between the lines), unchanged classes
+        // and a class excluded or none: from each line, and from no line, the
+        // lookup may find the target exactly when that line is at most the
+        // last line [`Lookups::may_find_until`] gives.
+        let qualified = [
+            "Iterator",
+            "ns::Iterator",
+            "ns::inner::Iterator",
+            "e1::Iterator",
+            "x::y::Iterator",
+            "ns:::Iterator",
+        ];
+        let files = ["glob.h", "ns/inner/iter2.h", "a.cc", "b.cc"];
+        let written = [
+            "Iterator",
+            "Iterator",
+            "Iterator",
+            "ns::Iterator",
+            "::ns::inner::Iterator",
+            "inner::Iterator",
+            "::Iterator",
+            "e1::Iterator<int>",
+            "u::Iterator",
+            "",
+        ];
+        let scopes = ["", "ns", "ns::inner::F", "e1::G", "x::y::H", "F", "q::r"];
+        let usings_texts = [
+            "using namespace ns;\n",
+            "using namespace q;\n",
+            "using namespace q;\n",
+            "using namespace u;\n",
+            "using namespace u;\n",
+            "using ns::inner::Iterator;\n",
+            "using x::y::Iterator;\n",
+            "using ::q::Iterator;\n",
+            "using namespace ::e1;\n",
+            "namespace cg = ns::inner;\n",
+            "int x;\n",
+        ];
+        let unchanged_pool = [
+            "Iterator",
+            "ns::Iterator",
+            "q::Iterator",
+            "q::r::Iterator",
+            "u::Iterator",
+            "x::Iterator",
+            "e1::G::Iterator",
+        ];
+        let mut texts = RandomTexts(0x1f83_d9ab_fb41_bd6b);
+        let mut pick = |len: usize| usize::try_from(texts.next()).unwrap_or(0) % len;
+        let (mut asked, mut found, mut bounded) = (0usize, 0usize, 0usize);
+        for _ in 0..DIFFERENTIAL_CASES / 10 {
+            let mut target = target(qualified[pick(qualified.len())], files[pick(files.len())]);
+            target.narrowable = pick(10) != 0;
+            target.macro_prefixed = pick(12) == 0;
+            let mut text = String::new();
+            for _ in 0..pick(7) {
+                text.push_str(usings_texts[pick(usings_texts.len())]);
+            }
+            let usings = usings_of(&text);
+            let mut unchanged: Vec<(&str, &str)> = Vec::new();
+            for qualified in unchanged_pool {
+                if pick(3) == 0 {
+                    unchanged.push((qualified, files[pick(files.len())]));
+                }
+            }
+            let lookups = lookups(&unchanged);
+            let written = written[pick(written.len())];
+            let scope = scopes[pick(scopes.len())];
+            let file = files[pick(files.len())];
+            let exclude = [None, Some("q::Iterator"), Some("Iterator")][pick(3)];
+            let until = lookups.may_find_until(&target, written, scope, file, &usings, exclude);
+            bounded += usize::from(until.is_some_and(|until| until < i64::MAX));
+            for line in (0..9).chain([i64::MAX]) {
+                let each = lookups.may_find(&target, written, scope, file, line, &usings, exclude);
+                asked += 1;
+                found += usize::from(each);
+                assert_eq!(
+                    until.is_some_and(|until| line <= until),
+                    each,
+                    "{target:?} {written:?} {scope:?} {file:?} {line} {text:?} {unchanged:?} {exclude:?}"
+                );
+            }
+        }
+        assert!(
+            found > asked / 10 && found < asked * 9 / 10,
+            "{found} of {asked} found"
+        );
+        assert!(bounded > DIFFERENTIAL_CASES / 1_000, "{bounded} bounded");
     }
 
     #[test]
