@@ -650,16 +650,14 @@ impl Walk<'_> {
     /// The scope's own member: the caller's file's first; another file's
     /// only when one type in the index carries the scope's name.
     fn pick(&self, scope: &str, types: &[Arc<Node>]) -> Option<Arc<Node>> {
-        if let Some(local) = self
-            .members
-            .of_owner(scope)
-            .find(|node| node.file_path == self.reference.file_path)
-        {
-            return Some(Arc::clone(local));
+        let mut first = None;
+        for node in self.members.of_owner(scope) {
+            if node.file_path == self.reference.file_path {
+                return Some(Arc::clone(node));
+            }
+            first.get_or_insert(node);
         }
-        (types.len() == 1)
-            .then(|| self.members.of_owner(scope).next().map(Arc::clone))
-            .flatten()
+        first.filter(|_| types.len() == 1).map(Arc::clone)
     }
 
     /// The declaration among `types` the call sits in, else the only one.
