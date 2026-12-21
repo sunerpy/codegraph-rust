@@ -1854,7 +1854,18 @@ to match.
   grammar's `name` field holds, the class's (`_Impl.named` is private,
   `Pair._` is not); here a constructor's own name decides, so `Pair._` is
   private and `_Impl.named` is not. A call from another library to either is
-  no valid Dart (`dart_libraries.rs`, `resolver.rs`).
+  no valid Dart (`dart_libraries.rs`, `resolver.rs`). A mixin named `_…` is
+  library-private here too (it is a class node), where colby's extractor
+  marks every mixin `public`: without a pubspec, colby links a class's
+  `implements _M` or `with _M` to another library's `_M` when that one comes
+  first, and this index to its own library's.
+- **Dart extension type representations (#3406).** An extension type whose
+  header names its representation (`extension type const Meters.of(final
+  double value)`, `Token._(…)`) has that constructor as a method of the type
+  returning it, as a class's named primary constructor (`class const
+  Origin.zero(…)`) has in both indexes, so `Meters.of(…)` calls `Meters::of`.
+  colby's grammar gives the representation no name node and mints no method,
+  so the call stays unresolved there. Both name the type `Meters`.
 - **Dart constructors called with type arguments (#3406).** This grammar
   parses `BlocProvider<T>.value(…)`, `p.Box<T>.named(…)` and `T<A>.new(…)` as
   a constructor invocation wherever it is written, so none of colby's reading
