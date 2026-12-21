@@ -13968,11 +13968,11 @@ pub(crate) mod tests {
     /// that stays has its references to the private names the leaving part
     /// declares retried at their sites, and a part that stays and names none
     /// of them is left alone, in both directions; each sync ends where a
-    /// fresh index does.
+    /// fresh index does. The staying parts' references are read from their
+    /// extraction after a sync into an empty index, and from the store after
+    /// a full index (W5-09e).
     #[test]
     fn a_part_leaving_its_library_retries_only_the_calls_to_its_private_names() {
-        let dir = TestDir::new("dart-private-sites");
-        let db = default_db_path(dir.path()).unwrap();
         let initial = [
             DART_PRIVATE_PUBSPEC,
             DART_PRIVATE_LIBRARY,
@@ -13980,45 +13980,54 @@ pub(crate) mod tests {
             DART_PRIVATE_QUIET,
             DART_PRIVATE_EXTRA,
         ];
-        write_files(dir.path(), &initial);
-        sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
-        for (library, fresh) in [
-            (DART_PRIVATE_LIBRARY_LEFT, "dart-private-sites-left"),
-            (DART_PRIVATE_LIBRARY, "dart-private-sites-back"),
-        ] {
-            take_dependent_refreshes();
-            write_files(dir.path(), &[library]);
-            sync_changed_paths(dir.path(), &db, ["lib/feature.dart"]).unwrap();
-            let (whole, sites) = whole_and_site_refreshes();
-            assert!(
-                whole.iter().any(|file| file == "lib/extra.dart"),
-                "{fresh}: files sent whole: {whole:?}"
-            );
-            assert!(
-                !whole.iter().any(|file| file == "lib/use.dart")
-                    && sites.iter().any(|file| file == "lib/use.dart"),
-                "{fresh}: files sent whole: {whole:?}, at sites: {sites:?}"
-            );
-            assert!(
-                !whole
-                    .iter()
-                    .chain(&sites)
-                    .any(|file| file == "lib/quiet.dart"),
-                "{fresh}: files sent whole: {whole:?}, at sites: {sites:?}"
-            );
-            assert_eq!(
-                edge_projection(&db),
-                fresh_edges(
-                    fresh,
-                    &[
-                        DART_PRIVATE_PUBSPEC,
-                        library,
-                        DART_PRIVATE_USE,
-                        DART_PRIVATE_QUIET,
-                        DART_PRIVATE_EXTRA,
-                    ]
-                )
-            );
+        let synced = {
+            let dir = TestDir::new("dart-private-sites");
+            write_files(dir.path(), &initial);
+            let db = default_db_path(dir.path()).unwrap();
+            sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+            (dir, db)
+        };
+        let indexed = fully_indexed("dart-private-sites-stored", &initial);
+        for (kind, (dir, db)) in [("extracted", synced), ("stored", indexed)] {
+            for (library, fresh) in [
+                (DART_PRIVATE_LIBRARY_LEFT, "dart-private-sites-left"),
+                (DART_PRIVATE_LIBRARY, "dart-private-sites-back"),
+            ] {
+                take_dependent_refreshes();
+                write_files(dir.path(), &[library]);
+                sync_changed_paths(dir.path(), &db, ["lib/feature.dart"]).unwrap();
+                let (whole, sites) = whole_and_site_refreshes();
+                assert!(
+                    whole.iter().any(|file| file == "lib/extra.dart"),
+                    "{kind} {fresh}: files sent whole: {whole:?}"
+                );
+                assert!(
+                    !whole.iter().any(|file| file == "lib/use.dart")
+                        && sites.iter().any(|file| file == "lib/use.dart"),
+                    "{kind} {fresh}: files sent whole: {whole:?}, at sites: {sites:?}"
+                );
+                assert!(
+                    !whole
+                        .iter()
+                        .chain(&sites)
+                        .any(|file| file == "lib/quiet.dart"),
+                    "{kind} {fresh}: files sent whole: {whole:?}, at sites: {sites:?}"
+                );
+                assert_eq!(
+                    edge_projection(&db),
+                    fresh_edges(
+                        fresh,
+                        &[
+                            DART_PRIVATE_PUBSPEC,
+                            library,
+                            DART_PRIVATE_USE,
+                            DART_PRIVATE_QUIET,
+                            DART_PRIVATE_EXTRA,
+                        ]
+                    ),
+                    "{kind} {fresh}"
+                );
+            }
         }
     }
 
