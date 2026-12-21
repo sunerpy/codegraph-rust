@@ -3163,6 +3163,9 @@ pub(crate) struct FileReads {
     /// Each name's declarations as [`may_read`] tells them apart, built on
     /// first use ([`FileReads::name_index`]).
     names: std::cell::RefCell<HashMap<String, std::rc::Rc<NameIndex>>>,
+    /// The lines of the sure usings ([`Usings::sure`]), in order, read on
+    /// first use ([`FileReads::sure_before`]).
+    sure_lines: std::cell::OnceCell<Vec<i64>>,
 }
 
 /// The range, the calling node (its name and first line) and the depth the
@@ -3175,6 +3178,19 @@ type RangeKey = (String, String, Option<i64>, u32);
 type SiteKey = (String, String, Option<i64>, bool, usize);
 
 impl FileReads {
+    /// How many of the sure usings start before `line`, as the lookup from
+    /// a site on it reads them, by their lines in order.
+    fn sure_before(&self, line: i64) -> usize {
+        let lines = self.sure_lines.get_or_init(|| {
+            let mut lines: Vec<i64> = self.usings.sure.iter().map(|(at, _, _)| *at).collect();
+            step!(lines.len());
+            lines.sort_unstable();
+            lines
+        });
+        step!(1);
+        lines.partition_point(|&at| at < line)
+    }
+
     /// The [`NameIndex`] of `word`'s declarations, with `nodes` the texts'
     /// (the same for every call on one `FileReads`).
     fn name_index(&self, nodes: &[FileNodes], word: &str) -> std::rc::Rc<NameIndex> {
@@ -3813,15 +3829,7 @@ fn site_may_change(
         from.qualified.as_str()
     };
     // The lookup reads the site's line only for the sure usings before it.
-    let sure = reads
-        .usings
-        .sure
-        .iter()
-        .filter(|(at_line, _, _)| {
-            step!(1);
-            *at_line < line
-        })
-        .count();
+    let sure = reads.sure_before(line);
     // Each receiver's declarations are read once for the calling node and
     // the sure usings before the site, whatever line the site is on
     // ([`NameReads`]).
@@ -4317,6 +4325,7 @@ fn declared_type_reads(
                     ranges: std::cell::RefCell::default(),
                     sites: std::cell::RefCell::default(),
                     names: std::cell::RefCell::default(),
+                    sure_lines: std::cell::OnceCell::new(),
                 },
             );
         }
@@ -4600,6 +4609,7 @@ fn gained_method_sites(
                 ranges: std::cell::RefCell::default(),
                 sites: std::cell::RefCell::default(),
                 names: std::cell::RefCell::default(),
+                sure_lines: std::cell::OnceCell::new(),
             });
             if site_may_change(
                 classes,
