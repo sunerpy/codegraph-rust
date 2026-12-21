@@ -5462,12 +5462,37 @@ fn loose_usings(texts: &[&str]) -> Usings {
     out
 }
 
-/// Add to `names` every alias whose declaration mentions one of them.
+/// Add to `names` every alias whose declaration mentions one of them, until
+/// none does. Each declaration is read once, into the aliases each of its
+/// words brings in, and each name added tells only the aliases mentioning it,
+/// so a chain of aliases listed in any order is closed in one pass over it.
 fn close_over_aliases(names: &mut HashSet<String>, aliases: &[(String, String, String)]) {
+    let mut by_word: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (_, name, declaration) in aliases {
+        for word in identifiers(declaration) {
+            step!(1);
+            by_word.entry(word).or_default().push(name);
+        }
+    }
+    let mut added: Vec<String> = names.iter().cloned().collect();
+    while let Some(word) = added.pop() {
+        for &name in by_word.get(word.as_str()).into_iter().flatten() {
+            step!(1);
+            if !names.contains(name) {
+                names.insert(name.to_string());
+                added.push(name.to_string());
+            }
+        }
+    }
+}
+
+/// [`close_over_aliases`] by passing over every alias until a pass adds
+/// none, as it did before: what the tests check it against.
+#[cfg(test)]
+fn close_over_aliases_alone(names: &mut HashSet<String>, aliases: &[(String, String, String)]) {
     loop {
         let before = names.len();
         for (_, name, declaration) in aliases {
-            step!(1);
             if !names.contains(name) && mentions(declaration, names) {
                 names.insert(name.clone());
             }
@@ -12733,6 +12758,58 @@ pub(crate) mod tests {
         assert!(
             whole <= half * 5 / 2 && whole <= 8 * 2000,
             "{half} steps for a chain of 1000 aliases, {whole} for 2000"
+        );
+    }
+
+    /// Random sets of aliases, some sharing a name, whose declarations
+    /// mention names of the set, names outside it, digits and template
+    /// arguments, in a random order, and random touched names: the closure
+    /// by the aliases each word brings in is the one passing over every alias
+    /// until a pass adds none finds.
+    #[test]
+    fn touched_names_closed_by_the_words_of_aliases_are_those_every_pass_finds() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |bound: usize| -> usize {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % u64::try_from(bound).expect("bound")).expect("index")
+        };
+        let pool = ["A", "B", "C", "D", "E", "F", "G", "H", "Base", "T1", "u8"];
+        let (mut cases, mut grew) = (0usize, 0usize);
+        for _ in 0..DIFFERENTIAL_CASES {
+            let mut aliases: Vec<(String, String, String)> = (0..next(9))
+                .map(|_| {
+                    let name = pool[next(pool.len())].to_string();
+                    let words: Vec<&str> = (0..next(4)).map(|_| pool[next(pool.len())]).collect();
+                    let declaration = match next(3) {
+                        0 => format!("typedef {} {name};", words.join("::")),
+                        1 => format!(
+                            "using {name} = {}<{}>;",
+                            pool[next(pool.len())],
+                            words.join(", ")
+                        ),
+                        _ => format!("typedef 0x{} {name};", words.join("")),
+                    };
+                    (format!("ns::{name}"), name, declaration)
+                })
+                .collect();
+            if next(2) == 0 {
+                aliases.sort();
+            }
+            let touched: HashSet<String> = (0..next(3))
+                .map(|_| pool[next(pool.len())].to_string())
+                .collect();
+            let (mut by_words, mut every_pass) = (touched.clone(), touched.clone());
+            close_over_aliases(&mut by_words, &aliases);
+            close_over_aliases_alone(&mut every_pass, &aliases);
+            assert_eq!(by_words, every_pass, "touched {touched:?} over {aliases:?}");
+            cases += 1;
+            grew += usize::from(every_pass.len() > touched.len() + 1);
+        }
+        assert!(
+            grew > cases / 10,
+            "{grew} of {cases} closures added more than one alias"
         );
     }
 }
