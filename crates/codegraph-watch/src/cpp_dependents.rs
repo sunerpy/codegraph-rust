@@ -6729,6 +6729,46 @@ pub(crate) mod tests {
         assert!(!changes("ns2::G", 6, 6));
         assert!(changes("H", 8, 9));
         assert!(!changes("H", 8, 11));
+        // One range's declaration read by a member call through it, looked
+        // up with the file's usings, which find another class first, and by
+        // a loop over it, looked up with those of the file and its header
+        // together, whose `using namespace ns1;` finds the class.
+        let own = "namespace ns2 {\nvoid G() {\n  std::vector<Iterator*> v;\n  v.size();\n  for (auto* x : v) x->Next();\n}\n}\n";
+        let header = "using namespace ns1;\n";
+        let reads = FileReads {
+            receivers: receivers_reading(&[own, header], &seeds),
+            usings: usings_of(own),
+            headers: vec!["a.h".to_string()],
+            loose: loose_usings(&[own, header]),
+            ..FileReads::default()
+        };
+        let nodes = [
+            FileNodes {
+                functions: vec![(2, 6, "G".to_string())],
+                ..FileNodes::default()
+            },
+            FileNodes::default(),
+        ];
+        let from = FromNode {
+            qualified: "ns2::G".to_string(),
+            is_file: false,
+            function_start: Some(2),
+        };
+        let changes = |name: &str, line: i64| {
+            site_may_change(
+                &seeds,
+                &lookups,
+                &reads,
+                &nodes,
+                "a.cc",
+                name,
+                EdgeKind::Calls,
+                Some(&from),
+                line,
+            )
+        };
+        assert!(!changes("v.size", 4));
+        assert!(changes("x->Next", 5));
     }
 
     #[test]
@@ -7431,6 +7471,68 @@ pub(crate) mod tests {
         assert_eq!(found, 500);
         let (whole, found, bytes) = cost(1_000);
         assert_eq!(found, 1_000);
+        // Methods two classes gained, each called through a receiver of its
+        // own class: the file is read for each class's.
+        let file = "two.cc";
+        let text = "void Walk() {\n  ns::inner::Iterator* it = nullptr;\n  ns::inner::Slice* s = nullptr;\n  it->Ma();\n  s->Mb();\n}\n";
+        let walk = Node {
+            id: format!("function:{file}:Walk"),
+            kind: NodeKind::Function,
+            name: "Walk".to_string(),
+            qualified_name: "Walk".to_string(),
+            file_path: file.to_string(),
+            language: Language::Cpp,
+            start_line: 1,
+            end_line: 6,
+            start_column: 0,
+            end_column: 0,
+            docstring: None,
+            signature: None,
+            visibility: None,
+            is_exported: false,
+            is_async: false,
+            is_static: false,
+            is_abstract: false,
+            decorators: Vec::new(),
+            type_parameters: Vec::new(),
+            return_type: None,
+            updated_at: 0,
+        };
+        let refs: Vec<codegraph_core::types::UnresolvedRef> = [("it.Ma", 4), ("s.Mb", 5)]
+            .into_iter()
+            .map(|(name, line)| codegraph_core::types::UnresolvedRef {
+                id: None,
+                from_node_id: walk.id.clone(),
+                reference_name: name.to_string(),
+                reference_kind: EdgeKind::Calls,
+                line,
+                col: 2,
+                candidates: None,
+                file_path: file.to_string(),
+                language: Language::Cpp,
+                is_function_ref: false,
+                reference_subkind: None,
+            })
+            .collect();
+        store.upsert_nodes(&[walk]).expect("nodes");
+        store.insert_unresolved_refs(&refs).expect("refs");
+        let gained: BTreeMap<String, Seeds> = [("Ma", "Iterator"), ("Mb", "Slice")]
+            .into_iter()
+            .map(|(method, class)| {
+                let mut gainer = target(&format!("ns::inner::{class}"), "ns/inner/iter2.h");
+                gainer.members = [method.to_string()].into();
+                let seeds = Seeds {
+                    targets: [(class.to_string(), vec![gainer])].into(),
+                    open: HashSet::new(),
+                };
+                (method.to_string(), seeds)
+            })
+            .collect();
+        let sites = gained_method_sites(&store, &gained, &Lookups::default(), |path: &str| {
+            (path == file).then(|| text.to_string())
+        })
+        .expect("sites");
+        assert_eq!(sites.get(file).map_or(0, BTreeSet::len), 2);
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(
