@@ -11268,6 +11268,138 @@ pub fn python_enclosing_call_past_the_ceiling_loses_a_removed_base() -> Case {
         .no_edge_after("method User::show", "calls", "method First::render")
 }
 
+/// `calls` classes `U{file}User{i}` below `Mid` whose `show` calls
+/// `self.render()`, then 510 classes `G{file}Gen{i}` declaring `render`:
+/// each call is past the ranking's 500-candidate ceiling.
+fn crowded_enclosing_callers(file: usize, calls: usize) -> String {
+    let mut text = String::from("from pkg.mid import Mid\n\n\n");
+    for i in 0..calls {
+        text.push_str(&format!(
+            "class U{file}User{i}(Mid):\n    def show(self):\n        return self.render()\n\n\n"
+        ));
+    }
+    for i in 0..510 {
+        text.push_str(&format!(
+            "class G{file}Gen{i}:\n    def render(self):\n        return {i}\n\n\n"
+        ));
+    }
+    text
+}
+
+/// 600 calls in one file: more than the 500 a shared tail lookup returns.
+static ENCLOSING_PY_600_CALLERS: LazyLock<String> =
+    LazyLock::new(|| crowded_enclosing_callers(0, 600));
+/// 1,100 calls in one file: more than a file is retried at site by site.
+static ENCLOSING_PY_1100_CALLERS: LazyLock<String> =
+    LazyLock::new(|| crowded_enclosing_callers(0, 1100));
+/// 300 calls in each of two files: 600 under one name between them.
+static ENCLOSING_PY_300_CALLERS: LazyLock<[String; 2]> = LazyLock::new(|| {
+    [
+        crowded_enclosing_callers(0, 300),
+        crowded_enclosing_callers(1, 300),
+    ]
+});
+
+const ENCLOSING_PY_MID_PLAIN: &str = "from pkg.first import First\n\n\nclass Mid:\n    pass\n";
+const ENCLOSING_PY_MID_ON_FIRST: &str =
+    "from pkg.first import First\n\n\nclass Mid(First):\n    pass\n";
+
+/// `Mid` gains `First` as its base (`gained`) or loses it, with the
+/// crowded `callers` files unchanged: every one of their calls reaches
+/// `First::render`, or none does, as a fresh index has it. `ends` names the
+/// first and last caller.
+fn many_parked_enclosing_calls(
+    callers: &[(&'static str, &'static str)],
+    gained: bool,
+    ends: [&'static str; 2],
+) -> Case {
+    let (before, after) = if gained {
+        (ENCLOSING_PY_MID_PLAIN, ENCLOSING_PY_MID_ON_FIRST)
+    } else {
+        (ENCLOSING_PY_MID_ON_FIRST, ENCLOSING_PY_MID_PLAIN)
+    };
+    let mut case = Case::new(Change::EditHeritage, &[Language::Python])
+        .file("pkg/first.py", ENCLOSING_PY_RENDER_BASE)
+        .file("pkg/mid.py", before);
+    for &(path, text) in callers {
+        case = case.file(path, text);
+    }
+    case = case.write("pkg/mid.py", after);
+    for caller in ends {
+        case = if gained {
+            case.no_edge_before(caller, "calls", "method First::render")
+                .edge_after(caller, "calls", "method First::render")
+        } else {
+            case.edge_before(caller, "calls", "method First::render")
+                .no_edge_after(caller, "calls", "method First::render")
+        };
+    }
+    case
+}
+
+/// 600 calls of one name parked past the ceiling in one unchanged file all
+/// reach the base a middle class gains: more than a tail lookup's 500.
+pub fn python_enclosing_calls_past_the_tail_ceiling_follow_a_gained_base() -> Case {
+    many_parked_enclosing_calls(
+        &[("pkg/user.py", ENCLOSING_PY_600_CALLERS.as_str())],
+        true,
+        ["method U0User0::show", "method U0User599::show"],
+    )
+}
+
+/// The other direction: the base removed, all 600 calls lose its method.
+pub fn python_enclosing_calls_past_the_tail_ceiling_lose_a_removed_base() -> Case {
+    many_parked_enclosing_calls(
+        &[("pkg/user.py", ENCLOSING_PY_600_CALLERS.as_str())],
+        false,
+        ["method U0User0::show", "method U0User599::show"],
+    )
+}
+
+/// 1,100 such calls in one file, past the number of sites a file is
+/// retried at before it is re-resolved whole.
+pub fn python_enclosing_calls_past_the_site_limit_follow_a_gained_base() -> Case {
+    many_parked_enclosing_calls(
+        &[("pkg/user.py", ENCLOSING_PY_1100_CALLERS.as_str())],
+        true,
+        ["method U0User0::show", "method U0User1099::show"],
+    )
+}
+
+/// The other direction for 1,100 calls in one file.
+pub fn python_enclosing_calls_past_the_site_limit_lose_a_removed_base() -> Case {
+    many_parked_enclosing_calls(
+        &[("pkg/user.py", ENCLOSING_PY_1100_CALLERS.as_str())],
+        false,
+        ["method U0User0::show", "method U0User1099::show"],
+    )
+}
+
+/// 300 such calls in each of two unchanged files: 600 under one name
+/// between them, though neither file holds 500.
+pub fn python_enclosing_calls_in_two_files_follow_a_gained_base() -> Case {
+    many_parked_enclosing_calls(
+        &[
+            ("pkg/user0.py", ENCLOSING_PY_300_CALLERS[0].as_str()),
+            ("pkg/user1.py", ENCLOSING_PY_300_CALLERS[1].as_str()),
+        ],
+        true,
+        ["method U0User0::show", "method U1User299::show"],
+    )
+}
+
+/// The other direction for the two files.
+pub fn python_enclosing_calls_in_two_files_lose_a_removed_base() -> Case {
+    many_parked_enclosing_calls(
+        &[
+            ("pkg/user0.py", ENCLOSING_PY_300_CALLERS[0].as_str()),
+            ("pkg/user1.py", ENCLOSING_PY_300_CALLERS[1].as_str()),
+        ],
+        false,
+        ["method U0User0::show", "method U1User299::show"],
+    )
+}
+
 // ----- the TypeScript and JavaScript type hierarchy (upstream #2726, #2648) -----
 //
 // An interface's `extends` is an edge, a JavaScript class's `extends` too, and
