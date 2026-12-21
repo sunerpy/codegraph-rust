@@ -2362,6 +2362,27 @@ impl Store {
         stored_refs_of_file_in(&self.conn, file_path)
     }
 
+    /// [`Self::stored_refs_of_file`] limited to the references whose name
+    /// holds `needle`: a lane that looks for names written with it (a Dart
+    /// `_name`) leaves the file's other rows in SQLite, read through the
+    /// file-path indexes. The same rows, in id order, as filtering the whole
+    /// list by `reference_name.contains(needle)`.
+    pub fn stored_refs_of_file_holding(
+        &self,
+        file_path: &str,
+        needle: &str,
+    ) -> rusqlite::Result<Vec<UnresolvedRef>> {
+        let mut stmt = self.conn.prepare_cached(&stored_refs_holding_sql())?;
+        let rows = stmt.query_map(params![file_path, needle], row_to_unresolved_ref)?;
+        rows.map(|row| {
+            row.map(|mut reference| {
+                reference.id = None;
+                reference
+            })
+        })
+        .collect()
+    }
+
     /// Ports `getUnresolvedReferencesByFiles` from `upstream db/queries.ts:1663-1694`.
     /// A single-file call uses the same `file_path IN (...)` shape as the upstream chunked path.
     pub fn unresolved_refs_by_file_path(
@@ -5638,6 +5659,18 @@ fn stored_refs_at_sites_in(
 }
 
 /// The body of [`Store::stored_refs_of_file`], in `conn`.
+/// The statement of [`Store::stored_refs_of_file_holding`]: `?1` the file,
+/// `?2` the text a name must hold.
+fn stored_refs_holding_sql() -> String {
+    format!(
+        "SELECT {UNRESOLVED_REF_COLUMNS} FROM unresolved_refs \
+         WHERE file_path = ?1 AND instr(reference_name, ?2) > 0 \
+         UNION ALL SELECT {UNRESOLVED_REF_COLUMNS} FROM resolved_refs \
+         WHERE file_path = ?1 AND instr(reference_name, ?2) > 0 \
+         ORDER BY id"
+    )
+}
+
 fn stored_refs_of_file_in(
     conn: &Connection,
     file_path: &str,
@@ -9460,6 +9493,88 @@ mod tests {
             .execute("DELETE FROM nodes WHERE id = 'function:b'", [])
             .unwrap();
         assert!(store.stored_refs_of_file("b.ts").unwrap().is_empty());
+    }
+
+    /// The stored references of a file holding a text are the whole list's
+    /// that hold it, resolved and parked, in id order, read through each
+    /// table's file-path index rather than a scan of either table.
+    #[test]
+    fn stored_references_holding_a_text_are_read_by_file() {
+        let mut store = store("stored-refs-holding");
+        store
+            .upsert_nodes(&[
+                node("function:a", "a", "a.dart"),
+                node("function:b", "b", "b.dart"),
+            ])
+            .unwrap();
+        let mk = |name: &str, line: i64, file: &str| UnresolvedRef {
+            id: None,
+            from_node_id: if file == "a.dart" {
+                "function:a"
+            } else {
+                "function:b"
+            }
+            .to_string(),
+            reference_name: name.to_string(),
+            reference_kind: EdgeKind::Calls,
+            line,
+            col: 2,
+            candidates: None,
+            file_path: file.to_string(),
+            language: Language::Dart,
+            is_function_ref: false,
+            reference_subkind: None,
+        };
+        let written = vec![
+            mk("_helper", 1, "a.dart"),
+            mk("run", 2, "a.dart"),
+            mk("g._local", 3, "a.dart"),
+            mk("Box.make", 4, "a.dart"),
+            mk("_other", 1, "b.dart"),
+        ];
+        store.insert_unresolved_refs(&written).unwrap();
+        let ids: Vec<i64> = store
+            .unresolved_refs_by_file_path("a.dart")
+            .unwrap()
+            .into_iter()
+            .map(|reference| reference.id.unwrap())
+            .collect();
+        store.delete_resolved_unresolved_refs(&ids[2..3]).unwrap();
+        let whole: Vec<UnresolvedRef> = store
+            .stored_refs_of_file("a.dart")
+            .unwrap()
+            .into_iter()
+            .filter(|reference| reference.reference_name.contains('_'))
+            .collect();
+        assert_eq!(whole, vec![written[0].clone(), written[2].clone()]);
+        assert_eq!(
+            store.stored_refs_of_file_holding("a.dart", "_").unwrap(),
+            whole
+        );
+        assert!(
+            store
+                .stored_refs_of_file_holding("a.dart", "$")
+                .unwrap()
+                .is_empty()
+        );
+        let steps: Vec<String> = store
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", stored_refs_holding_sql()))
+            .unwrap()
+            .query_map(params!["a.dart", "_"], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        for index in ["idx_unresolved_file_path", "idx_resolved_refs_file_path"] {
+            assert!(
+                steps.iter().any(|step| step.contains(index)),
+                "{index} not used: {steps:?}"
+            );
+        }
+        assert!(
+            !steps.iter().any(|step| step.starts_with("SCAN")),
+            "a table is scanned: {steps:?}"
+        );
     }
 
     /// W5-09a: the replacements of a sync's dependents applied in one

@@ -3346,8 +3346,10 @@ fn dart_private_sites(
         {
             continue;
         }
+        // Every name in `names` starts with `_`, so a reference naming one
+        // holds a `_`: the stored rows are filtered in SQLite first.
         let refs = if stored_refs && !resolver.framework_extraction_reads_other_files(file) {
-            store.stored_refs_of_file(file)?
+            store.stored_refs_of_file_holding(file, "_")?
         } else {
             let Some(refs) = extract_dependent_refs(project_root, file, scope, resolver) else {
                 continue;
