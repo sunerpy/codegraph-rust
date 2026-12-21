@@ -8802,6 +8802,151 @@ pub(crate) mod tests {
         );
     }
 
+    /// How many answers a file's site reads keep: the paths told and the
+    /// reads of each calling node's (and each range's) declarations.
+    fn kept(reads: &FileReads) -> usize {
+        reads.paths.borrow().len() + reads.sites.borrow().len() + reads.ranges.borrow().len()
+    }
+
+    #[test]
+    fn calls_past_many_usings_or_from_many_nodes_keep_what_their_declarations_give_once() {
+        let mut seeds = Seeds::default();
+        seeds
+            .targets
+            .entry("Iterator".to_string())
+            .or_default()
+            .push(target("ns::inner::Iterator", "ns/inner/iter2.h"));
+        // A global `Iterator` every unqualified lookup finds first.
+        let lookups = lookups(&[("Iterator", "glob.h")]);
+        let function = |qualified: String, start: usize| FromNode {
+            qualified,
+            is_file: false,
+            function_start: Some(i64::try_from(start).unwrap()),
+        };
+        type Shape = (String, FileNodes, Vec<(FromNode, usize)>);
+        // One function declaring `it` through a namespace of its own on
+        // each of `n` lines, each followed by a using-directive and a call
+        // through it: each call past a count of sure usings of its own.
+        let usings = |n: usize| -> Shape {
+            let body: String = (0..n)
+                .map(|i| {
+                    format!(
+                        "  n{i}::Iterator* it = nullptr;\n  using namespace u{i};\n  it->Next();\n"
+                    )
+                })
+                .collect();
+            let nodes = FileNodes {
+                functions: vec![(1, i64::try_from(3 * n + 2).unwrap(), "Walk".to_string())],
+                ..FileNodes::default()
+            };
+            let calls = (0..n)
+                .map(|i| (function("Walk".to_string(), 1), 3 * i + 4))
+                .collect();
+            (format!("void Walk() {{\n{body}}}\n"), nodes, calls)
+        };
+        // `n` declarations of `it` in no function, each through a namespace
+        // of its own, and `n` functions, each calling through it: every
+        // call reads every declaration.
+        let globals = |n: usize| -> Shape {
+            let declarations: String = (0..n).map(|i| format!("n{i}::Iterator* it;\n")).collect();
+            let functions: String = (0..n)
+                .map(|i| format!("void W{i}() {{ it->Next(); }}\n"))
+                .collect();
+            let line = |i: usize| n + i + 1;
+            let nodes = FileNodes {
+                functions: (0..n)
+                    .map(|i| {
+                        let line = i64::try_from(line(i)).unwrap();
+                        (line, line, format!("W{i}"))
+                    })
+                    .collect(),
+                ..FileNodes::default()
+            };
+            let calls = (0..n)
+                .map(|i| (function(format!("W{i}"), line(i)), line(i)))
+                .collect();
+            (format!("{declarations}{functions}"), nodes, calls)
+        };
+        // A class of `n` inline methods, each declaring `it` through a
+        // namespace of its own and calling through it: every call reads the
+        // declarations of the methods before its own, in the class's body.
+        let methods = |n: usize| -> Shape {
+            let body: String = (0..n)
+                .map(|i| format!("  void W{i}() {{ n{i}::Iterator* it = nullptr; it->Next(); }}\n"))
+                .collect();
+            let line = |i: usize| i + 3;
+            let nodes = FileNodes {
+                functions: (0..n)
+                    .map(|i| {
+                        let line = i64::try_from(line(i)).unwrap();
+                        (line, line, format!("W{i}"))
+                    })
+                    .collect(),
+                classes: vec![(1, i64::try_from(n + 3).unwrap(), "Holder".to_string())],
+                ..FileNodes::default()
+            };
+            let calls = (0..n)
+                .map(|i| (function(format!("Holder::W{i}"), line(i)), line(i)))
+                .collect();
+            (
+                format!("class Holder {{\n public:\n{body}}};\n"),
+                nodes,
+                calls,
+            )
+        };
+        for (label, shape) in [
+            ("usings", &usings as &dyn Fn(usize) -> Shape),
+            ("globals", &globals),
+            ("methods", &methods),
+        ] {
+            let cost = |n: usize| {
+                let (text, nodes, calls) = shape(n);
+                let reads = FileReads {
+                    receivers: receivers_reading(&[text.as_str()], &seeds),
+                    usings: usings_of(&text),
+                    ..FileReads::default()
+                };
+                let nodes = [nodes];
+                STEPS.with(|steps| steps.set(0));
+                let changed = calls
+                    .iter()
+                    .filter(|(from, line)| {
+                        site_may_change(
+                            &seeds,
+                            &lookups,
+                            &reads,
+                            &nodes,
+                            "walk.cc",
+                            "it->Next",
+                            EdgeKind::Calls,
+                            Some(from),
+                            i64::try_from(*line).unwrap(),
+                        )
+                    })
+                    .count();
+                (
+                    STEPS.with(std::cell::Cell::get),
+                    kept(&reads),
+                    changed,
+                    text.len(),
+                )
+            };
+            let (half, half_kept, changed, _) = cost(1_000);
+            // No lookup of a path the declarations write finds the class.
+            assert_eq!(changed, 0, "{label}");
+            let (whole, whole_kept, changed, bytes) = cost(2_000);
+            assert_eq!(changed, 0, "{label}");
+            assert!(
+                whole <= half * 5 / 2 && whole <= bytes,
+                "{label}: {half} steps for 1000 declarations and calls, {whole} for 2000 ({bytes} bytes)"
+            );
+            assert!(
+                whole_kept <= half_kept * 5 / 2 && whole_kept <= 8 * 2_000,
+                "{label}: {half_kept} answers kept for 1000 declarations and calls, {whole_kept} for 2000"
+            );
+        }
+    }
+
     #[test]
     fn a_chain_of_loops_reads_each_range_s_declarations_once_for_a_call() {
         let mut seeds = Seeds::default();
