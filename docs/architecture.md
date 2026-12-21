@@ -405,9 +405,10 @@ sibling class's namesake declared nearer the call stays out. A bare call stops
 at a type whose head names a supertype the index did not resolve, which may
 declare the member, and the call keeps the ranking's answer; so does a call
 the edges reach no member through, a JS `self.` (the browser's global unless
-the file binds it), a line too long around the call's column to read, a walk
-past its budget of supertypes, and C, C++ and Objective-C, which keep their
-own lookups.
+the file binds it), a line too long around the call's column to read, a class
+with more supertypes than the walk's budget, and C, C++ and Objective-C, which
+keep their own lookups. Each type's supertypes are read once a pass, and a call
+reads only the innermost scopes of a very long qualified name.
 
 A receiver-word guess whose one candidate is the method making the call, on
 a receiver that is another object, gives no edge: that guess would otherwise
@@ -1838,7 +1839,8 @@ retried at their sites too, however many there are. A call on the caller's own
 class or what it inherits (Java, Scala, Python, TS/JS) climbs the resolved edges
 above its class too, so the calls parked under the bare name of a seed's
 supertype's method, made in a class a seed's walk reads or nested in one, are
-retried at their sites, however many there are. A TS/JS, Java, Scala or Python
+retried at their sites, however many there are, or with their whole file when
+one file holds more than a thousand of them. A TS/JS, Java, Scala or Python
 type whose head reads the same is a seed as well when its `extends` or
 `implements` references,
 resolved again over the store the sync has written, lead to other nodes than its

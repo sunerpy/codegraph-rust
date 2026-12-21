@@ -2759,9 +2759,10 @@ to match.
   stops there. A JS `self.` names no instance here, where colby's reads it as
   one unless the file uses `self` only as a receiver (the browser's global);
   a name with a non-ASCII character is not walked; and a call whose line is
-  too long around its column to read, or whose walk passes its budget of
-  supertypes, keeps the ranking's answer, where colby reads the whole line and
-  every supertype.
+  too long around its column to read, or whose class has more supertypes than
+  the walk's budget, keeps the ranking's answer, and only the innermost scopes
+  of a very long qualified name (a package of hundreds of segments) are read,
+  where colby reads the whole line, every supertype and every scope.
 
 ### Path order, not index order
 
