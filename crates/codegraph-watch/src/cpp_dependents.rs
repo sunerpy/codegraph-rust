@@ -2555,6 +2555,10 @@ fn skip_code_space(bytes: &[u8], mut at: usize) -> usize {
 /// project's, which `cpp_class_written` reads for `::a::name` too), a type
 /// alias does (a construction spelled through an alias is the alias's,
 /// `resolve_cpp_constructor`) or a using of the texts may bring it in.
+/// A writing whose reading back reaches an earlier one's name (a seed
+/// qualifying the seed, `Iterator::Iterator`) reads on from there as that
+/// one did, whose first segments are in already: it takes that one's
+/// reading, so writings that qualify each other are read back once.
 fn qualified_writing<'t>(text: &'t str, offsets: &[usize]) -> Option<BTreeSet<&'t str>> {
     let bytes = text.as_bytes();
     let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
@@ -2562,10 +2566,17 @@ fn qualified_writing<'t>(text: &'t str, offsets: &[usize]) -> Option<BTreeSet<&'
     let mut firsts = BTreeSet::new();
     // A block comment ending right before may hide a `::`.
     let comment_ends = |at: usize| at >= 2 && &bytes[at - 2..at] == b"*/";
-    for &at in offsets {
+    // The writings read back so far, each with whether a reading that
+    // reaches it from a later writing, with its name as that reading's first
+    // segment, adds the name there: from there on it reads as this one did.
+    let mut reached: HashMap<usize, bool> = HashMap::new();
+    'offsets: for &at in offsets {
         let mut cursor = back(at);
         step!(at - cursor);
         let mut first: Option<&str> = None;
+        // Whether a reading reaching `at` adds the name there: unless its
+        // next `::` follows a name with no white space around, as here.
+        let mut adds: Option<bool> = None;
         // A reading may begin at any `::` white space parts from the name
         // before it: receiver inference's declarator pattern reads
         // qualifiers written with no white space around their `::`s
@@ -2588,7 +2599,9 @@ fn qualified_writing<'t>(text: &'t str, offsets: &[usize]) -> Option<BTreeSet<&'
             }
             let named = before > 0 && is_name(bytes[before - 1]);
             let spaced_left = before != cursor - 2;
-            if !named || spaced_left || cursor != right {
+            let stops = !named || spaced_left || cursor != right;
+            adds.get_or_insert(stops);
+            if stops {
                 match first {
                     Some(first) => {
                         firsts.insert(first);
@@ -2606,11 +2619,20 @@ fn qualified_writing<'t>(text: &'t str, offsets: &[usize]) -> Option<BTreeSet<&'
                 start -= 1;
             }
             first = Some(&text[start..before]);
+            if let Some(&adds_there) = reached.get(&start) {
+                step!(before - start);
+                if adds_there {
+                    firsts.insert(&text[start..before]);
+                }
+                reached.insert(at, adds.unwrap_or(true));
+                continue 'offsets;
+            }
             right = start;
             cursor = back(start);
             step!(before - cursor);
         }
         firsts.extend(first);
+        reached.insert(at, adds.unwrap_or(true));
     }
     Some(firsts)
 }
@@ -6236,6 +6258,98 @@ pub(crate) mod tests {
                 "{half} steps for 500 qualifiers, {whole} for 1000 (stored references: {refs})"
             );
         }
+    }
+
+    /// [`qualified_writing`] as it read each writing back on its own: the
+    /// account its taking an earlier writing's reading is held to.
+    fn qualified_writing_alone<'t>(text: &'t str, offsets: &[usize]) -> Option<BTreeSet<&'t str>> {
+        let bytes = text.as_bytes();
+        let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
+        let back = |at: usize| back_space(text, at);
+        let mut firsts = BTreeSet::new();
+        // A block comment ending right before may hide a `::`.
+        let comment_ends = |at: usize| at >= 2 && &bytes[at - 2..at] == b"*/";
+        for &at in offsets {
+            let mut cursor = back(at);
+            let mut first: Option<&str> = None;
+            // A reading may begin at any `::` white space parts from the name
+            // before it: receiver inference's declarator pattern reads
+            // qualifiers written with no white space around their `::`s
+            // (`[A-Za-z_][\w:]*`, so `b` begins `a :: b::name`), and a name
+            // white space parts from a `::` may be a keyword before a global
+            // one (`struct ::name`). Each such reading's first segment counts.
+            // Where the segment right of the next `::` begins.
+            let mut right = at;
+            loop {
+                if comment_ends(cursor) {
+                    return None;
+                }
+                if cursor < 2 || &bytes[cursor - 2..cursor] != b"::" {
+                    break;
+                }
+                let before = back(cursor - 2);
+                if comment_ends(before) || (before > 0 && bytes[before - 1] == b'>') {
+                    return None;
+                }
+                let named = before > 0 && is_name(bytes[before - 1]);
+                let spaced_left = before != cursor - 2;
+                if !named || spaced_left || cursor != right {
+                    match first {
+                        Some(first) => {
+                            firsts.insert(first);
+                        }
+                        // `::name` reads by its tail; `name` past `:: ` alone.
+                        None if !named || spaced_left => return None,
+                        None => {}
+                    }
+                    if !named {
+                        break;
+                    }
+                }
+                let mut start = before;
+                while start > 0 && is_name(bytes[start - 1]) {
+                    start -= 1;
+                }
+                first = Some(&text[start..before]);
+                right = start;
+                cursor = back(start);
+            }
+            firsts.extend(first);
+        }
+        Some(firsts)
+    }
+
+    #[test]
+    fn a_text_s_qualified_writings_read_back_once_are_those_read_one_by_one() {
+        // Seeds qualifying seeds, through other names, with white space and
+        // comments around their `::`s, globals and templates' members.
+        let code = [
+            "Slice", "Slice::", "Slice::", "Slice ::", "Slice:: ", "ns::", "ns ::", "a::", "a",
+            " ", "\t", "\n", "\u{a0}", ";", "é", "struct ", "/*c*/", "Box<T>::", "::",
+        ];
+        let mut texts = RandomTexts(0x6c62_272e_07bb_0142);
+        let (mut read, mut chained) = (0usize, 0usize);
+        for _ in 0..DIFFERENTIAL_CASES {
+            let text = texts.text(&code, &[], 24);
+            let offsets: Vec<usize> = name_offsets(&text, "Slice").collect();
+            let alone = qualified_writing_alone(&text, &offsets);
+            assert_eq!(qualified_writing(&text, &offsets), alone, "{text:?}");
+            read += usize::from(alone.as_ref().is_some_and(|firsts| !firsts.is_empty()));
+            // A writing a seed qualifies, which reaches the seed's.
+            chained += usize::from(
+                alone.is_some()
+                    && offsets.windows(2).any(|pair| {
+                        text[pair[0] + "Slice".len()..pair[1]]
+                            .chars()
+                            .all(|c| c == ':' || c.is_whitespace())
+                            && text[pair[0]..pair[1]].contains("::")
+                    }),
+            );
+        }
+        assert!(
+            read > DIFFERENTIAL_CASES / 10 && chained > DIFFERENTIAL_CASES / 20,
+            "{read} texts read, {chained} with a seed qualifying the seed"
+        );
     }
 
     #[test]
