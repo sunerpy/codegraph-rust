@@ -8715,11 +8715,10 @@ pub(crate) mod tests {
             };
             let bases: Vec<&Derivation> = bases.iter().collect();
             let joins = |target: &Target, base: &Derivation| {
-                (target.qualified.len()
+                !(target.qualified.len()
                     + base.class_name.len()
                     + usize::try_from(base.line).unwrap())
-                    % 3
-                    != 0
+                .is_multiple_of(3)
             };
             let (mut closed, mut alone) = (start(), start());
             closed.close(&bases, &aliases, Some(&lookups), &mut |target, base| {
