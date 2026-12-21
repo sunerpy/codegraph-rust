@@ -5961,6 +5961,63 @@ fn java_receiver_pattern(index: usize, r: &str) -> String {
     }
 }
 
+/// How many receiver-type patterns Swift has ([`local_receiver_type_patterns`]).
+const SWIFT_RECEIVER_PATTERNS: usize = 3;
+
+/// Swift's receiver-type pattern `index` for the escaped receiver `r`, with
+/// the check its match needs, in [`local_receiver_type_patterns`]' order:
+/// - `let lg = Logger(…)`, with type arguments too: `let p = Pool<String>(…)`
+///   (upstream #2689);
+/// - the same through `try` / `try!` / `try?` / `await` where the line
+///   declares the local and no member follows the call: `let storage =
+///   try! DiskStorage.Backend<String>(…)`. Not a bare assignment (`channel =
+///   try ServerBootstrap(…)` goes on into `.bind(…)` below, a value of
+///   another type), nor a constructor a member follows (`try!
+///   Realm().write { … }` is what `write` returns);
+/// - `let lg: Logger`, or a parameter.
+fn swift_receiver_pattern(index: usize, r: &str) -> (String, PatternCheck) {
+    match index {
+        0 => (
+            format!(r"\b{r}\b\s*=\s*([A-Z][\w.]*)\s*{TYPE_ARGS}\("),
+            PatternCheck::None,
+        ),
+        1 => (
+            format!(
+                r"\b(?:let|var)\s+{r}\b\s*=\s*(?:try[!?]\s*|(?:try|await)\s+)+([A-Z][\w.]*)\s*{TYPE_ARGS}\("
+            ),
+            PatternCheck::SwiftUnchainedCall,
+        ),
+        _ => (format!(r"\b{r}\b\s*:\s*([A-Z][\w.]*)"), PatternCheck::None),
+    }
+}
+
+/// Whether `line` could match Swift's receiver pattern `index` for
+/// `receiver` (unescaped); never false where it does. Each pattern writes
+/// the receiver, then past whitespace (`\s` is Unicode's White_Space, as
+/// `trim_start` reads it) `=` and, past whitespace, an uppercase letter;
+/// `=` and `try` or `await`, on a line that writes `let` or `var`; or `:`
+/// and an uppercase letter. Compiled for every receiver, the three cost
+/// most of a Swift sync's resolution; a line writes one of them at most.
+fn swift_line_may_match(index: usize, line: &str, receiver: &str) -> bool {
+    let after = |sign: char| {
+        occurrences(line, receiver).filter_map(move |at| {
+            line[at + receiver.len()..]
+                .trim_start()
+                .strip_prefix(sign)
+                .map(str::trim_start)
+        })
+    };
+    let uppercase = |rest: &str| rest.starts_with(|c: char| c.is_ascii_uppercase());
+    match index {
+        0 => line.contains('(') && after('=').any(uppercase),
+        1 => {
+            (line.contains("let") || line.contains("var"))
+                && after('=').any(|rest| rest.starts_with("try") || rest.starts_with("await"))
+        }
+        _ => after(':').any(uppercase),
+    }
+}
+
 /// Whether `line` could match Java's receiver pattern `index` for
 /// `receiver` (unescaped); never false where it does. Each pattern writes
 /// the receiver, then past whitespace (`\s` is Unicode's White_Space, as
@@ -6240,35 +6297,12 @@ fn local_receiver_type_patterns_tagged(language: Language, r: &str) -> Vec<(Rege
             format!(r"\bforeach\s*\(\s*([A-Z][\w.]*)\s*{TYPE_ARGS}\??\s+{r}\s+in\b"),
         ],
         Language::Swift => {
-            let mut out: Vec<(Regex, PatternCheck)> = Vec::new();
-            for (src, check) in [
-                // let lg = Logger(...), with type arguments too: `let p =
-                // Pool<String>(…)` (upstream #2689).
-                (
-                    format!(r"\b{r}\b\s*=\s*([A-Z][\w.]*)\s*{TYPE_ARGS}\("),
-                    PatternCheck::None,
-                ),
-                // ...and through `try` / `try!` / `try?` / `await` where the
-                // line declares the local and no member follows the call:
-                // `let storage = try! DiskStorage.Backend<String>(…)`. Not a
-                // bare assignment (`channel = try ServerBootstrap(…)` goes on
-                // into `.bind(…)` below, a value of another type), nor a
-                // constructor a member follows (`try! Realm().write { … }`
-                // is what `write` returns).
-                (
-                    format!(
-                        r"\b(?:let|var)\s+{r}\b\s*=\s*(?:try[!?]\s*|(?:try|await)\s+)+([A-Z][\w.]*)\s*{TYPE_ARGS}\("
-                    ),
-                    PatternCheck::SwiftUnchainedCall,
-                ),
-                // let lg: Logger / a parameter.
-                (format!(r"\b{r}\b\s*:\s*([A-Z][\w.]*)"), PatternCheck::None),
-            ] {
-                if let Ok(re) = Regex::new(&src) {
-                    out.push((re, check));
-                }
-            }
-            return out;
+            return (0..SWIFT_RECEIVER_PATTERNS)
+                .filter_map(|index| {
+                    let (src, check) = swift_receiver_pattern(index, r);
+                    Regex::new(&src).ok().map(|re| (re, check))
+                })
+                .collect();
         }
         // CFML (upstream #1155): `svc = new UserService()` / `new
         // path.to.UserService()` (the type is the last segment; the path
@@ -6507,6 +6541,19 @@ pub(crate) fn infer_local_receiver_declaration(
             })
         })
     };
+    // Swift's the same way ([`swift_line_may_match`]).
+    let swift_compiled: [OnceCell<Arc<PatternSet>>; SWIFT_RECEIVER_PATTERNS] = Default::default();
+    let swift_pattern = |index: usize| {
+        swift_compiled[index].get_or_init(|| {
+            context.compiled_patterns(&format!("receiver:swift:{escaped}:{index}"), &|| {
+                let (src, check) = swift_receiver_pattern(index, &escaped);
+                Regex::new(&src)
+                    .ok()
+                    .map(|re| vec![(re, check)])
+                    .unwrap_or_default()
+            })
+        })
+    };
     // The file's lines, `split('\n')` with each `\r` trimmed, from its
     // cached facts rather than a copy split per call (W5-08).
     let facts = context.source_facts(&reference.file_path)?;
@@ -6558,6 +6605,15 @@ pub(crate) fn infer_local_receiver_declaration(
                 let m = csharp_receiver_capture(index, line, scan_receiver)?;
                 normalize_inferred_type_name(m).map(|ty| (ty, m.to_string()))
             });
+        }
+        if reference.language == Language::Swift {
+            return (0..SWIFT_RECEIVER_PATTERNS)
+                .filter(|&index| swift_line_may_match(index, line, scan_receiver))
+                .find_map(|index| {
+                    swift_pattern(index)
+                        .iter()
+                        .find_map(|(re, check)| declared(re, *check))
+                });
         }
         if reference.language == Language::Java {
             return (0..JAVA_RECEIVER_PATTERNS)
@@ -11902,6 +11958,124 @@ mod tests {
             }
         }
         assert!(matched.iter().all(|&count| count > 0), "{matched:?}");
+    }
+
+    /// Swift's receiver patterns compile one at a time, once a line could
+    /// match that one: a local declared through `try` compiles that
+    /// pattern alone, a parameter (`_ lg: Logger`) the annotation's alone,
+    /// and each finds the type the whole set finds.
+    #[test]
+    fn swift_receiver_patterns_compile_only_what_a_line_could_match() {
+        let cases = [
+            (
+                "func run() {\n  let storage = try! DiskStorage.Backend<String>(config)\n  storage.store(1)\n}\n",
+                "storage",
+                "storage.store",
+                3,
+                "receiver:swift:storage:1",
+                "DiskStorage.Backend",
+            ),
+            (
+                "func run(_ lg: Logger) {\n  lg.info(1)\n}\n",
+                "lg",
+                "lg.info",
+                2,
+                "receiver:swift:lg:2",
+                "Logger",
+            ),
+            (
+                "func run() {\n  let pool = Pool<String>(size: 2)\n  pool.take()\n}\n",
+                "pool",
+                "pool.take",
+                3,
+                "receiver:swift:pool:0",
+                "Pool",
+            ),
+        ];
+        for (source, receiver, name, line, key, written) in cases {
+            let mut function = mk(
+                "function:run",
+                NodeKind::Function,
+                "run",
+                "run",
+                "A.swift",
+                Language::Swift,
+            );
+            function.start_line = 1;
+            function.end_line = 4;
+            let ctx = Ctx::default()
+                .file("A.swift", source)
+                .nodes_in_file("A.swift", vec![function]);
+            let r = refv(name, EdgeKind::Calls, "A.swift", Language::Swift, line);
+            let found = infer_local_receiver_declaration(receiver, &r, &ctx);
+            assert_eq!(*ctx.pattern_keys.borrow(), [key], "{source}");
+            let whole = local_receiver_type_patterns(Language::Swift, &regex_escape(receiver));
+            let decl = source.lines().nth(line as usize - 2).unwrap();
+            let want = whole.iter().find_map(|(re, check)| {
+                re.captures_iter(decl).find_map(|caps| {
+                    let (all, m) = (caps.get(0)?, caps.get(1)?);
+                    check.passes(decl, all, m).then(|| m.as_str().to_string())
+                })
+            });
+            assert_eq!(want.as_deref(), Some(written), "{source}");
+            assert_eq!(
+                found.map(|(_, raw)| raw).as_deref(),
+                Some(written),
+                "{source}"
+            );
+        }
+    }
+
+    /// [`swift_line_may_match`] never says no where its pattern matches,
+    /// with Unicode whitespace between the parts too.
+    #[test]
+    fn swift_line_may_match_holds_wherever_its_pattern_matches() {
+        let templates = [
+            "let {r} = Logger()",
+            "{r}\u{3000}=\u{a0}Pool<String>(size: 2)",
+            "{r}=Foo.Bar(x)",
+            "var {r} = Box<[Int: String]>(x)",
+            "let {r} = try! DiskStorage.Backend<String>(config)",
+            "let {r} = try? Foo()",
+            "var {r}\u{2003}=\u{a0}try await Client.make(x)",
+            "let {r} = await try Foo()",
+            "let {r} = try await Foo(); let {r} = try Bar()",
+            "let {r} = try Realm().write { }",
+            "func f(_ {r}: Logger)",
+            "{r}\u{a0}:\u{3000}Service",
+            "let {r}: Foo.Bar = make()",
+            "{r}.call(); x = {r}",
+            "{r} == Foo()",
+            "{r} += 1",
+            "a{r} = Foo(); let a{r} = try Foo(); a{r}: Foo",
+            "{r} = try ServerBootstrap(group: g)",
+            "let x = {r}; {r}: [Foo]",
+        ];
+        let mut matched = [0usize; SWIFT_RECEIVER_PATTERNS];
+        for receiver in ["lg", "storage", "e", "x_y", "\u{e9}t\u{e9}", "tryx"] {
+            let escaped = regex_escape(receiver);
+            for (index, count) in matched.iter_mut().enumerate() {
+                let (src, _) = swift_receiver_pattern(index, &escaped);
+                let re = Regex::new(&src).unwrap();
+                for template in templates {
+                    let line = template.replace("{r}", receiver);
+                    if re.is_match(&line) {
+                        *count += 1;
+                        assert!(
+                            swift_line_may_match(index, &line, receiver),
+                            "pattern {index} matches `{line}`"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(matched.iter().all(|&count| count > 0), "{matched:?}");
+        let whole = local_receiver_type_patterns(Language::Swift, "lg");
+        assert_eq!(whole.len(), SWIFT_RECEIVER_PATTERNS);
+        for (index, (re, check)) in whole.iter().enumerate() {
+            let (src, want) = swift_receiver_pattern(index, "lg");
+            assert_eq!((re.as_str(), *check), (src.as_str(), want));
+        }
     }
 
     /// [`csharp_receiver_capture`] captures what each of C#'s compiled
