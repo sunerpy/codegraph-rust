@@ -124,9 +124,7 @@
   - C following upstream's lone-macro rule, with A 78 (#2709, OD-A3);
   - `tree-sitter-swift` 0.7.4, its walker changes and #2683 (A 58, OD-B4);
   - storing each C or C++ file's function-pointer facts so a sync recomputes
-    only the files that changed (OD-B8, by OD-B89); W7-19e, a sync that keeps
-    a routes file's unchanged route nodes, references and edges, is not done
-    (the 2026-12-21 entry below);
+    only the files that changed (OD-B8, by OD-B89);
   - two older differences (OD-B15): signatures cut by bytes where upstream
     counts UTF-16 units, and a Python module-level assignment's right-hand
     call not owned by the name it assigns;
@@ -211,16 +209,18 @@
     identity to every acquisition of an existing lock (OD-C95);
   - the macOS run of the whole codegraph-rs test suite, which fixes what keeps
     its tests from running there and lists the product problems it finds
-    (OD-C126). Four macOS findings wait for it: a read command whose stdout
-    reader is gone panics with `failed printing to stdout: Broken pipe`
-    before SIGPIPE ends it, so the test
+    (OD-C126). Four macOS findings go with it, the first in its own PR before
+    it (OD-C101): a read command whose stdout reader is gone panics with
+    `failed printing to stdout: Broken pipe` before SIGPIPE ends it, so the
+    test
     `mcp_stdout_closed::a_read_command_whose_stdout_reader_is_gone_ends_by_sigpipe`
-    fails in most runs, as it did before the `v0.57.1` changes;
+    fails in most runs, on the base of #429 (main at #427) as on its head;
     `daemon_state_files::a_daemon_steps_aside_for_another_daemon_its_record_names`
     finds a second rendezvous candidate under a long `TMPDIR`; the installer
     test `cursor_local_injects_path_arg` gets `/private/var` where it expects
     `/var`; and `cli_non_regular_inputs` cannot start its child processes
-    (`EINVAL`), so CI's macOS job does not run it;
+    (`EINVAL`), and CI's macOS job, which runs no codegraph-rs test, does not
+    run it;
   - in explore: its test counts parse each Rust file's `#[cfg(test)]` modules
     with tree-sitter when explore runs, which the owner accepted for
     `v0.58.0` (OD-C109), and the next round records their line ranges at
@@ -293,14 +293,14 @@
   - in tests and CI: `clear_stale_lock_returns_true_when_missing` leaves an
     empty folder in the temporary directory on each run; on Windows the
     daemon library tests leave three `codegraph-v2-<hash>` files in
-    `crates/codegraph-daemon/`, as a pipe name is a relative path; the
-    equivalence tests can leave `-wal` and `-shm` files beside the committed
-    `colby.db` files under `reference/`, which then fail `ab_graph_diff` in
-    that checkout; the Coverage job keeps failing when its runner runs out of
-    disk space; `ui/package-lock.json` resolves its packages from a mirror
-    registry and `npm ci` reports four vulnerabilities for it (two moderate,
-    two high), both supply-chain questions for the owner; and the known flaky
-    tests, which pass when run alone (OD-C124);
+    `crates/codegraph-daemon/`, as a pipe name is a relative path (read from
+    the code); the equivalence tests can leave `-wal` and `-shm` files beside
+    the committed `colby.db` files under `reference/`, which then fail
+    `ab_graph_diff` in that checkout; the Coverage job keeps failing when its
+    runner runs out of disk space; `ui/package-lock.json` resolves its
+    packages from a mirror registry and `npm ci` reports four vulnerabilities
+    for it (two moderate, two high), both supply-chain questions for the
+    owner; and the known flaky tests, which pass when run alone (OD-C124);
   - Django's ORM dispatch (`_iterable_class`), which waits for a sync lane that
     reads it (KNOWN_DIFFS.md, W7-19b).
 - **Upstream repository:** <https://github.com/colbymchenry/codegraph>.
@@ -488,13 +488,13 @@ below remain immutable historical evidence.
 
 ## Sync log
 
-### 2026-12-21 — The C-late rows without a ledger line recorded: eight `DEFER`, `17395382` KEEP-RUST, `6500a378` for B, `b95b3168` N/A and the launcher half of `1040d09f` ALREADY-HAVE
+### 2026-12-21 — The C-late rows with no ledger disposition recorded: eight `DEFER`, `17395382` KEEP-RUST, `6500a378` for B, `b95b3168` N/A and the launcher half of `1040d09f` ALREADY-HAVE
 
 The v1.6.4 audit routed 41 rows to C-late, in
 [`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md). Ten of them, none
-ported this round, had no line in this ledger when `v0.58.0` shipped; only the
-audit file named them. This entry records them, and two rows of the 2026-10-22
-audit that C-late also held, B 65 and the rest of B 105
+ported this round, had no disposition in this ledger when `v0.58.0` shipped;
+the audit file holds their rows. This entry records them, and two rows of the
+2026-10-22 audit that C-late also held, B 65 and the rest of B 105
 ([`POST_V1_6_2_MAIN_2026-10-22.md`](POST_V1_6_2_MAIN_2026-10-22.md)), by the
 owner's decisions OD-C69, OD-C124 and OD-C127. The audit rows stay as
 recorded, and no code changes.
@@ -509,7 +509,7 @@ recorded, and no code changes.
 | `fc7dd0d9` (#3149, row 181) binding-check prefilters | **DEFER** until after B | (perf) JS binding checks build or run their per-name patterns only where a mention could declare the name or be a parameter, a non-JS reference skips the JS-local check, and the Python binding reader skips its import pattern on a statement without `import`; byte-identical | the port has two of the four prefilters; `binds_at_sites` (`name_matcher.rs`) and `line_bindings` (`crates/codegraph-resolve/src/python_globals.rs`) lack the other two; the same matcher waits for B | none | — |
 | `f76b4688` (#3147, row 179) comment strippers without character arrays | **DEFER** | (perf) the strippers keep the blanked ranges and copy the text between them by slice; output byte-identical | the Erlang, Python, Ruby, PHP, Go and Rust strippers (`crates/codegraph-resolve/src/strip_comments.rs`) still collect a `Vec<char>`; a byte rewrite lands only after a profile on a Python, PHP or Go corpus meets the [adoption verdict](../benchmark.md#adoption-verdict), which this round did not run | none | — |
 | `17395382` (row 154) a held synthesis rebuild | **KEEP-RUST** (OD-C69) | `CODEGRAPH_SYNTH_MIN_INTERVAL_MS` (opt-in) puts off a live sync's whole-graph rebuild of the synthesized edges within that interval of the last one | a sync reruns only the synthesis passes whose recorded inputs changed, at once since #456 (the 2026-12-14 entry); a held rebuild would leave the synthesized edges behind the code until it ran, so a sync would not equal a fresh index (hard invariant 1 of [`AGENTS.md`](../../AGENTS.md)) | none | — |
-| `6500a378` (#2843, row 34) a warning for a CFML block that fails to parse | **DEFER** for B | a `<cfquery>` or `<cfscript>` block that fails to parse records one `partial_parse` warning naming the block and its line, instead of the whole-file warning | the port never flags the file (colby's third case passes) and records no warning for the block; the warning would change `files.errors`, which the canonical comparison covers, so B takes it with its extraction changes and may record it KEEP-RUST | `files.errors` and `codegraph files --json` | — |
+| `6500a378` (#2843, row 34) a warning for a CFML block that fails to parse | **DEFER** for B | a `<cfquery>` or `<cfscript>` block that fails to parse records one `partial_parse` warning naming the block and its line, instead of the whole-file warning | the port never flags the file (colby's third case passes) and records no warning for the block; the warning would change `files.errors`, which the canonical comparison covers, so B takes it with its extraction changes | `files.errors` and `codegraph files --json` | — |
 | `5526e33d` (row 133) a framework change before a sync | **DEFER** | a full index stamps the detected framework set, and `status` compares it with the set detected now, so a framework added or dropped through `package.json` alone is reported with a re-index recommendation | a sync already re-detects frameworks when a control input changes and re-extracts every file when the set moves, which colby does not; what is missing is `status` before that sync, whose pending changes count indexed files only; not researched this round | `status` output | — |
 | `b95b3168` (#1965, the 2026-10-22 audit's B 65) git sync hooks per project | **N/A** (OD-C127) | each git sync hook block names its project root, one block per root, right after the shebang; a hook in another language is left alone | the port installs no git hook: `install_git_sync_hooks` (`crates/codegraph-watch/src/git.rs`) has no caller outside its own tests and the crate's re-export, and `init`, `uninit` and `install` add none, so the hook #1965 fixes does not exist here; the unused functions stay, and if the port adds git hooks, for example as a WSL2 fallback, #1965 comes with them | none | — |
 | `1040d09f` (#2795, B 105) the launcher's wait | **ALREADY-HAVE** (OD-C127) | a launcher waiting for a daemon it spawned polls on a wall-clock budget, each probe's hello wait capped by what is left, then serves in-process | a launcher that spawned a daemon polls for its socket on a 400 ms wall-clock deadline (`poll_for_daemon_socket`, `crates/codegraph-cli/src/main.rs`) and reads one hello, which `read_daemon_hello` bounds at 2 s and 4,097 bytes on every platform (the hello half, the 2026-12-02 entry); `serve_after_replacement` serves in-process when no daemon attaches | none | `a_hello_that_never_ends_is_given_up_within_its_deadline` in `session::hello_bound_tests` and in `c_early_daemon/daemon_identity.rs`, both `ok` in the Windows Tests job [`155940040984`](https://github.com/sunerpy/codegraph-rust/actions/runs/50538247657/job/155940040984) of main CI run `50538247657` at `f6302a4f` |
@@ -519,8 +519,8 @@ and edges instead of rewriting them all, is not done (OD-C127), and the
 Current alignment block no longer lists it. The owner accepted the cost of the
 rewrite before (OD-B27), and a sync could keep only the routes an edit does
 not move: a route node's id holds its line (hard invariant 3 of
-[`AGENTS.md`](../../AGENTS.md)), so an edit above a route gives it and every
-route after it a new id.
+[`AGENTS.md`](../../AGENTS.md)), so an edit that adds or removes lines above a
+route gives it and every route after it a new id.
 
 The 2026-12-02 entry's row for the hook half of `584c03fe` says that
 `6e4fd767` stays with the C-late batch. The batch is over, and the table above
