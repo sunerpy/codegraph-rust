@@ -93,6 +93,21 @@
   the temp-file mode of `a565f215` (#428), and the Rust-side changes #408,
   #410, #412 and #431. The extraction version stays 24 and the schema 10. See
   the 2026-12-09 release entry below.
+- **Shipped in codegraph-rs `v0.58.0`, 2026-12-21:** the 2026-12-09 to
+  2026-12-19 entries above the 2026-12-09 release entry below: the ports of
+  `f4c4dae9` (#434), `5da4a41d`, `98d722a4` and `d5f883cb` (#436), `0b238452`
+  and the MCP half of `c4ecf345` (#439), `f67eafcb`, `57dc7ae4` and the half of
+  `89cd08fa` that changes output (#440), `f5dfa21f`, `38dc3741` and the rest of
+  the Nix lookup of `7f325134` (#441), `1890b10c` (#442), `43a4f5b9` and the
+  explore half of `a944ec35`, `a0174cee` and `79c25b76` (#443), `fa03fa6b`,
+  `9f379af7` and `cc863616` with the budget rule of `7f6e4348` (#444),
+  `a3e9e760` and part of `c12a7b6a` (#445), `7889da66` and part of `737ee961`
+  (#446), `17d5426d` and `b6ea6179` (#447), `532a3657` (#448), `08b187aa`
+  (#449), `9bfdd092` (#450), `fb71a9f4` and `47526d20` (#451), `337a41f5`
+  (#452), `1c40e341`, `455175d`, `cb7fb61e`, `4a4a37d`, `f73227d` and
+  `45a29b46` (#459), `4eb8c2a5` (#463) and `80f6b505` (#464), and the
+  Rust-side changes #453 and #456. The extraction version stays 24 and the
+  schema 10. See the 2026-12-21 release entry below.
 - **Project containment (hard invariant 5 of [`AGENTS.md`](../../AGENTS.md)):**
   since `v0.57.0` (#393), the JavaScript control-input digests probe no
   path their readers refuse, the walks that name the path-alias config folders
@@ -109,16 +124,25 @@
   - C following upstream's lone-macro rule, with A 78 (#2709, OD-A3);
   - `tree-sitter-swift` 0.7.4, its walker changes and #2683 (A 58, OD-B4);
   - storing each C or C++ file's function-pointer facts so a sync recomputes
-    only the files that changed (OD-B8), and a sync that keeps a routes file's
-    unchanged route nodes, references and edges instead of rewriting them all
-    (W7-19e), both by OD-B89;
+    only the files that changed (OD-B8, by OD-B89); W7-19e, a sync that keeps
+    a routes file's unchanged route nodes, references and edges, is not done
+    (the 2026-12-21 entry below);
   - two older differences (OD-B15): signatures cut by bytes where upstream
     counts UTF-16 units, and a Python module-level assignment's right-hand
     call not owned by the name it assigns;
   - skipping `addons` only in Godot projects (OD-B17);
-  - explore's engine-wide test predicate, #2557 (OD-B23), the dominant file's
-    boost, #2575 and #2785 (OD-B55), and #2655 and #2789, which W7-25 names
-    (OD-A1);
+  - the dominant file's boost, #2575 and #2785 (OD-B55), and #2789 and the
+    graph half of #2655, which W7-25 names (OD-A1); #2557 (#436) and the
+    explore half of #2655 (#443) shipped in `v0.58.0`. This round's
+    evaluation found no way to compute the boost's per-file counts that keeps
+    both the `explore` p50 and a single-file `sync` within the
+    [regression budget](../benchmark.md#regression-budget) (1.10 and 1.15
+    times the base commit's): remembering them per request or per session
+    leaves the first explore of each CLI run and of each new session paying
+    for all of them, computing them once at the end of each `index` or `sync`
+    adds that cost to every sync, and keeping them up to date as edges are
+    written needs stored derived data and convergence tests, with its sync
+    cost not measured (OD-C127);
   - the single-candidate shortcut counted before the scope filters (#211), with
     the Expo exception of `has_bridge_evidence` and the boundary of a partial
     qualified-name match (OD-B29);
@@ -185,6 +209,98 @@
     only when it holds a lock and no index state. This is Rust's own, with no upstream
     counterpart; the next round adds the same check by the opened folder's
     identity to every acquisition of an existing lock (OD-C95);
+  - the macOS run of the whole codegraph-rs test suite, which fixes what keeps
+    its tests from running there and lists the product problems it finds
+    (OD-C126). Four macOS findings wait for it: a read command whose stdout
+    reader is gone panics with `failed printing to stdout: Broken pipe`
+    before SIGPIPE ends it, so the test
+    `mcp_stdout_closed::a_read_command_whose_stdout_reader_is_gone_ends_by_sigpipe`
+    fails in most runs, as it did before the `v0.57.1` changes;
+    `daemon_state_files::a_daemon_steps_aside_for_another_daemon_its_record_names`
+    finds a second rendezvous candidate under a long `TMPDIR`; the installer
+    test `cursor_local_injects_path_arg` gets `/private/var` where it expects
+    `/var`; and `cli_non_regular_inputs` cannot start its child processes
+    (`EINVAL`), so CI's macOS job does not run it;
+  - in explore: its test counts parse each Rust file's `#[cfg(test)]` modules
+    with tree-sitter when explore runs, which the owner accepted for
+    `v0.58.0` (OD-C109), and the next round records their line ranges at
+    index time instead; the search terms of `c12a7b6a`, and keeping the
+    Flow's own files in the file budget as the Flow grows; whether the
+    camel-case name seeds (#1196) are narrowed by `lang:`, `path:` and
+    `name:`, which they are not before or after this release; why explore of
+    `createTypeChecker` on the TypeScript compiler's source renders
+    `src/compiler/checker.ts` neither before nor after it; and the two
+    differences of the one-symbol answer KNOWN_DIFFS.md records, colby's
+    refusal of a ranked answer while auto-sync recovers (#1959) and its name
+    tail function (OD-C124);
+  - in search and symbol lookup: a query of filters alone whose `path:`
+    matches nothing runs every source, as the 2026-12-10 entry's `N/A` row
+    for `fieldFiltersCanMatch` says, and takes longer than it did before
+    #440; a route whose path ends in `/` and one to three digits (`GET /404`)
+    reads as an Erlang arity, so `codegraph_node`, callers and impact over
+    MCP miss it, as colby does, where the CLI finds it; the CLI makes one more
+    shared lookup when a qualified name misses; callers, callees, impact and
+    the CLI take a bare name's first 50 full-text matches before keeping that
+    name, where colby reads every definition of it; and over `serve --http`,
+    where an older client sends each POST without a session, an OpenCode
+    client reads the rewritten instructions but the plain tool descriptions
+    (OD-C124);
+  - in `status`, `files`, `implementations` and the viewer: the viewer's hint
+    for an outdated index asks for `codegraph sync` even beside an uninit
+    tombstone; in the default daemon mode, a `projectPath` naming an outdated
+    index with a tombstone, or one an older version left half built, is
+    answered after 8 s with daemon-unreachable, as before #446;
+    `files --format package` is slower than the flat format on a large
+    TypeScript project, to be profiled first; when the project config can no
+    longer be read, `implementations` falls back to the default file-size cap,
+    as line drift does, and may then read the bytes of a file the index holds
+    only by its size stamp, so a `touch` changes whether that file is marked
+    `[test]`; and the viewer orders a cycle's `modules` by UTF-8 bytes, where
+    colby orders UTF-16 units (OD-C124);
+  - in sync: at the rebuild threshold, when the changed half of the files is
+    the cheap half, the whole rebuild of #454 is slower than syncing them file
+    by file; and the line scans #463 left alone because they are not
+    synthesis passes (a `.handlers` search per Go method, the `line_of` calls
+    of the framework resolvers and two scans in `awaited.rs`), changed only if
+    a profile shows a gain (OD-C124);
+  - in `projectPath` and git worktrees, where each of these fails closed or
+    answers as a released version does: a session started with `--path X`
+    reads a relative `projectPath` against `X` when proxied and against its
+    working folder when direct; in an HTTP session, and in a proxied one whose
+    hello names no start folder, a relative path that names a file skips the
+    file checks, so a relative link to `/etc/hosts` gets not-indexed and the
+    server looks for `/etc/hosts/.codegraph`; a Windows drive-relative path in
+    a proxied session reads against the daemon's folder on that drive (read
+    from the code); and an NT path such as `\??\D:\proj` gets not-indexed.
+    Also left there: a session started in a worktree keeps its default
+    project and notice after the worktree gets its own index, until it
+    restarts; with the daemon on, an explicit `projectPath` starts live
+    services first, so a catch-up through a link to a folder it cannot read
+    fails the call, and a refused nested repository's call starts its
+    parent's services; the refusal of `link/..` names the folded folder; and
+    KNOWN_DIFFS.md does not compare how colby's daemon reads a relative
+    `projectPath` (OD-C124);
+  - in the daemon: a cold default-mode session's first tool call sometimes
+    answers that the index has an unexpected SQLite sidecar
+    (`codegraph.db-wal`), on `v0.57.1` too, cause not found; and on Unix,
+    descriptors a session inherits from its host without close-on-exec pass
+    to the daemon it starts and stay open until that daemon exits, and the
+    next round decides whether detaching closes them (OD-C124);
+  - TypeScript `namespace` declarations, which get no node, so a member's
+    qualified name leaves the namespace out and `Parser.parseSourceFile`
+    finds nothing; an extraction question, checked against colby first
+    (OD-C124);
+  - in tests and CI: `clear_stale_lock_returns_true_when_missing` leaves an
+    empty folder in the temporary directory on each run; on Windows the
+    daemon library tests leave three `codegraph-v2-<hash>` files in
+    `crates/codegraph-daemon/`, as a pipe name is a relative path; the
+    equivalence tests can leave `-wal` and `-shm` files beside the committed
+    `colby.db` files under `reference/`, which then fail `ab_graph_diff` in
+    that checkout; the Coverage job keeps failing when its runner runs out of
+    disk space; `ui/package-lock.json` resolves its packages from a mirror
+    registry and `npm ci` reports four vulnerabilities for it (two moderate,
+    two high), both supply-chain questions for the owner; and the known flaky
+    tests, which pass when run alone (OD-C124);
   - Django's ORM dispatch (`_iterable_class`), which waits for a sync lane that
     reads it (KNOWN_DIFFS.md, W7-19b).
 - **Upstream repository:** <https://github.com/colbymchenry/codegraph>.
@@ -371,6 +487,159 @@ below remain immutable historical evidence.
 > that records colby parity — do not infer it from `Cargo.toml`.
 
 ## Sync log
+
+### 2026-12-21 — The C-late rows without a ledger line recorded: eight `DEFER`, `17395382` KEEP-RUST, `6500a378` for B, `b95b3168` N/A and the launcher half of `1040d09f` ALREADY-HAVE
+
+The v1.6.4 audit routed 41 rows to C-late, in
+[`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md). Ten of them, none
+ported this round, had no line in this ledger when `v0.58.0` shipped; only the
+audit file named them. This entry records them, and two rows of the 2026-10-22
+audit that C-late also held, B 65 and the rest of B 105
+([`POST_V1_6_2_MAIN_2026-10-22.md`](POST_V1_6_2_MAIN_2026-10-22.md)), by the
+owner's decisions OD-C69, OD-C124 and OD-C127. The audit rows stay as
+recorded, and no code changes.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `61e16218` (#3113, row 159) nine installer agents | **DEFER** (OD-C69) | the installer gains IBM Bob, Factory Droid, Windsurf, Qwen Code, DeepSeek Harness, Grok Build, Kimi Code, the Qoder CLI and Pi, each writing the agent's documented MCP config, and three of them also the instructions block | none of the nine is a target (`crates/codegraph-cli/src/installer/types.rs`), and the port's `qoder` is the Qoder IDE, not the Qoder CLI; each agent's config format needs checking, and a port reuses the shared writes of #407 and #409 | new `install` targets | — |
+| `6e4fd767` (#3284, row 302) the prompt hook asks the daemon | **DEFER** (OD-C69) | for a prompt that gets the full explore, colby's Claude Code prompt hook asks the project's running daemon (`codegraph/promptExplore`), and explores in its own process only when no daemon answers | `cmd_prompt_hook` (`crates/codegraph-cli/src/main.rs`) opens the engine and explores in its own process, connecting to no daemon; the proof of the daemon's identity that such a path needs shipped in `v0.56.3` (#366); a port waits for a timing that shows the in-process hook slow on a large project, as the audit row says | none | — |
+| `5a8f6729` (row 303) the daemon's busy answer | **DEFER** with `6e4fd767` (OD-C69) | the daemon starts the hook's explore at once or answers `{busy: true}`, and the hook then explores itself | builds on the hook-daemon path the port does not have; no query pool and no `promptExplore` handler | none | — |
+| `d8338275` (#2840, row 35) a member name no node bears | **DEFER** until after B | (perf) a JS/TS method call whose member name no node bears skips receiver typing and the class strategies; colby's graph is byte-identical | `match_method_call` (`crates/codegraph-resolve/src/name_matcher.rs`) infers the receiver before anything checks the member name; B changes the same matcher, so the change and its A/B wait for B | none | — |
+| `0174f804` (row 71) one local-binding answer per match | **DEFER** until after B | (perf) the exact-name matcher reads a bare JS/TS call's local-binding answer once per match, not once per cross-file candidate; byte-identical | the cross-file candidate filter calls `is_locally_bound_js_name` for every candidate (`name_matcher.rs`); the same matcher waits for B | none | — |
+| `fc7dd0d9` (#3149, row 181) binding-check prefilters | **DEFER** until after B | (perf) JS binding checks build or run their per-name patterns only where a mention could declare the name or be a parameter, a non-JS reference skips the JS-local check, and the Python binding reader skips its import pattern on a statement without `import`; byte-identical | the port has two of the four prefilters; `binds_at_sites` (`name_matcher.rs`) and `line_bindings` (`crates/codegraph-resolve/src/python_globals.rs`) lack the other two; the same matcher waits for B | none | — |
+| `f76b4688` (#3147, row 179) comment strippers without character arrays | **DEFER** | (perf) the strippers keep the blanked ranges and copy the text between them by slice; output byte-identical | the Erlang, Python, Ruby, PHP, Go and Rust strippers (`crates/codegraph-resolve/src/strip_comments.rs`) still collect a `Vec<char>`; a byte rewrite lands only after a profile on a Python, PHP or Go corpus meets the [adoption verdict](../benchmark.md#adoption-verdict), which this round did not run | none | — |
+| `17395382` (row 154) a held synthesis rebuild | **KEEP-RUST** (OD-C69) | `CODEGRAPH_SYNTH_MIN_INTERVAL_MS` (opt-in) puts off a live sync's whole-graph rebuild of the synthesized edges within that interval of the last one | a sync reruns only the synthesis passes whose recorded inputs changed, at once since #456 (the 2026-12-14 entry); a held rebuild would leave the synthesized edges behind the code until it ran, so a sync would not equal a fresh index (hard invariant 1 of [`AGENTS.md`](../../AGENTS.md)) | none | — |
+| `6500a378` (#2843, row 34) a warning for a CFML block that fails to parse | **DEFER** for B | a `<cfquery>` or `<cfscript>` block that fails to parse records one `partial_parse` warning naming the block and its line, instead of the whole-file warning | the port never flags the file (colby's third case passes) and records no warning for the block; the warning would change `files.errors`, which the canonical comparison covers, so B takes it with its extraction changes and may record it KEEP-RUST | `files.errors` and `codegraph files --json` | — |
+| `5526e33d` (row 133) a framework change before a sync | **DEFER** | a full index stamps the detected framework set, and `status` compares it with the set detected now, so a framework added or dropped through `package.json` alone is reported with a re-index recommendation | a sync already re-detects frameworks when a control input changes and re-extracts every file when the set moves, which colby does not; what is missing is `status` before that sync, whose pending changes count indexed files only; not researched this round | `status` output | — |
+| `b95b3168` (#1965, the 2026-10-22 audit's B 65) git sync hooks per project | **N/A** (OD-C127) | each git sync hook block names its project root, one block per root, right after the shebang; a hook in another language is left alone | the port installs no git hook: `install_git_sync_hooks` (`crates/codegraph-watch/src/git.rs`) has no caller outside its own tests and the crate's re-export, and `init`, `uninit` and `install` add none, so the hook #1965 fixes does not exist here; the unused functions stay, and if the port adds git hooks, for example as a WSL2 fallback, #1965 comes with them | none | — |
+| `1040d09f` (#2795, B 105) the launcher's wait | **ALREADY-HAVE** (OD-C127) | a launcher waiting for a daemon it spawned polls on a wall-clock budget, each probe's hello wait capped by what is left, then serves in-process | a launcher that spawned a daemon polls for its socket on a 400 ms wall-clock deadline (`poll_for_daemon_socket`, `crates/codegraph-cli/src/main.rs`) and reads one hello, which `read_daemon_hello` bounds at 2 s and 4,097 bytes on every platform (the hello half, the 2026-12-02 entry); `serve_after_replacement` serves in-process when no daemon attaches | none | `a_hello_that_never_ends_is_given_up_within_its_deadline` in `session::hello_bound_tests` and in `c_early_daemon/daemon_identity.rs`, both `ok` in the Windows Tests job [`155940040984`](https://github.com/sunerpy/codegraph-rust/actions/runs/50538247657/job/155940040984) of main CI run `50538247657` at `f6302a4f` |
+
+W7-19e, a sync that keeps a routes file's unchanged route nodes, references
+and edges instead of rewriting them all, is not done (OD-C127), and the
+Current alignment block no longer lists it. The owner accepted the cost of the
+rewrite before (OD-B27), and a sync could keep only the routes an edit does
+not move: a route node's id holds its line (hard invariant 3 of
+[`AGENTS.md`](../../AGENTS.md)), so an edit above a route gives it and every
+route after it a new id.
+
+The 2026-12-02 entry's row for the hook half of `584c03fe` says that
+`6e4fd767` stays with the C-late batch. The batch is over, and the table above
+records `6e4fd767` as `DEFER`.
+
+### 2026-12-21 — `v0.58.0` RELEASED: the 2026-12-09 to 2026-12-19 changes shipped
+
+Release-please PR [#435](https://github.com/sunerpy/codegraph-rust/pull/435)
+merged as `d6e88529700377dabc80bdf71225dd93e8e041f8` at 2026-12-21T04:37:44Z
+UTC, and tag `v0.58.0` was cut at that exact commit.
+
+- The merge has the tree of the PR's head `f6b7d794`, `e1b003d4…`.
+- Release-please built its release commit `97aec637` on `d0d6fd32` (#464).
+  The PR's head `f6b7d794` merges main at `f6302a4f` (#465), the last change
+  before the release commit, into it, and against `f6302a4f` it changes only
+  the five release files (`Cargo.toml`, `Cargo.lock`,
+  `.release-please-manifest.json`, `.github/scaffold.json` and the
+  changelog). The head's CI run
+  [`50721187888`](https://github.com/sunerpy/codegraph-rust/actions/runs/50721187888)
+  passed the required `CI Success` on its first attempt. The PR was approved
+  for the code owner and squash-merged at its head.
+- Since `v0.57.1` the range holds the features #434, #446, #447, #448, #449,
+  #450, #451 and #452, the fixes #436, #439, #440, #441, #442, #443, #444,
+  #445, #459, #460, #461 and #462, the performance changes #453, #454, #456,
+  #463 and #464, the test changes #455 and #465 and the release record #433,
+  each merged as one squash commit.
+- What the entries between this one and the 2026-12-09 release entry below
+  record as on the branch and unreleased shipped here.
+
+Release workflow run
+[`50729428515`](https://github.com/sunerpy/codegraph-rust/actions/runs/50729428515)
+passed all twelve jobs on its first attempt.
+
+- The push of the release commit triggered it. Its CI gate passed over main CI
+  run
+  [`50729428583`](https://github.com/sunerpy/codegraph-rust/actions/runs/50729428583),
+  whose required `CI Success` passed; its Coverage job, which is
+  informational, failed when the runner ran out of disk space.
+- The release was published at 2026-12-21T05:13:43Z UTC.
+- The official `codegraph-0.58.0-x86_64-unknown-linux-musl.tar.gz` digest is
+  `a3c2b01fca490e6bbc10aec405e7c1c4761785fdad24af15b9d0bf78b7b1dd80`. Its
+  `codegraph` binary hashes to
+  `94a56631b82ba50cc9a7a1eb57fc2f513686dd2e70ccf4aa0250318c1b0fa9ab`, and the
+  release's `SHA256SUMS` to
+  `e4eb0ac99848ac11c097fb473df9a435bbd39ce6c73636703fee469d1e8c7be9`.
+
+Black-box acceptance of the downloaded release, one script with 48 checks, all
+passing:
+
+- **Artifacts.** The release is not a draft or a prerelease, and its assets
+  are the six archives and `SHA256SUMS`. `SHA256SUMS` and `gh attestation
+  verify` passed for all six archives; every attestation names attempt 1 of
+  run `50729428515` and the tag commit. The binary reports `codegraph 0.58.0`,
+  and its `.comment` section names rustc 1.98.0. The old release the checks
+  compare with is the official `v0.57.1` musl binary, whose digest the
+  2026-12-09 release entry records.
+- **Upgrade.** An index the official `v0.57.1` built reads as current and
+  bound, and `status` and `search` write nothing. A `sync` of it re-indexes and
+  publishes nothing, its state slot keeping its bytes, mtime and binding, and
+  the result equals a fresh `init` (schema, extraction stamp and canonical
+  graph). `v0.57.1` reads the indexes this release wrote as current and writes
+  nothing. A cold daemon-mode MCP session serves a `v0.57.1` index as it is,
+  and its daemon publishes nothing and rebuilds nothing.
+- **This release's changes.** `initialize` gives `serverInfo` the title
+  `CodeGraph` and one SVG data-URI icon, and a proxied session's `serverInfo`
+  is the direct one's (#434). For an OpenCode client the instructions and the
+  tool descriptions name `codegraph_codegraph_explore`, direct and proxied,
+  other clients get the plain text, and `codegraph_explore`'s `maxFiles` has
+  no default and says the default is sized to the project (#439).
+  `search 'leaf(entry)'` finds `entry` and `leaf`, and
+  `search 'addValue path:zone' --limit 1` finds `zone/value.ts` although 20
+  other `addValue` rank before it (#440). `status --strict` exits 0 on a
+  healthy index, 1 with a pending change, which it names, and 0 again after a
+  `sync`, and `codegraph_status` names the index's build and the running
+  CodeGraph and says `Re-index recommended: no` (#446).
+  `files --format package` groups files by the name of their owning
+  `package.json` or `composer.json`, `files --json` marks `isTest` and
+  `--tests` keeps only tests (#447). `affected` keeps its default result's
+  keys and shapes and stops at the client's HTTP call, `--cross-tier` follows
+  it, and a client change selects its own test (#448).
+  `implementations Shape` lists `Square`, and with `--depth 2` also
+  `BigSquare` through it (#449). `cycles` exits 1 listing `src/a.ts` and
+  `src/b.ts`, in text and JSON, and 0 on a project without a cycle (#450).
+  `init --local-only` turns an old index root's missing `.gitignore` into a
+  lone `*` without indexing and leaves the user's rules, and
+  `serve --mcp --no-telemetry` handshakes, answers `codegraph_status` and
+  exits 0 when its input ends (#451).
+  `explore add` answers the one symbol with `— defined at src/math.ts:1` and
+  each use with its line, from the CLI and over MCP (#452); the Flow of
+  `explore 'entry deep leaf'` keeps the longer named route through `mid1` and
+  `deep` (#445); and `callers`' default text names each caller's call-site
+  line, not its declaration line (#444). A `projectPath` naming a file inside
+  an indexed project, or a path in it not created yet, is answered by that
+  project, and a session in an ignored linked worktree nested in the main
+  checkout gets the worktree notice from `codegraph_search` and
+  `codegraph_status` and in the CLI's `status --json` (#459).
+  Ten read-only commands leave `codegraph.db`'s bytes and mtime as they were,
+  with no `-wal`, `-shm` or `-journal`, and on an index switched to a rollback
+  journal `status` reports the journal mode `delete`, in JSON and text, while
+  reads answer and write nothing (#453). A framework change over the threshold
+  makes `sync` print `Rebuilding the index: 261 of 261 …` and rebuild, and the
+  result equals a fresh `init` (#454). In a live session, a link outside the
+  project that a followed directory link leads through is retargeted, and the
+  target of a JVM package's `build` link appears outside the project; both
+  reach the index, which then equals a fresh `init` (#460, #462). A tsconfig
+  option resolution does not read makes `sync` reindex 0 files and re-resolve
+  nothing; a `paths` change re-resolves, the synthesis stage runs and the
+  alias stops resolving; on an index `v0.57.1` built, neither the first sync
+  nor a later option edit re-resolves anything; each result equals a fresh
+  `init` (#464).
+  The suite does not check #436, #441, #442, #443, #456 and #463, which CI
+  tests cover, the Windows-only #461, which Windows CI covers, or the test
+  changes #455 and #465.
+- **Kept.** The JSON of `search`, `callers`, `callees` and `impact` on a small
+  project, and of `export` on it and on the TypeScript corpus, keeps every
+  field `v0.57.1` gives; `callers` and `callees` add `lines` and `recursive`
+  to each entry, and the others add none. The Hermes install still writes no
+  `platform_toolsets`, drops an older `- mcp-codegraph` and keeps the user's
+  own codegraph entry, and no process the run started was left running.
 
 ### 2026-12-19 — `80f6b505` (#2984) PORTED: a tsconfig or go.mod edit re-resolves only when what resolution reads of it moves
 
