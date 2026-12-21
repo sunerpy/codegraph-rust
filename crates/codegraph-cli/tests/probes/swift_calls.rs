@@ -329,6 +329,81 @@ fn swift_a_call_through_a_prefix_operator_try_or_await_keeps_its_name_and_receiv
     );
 }
 
+/// A prefix operator before a chain on a type's factory call: tree-sitter-swift
+/// 0.7.4 binds `!` to the factory's callee (`(!Config.make)()`), so the last
+/// call's receiver is read from inside the wrapper (upstream
+/// `swiftUnwrappedText`), with a namesake of every method declared first.
+const PREFIXED_CHAINS: &[(&str, &str)] = &[
+    (
+        "Sources/App/A_Decoy.swift",
+        "final class Decoy {
+    func isOn() -> Bool { false }
+    func value() -> Int { 0 }
+    func count() -> Int { 0 }
+}
+",
+    ),
+    (
+        "Sources/App/Factories.swift",
+        "final class Config {
+    static func make() -> Config { Config() }
+    func isOn() -> Bool { true }
+}
+final class Offset {
+    static func make() -> Offset { Offset() }
+    func value() -> Int { 1 }
+}
+final class Tally {
+    static func load() -> Tally { Tally() }
+    func count() -> Int { 2 }
+}
+",
+    ),
+    (
+        "Sources/App/Use.swift",
+        "final class Use {
+    func not() -> Bool { return !Config.make().isOn() }
+    func neg() -> Int { return -Offset.make().value() }
+    func tilde() -> Int { return ~Tally.load().count() }
+}
+",
+    ),
+];
+
+/// Upstream #2686: `!Config.make().isOn()` calls `isOn` on what
+/// `Config.make()` returns, as `Config.make().isOn()` does, and not the first
+/// `isOn` declared; the same through `-` and `~`.
+#[test]
+fn swift_a_prefix_operator_before_a_types_factory_chain_keeps_the_chain() {
+    let project = index(PREFIXED_CHAINS);
+    let graph = project.graph();
+    let reach = |caller: &str| {
+        reached(
+            graph,
+            "method",
+            &format!("Use::{caller}"),
+            &["calls", "instantiates"],
+        )
+    };
+    let mut checks = Checks::default();
+    checks.eq(
+        "not",
+        reach("not"),
+        vec!["Config::isOn".to_string(), "Config::make".to_string()],
+    );
+    checks.eq(
+        "neg",
+        reach("neg"),
+        vec!["Offset::make".to_string(), "Offset::value".to_string()],
+    );
+    checks.eq(
+        "tilde",
+        reach("tilde"),
+        vec!["Tally::count".to_string(), "Tally::load".to_string()],
+    );
+    checks.done(graph);
+}
+
 // ----- swift-try-initialized-locals (#2689) --------------------------------
 
 /// Upstream's `FILES`: every target has a namesake declared before it on
