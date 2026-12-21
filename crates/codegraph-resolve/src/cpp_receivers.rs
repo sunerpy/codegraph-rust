@@ -27,7 +27,10 @@
 //! body check walks the lines from the loop to the call at most once, which
 //! the scan back from the call has already paid for. A class lookup and a
 //! method walk are kept for the pass ([`CppReceiverTables`]), keyed by
-//! everything they read; the walk visits each class of the hierarchy once,
+//! everything they read, and a class lookup reads a file's `using`s by an
+//! index of them read once a pass (`CppUsingsRead`): the nearby ones that
+//! bring in the name's first segment and the directives it can find
+//! something through, not every directive the file writes; the walk visits each class of the hierarchy once,
 //! at most four bases deep. The element of an `auto` loop reads an
 //! expression at most four levels deep (each a scan back from where it is
 //! written), follows at most four aliases and two nested iterators, and is
@@ -41,7 +44,9 @@ use std::sync::{Arc, OnceLock};
 use codegraph_core::types::{Language, Node, NodeKind};
 use regex::Regex;
 
-use crate::cpp_supertypes::{CppNameSite, CppWrittenClass, cpp_class_written, usings_before};
+use crate::cpp_supertypes::{
+    CppNameSite, CppUsingsRead, CppWrittenClass, cpp_class_written, usings_before,
+};
 use crate::cpp_type_aliases::{
     CppAliased, cpp_template_arguments, cpp_type_segments, is_c_family, is_class_kind,
     is_cpp_pointer_type, resolve_cpp_aliased_type, template_parameters_around,
@@ -69,6 +74,8 @@ pub(crate) struct CppReceiverTables {
     /// [`cpp_class_written`] by the written name, the site (without its line,
     /// for which the `using`s before it stand) and the calling file.
     classes: Memo<ClassKey, CppWrittenClass>,
+    /// The `using`s [`cpp_class_written`] reads, by the site's file.
+    usings: Memo<String, Arc<CppUsingsRead>>,
     /// [`cpp_method_of`] by the class's qualified name, the method's name,
     /// the calling file and its language.
     methods: Memo<(String, String, String, Language), Option<Arc<Node>>>,
@@ -133,6 +140,15 @@ pub(crate) fn kept_declarator(
 /// A kept declarator pattern: `(ASCII, the escaped receiver)` and the
 /// pattern.
 type KeptDeclarator = ((bool, String), Arc<Regex>);
+
+/// The `using`s of `file` as [`cpp_class_written`] reads them, read once a
+/// pass.
+pub(crate) fn usings_read(file: &str, context: &dyn ResolutionContext) -> Arc<CppUsingsRead> {
+    let tables = context.name_matcher_tables();
+    memo_or(&tables.cpp_receivers().usings, file.to_string(), || {
+        Arc::new(CppUsingsRead::read(file, context))
+    })
+}
 
 /// [`cpp_class_written`], kept for the pass.
 pub(crate) fn class_written(

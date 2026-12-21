@@ -476,6 +476,36 @@ enum Declared {
 /// (upstream #2407).
 pub(crate) type Visible<'v> = Option<&'v dyn Fn(&Node) -> bool>;
 
+/// Whether a lookup that sees what `visible` lets it can see a type
+/// declaration named `name` ([`lookup_segments`]).
+pub(crate) fn cpp_declares_type(
+    name: &str,
+    context: &dyn ResolutionContext,
+    visible: &dyn Fn(&Node) -> bool,
+) -> bool {
+    !type_declarations(name, context, Some(visible)).is_empty()
+}
+
+/// The type declarations named like a segment of a written type, as
+/// [`cpp_class_named`] reads its segments, that a lookup that sees what
+/// `visible` lets it can see: a lookup of `{path}::{written}` finds nothing
+/// unless the path's first segment declares a type or one of these (or of
+/// the path's own later segments) writes it in its qualified name
+/// ([`lookup_segments`]). `None` when `written` is no plain type name.
+pub(crate) fn cpp_segment_declarations(
+    written: &str,
+    context: &dyn ResolutionContext,
+    visible: &dyn Fn(&Node) -> bool,
+) -> Option<Vec<Arc<Node>>> {
+    let name = cpp_type_name(written)?;
+    Some(
+        name.names
+            .iter()
+            .flat_map(|segment| type_declarations(segment, context, Some(visible)))
+            .collect(),
+    )
+}
+
 /// C and C++ declarations named `name` that can stand for a type or scope.
 fn type_declarations(
     name: &str,
@@ -1026,6 +1056,14 @@ pub(crate) fn cpp_class_named(
 /// and how many of its segments that took: a class's member is looked up in
 /// the class, and an alias ends the walk (the rest of the name starts at the
 /// returned index). `visible` narrows the declarations the lookup can see.
+///
+/// It finds something only when the lookup sees a type declaration named
+/// like the first segment, or one named like a later segment whose
+/// qualified name writes the first followed by `::`: the scope walk starts
+/// from the first segment's declarations, and the spelled prefixes match a
+/// later segment's by qualified name. [`cpp_declares_type`] and
+/// [`cpp_segment_declarations`] tell those apart, so a caller can leave out
+/// the lookups that cannot find anything.
 fn lookup_segments(
     name: &TypeName,
     scopes: &[String],

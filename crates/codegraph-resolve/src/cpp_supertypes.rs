@@ -48,7 +48,7 @@
 //! call on it, looked up from the calling function (upstream #2440,
 //! `crate::cpp_receivers`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use codegraph_core::types::{EdgeKind, Language, Node};
@@ -149,13 +149,11 @@ pub(crate) enum CppWrittenClass {
 
 /// How many of the `using`s and namespace aliases of `site`'s file come
 /// before its line: all [`cpp_class_written`] reads of them, so a memo of
-/// its answers keys on this rather than on the line.
+/// its answers keys on this rather than on the line. They are in line
+/// order, so a binary search counts them.
 pub(crate) fn usings_before(site: &CppNameSite, context: &dyn ResolutionContext) -> usize {
     context.source_facts(&site.file).map_or(0, |facts| {
-        usings_in(&facts)
-            .iter()
-            .filter(|using| using.line < site.line)
-            .count()
+        usings_in(&facts).partition_point(|using| using.line < site.line)
     })
 }
 
@@ -166,6 +164,31 @@ pub(crate) fn cpp_class_written(
     site: &CppNameSite,
     reference: &RefView,
     context: &dyn ResolutionContext,
+) -> CppWrittenClass {
+    class_written_through(written, site, reference, context, false)
+}
+
+/// [`cpp_class_written`] going over every `using` before the site for each
+/// lookup, as it did before a file's usings were indexed
+/// ([`CppUsingsRead`]): what the tests check the index against.
+#[cfg(test)]
+pub(crate) fn cpp_class_written_alone(
+    written: &str,
+    site: &CppNameSite,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> CppWrittenClass {
+    class_written_through(written, site, reference, context, true)
+}
+
+/// [`cpp_class_written`], reading the file's usings by its index, or by going
+/// over every one before the site when `scan`.
+fn class_written_through(
+    written: &str,
+    site: &CppNameSite,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+    scan: bool,
 ) -> CppWrittenClass {
     let Some(segments) = cpp_type_segments(written) else {
         return CppWrittenClass::NoClass;
@@ -202,15 +225,28 @@ pub(crate) fn cpp_class_written(
     // for the name's first segment, and the rest stays as written.
     let path = segments.join("::");
     let after = after_first_segment(written);
-    let usings = context
-        .source_facts(&site.file)
-        .map(|facts| usings_in(&facts))
-        .unwrap_or_default();
-    let before: Vec<&CppUsing> = usings
-        .iter()
-        .filter(|using| using.line < site.line)
-        .rev()
-        .collect();
+    let read = crate::cpp_receivers::usings_read(&site.file, context);
+    let scanned: Vec<&CppUsing> = if scan {
+        read.usings
+            .iter()
+            .filter(|using| using.line < site.line)
+            .rev()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let before = read.before(site.line);
+    let named = |kind: UsingKind, name: &str| -> Vec<&CppUsing> {
+        if scan {
+            scanned
+                .iter()
+                .copied()
+                .filter(|using| using.kind == kind && using.name == name)
+                .collect()
+        } else {
+            read.named(kind, name, before)
+        }
+    };
     let spelled_from = |spelled: String| {
         let scopes = if spelled.starts_with("::") {
             &global_scope[..]
@@ -225,9 +261,8 @@ pub(crate) fn cpp_class_written(
     // `::_pbi::MessageGlobalsBase` under `namespace _pbi = ::google::protobuf::internal;`,
     // the file's own alias or else the project's.
     if segments.len() > 1 {
-        let target = before
-            .iter()
-            .find(|using| using.kind == UsingKind::Alias && using.name == segments[0])
+        let target = named(UsingKind::Alias, &segments[0])
+            .first()
             .map(|alias| alias.path.clone())
             .or_else(|| {
                 context
@@ -242,19 +277,24 @@ pub(crate) fn cpp_class_written(
     }
     if !global {
         // `using leveldb::FilterPolicy;` … `public FilterPolicy`.
-        for using in &before {
-            if using.kind == UsingKind::Declaration
-                && using.name == segments[0]
-                && let Some(hit) = spelled_from(format!("{}{after}", using.path))
-            {
+        for using in named(UsingKind::Declaration, &segments[0]) {
+            if let Some(hit) = spelled_from(format!("{}{after}", using.path)) {
                 return resolved(hit);
             }
         }
-        // `using namespace ROCKSDB_NAMESPACE;` … `public EventListener`.
-        for using in &before {
-            if using.kind == UsingKind::Directive
-                && let Some(hit) = spelled_from(format!("{}::{written}", using.path))
-            {
+        // `using namespace ROCKSDB_NAMESPACE;` … `public EventListener`: the
+        // directives a lookup of the name can find something through.
+        let directives = if scan {
+            scanned
+                .iter()
+                .copied()
+                .filter(|using| using.kind == UsingKind::Directive)
+                .collect()
+        } else {
+            read.directives(written, before, context, &visible)
+        };
+        for using in directives {
+            if let Some(hit) = spelled_from(format!("{}::{written}", using.path)) {
                 return resolved(hit);
             }
         }
@@ -514,6 +554,205 @@ fn usings_in(facts: &SourceFacts) -> Arc<Vec<CppUsing>> {
     facts.cpp_usings(cpp_usings_of_source)
 }
 
+/// A file's `using`s as [`cpp_class_written`] reads them from a site in it,
+/// indexed once a pass (they and the nodes don't change during one): those
+/// before the site's line, the nearest first, are the namespace aliases and
+/// using-declarations that bring in the name's first segment and the
+/// using-directives a lookup of the name can find something through. A
+/// lookup through a directive whose path's first segment the file sees no
+/// type declaration of finds something only when a declaration named like a
+/// later segment of the path or of the name writes that first segment in its
+/// qualified name ([`crate::cpp_type_aliases::cpp_segment_declarations`]),
+/// so such directives are kept by their first segment and told only for the
+/// names whose declarations write it; the others are told for every name.
+/// What a lookup reads is then the nearby usings and the declarations of the
+/// name's segments, not every directive of the file.
+#[derive(Debug)]
+pub(crate) struct CppUsingsRead {
+    /// The file's usings, in line order.
+    usings: Arc<Vec<CppUsing>>,
+    /// The namespace aliases by the alias, each in line order (indexes into
+    /// `usings`).
+    aliases: HashMap<String, Vec<usize>>,
+    /// The using-declarations by the name they bring in, each in line order.
+    declarations: HashMap<String, Vec<usize>>,
+    /// The directives a lookup of any name may find something through, in
+    /// line order.
+    open: Vec<usize>,
+    /// The other directives by their path's first segment, each in line
+    /// order.
+    by_first: HashMap<String, Vec<usize>>,
+    /// The first of those, or `usize::MAX`.
+    first_closed: usize,
+}
+
+impl CppUsingsRead {
+    /// The usings of `file`, read as a lookup from a site in it sees the
+    /// project.
+    pub(crate) fn read(file: &str, context: &dyn ResolutionContext) -> Self {
+        let usings = context
+            .source_facts(file)
+            .map(|facts| usings_in(&facts))
+            .unwrap_or_default();
+        debug_assert!(
+            usings.windows(2).all(|pair| pair[0].line <= pair[1].line),
+            "a file's usings in line order"
+        );
+        let visible = |node: &Node| node.file_path == file || !is_source_file(&node.file_path);
+        let mut read = Self {
+            usings: Arc::clone(&usings),
+            aliases: HashMap::new(),
+            declarations: HashMap::new(),
+            open: Vec::new(),
+            by_first: HashMap::new(),
+            first_closed: usize::MAX,
+        };
+        for (at, using) in usings.iter().enumerate() {
+            match using.kind {
+                UsingKind::Alias => read.aliases.entry(using.name.clone()).or_default(),
+                UsingKind::Declaration => read.declarations.entry(using.name.clone()).or_default(),
+                UsingKind::Directive => match plain_names(&using.path) {
+                    Some(names) if !opens_every_lookup(&names, context, &visible) => {
+                        read.first_closed = read.first_closed.min(at);
+                        read.by_first.entry(names[0].to_string()).or_default()
+                    }
+                    _ => &mut read.open,
+                },
+            }
+            .push(at);
+        }
+        read
+    }
+
+    /// How many of the usings come before `line`.
+    fn before(&self, line: i64) -> usize {
+        self.usings.partition_point(|using| using.line < line)
+    }
+
+    /// The namespace aliases or using-declarations (`kind`) among the first
+    /// `before` usings that bring in `name`, the nearest first.
+    fn named(&self, kind: UsingKind, name: &str, before: usize) -> Vec<&CppUsing> {
+        let by_name = match kind {
+            UsingKind::Alias => &self.aliases,
+            UsingKind::Declaration => &self.declarations,
+            UsingKind::Directive => return Vec::new(),
+        };
+        by_name.get(name).map_or_else(Vec::new, |at| {
+            Self::among(at, before)
+                .iter()
+                .rev()
+                .map(|&at| &self.usings[at])
+                .collect()
+        })
+    }
+
+    /// The using-directives among the first `before` usings that a lookup of
+    /// `written` (from a site seeing what `visible` lets it) may find
+    /// something through, the nearest first.
+    fn directives(
+        &self,
+        written: &str,
+        before: usize,
+        context: &dyn ResolutionContext,
+        visible: &dyn Fn(&Node) -> bool,
+    ) -> Vec<&CppUsing> {
+        let mut found: Vec<usize> = Self::among(&self.open, before).to_vec();
+        if self.first_closed < before {
+            match crate::cpp_type_aliases::cpp_segment_declarations(written, context, visible) {
+                Some(declarations) => {
+                    let words: HashSet<&str> = declarations
+                        .iter()
+                        .flat_map(|node| words_of(&node.qualified_name))
+                        .collect();
+                    if words.len() <= self.by_first.len() {
+                        for word in words {
+                            if let Some(at) = self.by_first.get(word) {
+                                found.extend_from_slice(Self::among(at, before));
+                            }
+                        }
+                    } else {
+                        for (first, at) in &self.by_first {
+                            if words.contains(first.as_str()) {
+                                found.extend_from_slice(Self::among(at, before));
+                            }
+                        }
+                    }
+                }
+                // No lookup of it finds anything; told as before.
+                None => {
+                    for at in self.by_first.values() {
+                        found.extend_from_slice(Self::among(at, before));
+                    }
+                }
+            }
+        }
+        found.sort_unstable_by(|a, b| b.cmp(a));
+        found.into_iter().map(|at| &self.usings[at]).collect()
+    }
+
+    /// The indexes in `at` (ascending) below `before`.
+    fn among(at: &[usize], before: usize) -> &[usize] {
+        &at[..at.partition_point(|&at| at < before)]
+    }
+}
+
+/// A using-directive's path as the plain names a lookup of a name written
+/// past it reads ([`crate::cpp_type_aliases::cpp_class_named`]): `None` when
+/// a segment reads otherwise, a word that reading drops or a name that is no
+/// ASCII identifier.
+fn plain_names(path: &str) -> Option<Vec<&str>> {
+    const DROPPED: [&str; 9] = [
+        "const", "volatile", "mutable", "typename", "template", "class", "struct", "union", "enum",
+    ];
+    let names: Vec<&str> = path
+        .strip_prefix("::")
+        .unwrap_or(path)
+        .split("::")
+        .collect();
+    names
+        .iter()
+        .all(|name| {
+            let mut chars = name.chars();
+            chars
+                .next()
+                .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
+                && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+                && !DROPPED.contains(name)
+        })
+        .then_some(names)
+}
+
+/// May a lookup through a directive of the path `names` find something
+/// whatever the name looked up: the file sees a type declaration named like
+/// its first segment, or a declaration named like a later one writes the
+/// first in its qualified name?
+fn opens_every_lookup(
+    names: &[&str],
+    context: &dyn ResolutionContext,
+    visible: &dyn Fn(&Node) -> bool,
+) -> bool {
+    crate::cpp_type_aliases::cpp_declares_type(names[0], context, visible)
+        || (names.len() > 1
+            && crate::cpp_type_aliases::cpp_segment_declarations(
+                &names[1..].join("::"),
+                context,
+                visible,
+            )
+            .is_none_or(|declarations| {
+                declarations
+                    .iter()
+                    .any(|node| words_of(&node.qualified_name).any(|word| word == names[0]))
+            }))
+}
+
+/// The runs of identifier characters in a qualified name: a segment a lookup
+/// spells it with is one of them.
+fn words_of(qualified: &str) -> impl Iterator<Item = &str> {
+    qualified
+        .split(|c: char| !(c == '_' || c.is_ascii_alphanumeric()))
+        .filter(|word| !word.is_empty())
+}
+
 /// The `using` declarations and directives and namespace aliases a C or C++
 /// `source` writes, in order, as the resolver reads them (what
 /// [`cpp_class_written`] looks a name up through): matched over the text
@@ -751,6 +990,142 @@ mod tests {
         assert!(
             whole <= 16 * 2 * 600,
             "the lookups read the context {whole} times for 600 classes and directives"
+        );
+    }
+
+    /// What a lookup answered, comparably.
+    fn answer(written: &CppWrittenClass) -> (u8, String, bool) {
+        match written {
+            CppWrittenClass::Found { node, exact } => (0, node.id.clone(), *exact),
+            CppWrittenClass::NoClass => (1, String::new(), false),
+            CppWrittenClass::NotFound => (2, String::new(), false),
+        }
+    }
+
+    /// Random projects of a header declaring classes, nested classes, classes
+    /// and typedefs named like namespaces, classes deriving from one with
+    /// nested classes, typedefs, alias declarations and namespace aliases in
+    /// nested namespaces, and source files writing
+    /// using-directives (of namespaces that hold the names, that don't, that
+    /// a class is named like, qualified and global), using-declarations,
+    /// namespace aliases and classes of their own: each name looked up from
+    /// every line and a few scopes by the file's indexed usings is the one
+    /// found by going over every using before the line.
+    #[test]
+    fn a_name_looked_up_by_a_file_s_indexed_usings_is_the_one_every_using_finds() {
+        const CASES: u64 = 16;
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |bound: usize| -> usize {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % u64::try_from(bound).expect("bound")).expect("index")
+        };
+        let segments = ["a", "b", "c"];
+        let classes = ["X", "Y", "Z"];
+        let paths = [
+            "a", "b", "c", "a::b", "b::a", "::a", "u", "a::u", "c::b", "b::c",
+        ];
+        let written = [
+            "X",
+            "Y",
+            "Z",
+            "a::X",
+            "b::Y",
+            "::a::X",
+            "a::b::Y",
+            "b::X",
+            "q::Y",
+            "X::Y",
+            "b::X",
+            "c::Z",
+            "u::X",
+            "typename a::X",
+            "a::b::X",
+            "b::a::Z",
+        ];
+        let scopes = ["Walk", "a::Walk", ""];
+        let (mut compared, mut moved, mut kinds) = (0usize, 0usize, [0usize; 3]);
+        for case in 0..CASES {
+            let mut header = String::new();
+            for _ in 0..3 + next(5) {
+                let (s1, s2) = (segments[next(3)], segments[next(3)]);
+                let (x, y) = (classes[next(3)], classes[next(3)]);
+                header.push_str(&match next(11) {
+                    0 => format!("namespace {s1} {{ class {x} {{}}; }}\n"),
+                    1 => format!("namespace {s1} {{ namespace {s2} {{ class {x} {{}}; }} }}\n"),
+                    2 => format!("class {x} {{ public: class {y} {{}}; }};\n"),
+                    3 => format!("class {s1} {{ public: class {x} {{}}; }};\n"),
+                    4 => format!("namespace {s1} {{ typedef {x} {y}; }}\n"),
+                    5 => format!("namespace {s1} {{ using {y} = {s2}::{x}; }}\n"),
+                    6 => format!("namespace q = {s1}::{s2};\n"),
+                    7 => {
+                        format!("namespace {s1} {{ class {s2} {{ public: class {x} {{}}; }}; }}\n")
+                    }
+                    8 => format!("namespace {s1} {{ class {s2} : public {x} {{}}; }}\n"),
+                    9 => format!("class {s1} : public {x} {{}};\n"),
+                    _ => format!("typedef {x} {s1};\n"),
+                });
+            }
+            let mut files = vec![("ns.h".to_string(), header)];
+            for file in 0..3 {
+                let mut text = String::from("#include \"ns.h\"\n");
+                for _ in 0..6 + next(5) {
+                    let (s1, x) = (segments[next(3)], classes[next(3)]);
+                    text.push_str(&match next(7) {
+                        0..=2 => format!("using namespace {};\n", paths[next(paths.len())]),
+                        3 => format!("using {s1}::{x};\n"),
+                        4 => format!("namespace q = {};\n", paths[next(paths.len())]),
+                        5 => format!("namespace {s1} {{ class {x} {{}}; }}\n"),
+                        _ => "\n".to_string(),
+                    });
+                }
+                text.push_str("void Walk() {}\n");
+                files.push((format!("s{file}.cc"), text));
+            }
+            let borrowed: Vec<(&str, String)> = files
+                .iter()
+                .map(|(path, text)| (path.as_str(), text.clone()))
+                .collect();
+            let (root, store) = indexed_cpp_files(&format!("indexed-usings-{case}"), &borrowed);
+            let context =
+                crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+            let mut wrong = None;
+            'case: for (path, text) in &files[1..] {
+                let lines = i64::try_from(text.lines().count() + 1).expect("lines");
+                for scope in scopes {
+                    for name in written {
+                        let mut first = None;
+                        for line in 1..=lines {
+                            let (site, reference) = site_in(path, scope, line);
+                            let indexed =
+                                answer(&cpp_class_written(name, &site, &reference, &context));
+                            let alone =
+                                answer(&cpp_class_written_alone(name, &site, &reference, &context));
+                            if indexed != alone {
+                                wrong = Some(format!(
+                                    "case {case}: {name} from {scope} on line {line} of {path}: indexed {indexed:?}, every using {alone:?}\n{}\n{text}",
+                                    files[0].1
+                                ));
+                                break 'case;
+                            }
+                            if *first.get_or_insert_with(|| alone.clone()) != alone {
+                                moved += 1;
+                            }
+                            kinds[usize::from(alone.0)] += 1;
+                            compared += 1;
+                        }
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir_all(&root);
+            if let Some(why) = wrong {
+                panic!("{why}");
+            }
+        }
+        assert!(
+            moved > compared / 40 && kinds.iter().all(|&kind| kind > compared / 1_000),
+            "{compared} lookups, {moved} answered otherwise past the usings, {kinds:?} found, no class, not found"
         );
     }
 }
