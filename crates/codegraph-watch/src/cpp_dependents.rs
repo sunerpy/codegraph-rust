@@ -12038,6 +12038,170 @@ pub(crate) mod tests {
         }
     }
 
+    /// The open names the gained methods' seeds keep, each kept set once.
+    fn open_held(gained: &BTreeMap<String, Seeds>) -> usize {
+        let mut seen: HashSet<*const HashSet<String>> = HashSet::new();
+        gained
+            .values()
+            .filter(|seeds| seen.insert(Arc::as_ptr(&seeds.open)))
+            .map(|seeds| seeds.open.len())
+            .sum()
+    }
+
+    #[test]
+    fn the_methods_many_sets_of_classes_gained_share_each_class_s_closure() {
+        // `g::C0` gains `k` methods `M_j`, each also gained by `g::C_j`: `k`
+        // sets of classes `{C0, C_j}`. An unchanged header declares `k`
+        // classes deriving from `C0`, or `k` aliases of it (`typedef g::C0
+        // A_i;`), or the `C_j` themselves derive from it: each set's seeds
+        // open those of `C0`'s closure that are not the set's own classes.
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum Kind {
+            Derived,
+            Aliases,
+            Members,
+        }
+        let cost = |k: usize, kind: Kind| {
+            let dir = std::env::temp_dir().join(format!(
+                "cg-cpp-gained-sets-{}-{k}-{kind:?}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock after epoch")
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            let mut store = Store::open(&dir.join("index.db")).expect("open");
+            let node = |kind: NodeKind, file: &str, qualified: String, line: usize| Node {
+                id: format!("{}:{file}:{qualified}", kind.as_str()),
+                kind,
+                name: qualified
+                    .rsplit("::")
+                    .next()
+                    .unwrap_or_default()
+                    .to_string(),
+                qualified_name: qualified,
+                file_path: file.to_string(),
+                language: Language::Cpp,
+                start_line: i64::try_from(line).unwrap(),
+                end_line: i64::try_from(line).unwrap(),
+                start_column: 0,
+                end_column: 0,
+                docstring: None,
+                signature: None,
+                visibility: None,
+                is_exported: false,
+                is_async: false,
+                is_static: false,
+                is_abstract: false,
+                decorators: Vec::new(),
+                type_parameters: Vec::new(),
+                return_type: None,
+                updated_at: 0,
+            };
+            let extends = |from: &Node, to: &Node| codegraph_core::types::Edge {
+                id: None,
+                source: from.id.clone(),
+                target: to.id.clone(),
+                kind: EdgeKind::Extends,
+                metadata: None,
+                line: Some(from.start_line),
+                col: Some(17),
+                provenance: None,
+            };
+            let file = "g.h";
+            let base = node(NodeKind::Struct, file, "g::C0".to_string(), 1);
+            let members: Vec<Node> = (0..k)
+                .map(|j| node(NodeKind::Struct, file, format!("g::C{j:06}"), j + 2))
+                .collect();
+            store
+                .upsert_nodes(std::slice::from_ref(&base))
+                .expect("base");
+            store.upsert_nodes(&members).expect("members");
+            let mut expected: Vec<String> = Vec::new();
+            match kind {
+                Kind::Derived => {
+                    let derived: Vec<Node> = (0..k)
+                        .map(|i| node(NodeKind::Struct, "d.h", format!("g::D{i:06}"), i + 1))
+                        .collect();
+                    let edges: Vec<_> = derived.iter().map(|d| extends(d, &base)).collect();
+                    store.upsert_nodes(&derived).expect("derived");
+                    store.insert_edges(&edges).expect("edges");
+                    expected.extend(derived.iter().map(|d| d.name.clone()));
+                }
+                Kind::Aliases => {
+                    let aliases: Vec<Node> = (0..k)
+                        .map(|i| {
+                            let name = format!("A{i:06}");
+                            Node {
+                                signature: Some(format!("typedef g::C0 {name}")),
+                                ..node(NodeKind::TypeAlias, "a.h", name, i + 1)
+                            }
+                        })
+                        .collect();
+                    store.upsert_nodes(&aliases).expect("aliases");
+                    expected.extend(aliases.iter().map(|a| a.name.clone()));
+                }
+                Kind::Members => {
+                    let edges: Vec<_> = members.iter().map(|m| extends(m, &base)).collect();
+                    store.insert_edges(&edges).expect("edges");
+                    expected.extend(members.iter().map(|m| m.name.clone()));
+                }
+            }
+            let mut changes = CppChanges::default();
+            changes.before_change(&store, file, true).expect("before");
+            let mut methods: Vec<Node> = Vec::new();
+            for j in 0..k {
+                methods.push(node(NodeKind::Method, file, format!("g::C0::M{j:06}"), 1));
+                methods.push(node(
+                    NodeKind::Method,
+                    file,
+                    format!("g::C{j:06}::M{j:06}"),
+                    j + 2,
+                ));
+            }
+            store.upsert_nodes(&methods).expect("methods");
+            changes
+                .after_change(&store, file, true, true)
+                .expect("after");
+            STEPS.with(|steps| steps.set(0));
+            let touched = changes.touched_names(&store, |_| None).expect("touched");
+            assert_eq!(touched.gained.len(), k);
+            for (method, seeds) in &touched.gained {
+                let own = format!("C{}", &method[1..]);
+                let mut targets: Vec<&str> = seeds.targets.keys().map(String::as_str).collect();
+                targets.sort_unstable();
+                assert_eq!(targets, ["C0", own.as_str()]);
+                let open: BTreeSet<&str> = expected
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|name| *name != own)
+                    .collect();
+                assert_eq!(seeds.open.len(), open.len(), "{method}");
+                assert!(
+                    open.iter().all(|name| seeds.open.contains(*name)),
+                    "{method}"
+                );
+            }
+            let steps = STEPS.with(std::cell::Cell::get);
+            let held = open_held(&touched.gained);
+            drop(store);
+            let _ = std::fs::remove_dir_all(&dir);
+            (steps, held)
+        };
+        for kind in [Kind::Derived, Kind::Aliases, Kind::Members] {
+            let ((half, half_held), (whole, whole_held)) = (cost(300, kind), cost(600, kind));
+            assert!(
+                whole <= half * 5 / 2
+                    && whole <= 600 * 40
+                    && whole_held <= half_held * 5 / 2
+                    && whole_held <= 600 * 4,
+                "{kind:?}: {half} steps, {half_held} names kept for 300 sets, \
+                 {whole} steps, {whole_held} kept for 600"
+            );
+        }
+    }
+
     #[test]
     fn a_file_of_many_usings_is_read_once_for_the_methods_many_classes_gained() {
         // `k` classes `g::C_i` each gain a method `M_i`, which a file of `k`
