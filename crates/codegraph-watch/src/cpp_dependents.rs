@@ -2571,15 +2571,19 @@ fn skip_code_space(bytes: &[u8], mut at: usize) -> usize {
         }
         let rest = bytes.get(at..).unwrap_or_default();
         if rest.starts_with(b"//") {
-            at = rest
+            let end = rest
                 .iter()
                 .position(|&byte| byte == b'\n')
                 .map_or(bytes.len(), |offset| at + offset);
+            step!(end - at);
+            at = end;
         } else if rest.starts_with(b"/*") {
-            at = rest[2..]
+            let end = rest[2..]
                 .windows(2)
                 .position(|pair| pair == b"*/")
                 .map_or(bytes.len(), |offset| at + 2 + offset + 2);
+            step!(end - at);
+            at = end;
         } else {
             return at;
         }
@@ -8737,6 +8741,40 @@ pub(crate) mod tests {
             assert_eq!(closed.open, alone.open, "{bases:?} {aliases:?}");
         }
         assert!(joined > DIFFERENTIAL_CASES / 10, "{joined} joined");
+    }
+
+    #[test]
+    fn a_namespace_s_writings_are_read_past_comments_in_proportion_to_the_text() {
+        // `n` writings of a namespace's last segment, each opening a block
+        // comment that the last one's close ends, or each opening a line
+        // comment on one line, then a path through it.
+        let block = |n: usize| format!("{}*/ inner::Iterator* a;\n", "inner /* ".repeat(n));
+        let line = |n: usize| format!("{}\ninner::Iterator* a;\n", "inner // ".repeat(n));
+        for (label, shape) in [
+            ("block", &block as &dyn Fn(usize) -> String),
+            ("line", &line),
+        ] {
+            let cost = |n: usize| {
+                let text = shape(n);
+                STEPS.with(|steps| steps.set(0));
+                let written = writes_namespace_path(&text, "inner", "Iterator");
+                assert_eq!(
+                    written,
+                    NamespaceWriting {
+                        path: true,
+                        may_end: false
+                    },
+                    "{label}"
+                );
+                (STEPS.with(std::cell::Cell::get), text.len())
+            };
+            let (half, _) = cost(2_000);
+            let (whole, bytes) = cost(4_000);
+            assert!(
+                whole <= half * 5 / 2 && whole <= bytes * 4,
+                "{label}: {half} steps for 2000 writings, {whole} for 4000 ({bytes} bytes)"
+            );
+        }
     }
 
     #[test]
