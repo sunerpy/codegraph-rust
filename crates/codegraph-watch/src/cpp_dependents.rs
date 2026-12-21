@@ -830,7 +830,10 @@ impl CppChanges {
                 .get(file)
                 .into_iter()
                 .flatten()
-                .filter(|(owner, _)| owner == qualified || owner.starts_with(&inside))
+                .filter(|(owner, _)| {
+                    step!(1);
+                    owner == qualified || owner.starts_with(&inside)
+                })
                 .map(|(_, member)| member.clone())
                 .collect();
             declared
@@ -8411,6 +8414,87 @@ pub(crate) mod tests {
         assert!(
             names > DIFFERENTIAL_CASES / 50 && stripped > DIFFERENTIAL_CASES / 200,
             "{names} names, {stripped} past parentheses or `*`s"
+        );
+    }
+
+    #[test]
+    fn a_file_of_many_types_reads_each_type_s_members_once() {
+        // A header that comes with `k` classes `n_i::x::Iterator`, each with
+        // a method `Next`: each declared type takes its own members.
+        let cost = |k: usize| {
+            let dir = std::env::temp_dir().join(format!(
+                "cg-cpp-type-members-{}-{k}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock after epoch")
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            let mut store = Store::open(&dir.join("index.db")).expect("open");
+            let file = "types.h".to_string();
+            let node = |kind: NodeKind, qualified: String, name: &str, line: i64| Node {
+                id: format!("{}:{file}:{qualified}", kind.as_str()),
+                kind,
+                name: name.to_string(),
+                qualified_name: qualified,
+                file_path: file.clone(),
+                language: Language::Cpp,
+                start_line: line,
+                end_line: line,
+                start_column: 0,
+                end_column: 0,
+                docstring: None,
+                signature: None,
+                visibility: None,
+                is_exported: false,
+                is_async: false,
+                is_static: false,
+                is_abstract: false,
+                decorators: Vec::new(),
+                type_parameters: Vec::new(),
+                return_type: None,
+                updated_at: 0,
+            };
+            let mut changes = CppChanges::default();
+            changes.before_change(&store, &file, true).expect("before");
+            let nodes: Vec<Node> = (0..k)
+                .flat_map(|i| {
+                    let line = i64::try_from(i + 1).unwrap();
+                    let class = format!("n{i}::x::Iterator");
+                    [
+                        node(NodeKind::Class, class.clone(), "Iterator", line),
+                        node(NodeKind::Method, format!("{class}::Next"), "Next", line),
+                    ]
+                })
+                .collect();
+            store.upsert_nodes(&nodes).expect("nodes");
+            changes
+                .after_change(&store, &file, true, true)
+                .expect("after");
+            STEPS.with(|steps| steps.set(0));
+            let touched = changes.touched_names(&store, |_| None).expect("touched");
+            let steps = STEPS.with(std::cell::Cell::get);
+            let targets = touched
+                .declared
+                .targets
+                .get("Iterator")
+                .cloned()
+                .unwrap_or_default();
+            assert_eq!(targets.len(), k);
+            assert!(
+                targets
+                    .iter()
+                    .all(|target| target.members == ["Next".to_string()].into())
+            );
+            drop(store);
+            let _ = std::fs::remove_dir_all(&dir);
+            steps
+        };
+        let (half, whole) = (cost(1_000), cost(2_000));
+        assert!(
+            whole <= half * 5 / 2 && whole <= 2_000 * 8,
+            "{half} steps for 1000 types, {whole} for 2000"
         );
     }
 
