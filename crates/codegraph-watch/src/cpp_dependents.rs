@@ -3501,6 +3501,93 @@ pub(crate) struct Usings {
     /// for a site on a later line, for telling that its lookup finds another
     /// class first.
     sure: Vec<(i64, bool, String)>,
+    /// What a lookup compares of them, indexed on first use
+    /// ([`Lookups::may_find_until`]).
+    index: IndexOnce,
+}
+
+/// [`UsingsIndex`] built on first use; a copy of the usings builds its own.
+#[derive(Debug, Default)]
+struct IndexOnce(std::sync::OnceLock<UsingsIndex>);
+
+impl Clone for IndexOnce {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+/// A lookup [`UsingsIndex::firsts`] keeps its first using by: the name, the
+/// scope, the class it can't find and the file.
+type FirstsKey = (String, String, Option<String>, String);
+
+/// [`Usings`] as [`Lookups::may_find_until`] reads them: the paths of the
+/// directives and of the declarations (by their last names) past a leading
+/// `::`, and for each lookup (a name from a scope in a file, past a class it
+/// can't find) the first sure using that spells a class it finds first,
+/// told once ([`FirstUsing`]).
+#[derive(Debug, Default)]
+struct UsingsIndex {
+    directives: HashSet<String>,
+    declarations: HashMap<String, HashSet<String>>,
+    firsts: std::sync::Mutex<HashMap<FirstsKey, FirstUsing>>,
+}
+
+/// The first sure using that spells a class a lookup finds first: its line,
+/// with the class when it spells that one only, and then the first that
+/// spells another ([`UsingsIndex::firsts`]). A lookup of that class itself
+/// reads past the first.
+#[derive(Debug, Default, Clone)]
+struct FirstUsing {
+    first: Option<(i64, Option<String>)>,
+    other: Option<i64>,
+}
+
+impl FirstUsing {
+    /// The line of the first using that spells a class other than `target`.
+    fn until(&self, target: &str) -> i64 {
+        match &self.first {
+            None => i64::MAX,
+            Some((line, None)) => *line,
+            Some((line, Some(only))) if only != target => *line,
+            Some(_) => self.other.unwrap_or(i64::MAX),
+        }
+    }
+}
+
+impl Usings {
+    fn index(&self) -> &UsingsIndex {
+        self.index.0.get_or_init(|| {
+            let mut index = UsingsIndex::default();
+            for directive in &self.directives {
+                step!(1);
+                index
+                    .directives
+                    .insert(directive.trim_start_matches("::").to_string());
+            }
+            for declaration in &self.declarations {
+                step!(1);
+                let last = declaration.rsplit("::").next().unwrap_or_default();
+                index
+                    .declarations
+                    .entry(last.to_string())
+                    .or_default()
+                    .insert(declaration.trim_start_matches("::").to_string());
+            }
+            index
+        })
+    }
+}
+
+/// Whether `path` or a tail of it at a `::` is in `set`; `path` a plain
+/// path ([`is_plain_path`]), as `ends_in(path, other)` reads it for each
+/// `other` of the set.
+fn a_tail_in(path: &str, set: &HashSet<String>) -> bool {
+    step!(1);
+    set.contains(path)
+        || path.match_indices("::").any(|(at, _)| {
+            step!(1);
+            set.contains(&path[at + 2..])
+        })
 }
 
 /// [`Usings`] of a C/C++ text: `using namespace a::b;`, `using a::B;`,
@@ -3727,16 +3814,25 @@ impl Lookups {
         {
             return every(true);
         }
-        // Through what the file writes.
-        if usings.directives.iter().any(|directive| {
-            // A using told.
-            step!(1);
-            !enclosing.is_empty() && ends_in(enclosing, directive.trim_start_matches("::"))
-        }) || usings.declarations.iter().any(|declaration| {
-            step!(1);
-            declaration.rsplit("::").next() == Some(name)
-                && ends_in(qualified, declaration.trim_start_matches("::"))
-        }) {
+        // Through what the file writes: a directive's or a declaration's
+        // path a tail of the class's (one that is no plain path told by each
+        // using).
+        let index = usings.index();
+        let declared = index.declarations.get(name);
+        let through = if is_plain_path(qualified) {
+            (!enclosing.is_empty() && a_tail_in(enclosing, &index.directives))
+                || declared.is_some_and(|paths| a_tail_in(qualified, paths))
+        } else {
+            usings.directives.iter().any(|directive| {
+                step!(1);
+                !enclosing.is_empty() && ends_in(enclosing, directive.trim_start_matches("::"))
+            }) || usings.declarations.iter().any(|declaration| {
+                step!(1);
+                declaration.rsplit("::").next() == Some(name)
+                    && ends_in(qualified, declaration.trim_start_matches("::"))
+            })
+        };
+        if through {
             return every(true);
         }
         // Another declaration of the name a scope around the site holds (or
@@ -3767,29 +3863,85 @@ impl Lookups {
         let scopes: Vec<&str> = scopes_around(scope).collect();
         // Or one a using the file surely writes before the site spells: the
         // site may be on its line at the latest. The usings are in line
-        // order ([`usings_from`]), so the first that spells one is on it.
+        // order ([`usings_from`]), so the first that spells one is on it;
+        // what each spells is told once for the lookup ([`FirstUsing`]),
+        // whatever class it is told for.
         let first_using = || {
-            usings
-                .sure
-                .iter()
-                .find(|(_, directive, path)| {
+            let key = (
+                name.to_string(),
+                scope.to_string(),
+                exclude.map(str::to_string),
+                file.to_string(),
+            );
+            let mut firsts = index
+                .firsts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(known) = firsts.get(&key) {
+                return known.until(qualified);
+            }
+            let found = |candidate: &str| {
+                exclude != Some(candidate)
+                    && self
+                        .unchanged
+                        .get(candidate)
+                        .is_some_and(|declarations| declarations.iter().any(|d| visible(&d.file)))
+            };
+            let spell = |at: &str, spelled: &[&str]| {
+                let mut candidate = String::new();
+                for part in std::iter::once(at).chain(spelled.iter().copied()) {
+                    if part.is_empty() {
+                        continue;
+                    }
+                    if !candidate.is_empty() {
+                        candidate.push_str("::");
+                    }
+                    candidate.push_str(part);
+                }
+                candidate
+            };
+            let mut known = FirstUsing::default();
+            for (at_line, directive, path) in &usings.sure {
+                step!(1);
+                let global = path.starts_with("::");
+                let path = path.trim_start_matches("::");
+                let spelled: &[&str] = if *directive {
+                    &[path, name]
+                } else if path.rsplit("::").next() == Some(name) {
+                    &[path]
+                } else {
+                    continue;
+                };
+                let from: &[&str] = if global { &[] } else { &scopes };
+                // The classes it spells that the lookup finds: two tell it.
+                let mut spells: Vec<String> = Vec::new();
+                for at in std::iter::once(&"").chain(from.iter().filter(|at| !at.is_empty())) {
                     step!(1);
-                    let global = path.starts_with("::");
-                    let path = path.trim_start_matches("::");
-                    let spelled: &[&str] = if *directive {
-                        &[path, name]
-                    } else if path.rsplit("::").next() == Some(name) {
-                        &[path]
-                    } else {
-                        return false;
-                    };
-                    let from: &[&str] = if global { &[] } else { &scopes };
-                    held_spelled("", spelled)
-                        || from
-                            .iter()
-                            .any(|at| !at.is_empty() && held_spelled(at, spelled))
-                })
-                .map_or(i64::MAX, |(at_line, _, _)| *at_line)
+                    let candidate = spell(at, spelled);
+                    if found(&candidate) && !spells.contains(&candidate) {
+                        spells.push(candidate);
+                        if spells.len() == 2 {
+                            break;
+                        }
+                    }
+                }
+                match (&known.first, spells.len()) {
+                    (_, 0) => {}
+                    (None, 1) => known.first = Some((*at_line, spells.pop())),
+                    (None, _) => {
+                        known.first = Some((*at_line, None));
+                        break;
+                    }
+                    (Some((_, Some(only))), _) if spells.iter().any(|other| other != only) => {
+                        known.other = Some(*at_line);
+                        break;
+                    }
+                    (Some(_), _) => {}
+                }
+            }
+            let until = known.until(qualified);
+            firsts.insert(key, known);
+            until
         };
         if enclosing.is_empty() {
             // A global class: unless one short of the global scope, or one
@@ -12211,9 +12363,17 @@ pub(crate) mod tests {
         let mut pick = |len: usize| usize::try_from(texts.next()).unwrap_or(0) % len;
         let (mut asked, mut found, mut bounded) = (0usize, 0usize, 0usize);
         for _ in 0..DIFFERENTIAL_CASES / 10 {
-            let mut target = target(qualified[pick(qualified.len())], files[pick(files.len())]);
-            target.narrowable = pick(10) != 0;
-            target.macro_prefixed = pick(12) == 0;
+            // Three targets looked up past the same usings, whose first using
+            // each lookup reads is told once for all of them.
+            let targets: Vec<Target> = (0..3)
+                .map(|_| {
+                    let mut target =
+                        target(qualified[pick(qualified.len())], files[pick(files.len())]);
+                    target.narrowable = pick(10) != 0;
+                    target.macro_prefixed = pick(12) == 0;
+                    target
+                })
+                .collect();
             let mut text = String::new();
             for _ in 0..pick(7) {
                 text.push_str(usings_texts[pick(usings_texts.len())]);
@@ -12230,17 +12390,20 @@ pub(crate) mod tests {
             let scope = scopes[pick(scopes.len())];
             let file = files[pick(files.len())];
             let exclude = [None, Some("q::Iterator"), Some("Iterator")][pick(3)];
-            let until = lookups.may_find_until(&target, written, scope, file, &usings, exclude);
-            bounded += usize::from(until.is_some_and(|until| until < i64::MAX));
-            for line in (0..9).chain([i64::MAX]) {
-                let each = lookups.may_find(&target, written, scope, file, line, &usings, exclude);
-                asked += 1;
-                found += usize::from(each);
-                assert_eq!(
-                    until.is_some_and(|until| line <= until),
-                    each,
-                    "{target:?} {written:?} {scope:?} {file:?} {line} {text:?} {unchanged:?} {exclude:?}"
-                );
+            for target in &targets {
+                let until = lookups.may_find_until(target, written, scope, file, &usings, exclude);
+                bounded += usize::from(until.is_some_and(|until| until < i64::MAX));
+                for line in (0..9).chain([i64::MAX]) {
+                    let each =
+                        lookups.may_find(target, written, scope, file, line, &usings, exclude);
+                    asked += 1;
+                    found += usize::from(each);
+                    assert_eq!(
+                        until.is_some_and(|until| line <= until),
+                        each,
+                        "{target:?} {written:?} {scope:?} {file:?} {line} {text:?} {unchanged:?} {exclude:?}"
+                    );
+                }
             }
         }
         assert!(
