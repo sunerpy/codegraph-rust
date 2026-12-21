@@ -632,4 +632,125 @@ mod tests {
             assert!(!is_source_file(path), "{path}");
         }
     }
+
+    /// `files` extracted into a store of their own, in a new directory.
+    pub(crate) fn indexed_cpp_files(
+        tag: &str,
+        files: &[(&str, String)],
+    ) -> (std::path::PathBuf, codegraph_store::Store) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "cg-cpp-supertypes-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let mut store = codegraph_store::Store::open(&root.join("index.db")).expect("open store");
+        for (path, text) in files {
+            let file = root.join(path);
+            std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+            std::fs::write(&file, text).expect("write");
+            let result = codegraph_extract::extract_file(&root, path).expect("extract");
+            store
+                .upsert_file(&codegraph_core::types::FileRecord {
+                    path: (*path).to_string(),
+                    content_hash: "fixture".to_string(),
+                    language: Language::Cpp,
+                    size: 0,
+                    modified_at: 0,
+                    indexed_at: 0,
+                    node_count: result.nodes.len() as i64,
+                    errors: result.errors,
+                    generated: false,
+                })
+                .expect("upsert file");
+            store.upsert_nodes(&result.nodes).expect("upsert nodes");
+        }
+        (root, store)
+    }
+
+    /// A name written in `file` on `line`, in the function `scope`.
+    pub(crate) fn site_in(file: &str, scope: &str, line: i64) -> (CppNameSite, RefView) {
+        let site = CppNameSite {
+            scope: scope.to_string(),
+            file: file.to_string(),
+            line,
+            parameters: Arc::default(),
+            self_id: None,
+        };
+        let reference = RefView {
+            row_id: None,
+            from_node_id: String::new(),
+            reference_name: String::new(),
+            reference_kind: EdgeKind::Calls,
+            line,
+            column: 0,
+            file_path: file.to_string(),
+            language: Language::Cpp,
+            is_function_ref: false,
+            reference_subkind: None,
+        };
+        (site, reference)
+    }
+
+    /// A header declaring `n` classes `g::C{i}` and a source file writing `n`
+    /// using-directives of namespaces that hold none of them, then a function
+    /// that names each class by its qualified name. Each lookup tells only
+    /// the directives it can find the class through, here none, so the
+    /// lookups read the context in proportion to the classes and the
+    /// directives, not their product (they read it 3 times for each class
+    /// and directive).
+    #[test]
+    fn names_past_many_using_directives_that_bring_none_are_looked_up_in_proportion_to_both() {
+        let lookups = |n: usize| -> usize {
+            let header = format!(
+                "namespace g {{\n{}}}\n",
+                (0..n)
+                    .map(|i| format!("class C{i} {{}};\n"))
+                    .collect::<String>()
+            );
+            let source = format!(
+                "#include \"g.h\"\n{}void Walk() {{}}\n",
+                (0..n)
+                    .map(|i| format!("using namespace u{i};\n"))
+                    .collect::<String>()
+            );
+            let line = i64::try_from(n + 2).expect("line");
+            let (root, store) =
+                indexed_cpp_files("directives", &[("g.h", header), ("walk.cc", source)]);
+            let store_context =
+                crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+            let context = crate::counted_context::CountedContext::new(&store_context);
+            let (site, reference) = site_in("walk.cc", "Walk", line);
+            let mut wrong = None;
+            for i in 0..n {
+                let written = format!("g::C{i}");
+                match cpp_class_written(&written, &site, &reference, &context) {
+                    CppWrittenClass::Found { node, exact: true }
+                        if node.qualified_name == written => {}
+                    other => {
+                        wrong = Some(format!("{written}: {other:?}"));
+                        break;
+                    }
+                }
+            }
+            let looked = context.lookups();
+            let _ = std::fs::remove_dir_all(&root);
+            if let Some(why) = wrong {
+                panic!("{why}");
+            }
+            looked
+        };
+        let (half, whole) = (lookups(300), lookups(600));
+        assert!(
+            whole <= half * 5 / 2,
+            "the lookups read the context {half} times for 300 classes and directives, {whole} for 600"
+        );
+        assert!(
+            whole <= 16 * 2 * 600,
+            "the lookups read the context {whole} times for 600 classes and directives"
+        );
+    }
 }
