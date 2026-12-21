@@ -1840,11 +1840,11 @@ impl Seeds {
                 .collect()
         };
         let reads = FileReads {
-            usings: Usings {
+            usings: Arc::new(Usings {
                 names: brought(|usings| &usings.brought),
                 aliases: brought(|usings| &usings.aliased),
                 ..Usings::default()
-            },
+            }),
             ..FileReads::default()
         };
         refs.iter().any(|reference| {
@@ -4031,14 +4031,16 @@ impl Lookups {
 #[derive(Debug, Default)]
 pub(crate) struct FileReads {
     receivers: HashMap<String, Vec<Given>>,
-    usings: Usings,
+    /// What the file writes for a class lookup, shared by the file's
+    /// readings for many seeds ([`gained_method_sites`]).
+    usings: Arc<Usings>,
     /// The headers whose texts follow the file's own, in order.
     headers: Vec<String>,
     /// What the texts write for a class lookup, the file's and its headers'
     /// together, none of it taken as surely read ([`Usings::sure`] empty):
     /// for an `auto` loop's element, which is looked up where its range is
     /// declared, in the file or in a header ([`element_may_change`]).
-    loose: Usings,
+    loose: Arc<Usings>,
     /// The last line a site may be on for some path a shared reading writes
     /// to be found otherwise, by the reading (its address), the calling
     /// scope when the reading's lookups read it ([`FileReads::reads_site`])
@@ -5474,13 +5476,13 @@ fn declared_type_reads(
                 file.to_string(),
                 FileReads {
                     receivers,
-                    usings: usings_of(own),
+                    usings: Arc::new(usings_of(own)),
                     headers: headers.clone(),
-                    loose: if elements {
+                    loose: Arc::new(if elements {
                         loose_usings(&texts)
                     } else {
                         Usings::default()
-                    },
+                    }),
                     paths: std::cell::RefCell::default(),
                     sited: std::cell::RefCell::default(),
                     ranges: std::cell::RefCell::default(),
@@ -5763,8 +5765,9 @@ fn gained_method_sites(
         if !texts.iter().any(|text| mentions(text, &seed_names)) {
             continue;
         }
-        let usings = usings_of(&own);
-        let loose = loose_usings(&texts);
+        // Read once for every set of classes.
+        let usings = Arc::new(usings_of(&own));
+        let loose = Arc::new(loose_usings(&texts));
         let mut nodes = vec![from_nodes(store, &file)?];
         for header in &header_paths {
             nodes.push(file_nodes(store, header, false)?);
@@ -5780,13 +5783,9 @@ fn gained_method_sites(
             let key = &keys[method.as_str()];
             let read = reads.entry(key).or_insert_with(|| FileReads {
                 receivers: receivers_reading_in(&read_texts, classes),
-                usings: {
-                    // The file's usings copied.
-                    step!(usings.directives.len() + usings.declarations.len() + usings.sure.len());
-                    usings.clone()
-                },
+                usings: Arc::clone(&usings),
                 headers: header_paths.clone(),
-                loose: loose.clone(),
+                loose: Arc::clone(&loose),
                 paths: std::cell::RefCell::default(),
                 sited: std::cell::RefCell::default(),
                 ranges: std::cell::RefCell::default(),
@@ -6784,9 +6783,9 @@ pub(crate) mod tests {
                 &["void F(Iterator* it) {\n  std::vector<Iterator*> items_;\n}\n"],
                 &seeds,
             ),
-            usings: Usings::default(),
+            usings: Arc::new(Usings::default()),
             headers: Vec::new(),
-            loose: Usings::default(),
+            loose: Arc::new(Usings::default()),
             ..FileReads::default()
         };
         let from = FromNode {
@@ -8385,7 +8384,7 @@ pub(crate) mod tests {
         let text = "Iterator* g = nullptr;\nnamespace ns1 {\nvoid F() { g->Next(); }\n}\nnamespace ns2 {\nvoid G() { g->Next(); }\n}\nvoid H() {\n  g->Next();\n  using namespace ns4;\n  g->Next();\n}\n";
         let reads = FileReads {
             receivers: receivers_reading(&[text], &seeds),
-            usings: usings_of(text),
+            usings: Arc::new(usings_of(text)),
             ..FileReads::default()
         };
         let nodes = [FileNodes {
@@ -8426,9 +8425,9 @@ pub(crate) mod tests {
         let header = "using namespace ns1;\n";
         let reads = FileReads {
             receivers: receivers_reading(&[own, header], &seeds),
-            usings: usings_of(own),
+            usings: Arc::new(usings_of(own)),
             headers: vec!["a.h".to_string()],
-            loose: loose_usings(&[own, header]),
+            loose: Arc::new(loose_usings(&[own, header])),
             ..FileReads::default()
         };
         let nodes = [
@@ -8469,9 +8468,9 @@ pub(crate) mod tests {
                       void K() { Iterator* local; }\n};\n";
         let reads = FileReads {
             receivers: receivers_reading(&[own, header], &seeds),
-            usings: Usings::default(),
+            usings: Arc::new(Usings::default()),
             headers: vec!["a.h".to_string()],
-            loose: Usings::default(),
+            loose: Arc::new(Usings::default()),
             ..FileReads::default()
         };
         let spans = |spans: &[(i64, i64, &str)]| {
@@ -9229,7 +9228,7 @@ pub(crate) mod tests {
             let lines = i64::try_from(text.lines().count()).unwrap();
             let reads = FileReads {
                 receivers: receivers_reading(&[text.as_str()], &seeds),
-                usings: usings_of(&text),
+                usings: Arc::new(usings_of(&text)),
                 ..FileReads::default()
             };
             let start = i64::try_from(n + 1).unwrap();
@@ -9370,7 +9369,7 @@ pub(crate) mod tests {
                 let (text, nodes, calls) = shape(n);
                 let reads = FileReads {
                     receivers: receivers_reading(&[text.as_str()], &seeds),
-                    usings: usings_of(&text),
+                    usings: Arc::new(usings_of(&text)),
                     ..FileReads::default()
                 };
                 let nodes = [nodes];
@@ -9672,9 +9671,9 @@ pub(crate) mod tests {
             let header = random_lines(&mut texts, &lines, &noise, 8);
             let reads = FileReads {
                 receivers: receivers_reading(&[own.as_str(), header.as_str()], &seeds),
-                usings: usings_of(&own),
+                usings: Arc::new(usings_of(&own)),
                 headers: vec!["walk.h".to_string()],
-                loose: loose_usings(&[own.as_str(), header.as_str()]),
+                loose: Arc::new(loose_usings(&[own.as_str(), header.as_str()])),
                 ..FileReads::default()
             };
             let nodes = [nodes_of(&own), nodes_of(&header)];
@@ -9870,9 +9869,9 @@ pub(crate) mod tests {
             let header = random_lines(&mut texts, &lines, &noise, 8);
             let reads = FileReads {
                 receivers: receivers_reading(&[own.as_str(), header.as_str()], &seeds),
-                usings: usings_of(&own),
+                usings: Arc::new(usings_of(&own)),
                 headers: vec!["walk.h".to_string()],
-                loose: loose_usings(&[own.as_str(), header.as_str()]),
+                loose: Arc::new(loose_usings(&[own.as_str(), header.as_str()])),
                 ..FileReads::default()
             };
             let nodes = [nodes_of(&own), nodes_of(&header)];
