@@ -874,8 +874,8 @@ pub struct NameMatcherTables {
     /// language ([`enclosing_scope_start_line`]).
     function_spans: Memo<(Language, String), FunctionSpans>,
     /// The supertypes a type's resolved edges lead to, by the type's id
-    /// ([`crate::enclosing_members`]).
-    supertype_nodes: Memo<String, Arc<Vec<Arc<Node>>>>,
+    /// ([`crate::enclosing_members::Ancestry`]).
+    ancestries: Memo<String, Arc<crate::enclosing_members::Ancestry>>,
     /// Whether a type's head names a supertype, by the type's id
     /// ([`crate::enclosing_members`]).
     declares_supertype: Memo<String, bool>,
@@ -1626,12 +1626,12 @@ impl NameMatcherTables {
     /// The supertypes the resolved edges of the type `id` lead to, read
     /// once per pass: the wiring references are persisted before the calls
     /// that read them are resolved, so they do not change while one is.
-    pub(crate) fn supertype_nodes(
+    pub(crate) fn ancestry(
         &self,
         id: &str,
-        compute: impl FnOnce() -> Vec<Arc<Node>>,
-    ) -> Arc<Vec<Arc<Node>>> {
-        memo_or_str(&self.supertype_nodes, id, || Arc::new(compute()))
+        compute: impl FnOnce() -> crate::enclosing_members::Ancestry,
+    ) -> Arc<crate::enclosing_members::Ancestry> {
+        memo_or_str(&self.ancestries, id, || Arc::new(compute()))
     }
 
     /// Whether the head of the type `id` names a supertype, read once per

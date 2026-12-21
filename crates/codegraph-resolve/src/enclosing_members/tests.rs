@@ -698,8 +698,8 @@ fn the_walk_reads_each_types_supertypes_once_a_pass() {
     for _ in 0..100 {
         assert!(match_enclosing_scope_member(&reference, &candidates, &ctx).is_some());
     }
-    // Kid's, then Base's, where the walk finds Root's: read once each.
-    assert_eq!(ctx.supertype_reads.get(), 2);
+    // Kid's, Base's, Face's and Root's supertypes, read once each.
+    assert_eq!(ctx.supertype_reads.get(), 4);
 }
 
 /// `class Kid` implementing `n` interfaces, each declaring `render`, the
@@ -744,25 +744,31 @@ fn a_wide_implements_list_is_walked_in_steps_bounded_by_the_budget() {
         let ctx = wide(n);
         let reference = call(&ctx, "Kid::show", "render", 2, 25);
         let [candidates, _] = both_orders(&ctx, "render");
-        reset_steps();
-        let answer = match_enclosing_scope_member(&reference, &candidates, &ctx);
-        let taken = steps();
-        // Within the budget the first interface declaring it answers; past
-        // it the call is left to the ranking.
-        if n <= WALK_BUDGET {
-            assert_eq!(
-                answer.map(|node| node.qualified_name.clone()),
-                Some("Face0::render".to_string())
+        let walked = n.min(WALK_BUDGET);
+        for first in [true, false] {
+            reset_steps();
+            let answer = match_enclosing_scope_member(&reference, &candidates, &ctx);
+            let taken = steps();
+            // Within the budget the first interface declaring it answers;
+            // past it the call is left to the ranking.
+            if n <= WALK_BUDGET {
+                assert_eq!(
+                    answer.map(|node| node.qualified_name.clone()),
+                    Some("Face0::render".to_string())
+                );
+            } else {
+                assert!(answer.is_none(), "{n}");
+            }
+            // The first call climbs the supertypes (each read once, every
+            // level's types visited once); every call reads the candidates
+            // into chains, its short line, its scopes and the supertypes
+            // walked, at most the budget.
+            let climb = if first { 2 * walked + 2 } else { 0 };
+            assert!(
+                taken <= candidates.len() + walked + climb + 128,
+                "{n} (first call {first}): {taken} steps"
             );
-        } else {
-            assert!(answer.is_none(), "{n}");
         }
-        // The candidates read into the map, the line, the scopes and at
-        // most the budget of supertypes.
-        assert!(
-            taken <= candidates.len() + 2 * WALK_BUDGET + 5 * RECEIVER_WINDOW + 16,
-            "{n}: {taken} steps"
-        );
     }
 }
 
@@ -872,5 +878,56 @@ fn c_c_plus_plus_and_objective_c_take_no_part() {
     }
     for language in WALK_LANGUAGES {
         assert!(walks_language(language));
+    }
+}
+
+#[test]
+fn a_long_qualified_name_is_walked_at_most_the_scope_budget_deep() {
+    let j = Language::Java;
+    for segments in [10, 100, 1000] {
+        let package = (0..segments)
+            .map(|i| format!("p{i}"))
+            .collect::<Vec<_>>()
+            .join("::");
+        let kid = format!("{package}::Kid");
+        let ctx = Ctx::default()
+            .file(
+                "K.java",
+                "class Kid {\n  String show() { return render(); }\n}\n",
+            )
+            .with(node(NodeKind::Class, &kid, "K.java", (1, 3), j))
+            .with(node(
+                NodeKind::Method,
+                &format!("{kid}::show"),
+                "K.java",
+                (2, 2),
+                j,
+            ))
+            .with(node(NodeKind::Class, "q::Util", "Q.java", (1, 1), j))
+            .with(node(
+                NodeKind::Method,
+                "q::Util::render",
+                "Q.java",
+                (1, 1),
+                j,
+            ))
+            .with(node(NodeKind::Class, "r::Util", "R.java", (1, 1), j))
+            .with(node(
+                NodeKind::Method,
+                "r::Util::render",
+                "R.java",
+                (1, 1),
+                j,
+            ));
+        let reference = call(&ctx, &format!("{kid}::show"), "render", 2, 25);
+        for candidates in both_orders(&ctx, "render") {
+            reset_steps();
+            assert!(match_enclosing_scope_member(&reference, &candidates, &ctx).is_none());
+            assert!(
+                steps() <= candidates.len() + SCOPE_BUDGET + 128,
+                "{segments}: {} steps",
+                steps()
+            );
+        }
     }
 }

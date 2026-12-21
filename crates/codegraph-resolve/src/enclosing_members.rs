@@ -22,10 +22,10 @@
 //! (the C++ implicit-`this` lookup opens them).
 //!
 //! Work per call is bounded: the line is read within [`RECEIVER_WINDOW`]
-//! bytes of the call's column, the walk visits at most [`WALK_BUDGET`]
-//! supertypes, each type's supertypes and head are read once a pass
-//! ([`crate::name_matcher::NameMatcherTables`]), and the candidates are
-//! read once into a map by owner. Past either bound the call keeps the
+//! bytes of the call's column; each type's supertypes, at most
+//! [`WALK_BUDGET`] of them, and its head are read once a pass
+//! ([`crate::name_matcher::NameMatcherTables`]); and the candidates are read
+//! once into chains by owner. Past either bound the call keeps the
 //! ranking's answer.
 
 use std::collections::{HashMap, HashSet};
@@ -98,9 +98,14 @@ fn mode(language: Language) -> Option<Mode> {
 /// (bytes). Past it the receiver is unknown.
 pub(crate) const RECEIVER_WINDOW: usize = 4096;
 
-/// The most supertypes one call's walk visits. Past it the call keeps the
-/// ranking's answer.
+/// The most supertypes one type's walk reads. Past it a call that found no
+/// class's member among them keeps the ranking's answer.
 pub(crate) const WALK_BUDGET: usize = 1024;
+
+/// The most scopes, innermost first, one call's walk reads: a qualified name
+/// can hold many more (a package written with hundreds of segments), and a
+/// member the walk reaches is in a type around the call.
+pub(crate) const SCOPE_BUDGET: usize = 64;
 
 /// How many levels up the supertypes are climbed (upstream's `depth < 4`).
 const SUPERTYPE_LEVELS: usize = 4;
@@ -367,7 +372,7 @@ pub(crate) fn match_enclosing_scope_member(
         return None;
     }
     let members = Members::of(name, candidates);
-    if members.by_owner.is_empty() {
+    if members.is_empty() {
         return None;
     }
     let walk = Walk {
@@ -382,48 +387,77 @@ pub(crate) fn match_enclosing_scope_member(
 
 /// The candidates declared directly in a type or scope, by the qualified
 /// name of what declares them, read once: a ubiquitous name brings hundreds,
-/// and the walk asks about several scopes and supertypes.
+/// and the walk asks about several scopes and supertypes. Each owner's
+/// candidates are a chain through `next`, in the candidates' order, so
+/// reading them allocates nothing per owner.
 struct Members<'c> {
-    by_owner: HashMap<&'c str, Vec<&'c Arc<Node>>>,
+    candidates: &'c [Arc<Node>],
+    /// Each owner's first and last candidate.
+    chains: HashMap<&'c str, (u32, u32)>,
+    /// The candidate after each in its owner's chain, `u32::MAX` at the end.
+    next: Vec<u32>,
 }
 
 impl<'c> Members<'c> {
     fn of(name: &str, candidates: &'c [Arc<Node>]) -> Self {
-        let mut by_owner: HashMap<&'c str, Vec<&'c Arc<Node>>> = HashMap::new();
         step!(candidates.len());
-        for candidate in candidates {
+        let mut chains: HashMap<&'c str, (u32, u32)> = HashMap::with_capacity(candidates.len());
+        let mut next = vec![u32::MAX; candidates.len()];
+        for (at, candidate) in candidates.iter().enumerate() {
+            let Ok(at) = u32::try_from(at) else {
+                break;
+            };
             let Some(cut) = candidate.qualified_name.rfind("::").filter(|&cut| cut > 0) else {
                 continue;
             };
             if &candidate.qualified_name[cut + 2..] != name {
                 continue;
             }
-            by_owner
+            chains
                 .entry(&candidate.qualified_name[..cut])
-                .or_default()
-                .push(candidate);
+                .and_modify(|(_, last)| {
+                    next[*last as usize] = at;
+                    *last = at;
+                })
+                .or_insert((at, at));
         }
-        // Whatever a scope declares under the name shadows the scopes
-        // outside it, but a method is the likelier target when both exist
-        // (a stable sort, so the candidates' order is kept within each).
-        for found in by_owner.values_mut() {
-            found.sort_by_key(|node| !matches!(node.kind, NodeKind::Method | NodeKind::Function));
+        Self {
+            candidates,
+            chains,
+            next,
         }
-        Self { by_owner }
     }
 
-    /// What `owner` declares under the name, callables first. `Owner::Owner`
-    /// is a constructor: a bare `Owner(…)` builds an instance, it calls no
-    /// inherited or enclosing member.
-    fn of_owner(&self, owner: &str, name: &str) -> &[&'c Arc<Node>] {
-        if owner == name
+    fn is_empty(&self) -> bool {
+        self.chains.is_empty()
+    }
+
+    /// What `owner` declares under the name: its methods and functions
+    /// first, as a method is the likelier target where a scope also
+    /// declares a value of the name, each kind in the candidates' order.
+    /// `Owner::Owner` is a constructor: a bare `Owner(…)` builds an instance,
+    /// it calls no inherited or enclosing member.
+    fn of_owner<'m>(&'m self, owner: &str, name: &str) -> impl Iterator<Item = &'c Arc<Node>> + 'm {
+        let constructor = owner == name
             || owner
                 .strip_suffix(name)
-                .is_some_and(|rest| rest.ends_with("::"))
-        {
-            return &[];
-        }
-        self.by_owner.get(owner).map_or(&[], Vec::as_slice)
+                .is_some_and(|rest| rest.ends_with("::"));
+        let first = if constructor {
+            None
+        } else {
+            self.chains.get(owner).map(|&(first, _)| first)
+        };
+        let chain = move || {
+            std::iter::successors(first, move |&at| {
+                Some(self.next[at as usize]).filter(|&next| next != u32::MAX)
+            })
+            .map(move |at| &self.candidates[at as usize])
+        };
+        let callable =
+            |node: &&Arc<Node>| matches!(node.kind, NodeKind::Method | NodeKind::Function);
+        chain()
+            .filter(callable)
+            .chain(chain().filter(move |node| !callable(node)))
     }
 }
 
@@ -439,8 +473,7 @@ struct Walk<'w> {
 impl Walk<'_> {
     /// The scopes ending at each of `ends` in `qualified`, innermost first.
     fn run(&self, qualified: &str, ends: &[usize]) -> Option<Arc<Node>> {
-        let mut budget = WALK_BUDGET;
-        for (index, &end) in ends.iter().enumerate().rev() {
+        for (index, &end) in ends.iter().enumerate().rev().take(SCOPE_BUDGET) {
             step!(1);
             let scope = &qualified[..end];
             let simple = match index.checked_sub(1) {
@@ -454,7 +487,7 @@ impl Walk<'_> {
                 if self.receiver != Receiver::Bare {
                     continue;
                 }
-                if let Some(local) = self.members.of_owner(scope, self.name).iter().find(|node| {
+                if let Some(local) = self.members.of_owner(scope, self.name).find(|node| {
                     node.file_path == self.reference.file_path
                         && matches!(node.kind, NodeKind::Method | NodeKind::Function)
                 }) {
@@ -470,7 +503,8 @@ impl Walk<'_> {
             // The declaration of the scope the call sits in, else the only
             // one: a bare call past a type it cannot place stops.
             let decl = self.declaration_of(&types)?;
-            if let Some(inherited) = self.inherited(&decl, &mut budget)? {
+            let ancestry = ancestry_of(&decl, self.context);
+            if let Some(inherited) = self.inherited(&ancestry)? {
                 return Some(inherited);
             }
             // `this`/`self`/`super` is the innermost instance; outer classes
@@ -481,9 +515,7 @@ impl Walk<'_> {
             // A supertype outside the index (an Android `View`, the listener
             // an anonymous class implements) may declare the name, and it
             // would win over the outer class: stop rather than guess past it.
-            if supertype_nodes(&decl, self.context).is_empty()
-                && declares_supertype(&decl, simple, self.context)
-            {
+            if ancestry.direct == 0 && declares_supertype(&decl, simple, self.context) {
                 return None;
             }
         }
@@ -506,15 +538,20 @@ impl Walk<'_> {
     /// The scope's own member: the caller's file's first; another file's
     /// only when one type in the index carries the scope's name.
     fn pick(&self, scope: &str, types: &[Arc<Node>]) -> Option<Arc<Node>> {
-        let found = self.members.of_owner(scope, self.name);
-        if let Some(local) = found
-            .iter()
+        if let Some(local) = self
+            .members
+            .of_owner(scope, self.name)
             .find(|node| node.file_path == self.reference.file_path)
         {
             return Some(Arc::clone(local));
         }
         (types.len() == 1)
-            .then(|| found.first().map(|node| Arc::clone(node)))
+            .then(|| {
+                self.members
+                    .of_owner(scope, self.name)
+                    .next()
+                    .map(Arc::clone)
+            })
             .flatten()
     }
 
@@ -535,72 +572,101 @@ impl Walk<'_> {
             .cloned()
     }
 
-    /// The member `decl` inherits through its resolved `extends` and
-    /// `implements` edges, breadth first, at most [`SUPERTYPE_LEVELS`]
-    /// levels up: the members of the very types it extends, never those of
-    /// another type of the same name. A class's member wins over an
-    /// interface's or an abstract declaration, which answers only when no
-    /// class further up implements it; a `super.` call reaches neither.
-    /// `Some(None)` when none has it, `None` when the walk ran past its
-    /// budget.
-    fn inherited(&self, decl: &Arc<Node>, budget: &mut usize) -> Option<Option<Arc<Node>>> {
-        let mut seen: HashSet<String> = HashSet::from([decl.id.clone()]);
-        let mut frontier: Vec<Arc<Node>> = vec![Arc::clone(decl)];
+    /// The member a type inherits through its resolved `extends` and
+    /// `implements` edges ([`Ancestry`]): the members of the very types it
+    /// extends, never those of another type of the same name. A class's
+    /// member wins over an interface's or an abstract declaration, which
+    /// answers only when no class further up implements it; a `super.` call
+    /// reaches neither. `Some(None)` when none has it, `None` when the walk
+    /// was cut at its budget before a class's member was found.
+    fn inherited(&self, ancestry: &Ancestry) -> Option<Option<Arc<Node>>> {
         let mut declared: Option<Arc<Node>> = None;
-        for _ in 0..SUPERTYPE_LEVELS {
-            if frontier.is_empty() {
-                break;
+        for supertype in &ancestry.types {
+            step!(1);
+            if supertype.name == self.name {
+                continue;
             }
-            let mut next = Vec::new();
-            for from in &frontier {
-                step!(1);
-                for supertype in supertype_nodes(from, self.context).iter() {
-                    step!(1);
-                    *budget = budget.checked_sub(1)?;
-                    if !seen.insert(supertype.id.clone()) {
-                        continue;
-                    }
-                    next.push(Arc::clone(supertype));
-                    if supertype.name == self.name {
-                        continue;
-                    }
-                    let declares_only =
-                        matches!(supertype.kind, NodeKind::Interface | NodeKind::Protocol);
-                    let Some(found) = self
-                        .members
-                        .of_owner(&supertype.qualified_name, self.name)
-                        .iter()
-                        .find(|node| {
-                            node.file_path == supertype.file_path
-                                && !(self.receiver == Receiver::Super
-                                    && (node.is_abstract || declares_only))
-                        })
-                    else {
-                        continue;
-                    };
-                    if !declares_only && !found.is_abstract {
-                        return Some(Some(Arc::clone(found)));
-                    }
-                    if declared.is_none() {
-                        declared = Some(Arc::clone(found));
-                    }
-                }
+            let declares_only = matches!(supertype.kind, NodeKind::Interface | NodeKind::Protocol);
+            let Some(found) = self
+                .members
+                .of_owner(&supertype.qualified_name, self.name)
+                .find(|node| {
+                    node.file_path == supertype.file_path
+                        && !(self.receiver == Receiver::Super
+                            && (node.is_abstract || declares_only))
+                })
+            else {
+                continue;
+            };
+            if !declares_only && !found.is_abstract {
+                return Some(Some(Arc::clone(found)));
             }
-            frontier = next;
+            if declared.is_none() {
+                declared = Some(Arc::clone(found));
+            }
+        }
+        if ancestry.cut {
+            return None;
         }
         Some(declared)
     }
 }
 
-/// The supertypes `type_decl`'s resolved edges lead to, in the order its
-/// clauses write them, read once a pass.
-fn supertype_nodes(type_decl: &Node, context: &dyn ResolutionContext) -> Arc<Vec<Arc<Node>>> {
+/// The supertypes a type's resolved `extends` and `implements` edges lead
+/// to, breadth first, at most [`SUPERTYPE_LEVELS`] levels up, each once, in
+/// the order the clauses write them, read once a pass: a call walks them in
+/// this order.
+#[derive(Debug, Default)]
+pub(crate) struct Ancestry {
+    /// The supertypes, at most [`WALK_BUDGET`] of them.
+    types: Vec<Arc<Node>>,
+    /// How many of them the type's own edges lead to.
+    direct: usize,
+    /// Whether the walk had more than [`WALK_BUDGET`].
+    cut: bool,
+}
+
+/// `type_decl`'s [`Ancestry`], read once a pass.
+fn ancestry_of(type_decl: &Node, context: &dyn ResolutionContext) -> Arc<Ancestry> {
     if !context.reads_supertype_nodes() {
-        return Arc::new(Vec::new());
+        return Arc::new(Ancestry::default());
     }
     context
         .name_matcher_tables()
-        .supertype_nodes(&type_decl.id, || context.get_supertype_nodes(&type_decl.id))
+        .ancestry(&type_decl.id, || climb(type_decl, context))
+}
+
+/// The breadth-first walk of [`Ancestry`].
+fn climb(type_decl: &Node, context: &dyn ResolutionContext) -> Ancestry {
+    let mut ancestry = Ancestry::default();
+    let mut seen: HashSet<String> = HashSet::from([type_decl.id.clone()]);
+    let mut frontier: Vec<Arc<Node>> = vec![Arc::new(type_decl.clone())];
+    for level in 0..SUPERTYPE_LEVELS {
+        let mut next = Vec::new();
+        for from in &frontier {
+            step!(1);
+            for supertype in context.get_supertype_nodes(&from.id) {
+                step!(1);
+                if !seen.insert(supertype.id.clone()) {
+                    continue;
+                }
+                if ancestry.types.len() == WALK_BUDGET {
+                    ancestry.cut = true;
+                    return ancestry;
+                }
+                ancestry.types.push(Arc::clone(&supertype));
+                if level == 0 {
+                    ancestry.direct += 1;
+                }
+                next.push(supertype);
+            }
+        }
+        frontier = next;
+        if frontier.is_empty() {
+            break;
+        }
+    }
+    ancestry
 }
 
 /// Whether `decl`'s head names a supertype: an anonymous class always has

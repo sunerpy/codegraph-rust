@@ -736,6 +736,32 @@ fn moved_dependent_supertypes(
     Ok(moved)
 }
 
+/// The most sites of parked calls a file is retried at before it is
+/// re-resolved whole: matching sites to a file's references is read site by
+/// site, so a file with thousands of them goes whole instead, which reads
+/// each reference once.
+const PARKED_SITES_PER_FILE: usize = 1024;
+
+/// The retries of `parked` calls, by file: at their sites, or the whole
+/// file (`site: None`) past [`PARKED_SITES_PER_FILE`].
+fn parked_sites(parked: BTreeMap<String, Vec<ReferenceSite>>) -> Vec<FileReferenceSite> {
+    let mut out = Vec::new();
+    for (file_path, sites) in parked {
+        if sites.len() > PARKED_SITES_PER_FILE {
+            out.push(FileReferenceSite {
+                file_path,
+                site: None,
+            });
+            continue;
+        }
+        out.extend(sites.into_iter().map(|site| FileReferenceSite {
+            file_path: file_path.clone(),
+            site: Some(site),
+        }));
+    }
+    out
+}
+
 /// Read what this lane calls for, after every changed file is re-extracted
 /// (the store holds the new nodes; the rows are still the old ones). With
 /// `bootstrap`, every row is rebuilt from disk instead and every file a walk
@@ -1093,6 +1119,7 @@ fn spread(
         .collect();
     if !walked.is_empty() && !refresh.names.is_empty() {
         let names: Vec<String> = refresh.names.iter().cloned().collect();
+        let mut parked: BTreeMap<String, Vec<ReferenceSite>> = BTreeMap::new();
         for reference in store.unresolved_refs_by_names(&names)? {
             if reference.reference_kind != EdgeKind::Calls
                 || !unchanged(&reference.file_path)
@@ -1109,16 +1136,17 @@ fn spread(
                 .split("::")
                 .any(|segment| walked.contains(&(language, segment)))
             {
-                refresh.sites.push(FileReferenceSite {
-                    file_path: reference.file_path,
-                    site: Some(ReferenceSite {
+                parked
+                    .entry(reference.file_path)
+                    .or_default()
+                    .push(ReferenceSite {
                         from_node_id: reference.from_node_id,
                         line: reference.line,
                         col: reference.col,
-                    }),
-                });
+                    });
             }
         }
+        refresh.sites.extend(parked_sites(parked));
     }
     refresh.python_receivers = receivers
         .iter()
@@ -1234,6 +1262,37 @@ mod tests {
         );
         let names: Vec<String> = seeds(&changes).into_iter().map(|(_, name)| name).collect();
         assert_eq!(names, ["Gone", "Moved", "New"]);
+    }
+
+    #[test]
+    fn parked_calls_past_the_limit_send_their_file_whole() {
+        let site = |line: i64| ReferenceSite {
+            from_node_id: "method:a".to_string(),
+            line,
+            col: 4,
+        };
+        let mut parked = BTreeMap::new();
+        parked.insert(
+            "few.py".to_string(),
+            (0..PARKED_SITES_PER_FILE as i64)
+                .map(site)
+                .collect::<Vec<_>>(),
+        );
+        parked.insert(
+            "many.py".to_string(),
+            (0..=PARKED_SITES_PER_FILE as i64)
+                .map(site)
+                .collect::<Vec<_>>(),
+        );
+        let out = parked_sites(parked);
+        assert_eq!(out.len(), PARKED_SITES_PER_FILE + 1);
+        assert!(
+            out[..PARKED_SITES_PER_FILE]
+                .iter()
+                .all(|retry| retry.file_path == "few.py" && retry.site.is_some())
+        );
+        assert_eq!(out[PARKED_SITES_PER_FILE].file_path, "many.py");
+        assert!(out[PARKED_SITES_PER_FILE].site.is_none());
     }
 
     #[test]
