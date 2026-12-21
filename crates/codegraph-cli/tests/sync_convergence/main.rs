@@ -4860,6 +4860,32 @@ fn rust_module_rows_that_keep_no_order_of_uses_are_rebuilt_as_two_uses_of_one_na
     }
 }
 
+/// A `codegraph sync` whose edit moves a Dart library's parts prints on
+/// stderr only what any sync prints there: its progress and, asked for, its
+/// phase timings. Nothing names the library's files, with a pubspec.yaml or
+/// without one.
+#[test]
+fn a_dart_library_losing_a_part_syncs_with_no_debug_output() {
+    let name = "a_dart_library_losing_a_part_syncs_with_no_debug_output";
+    for case in [
+        cases::dart_part_leaves_its_library_with_its_private_name(),
+        cases::dart_part_moves_to_another_library_with_its_private_name(),
+    ] {
+        run_case_observing(name, &case, &[], |syncs| {
+            let stderr = syncs.cli_stderr;
+            let noise: Vec<&str> = stderr
+                .lines()
+                .filter(|line| !line.starts_with("codegraph-phase\t"))
+                .filter(|line| line.contains("DBG") || line.contains("lib/"))
+                .collect();
+            assert!(
+                noise.is_empty(),
+                "[{name}] `codegraph sync` printed debug lines {noise:?}\n--- stderr\n{stderr}"
+            );
+        });
+    }
+}
+
 #[test]
 fn sync_matrix_covers_every_extracted_language() {
     let mut running = BTreeMap::<&str, Vec<&str>>::new();
