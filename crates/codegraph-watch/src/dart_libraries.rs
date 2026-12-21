@@ -465,6 +465,7 @@ pub(crate) fn dart_library_refresh(
         // private names of a file the sync changed, added or removed are the
         // store's new ones or none, not what it declared before, so then the
         // files that stay re-resolve whole.
+        let mut joined_or_left: BTreeSet<String> = BTreeSet::new();
         for library in &libraries {
             let (old, new) = (
                 before.library_members(library, &context),
@@ -474,6 +475,12 @@ pub(crate) fn dart_library_refresh(
                 continue;
             }
             let moved: BTreeSet<&String> = old.symmetric_difference(&new).collect();
+            joined_or_left.extend(
+                moved
+                    .iter()
+                    .filter(|path| is_dart_path(path) && !removed.contains(path.as_str()))
+                    .map(|path| (*path).clone()),
+            );
             for path in &moved {
                 if unchanged(path) && is_dart_path(path) {
                     refresh.files.insert((*path).clone());
@@ -581,6 +588,23 @@ pub(crate) fn dart_library_refresh(
         for file in &refresh.files {
             types.extend(store.inheritance_ref_names_in_file(file)?);
         }
+        // A `_` type is its library's with a pubspec.yaml or without one
+        // (upstream #2832), which `reach_of` reads only with one: a subclass
+        // whose `extends` / `with` / `implements` names a private type a file
+        // that joined or left its library declares, or that names one in a
+        // file that joined or left, gains or loses that type's members, in
+        // the files that stay and in every importer.
+        for file in &joined_or_left {
+            types.extend(store.inheritance_ref_names_in_file(file)?);
+            for node in store.nodes_by_file_path(file)? {
+                if node.name.starts_with('_')
+                    && is_dart_library_decl(&node)
+                    && codegraph_resolve::dart_scope::is_dart_type_kind(node.kind)
+                {
+                    types.insert(node.name);
+                }
+            }
+        }
         let mut through: BTreeSet<String> = BTreeSet::new();
         for name in &types {
             let decls: Vec<String> = context
@@ -599,6 +623,9 @@ pub(crate) fn dart_library_refresh(
                     decls.iter().any(|decl| {
                         before.reach_of(file, decl, name, &context)
                             != after.reach_of(file, decl, name, &context)
+                            || (name.starts_with('_')
+                                && before.private_visible(file, decl, &context)
+                                    != after.private_visible(file, decl, &context))
                     })
                 });
             if moved {
