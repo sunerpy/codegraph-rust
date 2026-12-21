@@ -480,12 +480,17 @@ fn derivations_of_file(store: &Store, path: &str) -> Result<Vec<Derivation>> {
 
 /// The base written at `line` (1-based) and byte column `col` of `text`
 /// (`ns::Base` of `public ns::Base<T>`), its template arguments left out.
+#[cfg(test)]
 fn base_written_at(text: &str, line: i64, col: i64) -> Option<String> {
-    let line = text
-        .split('\n')
-        .nth(usize::try_from(line).ok()?.checked_sub(1)?)?;
-    // The text is read up to the line.
-    step!(line.as_ptr() as usize - text.as_ptr() as usize);
+    base_written_in(
+        text.split('\n')
+            .nth(usize::try_from(line).ok()?.checked_sub(1)?)?,
+        col,
+    )
+}
+
+/// [`base_written_at`] of the base at byte column `col` of the line `line`.
+fn base_written_in(line: &str, col: i64) -> Option<String> {
     let rest = line.get(usize::try_from(col).ok()?..)?;
     let bytes = rest.as_bytes();
     let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
@@ -540,6 +545,40 @@ fn base_written_at(text: &str, line: i64, col: i64) -> Option<String> {
     }
     let last = path.rsplit("::").next().unwrap_or_default();
     (!last.is_empty()).then_some(path)
+}
+
+/// A base's file as the declared-type lane reads it for its bases: its
+/// text, where each of its lines starts, and its usings, read once for all
+/// of them.
+struct BaseText {
+    text: String,
+    starts: Vec<usize>,
+    usings: std::cell::OnceCell<Usings>,
+}
+
+impl BaseText {
+    fn of(text: String) -> Self {
+        step!(text.len());
+        let starts = std::iter::once(0)
+            .chain(text.match_indices('\n').map(|(at, _)| at + 1))
+            .collect();
+        Self {
+            text,
+            starts,
+            usings: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// Line `line` (1-based), as `split('\n')` parts the text.
+    fn line(&self, line: i64) -> Option<&str> {
+        let index = usize::try_from(line).ok()?.checked_sub(1)?;
+        let start = *self.starts.get(index)?;
+        let end = self
+            .starts
+            .get(index + 1)
+            .map_or(self.text.len(), |next| next - 1);
+        Some(&self.text[start..end])
+    }
 }
 
 /// What one sync changed that C/C++ resolution in other files reads.
@@ -809,13 +848,6 @@ impl CppChanges {
             .iter()
             .chain(self.derivations_after.values().flatten())
             .collect();
-        let mut texts: HashMap<String, Option<String>> = HashMap::new();
-        let mut text_of = |path: &str| -> Option<String> {
-            texts
-                .entry(path.to_string())
-                .or_insert_with(|| read(path))
-                .clone()
-        };
         // A type that came or went under any name, with the classes deriving
         // from it (whose base's lookup may find it, or no longer) and the
         // aliases naming it.
@@ -847,42 +879,50 @@ impl CppChanges {
                     members,
                 });
         }
-        // Each base's file's usings, read once.
-        let mut usings: HashMap<String, Usings> = HashMap::new();
-        declared.close(&bases, &aliases, Some(&lookups), &mut |target, base| {
+        // Each base's file read once for all its bases ([`BaseText`]).
+        let mut base_texts: HashMap<String, Option<BaseText>> = HashMap::new();
+        declared.close(&bases, &aliases, Some(&lookups), &mut |targets, base| {
             step!(1);
-            // A base whose edge reaches the type, or reaches nothing; once
-            // the type comes, one that may find it instead.
-            if !target.narrowable
-                || base.target.is_none()
-                || base.target.as_deref() == Some(target.qualified.as_str())
+            if targets.targets.is_empty() {
+                return false;
+            }
+            // A base whose edge reaches a type of its name, or reaches
+            // nothing; once a type comes, one that may find it instead.
+            if targets.wide
+                || base
+                    .target
+                    .as_deref()
+                    .is_none_or(|reached| targets.qualified.contains(reached))
             {
                 return true;
             }
-            if !target.came {
+            let came = targets.came();
+            if came.all.is_empty() {
                 return false;
             }
-            let Some(text) = text_of(&base.file) else {
+            if !base_texts.contains_key(&base.file) {
+                let text = read(&base.file).map(BaseText::of);
+                base_texts.insert(base.file.clone(), text);
+            }
+            let Some(text) = &base_texts[&base.file] else {
                 return true;
             };
-            // The text is copied.
-            step!(text.len());
             // What the text writes at the base's column, when it names the
             // base the store holds (a parser's recovery may name another).
-            let Some(written) = base_written_at(&text, base.line, base.col)
+            let Some(written) = text
+                .line(base.line)
+                .and_then(|line| base_written_in(line, base.col))
                 .filter(|written| base_name(written) == base.base_name)
             else {
                 return true;
             };
-            lookups.may_find(
-                target,
+            lookups.may_find_any(
+                came,
                 &written,
                 parent_scope(&base.class),
                 &base.file,
                 base.line,
-                usings
-                    .entry(base.file.clone())
-                    .or_insert_with(|| usings_of(&text)),
+                text.usings.get_or_init(|| usings_of(&text.text)),
                 Some(base.class.as_str()),
             )
         });
@@ -928,8 +968,13 @@ impl CppChanges {
                     members: members.clone(),
                 });
             }
-            seeds.close(&bases, &aliases, None, &mut |target, base| {
-                !target.narrowable || base.target.as_deref() == Some(target.qualified.as_str())
+            seeds.close(&bases, &aliases, None, &mut |targets, base| {
+                step!(1);
+                targets.wide
+                    || base
+                        .target
+                        .as_deref()
+                        .is_some_and(|reached| targets.qualified.contains(reached))
             });
         }
         Ok(Touched {
@@ -1291,7 +1336,7 @@ impl Seeds {
         bases: &[&Derivation],
         aliases: &[(String, String, String)],
         owners: Option<&Lookups>,
-        base_joins: &mut dyn FnMut(&Target, &Derivation) -> bool,
+        base_joins: &mut dyn FnMut(&NameTargets<'_>, &Derivation) -> bool,
     ) {
         // What may join once a name opens: the bases of that name, and the
         // aliases whose declarations write it.
@@ -1314,7 +1359,11 @@ impl Seeds {
             }
         }
         // One pass over them all, each told by what is open and by the
-        // targets, then each name that opens joins what it may, once.
+        // targets of its name (indexed once for all the bases and aliases
+        // naming them, [`AliasTargets`]), then each name that opens joins
+        // what it may, once.
+        let targets = &self.targets;
+        let mut told = AliasTargets::new(targets);
         let mut opened: Vec<String> = self.open.iter().cloned().collect();
         for base in bases {
             step!(1);
@@ -1322,18 +1371,14 @@ impl Seeds {
                 continue;
             }
             let joins = self.open.contains(&base.base_name)
-                || self
-                    .targets
-                    .get(&base.base_name)
-                    .is_some_and(|targets| targets.iter().any(|target| base_joins(target, base)));
+                || targets
+                    .get_key_value(base.base_name.as_str())
+                    .is_some_and(|(name, _)| base_joins(told.name(name), base));
             if joins {
                 self.open.insert(base.class_name.clone());
                 opened.push(base.class_name.clone());
             }
         }
-        // The targets of the names the aliases write, indexed once for all
-        // of them ([`AliasTargets`]).
-        let mut told = AliasTargets::new(&self.targets);
         for (qualified, name, declaration) in aliases {
             step!(1);
             if self.contains(name) {
@@ -2771,6 +2816,94 @@ fn is_plain_path(qualified: &str) -> bool {
         })
 }
 
+/// Narrowable targets a class lookup may find, as
+/// [`Lookups::may_find_any`] reads them: all of them, and when there are
+/// more than a few, the plain ones ([`is_plain_path`]) indexed by what
+/// a lookup compares (those a header declares, and those only sources
+/// declare, by source), the odd ones aside. Built once for many lookups,
+/// in proportion to the targets and their names.
+#[derive(Debug, Default)]
+struct FindTargets<'s> {
+    all: Vec<&'s Target>,
+    header: FindIndex<'s>,
+    sources: HashMap<&'s str, FindIndex<'s>>,
+    odd: Vec<&'s Target>,
+}
+
+/// [`FindTargets`]' plain targets that one file sees.
+#[derive(Debug, Default)]
+struct FindIndex<'s> {
+    any: bool,
+    macro_prefixed: bool,
+    /// Each one's qualified name, with whether it is a global class.
+    qualified: HashMap<&'s str, bool>,
+    /// The tails at a `::` of their qualified names (each name one).
+    tails: HashSet<&'s str>,
+    /// The longest qualified name.
+    longest: usize,
+    /// The namespaces or classes they are in (none global), and the tails
+    /// of those.
+    enclosings: HashSet<&'s str>,
+    enclosing_tails: HashSet<&'s str>,
+    /// A global one, and one in a namespace or class.
+    global: bool,
+    nested: bool,
+}
+
+impl<'s> FindIndex<'s> {
+    fn add(&mut self, target: &'s Target) {
+        step!(1);
+        let qualified = target.qualified.as_str();
+        let enclosing = parent_scope(qualified);
+        self.any = true;
+        self.macro_prefixed |= target.macro_prefixed;
+        self.qualified.insert(qualified, enclosing.is_empty());
+        self.longest = self.longest.max(qualified.len());
+        let tails = |set: &mut HashSet<&'s str>, path: &'s str| {
+            set.insert(path);
+            for (at, _) in path.match_indices("::") {
+                step!(1);
+                set.insert(&path[at + 2..]);
+            }
+        };
+        tails(&mut self.tails, qualified);
+        if enclosing.is_empty() {
+            self.global = true;
+        } else {
+            self.nested = true;
+            self.enclosings.insert(enclosing);
+            tails(&mut self.enclosing_tails, enclosing);
+        }
+    }
+}
+
+impl<'s> FindTargets<'s> {
+    fn of(targets: impl Iterator<Item = &'s Target>) -> Self {
+        let mut out = Self {
+            all: targets.collect(),
+            ..Self::default()
+        };
+        if out.all.len() <= SCOPES_COMPARED {
+            return out;
+        }
+        for &target in &out.all {
+            if !is_plain_path(&target.qualified) {
+                out.odd.push(target);
+            } else if target.files.iter().any(|path| !is_source_file(path)) {
+                out.header.add(target);
+            } else {
+                let mut files: Vec<&str> = target.files.iter().map(String::as_str).collect();
+                files.sort_unstable();
+                files.dedup();
+                for file in files {
+                    out.sources.entry(file).or_default().add(target);
+                }
+            }
+        }
+        out
+    }
+}
+
 /// What [`Seeds::close`] tells an alias by of one name's targets, built
 /// once for every alias writing the name.
 #[derive(Debug, Default)]
@@ -2787,11 +2920,18 @@ struct NameTargets<'s> {
     tails: HashSet<&'s str>,
     /// The narrowable ones that are no plain path, told one by one.
     odd: Vec<&'s str>,
+    /// All of them, and the narrowable ones that came, indexed for a class
+    /// lookup on first use ([`Self::came`]).
+    targets: &'s [Target],
+    came: std::cell::OnceCell<FindTargets<'s>>,
 }
 
 impl<'s> NameTargets<'s> {
     fn of(targets: &'s [Target]) -> Self {
-        let mut out = Self::default();
+        let mut out = Self {
+            targets,
+            ..Self::default()
+        };
         for target in targets {
             step!(1);
             if !target.narrowable {
@@ -2812,6 +2952,17 @@ impl<'s> NameTargets<'s> {
             }
         }
         out
+    }
+
+    /// The narrowable targets that came, for [`Lookups::may_find_any`].
+    fn came(&self) -> &FindTargets<'s> {
+        self.came.get_or_init(|| {
+            FindTargets::of(
+                self.targets
+                    .iter()
+                    .filter(|target| target.narrowable && target.came),
+            )
+        })
     }
 }
 
@@ -3409,6 +3560,181 @@ impl Lookups {
         // Otherwise only the only-namesake fallback may: when no scope
         // around the site holds one, nor a using spells one.
         !(scopes.iter().any(|at| held_at(at)) || held_through_usings())
+    }
+
+    /// Whether the lookup of [`Self::may_find`] may find one of `targets`
+    /// (each narrowable), or find it no more: a few told one by one, more
+    /// by what the lookup reads, looked up in their index ([`FindIndex`]):
+    /// those a header declares, which every file sees, and those only the
+    /// lookup's file declares. In proportion to what the lookup reads (the
+    /// written path, the scopes around the site, the file's usings), not
+    /// to the targets.
+    #[allow(clippy::too_many_arguments)]
+    fn may_find_any(
+        &self,
+        targets: &FindTargets<'_>,
+        written: &str,
+        scope: &str,
+        file: &str,
+        line: i64,
+        usings: &Usings,
+        exclude: Option<&str>,
+    ) -> bool {
+        let one_by_one = |targets: &[&Target]| {
+            targets.iter().any(|target| {
+                step!(1);
+                self.may_find(target, written, scope, file, line, usings, exclude)
+            })
+        };
+        if targets.all.len() <= SCOPES_COMPARED {
+            return one_by_one(&targets.all);
+        }
+        if one_by_one(&targets.odd) {
+            return true;
+        }
+        let indexes: Vec<&FindIndex<'_>> = std::iter::once(&targets.header)
+            .chain(targets.sources.get(file))
+            .filter(|index| index.any)
+            .collect();
+        if indexes.is_empty() {
+            return false;
+        }
+        step!(written.len() + scope.len());
+        let global = written.trim_start().starts_with("::");
+        let segments: Vec<&str> = written
+            .split("::")
+            .map(str::trim)
+            .filter(|segment| !segment.is_empty())
+            .collect();
+        let Some(&name) = segments.last() else {
+            return true;
+        };
+        // Where a `::` ends in `text`, with its start (0) first.
+        fn tails(text: &str) -> impl Iterator<Item = usize> + '_ {
+            let bytes = text.as_bytes();
+            (0..=bytes.len()).filter(move |&at| at == 0 || (at >= 2 && &bytes[at - 2..at] == b"::"))
+        }
+        if segments.len() > 1 || global {
+            let path = segments.join("::");
+            if self.namespace_aliases.contains(segments[0])
+                || usings.aliases.contains(segments[0])
+                || (!global && usings.names.contains(segments[0]))
+            {
+                return true;
+            }
+            // `ends_in(qualified, path)`, `ends_in(path, qualified)`.
+            return indexes.iter().any(|index| {
+                index.macro_prefixed
+                    || index.tails.contains(path.as_str())
+                    || tails(&path)
+                        .filter(|&at| path.len() - at <= index.longest)
+                        .any(|at| {
+                            step!(1);
+                            index.qualified.contains_key(&path[at..])
+                        })
+            });
+        }
+        // In a scope around the site: the scope or one before a `::` of it.
+        let bytes = scope.as_bytes();
+        let mut around = std::iter::once(scope).chain(
+            (0..bytes.len().saturating_sub(1))
+                .filter(|&at| &bytes[at..at + 2] == b"::")
+                .map(|at| &scope[..at]),
+        );
+        if around.any(|outer| indexes.iter().any(|index| index.enclosings.contains(outer))) {
+            return true;
+        }
+        // Through what the file writes.
+        if usings.directives.iter().any(|directive| {
+            step!(1);
+            let directive = directive.trim_start_matches("::");
+            indexes
+                .iter()
+                .any(|index| index.enclosing_tails.contains(directive))
+        }) || usings.declarations.iter().any(|declaration| {
+            step!(1);
+            declaration.rsplit("::").next() == Some(name)
+                && indexes
+                    .iter()
+                    .any(|index| index.tails.contains(declaration.trim_start_matches("::")))
+        }) {
+            return true;
+        }
+        // The classes the lookup finds first, for a target in a namespace
+        // (`nested`) and for a global one (`global`): a scope around the
+        // site's (the global scope's for a nested target only) or one a
+        // using the file surely writes before the site spells. A target is
+        // found when none is, or only itself; two are enough to tell.
+        let visible = |path: &str| path == file || !is_source_file(path);
+        let held = |candidate: &str| {
+            exclude != Some(candidate)
+                && self
+                    .unchanged
+                    .get(candidate)
+                    .is_some_and(|declarations| declarations.iter().any(|d| visible(&d.file)))
+        };
+        let spell = |at: &str, spelled: &[&str]| {
+            let mut candidate = String::new();
+            for part in std::iter::once(at).chain(spelled.iter().copied()) {
+                if part.is_empty() {
+                    continue;
+                }
+                if !candidate.is_empty() {
+                    candidate.push_str("::");
+                }
+                candidate.push_str(part);
+            }
+            candidate
+        };
+        let note = |found: &mut Vec<String>, candidate: &str| {
+            if found.len() < 2 && !found.iter().any(|other| other == candidate) {
+                found.push(candidate.to_string());
+            }
+        };
+        let (mut nested, mut global_found): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+        let scopes: Vec<&str> = scopes_around(scope).collect();
+        for at in &scopes {
+            step!(1);
+            let candidate = spell(at, &[name]);
+            if held(&candidate) {
+                note(&mut nested, &candidate);
+                if !at.is_empty() {
+                    note(&mut global_found, &candidate);
+                }
+            }
+        }
+        for (_, directive, path) in usings.sure.iter().filter(|(at_line, _, _)| *at_line < line) {
+            if nested.len() == 2 && global_found.len() == 2 {
+                break;
+            }
+            step!(1);
+            let global = path.starts_with("::");
+            let path = path.trim_start_matches("::");
+            let spelled: &[&str] = if *directive {
+                &[path, name]
+            } else if path.rsplit("::").next() == Some(name) {
+                &[path]
+            } else {
+                continue;
+            };
+            let from: &[&str] = if global { &[] } else { &scopes };
+            for at in std::iter::once(&"").chain(from.iter().filter(|at| !at.is_empty())) {
+                step!(1);
+                let candidate = spell(at, spelled);
+                if held(&candidate) {
+                    note(&mut nested, &candidate);
+                    note(&mut global_found, &candidate);
+                }
+            }
+        }
+        indexes.iter().any(|index| {
+            let found = |found: &[String], global: bool| match found {
+                [] => true,
+                [only] => index.qualified.get(only.as_str()) == Some(&global),
+                _ => false,
+            };
+            (index.global && found(&global_found, true)) || (index.nested && found(&nested, false))
+        })
     }
 
     /// Whether a construction spelled `spelled` from `caller` (the scope of
@@ -9157,8 +9483,8 @@ pub(crate) mod tests {
                 .is_multiple_of(3)
             };
             let (mut closed, mut alone) = (start(), start());
-            closed.close(&bases, &aliases, Some(&lookups), &mut |target, base| {
-                joins(target, base)
+            closed.close(&bases, &aliases, Some(&lookups), &mut |targets, base| {
+                targets.targets.iter().any(|target| joins(target, base))
             });
             close_alone(
                 &mut alone,
@@ -10607,6 +10933,143 @@ pub(crate) mod tests {
             Some("ns::Slice")
         ));
         assert!(!base.may_find(&outer, "Slice", "ns", "a.h", i64::MAX, &none, None));
+    }
+
+    #[test]
+    fn a_lookup_of_many_targets_at_once_finds_one_as_the_lookup_of_each_does() {
+        // Sets of 1 to 16 narrowable targets of one name (plain and odd
+        // qualified names, global and nested, a header's or only a source's,
+        // some past a macro's prefix), looked up as written plain, through
+        // namespaces, globally, spaced, with template arguments or as
+        // nothing, from random scopes of random files, with random usings
+        // (sure ones on random lines), unchanged classes and namespace
+        // aliases, a class excluded or none: one lookup of the set finds a
+        // target exactly when one of its lookups does.
+        let qualified = [
+            "Iterator",
+            "ns::Iterator",
+            "ns::inner::Iterator",
+            "e1::Iterator",
+            "e2::Iterator",
+            "x::y::Iterator",
+            "ns::inner::deep::Iterator",
+            "ns:::Iterator",
+            "ns:Iterator",
+            "q::Iterator",
+            "ns::D::Iterator",
+            "u::Iterator",
+        ];
+        let files = ["glob.h", "ns/inner/iter2.h", "a.cc", "b.cc", "x.hpp"];
+        let written = [
+            "Iterator",
+            "ns::Iterator",
+            "ns :: inner ::Iterator",
+            "::ns::inner::Iterator",
+            "inner::Iterator",
+            "y::Iterator",
+            "::Iterator",
+            "x::y::Iterator",
+            "e1::Iterator<int>",
+            "cg::Iterator",
+            "u::Iterator",
+            "deep::Iterator",
+            "a:::Iterator",
+            "",
+            "::",
+        ];
+        let scopes = [
+            "",
+            "ns",
+            "ns::inner",
+            "ns::inner::F",
+            "e1::G",
+            "x",
+            "x::y::H",
+            "F",
+            "ns::D",
+            "q::r",
+            "ns:::odd",
+        ];
+        let usings_texts = [
+            "using namespace ns;\n",
+            "using namespace ns::inner;\n",
+            "using namespace inner;\n",
+            "using ns::inner::Iterator;\n",
+            "using x::y::Iterator;\n",
+            "using namespace ::q;\n",
+            "using ::e1::Iterator;\n",
+            "namespace cg = ns::inner;\n",
+            "using u::Other;\n",
+            "using namespace e2;\n",
+            "// nothing\n",
+        ];
+        let unchanged_pool = [
+            "Iterator",
+            "ns::Iterator",
+            "ns::inner::F::Iterator",
+            "x::Iterator",
+            "q::Iterator",
+            "q::r::Iterator",
+            "e2::Iterator",
+            "ns::D",
+            "u::Iterator",
+            "ns::inner::Iterator",
+        ];
+        let mut texts = RandomTexts(0x9b05_688c_2b3e_6c1f);
+        let mut pick = |len: usize| usize::try_from(texts.next()).unwrap_or(0) % len;
+        let (mut found, mut indexed) = (0usize, 0usize);
+        for _ in 0..DIFFERENTIAL_CASES / 5 {
+            let count = 1 + pick(16);
+            let targets: Vec<Target> = (0..count)
+                .map(|_| {
+                    let mut target =
+                        target(qualified[pick(qualified.len())], files[pick(files.len())]);
+                    if pick(4) == 0 {
+                        target.files.push(files[pick(files.len())].to_string());
+                    }
+                    target.macro_prefixed = pick(12) == 0;
+                    target
+                })
+                .collect();
+            let mut text = String::new();
+            for _ in 0..pick(5) {
+                text.push_str(usings_texts[pick(usings_texts.len())]);
+            }
+            let usings = usings_of(&text);
+            let mut unchanged: Vec<(&str, &str)> = Vec::new();
+            for qualified in unchanged_pool {
+                if pick(3) == 0 {
+                    unchanged.push((qualified, files[pick(files.len())]));
+                }
+            }
+            let mut lookups = lookups(&unchanged);
+            if pick(4) == 0 {
+                lookups.namespace_aliases.insert("cg".to_string());
+            }
+            let written = written[pick(written.len())];
+            let scope = scopes[pick(scopes.len())];
+            let file = files[pick(files.len())];
+            let line = i64::try_from(pick(7)).unwrap();
+            let exclude = [
+                None,
+                Some("ns::D"),
+                Some("Iterator"),
+                Some("q::r::Iterator"),
+            ][pick(4)];
+            let set = FindTargets::of(targets.iter());
+            indexed += usize::from(count > SCOPES_COMPARED);
+            let each = targets.iter().any(|target| {
+                lookups.may_find(target, written, scope, file, line, &usings, exclude)
+            });
+            found += usize::from(each);
+            assert_eq!(
+                lookups.may_find_any(&set, written, scope, file, line, &usings, exclude),
+                each,
+                "{targets:?} {written:?} {scope:?} {file:?} {line} {text:?} {unchanged:?} {exclude:?}"
+            );
+        }
+        assert!(found > DIFFERENTIAL_CASES / 50, "{found} found");
+        assert!(indexed > DIFFERENTIAL_CASES / 20, "{indexed} indexed");
     }
 
     #[test]
