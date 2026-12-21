@@ -3282,7 +3282,9 @@ impl<'l> SequenceArguments<'l> {
 /// (`cpp_range_expression`, then `cpp_expression_type`): `items`,
 /// `this->items`, `*items`, `(items)`, read from the loop's `:` at byte
 /// `colon` of `lines[0]` on to the header's closing `)`, over at most
-/// [`RANGE_LINES`] lines, `None` past them or at a literal.
+/// [`RANGE_LINES`] lines, `None` past them or at a literal. Each `(` of the
+/// range is paired with its `)` in one pass, so the parentheses around it
+/// are stripped pair by pair with no pass over what they hold.
 fn range_name(lines: &[String], colon: usize) -> Option<String> {
     let mut depth = 1usize;
     let mut range = String::new();
@@ -3308,29 +3310,38 @@ fn range_name(lines: &[String], colon: usize) -> Option<String> {
     if depth != 0 {
         return None;
     }
+    // The range's parentheses pair, as it is read on to the `)` that
+    // closes the header's `(`: the `)` each `(` at a byte closes.
+    let bytes = range.as_bytes();
+    let mut closes = vec![usize::MAX; bytes.len()];
+    let mut open = Vec::new();
+    step!(bytes.len());
+    for (at, &byte) in bytes.iter().enumerate() {
+        match byte {
+            b'(' => open.push(at),
+            b')' => {
+                if let Some(start) = open.pop() {
+                    closes[start] = at;
+                }
+            }
+            _ => {}
+        }
+    }
     let mut text = range.trim();
     loop {
-        if text.starts_with('(') && text.ends_with(')') {
-            let mut open = 0usize;
-            let closes_first = text.char_indices().all(|(at, c)| {
-                step!(c.len_utf8());
-                match c {
-                    '(' => open += 1,
-                    ')' => open -= 1,
-                    _ => {}
-                }
-                open > 0 || at == text.len() - 1
-            });
-            if closes_first {
-                text = text[1..text.len() - 1].trim();
-                continue;
-            }
-        }
-        if let Some(rest) = text.strip_prefix('*') {
-            text = rest.trim();
-            continue;
-        }
-        break;
+        let start = text.as_ptr() as usize - range.as_ptr() as usize;
+        let inner = if text.starts_with('(')
+            && text.ends_with(')')
+            && closes[start] == start + text.len() - 1
+        {
+            text[1..text.len() - 1].trim()
+        } else if let Some(rest) = text.strip_prefix('*') {
+            rest.trim()
+        } else {
+            break;
+        };
+        step!(text.len() - inner.len());
+        text = inner;
     }
     let name = text
         .strip_prefix("this")
@@ -4504,8 +4515,10 @@ struct Flow<'t> {
     reads: Vec<&'t str>,
     /// A range-`for`'s header rather than an `auto` line.
     ranged: bool,
-    /// The name the range-`for`'s range is ([`range_name`]).
-    range: Option<String>,
+    /// The byte of its line a range-`for`'s `:` is at, when it is on the
+    /// line the loop declares its variable on: the name its range is
+    /// ([`range_name`]) is read from there once the loop hands a type on.
+    colon: Option<usize>,
     /// Its text and line index.
     text: usize,
     index: usize,
@@ -4787,7 +4800,7 @@ fn receivers_reading(texts: &[&str], seeds: &Seeds) -> HashMap<String, Vec<Given
                 let from = line.find("for").unwrap_or(0);
                 let mut variables: Vec<&str> = Vec::new();
                 let mut ranged = false;
-                let mut range = None;
+                let mut range_colon = None;
                 for (offset, header_line) in header.iter().enumerate() {
                     let start = if offset == 0 { from } else { 0 };
                     let part = header_line.get(start..).unwrap_or("");
@@ -4798,7 +4811,7 @@ fn receivers_reading(texts: &[&str], seeds: &Seeds) -> HashMap<String, Vec<Given
                             // Receiver inference reads a loop whose `:` is on
                             // the line it declares its variable on.
                             if offset == 0 {
-                                range = range_name(&lines[index..], start + colon);
+                                range_colon = Some(start + colon);
                             }
                             break;
                         }
@@ -4819,7 +4832,7 @@ fn receivers_reading(texts: &[&str], seeds: &Seeds) -> HashMap<String, Vec<Given
                         given,
                         reads: range_words,
                         ranged: true,
-                        range,
+                        colon: range_colon,
                         text,
                         index,
                     });
@@ -4830,7 +4843,7 @@ fn receivers_reading(texts: &[&str], seeds: &Seeds) -> HashMap<String, Vec<Given
                     given: words.clone(),
                     reads: words,
                     ranged: false,
-                    range: None,
+                    colon: None,
                     text,
                     index,
                 });
@@ -4871,22 +4884,20 @@ fn receivers_reading(texts: &[&str], seeds: &Seeds) -> HashMap<String, Vec<Given
         }
     }
     // An `auto` local's type comes from its initializer, read from wherever
-    // it is written: a range over one is read as any.
+    // it is written: a range over one is read as any. A loop's range is read
+    // only here, for the loops that hand a type on.
     for at in loops {
         let Flow {
             given,
-            range,
+            colon,
             text,
             index,
             ..
         } = &flows[at];
+        let range = colon.and_then(|colon| range_name(&code[*text][*index..], colon));
         let readings = match range {
-            Some(range) if !carriers.contains(range) => Readings {
-                elements: vec![(
-                    range.clone(),
-                    *text,
-                    i64::try_from(index + 1).unwrap_or(i64::MAX),
-                )],
+            Some(range) if !carriers.contains(&range) => Readings {
+                elements: vec![(range, *text, i64::try_from(index + 1).unwrap_or(i64::MAX))],
                 ..Readings::default()
             },
             _ => Readings {
@@ -7836,6 +7847,96 @@ pub(crate) mod tests {
         assert!(
             whole <= half + (bytes - fewer),
             "unread: {half} steps for 2000 parentheses, {whole} for 4000 ({fewer} and {bytes} bytes)"
+        );
+    }
+
+    /// [`range_name`] as it stripped each pair of parentheses around the
+    /// range with a pass over what they hold: the account its pairing in
+    /// one pass is held to.
+    fn range_name_alone(lines: &[String], colon: usize) -> Option<String> {
+        let mut depth = 1usize;
+        let mut range = String::new();
+        'lines: for (offset, line) in lines.iter().take(RANGE_LINES).enumerate() {
+            let from = if offset == 0 { colon + 1 } else { 0 };
+            for c in line.get(from..)?.chars() {
+                match c {
+                    '"' | '\'' => return None,
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break 'lines;
+                        }
+                    }
+                    _ => {}
+                }
+                range.push(c);
+            }
+            range.push(' ');
+        }
+        if depth != 0 {
+            return None;
+        }
+        let mut text = range.trim();
+        loop {
+            if text.starts_with('(') && text.ends_with(')') {
+                let mut open = 0usize;
+                let closes_first = text.char_indices().all(|(at, c)| {
+                    match c {
+                        '(' => open += 1,
+                        ')' => open -= 1,
+                        _ => {}
+                    }
+                    open > 0 || at == text.len() - 1
+                });
+                if closes_first {
+                    text = text[1..text.len() - 1].trim();
+                    continue;
+                }
+            }
+            if let Some(rest) = text.strip_prefix('*') {
+                text = rest.trim();
+                continue;
+            }
+            break;
+        }
+        let name = text
+            .strip_prefix("this")
+            .and_then(|rest| rest.trim_start().strip_prefix("->"))
+            .map_or(text, str::trim_start);
+        let mut words = identifiers(name);
+        let word = words.next()?;
+        (word == name && words.next().is_none()).then(|| word.to_string())
+    }
+
+    #[test]
+    fn a_range_s_parentheses_paired_at_once_strip_as_those_read_pair_by_pair() {
+        // Headers past a loop's `:`, over lines, of parentheses, `*`s,
+        // names, member accesses, literals and white space.
+        let code = [
+            "(", "(", "(", ")", ")", ")", "((", "))", "*", "* ", "*(", "this", "this->", " -> ",
+            "items", "v", "a.b", "f()", ",", " ", "\n", "\"", "'", "é",
+        ];
+        let mut texts = RandomTexts(0x9e37_79b9_7f4a_7c15);
+        let (mut names, mut stripped) = (0usize, 0usize);
+        for _ in 0..DIFFERENTIAL_CASES {
+            let text = format!(
+                "for (auto x : {}",
+                texts.text(&code, &["\t", "\u{a0}", "\u{3000}"], 24)
+            );
+            let lines: Vec<String> = text.split('\n').map(str::to_string).collect();
+            let colon = text.find(':').unwrap();
+            let alone = range_name_alone(&lines, colon);
+            names += usize::from(alone.is_some());
+            stripped += usize::from(
+                alone.is_some() && text[colon + 1..].trim_start().starts_with(['(', '*']),
+            );
+            assert_eq!(range_name(&lines, colon), alone, "{text:?}");
+        }
+        // The texts reach names, many of them in parentheses or past `*`s.
+        assert!(
+            names > DIFFERENTIAL_CASES / 50 && stripped > DIFFERENTIAL_CASES / 200,
+            "{names} names, {stripped} past parentheses or `*`s"
         );
     }
 
