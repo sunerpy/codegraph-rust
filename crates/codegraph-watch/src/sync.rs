@@ -15929,6 +15929,88 @@ pub(crate) mod tests {
         );
     }
 
+    /// `refresh_dependent_refs`'s matching of a dependent's sites to its
+    /// references by coordinate ([`reference_coordinate`],
+    /// [`site_coordinate`]) answers as comparing each reference with each
+    /// site did, both whether some site holds no reference (the file then
+    /// goes whole) and which references are at the sites: 10,000 random
+    /// lists of references and sets of sites, drawn from a few sources,
+    /// lines and columns so they meet often and miss often.
+    #[test]
+    fn site_matching_by_coordinate_answers_as_comparing_each_pair() {
+        let matches = |reference: &codegraph_core::types::UnresolvedRef, site: &ReferenceSite| {
+            reference.from_node_id == site.from_node_id
+                && reference.line == site.line
+                && reference.col == site.col
+        };
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut draw = |most: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            i64::try_from(seed % most).unwrap()
+        };
+        let (mut held, mut missed, mut picked) = (0, 0, 0);
+        for _ in 0..10_000 {
+            let refs = (0..draw(12))
+                .map(|i| codegraph_core::types::UnresolvedRef {
+                    id: None,
+                    from_node_id: format!("function:{}", draw(3)),
+                    reference_name: format!("r{i}"),
+                    reference_kind: codegraph_core::types::EdgeKind::Calls,
+                    line: draw(4),
+                    col: draw(3),
+                    candidates: None,
+                    file_path: "walk.cc".to_string(),
+                    language: Language::Cpp,
+                    is_function_ref: false,
+                    reference_subkind: None,
+                })
+                .collect::<Vec<_>>();
+            let sites = (0..draw(8))
+                .map(|_| ReferenceSite {
+                    from_node_id: format!("function:{}", draw(3)),
+                    line: draw(4),
+                    col: draw(3),
+                })
+                .collect::<BTreeSet<_>>();
+            let every = sites
+                .iter()
+                .all(|site| refs.iter().any(|reference| matches(reference, site)));
+            let at = refs
+                .iter()
+                .filter(|reference| sites.iter().any(|site| matches(reference, site)))
+                .cloned()
+                .collect::<Vec<_>>();
+            // The two lookups `refresh_dependent_refs` makes: the references'
+            // coordinates held and each site's looked up, then the sites'
+            // held and each reference's looked up.
+            let coordinates: HashSet<(&str, i64, i64)> =
+                refs.iter().map(reference_coordinate).collect();
+            let falls_back = sites
+                .iter()
+                .any(|site| !coordinates.contains(&site_coordinate(site)));
+            let wanted: HashSet<(&str, i64, i64)> = sites.iter().map(site_coordinate).collect();
+            let selected = refs
+                .iter()
+                .filter(|reference| wanted.contains(&reference_coordinate(reference)))
+                .cloned()
+                .collect::<Vec<_>>();
+            assert_eq!(falls_back, !every, "{refs:?} {sites:?}");
+            assert_eq!(selected, at, "{refs:?} {sites:?}");
+            if every {
+                held += 1;
+            } else {
+                missed += 1;
+            }
+            picked += at.len();
+        }
+        assert!(
+            held > 1_000 && missed > 1_000 && picked > 2_000,
+            "{held} {missed} {picked}"
+        );
+    }
+
     /// A class gaining a method re-resolves, at their sites and from the
     /// stored references, the parked calls of its name through receivers
     /// that may be typed with it: a call through another class's receiver,
