@@ -4397,10 +4397,6 @@ fn seeds_written(line: &str, words: &[&str], seeds: &Seeds, local: &HashSet<&str
         if local.contains(word) || seeds.open.contains(*word) {
             written.any = true;
         } else if seeds.targets.contains_key(*word) {
-            if budget == 0 {
-                written.any = true;
-                continue;
-            }
             let start = word.as_ptr() as usize - line.as_ptr() as usize;
             let (paths, took) = written_path(line, start, start + word.len(), budget);
             step!(took);
