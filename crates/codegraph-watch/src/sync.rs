@@ -13944,6 +13944,84 @@ pub(crate) mod tests {
         assert_eq!(edge_projection(&db), expected);
     }
 
+    const DART_PRIVATE_PUBSPEC: (&str, &str) = ("pubspec.yaml", "name: app\n");
+    const DART_PRIVATE_LIBRARY: (&str, &str) = (
+        "lib/feature.dart",
+        "part 'use.dart';\npart 'quiet.dart';\npart 'extra.dart';\n",
+    );
+    const DART_PRIVATE_LIBRARY_LEFT: (&str, &str) =
+        ("lib/feature.dart", "part 'use.dart';\npart 'quiet.dart';\n");
+    const DART_PRIVATE_USE: (&str, &str) = (
+        "lib/use.dart",
+        "part of 'feature.dart';\n\nint run() => _helper();\n\nint other() => 1;\n",
+    );
+    const DART_PRIVATE_QUIET: (&str, &str) = (
+        "lib/quiet.dart",
+        "part of 'feature.dart';\n\nint quiet() => other();\n",
+    );
+    const DART_PRIVATE_EXTRA: (&str, &str) = (
+        "lib/extra.dart",
+        "part of 'feature.dart';\n\nint _helper() => 2;\n",
+    );
+
+    /// Upstream #2832: a part leaving its library re-resolves whole, a part
+    /// that stays has its references to the private names the leaving part
+    /// declares retried at their sites, and a part that stays and names none
+    /// of them is left alone, in both directions; each sync ends where a
+    /// fresh index does.
+    #[test]
+    fn a_part_leaving_its_library_retries_only_the_calls_to_its_private_names() {
+        let dir = TestDir::new("dart-private-sites");
+        let db = default_db_path(dir.path()).unwrap();
+        let initial = [
+            DART_PRIVATE_PUBSPEC,
+            DART_PRIVATE_LIBRARY,
+            DART_PRIVATE_USE,
+            DART_PRIVATE_QUIET,
+            DART_PRIVATE_EXTRA,
+        ];
+        write_files(dir.path(), &initial);
+        sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+        for (library, fresh) in [
+            (DART_PRIVATE_LIBRARY_LEFT, "dart-private-sites-left"),
+            (DART_PRIVATE_LIBRARY, "dart-private-sites-back"),
+        ] {
+            take_dependent_refreshes();
+            write_files(dir.path(), &[library]);
+            sync_changed_paths(dir.path(), &db, ["lib/feature.dart"]).unwrap();
+            let (whole, sites) = whole_and_site_refreshes();
+            assert!(
+                whole.iter().any(|file| file == "lib/extra.dart"),
+                "{fresh}: files sent whole: {whole:?}"
+            );
+            assert!(
+                !whole.iter().any(|file| file == "lib/use.dart")
+                    && sites.iter().any(|file| file == "lib/use.dart"),
+                "{fresh}: files sent whole: {whole:?}, at sites: {sites:?}"
+            );
+            assert!(
+                !whole
+                    .iter()
+                    .chain(&sites)
+                    .any(|file| file == "lib/quiet.dart"),
+                "{fresh}: files sent whole: {whole:?}, at sites: {sites:?}"
+            );
+            assert_eq!(
+                edge_projection(&db),
+                fresh_edges(
+                    fresh,
+                    &[
+                        DART_PRIVATE_PUBSPEC,
+                        library,
+                        DART_PRIVATE_USE,
+                        DART_PRIVATE_QUIET,
+                        DART_PRIVATE_EXTRA,
+                    ]
+                )
+            );
+        }
+    }
+
     /// W4-DART-02: a marker still current over a row that cannot be read
     /// rebuilds the rows and re-resolves every Dart file in a sync with
     /// nothing changed; a rebuild stopping once the old rows are purged and
