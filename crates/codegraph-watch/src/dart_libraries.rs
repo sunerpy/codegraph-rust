@@ -589,21 +589,16 @@ pub(crate) fn dart_library_refresh(
             types.extend(store.inheritance_ref_names_in_file(file)?);
         }
         // A `_` type is its library's with a pubspec.yaml or without one
-        // (upstream #2832), which `reach_of` reads only with one: a subclass
-        // whose `extends` / `with` / `implements` names a private type a file
-        // that joined or left its library declares, or that names one in a
-        // file that joined or left, gains or loses that type's members, in
-        // the files that stay and in every importer.
+        // (upstream #2832), which `reach_of` reads only with one. A file that
+        // joined or left a library had every declaration's reach moved, so
+        // the private types it declares are among the names above; a
+        // subclass it declares, changed by this sync or not, names its
+        // supertypes in its inheritance clauses. Either way the subclass
+        // gains or loses the members of a private supertype whose file is,
+        // or no longer is, of its library, in the files that stay and in
+        // every importer.
         for file in &joined_or_left {
             types.extend(store.inheritance_ref_names_in_file(file)?);
-            for node in store.nodes_by_file_path(file)? {
-                if node.name.starts_with('_')
-                    && is_dart_library_decl(&node)
-                    && codegraph_resolve::dart_scope::is_dart_type_kind(node.kind)
-                {
-                    types.insert(node.name);
-                }
-            }
         }
         let mut through: BTreeSet<String> = BTreeSet::new();
         for name in &types {
