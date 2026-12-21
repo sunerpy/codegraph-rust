@@ -5467,6 +5467,7 @@ fn close_over_aliases(names: &mut HashSet<String>, aliases: &[(String, String, S
     loop {
         let before = names.len();
         for (_, name, declaration) in aliases {
+            step!(1);
             if !names.contains(name) && mentions(declaration, names) {
                 names.insert(name.clone());
             }
@@ -12705,5 +12706,33 @@ pub(crate) mod tests {
             Some(&vec!["db/memtable.cc".to_string()])
         );
         assert!(is_header_path("a.hpp") && is_header_path("a.hxx") && !is_header_path("a.H"));
+    }
+
+    /// A chain of `n` typedefs, each of the next, listed sorted as the sync
+    /// lists them (the chain's last first), and the name at its end touched:
+    /// closing the touched names over them tells each alias a few times, not
+    /// once for each alias the closure added before it.
+    #[test]
+    fn a_chain_of_aliases_is_closed_over_in_proportion_to_its_length() {
+        let steps = |n: usize| -> usize {
+            let mut aliases: Vec<(String, String, String)> = (0..n)
+                .map(|i| {
+                    let name = format!("T{i:07}");
+                    let declaration = format!("typedef T{:07} {name};", i + 1);
+                    (name.clone(), name, declaration)
+                })
+                .collect();
+            aliases.sort();
+            let mut names: HashSet<String> = HashSet::from([format!("T{n:07}")]);
+            STEPS.with(|steps| steps.set(0));
+            close_over_aliases(&mut names, &aliases);
+            assert_eq!(names.len(), n + 1, "the whole chain is touched");
+            STEPS.with(std::cell::Cell::get)
+        };
+        let (half, whole) = (steps(1000), steps(2000));
+        assert!(
+            whole <= half * 5 / 2 && whole <= 8 * 2000,
+            "{half} steps for a chain of 1000 aliases, {whole} for 2000"
+        );
     }
 }
