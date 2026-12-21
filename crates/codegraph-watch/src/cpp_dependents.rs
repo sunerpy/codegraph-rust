@@ -3037,7 +3037,14 @@ pub(crate) struct FileReads {
     /// the reading (its address), the calling scope, the sure usings before
     /// the line looked from and the lookup ([`FileReads::paths_may_change`]).
     paths: std::cell::RefCell<HashMap<(usize, String, usize, bool), bool>>,
+    /// What the declarations of an `auto` loop's range give a call
+    /// ([`element_may_change`]).
+    ranges: std::cell::RefCell<HashMap<RangeKey, RangeReads>>,
 }
+
+/// The range, the calling node (its name and first line) and the depth the
+/// range is read at, which [`RangeReads`] are kept by.
+type RangeKey = (String, String, Option<i64>, u32);
 
 impl FileReads {
     /// Whether some path `reading` writes may be found otherwise from
@@ -3369,10 +3376,6 @@ impl<'r> ReadTogether<'r> {
 
     fn any(&self) -> bool {
         self.readings.iter().any(|readings| readings.any)
-    }
-
-    fn non_element(&self) -> bool {
-        self.readings.iter().any(|readings| readings.non_element)
     }
 
     /// Each element once.
@@ -3724,7 +3727,10 @@ fn site_may_change(
 /// ranges. A loop in another text gives nothing: receiver inference reads a
 /// range-`for` only on the calling file's own lines
 /// (`infer_cpp_receiver_type`; a header's lines only for a declarator, which
-/// an `auto` loop variable is none of).
+/// an `auto` loop variable is none of). The range's declarations are read
+/// once for each calling node and depth, whatever line the loop is on
+/// ([`RangeReads`]), so loops over one name, and loops over their
+/// variables, read them once together.
 #[allow(clippy::too_many_arguments)]
 fn element_may_change(
     seeds: &Seeds,
@@ -3743,54 +3749,121 @@ fn element_may_change(
     if from.function_start.is_none() || depth >= 4 {
         return true;
     }
-    let mut declared = ReadTogether::default();
-    let mut read = false;
-    for given in reads.receivers.get(range.as_str()).into_iter().flatten() {
-        if may_read(nodes, Some(from), range, given, *line) {
-            declared.push(&given.readings);
-            read = true;
-        }
+    step!(1);
+    let key = (
+        range.clone(),
+        from.qualified.clone(),
+        from.function_start,
+        depth,
+    );
+    let known = reads.ranges.borrow().get(&key).copied();
+    let read = known.unwrap_or_else(|| {
+        let read = range_reads(seeds, lookups, reads, nodes, file, from, range, depth);
+        reads.ranges.borrow_mut().insert(key, read);
+        read
+    });
+    read.may_change(*line)
+}
+
+/// What the declarations of a range give a call from one node at one depth
+/// ([`element_may_change`]), for a loop on any line: [`may_read`] reads a
+/// declaration from every line, or only from its own line on (one of the
+/// calling function's, or of its class's body, in the file), or never; so
+/// the declarations a loop on a line reads are those read from every line
+/// and those read from their lines on up to its own, and a later loop reads
+/// all an earlier one does. Whether one may change (its readings any, no
+/// sequence's element, a path found otherwise, or an element that may) is
+/// read with no line: the lookup is from where the range is declared, past
+/// no sure using ([`FileReads::loose`]).
+#[derive(Debug, Default, Clone, Copy)]
+struct RangeReads {
+    /// A declaration read from every line.
+    always: bool,
+    /// One of those that may change.
+    always_changes: bool,
+    /// The first line of a declaration read from its line on.
+    first: Option<i64>,
+    /// The first line of one of those that may change.
+    first_change: Option<i64>,
+}
+
+impl RangeReads {
+    /// Whether a loop on `line` may come out otherwise: it reads no
+    /// declaration, or one that may change.
+    fn may_change(&self, line: i64) -> bool {
+        let by = |first: Option<i64>| first.is_some_and(|first| first <= line);
+        !(self.always || by(self.first)) || self.always_changes || by(self.first_change)
     }
-    if !read || declared.any() || declared.non_element() {
-        return true;
-    }
+}
+
+/// [`RangeReads`] of `range` for a call from `from` (a function's node) at
+/// `depth`.
+#[allow(clippy::too_many_arguments)]
+fn range_reads(
+    seeds: &Seeds,
+    lookups: &Lookups,
+    reads: &FileReads,
+    nodes: &[FileNodes],
+    file: &str,
+    from: &FromNode,
+    range: &str,
+    depth: u32,
+) -> RangeReads {
+    debug_assert!(reads.loose.sure.is_empty());
     let scopes = [from.qualified.as_str(), parent_scope(&from.qualified)];
-    let sure = reads
-        .loose
-        .sure
-        .iter()
-        .filter(|(at_line, _, _)| at_line < line)
-        .count();
-    declared.readings.iter().any(|reading| {
-        reads.paths_may_change(reading, &from.qualified, sure, true, || {
-            reading.written.iter().any(|written| {
-                step!(1);
-                let name = written
-                    .rsplit("::")
-                    .map(str::trim)
-                    .find(|segment| !segment.is_empty())
-                    .unwrap_or_default();
-                seeds.open.contains(name)
-                    || seeds.targets.get(name).is_some_and(|targets| {
-                        targets.iter().any(|target| {
-                            scopes.iter().any(|scope| {
-                                lookups.may_find(
-                                    target,
-                                    written,
-                                    scope,
-                                    file,
-                                    *line,
-                                    &reads.loose,
-                                    None,
-                                )
+    let may_change = |reading: &Readings| {
+        reading.any
+            || reading.non_element
+            || reads.paths_may_change(reading, &from.qualified, 0, true, || {
+                reading.written.iter().any(|written| {
+                    step!(1);
+                    let name = written
+                        .rsplit("::")
+                        .map(str::trim)
+                        .find(|segment| !segment.is_empty())
+                        .unwrap_or_default();
+                    seeds.open.contains(name)
+                        || seeds.targets.get(name).is_some_and(|targets| {
+                            targets.iter().any(|target| {
+                                scopes.iter().any(|scope| {
+                                    lookups.may_find(
+                                        target,
+                                        written,
+                                        scope,
+                                        file,
+                                        i64::MAX,
+                                        &reads.loose,
+                                        None,
+                                    )
+                                })
                             })
                         })
-                    })
+                })
             })
-        })
-    }) || declared
-        .elements()
-        .any(|inner| element_may_change(seeds, lookups, reads, nodes, file, from, inner, depth + 1))
+            || reading.elements.iter().any(|inner| {
+                element_may_change(seeds, lookups, reads, nodes, file, from, inner, depth + 1)
+            })
+    };
+    let mut out = RangeReads::default();
+    let mut from_line: Vec<&Given> = Vec::new();
+    for given in reads.receivers.get(range).into_iter().flatten() {
+        step!(1);
+        if may_read(nodes, Some(from), range, given, i64::MIN) {
+            out.always = true;
+            out.always_changes = out.always_changes || may_change(&given.readings);
+        } else if may_read(nodes, Some(from), range, given, i64::MAX) {
+            out.first = Some(out.first.map_or(given.line, |first| first.min(given.line)));
+            from_line.push(given);
+        }
+    }
+    if !out.always_changes {
+        from_line.sort_by_key(|given| given.line);
+        out.first_change = from_line
+            .iter()
+            .find(|given| may_change(&given.readings))
+            .map(|given| given.line);
+    }
+    out
 }
 
 /// [`Usings`] of `texts` together, none of them surely read.
@@ -3984,6 +4057,7 @@ fn declared_type_reads(
                         Usings::default()
                     },
                     paths: std::cell::RefCell::default(),
+                    ranges: std::cell::RefCell::default(),
                 },
             );
         }
@@ -4259,6 +4333,7 @@ fn gained_method_sites(
                 headers: header_paths.clone(),
                 loose: loose.clone(),
                 paths: std::cell::RefCell::default(),
+                ranges: std::cell::RefCell::default(),
             });
             if site_may_change(
                 classes,
@@ -7461,6 +7536,252 @@ pub(crate) mod tests {
         }
         // Loops nested deeper than the resolver reads ranges read as any.
         assert!(cost(2, 5, &global).1);
+    }
+
+    /// [`element_may_change`] as each loop read its range's declarations on
+    /// its own, those [`may_read`] reads from the loop's line: the account
+    /// [`RangeReads`] is held to.
+    #[allow(clippy::too_many_arguments)]
+    fn element_may_change_alone(
+        seeds: &Seeds,
+        lookups: &Lookups,
+        reads: &FileReads,
+        nodes: &[FileNodes],
+        file: &str,
+        from: &FromNode,
+        element: &(String, usize, i64),
+        depth: u32,
+    ) -> bool {
+        let (range, text, line) = element;
+        if *text != 0 {
+            return false;
+        }
+        if from.function_start.is_none() || depth >= 4 {
+            return true;
+        }
+        let declared: Vec<&Readings> = reads
+            .receivers
+            .get(range.as_str())
+            .into_iter()
+            .flatten()
+            .filter(|given| may_read(nodes, Some(from), range, given, *line))
+            .map(|given| &*given.readings)
+            .collect();
+        if declared.is_empty()
+            || declared
+                .iter()
+                .any(|reading| reading.any || reading.non_element)
+        {
+            return true;
+        }
+        let scopes = [from.qualified.as_str(), parent_scope(&from.qualified)];
+        declared.iter().any(|reading| {
+            reading.written.iter().any(|written| {
+                let name = written
+                    .rsplit("::")
+                    .map(str::trim)
+                    .find(|segment| !segment.is_empty())
+                    .unwrap_or_default();
+                seeds.open.contains(name)
+                    || seeds.targets.get(name).is_some_and(|targets| {
+                        targets.iter().any(|target| {
+                            scopes.iter().any(|scope| {
+                                lookups.may_find(
+                                    target,
+                                    written,
+                                    scope,
+                                    file,
+                                    *line,
+                                    &reads.loose,
+                                    None,
+                                )
+                            })
+                        })
+                    })
+            })
+        }) || declared.iter().any(|reading| {
+            reading.elements.iter().any(|inner| {
+                element_may_change_alone(seeds, lookups, reads, nodes, file, from, inner, depth + 1)
+            })
+        })
+    }
+
+    #[test]
+    fn a_range_s_declarations_read_once_give_each_loop_what_it_reads_on_its_own() {
+        // Texts of functions, classes and loops over names their lines
+        // declare, one the file's and one a header's; every element of
+        // every reading asked from each function, from a namespace's class
+        // and from a function named as a range, at each depth, in an order
+        // of its own, of one `FileReads` for all of them.
+        let lines = [
+            "void F() {",
+            "void G() {",
+            "void w() {",
+            "}",
+            "class C {",
+            "};",
+            "  std::vector<Iterator*> w;",
+            "  std::vector<ns::inner::Iterator*> v;",
+            "  std::map<int, Iterator*> a;",
+            "  Iterator* w;",
+            "  std::vector<Iterator*> F;",
+            "  for (auto v : w) {}",
+            "  for (auto w : v) {}",
+            "  for (auto a : v) {}",
+            "  for (auto* a : w) {}",
+            "  for (auto& v : a) {}",
+            "  for (auto F : a) {}",
+            "  for (auto x : x) {}",
+            "  auto a = Make();",
+            "using namespace ns::inner;",
+        ];
+        let noise = ["", "  int x;", "  // for (auto v : w) {}"];
+        let seeds = Seeds {
+            targets: [(
+                "Iterator".to_string(),
+                vec![target("ns::inner::Iterator", "ns/inner/iter2.h")],
+            )]
+            .into(),
+            open: HashSet::new(),
+        };
+        let all_lookups = [
+            lookups(&[]),
+            lookups(&[("Iterator", "glob.h")]),
+            lookups(&[("C::Iterator", "c.h")]),
+        ];
+        // The functions and classes a text's lines open and close.
+        let nodes_of = |text: &str| {
+            let mut nodes = FileNodes::default();
+            let mut open: Vec<(bool, i64, String)> = Vec::new();
+            let count = i64::try_from(text.lines().count()).unwrap();
+            for (index, line) in text.lines().enumerate() {
+                let at = i64::try_from(index + 1).unwrap();
+                if let Some(name) = line
+                    .strip_prefix("void ")
+                    .and_then(|rest| rest.strip_suffix("() {"))
+                {
+                    open.push((true, at, name.to_string()));
+                } else if line == "class C {" {
+                    open.push((false, at, "C".to_string()));
+                } else if (line == "}" && open.last().is_some_and(|node| node.0))
+                    || (line == "};" && open.last().is_some_and(|node| !node.0))
+                {
+                    let (function, start, name) = open.pop().unwrap();
+                    if function {
+                        nodes.functions.push((start, at, name));
+                    } else {
+                        nodes.classes.push((start, at, name));
+                    }
+                }
+            }
+            for (function, start, name) in open {
+                if function {
+                    nodes.functions.push((start, count, name));
+                } else {
+                    nodes.classes.push((start, count, name));
+                }
+            }
+            nodes
+        };
+        let mut texts = RandomTexts(0x2545_f491_4f6c_dd1d);
+        let (mut asked, mut changed) = (0usize, 0usize);
+        for case in 0..DIFFERENTIAL_CASES / 20 {
+            let mut text_of = |most: usize| {
+                let count = 1 + usize::try_from(texts.next()).unwrap_or(0) % most;
+                let mut text = String::new();
+                for _ in 0..count {
+                    let at = usize::try_from(texts.next()).unwrap_or(0)
+                        % (lines.len() * 3 + noise.len());
+                    text.push_str(if at < lines.len() * 3 {
+                        lines[at / 3]
+                    } else {
+                        noise[at - lines.len() * 3]
+                    });
+                    text.push('\n');
+                }
+                text
+            };
+            let own = text_of(30);
+            let header = text_of(8);
+            let reads = FileReads {
+                receivers: receivers_reading(&[own.as_str(), header.as_str()], &seeds),
+                usings: usings_of(&own),
+                headers: vec!["walk.h".to_string()],
+                loose: loose_usings(&[own.as_str(), header.as_str()]),
+                ..FileReads::default()
+            };
+            let nodes = [nodes_of(&own), nodes_of(&header)];
+            let mut froms: Vec<FromNode> = nodes[0]
+                .functions
+                .iter()
+                .map(|(start, _, name)| {
+                    let class = nodes[0]
+                        .classes
+                        .iter()
+                        .any(|(from, to, _)| from <= start && start <= to);
+                    FromNode {
+                        qualified: if class {
+                            format!("C::{name}")
+                        } else {
+                            name.clone()
+                        },
+                        is_file: false,
+                        function_start: Some(*start),
+                    }
+                })
+                .collect();
+            froms.push(FromNode {
+                qualified: "ns::C::G".to_string(),
+                is_file: false,
+                function_start: Some(1),
+            });
+            froms.push(FromNode {
+                qualified: "w".to_string(),
+                is_file: false,
+                function_start: Some(2),
+            });
+            let mut elements: Vec<(String, usize, i64)> = reads
+                .receivers
+                .values()
+                .flatten()
+                .flat_map(|given| given.readings.elements.iter().cloned())
+                .collect();
+            elements.sort();
+            elements.dedup();
+            let lookups = &all_lookups[case % all_lookups.len()];
+            let mut questions: Vec<(usize, usize, u32)> = (0..froms.len())
+                .flat_map(|from| {
+                    (0..elements.len())
+                        .flat_map(move |element| (0..=4).map(move |depth| (from, element, depth)))
+                })
+                .collect();
+            // An order of its own: later loops and deeper ranges asked first
+            // as often as not.
+            for at in (1..questions.len()).rev() {
+                let other = usize::try_from(texts.next()).unwrap_or(0) % (at + 1);
+                questions.swap(at, other);
+            }
+            for (from, element, depth) in questions {
+                let (from, element) = (&froms[from], &elements[element]);
+                let alone = element_may_change_alone(
+                    &seeds, lookups, &reads, &nodes, "walk.cc", from, element, depth,
+                );
+                asked += 1;
+                changed += usize::from(alone);
+                assert_eq!(
+                    element_may_change(
+                        &seeds, lookups, &reads, &nodes, "walk.cc", from, element, depth
+                    ),
+                    alone,
+                    "{own:?} with {header:?}, from {from:?}, {element:?} at depth {depth}"
+                );
+            }
+        }
+        // The texts reach both answers.
+        assert!(
+            changed > asked / 10 && changed < asked * 9 / 10,
+            "{changed} of {asked} loops may change"
+        );
     }
 
     #[test]
