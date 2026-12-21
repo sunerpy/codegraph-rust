@@ -26,7 +26,11 @@
 //!   links share the site of its first, and a declaration's type is read by
 //!   name with no privacy gate); when one of the files that joined or left
 //!   was itself changed, added or removed, what it declared before is not at
-//!   hand, and the files that stay re-resolve whole;
+//!   hand, and the files that stay re-resolve whole; a subclass whose
+//!   `extends`, `with` or `implements` names a `_` type gains or loses its
+//!   members as the type's file comes into or leaves the subclass's library,
+//!   so the supertypes the files that joined or left declare, or name in
+//!   their inheritance clauses, are checked that way too, pubspec or none;
 //! - a change to a file's imports alone re-resolves the files whose scope
 //!   takes its imports, the parts below it (the file itself re-resolves as
 //!   every changed file does);

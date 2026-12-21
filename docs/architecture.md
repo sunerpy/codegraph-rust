@@ -1423,7 +1423,9 @@ library, every name a namespace brings in or lets out before against after (a fi
 leaving it touches its top-level names and its unnamed extensions' members) is touched for the
 name lane, since a receiver-less Dart name reaches what its library and the libraries it imports
 export along export chains read from the files' heads; a type whose reach moved for a file that
-writes it in an `extends` or `implements` touches, too, the names of the members of its ancestry
+writes it in an `extends` or `implements` (for a `_` type, whether the type's file is of that
+file's library, pubspec or none; the inheritance clauses of a file that joined or left a library,
+changed or not, are read too) touches, too, the names of the members of its ancestry
 and of the extensions `on` one of those types (read from the head rows), and retries at its site
 every parked Dart call written with a receiver to such a name, however many there are, since a
 call on a subclass reaches them through that edge; an added Dart file retries at its site every
