@@ -2743,6 +2743,26 @@ to match.
   gitignore lines would change what the rules users have already written
   mean.
 
+- **Calls on the caller's own class (`25776014`).** A receiver-less Java or
+  Scala call and a `this.`, `self.` or `super.` call in Python, TypeScript or
+  JavaScript (Python's `cls.` too) take the own class's member, then what the
+  class inherits, then for a bare call an enclosing class's, before the
+  ranking, as colby's `matchEnclosingScopeMember` does at `461a5d87`
+  (`enclosing_members.rs`). The port climbs only the resolved `extends` and
+  `implements` edges, in the order the clauses write them; colby falls back to
+  a walk by supertype name when those edges reach nothing (Minestom's `Player
+  extends LivingEntity` resolved to a nested namesake), and the port leaves
+  the call to the ranking then. A bare call stops at a type with no resolved
+  supertype edge whose head names a supertype: the port reads the head as the
+  class-head walks do (`class_heads.rs`), where colby's pattern also takes a
+  Scala constructor's typed parameter (`class X(a: Int)`) for a base list and
+  stops there. A JS `self.` names no instance here, where colby's reads it as
+  one unless the file uses `self` only as a receiver (the browser's global);
+  a name with a non-ASCII character is not walked; and a call whose line is
+  too long around its column to read, or whose walk passes its budget of
+  supertypes, keeps the ranking's answer, where colby reads the whole line and
+  every supertype.
+
 ### Path order, not index order
 
 Where a walk is capped or the first declaration wins, colby reads same-named
@@ -2773,10 +2793,12 @@ hops.
 
 - **Java anonymous classes.** `new LinkedTreeMapIterator<…>() { … }` has the
   type it instantiates as its supertype, so its body's calls reach the base's
-  methods; colby reads only the declaration's head (`java_scope.rs`). Since
-  `v1.6.4` colby walks an anonymous class's resolved supertypes from its body
-  (`25776014`), so this description of colby is probably out of date; the
-  v1.6.4 audit (row 81) did not confirm it on upstream. An anonymous class
+  methods; colby's scope rule for a bare call reads only the declaration's
+  head (`java_scope.rs`). Where that rule leaves several candidates, both
+  sides then walk the anonymous class's resolved supertypes from its body
+  (`25776014`, `enclosing_members.rs`), and a bare call stops at an anonymous
+  class whose supertype the index did not resolve rather than reach the class
+  around it. An anonymous class
   keeps its supertype's path as written (`new Api.Listener() { … }` extends
   `Api.Listener`), as colby's has since `25144678` (row 112). An anonymous class
   a field initializer builds is the field's (`T::anonClass::<Runnable$anon@5>`),

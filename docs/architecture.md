@@ -389,6 +389,26 @@ caller itself; else 0.7 when the two paths share two leading directories and
 copies of a symbol tie; wherever the ranking is used, a tie goes to the copy
 that shares more leading directories with the reference than any other.
 
+Before that ranking, and before its ceiling on candidates, a call that means a
+member of the class it is written in is looked up by scope (upstream
+`25776014`, `enclosing_members.rs`): a receiver-less call in Java or Scala, or
+a `this.`, `self.` or `super.` call in TypeScript, JavaScript or Python
+(Python's `cls.` too), whose receiver is read back from the call's line. The
+caller's own class's member comes first, then what the class inherits through
+its resolved `extends` and `implements` edges, breadth first and at most four
+levels up, in the order the clauses write them, a class's member before an
+interface's or an abstract declaration; then, for a bare call only, the
+classes it is nested in. A `super.` call skips its own class and never reaches
+an abstract declaration. The member found scores 0.9; when its class declares
+the name more than once, the ranking picks among those overloads only, so a
+sibling class's namesake declared nearer the call stays out. A bare call stops
+at a type whose head names a supertype the index did not resolve, which may
+declare the member, and the call keeps the ranking's answer; so does a call
+the edges reach no member through, a JS `self.` (the browser's global unless
+the file binds it), a line too long around the call's column to read, a walk
+past its budget of supertypes, and C, C++ and Objective-C, which keep their
+own lookups.
+
 A receiver-word guess whose one candidate is the method making the call, on
 a receiver that is another object, gives no edge: that guess would otherwise
 make a wrapper handing its call on (`wrapped.unbind(value)` inside `unbind`)
@@ -1814,8 +1834,13 @@ argument alone does not. A TS/JS head is read from its keyword to its body,
 past its type parameters, and a TS/JS call typed by a declaration below a seed
 climbs that declaration's own `extends` and `implements` edges, so the calls
 parked under the name of a TS/JS supertype's method, through any receiver, are
-retried at their sites too, however many there are. A TS/JS type whose head
-reads the same is a seed as well when its `extends` or `implements` references,
+retried at their sites too, however many there are. A call on the caller's own
+class or what it inherits (Java, Scala, Python, TS/JS) climbs the resolved edges
+above its class too, so the calls parked under the bare name of a seed's
+supertype's method, made in a class a seed's walk reads or nested in one, are
+retried at their sites, however many there are. A TS/JS, Java, Scala or Python
+type whose head reads the same is a seed as well when its `extends` or
+`implements` references,
 resolved again over the store the sync has written, lead to other nodes than its
 edges did (an import naming another module, or one removed), with the types
 those edges led to and lead to among its supertypes: a type of a changed file,
