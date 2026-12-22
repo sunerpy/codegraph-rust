@@ -61,7 +61,8 @@ static NOISE: LazyLock<String> = LazyLock::new(|| {
 });
 
 const GLOBAL_ITERATOR: &str = "class Iterator {\n public:\n  void Next() {}\n};\n";
-const INNER_ITERATOR: &str = "namespace ns {\nnamespace inner {\nclass Iterator {\n public:\n  void Next() {}\n};\n}  // namespace inner\n}  // namespace ns\n";
+/// A class of the walker's type's name in `ns::inner` that lacks its method.
+const INNER_ITERATOR: &str = "namespace ns {\nnamespace inner {\nclass Iterator {\n public:\n  void Prev() {}\n};\n}  // namespace inner\n}  // namespace ns\n";
 const INNER_ALIAS: &str = "#include \"glob.h\"\nnamespace ns {\nnamespace inner {\ntypedef Iterator It;\n}  // namespace inner\n}  // namespace ns\n";
 const WALK_THROUGH_THE_ALIAS: &str =
     "#include \"alias.h\"\nvoid Walk() {\n  ns::inner::It* it = nullptr;\n  it->Next();\n}\n";
@@ -108,8 +109,10 @@ fn expect_budget_passed(name: &str, syncs: &LastSyncs<'_>, lane: u32) {
 
 /// A class comes into `ns::inner` while a header's chain gains its methods,
 /// and an unchanged `walk.cc` (with `walk_header` as `walk.h`) reaches it
-/// through `It`, an alias another header writes in `ns::inner`: `caller`'s
-/// call reaches the class's `Next`, no longer the global `Iterator`'s.
+/// through `It`, an alias another header writes in `ns::inner`: the class
+/// lacks the `Next` `caller` calls, so the call reaches the global
+/// `Iterator`'s no more. No node of the call's name comes and its edge
+/// points into no changed file, so only the lanes reach it.
 fn through_the_alias_gains(walk_header: Option<&'static str>, caller: &'static str) -> Case {
     let mut case = Case::new(Change::AddCompetitor, &[Language::Cpp, Language::Python])
         .file("glob.h", GLOBAL_ITERATOR)
@@ -123,12 +126,11 @@ fn through_the_alias_gains(walk_header: Option<&'static str>, caller: &'static s
     case.write("ns/inner/iter2.h", INNER_ITERATOR)
         .write("g.h", CHAIN_AFTER.as_str())
         .edge_before(caller, "calls", "method Iterator::Next")
-        .edge_after(caller, "calls", "method ns::inner::Iterator::Next")
         .no_edge_after(caller, "calls", "method Iterator::Next")
 }
 
 /// [`through_the_alias_gains`] the other way: the class goes, as the chain
-/// gains its methods.
+/// gains its methods, and the call reaches the global `Iterator`'s `Next`.
 fn through_the_alias_loses(walk_header: Option<&'static str>, caller: &'static str) -> Case {
     let mut case = Case::new(Change::AddCompetitor, &[Language::Cpp, Language::Python])
         .file("glob.h", GLOBAL_ITERATOR)
@@ -142,7 +144,6 @@ fn through_the_alias_loses(walk_header: Option<&'static str>, caller: &'static s
     };
     case.remove("ns/inner/iter2.h")
         .write("g.h", CHAIN_AFTER.as_str())
-        .edge_before(caller, "calls", "method ns::inner::Iterator::Next")
         .no_edge_before(caller, "calls", "method Iterator::Next")
         .edge_after(caller, "calls", "method Iterator::Next")
 }
@@ -186,14 +187,15 @@ fn past_the_budget_a_source_whose_header_writes_an_alias_of_a_class_that_goes_go
 }
 
 const LISTS: &str = "namespace leveldb {\ntemplate <typename Key>\nclass SkipList {\n public:\n  void Insert(const Key& key) {}\n};\ntemplate <typename Key>\nclass OtherList {\n public:\n  void Insert(const Key& key) {}\n};\n}  // namespace leveldb\n";
-const MEMTABLE_ON_SKIPLIST: &str = "#include \"db/lists.h\"\nnamespace leveldb {\nclass MemTable {\n public:\n  void Add(const char* buf);\n private:\n  typedef SkipList<const char*> Table;\n  Table table_;\n};\n}  // namespace leveldb\n";
-const MEMTABLE_ON_OTHERLIST: &str = "#include \"db/lists.h\"\nnamespace leveldb {\nclass MemTable {\n public:\n  void Add(const char* buf);\n private:\n  typedef OtherList<const char*> Table;\n  Table table_;\n};\n}  // namespace leveldb\n";
-const MEMTABLE_SOURCE: &str = "#include \"db/memtable.h\"\nnamespace leveldb {\nvoid MemTable::Add(const char* buf) {\n  table_.Insert(buf);\n}\n}  // namespace leveldb\n";
-const ADD: &str = "method leveldb::MemTable::Add @db/memtable.cc";
+const TABLE_ON_SKIPLIST: &str = "#include \"db/lists.h\"\nnamespace leveldb {\ntypedef SkipList<const char*> Table;\n}  // namespace leveldb\n";
+const TABLE_ON_OTHERLIST: &str = "#include \"db/lists.h\"\nnamespace leveldb {\ntypedef OtherList<const char*> Table;\n}  // namespace leveldb\n";
+const TABLE_USE: &str = "#include \"db/aliases.h\"\nnamespace leveldb {\nvoid Add(const char* buf) {\n  Table table;\n  table.Insert(buf);\n}\n}  // namespace leveldb\n";
+const ADD: &str = "function leveldb::Add";
 
 /// An alias of a header retargets from `from` to `to` (`was`, `now` the
-/// methods the unchanged source's call reaches) while another header's
-/// chain gains its methods.
+/// methods the call of an unchanged source, which the header is no
+/// same-stem header of, reaches) while another header's chain gains its
+/// methods.
 fn alias_retargets(
     from: &'static str,
     to: &'static str,
@@ -202,10 +204,10 @@ fn alias_retargets(
 ) -> Case {
     Case::new(Change::ReexportEdit, &[Language::Cpp])
         .file("db/lists.h", LISTS)
-        .file("db/memtable.h", from)
-        .file("db/memtable.cc", MEMTABLE_SOURCE)
+        .file("db/aliases.h", from)
+        .file("db/use.cc", TABLE_USE)
         .file("g.h", CHAIN_BEFORE.as_str())
-        .write("db/memtable.h", to)
+        .write("db/aliases.h", to)
         .write("g.h", CHAIN_AFTER.as_str())
         .edge_before(ADD, "calls", was)
         .no_edge_before(ADD, "calls", now)
@@ -217,8 +219,8 @@ fn alias_retargets(
 fn past_the_budget_a_file_naming_a_retargeted_alias_goes_whole() {
     let name = "past_the_budget_a_file_naming_a_retargeted_alias_goes_whole";
     let case = alias_retargets(
-        MEMTABLE_ON_SKIPLIST,
-        MEMTABLE_ON_OTHERLIST,
+        TABLE_ON_SKIPLIST,
+        TABLE_ON_OTHERLIST,
         "method leveldb::SkipList::Insert",
         "method leveldb::OtherList::Insert",
     );
@@ -231,8 +233,8 @@ fn past_the_budget_a_file_naming_a_retargeted_alias_goes_whole() {
 fn past_the_budget_a_file_naming_an_alias_retargeted_back_goes_whole() {
     let name = "past_the_budget_a_file_naming_an_alias_retargeted_back_goes_whole";
     let case = alias_retargets(
-        MEMTABLE_ON_OTHERLIST,
-        MEMTABLE_ON_SKIPLIST,
+        TABLE_ON_OTHERLIST,
+        TABLE_ON_SKIPLIST,
         "method leveldb::OtherList::Insert",
         "method leveldb::SkipList::Insert",
     );
@@ -242,7 +244,7 @@ fn past_the_budget_a_file_naming_an_alias_retargeted_back_goes_whole() {
 }
 
 /// A walker 250 namespaces deep in `q` calling through `T*` in each of its
-/// 8000 functions: the global `T` answers its calls, or `q::T` while it is
+/// 8000 functions: the global `T` answers its calls, none while `q::T` is
 /// there. Each site's lookups read the 250 scopes around it.
 static DEEP_WALKER: LazyLock<String> = LazyLock::new(|| {
     let mut text = format!(
@@ -258,7 +260,8 @@ static DEEP_WALKER: LazyLock<String> = LazyLock::new(|| {
 static DEEP_CALLER: LazyLock<String> =
     LazyLock::new(|| format!("function {}::a0", vec!["q"; 250].join("::")));
 const GLOBAL_T: &str = "class T { public: void Next() {} };\n";
-const NEAR_T: &str = "namespace q {\nclass T { public: void Next() {} };\n}  // namespace q\n";
+/// A class nearer the walker than the global `T`, lacking its method.
+const NEAR_T: &str = "namespace q {\nclass T { public: void Prev() {} };\n}  // namespace q\n";
 
 /// Calls of `T` and `Next` past the sync's retry by a name's tail.
 static T_NOISE: LazyLock<String> = LazyLock::new(|| {
@@ -269,9 +272,11 @@ static T_NOISE: LazyLock<String> = LazyLock::new(|| {
     text
 });
 
-/// `q::T` comes, nearer the walker than the global `T`: the lanes pass
-/// their budget telling the walker's sites, which then go whole with the
-/// file, and each call reaches `q::T::Next`.
+/// `q::T` comes, nearer the walker than the global `T` and lacking its
+/// `Next`: the lanes pass their budget telling the walker's sites, which
+/// then go whole with the file, and the calls reach the global `T`'s `Next`
+/// no more. No node of the calls' name comes and their edges point into no
+/// changed file, so only the lanes reach them.
 #[test]
 fn past_the_budget_in_the_site_lane_its_files_go_whole_as_a_class_comes() {
     let name = "past_the_budget_in_the_site_lane_its_files_go_whole_as_a_class_comes";
@@ -282,7 +287,6 @@ fn past_the_budget_in_the_site_lane_its_files_go_whole_as_a_class_comes() {
         .file("noise.py", T_NOISE.as_str())
         .write("near.h", NEAR_T)
         .edge_before(DEEP_CALLER.as_str(), "calls", "method T::Next")
-        .edge_after(DEEP_CALLER.as_str(), "calls", "method q::T::Next")
         .no_edge_after(DEEP_CALLER.as_str(), "calls", "method T::Next");
     run_case_observing(name, &case, DEBUG_LANES, |syncs| {
         expect_budget_passed(name, syncs, 2);
@@ -300,7 +304,6 @@ fn past_the_budget_in_the_site_lane_its_files_go_whole_as_a_class_goes() {
         .file("walk.cc", DEEP_WALKER.as_str())
         .file("noise.py", T_NOISE.as_str())
         .write("near.h", "// none now\n")
-        .edge_before(DEEP_CALLER.as_str(), "calls", "method q::T::Next")
         .no_edge_before(DEEP_CALLER.as_str(), "calls", "method T::Next")
         .edge_after(DEEP_CALLER.as_str(), "calls", "method T::Next");
     run_case_observing(name, &case, DEBUG_LANES, |syncs| {

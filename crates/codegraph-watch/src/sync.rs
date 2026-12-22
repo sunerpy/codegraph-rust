@@ -16090,12 +16090,14 @@ pub(crate) mod tests {
         );
     }
 
-    /// As above, past the files the change reaches: a class `q::T` goes,
-    /// and a walker 250 namespaces deep in `q` calls through `T*` in each of
-    /// its 8000 functions, which the global `T` answers then, so the lanes
-    /// pass their budget telling its sites, each site's lookups reading the
-    /// 250 scopes around it. Calls of `Next` past the sync's retry by a
-    /// name's tail leave the walker's calls to the lanes.
+    /// As above, past the files the change reaches: a class `q::T` lacking
+    /// `Next` goes, and a walker 250 namespaces deep in `q` calls `Next`
+    /// through `T*` in each of its 8000 functions, which the global `T`
+    /// answers then, so the lanes pass their budget telling its sites, each
+    /// site's lookups reading the 250 scopes around it. No node of the calls'
+    /// name goes and no edge of theirs points into the file, and calls of
+    /// `Next` past the sync's retry by a name's tail leave the walker's calls
+    /// to the lanes.
     #[test]
     fn the_cpp_lanes_stop_at_their_budget_telling_sites_deep_in_namespaces() {
         let mut walker = format!(
@@ -16117,7 +16119,7 @@ pub(crate) mod tests {
             ),
             (
                 "near.h",
-                "namespace q {\nclass T { public: void Next() {} };\n}  // namespace q\n"
+                "namespace q {\nclass T { public: void Prev() {} };\n}  // namespace q\n"
                     .to_string(),
             ),
             ("walk.cc", walker),
