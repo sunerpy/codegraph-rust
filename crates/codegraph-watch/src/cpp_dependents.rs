@@ -1368,6 +1368,9 @@ pub(crate) struct Seeds {
 pub(crate) struct OpenNames {
     parts: Vec<Arc<HashSet<String>>>,
     removed: Arc<HashSet<String>>,
+    /// Those that are no identifier (`[A-Za-z_][A-Za-z0-9_]*`), which a
+    /// text's words never are, found on first use ([`Self::written_in`]).
+    odd: std::sync::OnceLock<Vec<String>>,
 }
 
 impl From<HashSet<String>> for OpenNames {
@@ -1379,11 +1382,37 @@ impl From<HashSet<String>> for OpenNames {
                 vec![Arc::new(names)]
             },
             removed: Arc::default(),
+            odd: std::sync::OnceLock::new(),
         }
     }
 }
 
 impl OpenNames {
+    /// Whether `text` writes one of the names ([`writes_name`]): an
+    /// identifier is written where it is one of the text's words
+    /// ([`identifiers`], which `writes_name` finds whole), so the text is
+    /// read once for all of them, and those that are none one by one.
+    fn written_in(&self, text: &str) -> bool {
+        if self.parts.is_empty() {
+            return false;
+        }
+        step!(text.len());
+        let odd = self.odd.get_or_init(|| {
+            self.iter()
+                .filter(|name| {
+                    step!(1);
+                    !is_identifier(name)
+                })
+                .cloned()
+                .collect()
+        });
+        identifiers(text).any(|word| self.contains(word))
+            || odd.iter().any(|name| {
+                step!(text.len());
+                writes_name(text, name)
+            })
+    }
+
     fn contains(&self, name: &str) -> bool {
         !self.removed.contains(name) && self.parts.iter().any(|part| part.contains(name))
     }
@@ -1764,6 +1793,7 @@ impl ClassClosure {
         Some(OpenNames {
             parts,
             removed: Arc::new(removed),
+            odd: std::sync::OnceLock::new(),
         })
     }
 }
@@ -1880,8 +1910,7 @@ impl Seeds {
     /// What the file-level test reads of `text` for the tests' `names`, in
     /// their order ([`TestText`]).
     fn test_text<'t>(&self, text: &'t str, names: &[&str]) -> TestText<'t> {
-        let open: Vec<&str> = self.open.iter().map(String::as_str).collect();
-        let (offsets, open) = names_in(text, names, &open);
+        let (offsets, open) = names_in(text, names, &self.open);
         TestText {
             text,
             offsets,
@@ -2521,12 +2550,7 @@ impl<'t> TestText<'t> {
                     .collect()
             })
             .collect();
-        let open = self.open
-            && open.iter().any(|name| {
-                // An open name told reads the code.
-                step!(text.len());
-                writes_name(&text, name)
-            });
+        let open = self.open && open.written_in(&text);
         CodeText {
             text,
             offsets,
@@ -2822,16 +2846,18 @@ fn writes_name(text: &str, name: &str) -> bool {
 }
 
 /// [`name_offsets`] of each of `names` in `text`, and whether it writes
-/// one of `others` ([`writes_name`]).
-fn names_in(text: &str, names: &[&str], others: &[&str]) -> (Vec<Vec<usize>>, bool) {
-    (
-        offsets_of_names(text, names),
-        others.iter().any(|name| {
-            // An open name told reads the text.
-            step!(text.len());
-            writes_name(text, name)
-        }),
-    )
+/// one of `others` ([`writes_name`], [`OpenNames::written_in`]).
+fn names_in(text: &str, names: &[&str], others: &OpenNames) -> (Vec<Vec<usize>>, bool) {
+    (offsets_of_names(text, names), others.written_in(text))
+}
+
+/// Whether `name` is an identifier, `[A-Za-z_][A-Za-z0-9_]*`.
+fn is_identifier(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|byte| byte == b'_' || byte.is_ascii_alphabetic())
+        && bytes.all(|byte| byte == b'_' || byte.is_ascii_alphanumeric())
 }
 
 /// [`name_offsets`] of each of `names` in `text`: a few searched for one by
@@ -7215,18 +7241,37 @@ fn receivers_reading_in(read: &TextsRead<'_>, seeds: &Seeds) -> HashMap<String, 
         // The lines past every reach that write a seed or an alias of one;
         // the others give and carry nothing (a `for` or `auto` line hands a
         // type on by its flow, [`TextsRead::flows`]).
-        let mut pending: BTreeSet<usize> = seeds
-            .targets
-            .keys()
-            .chain(seeds.open.iter())
-            .filter_map(|word| {
-                // A seed's name told.
-                step!(1);
-                lines_of.get(word.as_str())
-            })
-            .flatten()
-            .copied()
-            .collect();
+        // The seeds' names looked up in the text's words, or its words told
+        // by the seeds, whichever are fewer.
+        let seeds_told = seeds.targets.len()
+            + seeds
+                .open
+                .parts
+                .iter()
+                .map(|part| part.len())
+                .sum::<usize>();
+        let mut pending: BTreeSet<usize> = if seeds_told <= lines_of.len() {
+            seeds
+                .targets
+                .keys()
+                .chain(seeds.open.iter())
+                .filter_map(|word| {
+                    step!(1);
+                    lines_of.get(word.as_str())
+                })
+                .flatten()
+                .copied()
+                .collect()
+        } else {
+            lines_of
+                .iter()
+                .filter(|(word, _)| {
+                    step!(1);
+                    seeds.contains(word)
+                })
+                .flat_map(|(_, lines)| lines.iter().copied())
+                .collect()
+        };
         let mut next = 0usize;
         loop {
             let index = if next < reach.min(lines.len()) {
@@ -8175,14 +8220,27 @@ pub(crate) mod tests {
                     .map(|name| name_offsets(text, name).collect())
                     .collect();
                 assert_eq!(offsets_of_names(text, names), one_by_one, "{count} names");
-                for others in [&["Missing"][..], &["Missing", "Status_"], &["e", "y", "x1"]] {
+                for others in [
+                    &["Missing"][..],
+                    &["Missing", "Status_"],
+                    &["e", "y", "x1"],
+                    &["Env\u{e9}", "Missing"],
+                    &["a::Env", "1Status"],
+                    &["Iterator\u{e9}Env"],
+                ] {
                     let others: Vec<&str> = others
                         .iter()
                         .copied()
                         .filter(|other| !names.contains(other))
                         .collect();
+                    let open = OpenNames::from(
+                        others
+                            .iter()
+                            .map(|other| (*other).to_string())
+                            .collect::<HashSet<String>>(),
+                    );
                     assert_eq!(
-                        names_in(text, names, &others),
+                        names_in(text, names, &open),
                         (
                             one_by_one.clone(),
                             others.iter().any(|other| writes_name(text, other))
