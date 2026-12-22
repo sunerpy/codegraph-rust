@@ -12033,6 +12033,40 @@ pub fn python_self_call_regains_its_order_when_a_reexport_moves_a_base_back() ->
         .edge_after("method Kid::run", "calls", "method W::m")
 }
 
+const ENCLOSING_PY_REEXPORT_OTHER_USER_ON_P: &str =
+    "class P:\n    pass\n\n\nclass Q:\n    pass\n\n\nclass User(P):\n    pass\n";
+const ENCLOSING_PY_REEXPORT_OTHER_USER_ON_Q: &str =
+    "class P:\n    pass\n\n\nclass Q:\n    pass\n\n\nclass User(Q):\n    pass\n";
+
+/// [`enclosing_py_reexport`] with another `User`, in `pkg/other/user.py`,
+/// over `P`.
+fn enclosing_py_reexport_beside_a_namesake(init: &'static str) -> Case {
+    enclosing_py_reexport(init).file("pkg/other/user.py", ENCLOSING_PY_REEXPORT_OTHER_USER_ON_P)
+}
+
+/// The re-export of [`python_self_call_loses_its_order_when_a_reexport_moves_a_base`]
+/// in the sync where the other `User`'s head names `Q` instead: that `User`
+/// is a seed by its name, and the unchanged `User`, whose edge moves, still
+/// has the walks below it read, so `Kid`'s order goes.
+pub fn python_self_call_loses_its_order_when_a_reexport_moves_a_base_beside_a_seed_of_the_same_name()
+-> Case {
+    enclosing_py_reexport_beside_a_namesake(ENCLOSING_PY_REEXPORT_FROM_A)
+        .write("pkg/__init__.py", ENCLOSING_PY_REEXPORT_FROM_B)
+        .write("pkg/other/user.py", ENCLOSING_PY_REEXPORT_OTHER_USER_ON_Q)
+        .edge_before("method Kid::run", "calls", "method W::m")
+        .edge_after("method Kid::run", "calls", "method Sib::m")
+}
+
+/// The other direction beside the same seed: the call reaches `W.m` again.
+pub fn python_self_call_regains_its_order_when_a_reexport_moves_a_base_back_beside_a_seed_of_the_same_name()
+-> Case {
+    enclosing_py_reexport_beside_a_namesake(ENCLOSING_PY_REEXPORT_FROM_B)
+        .write("pkg/__init__.py", ENCLOSING_PY_REEXPORT_FROM_A)
+        .write("pkg/other/user.py", ENCLOSING_PY_REEXPORT_OTHER_USER_ON_Q)
+        .edge_before("method Kid::run", "calls", "method Sib::m")
+        .edge_after("method Kid::run", "calls", "method W::m")
+}
+
 const ENCLOSING_PY_DEEP_E: &str = "class E:\n    def other(self):\n        return \"e\"\n";
 const ENCLOSING_PY_DEEP_D5_ON_E: &str = "from pkg.e import E\n\n\nclass D5(E):\n    pass\n";
 const ENCLOSING_PY_DEEP_D5_OFF_E: &str = "from pkg.e import E\n\n\nclass D5:\n    pass\n";
@@ -12473,6 +12507,82 @@ pub fn typescript_this_call_follows_a_barrel_moving_back_a_name_whose_files_also
         .write("src/x.ts", ENCLOSING_KEPT_TS_X_EDITED)
         .write("src/y.ts", ENCLOSING_KEPT_TS_Y_EDITED)
         .edge_after("method W::run", "calls", "property XB::n")
+}
+
+const ENCLOSING_SEEDED_TS_P: &str = "export interface P {\n  p(): string;\n}\n";
+const ENCLOSING_SEEDED_TS_Q: &str = "export interface Q {\n  q(): string;\n}\n";
+const ENCLOSING_SEEDED_TS_Z_ON_P: &str =
+    "import { P } from \"./p\";\nimport { Q } from \"./q\";\n\nexport interface Z extends P {}\n";
+const ENCLOSING_SEEDED_TS_Z_ON_Q: &str =
+    "import { P } from \"./p\";\nimport { Q } from \"./q\";\n\nexport interface Z extends Q {}\n";
+
+/// `Z` in an unchanged file names its bases through a barrel as `names`
+/// writes it, `z` its head, with `W implements Z` below it; another `Z`, in
+/// `src/other/z.ts`, extends `P`.
+fn typescript_barrel_beside_a_namesake(names: &'static str, z: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/x.ts", ENCLOSING_SWAP_TS_X)
+        .file("src/y.ts", ENCLOSING_SWAP_TS_Y)
+        .file("src/names.ts", names)
+        .file("src/z.ts", z)
+        .file("src/w.ts", ENCLOSING_SWAP_TS_W.as_str())
+        .file("src/other/p.ts", ENCLOSING_SEEDED_TS_P)
+        .file("src/other/q.ts", ENCLOSING_SEEDED_TS_Q)
+        .file("src/other/z.ts", ENCLOSING_SEEDED_TS_Z_ON_P)
+}
+
+/// A barrel's `First` moves from `X` to `Y` with no other change: the
+/// unchanged `Z`'s edge moves, and `this.m()` in `W implements Z` takes
+/// `Y.m`.
+pub fn typescript_this_call_follows_a_barrel_moving_the_name_an_interface_extends() -> Case {
+    typescript_barrel_beside_a_namesake(ENCLOSING_KEPT_TS_NAMES_X, ENCLOSING_KEPT_TS_Z)
+        .write("src/names.ts", ENCLOSING_KEPT_TS_NAMES_Y)
+        .edge_before("method W::run", "calls", "method X::m")
+        .edge_after("method W::run", "calls", "method Y::m")
+}
+
+/// The same move in the sync where the other `Z`'s head names `Q` instead:
+/// that `Z` is a seed by its name, and the unchanged `Z`, whose edge moves,
+/// still has the walks below it read, so the call takes `Y.m`.
+pub fn typescript_this_call_follows_a_barrel_moving_a_name_beside_a_seed_of_the_same_name() -> Case
+{
+    typescript_barrel_beside_a_namesake(ENCLOSING_KEPT_TS_NAMES_X, ENCLOSING_KEPT_TS_Z)
+        .write("src/names.ts", ENCLOSING_KEPT_TS_NAMES_Y)
+        .write("src/other/z.ts", ENCLOSING_SEEDED_TS_Z_ON_Q)
+        .edge_before("method W::run", "calls", "method X::m")
+        .edge_after("method W::run", "calls", "method Y::m")
+}
+
+/// The other direction: `First` moves back to `X` beside the same seed.
+pub fn typescript_this_call_follows_a_barrel_moving_back_a_name_beside_a_seed_of_the_same_name()
+-> Case {
+    typescript_barrel_beside_a_namesake(ENCLOSING_KEPT_TS_NAMES_Y, ENCLOSING_KEPT_TS_Z)
+        .write("src/names.ts", ENCLOSING_KEPT_TS_NAMES_X)
+        .write("src/other/z.ts", ENCLOSING_SEEDED_TS_Z_ON_Q)
+        .edge_before("method W::run", "calls", "method Y::m")
+        .edge_after("method W::run", "calls", "method X::m")
+}
+
+/// The order-only form beside the same seed: the barrel swaps the two names
+/// the unchanged `Z` extends, and the call takes `Y.m`.
+pub fn typescript_this_call_follows_a_barrel_swapping_the_names_beside_a_seed_of_the_same_name()
+-> Case {
+    typescript_barrel_beside_a_namesake(ENCLOSING_SWAP_TS_NAMES_XY, ENCLOSING_SWAP_TS_Z_BARREL)
+        .write("src/names.ts", ENCLOSING_SWAP_TS_NAMES_YX)
+        .write("src/other/z.ts", ENCLOSING_SEEDED_TS_Z_ON_Q)
+        .edge_before("method W::run", "calls", "method X::m")
+        .edge_after("method W::run", "calls", "method Y::m")
+}
+
+/// The other direction: the barrel swaps the names back beside the seed.
+pub fn typescript_this_call_follows_a_barrel_swapping_back_the_names_beside_a_seed_of_the_same_name()
+-> Case {
+    typescript_barrel_beside_a_namesake(ENCLOSING_SWAP_TS_NAMES_YX, ENCLOSING_SWAP_TS_Z_BARREL)
+        .write("src/names.ts", ENCLOSING_SWAP_TS_NAMES_XY)
+        .write("src/other/z.ts", ENCLOSING_SEEDED_TS_Z_ON_Q)
+        .edge_before("method W::run", "calls", "method Y::m")
+        .edge_after("method W::run", "calls", "method X::m")
 }
 
 // ----- the TypeScript and JavaScript type hierarchy (upstream #2726, #2648) -----
