@@ -2947,6 +2947,7 @@ fn sync_paths_with_store(
                 store,
                 &changed_names.class_heads,
                 &dependent_fallbacks,
+                &dependent_sites,
                 &reindexed,
                 &changed_names.removed_files,
                 &resolver,

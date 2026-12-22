@@ -385,6 +385,9 @@ pub(crate) struct ClassHeadRefresh {
     /// The dependents whose supertype edges were compared
     /// ([`Self::compare_dependents`]).
     compared: BTreeSet<String>,
+    /// The dependents refreshed at sites that hold no reference to a
+    /// supertype ([`Self::compare_dependents`]).
+    sites_read: BTreeSet<String>,
 }
 
 /// What a moved dependent's types call for: the names whose edges
@@ -399,18 +402,22 @@ pub(crate) struct ClassHeadSpread {
 }
 
 impl ClassHeadRefresh {
-    /// Compare the TS/JS supertype edges of the files of `dependents` not
-    /// compared yet ([`moved_dependent_supertypes`]), and spread what the
-    /// moved types call for. `None` when every one was compared already, or
-    /// the rows were rebuilt (every file a walk reads re-resolves whole
-    /// then). A sync calls it after every lane that sends a file whole,
-    /// again for the files its spread sent whole, until it returns `None`.
+    /// Compare the supertype edges of the files of `dependents` not
+    /// compared yet ([`moved_dependent_supertypes`]), and of the files of
+    /// `site_dependents` whose sites hold a reference to a supertype (a
+    /// Python import whose module re-exports another class now goes back by
+    /// site), and spread what the moved types call for. `None` when every
+    /// one was compared already, or the rows were rebuilt (every file a walk
+    /// reads re-resolves whole then). A sync calls it after every lane that
+    /// sends a file whole, again for the files its spread sent whole, until
+    /// it returns `None`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn compare_dependents(
         &mut self,
         store: &Store,
         changes: &ClassHeadChanges,
         dependents: &BTreeSet<String>,
+        site_dependents: &BTreeMap<String, BTreeSet<ReferenceSite>>,
         reindexed: &std::collections::HashSet<String>,
         removed: &BTreeSet<String>,
         resolver: &ReferenceResolver,
@@ -420,7 +427,33 @@ impl ClassHeadRefresh {
         if self.rebuilt {
             return Ok(None);
         }
-        let fresh: BTreeSet<String> = dependents.difference(&self.compared).cloned().collect();
+        let mut fresh: BTreeSet<String> = dependents.difference(&self.compared).cloned().collect();
+        for (path, sites) in site_dependents {
+            if self.compared.contains(path)
+                || self.sites_read.contains(path)
+                || dependents.contains(path)
+                || changes.changes.contains_key(path)
+            {
+                continue;
+            }
+            let climbs = read_row(store, path)?
+                .is_some_and(|row| row.entries.iter().any(|entry| climbs_edges(entry.language)));
+            if climbs
+                && (!stored_refs
+                    || store.stored_refs_at_sites(sites)?.iter().any(|reference| {
+                        matches!(
+                            reference.reference_kind,
+                            EdgeKind::Extends | EdgeKind::Implements
+                        )
+                    }))
+            {
+                fresh.insert(path.clone());
+            } else {
+                // Read once: the sites lanes add later are calls. The file
+                // is compared still if a lane sends it whole.
+                self.sites_read.insert(path.clone());
+            }
+        }
         if fresh.is_empty() {
             return Ok(None);
         }
