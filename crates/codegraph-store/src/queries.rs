@@ -4835,6 +4835,49 @@ impl Store {
         self.reference_sites_to_named_targets(names, "=")
     }
 
+    /// The reference sites of the `calls` and `instantiates` edges whose
+    /// target is named in `names`, in any file, each with its source's file;
+    /// a NULL coordinate gives its file whole (`site: None`). Sorted and
+    /// deduplicated. Sync re-resolves the calls a member of such a name, not
+    /// a method, may now answer or no longer answer.
+    pub fn reference_sites_of_call_edges_to_named_targets(
+        &self,
+        names: &[String],
+    ) -> rusqlite::Result<Vec<FileReferenceSite>> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut unique_names = names.to_vec();
+        unique_names.sort_unstable();
+        unique_names.dedup();
+        let mut out = BTreeSet::new();
+        for chunk in unique_names.chunks(SQLITE_PARAM_CHUNK_SIZE) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                r#"SELECT src.file_path, e.source, e.line, e.col
+                FROM edges e
+                JOIN nodes tgt ON tgt.id = e.target
+                JOIN nodes src ON src.id = e.source
+                WHERE tgt.name IN ({placeholders})
+                  AND e.kind IN ('calls', 'instantiates')
+                  AND NOT ({SYNTHESIZED_E})
+                ORDER BY src.file_path, e.source, e.line, e.col"#
+            );
+            let params = chunk
+                .iter()
+                .map(|name| name as &dyn ToSql)
+                .collect::<Vec<_>>();
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(params.as_slice(), row_to_file_reference_site)?;
+            for row in rows {
+                out.insert(row?);
+            }
+        }
+        Ok(out.into_iter().collect())
+    }
+
     /// The body of both named-target site queries; `file_relation` is the SQL
     /// operator relating the edge's source and target files, `!=` or `=`.
     fn reference_sites_to_named_targets(
@@ -7947,6 +7990,56 @@ mod tests {
 
     /// A sync's site machinery never selects or deletes a synthesized edge
     /// (W7-14): a fresh index resolves before any exists.
+    #[test]
+    fn the_call_edges_to_named_targets_are_their_sites_alone() {
+        let mut store = store("call-edges-to-named-targets");
+        store
+            .upsert_nodes(&[
+                node("method:show", "show", "src/user.py"),
+                node("class:form", "Form", "src/first.py"),
+                node("class:other", "Other", "src/first.py"),
+            ])
+            .unwrap();
+        let at = |line: i64, kind: EdgeKind, target: &str| Edge {
+            line: Some(line),
+            col: Some(4),
+            ..edge("method:show", target, kind)
+        };
+        store
+            .insert_edges(&[
+                at(2, EdgeKind::Instantiates, "class:form"),
+                at(3, EdgeKind::Calls, "class:form"),
+                // A type reference to a node of the name is not a call.
+                at(4, EdgeKind::References, "class:form"),
+                at(5, EdgeKind::Calls, "class:other"),
+                synthesized("method:show", "class:form", Some(6), Some(4)),
+            ])
+            .unwrap();
+        let site = |line: i64| FileReferenceSite {
+            file_path: "src/user.py".to_string(),
+            site: Some(ReferenceSite {
+                from_node_id: "method:show".to_string(),
+                line,
+                col: 4,
+            }),
+        };
+        assert_eq!(
+            store
+                .reference_sites_of_call_edges_to_named_targets(&[
+                    "Form".to_string(),
+                    "Form".to_string(),
+                ])
+                .unwrap(),
+            [site(2), site(3)]
+        );
+        assert!(
+            store
+                .reference_sites_of_call_edges_to_named_targets(&[])
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[test]
     fn synthesized_edges_are_outside_the_sync_site_machinery() {
         let mut store = store("synthesized-sites");

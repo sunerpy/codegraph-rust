@@ -41,10 +41,12 @@
 //!   `implements` edges (upstream #2726), from a declaration below the seed;
 //! - in the languages whose calls on the caller's own class climb its
 //!   resolved edges ([`codegraph_resolve::enclosing_members`]: Java, Scala,
-//!   Python, TS/JS), every member a target declares counts by its name, a
-//!   property, a field or a nested class as well as a method, and the
-//!   parked bare calls of those names are retried at their sites, whatever
-//!   class makes them, however many there are; and every reference made in
+//!   Python, TS/JS), every member a target declares counts by its name for
+//!   the calls, a property, a field or a nested class as well as a method:
+//!   the call edges to a member of such a name that is not a method
+//!   re-resolve at their sites, and the parked bare calls of those names are
+//!   retried at theirs, whatever class makes them, however many there are;
+//!   and every reference made in
 //!   a receiver's declaration or in a type nested in it, resolved or not,
 //!   is retried at its site, as the walk's answer there may move with the
 //!   seed whatever it declares (a bare call stops at a type with no
@@ -1171,7 +1173,7 @@ fn spread(
     // what it inherits (upstream `25776014`) climbs to every member a
     // target declares under the name, a property, a field or a nested class
     // as well as a method ([`codegraph_resolve::enclosing_members`]): in the
-    // languages it walks, each member's name counts.
+    // languages it walks, each member's name counts for the calls.
     let mut es_names: BTreeSet<String> = BTreeSet::new();
     let mut walk_names: BTreeSet<String> = BTreeSet::new();
     for path in declaring {
@@ -1194,7 +1196,25 @@ fn spread(
             }
         }
     }
-    refresh.names.extend(walk_names.iter().cloned());
+    // The calls a member of such a name that is not a method may answer, or
+    // answered, re-resolve at their sites: only its calls, as a type named so
+    // is referred to by other references the walk never reads.
+    let call_names: Vec<String> = walk_names
+        .iter()
+        .filter(|name| !refresh.names.contains(*name))
+        .cloned()
+        .collect();
+    let mut calls: BTreeMap<String, Vec<ReferenceSite>> = BTreeMap::new();
+    for call in store.reference_sites_of_call_edges_to_named_targets(&call_names)? {
+        if !unchanged(&call.file_path) {
+            continue;
+        }
+        match call.site {
+            Some(site) => calls.entry(call.file_path).or_default().push(site),
+            None => refresh.sites.push(call),
+        }
+    }
+    refresh.sites.extend(parked_sites(calls));
     // A TS/JS call on a value whose type is declared below a seed (`s.area()`
     // on an interface over one that now extends `Shape`) reaches a target's
     // method through that declaration's own supertypes (upstream #2726).
