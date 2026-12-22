@@ -11400,6 +11400,275 @@ pub fn python_enclosing_calls_in_two_files_lose_a_removed_base() -> Case {
     )
 }
 
+/// Forty comment lines, each starting with `prefix`: they put a caller's
+/// own member far above the call, so the ranking prefers a nearer sibling.
+fn enclosing_filler(prefix: &str) -> String {
+    (0..40).map(|i| format!("{prefix} filler {i}\n")).collect()
+}
+
+/// A nested Scala class's bare `render()`, its outer class declaring the
+/// member far above and a sibling right below; the nested class extends
+/// `Missing`, which declares no `render` and extends nothing.
+static ENCLOSING_SCALA_OUTER: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "class Outer {{\n  def render(): String = \"outer\"\n{}  class Kid extends Missing {{\n    def show(): String = render()\n  }}\n}}\nclass Sib {{\n  def render(): String = \"sib\"\n}}\n",
+        enclosing_filler("  //")
+    )
+});
+const ENCLOSING_SCALA_MISSING: &str = "class Missing {\n  def other(): String = \"m\"\n}\n";
+
+/// A supertype a nested class names comes into the index in another file:
+/// though it declares nothing the call names, the bare call now walks past
+/// it to the outer class's member, as a fresh index has it.
+pub fn scala_supertype_added_moves_a_nested_bare_call_to_the_outer_class() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::Scala])
+        .file("Outer.scala", ENCLOSING_SCALA_OUTER.as_str())
+        .write("Missing.scala", ENCLOSING_SCALA_MISSING)
+        .edge_before("method Outer::Kid::show", "calls", "method Sib::render")
+        .edge_after("method Outer::Kid::show", "calls", "method Outer::render")
+}
+
+/// The other direction: the supertype leaves the index, and the bare call
+/// stops at the nested class again, keeping the ranking's answer.
+pub fn scala_supertype_removed_leaves_a_nested_bare_call_to_the_ranking() -> Case {
+    Case::new(Change::DeleteImportedModule, &[Language::Scala])
+        .file("Outer.scala", ENCLOSING_SCALA_OUTER.as_str())
+        .file("Missing.scala", ENCLOSING_SCALA_MISSING)
+        .remove("Missing.scala")
+        .edge_before("method Outer::Kid::show", "calls", "method Outer::render")
+        .edge_after("method Outer::Kid::show", "calls", "method Sib::render")
+}
+
+/// The Java shape of the two above, a nested class and an anonymous one:
+/// a second `Outer`, nested in `Sib` and nearer the calls, keeps a
+/// candidate the Java scope admits, so the walk decides the calls.
+static ENCLOSING_JAVA_OUTER: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "package p;\n\nclass Outer {{\n  String render() {{ return \"outer\"; }}\n{}  class Kid extends Missing {{\n    String show() {{ return render(); }}\n  }}\n  Object make() {{\n    return new Listener() {{\n      public String show() {{ return render(); }}\n    }};\n  }}\n}}\nclass Sib {{\n  static class Outer {{\n    String render() {{ return \"sib\"; }}\n  }}\n}}\n",
+        enclosing_filler("  //")
+    )
+});
+const ENCLOSING_JAVA_MISSING: &str =
+    "package p;\n\nclass Missing {\n  String other() { return \"m\"; }\n}\n";
+const ENCLOSING_JAVA_LISTENER: &str = "package p;\n\ninterface Listener {\n  String show();\n}\n";
+
+/// A nested class's supertype and an anonymous class's interface come into
+/// the index: both bare calls walk past them to the outer class's member.
+pub fn java_supertypes_added_move_nested_bare_calls_to_the_outer_class() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::Java])
+        .file("src/p/Outer.java", ENCLOSING_JAVA_OUTER.as_str())
+        .write("src/p/Missing.java", ENCLOSING_JAVA_MISSING)
+        .write("src/p/Listener.java", ENCLOSING_JAVA_LISTENER)
+        .edge_before(
+            "method p::Outer::Kid::show",
+            "calls",
+            "method p::Sib::Outer::render",
+        )
+        .edge_after(
+            "method p::Outer::Kid::show",
+            "calls",
+            "method p::Outer::render",
+        )
+        .edge_after(
+            "method p::Outer::make::<Listener$anon@49>::show",
+            "calls",
+            "method p::Outer::render",
+        )
+}
+
+/// The other direction for Java: both supertypes leave the index.
+pub fn java_supertypes_removed_leave_nested_bare_calls_to_the_ranking() -> Case {
+    Case::new(Change::DeleteImportedModule, &[Language::Java])
+        .file("src/p/Outer.java", ENCLOSING_JAVA_OUTER.as_str())
+        .file("src/p/Missing.java", ENCLOSING_JAVA_MISSING)
+        .file("src/p/Listener.java", ENCLOSING_JAVA_LISTENER)
+        .remove("src/p/Missing.java")
+        .remove("src/p/Listener.java")
+        .edge_before(
+            "method p::Outer::Kid::show",
+            "calls",
+            "method p::Outer::render",
+        )
+        .edge_after(
+            "method p::Outer::Kid::show",
+            "calls",
+            "method p::Sib::Outer::render",
+        )
+}
+
+const ENCLOSING_PY_Q: &str = "class Q:\n    def other(self):\n        return \"q\"\n";
+const ENCLOSING_PY_P: &str =
+    "from pkg.q import Q\n\n\nclass P(Q):\n    def m(self):\n        return \"p\"\n";
+/// `class Z(Q, P)` with `class P(Q)`: no consistent method resolution order
+/// once `Q` is in the index, so `self.m()` keeps the ranking's answer, the
+/// nearer sibling's; without `Q` it is `P`'s.
+static ENCLOSING_PY_Z: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "from pkg.p import P\nfrom pkg.q import Q\n\n\nclass Z(Q, P):\n    def run(self):\n        return self.m()\n\n\n{}\nclass Sib:\n    def m(self):\n        return \"sib\"\n",
+        enclosing_filler("#")
+    )
+});
+
+/// A base that declares nothing the call names comes into the index and
+/// leaves its subclass's bases with no consistent order: the `self.` call
+/// in an unchanged file goes back to the ranking, as a fresh index has it.
+pub fn python_base_added_breaks_the_mro_of_a_self_call() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::Python])
+        .file("pkg/p.py", ENCLOSING_PY_P)
+        .file("pkg/z.py", ENCLOSING_PY_Z.as_str())
+        .write("pkg/q.py", ENCLOSING_PY_Q)
+        .edge_before("method Z::run", "calls", "method P::m")
+        .edge_after("method Z::run", "calls", "method Sib::m")
+}
+
+/// The other direction: that base leaves, the order is `Z, P` again, and
+/// the call reaches `P::m`.
+pub fn python_base_removed_restores_the_mro_of_a_self_call() -> Case {
+    Case::new(Change::DeleteImportedModule, &[Language::Python])
+        .file("pkg/p.py", ENCLOSING_PY_P)
+        .file("pkg/z.py", ENCLOSING_PY_Z.as_str())
+        .file("pkg/q.py", ENCLOSING_PY_Q)
+        .remove("pkg/q.py")
+        .edge_before("method Z::run", "calls", "method Sib::m")
+        .edge_after("method Z::run", "calls", "method P::m")
+}
+
+/// 1,024 global TypeScript interfaces, each declaring `render`.
+static ENCLOSING_TS_FACES: LazyLock<String> = LazyLock::new(|| {
+    (0..1024)
+        .map(|i| format!("interface Face{i} {{\n  render(): string;\n}}\n"))
+        .collect()
+});
+/// A global class extending `Base` and implementing the 1,024 interfaces,
+/// whose `this.render()` the walk answers with the first interface's
+/// declaration while its supertypes fit the walk's budget.
+static ENCLOSING_TS_WIDE: LazyLock<String> = LazyLock::new(|| {
+    let faces: Vec<String> = (0..1024).map(|i| format!("Face{i}")).collect();
+    format!(
+        "class Wide extends Base implements {} {{\n  show() {{\n    return this.render();\n  }}\n}}\n",
+        faces.join(", ")
+    )
+});
+const ENCLOSING_TS_BASE: &str = "class Base {\n  other() {\n    return \"b\";\n  }\n}\n";
+
+/// A base class that declares nothing the call names comes into the index
+/// and takes the class's supertypes past the walk's budget: the `this.`
+/// call in an unchanged file goes back to the ranking, as a fresh index has
+/// it.
+pub fn typescript_base_added_takes_a_this_call_past_the_walks_budget() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::TypeScript])
+        .file("src/faces.ts", ENCLOSING_TS_FACES.as_str())
+        .file("src/wide.ts", ENCLOSING_TS_WIDE.as_str())
+        .write("src/base.ts", ENCLOSING_TS_BASE)
+        .edge_before("method Wide::show", "calls", "method Face0::render")
+        .no_edge_after("method Wide::show", "calls", "method Face0::render")
+}
+
+/// The other direction: the base leaves, and the walk answers again.
+pub fn typescript_base_removed_brings_a_this_call_back_within_the_walks_budget() -> Case {
+    Case::new(Change::DeleteImportedModule, &[Language::TypeScript])
+        .file("src/faces.ts", ENCLOSING_TS_FACES.as_str())
+        .file("src/wide.ts", ENCLOSING_TS_WIDE.as_str())
+        .file("src/base.ts", ENCLOSING_TS_BASE)
+        .remove("src/base.ts")
+        .no_edge_before("method Wide::show", "calls", "method Face0::render")
+        .edge_after("method Wide::show", "calls", "method Face0::render")
+}
+
+const ENCLOSING_TS_RENDERER: &str = "export interface Renderer {\n  render: () => string;\n}\n";
+const ENCLOSING_TS_MID_PLAIN: &str = "import { Renderer } from \"./renderer\";\n\nexport class Mid {\n  other() {\n    return \"m\";\n  }\n}\n";
+const ENCLOSING_TS_MID_IMPLEMENTS: &str = "import { Renderer } from \"./renderer\";\n\nexport class Mid implements Renderer {\n  other() {\n    return \"m\";\n  }\n}\n";
+/// `User extends Mid`, its `this.render()` far above a sibling's `render`.
+static ENCLOSING_TS_USER: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "import {{ Mid }} from \"./mid\";\n\nexport class User extends Mid {{\n  show() {{\n    return this.render();\n  }}\n}}\n{}\nclass Sib {{\n  render() {{\n    return \"sib\";\n  }}\n}}\n",
+        enclosing_filler("//")
+    )
+});
+/// The same through a name the import binds `Mid` to: no head names `Mid`.
+static ENCLOSING_TS_ALIASED_USER: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "import {{ Mid as Base }} from \"./mid\";\n\nexport class User extends Base {{\n  show() {{\n    return this.render();\n  }}\n}}\n{}\nclass Sib {{\n  render() {{\n    return \"sib\";\n  }}\n}}\n",
+        enclosing_filler("//")
+    )
+});
+
+/// A middle class gains an interface whose `render` is a property, not a
+/// method: the `this.` call below it takes the property, as a fresh index
+/// has it.
+pub fn typescript_property_member_gained_through_implements() -> Case {
+    Case::new(Change::EditHeritage, &[Language::TypeScript])
+        .file("src/renderer.ts", ENCLOSING_TS_RENDERER)
+        .file("src/mid.ts", ENCLOSING_TS_MID_PLAIN)
+        .file("src/user.ts", ENCLOSING_TS_USER.as_str())
+        .write("src/mid.ts", ENCLOSING_TS_MID_IMPLEMENTS)
+        .edge_before("method User::show", "calls", "method Sib::render")
+        .edge_after("method User::show", "calls", "property Renderer::render")
+}
+
+/// The other direction: the middle class drops the interface.
+pub fn typescript_property_member_lost_through_implements() -> Case {
+    Case::new(Change::EditHeritage, &[Language::TypeScript])
+        .file("src/renderer.ts", ENCLOSING_TS_RENDERER)
+        .file("src/mid.ts", ENCLOSING_TS_MID_IMPLEMENTS)
+        .file("src/user.ts", ENCLOSING_TS_USER.as_str())
+        .write("src/mid.ts", ENCLOSING_TS_MID_PLAIN)
+        .edge_before("method User::show", "calls", "property Renderer::render")
+        .edge_after("method User::show", "calls", "method Sib::render")
+}
+
+/// The property gained through a base the subclass's head names by an
+/// import alias: the edges to members named like the property re-resolve.
+pub fn typescript_property_member_gained_through_an_aliased_base() -> Case {
+    Case::new(Change::EditHeritage, &[Language::TypeScript])
+        .file("src/renderer.ts", ENCLOSING_TS_RENDERER)
+        .file("src/mid.ts", ENCLOSING_TS_MID_PLAIN)
+        .file("src/user.ts", ENCLOSING_TS_ALIASED_USER.as_str())
+        .write("src/mid.ts", ENCLOSING_TS_MID_IMPLEMENTS)
+        .edge_before("method User::show", "calls", "method Sib::render")
+        .edge_after("method User::show", "calls", "property Renderer::render")
+}
+
+/// The other direction through the alias.
+pub fn typescript_property_member_lost_through_an_aliased_base() -> Case {
+    Case::new(Change::EditHeritage, &[Language::TypeScript])
+        .file("src/renderer.ts", ENCLOSING_TS_RENDERER)
+        .file("src/mid.ts", ENCLOSING_TS_MID_IMPLEMENTS)
+        .file("src/user.ts", ENCLOSING_TS_ALIASED_USER.as_str())
+        .write("src/mid.ts", ENCLOSING_TS_MID_PLAIN)
+        .edge_before("method User::show", "calls", "property Renderer::render")
+        .edge_after("method User::show", "calls", "method Sib::render")
+}
+
+const ENCLOSING_PY_FORM_BASE: &str = "class First:\n    class Form:\n        pass\n";
+/// `User(Base)`, `Base` the name its import binds `Mid` to, builds
+/// `self.Form()`; a sibling declares a nearer `Form`.
+const ENCLOSING_PY_ALIASED_USER: &str = "from pkg.mid import Mid as Base\n\n\nclass User(Base):\n    def show(self):\n        return self.Form()\n\n\nclass Sib:\n    class Form:\n        pass\n";
+
+/// A middle class gains a base whose `Form` is a nested class: the `self.`
+/// call of a class whose head names the middle class by an import alias
+/// instantiates it, as a fresh index has it.
+pub fn python_nested_class_member_gained_through_an_aliased_base() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Python])
+        .file("pkg/first.py", ENCLOSING_PY_FORM_BASE)
+        .file("pkg/mid.py", ENCLOSING_PY_MID_PLAIN)
+        .file("pkg/user.py", ENCLOSING_PY_ALIASED_USER)
+        .write("pkg/mid.py", ENCLOSING_PY_MID_ON_FIRST)
+        .edge_before("method User::show", "instantiates", "class Sib::Form")
+        .edge_after("method User::show", "instantiates", "class First::Form")
+}
+
+/// The other direction: the middle class loses that base.
+pub fn python_nested_class_member_lost_through_an_aliased_base() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Python])
+        .file("pkg/first.py", ENCLOSING_PY_FORM_BASE)
+        .file("pkg/mid.py", ENCLOSING_PY_MID_ON_FIRST)
+        .file("pkg/user.py", ENCLOSING_PY_ALIASED_USER)
+        .write("pkg/mid.py", ENCLOSING_PY_MID_PLAIN)
+        .edge_before("method User::show", "instantiates", "class First::Form")
+        .edge_after("method User::show", "instantiates", "class Sib::Form")
+}
+
 // ----- the TypeScript and JavaScript type hierarchy (upstream #2726, #2648) -----
 //
 // An interface's `extends` is an edge, a JavaScript class's `extends` too, and
