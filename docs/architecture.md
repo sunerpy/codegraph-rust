@@ -1871,7 +1871,9 @@ Scala or Python
 type whose head reads the same is a seed as well when its `extends` or
 `implements` references,
 resolved again over the store the sync has written, lead to other nodes than its
-edges did (an import naming another module, or one removed), with the types
+edges did (an import naming another module, or one removed), or to the same nodes
+in another order by site (two import aliases swapped, which a typed call and the
+walks read in order), with the types
 those edges led to and lead to among its supertypes: a type of a changed file,
 or of an unchanged file the sync re-resolves whole, such as an importer of a
 barrel whose re-exports moved, of a file that now answers its parked import, or
