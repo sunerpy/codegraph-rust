@@ -2752,7 +2752,11 @@ to match.
   `implements` edges, in the order the clauses write them; colby falls back to
   a walk by supertype name when those edges reach nothing (Minestom's `Player
   extends LivingEntity` resolved to a nested namesake), and the port leaves
-  the call to the ranking then. A bare call stops at a type with no resolved
+  the call to the ranking then. A walk by name can bind a namesake type's
+  member at 0.9 where the index holds no edge proving the inheritance; without
+  a resolved edge as evidence the port makes no new 0.9 claim, and the call
+  keeps the ranking's answer, which is no worse than before. A bare call stops
+  at a type with no resolved
   supertype edge whose head names a supertype: the port reads the head as the
   class-head walks do (`class_heads.rs`), where colby's pattern also takes a
   Scala constructor's typed parameter (`class X(a: Int)`) for a base list and
@@ -2763,6 +2767,18 @@ to match.
   the walk's budget, keeps the ranking's answer, and only the innermost scopes
   of a very long qualified name (a package of hundreds of segments) are read,
   where colby reads the whole line, every supertype and every scope.
+- **Python's method resolution order (`25776014`).** colby's walk takes a
+  class's supertypes breadth first in every language (`inheritedThrough`,
+  `name-matcher.ts` at `461a5d87`). Python looks `self.m` up in the class's
+  C3 method resolution order, which finishes a base's own bases before the
+  next base, so with `class C(A, B)` and `class A(X)`, both `X` and `B`
+  declaring `m`, colby binds `C`'s `self.m()` to `B.m` at 0.9 where Python
+  calls `X.m`. The port walks a Python class's supertypes in that order,
+  formed from the resolved edges at most four levels up
+  (`enclosing_members.rs` `python_order`); a class whose bases have no
+  consistent order (Python refuses to create it), whose bases lead back to a
+  type being ordered, or that has more supertypes than the walk reads keeps
+  the ranking's answer. Other languages keep colby's breadth-first order.
 
 ### Path order, not index order
 

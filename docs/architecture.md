@@ -395,20 +395,23 @@ member of the class it is written in is looked up by scope (upstream
 a `this.`, `self.` or `super.` call in TypeScript, JavaScript or Python
 (Python's `cls.` too), whose receiver is read back from the call's line. The
 caller's own class's member comes first, then what the class inherits through
-its resolved `extends` and `implements` edges, breadth first and at most four
-levels up, in the order the clauses write them, a class's member before an
-interface's or an abstract declaration; then, for a bare call only, the
-classes it is nested in. A `super.` call skips its own class and never reaches
-an abstract declaration. The member found scores 0.9; when its class declares
-the name more than once, the ranking picks among those overloads only, so a
-sibling class's namesake declared nearer the call stays out. A bare call stops
-at a type whose head names a supertype the index did not resolve, which may
-declare the member, and the call keeps the ranking's answer; so does a call
-the edges reach no member through, a JS `self.` (the browser's global unless
-the file binds it), a line too long around the call's column to read, a class
-with more supertypes than the walk's budget, and C, C++ and Objective-C, which
-keep their own lookups. Each type's supertypes are read once a pass, and a call
-reads only the innermost scopes of a very long qualified name.
+its resolved `extends` and `implements` edges, at most four levels up, a
+class's member before an interface's or an abstract declaration; then, for a
+bare call only, the classes it is nested in. The supertypes are walked breadth
+first, in the order the clauses write them; a Python class's in its method
+resolution order (C3, formed from those edges), where `self.m` is looked up. A
+`super.` call skips its own class and never reaches an abstract declaration.
+The member found scores 0.9; when its class declares the name more than once,
+the ranking picks among those overloads only, so a sibling class's namesake
+declared nearer the call stays out. A bare call stops at a type that has no
+resolved supertype edge but whose head names a supertype, which may declare
+the member, and the call keeps the ranking's answer; so does a call the edges
+reach no member through, a Python class whose bases have no consistent order
+(or lead back to a type being ordered), a JS `self.` (the browser's global
+unless the file binds it), a line too long around the call's column to read, a
+class with more supertypes than the walk's budget, and C, C++ and Objective-C,
+which keep their own lookups. Each type's supertypes are read once a pass, and
+a call reads only the innermost scopes of a very long qualified name.
 
 A receiver-word guess whose one candidate is the method making the call, on
 a receiver that is another object, gives no edge: that guess would otherwise
@@ -1837,10 +1840,18 @@ climbs that declaration's own `extends` and `implements` edges, so the calls
 parked under the name of a TS/JS supertype's method, through any receiver, are
 retried at their sites too, however many there are. A call on the caller's own
 class or what it inherits (Java, Scala, Python, TS/JS) climbs the resolved edges
-above its class too, so the calls parked under the bare name of a seed's
-supertype's method, made in a class a seed's walk reads or nested in one, are
-retried at their sites, however many there are, or with their whole file when
-one file holds more than a thousand of them. A TS/JS, Java, Scala or Python
+above its class too, and may answer with any member a supertype declares under
+its name, a property, a field or a nested class as well as a method: in those
+languages every member of a seed's supertypes counts by its name, and the calls
+parked under such a bare name are retried at their sites, whatever class makes
+them, however many there are. The walk's answer may also move with a seed that
+declares nothing the call names (a bare call stops at a type with no resolved
+supertype edge, a walk past its budget or a Python class's bases with no
+consistent order leave the call to the ranking), so every reference made in a
+receiver's declaration or in a type nested in it is retried at its site,
+resolved or not, or with its whole file when the file holds more than 1,024
+such sites or the receivers are more than half of its nodes. A TS/JS, Java,
+Scala or Python
 type whose head reads the same is a seed as well when its `extends` or
 `implements` references,
 resolved again over the store the sync has written, lead to other nodes than its
