@@ -604,20 +604,49 @@ pub(super) struct WalkInputs<'a> {
     /// The declarations, in dependents the sync re-resolves whole, of types
     /// whose supertype edges moved.
     pub(super) moved: &'a [String],
+    /// What the walks read of the changed files themselves, once a sync.
+    pub(super) memo: &'a RefCell<WalkMemo>,
 }
 
-/// The sites to retry for the calls on the caller's own class below the
-/// types whose supertype edges this sync moves (see the module comment).
-pub(super) fn walk_retry_sites(
-    store: &Store,
+/// What the walks read of the changed files themselves: the same however
+/// many times a sync compares its dependents (the store holds the changed
+/// files' new nodes and every other edge throughout), so it is read once.
+#[derive(Debug)]
+struct ChangedPart {
+    /// Whether the changed files held or hold no type a walk reads.
+    empty: bool,
+    /// The types whose supertypes the changed files may move: their own
+    /// types, before and after, and the unchanged types whose references to
+    /// their supertypes the sync resolves again.
+    read: BTreeSet<String>,
+    /// Those references.
+    again: Vec<UnresolvedRef>,
+    kept: HashMap<String, Vec<Edge>>,
+    incoming_from: HashMap<String, Vec<Edge>>,
+    /// Each edge after the change of a type of `read`, by supertype then
+    /// type: how the types below one are reached.
+    links: Vec<(String, String)>,
+}
+
+/// The changed files' part of the walks a sync reads once
+/// ([`walk_retry_sites`]).
+#[derive(Debug, Default)]
+pub(super) struct WalkMemo {
+    part: Option<ChangedPart>,
+}
+
+/// The changed files' part of the walks ([`ChangedPart`]); fills `model`'s
+/// kept and incoming edges.
+fn changed_part(
     changes: &ClassHeadChanges,
-    inputs: &WalkInputs<'_>,
-) -> Result<Vec<FileReferenceSite>> {
-    let unchanged = inputs.unchanged;
-    let moved = inputs.moved;
-    let old = &changes.old_types;
+    unchanged: &dyn Fn(&str) -> bool,
+    model: &mut Model<'_>,
+    refs: &RefSource<'_>,
+) -> Result<ChangedPart> {
     #[cfg(test)]
     tests::note_changed_part();
+    let store = model.store;
+    let old = &changes.old_types;
     // The changed files' types after the change.
     let mut new_types: Vec<Node> = Vec::new();
     for path in changes.changes.keys() {
@@ -628,8 +657,15 @@ pub(super) fn walk_retry_sites(
                 .filter(is_walked_type),
         );
     }
-    if old.types.is_empty() && new_types.is_empty() && moved.is_empty() {
-        return Ok(Vec::new());
+    if old.types.is_empty() && new_types.is_empty() {
+        return Ok(ChangedPart {
+            empty: true,
+            read: BTreeSet::new(),
+            again: Vec::new(),
+            kept: HashMap::new(),
+            incoming_from: HashMap::new(),
+            links: Vec::new(),
+        });
     }
     // The names of the types that came, went or were renamed: a reference
     // naming one may now lead elsewhere.
@@ -645,27 +681,6 @@ pub(super) fn walk_retry_sites(
         .filter(|(_, [was, now])| was != now)
         .map(|(name, _)| name.to_string())
         .collect();
-    let mut model = Model {
-        store,
-        changes,
-        resolver: inputs.resolver,
-        context: OnceCell::new(),
-        again: HashMap::new(),
-        kept: HashMap::new(),
-        incoming_from: HashMap::new(),
-        nodes: RefCell::new(HashMap::new()),
-        before: RefCell::new(HashMap::new()),
-        after: RefCell::new(HashMap::new()),
-        changed_refs: RefCell::new(HashMap::new()),
-        members: RefCell::new(HashMap::new()),
-        error: RefCell::new(None),
-    };
-    let refs = RefSource {
-        store,
-        stored: inputs.stored_refs,
-        refs_of: inputs.refs_of,
-        files: RefCell::new(HashMap::new()),
-    };
     let moved_names_set: HashSet<&str> = moved_names.iter().map(String::as_str).collect();
     // The sites of unchanged types' references to their supertypes that the
     // sync resolves again.
@@ -681,7 +696,7 @@ pub(super) fn walk_retry_sites(
             .entry(edge.source.clone())
             .or_default()
             .push(edge.clone());
-        if !is_unchanged(&edge.source, &model) {
+        if !is_unchanged(&edge.source, model) {
             continue;
         }
         let Some(was) = old.types.get(&edge.target) else {
@@ -728,7 +743,7 @@ pub(super) fn walk_retry_sites(
             for kind in SUPERTYPE_KINDS {
                 for edge in store.edges_by_targets_kind(&ids, kind)? {
                     if let (Some(line), Some(col)) = (edge.line, edge.col)
-                        && is_unchanged(&edge.source, &model)
+                        && is_unchanged(&edge.source, model)
                     {
                         again_sites.insert(ReferenceSite {
                             from_node_id: edge.source,
@@ -743,6 +758,74 @@ pub(super) fn walk_retry_sites(
     again.extend(refs.supertypes_at(&again_sites, &|source| {
         model.node(source).map(|node| node.file_path.clone())
     })?);
+    // A type that only keeps edges into a changed file's types is not read:
+    // the edges it keeps lead to the same types, at the same sites, either
+    // side.
+    let mut read: BTreeSet<String> = BTreeSet::new();
+    read.extend(new_types.iter().map(|node| node.id.clone()));
+    read.extend(old.types.keys().cloned());
+    read.extend(again.iter().map(|reference| reference.from_node_id.clone()));
+    read.extend(again_sites.iter().map(|site| site.from_node_id.clone()));
+    model.check()?;
+    Ok(ChangedPart {
+        empty: false,
+        read,
+        again,
+        kept: model.kept.clone(),
+        incoming_from: model.incoming_from.clone(),
+        links: Vec::new(),
+    })
+}
+
+/// The sites to retry for the calls on the caller's own class below the
+/// types whose supertype edges this sync moves (see the module comment).
+pub(super) fn walk_retry_sites(
+    store: &Store,
+    changes: &ClassHeadChanges,
+    inputs: &WalkInputs<'_>,
+) -> Result<Vec<FileReferenceSite>> {
+    let unchanged = inputs.unchanged;
+    let moved = inputs.moved;
+    let old = &changes.old_types;
+    let mut model = Model {
+        store,
+        changes,
+        resolver: inputs.resolver,
+        context: OnceCell::new(),
+        again: HashMap::new(),
+        kept: HashMap::new(),
+        incoming_from: HashMap::new(),
+        nodes: RefCell::new(HashMap::new()),
+        before: RefCell::new(HashMap::new()),
+        after: RefCell::new(HashMap::new()),
+        changed_refs: RefCell::new(HashMap::new()),
+        members: RefCell::new(HashMap::new()),
+        error: RefCell::new(None),
+    };
+    let refs = RefSource {
+        store,
+        stored: inputs.stored_refs,
+        refs_of: inputs.refs_of,
+        files: RefCell::new(HashMap::new()),
+    };
+    let mut memo = inputs.memo.borrow_mut();
+    // The first call reads the changed files' part; a later one, for the
+    // dependents compared since, reads only the types they moved.
+    let first = memo.part.is_none();
+    if first {
+        memo.part = Some(changed_part(changes, unchanged, &mut model, &refs)?);
+    }
+    let Some(part) = memo.part.as_mut() else {
+        return Ok(Vec::new());
+    };
+    if part.empty && moved.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !first {
+        model.kept.clone_from(&part.kept);
+        model.incoming_from.clone_from(&part.incoming_from);
+    }
+    let mut again: Vec<UnresolvedRef> = part.again.clone();
     let moved_files: BTreeSet<String> = moved
         .iter()
         .filter_map(|id| model.node(id).map(|node| node.file_path.clone()))
@@ -764,14 +847,13 @@ pub(super) fn walk_retry_sites(
         }
     }
     let model = model;
-    // Every type whose supertypes this sync may move, and those that do.
-    let mut read: BTreeSet<String> = BTreeSet::new();
-    read.extend(new_types.iter().map(|node| node.id.clone()));
-    read.extend(old.types.keys().cloned());
-    read.extend(model.again.keys().cloned());
-    read.extend(model.kept.keys().cloned());
+    // Every type whose supertypes this call may move, and those that do.
+    let mut read: BTreeSet<String> = if first {
+        part.read.clone()
+    } else {
+        BTreeSet::new()
+    };
     read.extend(moved.iter().cloned());
-    read.extend(again_sites.iter().map(|site| site.from_node_id.clone()));
     let identities =
         |list: &Supertypes| -> Vec<Identity> { list.iter().map(|node| identity(node)).collect() };
     let roots: Vec<String> = read
@@ -779,6 +861,19 @@ pub(super) fn walk_retry_sites(
         .filter(|id| identities(&model.before(id)) != identities(&model.after(id)))
         .cloned()
         .collect();
+    if first {
+        part.links = part
+            .read
+            .iter()
+            .flat_map(|id| {
+                model
+                    .after(id)
+                    .iter()
+                    .map(|supertype| (supertype.id.clone(), id.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+    }
     model.check()?;
     if roots.is_empty() {
         return Ok(Vec::new());
@@ -799,7 +894,10 @@ pub(super) fn walk_retry_sites(
                 .push(id.clone());
         }
     }
-    for id in &read {
+    for (supertype, id) in &part.links {
+        below.entry(supertype.clone()).or_default().push(id.clone());
+    }
+    for id in moved {
         for supertype in model.after(id).iter() {
             below
                 .entry(supertype.id.clone())

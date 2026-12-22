@@ -389,6 +389,8 @@ pub(crate) struct ClassHeadRefresh {
     /// The dependents refreshed at sites whose references to supertypes
     /// were compared ([`Self::compare_dependents`]).
     sites_read: BTreeSet<String>,
+    /// What the walks read of the changed files, once ([`walks`]).
+    walk_memo: std::cell::RefCell<walks::WalkMemo>,
 }
 
 /// What a moved dependent's types call for: the names whose edges
@@ -497,6 +499,7 @@ impl ClassHeadRefresh {
                 stored_refs,
                 refs_of,
                 moved: &declarations,
+                memo: &self.walk_memo,
             },
         )?))
     }
@@ -977,13 +980,15 @@ fn is_walked_member(kind: NodeKind) -> bool {
 
 /// What the walks of the calls on the caller's own class need of a spread
 /// ([`walks::walk_retry_sites`]): the resolver, the unchanged files'
-/// references as the sync reads them, and the declarations of the moved
-/// types of dependents re-resolved whole.
+/// references as the sync reads them, the declarations of the moved types
+/// of dependents re-resolved whole, and what the sync's first walks read of
+/// the changed files.
 struct Walks<'w> {
     resolver: &'w ReferenceResolver,
     stored_refs: bool,
     refs_of: &'w dyn Fn(&str) -> Result<Option<Vec<UnresolvedRef>>>,
     moved: &'w [String],
+    memo: &'w std::cell::RefCell<walks::WalkMemo>,
 }
 
 /// Read what this lane calls for, after every changed file is re-extracted
@@ -1084,6 +1089,7 @@ pub(crate) fn class_head_refresh(
                 stored_refs,
                 refs_of,
                 moved: &[],
+                memo: &refresh.walk_memo,
             },
         )?;
         refresh.names = names;
@@ -1103,6 +1109,7 @@ pub(crate) fn class_head_refresh(
                 stored_refs,
                 refs_of,
                 moved: &[],
+                memo: &refresh.walk_memo,
             },
         )?);
     }
@@ -1369,6 +1376,7 @@ fn spread(
             stored_refs: walks.stored_refs,
             refs_of: walks.refs_of,
             moved: walks.moved,
+            memo: walks.memo,
         },
     )?);
     refresh.python_receivers = receivers
