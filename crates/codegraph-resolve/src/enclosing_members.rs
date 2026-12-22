@@ -20,11 +20,13 @@
 //! walk by supertype name when the edges reach nothing; here the call is
 //! left to the ranking then. A Python class's supertypes are walked in its
 //! method resolution order (C3), as Python looks `self.m` up, where
-//! upstream walks them breadth first; a class whose bases have no such
-//! order, or whose supertypes reach past the levels the walk reads (the
-//! order of the types it read may differ then), leaves the call to the
-//! ranking. C, C++ and Objective-C do not take
-//! part yet (the C++ implicit-`this` lookup opens them).
+//! upstream walks them breadth first, and five levels up where upstream
+//! reads four, as a call through a class name reads them
+//! ([`crate::python_globals`]); a class whose bases have no such order, or
+//! whose supertypes reach past the levels the walk reads (the order of the
+//! types it read may differ then), leaves the call to the ranking. C, C++
+//! and Objective-C do not take part yet (the C++ implicit-`this` lookup
+//! opens them).
 //!
 //! Work per call is bounded: the line is read within [`RECEIVER_WINDOW`]
 //! bytes of the call's column; each type's supertypes, at most
@@ -122,6 +124,26 @@ pub(crate) const SCOPE_BUDGET: usize = 64;
 
 /// How many levels up the supertypes are climbed (upstream's `depth < 4`).
 pub const SUPERTYPE_LEVELS: usize = 4;
+
+/// How many levels up a Python class's supertypes are climbed: as many as a
+/// call through a class name reads ([`crate::python_globals`]), so that the
+/// method resolution order of a class five levels deep (netbox's test
+/// classes) is formed whole.
+pub const PYTHON_SUPERTYPE_LEVELS: usize = 5;
+
+/// The most levels up a walk of any language climbs
+/// ([`supertype_levels`]): a sync reads that many levels below a type whose
+/// supertypes move.
+pub const MOST_SUPERTYPE_LEVELS: usize = PYTHON_SUPERTYPE_LEVELS;
+
+/// How many levels up the walk from a type of `language` climbs.
+pub fn supertype_levels(language: Language) -> usize {
+    if language == Language::Python {
+        PYTHON_SUPERTYPE_LEVELS
+    } else {
+        SUPERTYPE_LEVELS
+    }
+}
 
 /// The kinds of node that own members (upstream `MEMBER_OWNER_KINDS`).
 fn owns_members(kind: NodeKind) -> bool {
@@ -778,7 +800,7 @@ thread_local! {
 }
 
 /// The supertypes a type's resolved `extends` and `implements` edges lead
-/// to, at most [`SUPERTYPE_LEVELS`] levels up, each once, read once a pass:
+/// to, at most [`supertype_levels`] levels up, each once, read once a pass:
 /// a call walks them in this order. It is breadth first, in the order the
 /// clauses write them; a Python class's is its method resolution order
 /// ([`python_order`]).
@@ -847,13 +869,14 @@ fn climb(type_decl: &Node, context: &dyn ResolutionContext) -> Ancestry {
 /// supertypes.
 fn climb_by(type_decl: &Node, supertypes_of: &dyn Fn(&str) -> Vec<Arc<Node>>) -> Ancestry {
     let python = type_decl.language == Language::Python;
+    let levels = supertype_levels(type_decl.language);
     let mut ancestry = Ancestry::default();
     let mut seen: HashSet<String> = HashSet::from([type_decl.id.clone()]);
     let mut frontier: Vec<Arc<Node>> = vec![Arc::new(type_decl.clone())];
     // Each type read, by id, with its bases' ids in its edges' order: the
     // types at the last level are not read, and have none.
     let mut bases: Vec<(String, Vec<String>)> = Vec::new();
-    for level in 0..SUPERTYPE_LEVELS {
+    for level in 0..levels {
         let mut next = Vec::new();
         for from in &frontier {
             step!(1);
@@ -898,8 +921,8 @@ fn climb_by(type_decl: &Node, supertypes_of: &dyn Fn(&str) -> Vec<Arc<Node>>) ->
     if python {
         // The types first reached at the last level are read without their
         // bases. When one has any, Python's order may put the types read
-        // otherwise (`S(A, B)`, `A(Y)`, … `D4(Y)` four levels up puts `Y`
-        // after `D4`), so none is formed.
+        // otherwise (`S(A, B)`, `A(Y)`, … `D5(Y)` five levels up puts `Y`
+        // after `D5`), so none is formed.
         if frontier.iter().any(|last| {
             step!(1);
             !supertypes_of(&last.id).is_empty()
