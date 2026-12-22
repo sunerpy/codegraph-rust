@@ -1318,7 +1318,7 @@ fn the_python_order_agrees_with_textbook_c3() {
             let mut class = node(NodeKind::Class, &format!("T{t}"), "N.py", (1, 1), p);
             class.id = format!("type:{t}");
             ctx = ctx.with(class);
-            if rng.below(3) == 0 {
+            if rng.below(2) == 0 {
                 let mut member = node(NodeKind::Method, &format!("T{t}::m"), "N.py", (1, 1), p);
                 member.id = format!("member:{t}");
                 member.is_abstract = rng.below(5) == 0;
@@ -1331,8 +1331,8 @@ fn the_python_order_agrees_with_textbook_c3() {
         from.extend((0..types).map(|t| format!("type:{t}")));
         for (at, id) in from.iter().enumerate() {
             let mut bases: Vec<String> = Vec::new();
-            for _ in 0..rng.below(4) {
-                let to = if at > 0 && rng.below(8) == 0 {
+            for _ in 0..rng.below(5) {
+                let to = if at > 0 && rng.below(12) == 0 {
                     rng.below(types)
                 } else {
                     (at + rng.below(types)).min(types - 1)
