@@ -1222,15 +1222,22 @@ fn a_python_order_that_cannot_be_formed_leaves_the_call_to_the_ranking() {
     assert_eq!(python_answer(&ctx), both("Caller::m"));
 }
 
+/// How many levels up a Python class's walk reads its supertypes, as a call
+/// through a class name does (`python_globals`): five, one more than the
+/// breadth-first walk of the other languages.
+const PYTHON_LEVELS: usize = 5;
+
 /// `Caller(A, B)`, `A(Y)`, `B(P)`, `P(Q)`, `Q(D4)`, `D4(Y)`, `B` and `Y`
 /// declaring `m`: Python's order is `Caller A B P Q D4 Y`, so `self.m()` is
-/// `B.m`. `D4` is four levels up and `D4 < Y` lies past what the walk
-/// reads; formed without it, the order would put `Y` before `B`. The walk
-/// leaves the call to the ranking instead; with `D4` declaring no base the
-/// order is formed.
+/// `B.m`. A Python walk reads five levels, `D4 < Y` among them, and forms
+/// that order (netbox's test classes are as deep). With `R` between `Q` and
+/// `D5`, `D5` is five levels up and `D5 < Y` lies past what the walk reads;
+/// formed without it, the order would put `Y` before `B`. The walk leaves
+/// the call to the ranking instead; with `D5` declaring no base the order
+/// is formed.
 #[test]
 fn a_python_order_with_bases_past_the_last_level_leaves_the_call_to_the_ranking() {
-    let classes: [(&str, &[&str]); 6] = [
+    let five: [(&str, &[&str]); 6] = [
         ("Y", &[]),
         ("D4", &["Y"]),
         ("Q", &["D4"]),
@@ -1238,28 +1245,47 @@ fn a_python_order_with_bases_past_the_last_level_leaves_the_call_to_the_ranking(
         ("B", &["P"]),
         ("A", &["Y"]),
     ];
+    let ctx = python_mro(&five, &["B", "Y"], &["A", "B"]);
+    assert_eq!(python_answer(&ctx), both("B::m"));
+    let classes: [(&str, &[&str]); 7] = [
+        ("Y", &[]),
+        ("D5", &["Y"]),
+        ("R", &["D5"]),
+        ("Q", &["R"]),
+        ("P", &["Q"]),
+        ("B", &["P"]),
+        ("A", &["Y"]),
+    ];
     let ctx = python_mro(&classes, &["B", "Y"], &["A", "B"]);
     assert_eq!(python_answer(&ctx), [None, None]);
     let mut short = classes;
-    short[1] = ("D4", &[]);
+    short[1] = ("D5", &[]);
     let ctx = python_mro(&short, &["B", "Y"], &["A", "B"]);
-    // `Caller A Y B P Q D4`: the order of the types the walk reads.
+    // `Caller A Y B P Q R D5`: the order of the types the walk reads.
     assert_eq!(python_answer(&ctx), both("Y::m"));
-    // Four levels of single bases, the last with none: answered there.
-    let chain: [(&str, &[&str]); 4] = [("D", &[]), ("C", &["D"]), ("B", &["C"]), ("A", &["B"])];
-    let ctx = python_mro(&chain, &["D"], &["A"]);
-    assert_eq!(python_answer(&ctx), both("D::m"));
-    // One more level above the last: not read, so not answered.
-    let longer: [(&str, &[&str]); 5] = [
+    // Five levels of single bases, the last with none: answered there.
+    let chain: [(&str, &[&str]); 5] = [
         ("E", &[]),
         ("D", &["E"]),
         ("C", &["D"]),
         ("B", &["C"]),
         ("A", &["B"]),
     ];
-    let ctx = python_mro(&longer, &["D"], &["A"]);
+    let ctx = python_mro(&chain, &["E"], &["A"]);
+    assert_eq!(python_answer(&ctx), both("E::m"));
+    // One more level above the last: not read, so not answered.
+    let longer: [(&str, &[&str]); 6] = [
+        ("F", &[]),
+        ("E", &["F"]),
+        ("D", &["E"]),
+        ("C", &["D"]),
+        ("B", &["C"]),
+        ("A", &["B"]),
+    ];
+    let ctx = python_mro(&longer, &["E"], &["A"]);
     assert_eq!(python_answer(&ctx), [None, None]);
-    // Java keeps the breadth-first walk of the four levels it reads.
+    // Java keeps the breadth-first walk of the four levels it reads: the
+    // member five levels up is past it.
     let mut ctx = python_mro(&classes, &["B", "Y"], &["A", "B"]);
     for node in &mut ctx.nodes {
         node.language = Language::Java;
@@ -1267,6 +1293,13 @@ fn a_python_order_with_bases_past_the_last_level_leaves_the_call_to_the_ranking(
     let line = ctx.named("Caller::run").start_line;
     let reference = call(&ctx, "Caller::run", "m", line, 31);
     assert_eq!(walk_answer(&ctx, &reference), both("B::m"));
+    let mut ctx = python_mro(&chain, &["E"], &["A"]);
+    for node in &mut ctx.nodes {
+        node.language = Language::Java;
+    }
+    let line = ctx.named("Caller::run").start_line;
+    let reference = call(&ctx, "Caller::run", "m", line, 31);
+    assert_eq!(walk_answer(&ctx, &reference), [None, None]);
 }
 
 #[test]
@@ -1327,12 +1360,12 @@ fn oracle_mro(ctx: &Ctx, start: &str) -> Option<Vec<String>> {
     linearize(ctx, start, &mut Vec::new())
 }
 
-/// Whether a walk from `start` reads only part of its supertypes: a type
-/// first reached [`SUPERTYPE_LEVELS`] edges up has supertypes of its own.
+/// Whether a Python walk from `start` reads only part of its supertypes: a
+/// type first reached [`PYTHON_LEVELS`] edges up has supertypes of its own.
 fn walk_is_cut_short(ctx: &Ctx, start: &str) -> bool {
     let mut seen: Vec<String> = vec![start.to_string()];
     let mut frontier = vec![start.to_string()];
-    for _ in 0..SUPERTYPE_LEVELS {
+    for _ in 0..PYTHON_LEVELS {
         let mut next = Vec::new();
         for id in &frontier {
             for to in ctx.supertypes.get(id).into_iter().flatten() {
@@ -1416,7 +1449,7 @@ fn the_python_order_agrees_with_textbook_c3() {
             // What the breadth-first order of the same types would take.
             let mut seen = vec![caller.clone()];
             let mut frontier = vec![caller.clone()];
-            for _ in 0..SUPERTYPE_LEVELS {
+            for _ in 0..PYTHON_LEVELS {
                 let mut next = Vec::new();
                 for id in &frontier {
                     for to in ctx.supertypes.get(id).into_iter().flatten() {
