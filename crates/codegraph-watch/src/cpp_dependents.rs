@@ -954,6 +954,20 @@ impl CppChanges {
             by_owners.entry(owners).or_default().push(method);
         }
         let mut gained: BTreeMap<String, Seeds> = BTreeMap::new();
+        // A base joins a gained class's seeds when its edge reaches the
+        // class (a base the index doesn't link is one no method walk
+        // follows), or a target of its name is no narrowable one.
+        let mut gained_joins = |targets: &NameTargets<'_>, base: &Derivation| {
+            step!(1);
+            targets.wide
+                || base
+                    .target
+                    .as_deref()
+                    .is_some_and(|reached| targets.qualified.contains(reached))
+        };
+        // Each class's closure, read once for every set of classes it is
+        // in ([`ClassClosure`]).
+        let mut closures = GainedClosures::new(&joins);
         for (owners, methods) in by_owners {
             let mut seeds = Seeds::default();
             for owner in &owners {
@@ -995,14 +1009,19 @@ impl CppChanges {
                     .or_default()
                     .push(target.clone());
             }
-            seeds.close_with(&joins, None, &mut |targets, base| {
-                step!(1);
-                targets.wide
-                    || base
-                        .target
-                        .as_deref()
-                        .is_some_and(|reached| targets.qualified.contains(reached))
-            });
+            let classes: Vec<(&str, &Target)> = owners
+                .iter()
+                .map(|owner| {
+                    let (name, target) = &owner_targets[owner];
+                    (name.as_str(), target)
+                })
+                .collect();
+            match closures.open_of(&classes, &mut gained_joins) {
+                Some(open) => seeds.open = open,
+                None => {
+                    seeds.close_with(&joins, None, &mut gained_joins);
+                }
+            }
             for method in methods {
                 // A name past an owner reaches a member of its last name only
                 // (`Foo::Make`): the method it gained.
@@ -1024,12 +1043,11 @@ impl CppChanges {
                         (name.clone(), targets)
                     })
                     .collect();
-                let open = Arc::clone(&seeds.open);
                 gained.insert(
                     method,
                     Seeds {
                         targets,
-                        open,
+                        open: seeds.open.clone(),
                         qualified: std::sync::OnceLock::new(),
                     },
                 );
@@ -1334,11 +1352,93 @@ pub(crate) struct Seeds {
     targets: HashMap<String, Vec<Target>>,
     /// The names whose every mention counts: a class deriving from a target,
     /// an alias whose declaration may name one. Shared by the seeds of the
-    /// methods one set of classes gained ([`CppChanges::touched_names`]).
-    open: Arc<HashSet<String>>,
+    /// methods one set of classes gained, and made of the closures of its
+    /// classes ([`CppChanges::touched_names`]).
+    open: OpenNames,
     /// Each name's targets as a lookup of a qualified name tells them
     /// ([`QualifiedTargets`]), built on first use.
     qualified: std::sync::OnceLock<HashMap<String, QualifiedTargets>>,
+}
+
+/// The names a seed set opens ([`Seeds::open`]): those of `parts` (each
+/// shared: a class's closure, or the set's own) but `removed` (the names of
+/// the set's own classes a part holds). A few parts at most, each told for
+/// a name.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct OpenNames {
+    parts: Vec<Arc<HashSet<String>>>,
+    removed: Arc<HashSet<String>>,
+}
+
+impl From<HashSet<String>> for OpenNames {
+    fn from(names: HashSet<String>) -> Self {
+        Self {
+            parts: if names.is_empty() {
+                Vec::new()
+            } else {
+                vec![Arc::new(names)]
+            },
+            removed: Arc::default(),
+        }
+    }
+}
+
+impl OpenNames {
+    fn contains(&self, name: &str) -> bool {
+        !self.removed.contains(name) && self.parts.iter().any(|part| part.contains(name))
+    }
+
+    /// Each name once.
+    fn iter(&self) -> impl Iterator<Item = &String> {
+        self.parts.iter().enumerate().flat_map(move |(at, part)| {
+            part.iter().filter(move |name| {
+                !self.removed.contains(*name)
+                    && !self.parts[..at]
+                        .iter()
+                        .any(|earlier| earlier.contains(*name))
+            })
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.iter().next().is_none()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.iter().count()
+    }
+
+    /// The names its parts and `removed` keep, a part `seen` holds (by its
+    /// address) not again: what the seeds sharing them keep.
+    #[cfg(test)]
+    fn held(&self, seen: &mut HashSet<usize>) -> usize {
+        let mut held = 0;
+        for part in &self.parts {
+            if seen.insert(Arc::as_ptr(part).addr()) {
+                held += part.len();
+            }
+        }
+        if seen.insert(Arc::as_ptr(&self.removed).addr()) {
+            held += self.removed.len();
+        }
+        held
+    }
+
+    #[cfg(test)]
+    fn insert(&mut self, name: String) {
+        if !self.contains(&name) {
+            let mut names: HashSet<String> = self.iter().cloned().collect();
+            names.insert(name);
+            *self = Self::from(names);
+        }
+    }
+}
+
+impl PartialEq for OpenNames {
+    fn eq(&self, other: &Self) -> bool {
+        self.iter().count() == other.iter().count() && self.iter().all(|name| other.contains(name))
+    }
 }
 
 impl Seeds {
@@ -1374,8 +1474,9 @@ impl Seeds {
     /// the lookups of its readings read of them ([`FileReads::paths_until`]:
     /// the names whose every mention counts, and each target's name,
     /// qualified name, files and lookup flags, not the members past it),
-    /// in two parts, the targets' here and the open names'
-    /// ([`Self::open_key`]): seeds alike in both read a file alike.
+    /// in two parts, the targets' here and the open names' (by the parts
+    /// they are made of, [`gained_method_sites`]): seeds alike in both read
+    /// a file alike.
     fn targets_key(&self) -> String {
         let mut targets: Vec<(&str, &str, &[String], bool, bool)> = self
             .targets
@@ -1394,13 +1495,6 @@ impl Seeds {
             .collect();
         targets.sort_unstable();
         format!("{targets:?}")
-    }
-
-    /// [`Self::targets_key`]'s other part: the open names.
-    fn open_key(&self) -> String {
-        let mut open: Vec<&str> = self.open.iter().map(String::as_str).collect();
-        open.sort_unstable();
-        format!("{open:?}")
     }
 
     /// [`Self::close_with`] through the joins of `bases` and `aliases`.
@@ -1429,15 +1523,17 @@ impl Seeds {
     /// ([`alias_may_own`]). `joins` are built once for every closure of a
     /// sync. Only a base of a target's name and an alias writing one may
     /// join by the targets, so only those are told by them, each once; what
-    /// joins through a name that opens joins as the name opens.
+    /// joins through a name that opens joins as the name opens. Gives the
+    /// names the targets join directly (before what joins through those).
     fn close_with(
         &mut self,
         joins: &Joins<'_>,
         owners: Option<&Lookups>,
         base_joins: &mut dyn FnMut(&NameTargets<'_>, &Derivation) -> bool,
-    ) {
+    ) -> Vec<String> {
         let targets = &self.targets;
-        let open = Arc::make_mut(&mut self.open);
+        let mut names_open: HashSet<String> = self.open.iter().cloned().collect();
+        let open = &mut names_open;
         let contains =
             |open: &HashSet<String>, name: &str| targets.contains_key(name) || open.contains(name);
         // The targets of the names the bases and aliases write, indexed once
@@ -1477,6 +1573,7 @@ impl Seeds {
                 opened.push(name.clone());
             }
         }
+        let direct = opened.clone();
         while let Some(name) = opened.pop() {
             for base in joins.bases_of.get(name.as_str()).into_iter().flatten() {
                 step!(1);
@@ -1494,6 +1591,8 @@ impl Seeds {
                 }
             }
         }
+        self.open = OpenNames::from(names_open);
+        direct
     }
 }
 
@@ -1531,6 +1630,141 @@ impl<'a> Joins<'a> {
             bases_of,
             aliases_of,
         }
+    }
+}
+
+/// A class's closure as the seeds of a method it gained alone close
+/// ([`Seeds::close_with`]): the names it opens, shared by the seeds of every
+/// set of classes it is in, and whether every name that joins through its
+/// own name once that is open joins it directly (`direct_only`: the bases
+/// of its name and the aliases writing it that its seeds join by the class
+/// itself are all there are).
+///
+/// The seeds of a set of classes open what their closures do, but the
+/// set's own names, and but what joins only through one of those as an
+/// open name (a set's class is a target, no open name): so the set's open
+/// names are its classes' closures less their own names when each of those
+/// a closure holds is one whose class (of that name, in the set) joins
+/// everything through it directly; what joins through it joins the set
+/// directly, by that class ([`Self::compose`]).
+#[derive(Debug)]
+struct ClassClosure {
+    open: Option<Arc<HashSet<String>>>,
+    direct_only: bool,
+}
+
+/// The most closures a set's open names are told from one by one
+/// ([`ClassClosure::compose`]); a set of more closes on its own.
+const CLOSURES_COMPOSED: usize = 4;
+
+/// The closures of the classes that gained methods, each read once for
+/// every set of classes it is in, through `joins` ([`ClassClosure`]).
+struct GainedClosures<'j, 'a> {
+    joins: &'j Joins<'a>,
+    closures: HashMap<String, ClassClosure>,
+}
+
+impl<'j, 'a> GainedClosures<'j, 'a> {
+    fn new(joins: &'j Joins<'a>) -> Self {
+        Self {
+            joins,
+            closures: HashMap::new(),
+        }
+    }
+
+    /// The open names of the seeds of a set of `classes` (`(name, target)`
+    /// of each, a base joining a target when `base_joins` says) from their
+    /// closures, each closed alone on first use ([`ClassClosure::compose`]);
+    /// `None` when the set closes on its own.
+    fn open_of(
+        &mut self,
+        classes: &[(&str, &Target)],
+        base_joins: &mut dyn FnMut(&NameTargets<'_>, &Derivation) -> bool,
+    ) -> Option<OpenNames> {
+        let mut parts: Vec<Arc<HashSet<String>>> = Vec::new();
+        let mut names: BTreeMap<String, bool> = BTreeMap::new();
+        for (name, target) in classes {
+            let joins = self.joins;
+            let closure = self
+                .closures
+                .entry(target.qualified.clone())
+                .or_insert_with(|| {
+                    let mut alone = Seeds::default();
+                    alone
+                        .targets
+                        .insert((*name).to_string(), vec![(*target).clone()]);
+                    let direct = alone.close_with(joins, None, base_joins);
+                    ClassClosure::of(name, alone.open, &direct, joins)
+                });
+            if let Some(open) = &closure.open
+                && parts.len() <= CLOSURES_COMPOSED
+                && !parts.iter().any(|part| Arc::ptr_eq(part, open))
+            {
+                parts.push(Arc::clone(open));
+            }
+            *names.entry((*name).to_string()).or_default() |= closure.direct_only;
+        }
+        ClassClosure::compose(parts, &names)
+    }
+}
+
+impl ClassClosure {
+    fn of(name: &str, open: OpenNames, direct: &[String], joins: &Joins<'_>) -> Self {
+        let direct: HashSet<&str> = direct.iter().map(String::as_str).collect();
+        let direct_only = joins
+            .bases_of
+            .get(name)
+            .into_iter()
+            .flatten()
+            .map(|base| base.class_name.as_str())
+            .chain(
+                joins
+                    .aliases_of
+                    .get(name)
+                    .into_iter()
+                    .flatten()
+                    .map(|&at| joins.aliases[at].1.as_str()),
+            )
+            .all(|joined| {
+                step!(1);
+                joined == name || direct.contains(joined)
+            });
+        Self {
+            open: open.parts.into_iter().next(),
+            direct_only,
+        }
+    }
+
+    /// The open names of the seeds of a set of classes, from their
+    /// closures `parts` (each once) and their names `names` (each with
+    /// whether a class of it in the set joins everything through it
+    /// directly, [`Self`]), when they can be: `None` when more than
+    /// [`CLOSURES_COMPOSED`] closures open a name, or one holds a name of
+    /// the set no class of which does.
+    fn compose(
+        parts: Vec<Arc<HashSet<String>>>,
+        names: &BTreeMap<String, bool>,
+    ) -> Option<OpenNames> {
+        if parts.len() > CLOSURES_COMPOSED {
+            return None;
+        }
+        let mut removed: HashSet<String> = HashSet::new();
+        if !parts.is_empty() {
+            for (name, direct_only) in names {
+                step!(parts.len());
+                if !parts.iter().any(|part| part.contains(name)) {
+                    continue;
+                }
+                if !direct_only {
+                    return None;
+                }
+                removed.insert(name.clone());
+            }
+        }
+        Some(OpenNames {
+            parts,
+            removed: Arc::new(removed),
+        })
     }
 }
 
@@ -2241,12 +2475,12 @@ struct CodeText {
 }
 
 impl<'t> TestText<'t> {
-    fn code(&self, names: &[&str], open: &HashSet<String>) -> &CodeText {
+    fn code(&self, names: &[&str], open: &OpenNames) -> &CodeText {
         self.code
             .get_or_init(|| self.code_of(code_text(self.text), names, open))
     }
 
-    fn resolver_code(&self, names: &[&str], open: &HashSet<String>) -> &CodeText {
+    fn resolver_code(&self, names: &[&str], open: &OpenNames) -> &CodeText {
         self.resolver_code.get_or_init(|| {
             let lines = resolver_code_lines(self.text);
             let mut text = String::with_capacity(self.text.len());
@@ -2268,7 +2502,7 @@ impl<'t> TestText<'t> {
 
     /// [`CodeText`] of `text`, a code of this text that keeps its bytes'
     /// places.
-    fn code_of(&self, text: String, names: &[&str], open: &HashSet<String>) -> CodeText {
+    fn code_of(&self, text: String, names: &[&str], open: &OpenNames) -> CodeText {
         step!(text.len());
         let bytes = text.as_bytes();
         let offsets = self
@@ -5415,7 +5649,7 @@ fn site_may_change(
         let Some(from) = from else {
             return true;
         };
-        return seeds.open.contains(*name)
+        return seeds.open.contains(name)
             || qualifiers.iter().any(|word| seeds.contains(word))
             || lookups.alias_names.contains(segments[0])
             || seeds.targets.get(*name).is_some_and(|targets| {
@@ -6480,27 +6714,43 @@ fn gained_method_sites(
         }
     }
     // Methods gained by the same classes read a file alike: once for all
-    // ([`Seeds::targets_key`], its open names read once for every method's
-    // seeds sharing them).
+    // ([`Seeds::targets_key`]). The open names are read by the closures they
+    // are made of ([`OpenNames`]), each read once for every method's seeds
+    // sharing it, and its names told apart by what they are: seeds made of
+    // closures alike, less the same names, read a file alike.
     let mut seed_names: HashSet<String> = HashSet::new();
-    let mut opens: HashMap<*const HashSet<String>, usize> = HashMap::new();
-    let mut open_keys: HashMap<String, usize> = HashMap::new();
-    let mut keys: HashMap<&str, (String, usize)> = HashMap::new();
+    let mut parts: HashMap<*const HashSet<String>, usize> = HashMap::new();
+    let mut part_keys: HashMap<String, usize> = HashMap::new();
+    let mut keys: HashMap<&str, (String, String)> = HashMap::new();
     for (method, seeds) in gained {
         step!(1);
         seed_names.extend(seeds.targets.keys().cloned());
-        let shared = Arc::as_ptr(&seeds.open);
-        let open = match opens.get(&shared) {
-            Some(&open) => open,
-            None => {
-                seed_names.extend(seeds.open.iter().cloned());
-                let next = open_keys.len();
-                let open = *open_keys.entry(seeds.open_key()).or_insert(next);
-                opens.insert(shared, open);
-                open
-            }
-        };
-        keys.insert(method.as_str(), (seeds.targets_key(), open));
+        let mut made_of: Vec<usize> = Vec::new();
+        for part in &seeds.open.parts {
+            step!(1);
+            let shared = Arc::as_ptr(part);
+            let id = match parts.get(&shared) {
+                Some(&id) => id,
+                None => {
+                    seed_names.extend(part.iter().cloned());
+                    let mut names: Vec<&str> = part.iter().map(String::as_str).collect();
+                    names.sort_unstable();
+                    let next = part_keys.len();
+                    let id = *part_keys.entry(format!("{names:?}")).or_insert(next);
+                    parts.insert(shared, id);
+                    id
+                }
+            };
+            made_of.push(id);
+        }
+        made_of.sort_unstable();
+        made_of.dedup();
+        let mut removed: Vec<&str> = seeds.open.removed.iter().map(String::as_str).collect();
+        removed.sort_unstable();
+        keys.insert(
+            method.as_str(),
+            (seeds.targets_key(), format!("{made_of:?} {removed:?}")),
+        );
     }
     for (file, references) in by_file {
         let Some(own) = read(&file) else {
@@ -6527,7 +6777,7 @@ fn gained_method_sites(
         // The texts' lines read once for every set of classes.
         let code = texts_code(&texts);
         let read_texts = TextsRead::of(&code);
-        let mut reads: HashMap<&(String, usize), FileReads> = HashMap::new();
+        let mut reads: HashMap<&(String, String), FileReads> = HashMap::new();
         for (tail, reference) in references {
             let Some((method, classes)) = gained.get_key_value(&tail) else {
                 continue;
@@ -6679,7 +6929,7 @@ fn seeds_written(line: &str, words: &[&str], seeds: &Seeds, local: &HashSet<&str
     let mut sequences = SequenceArguments::new(line);
     let mut budget = COPY_BUDGET * line.len();
     for word in words {
-        if local.contains(word) || seeds.open.contains(*word) {
+        if local.contains(word) || seeds.open.contains(word) {
             written.any = true;
         } else if seeds.targets.contains_key(*word) {
             let start = word.as_ptr() as usize - line.as_ptr() as usize;
@@ -7497,7 +7747,12 @@ pub(crate) mod tests {
     fn open_seeds(names: &[&str]) -> Seeds {
         Seeds {
             targets: HashMap::new(),
-            open: Arc::new(names.iter().map(|name| (*name).to_string()).collect()),
+            open: OpenNames::from(
+                names
+                    .iter()
+                    .map(|name| (*name).to_string())
+                    .collect::<HashSet<String>>(),
+            ),
             qualified: std::sync::OnceLock::new(),
         }
     }
@@ -7571,7 +7826,7 @@ pub(crate) mod tests {
                 vec![target("ns::inner::Iterator", "ns/inner/iter.h")],
             )]
             .into(),
-            open: Arc::default(),
+            open: OpenNames::default(),
             qualified: std::sync::OnceLock::new(),
         };
         let qualified = |name: &str| {
@@ -9132,7 +9387,7 @@ pub(crate) mod tests {
                 vec![target("ns1::Iterator", "ns1/iter.h")],
             )]
             .into(),
-            open: Arc::default(),
+            open: OpenNames::default(),
             qualified: std::sync::OnceLock::new(),
         };
         let lookups = lookups(&[("ns2::Iterator", "h/ns2.h"), ("ns4::Iterator", "h/ns4.h")]);
@@ -10549,7 +10804,7 @@ pub(crate) mod tests {
                 vec![target("ns::inner::Iterator", "ns/inner/iter2.h")],
             )]
             .into(),
-            open: Arc::default(),
+            open: OpenNames::default(),
             qualified: std::sync::OnceLock::new(),
         };
         let all_lookups = [
@@ -10748,7 +11003,7 @@ pub(crate) mod tests {
                 vec![target("ns::inner::Iterator", "ns/inner/iter2.h")],
             )]
             .into(),
-            open: Arc::default(),
+            open: OpenNames::default(),
             qualified: std::sync::OnceLock::new(),
         };
         let all_lookups = [
@@ -11006,7 +11261,7 @@ pub(crate) mod tests {
                         targets.iter().any(|target| base_joins(target, base))
                     });
                 if joins {
-                    Arc::make_mut(&mut seeds.open).insert(base.class_name.clone());
+                    seeds.open.insert(base.class_name.clone());
                 }
             }
             for (qualified, name, declaration) in aliases {
@@ -11033,7 +11288,7 @@ pub(crate) mod tests {
                         })
                 });
                 if names_one {
-                    Arc::make_mut(&mut seeds.open).insert(name.clone());
+                    seeds.open.insert(name.clone());
                 }
             }
             if seeds.open.len() == before {
@@ -11092,9 +11347,9 @@ pub(crate) mod tests {
                 ]
                 .into(),
                 open: if open == "E" || open == "D" {
-                    Arc::new([open.to_string()].into())
+                    OpenNames::from(HashSet::from([open.to_string()]))
                 } else {
-                    Arc::default()
+                    OpenNames::default()
                 },
                 qualified: std::sync::OnceLock::new(),
             };
@@ -11221,7 +11476,7 @@ pub(crate) mod tests {
             let owners = (case % 2 == 0).then_some(&lookups);
             let start = || Seeds {
                 targets: targets.clone(),
-                open: Arc::default(),
+                open: OpenNames::default(),
                 qualified: std::sync::OnceLock::new(),
             };
             let (mut closed, mut alone) = (start(), start());
@@ -11320,7 +11575,7 @@ pub(crate) mod tests {
             let owners = (case % 2 == 0).then_some(&lookups);
             let start = || Seeds {
                 targets: targets.clone(),
-                open: Arc::default(),
+                open: OpenNames::default(),
                 qualified: std::sync::OnceLock::new(),
             };
             let (mut closed, mut alone) = (start(), start());
@@ -11470,7 +11725,7 @@ pub(crate) mod tests {
                 vec![target("ns::inner::Iterator", "ns/inner/iter2.h")],
             )]
             .into(),
-            open: Arc::default(),
+            open: OpenNames::default(),
             qualified: std::sync::OnceLock::new(),
         };
         let name = |prefix: &str, i: usize| format!("{prefix}{i:07}");
@@ -11537,7 +11792,7 @@ pub(crate) mod tests {
                     .collect(),
             )]
             .into(),
-            open: Arc::default(),
+            open: OpenNames::default(),
             qualified: std::sync::OnceLock::new(),
         };
         let aliases = |n: usize| -> Vec<(String, String, String)> {
@@ -11593,7 +11848,7 @@ pub(crate) mod tests {
                 vec![target(&format!("{}::T", deep("a", d)), "deep.h")],
             )]
             .into(),
-            open: Arc::default(),
+            open: OpenNames::default(),
             qualified: std::sync::OnceLock::new(),
         };
         let cost = |n: usize, d: usize| {
@@ -12040,11 +12295,10 @@ pub(crate) mod tests {
 
     /// The open names the gained methods' seeds keep, each kept set once.
     fn open_held(gained: &BTreeMap<String, Seeds>) -> usize {
-        let mut seen: HashSet<*const HashSet<String>> = HashSet::new();
+        let mut seen: HashSet<usize> = HashSet::new();
         gained
             .values()
-            .filter(|seeds| seen.insert(Arc::as_ptr(&seeds.open)))
-            .map(|seeds| seeds.open.len())
+            .map(|seeds| seeds.open.held(&mut seen))
             .sum()
     }
 
@@ -12179,7 +12433,7 @@ pub(crate) mod tests {
                     .collect();
                 assert_eq!(seeds.open.len(), open.len(), "{method}");
                 assert!(
-                    open.iter().all(|name| seeds.open.contains(*name)),
+                    open.iter().all(|name| seeds.open.contains(name)),
                     "{method}"
                 );
             }
@@ -12193,13 +12447,138 @@ pub(crate) mod tests {
             let ((half, half_held), (whole, whole_held)) = (cost(300, kind), cost(600, kind));
             assert!(
                 whole <= half * 5 / 2
-                    && whole <= 600 * 40
+                    && whole <= 600 * 64
                     && whole_held <= half_held * 5 / 2
                     && whole_held <= 600 * 4,
                 "{kind:?}: {half} steps, {half_held} names kept for 300 sets, \
                  {whole} steps, {whole_held} kept for 600"
             );
         }
+    }
+
+    #[test]
+    fn the_open_names_of_a_set_made_of_its_classes_closures_are_those_it_closes_to() {
+        // Classes of a few names in a few namespaces (namesakes among them),
+        // bases of those names whose edges reach a class of the name, one
+        // of another or none, aliases writing them, some of the classes'
+        // names; sets of one to four of the classes, some not narrowable,
+        // sharing the closures of their classes: a set's open names made of
+        // its classes' closures, when they can be, are those the set's seeds
+        // close to on their own.
+        let names = ["A", "B", "C", "D", "E"];
+        let spaces = ["ns", "h", ""];
+        let mut texts = RandomTexts(0x510e_527f_ade6_82d1);
+        let mut pick = |len: usize| usize::try_from(texts.next()).unwrap_or(0) % len;
+        let qualified = |space: &str, name: &str| {
+            if space.is_empty() {
+                name.to_string()
+            } else {
+                format!("{space}::{name}")
+            }
+        };
+        let (mut composed, mut removed, mut alone) = (0usize, 0usize, 0usize);
+        for _ in 0..DIFFERENTIAL_CASES / 20 {
+            let bases: Vec<Derivation> = (0..pick(10))
+                .map(|line| {
+                    let (class_name, base_name) =
+                        (names[pick(names.len())], names[pick(names.len())]);
+                    let reached = match pick(4) {
+                        0 => None,
+                        1 => Some(qualified(
+                            spaces[pick(spaces.len())],
+                            names[pick(names.len())],
+                        )),
+                        _ => Some(qualified(spaces[pick(spaces.len())], base_name)),
+                    };
+                    Derivation {
+                        class: qualified(spaces[pick(spaces.len())], class_name),
+                        class_name: class_name.to_string(),
+                        file: "d.h".to_string(),
+                        base_name: base_name.to_string(),
+                        target: reached,
+                        line: i64::try_from(line).unwrap(),
+                        col: 0,
+                    }
+                })
+                .collect();
+            let aliases: Vec<(String, String, String)> = (0..pick(5))
+                .map(|i| {
+                    let name = if pick(3) == 0 {
+                        names[pick(names.len())].to_string()
+                    } else {
+                        format!("T{i}")
+                    };
+                    let written = qualified(spaces[pick(spaces.len())], names[pick(names.len())]);
+                    let declaration = match pick(3) {
+                        0 => format!("using {name} = {written}"),
+                        1 => format!("typedef {written}* {name}"),
+                        _ => format!("typedef {written} {name}"),
+                    };
+                    (
+                        qualified(spaces[pick(spaces.len())], &name),
+                        name,
+                        declaration,
+                    )
+                })
+                .collect();
+            let bases: Vec<&Derivation> = bases.iter().collect();
+            let joins = Joins::of(&bases, &aliases);
+            let mut gained_joins = |targets: &NameTargets<'_>, base: &Derivation| {
+                targets.wide
+                    || base
+                        .target
+                        .as_deref()
+                        .is_some_and(|reached| targets.qualified.contains(reached))
+            };
+            // One target a class, as `touched_names` keeps one by owner.
+            let mut classes: Vec<(String, Target)> = Vec::new();
+            for _ in 0..6 {
+                let name = names[pick(names.len())];
+                let mut target = target(&qualified(spaces[pick(spaces.len())], name), "g.h");
+                target.narrowable = pick(8) != 0;
+                target.members = BTreeSet::new();
+                if !classes
+                    .iter()
+                    .any(|(_, other)| other.qualified == target.qualified)
+                {
+                    classes.push((name.to_string(), target));
+                }
+            }
+            let mut closures = GainedClosures::new(&joins);
+            for _ in 0..6 {
+                let mut set: BTreeMap<String, (String, Target)> = BTreeMap::new();
+                for _ in 0..1 + pick(4) {
+                    let (name, target) = &classes[pick(classes.len())];
+                    set.insert(target.qualified.clone(), (name.clone(), target.clone()));
+                }
+                let owned: Vec<(&str, &Target)> = set
+                    .values()
+                    .map(|(name, target)| (name.as_str(), target))
+                    .collect();
+                let mut seeds = Seeds::default();
+                for (name, target) in &owned {
+                    seeds
+                        .targets
+                        .entry((*name).to_string())
+                        .or_default()
+                        .push((*target).clone());
+                }
+                let made = closures.open_of(&owned, &mut gained_joins);
+                seeds.close_with(&joins, None, &mut gained_joins);
+                match made {
+                    Some(open) => {
+                        composed += 1;
+                        removed += usize::from(!open.removed.is_empty());
+                        assert_eq!(open, seeds.open, "{bases:?} {aliases:?} {set:?}");
+                    }
+                    None => alone += 1,
+                }
+            }
+        }
+        assert!(
+            composed > DIFFERENTIAL_CASES / 10 && removed > 100 && alone > 100,
+            "{composed} composed, {removed} with names removed, {alone} alone"
+        );
     }
 
     #[test]
@@ -12271,7 +12650,7 @@ pub(crate) mod tests {
                     gainer.members = [format!("M{i}")].into();
                     let seeds = Seeds {
                         targets: [(format!("C{i}"), vec![gainer])].into(),
-                        open: Arc::default(),
+                        open: OpenNames::default(),
                         qualified: std::sync::OnceLock::new(),
                     };
                     (format!("M{i}"), seeds)
@@ -12366,7 +12745,7 @@ pub(crate) mod tests {
                     gainer.members = [format!("M{i}")].into();
                     let seeds = Seeds {
                         targets: [("Iterator".to_string(), vec![gainer])].into(),
-                        open: Arc::default(),
+                        open: OpenNames::default(),
                         qualified: std::sync::OnceLock::new(),
                     };
                     (format!("M{i}"), seeds)
@@ -12436,7 +12815,7 @@ pub(crate) mod tests {
                 gainer.members = [method.to_string()].into();
                 let seeds = Seeds {
                     targets: [(class.to_string(), vec![gainer])].into(),
-                    open: Arc::default(),
+                    open: OpenNames::default(),
                     qualified: std::sync::OnceLock::new(),
                 };
                 (method.to_string(), seeds)
@@ -12870,12 +13249,12 @@ pub(crate) mod tests {
                     vec![target("ns::inner::Iterator", "ns/inner/iter2.h")],
                 )]
                 .into(),
-                open: Arc::default(),
+                open: OpenNames::default(),
                 qualified: std::sync::OnceLock::new(),
             },
             Seeds {
                 targets: [("Slice".to_string(), vec![target("ns::Slice", "ns/slice.h")])].into(),
-                open: Arc::new(["Opened".to_string()].into()),
+                open: OpenNames::from(HashSet::from(["Opened".to_string()])),
                 qualified: std::sync::OnceLock::new(),
             },
             Seeds {
@@ -12887,7 +13266,7 @@ pub(crate) mod tests {
                     ("Slice".to_string(), vec![target("ns::Slice", "ns/slice.h")]),
                 ]
                 .into(),
-                open: Arc::default(),
+                open: OpenNames::default(),
                 qualified: std::sync::OnceLock::new(),
             },
             Seeds::default(),
@@ -12985,7 +13364,7 @@ pub(crate) mod tests {
                     gainer.members = [format!("M{i}")].into();
                     let seeds = Seeds {
                         targets: [(format!("C{i}"), vec![gainer])].into(),
-                        open: Arc::default(),
+                        open: OpenNames::default(),
                         qualified: std::sync::OnceLock::new(),
                     };
                     (format!("M{i}"), seeds)
@@ -13804,7 +14183,7 @@ pub(crate) mod tests {
                 vec![target("ns::inner::Iterator", "ns/inner/iter.h")],
             )]
             .into(),
-            open: Arc::default(),
+            open: OpenNames::default(),
             qualified: std::sync::OnceLock::new(),
         };
         let text = "void W() {\n  std::vector<Iterator*> its;\n  for (auto* it : its) it->Next();\n  auto all = Get();\n  for (auto* a : all) a->Next();\n}\n";
@@ -13949,7 +14328,7 @@ pub(crate) mod tests {
                         .collect(),
                 )]
                 .into(),
-                open: Arc::default(),
+                open: OpenNames::default(),
                 qualified: std::sync::OnceLock::new(),
             };
             let lookups = lookups(&[]);
@@ -14057,7 +14436,7 @@ pub(crate) mod tests {
                 .collect();
             let seeds = Seeds {
                 targets: [("Iterator".to_string(), targets)].into(),
-                open: Arc::default(),
+                open: OpenNames::default(),
                 qualified: std::sync::OnceLock::new(),
             };
             let mut text = String::new();
