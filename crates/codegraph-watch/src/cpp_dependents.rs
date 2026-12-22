@@ -833,18 +833,23 @@ impl CppChanges {
             .collect();
         derivations.sort();
         derivations.dedup();
+        // Each class deriving from one, found by its base's name, once.
+        let mut by_base: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (class, base) in &derivations {
+            step!(1);
+            by_base
+                .entry(base.as_str())
+                .or_default()
+                .push(class.as_str());
+        }
         let mut classes = classes_changed;
-        loop {
-            let before = classes.len();
-            for (class, base) in &derivations {
-                #[cfg(test)]
-                STEPS.with(|steps| steps.set(steps.get().saturating_add(1)));
-                if classes.contains(base) {
-                    classes.insert(class.clone());
+        let mut deriving: Vec<String> = classes.iter().cloned().collect();
+        while let Some(base) = deriving.pop() {
+            for &class in by_base.get(base.as_str()).into_iter().flatten() {
+                step!(1);
+                if classes.insert(class.to_string()) {
+                    deriving.push(class.to_string());
                 }
-            }
-            if classes.len() == before {
-                break;
             }
         }
         names.extend(classes);
