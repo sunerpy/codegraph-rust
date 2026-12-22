@@ -2777,8 +2777,15 @@ to match.
   formed from the resolved edges at most four levels up
   (`enclosing_members.rs` `python_order`); a class whose bases have no
   consistent order (Python refuses to create it), whose bases lead back to a
-  type being ordered, or that has more supertypes than the walk reads keeps
-  the ranking's answer. Other languages keep colby's breadth-first order.
+  type being ordered, that has more supertypes than the walk reads, or one of
+  whose supertypes four levels up has resolved bases of its own keeps the
+  ranking's answer. The last: the walk reads only four levels, and an order
+  formed without a constraint past them can put the types it read otherwise
+  than Python does (`S(A, B)`, `A(Y)`, `B(P)`, `P(Q)`, `Q(D4)`, `D4(Y)`:
+  Python's order is `S A B P Q D4 Y`, while one formed without `D4 < Y` puts
+  `Y` before `B`), so the walk does not answer through a hierarchy it reads in
+  part, even where Python would agree. Other languages keep colby's
+  breadth-first order of the four levels.
 
 ### Path order, not index order
 

@@ -407,7 +407,8 @@ declared nearer the call stays out. A bare call stops at a type that has no
 resolved supertype edge but whose head names a supertype, which may declare
 the member, and the call keeps the ranking's answer; so does a call the edges
 reach no member through, a Python class whose bases have no consistent order
-(or lead back to a type being ordered), a JS `self.` (the browser's global
+(or lead back to a type being ordered, or reach past the four levels: a type
+read at the last level has resolved bases of its own), a JS `self.` (the browser's global
 unless the file binds it), a line too long around the call's column to read, a
 class with more supertypes than the walk's budget, and C, C++ and Objective-C,
 which keep their own lookups. Each type's supertypes are read once a pass, and
@@ -1840,19 +1841,23 @@ climbs that declaration's own `extends` and `implements` edges, so the calls
 parked under the name of a TS/JS supertype's method, through any receiver, are
 retried at their sites too, however many there are. A call on the caller's own
 class or what it inherits (Java, Scala, Python, TS/JS) climbs the resolved edges
-above its class too, and may answer with any member a supertype declares under
-its name, a property, a field or a nested class as well as a method: in those
-languages every member of a seed's supertypes counts by its name for the calls,
-the `calls` and `instantiates` edges to a member of such a name that is not a
-method re-resolve at their sites, and the calls parked under such a bare name
-are retried at theirs, whatever class makes them, however many there are. The
-walk's answer may also move with a seed that
-declares nothing the call names (a bare call stops at a type with no resolved
-supertype edge, a walk past its budget or a Python class's bases with no
-consistent order leave the call to the ranking), so every reference made in a
-receiver's declaration or in a type nested in it is retried at its site,
-resolved or not, or with its whole file when the file holds more than 1,024
-such sites or the receivers are more than half of its nodes. A TS/JS, Java,
+above its class, not the rows' names (`class_heads/walks.rs`): the lane reads
+the supertype edges the change moves, as the sync will resolve them (a changed
+file's types with their new references, an unchanged type whose edge led into a
+changed file, or whose reference names a type that came, went or was renamed,
+and the moved types of the dependents re-resolved whole), and compares each
+with what it held before. The types whose direct supertypes differ, and those
+at most four edges below one along the stored edges and the new ones (so a head
+naming its base through an import alias is reached), have their walks read
+before and after. In each, the calls that may now answer otherwise are retried
+at their sites, resolved or not, however many share a name: those named like a
+member, of any kind, of a supertype in the part of the walk that differs
+(between what both sides start and end with alike), or of any supertype when
+its Python order is formed on one side only or its walk is cut at its budget on
+one side only, and every Java or Scala call when the walk's stop moves (the
+type gains its first resolved supertype or loses its last, or crosses the
+budget). A file whose sites are more than half of its references is
+re-resolved whole instead. A TS/JS, Java,
 Scala or Python
 type whose head reads the same is a seed as well when its `extends` or
 `implements` references,
