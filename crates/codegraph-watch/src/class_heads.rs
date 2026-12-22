@@ -816,6 +816,24 @@ fn moved_dependent_supertypes(
 /// Each moved type with the types its edges led to and lead to.
 type MovedTypes = BTreeMap<TypeKey, BTreeSet<TypeKey>>;
 
+/// Whether the node `id` is of a kind whose declaration's edges a call climbs
+/// ([`is_edge_owner`]), read from the id's kind prefix (`class:…`).
+fn declares_by_id(id: &str) -> bool {
+    id.split_once(':').is_some_and(|(kind, _)| {
+        [
+            NodeKind::Class,
+            NodeKind::Struct,
+            NodeKind::Union,
+            NodeKind::Interface,
+            NodeKind::Trait,
+            NodeKind::Enum,
+            NodeKind::Module,
+        ]
+        .iter()
+        .any(|owner| owner.as_str() == kind)
+    })
+}
+
 /// The types of the dependents refreshed at `sites` (unchanged files whose
 /// stored references stand in for their extractions) whose `extends` or
 /// `implements` reference at one of those sites, `resolver` asked over the
@@ -846,8 +864,18 @@ fn moved_site_supertypes(
         .collect();
     let mut context = None;
     for &(path, file_sites) in sites {
+        // A reference to a supertype is made by a type's declaration, whose
+        // node id starts with its kind: the other sites are left unread.
+        let type_sites: BTreeSet<ReferenceSite> = file_sites
+            .iter()
+            .filter(|site| declares_by_id(&site.from_node_id))
+            .cloned()
+            .collect();
+        if type_sites.is_empty() {
+            continue;
+        }
         let refs: Vec<UnresolvedRef> = store
-            .stored_refs_at_sites(file_sites)?
+            .stored_refs_at_sites(&type_sites)?
             .into_iter()
             .filter(|reference| {
                 matches!(
@@ -1411,6 +1439,16 @@ mod tests {
         );
         let names: Vec<String> = seeds(&changes).into_iter().map(|(_, name)| name).collect();
         assert_eq!(names, ["Gone", "Moved", "New"]);
+    }
+
+    #[test]
+    fn a_type_declaration_is_told_by_its_id() {
+        assert!(declares_by_id("class:0a1b"));
+        assert!(declares_by_id("interface:0a1b"));
+        assert!(declares_by_id("module:0a1b"));
+        assert!(!declares_by_id("method:0a1b"));
+        assert!(!declares_by_id("file:src/a.py"));
+        assert!(!declares_by_id("classy"));
     }
 
     #[test]
