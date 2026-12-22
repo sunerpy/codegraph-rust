@@ -2383,6 +2383,8 @@ matrix! {
     python_self_call_regains_its_order_when_an_aliased_base_is_removed,
     typescript_this_call_below_an_aliased_base_goes_past_the_walks_budget,
     typescript_this_call_below_an_aliased_base_comes_back_within_the_walks_budget,
+    java_anonymous_class_bare_call_stops_once_its_supertype_is_renamed,
+    java_anonymous_class_bare_call_walks_on_once_its_supertype_is_named_again,
     typescript_static_call_through_an_imported_subclass_reads_no_head,
     typescript_interface_gains_an_extends_moves_a_typed_call,
     typescript_interface_loses_its_extends_drops_a_typed_call,

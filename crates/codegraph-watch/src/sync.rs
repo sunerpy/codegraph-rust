@@ -8284,28 +8284,35 @@ pub(crate) mod tests {
 
     const JAVA_TOKEN_USE_HELPER: (&str, &str) = (
         "src/app/Use.java",
-        "package app;\n\npublic class Use {\n    Object make() {\n        return new Token<String>() {\n            void m() {\n                helper();\n            }\n        };\n    }\n\n    void helper() { }\n}\n",
+        "package app;\n\npublic class Use {\n    Object make() {\n        return new Token<String>() {\n            void m() {\n                helper();\n            }\n\n            Use owner() { return null; }\n        };\n    }\n\n    void helper() { }\n}\n",
     );
 
-    /// Renaming a headless type moves no walk of the anonymous classes
-    /// instantiating it, so the Java head lane re-resolves nothing inside
-    /// them: a call in one's body that a test removed by hand stays
-    /// removed (the references to the renamed type go back by site).
+    /// Renaming a headless type moves no name a head writes in the
+    /// anonymous classes instantiating it, so the Java head lane re-resolves
+    /// nothing inside them: a type reference in one's body that a test
+    /// removed by hand stays removed (the references to the renamed type go
+    /// back by site). The anonymous class loses its resolved supertype,
+    /// though, which moves where a bare call in it stops
+    /// ([`codegraph_resolve::enclosing_members`]): its calls are retried,
+    /// and one removed by hand comes back.
     #[test]
-    fn a_headless_java_type_renamed_re_resolves_nothing_inside_its_anonymous_classes() {
+    fn a_headless_java_type_renamed_re_resolves_only_the_calls_inside_its_anonymous_classes() {
         let dir = TestDir::new("java-headless-renamed-inside");
         let db = default_db_path(dir.path()).unwrap();
         let initial = [JAVA_TOKEN, JAVA_TOKEN_USE_HELPER];
         write_files(dir.path(), &initial);
         sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
-        let removed = "src/app/Use.java:app::Use::make::<Token$anon@5>::m -[calls]-> src/app/Use.java:app::Use::helper";
-        assert!(
-            edge_projection(&db)
-                .iter()
-                .any(|edge| edge.starts_with(removed)),
-            "{:#?}",
-            edge_projection(&db)
-        );
+        let removed = "src/app/Use.java:app::Use::make::<Token$anon@5>::owner -[references]-> src/app/Use.java:app::Use ";
+        let call = "src/app/Use.java:app::Use::make::<Token$anon@5>::m -[calls]-> src/app/Use.java:app::Use::helper";
+        for edge in [removed, call] {
+            assert!(
+                edge_projection(&db)
+                    .iter()
+                    .any(|held| held.starts_with(edge)),
+                "{edge}: {:#?}",
+                edge_projection(&db)
+            );
+        }
         {
             let store = Store::open(&db).unwrap();
             let dropped = store
@@ -8317,6 +8324,15 @@ pub(crate) mod tests {
                 )
                 .unwrap();
             assert_eq!(dropped, 1, "the call edge removed by hand");
+            let dropped = store
+                .connection()
+                .execute(
+                    "DELETE FROM edges WHERE kind = 'references' AND source = (SELECT id FROM nodes \
+                     WHERE qualified_name = 'app::Use::make::<Token$anon@5>::owner')",
+                    [],
+                )
+                .unwrap();
+            assert_eq!(dropped, 1, "the type reference removed by hand");
         }
         write_files(dir.path(), &[JAVA_TOKEN_RENAMED]);
         sync_changed_paths(dir.path(), &db, ["src/app/Token.java"]).unwrap();
@@ -8324,10 +8340,12 @@ pub(crate) mod tests {
             "java-headless-renamed-inside-fresh",
             &[JAVA_TOKEN_RENAMED, JAVA_TOKEN_USE_HELPER],
         );
-        assert!(
-            fresh.iter().any(|edge| edge.starts_with(removed)),
-            "{fresh:#?}"
-        );
+        for edge in [removed, call] {
+            assert!(
+                fresh.iter().any(|held| held.starts_with(edge)),
+                "{fresh:#?}"
+            );
+        }
         assert_eq!(
             edge_projection(&db),
             fresh

@@ -11930,6 +11930,58 @@ pub fn typescript_this_call_below_an_aliased_base_comes_back_within_the_walks_bu
         .edge_after("method Wide::show", "calls", "method Face0::render")
 }
 
+const ENCLOSING_JAVA_TOKEN: &str =
+    "package app;\n\npublic class Token<T> {\n    public Object type() { return null; }\n}\n";
+const ENCLOSING_JAVA_TOKEN_RENAMED: &str = "package app;\n\npublic class TokenRenamed<T> {\n    public Object type() { return null; }\n}\n";
+/// An anonymous class instantiating `Token` makes a bare `helper()` call:
+/// `Use`'s member far above, and a `Use` nested in `Sib` the Java scope
+/// admits too.
+static ENCLOSING_JAVA_TOKEN_USE: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "package app;\n\npublic class Use {{\n    void helper() {{ }}\n{}    Object make() {{\n        return new Token<String>() {{\n            void m() {{\n                helper();\n            }}\n        }};\n    }}\n}}\nclass Sib {{\n    static class Use {{\n        void helper() {{ }}\n    }}\n}}\n",
+        enclosing_filler("    //")
+    )
+});
+
+/// The type an anonymous class instantiates is renamed: the anonymous class
+/// has no resolved supertype then, its bare call stops there and keeps the
+/// ranking's answer, as a fresh index has it.
+pub fn java_anonymous_class_bare_call_stops_once_its_supertype_is_renamed() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Java])
+        .file("src/app/Token.java", ENCLOSING_JAVA_TOKEN)
+        .file("src/app/Use.java", ENCLOSING_JAVA_TOKEN_USE.as_str())
+        .write("src/app/Token.java", ENCLOSING_JAVA_TOKEN_RENAMED)
+        .edge_before(
+            "method app::Use::make::<Token$anon@46>::m",
+            "calls",
+            "method app::Use::helper",
+        )
+        .edge_after(
+            "method app::Use::make::<Token$anon@46>::m",
+            "calls",
+            "method app::Sib::Use::helper",
+        )
+}
+
+/// The other direction: the type gets its name back, and the bare call
+/// walks past it to the outer class's member.
+pub fn java_anonymous_class_bare_call_walks_on_once_its_supertype_is_named_again() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Java])
+        .file("src/app/Token.java", ENCLOSING_JAVA_TOKEN_RENAMED)
+        .file("src/app/Use.java", ENCLOSING_JAVA_TOKEN_USE.as_str())
+        .write("src/app/Token.java", ENCLOSING_JAVA_TOKEN)
+        .edge_before(
+            "method app::Use::make::<Token$anon@46>::m",
+            "calls",
+            "method app::Sib::Use::helper",
+        )
+        .edge_after(
+            "method app::Use::make::<Token$anon@46>::m",
+            "calls",
+            "method app::Use::helper",
+        )
+}
+
 // ----- the TypeScript and JavaScript type hierarchy (upstream #2726, #2648) -----
 //
 // An interface's `extends` is an edge, a JavaScript class's `extends` too, and
