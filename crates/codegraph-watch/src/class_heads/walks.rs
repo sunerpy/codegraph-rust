@@ -12,9 +12,12 @@
 //! dependent the sync re-resolves whole whose edges moved. Each is compared
 //! with what it held before (the changed files' types as they were, the
 //! edges into them that went with their old nodes). The types whose direct
-//! supertypes differ, and the types at most [`SUPERTYPE_LEVELS`] edges below
-//! one, along the edges of either side (so a head naming its base through an
-//! import alias is reached), are the receivers. Each receiver's walk is read
+//! supertypes differ, and the types below one at most as many edges as
+//! their own walk climbs levels ([`enclosing_members::supertype_levels`]:
+//! five for Python, whose walk also reads whether the types at its last
+//! level have bases, four for the others), along the edges of either side
+//! (so a head naming its base through an import alias is reached), are the
+//! receivers. Each receiver's walk is read
 //! before and after ([`enclosing_members::walk_order`]), and the calls made
 //! in its declaration or in a type nested in it that may now answer
 //! otherwise are retried at their sites, resolved or not, however many share
@@ -43,7 +46,7 @@ use anyhow::Result;
 use codegraph_core::types::{Edge, EdgeKind, Node, UnresolvedRef};
 use codegraph_resolve::ReferenceResolver;
 use codegraph_resolve::context::StoreResolutionContext;
-use codegraph_resolve::enclosing_members::{self, SUPERTYPE_LEVELS, WalkOrder};
+use codegraph_resolve::enclosing_members::{self, MOST_SUPERTYPE_LEVELS, WalkOrder};
 use codegraph_store::Store;
 use codegraph_store::queries::{FileReferenceSite, ReferenceSite};
 
@@ -798,12 +801,17 @@ pub(super) fn walk_retry_sites(
                 .push(id.clone());
         }
     }
-    let mut receivers: BTreeSet<String> = roots.iter().cloned().collect();
+    // Each receiver with how many edges below a root it is.
+    let mut receivers: BTreeMap<String, usize> =
+        roots.iter().map(|root| (root.clone(), 0)).collect();
     let mut frontier = roots;
-    for _ in 0..SUPERTYPE_LEVELS {
+    for depth in 1..=MOST_SUPERTYPE_LEVELS {
         let mut next = Vec::new();
         let mut reach = |source: String, next: &mut Vec<String>| {
-            if receivers.insert(source.clone()) {
+            if let std::collections::btree_map::Entry::Vacant(entry) =
+                receivers.entry(source.clone())
+            {
+                entry.insert(depth);
                 next.push(source);
             }
         };
@@ -825,11 +833,14 @@ pub(super) fn walk_retry_sites(
     // Each receiver's calls that may move, by file.
     let mut sites: BTreeMap<String, BTreeSet<FileReferenceSite>> = BTreeMap::new();
     let mut whole: BTreeSet<String> = BTreeSet::new();
-    for id in &receivers {
+    for (id, &depth) in &receivers {
         let Some(node) = model.node(id) else {
             continue;
         };
+        // A type further below than its walk climbs reads none of the moved
+        // supertypes.
         if !is_walked_type(&node)
+            || depth > enclosing_members::supertype_levels(node.language)
             || !unchanged(&node.file_path)
             || model.is_changed(&node.file_path)
         {
