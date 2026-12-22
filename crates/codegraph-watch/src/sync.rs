@@ -15642,7 +15642,7 @@ pub(crate) mod tests {
 
     /// The work the C/C++ lanes may do for each byte, node or reference they
     /// read, and besides.
-    const LANE_WORK_PER_INPUT: u64 = 32;
+    const LANE_WORK_PER_INPUT: u64 = 64;
     const LANE_WORK_FLOOR: u64 = 1 << 20;
 
     type Files = Vec<(String, String)>;
@@ -15650,7 +15650,7 @@ pub(crate) mod tests {
     /// The sizes of the shapes the lanes stop at their budget on: the
     /// smallest each takes more steps at than the limit of what its index
     /// holds, without a budget.
-    const LANE_SIZES: [usize; 7] = [1000, 125, 1000, 500, 125, 250, 500];
+    const LANE_SIZES: [usize; 7] = [2000, 250, 1000, 1000, 125, 250, 1000];
 
     /// Indexes `before`, then makes each edit of `edits` in turn (a file
     /// written, or removed for `None`) and syncs the paths it names: what the
@@ -16090,31 +16090,43 @@ pub(crate) mod tests {
         );
     }
 
-    /// As above, past the files the change reaches: a class comes 250
-    /// namespaces deep, and a walker as deep elsewhere calls through it in
-    /// each of its 400 functions, so the lanes pass their budget telling its
-    /// sites, each site's lookups reading the 250 scopes around it.
+    /// As above, past the files the change reaches: a class `q::T` goes,
+    /// and a walker 250 namespaces deep in `q` calls through `T*` in each of
+    /// its 8000 functions, which the global `T` answers then, so the lanes
+    /// pass their budget telling its sites, each site's lookups reading the
+    /// 250 scopes around it. Calls of `Next` past the sync's retry by a
+    /// name's tail leave the walker's calls to the lanes.
     #[test]
     fn the_cpp_lanes_stop_at_their_budget_telling_sites_deep_in_namespaces() {
-        let class = format!(
-            "namespace {} {{\nclass T {{ public: void Next() {{}} }};\n}}\n",
-            vec!["a"; 250].join("::")
-        );
         let mut walker = format!(
-            "#include \"deep.h\"\nnamespace {} {{\n",
+            "#include \"glob.h\"\n#include \"near.h\"\nnamespace {} {{\n",
             vec!["q"; 250].join("::")
         );
-        for at in 0..400 {
-            walker.push_str(&format!(
-                "void W{at:06}() {{ T* it = nullptr; it->Next(); }}\n"
-            ));
+        for at in 0..8000 {
+            walker.push_str(&format!("void a{at}(){{T*b;b->Next();}}\n"));
         }
         walker.push_str("}\n");
-        let before = files(&[("deep.h", "// none yet\n".to_string()), ("walk.cc", walker)]);
+        let mut noise = String::from("def noise():\n");
+        for at in 0..600 {
+            noise.push_str(&format!("    o{at}.T()\n    p{at}.Next()\n"));
+        }
+        let before = files(&[
+            (
+                "glob.h",
+                "class T { public: void Next() {} };\n".to_string(),
+            ),
+            (
+                "near.h",
+                "namespace q {\nclass T { public: void Next() {} };\n}  // namespace q\n"
+                    .to_string(),
+            ),
+            ("walk.cc", walker),
+            ("noise.py", noise),
+        ]);
         let run = lane_run(
             "cpp-budget-deepsites",
             &before,
-            &files(&[("deep.h", class)]),
+            &files(&[("near.h", "// none now\n".to_string())]),
         );
         assert_lanes_fell_back_in("sites deep in namespaces", &run, 2);
     }

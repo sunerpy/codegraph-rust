@@ -11,7 +11,7 @@
 //!
 //! Most cases pass the budget by a header in the same edit whose chain of
 //! classes each gains its own method: each class's closure is the rest of
-//! the chain.
+//! the chain. The site lane's pass it by a walker deep in namespaces.
 
 use std::sync::LazyLock;
 
@@ -68,29 +68,42 @@ const WALK_THROUGH_THE_ALIAS: &str =
 const BOX_HEADER: &str = "#include \"alias.h\"\nclass Box {\n public:\n  void Walk();\n\n private:\n  ns::inner::It* it_;\n};\n";
 const BOX_SOURCE: &str = "#include \"walk.h\"\nvoid Box::Walk() {\n  it_->Next();\n}\n";
 
+/// `text` without its terminal colours (`ESC [ … m`), which the log's
+/// fields are written in.
+fn plain(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            for c in chars.by_ref() {
+                if c == 'm' {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// That the CLI driver's last sync passed its lanes' budget, in the lane
-/// `lane` (1: the files, 2: the sites) when given.
-fn expect_budget_passed(name: &str, syncs: &LastSyncs<'_>, lane: Option<u32>) {
-    let line = syncs
-        .cli_stderr
+/// `lane` (1: the files and sites the lanes tell, 2: the sites of the
+/// declared-type lane's files).
+fn expect_budget_passed(name: &str, syncs: &LastSyncs<'_>, lane: u32) {
+    let stderr = plain(syncs.cli_stderr);
+    let line = stderr
         .lines()
         .rfind(|line| line.contains("C/C++ lanes' work budget"))
-        .unwrap_or_else(|| {
-            panic!(
-                "[{name}] the sync logs no lanes' budget\n--- stderr\n{}",
-                syncs.cli_stderr
-            )
-        });
+        .unwrap_or_else(|| panic!("[{name}] the sync logs no lanes' budget\n--- stderr\n{stderr}"));
     assert!(
         line.contains("spent=true"),
         "[{name}] the lanes stayed within their budget: {line}"
     );
-    if let Some(lane) = lane {
-        assert!(
-            line.contains(&format!("spent_in={lane}")),
-            "[{name}] the budget ran out in another lane: {line}"
-        );
-    }
+    assert!(
+        line.contains(&format!("spent_in={lane}")),
+        "[{name}] the budget ran out in another lane: {line}"
+    );
 }
 
 /// A class comes into `ns::inner` while a header's chain gains its methods,
@@ -139,7 +152,7 @@ fn past_the_budget_a_file_writing_an_alias_of_a_class_that_comes_goes_whole() {
     let name = "past_the_budget_a_file_writing_an_alias_of_a_class_that_comes_goes_whole";
     let case = through_the_alias_gains(None, "function Walk");
     run_case_observing(name, &case, DEBUG_LANES, |syncs| {
-        expect_budget_passed(name, syncs, Some(1));
+        expect_budget_passed(name, syncs, 1);
     });
 }
 
@@ -148,7 +161,7 @@ fn past_the_budget_a_file_writing_an_alias_of_a_class_that_goes_goes_whole() {
     let name = "past_the_budget_a_file_writing_an_alias_of_a_class_that_goes_goes_whole";
     let case = through_the_alias_loses(None, "function Walk");
     run_case_observing(name, &case, DEBUG_LANES, |syncs| {
-        expect_budget_passed(name, syncs, Some(1));
+        expect_budget_passed(name, syncs, 1);
     });
 }
 
@@ -158,7 +171,7 @@ fn past_the_budget_a_source_whose_header_writes_an_alias_of_a_class_that_comes_g
         "past_the_budget_a_source_whose_header_writes_an_alias_of_a_class_that_comes_goes_whole";
     let case = through_the_alias_gains(Some(BOX_HEADER), "method Box::Walk");
     run_case_observing(name, &case, DEBUG_LANES, |syncs| {
-        expect_budget_passed(name, syncs, Some(1));
+        expect_budget_passed(name, syncs, 1);
     });
 }
 
@@ -168,7 +181,7 @@ fn past_the_budget_a_source_whose_header_writes_an_alias_of_a_class_that_goes_go
         "past_the_budget_a_source_whose_header_writes_an_alias_of_a_class_that_goes_goes_whole";
     let case = through_the_alias_loses(Some(BOX_HEADER), "method Box::Walk");
     run_case_observing(name, &case, DEBUG_LANES, |syncs| {
-        expect_budget_passed(name, syncs, Some(1));
+        expect_budget_passed(name, syncs, 1);
     });
 }
 
@@ -210,7 +223,7 @@ fn past_the_budget_a_file_naming_a_retargeted_alias_goes_whole() {
         "method leveldb::OtherList::Insert",
     );
     run_case_observing(name, &case, DEBUG_LANES, |syncs| {
-        expect_budget_passed(name, syncs, Some(1));
+        expect_budget_passed(name, syncs, 1);
     });
 }
 
@@ -224,68 +237,73 @@ fn past_the_budget_a_file_naming_an_alias_retargeted_back_goes_whole() {
         "method leveldb::SkipList::Insert",
     );
     run_case_observing(name, &case, DEBUG_LANES, |syncs| {
-        expect_budget_passed(name, syncs, Some(1));
+        expect_budget_passed(name, syncs, 1);
     });
 }
 
-/// 250 segments: the scopes a site's lookups read, each once.
-fn deep(segment: &str) -> String {
-    vec![segment; 250].join("::")
-}
-
-static DEEP_CLASS: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "namespace {} {{\nclass T {{ public: void Next() {{}} }};\n}}\n",
-        deep("a")
-    )
-});
-
-/// A walker of `functions` functions in a namespace of 250 segments, each
-/// declaring a `T*` and calling it.
-fn deep_walker(functions: usize) -> String {
-    let mut text = format!("#include \"deep.h\"\nnamespace {} {{\n", deep("q"));
-    for at in 0..functions {
-        text.push_str(&format!(
-            "void W{at:06}() {{ T* it = nullptr; it->Next(); }}\n"
-        ));
+/// A walker 250 namespaces deep in `q` calling through `T*` in each of its
+/// 8000 functions: the global `T` answers its calls, or `q::T` while it is
+/// there. Each site's lookups read the 250 scopes around it.
+static DEEP_WALKER: LazyLock<String> = LazyLock::new(|| {
+    let mut text = format!(
+        "#include \"glob.h\"\n#include \"near.h\"\nnamespace {} {{\n",
+        vec!["q"; 250].join("::")
+    );
+    for at in 0..8000 {
+        text.push_str(&format!("void a{at}(){{T*b;b->Next();}}\n"));
     }
     text.push_str("}\n");
     text
-}
+});
+static DEEP_CALLER: LazyLock<String> =
+    LazyLock::new(|| format!("function {}::a0", vec!["q"; 250].join("::")));
+const GLOBAL_T: &str = "class T { public: void Next() {} };\n";
+const NEAR_T: &str = "namespace q {\nclass T { public: void Next() {} };\n}  // namespace q\n";
 
-static DEEP_WALKER_SMALL: LazyLock<String> = LazyLock::new(|| deep_walker(400));
-static DEEP_WALKER_LARGE: LazyLock<String> = LazyLock::new(|| deep_walker(1400));
-static DEEP_CALLER: LazyLock<String> = LazyLock::new(|| format!("function {}::W000000", deep("q")));
-static DEEP_NEXT: LazyLock<String> = LazyLock::new(|| format!("method {}::T::Next", deep("a")));
+/// Calls of `T` and `Next` past the sync's retry by a name's tail.
+static T_NOISE: LazyLock<String> = LazyLock::new(|| {
+    let mut text = String::from("def noise():\n");
+    for index in 0..600 {
+        text.push_str(&format!("    o{index}.T()\n    p{index}.Next()\n"));
+    }
+    text
+});
 
-/// A class `T` comes 250 namespaces deep, and a walker 250 namespaces deep
-/// elsewhere calls through `T*` in each of its functions: each site's
-/// lookups read the scopes around it, so the lanes pass their budget while
-/// telling the walker's sites, which then go whole with the file.
+/// `q::T` comes, nearer the walker than the global `T`: the lanes pass
+/// their budget telling the walker's sites, which then go whole with the
+/// file, and each call reaches `q::T::Next`.
 #[test]
 fn past_the_budget_in_the_site_lane_its_files_go_whole_as_a_class_comes() {
     let name = "past_the_budget_in_the_site_lane_its_files_go_whole_as_a_class_comes";
-    let case = Case::new(Change::AddCompetitor, &[Language::Cpp])
-        .file("deep.h", "// none yet\n")
-        .file("walk.cc", DEEP_WALKER_SMALL.as_str())
-        .write("deep.h", DEEP_CLASS.as_str())
-        .edge_after(DEEP_CALLER.as_str(), "calls", DEEP_NEXT.as_str());
+    let case = Case::new(Change::AddCompetitor, &[Language::Cpp, Language::Python])
+        .file("glob.h", GLOBAL_T)
+        .file("near.h", "// none yet\n")
+        .file("walk.cc", DEEP_WALKER.as_str())
+        .file("noise.py", T_NOISE.as_str())
+        .write("near.h", NEAR_T)
+        .edge_before(DEEP_CALLER.as_str(), "calls", "method T::Next")
+        .edge_after(DEEP_CALLER.as_str(), "calls", "method q::T::Next")
+        .no_edge_after(DEEP_CALLER.as_str(), "calls", "method T::Next");
     run_case_observing(name, &case, DEBUG_LANES, |syncs| {
-        expect_budget_passed(name, syncs, Some(2));
+        expect_budget_passed(name, syncs, 2);
     });
 }
 
 /// [`past_the_budget_in_the_site_lane_its_files_go_whole_as_a_class_comes`]
-/// the other way, over a larger walker: the class goes.
+/// the other way: `q::T` goes, and each call reaches the global `T::Next`.
 #[test]
 fn past_the_budget_in_the_site_lane_its_files_go_whole_as_a_class_goes() {
     let name = "past_the_budget_in_the_site_lane_its_files_go_whole_as_a_class_goes";
-    let case = Case::new(Change::AddCompetitor, &[Language::Cpp])
-        .file("deep.h", DEEP_CLASS.as_str())
-        .file("walk.cc", DEEP_WALKER_LARGE.as_str())
-        .write("deep.h", "// none yet\n")
-        .edge_before(DEEP_CALLER.as_str(), "calls", DEEP_NEXT.as_str());
+    let case = Case::new(Change::AddCompetitor, &[Language::Cpp, Language::Python])
+        .file("glob.h", GLOBAL_T)
+        .file("near.h", NEAR_T)
+        .file("walk.cc", DEEP_WALKER.as_str())
+        .file("noise.py", T_NOISE.as_str())
+        .write("near.h", "// none now\n")
+        .edge_before(DEEP_CALLER.as_str(), "calls", "method q::T::Next")
+        .no_edge_before(DEEP_CALLER.as_str(), "calls", "method T::Next")
+        .edge_after(DEEP_CALLER.as_str(), "calls", "method T::Next");
     run_case_observing(name, &case, DEBUG_LANES, |syncs| {
-        expect_budget_passed(name, syncs, Some(2));
+        expect_budget_passed(name, syncs, 2);
     });
 }
