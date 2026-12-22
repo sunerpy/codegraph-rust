@@ -16090,6 +16090,44 @@ pub(crate) mod tests {
         );
     }
 
+    /// A header's classes all go and as many others come: the names lane
+    /// tells which of the types came and which went in proportion to them,
+    /// however many there are. Each `a_i::Iterator` goes and each
+    /// `b_i::Iterator` comes, every one of the same name.
+    #[test]
+    fn the_cpp_names_lane_tells_the_types_that_came_and_went_in_proportion_to_them() {
+        let counted = |n: usize| {
+            let classes = |space: &str| -> String {
+                (0..n)
+                    .map(|at| format!("namespace {space}{at:06}{{class Iterator{{}};}}\n"))
+                    .collect()
+            };
+            let before = files(&[
+                ("new.h", classes("a")),
+                (
+                    "walk.cc",
+                    "#include \"new.h\"\nvoid Walk() {\n}\n".to_string(),
+                ),
+            ]);
+            let run = lane_run(
+                &format!("cpp-budget-types-{n}"),
+                &before,
+                &files(&[("new.h", classes("b"))]),
+            );
+            assert_lanes_within_budget(&format!("{n} types going and {n} coming"), &run);
+            assert!(
+                run.converges,
+                "{n} types: the synced edges are not a fresh index's"
+            );
+            run.counted
+        };
+        let (half, whole) = (counted(1_000), counted(2_000));
+        assert!(
+            whole <= half * 5 / 2,
+            "{half} steps and bytes kept for 1000 types going and 1000 coming, {whole} for 2000"
+        );
+    }
+
     /// As above, past the files the change reaches: a class `q::T` lacking
     /// `Next` goes, and a walker 250 namespaces deep in `q` calls `Next`
     /// through `T*` in each of its 8000 functions, which the global `T`

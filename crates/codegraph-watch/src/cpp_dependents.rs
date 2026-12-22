@@ -769,6 +769,15 @@ impl CppChanges {
             for item in symmetric_difference(&before.types, &after.types) {
                 let (_, qualified, name) = item;
                 types_changed.insert(name.clone());
+                #[cfg(test)]
+                STEPS.with(|steps| {
+                    let scanned = after
+                        .types
+                        .iter()
+                        .position(|kept| kept == item)
+                        .map_or(after.types.len(), |at| at + 1);
+                    steps.set(steps.get().saturating_add(scanned));
+                });
                 let came = after.types.contains(item);
                 changed_types.insert((qualified.clone(), name.clone(), path.clone(), came));
             }
