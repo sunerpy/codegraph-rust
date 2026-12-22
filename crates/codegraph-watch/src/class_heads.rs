@@ -41,19 +41,13 @@
 //!   `implements` edges (upstream #2726), from a declaration below the seed;
 //! - in the languages whose calls on the caller's own class climb its
 //!   resolved edges ([`codegraph_resolve::enclosing_members`]: Java, Scala,
-//!   Python, TS/JS), every member a target declares counts by its name for
-//!   the calls, a property, a field or a nested class as well as a method:
-//!   the call edges to a member of such a name that is not a method
-//!   re-resolve at their sites, and the parked bare calls of those names are
-//!   retried at theirs, whatever class makes them, however many there are;
-//!   and every reference made in
-//!   a receiver's declaration or in a type nested in it, resolved or not,
-//!   is retried at its site, as the walk's answer there may move with the
-//!   seed whatever it declares (a bare call stops at a type with no
-//!   resolved supertype, a walk past its budget or a Python class's bases
-//!   with no consistent order leave the call to the ranking); a file whose
-//!   sites are more than 1,024, or whose receivers' nodes are more than
-//!   half of its own, is re-resolved whole;
+//!   Python, TS/JS), the types whose resolved supertypes the change moves,
+//!   and those below one along the stored edges and the new ones (a head
+//!   may name its base through an import alias, which no row links), have
+//!   their walks read before and after; the calls made in them that may now
+//!   answer otherwise, those named like a member of a supertype in the part
+//!   of the walk that moved, or every one where the walk's stop moved, are
+//!   retried at their sites, resolved or not ([`walks`]);
 //! - the calls through a Python module-level instance of a receiver
 //!   (`_svc.delete(obj)` after `_svc = SceneService()`, upstream #2608), in
 //!   the instance's own module, are re-resolved at their sites, resolved or
@@ -91,6 +85,8 @@ use codegraph_resolve::class_heads::{declaration_heads, name_supertypes};
 use codegraph_resolve::source_facts::SourceFacts;
 use codegraph_store::Store;
 use codegraph_store::queries::{FileReferenceSite, PythonImportAliases, ReferenceSite};
+
+mod walks;
 
 /// Metadata key present when no sync left a class-name call unrefreshed.
 pub const VERSION_KEY: &str = "class_heads_version";
@@ -241,6 +237,9 @@ pub(crate) struct ClassHeadChanges {
     /// type. They went with the old nodes, and a dependent's walk climbed
     /// them.
     old_incoming: BTreeMap<String, BTreeSet<(String, TypeKey)>>,
+    /// The changed files' types as a call on its own class read them before
+    /// the change ([`walks`]).
+    old_types: walks::OldTypes,
 }
 
 impl ClassHeadChanges {
@@ -265,6 +264,7 @@ impl ClassHeadChanges {
         if old_row.is_none() && new_row.is_none() {
             return Ok(());
         }
+        self.old_types.note(store, old_nodes)?;
         // A removed file's types are seeds already: they went.
         let old_supertypes = match (&old_row, &new_row) {
             (Some(old_row), Some(_)) => edge_supertype_targets(store, old_row, old_nodes)?,
@@ -415,6 +415,7 @@ impl ClassHeadRefresh {
         removed: &BTreeSet<String>,
         resolver: &ReferenceResolver,
         refs_of: &dyn Fn(&str) -> Result<Option<Vec<UnresolvedRef>>>,
+        stored_refs: bool,
     ) -> Result<Option<ClassHeadSpread>> {
         if self.rebuilt {
             return Ok(None);
@@ -433,8 +434,34 @@ impl ClassHeadRefresh {
         self.seeded.extend(seeds.iter().cloned());
         let unchanged = |path: &str| !reindexed.contains(path) && !removed.contains(path);
         let stored = rows_outside(store, changes)?;
+        // The moved types' declarations, whose references to their
+        // supertypes the whole dependents resolve again.
+        let mut declarations = Vec::new();
+        for path in &fresh {
+            declarations.extend(
+                store
+                    .nodes_by_file_path(path)?
+                    .into_iter()
+                    .filter(|node| {
+                        is_edge_owner(node)
+                            && seeds.contains(&(node.language.as_str(), node.name.clone()))
+                    })
+                    .map(|node| node.id),
+            );
+        }
         Ok(Some(spread(
-            store, &stored, changes, &seeds, &moved, &unchanged,
+            store,
+            &stored,
+            changes,
+            &seeds,
+            &moved,
+            &unchanged,
+            &Walks {
+                resolver,
+                stored_refs,
+                refs_of,
+                moved: &declarations,
+            },
         )?))
     }
 
@@ -751,32 +778,6 @@ fn moved_dependent_supertypes(
     Ok(moved)
 }
 
-/// The most sites of parked calls a file is retried at before it is
-/// re-resolved whole: matching sites to a file's references is read site by
-/// site, so a file with thousands of them goes whole instead, which reads
-/// each reference once.
-const PARKED_SITES_PER_FILE: usize = 1024;
-
-/// The retries of `parked` calls, by file: at their sites, or the whole
-/// file (`site: None`) past [`PARKED_SITES_PER_FILE`].
-fn parked_sites(parked: BTreeMap<String, Vec<ReferenceSite>>) -> Vec<FileReferenceSite> {
-    let mut out = Vec::new();
-    for (file_path, sites) in parked {
-        if sites.len() > PARKED_SITES_PER_FILE {
-            out.push(FileReferenceSite {
-                file_path,
-                site: None,
-            });
-            continue;
-        }
-        out.extend(sites.into_iter().map(|site| FileReferenceSite {
-            file_path: file_path.clone(),
-            site: Some(site),
-        }));
-    }
-    out
-}
-
 /// Whether a node of `kind` named like a call can be what a walk from the
 /// call's class answers with ([`codegraph_resolve::enclosing_members`]
 /// takes any member a type declares under the name, its callables first).
@@ -791,70 +792,15 @@ fn is_walked_member(kind: NodeKind) -> bool {
     )
 }
 
-/// Whether a file whose receivers hold `scoped` of its `nodes` and make
-/// `sites` reference sites is re-resolved whole rather than at the sites:
-/// past [`PARKED_SITES_PER_FILE`] sites, matched to its references site by
-/// site, or when the receivers are more than half of the file, which then
-/// costs little more whole.
-fn goes_whole(sites: usize, scoped: usize, nodes: i64) -> bool {
-    sites > PARKED_SITES_PER_FILE || 2 * i64::try_from(scoped).unwrap_or(i64::MAX) > nodes
-}
-
-/// The references made in the declarations of the `walked` receivers (a
-/// language and a type name) and in what they nest, in the files
-/// `unchanged` holds, resolved or not: at their sites, or a file whole when
-/// its sites are more than [`PARKED_SITES_PER_FILE`] or the receivers' nodes
-/// more than half of its own (re-resolving it whole costs little more).
-fn receiver_scope_sites(
-    store: &Store,
-    walked: &BTreeSet<(&str, &str)>,
-    unchanged: &dyn Fn(&str) -> bool,
-) -> Result<Vec<FileReferenceSite>> {
-    let mut scoped: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for &(language, name) in walked {
-        for declaration in store.nodes_by_name(name)? {
-            if declaration.language.as_str() != language || !is_edge_owner(&declaration) {
-                continue;
-            }
-            for inner in
-                store.nodes_with_qualified_prefix(&format!("{}::", declaration.qualified_name))?
-            {
-                if unchanged(&inner.file_path)
-                    && codegraph_resolve::enclosing_members::walks_language(inner.language)
-                {
-                    scoped.entry(inner.file_path).or_default().insert(inner.id);
-                }
-            }
-            if unchanged(&declaration.file_path) {
-                scoped
-                    .entry(declaration.file_path)
-                    .or_default()
-                    .insert(declaration.id);
-            }
-        }
-    }
-    let mut out = Vec::new();
-    for (file_path, ids) in scoped {
-        let nodes = ids.len();
-        let ids: Vec<String> = ids.into_iter().collect();
-        let sites = store.reference_sites_from_nodes(&ids)?;
-        if sites.is_empty() {
-            continue;
-        }
-        if goes_whole(
-            sites.len(),
-            nodes,
-            store.node_count_by_file_path(&file_path)?,
-        ) {
-            out.push(FileReferenceSite {
-                file_path,
-                site: None,
-            });
-        } else {
-            out.extend(sites);
-        }
-    }
-    Ok(out)
+/// What the walks of the calls on the caller's own class need of a spread
+/// ([`walks::walk_retry_sites`]): the resolver, the unchanged files'
+/// references as the sync reads them, and the declarations of the moved
+/// types of dependents re-resolved whole.
+struct Walks<'w> {
+    resolver: &'w ReferenceResolver,
+    stored_refs: bool,
+    refs_of: &'w dyn Fn(&str) -> Result<Option<Vec<UnresolvedRef>>>,
+    moved: &'w [String],
 }
 
 /// Read what this lane calls for, after every changed file is re-extracted
@@ -873,6 +819,7 @@ pub(crate) fn class_head_refresh(
     stored_refs: bool,
     python_imports: &BTreeSet<String>,
     resolver: &ReferenceResolver,
+    refs_of: &dyn Fn(&str) -> Result<Option<Vec<UnresolvedRef>>>,
 ) -> Result<ClassHeadRefresh> {
     let mut refresh = ClassHeadRefresh::default();
     let unchanged = |path: &str| !reindexed.contains(path) && !removed.contains(path);
@@ -942,7 +889,20 @@ pub(crate) fn class_head_refresh(
             names,
             sites,
             python_receivers,
-        } = spread(store, &stored, changes, &seeds, &moved, &unchanged)?;
+        } = spread(
+            store,
+            &stored,
+            changes,
+            &seeds,
+            &moved,
+            &unchanged,
+            &Walks {
+                resolver,
+                stored_refs,
+                refs_of,
+                moved: &[],
+            },
+        )?;
         refresh.names = names;
         refresh.sites = sites;
         instance_classes.extend(python_receivers);
@@ -1110,6 +1070,7 @@ fn spread(
     seeds: &BTreeSet<TypeKey>,
     moved: &BTreeMap<TypeKey, BTreeSet<TypeKey>>,
     unchanged: &dyn Fn(&str) -> bool,
+    walks: &Walks<'_>,
 ) -> Result<ClassHeadSpread> {
     let mut refresh = ClassHeadSpread::default();
     let before_rows = || {
@@ -1169,26 +1130,16 @@ fn spread(
             .map(|(path, _)| path)
             .collect();
     // The TS/JS ones among them, which a typed call reaches through its
-    // type's own supertypes as well. A call on the caller's own class or
-    // what it inherits (upstream `25776014`) climbs to every member a
-    // target declares under the name, a property, a field or a nested class
-    // as well as a method ([`codegraph_resolve::enclosing_members`]): in the
-    // languages it walks, each member's name counts for the calls.
+    // type's own supertypes as well.
     let mut es_names: BTreeSet<String> = BTreeSet::new();
-    let mut walk_names: BTreeSet<String> = BTreeSet::new();
     for path in declaring {
         for node in store.nodes_by_file_path(path)? {
-            if !targets.contains(&(
-                node.language.as_str(),
-                member_owner_name(&node.qualified_name).to_string(),
-            )) {
-                continue;
-            }
-            let walked = codegraph_resolve::enclosing_members::walks_language(node.language);
-            if walked && is_walked_member(node.kind) {
-                walk_names.insert(node.name.clone());
-            }
-            if node.kind == NodeKind::Method {
+            if node.kind == NodeKind::Method
+                && targets.contains(&(
+                    node.language.as_str(),
+                    member_owner_name(&node.qualified_name).to_string(),
+                ))
+            {
                 if is_es_language(node.language) {
                     es_names.insert(node.name.clone());
                 }
@@ -1196,25 +1147,6 @@ fn spread(
             }
         }
     }
-    // The calls a member of such a name that is not a method may answer, or
-    // answered, re-resolve at their sites: only its calls, as a type named so
-    // is referred to by other references the walk never reads.
-    let call_names: Vec<String> = walk_names
-        .iter()
-        .filter(|name| !refresh.names.contains(*name))
-        .cloned()
-        .collect();
-    let mut calls: BTreeMap<String, Vec<ReferenceSite>> = BTreeMap::new();
-    for call in store.reference_sites_of_call_edges_to_named_targets(&call_names)? {
-        if !unchanged(&call.file_path) {
-            continue;
-        }
-        match call.site {
-            Some(site) => calls.entry(call.file_path).or_default().push(site),
-            None => refresh.sites.push(call),
-        }
-    }
-    refresh.sites.extend(parked_sites(calls));
     // A TS/JS call on a value whose type is declared below a seed (`s.area()`
     // on an interface over one that now extends `Shape`) reaches a target's
     // method through that declaration's own supertypes (upstream #2726).
@@ -1226,52 +1158,20 @@ fn spread(
             refresh.sites.push(call.site);
         }
     }
-    // One the ranking declined, past its 500-candidate ceiling, waits under
-    // its bare name: those named like a target's member are retried at their
-    // sites, whatever class they are made in (a head may name its base by an
-    // import alias, which no row links to the seed), however many share the
-    // name.
-    if !walk_names.is_empty() {
-        let names: Vec<String> = walk_names.into_iter().collect();
-        let mut parked: BTreeMap<String, Vec<ReferenceSite>> = BTreeMap::new();
-        for reference in store.unresolved_refs_by_names(&names)? {
-            if reference.reference_kind == EdgeKind::Calls
-                && unchanged(&reference.file_path)
-                && codegraph_resolve::enclosing_members::walks_language(reference.language)
-            {
-                parked
-                    .entry(reference.file_path)
-                    .or_default()
-                    .push(ReferenceSite {
-                        from_node_id: reference.from_node_id,
-                        line: reference.line,
-                        col: reference.col,
-                    });
-            }
-        }
-        refresh.sites.extend(parked_sites(parked));
-    }
-    // What a seed's coming, going or moving changes for that walk is not
-    // bound to the targets' names: it may stop at a supertype that declares
-    // nothing (a bare Java or Scala call goes on to its outer class only
-    // past a type with a resolved supertype), cross its budget, or leave a
-    // Python class's bases with no consistent order. So every reference made
-    // in a receiver of a language it walks, or in a type nested in one,
-    // resolved or not, is retried at its site.
-    let walked: BTreeSet<(&str, &str)> = receivers
-        .iter()
-        .filter(|(language, _)| {
-            codegraph_resolve::enclosing_members::WALK_LANGUAGES
-                .iter()
-                .any(|walks| walks.as_str() == *language)
-        })
-        .map(|(language, name)| (*language, name.as_str()))
-        .collect();
-    if !walked.is_empty() {
-        refresh
-            .sites
-            .extend(receiver_scope_sites(store, &walked, unchanged)?);
-    }
+    // A call on the caller's own class or what it inherits (upstream
+    // `25776014`) climbs the resolved edges, not the rows' names: the calls
+    // below a type whose supertypes move that may now answer otherwise.
+    refresh.sites.extend(walks::walk_retry_sites(
+        store,
+        changes,
+        &walks::WalkInputs {
+            resolver: walks.resolver,
+            unchanged,
+            stored_refs: walks.stored_refs,
+            refs_of: walks.refs_of,
+            moved: walks.moved,
+        },
+    )?);
     refresh.python_receivers = receivers
         .iter()
         .filter(|(language, _)| *language == Language::Python.as_str())
@@ -1386,49 +1286,6 @@ mod tests {
         );
         let names: Vec<String> = seeds(&changes).into_iter().map(|(_, name)| name).collect();
         assert_eq!(names, ["Gone", "Moved", "New"]);
-    }
-
-    #[test]
-    fn a_receivers_file_goes_whole_past_its_sites_limit_or_half_its_nodes() {
-        // A few sites of a class that is a small part of its file.
-        assert!(!goes_whole(10, 4, 100));
-        // Half of the file's nodes is still sites; more goes whole.
-        assert!(!goes_whole(10, 50, 100));
-        assert!(goes_whole(10, 51, 100));
-        // The sites limit, whatever the share.
-        assert!(!goes_whole(PARKED_SITES_PER_FILE, 4, 100_000));
-        assert!(goes_whole(PARKED_SITES_PER_FILE + 1, 4, 100_000));
-    }
-
-    #[test]
-    fn parked_calls_past_the_limit_send_their_file_whole() {
-        let site = |line: i64| ReferenceSite {
-            from_node_id: "method:a".to_string(),
-            line,
-            col: 4,
-        };
-        let mut parked = BTreeMap::new();
-        parked.insert(
-            "few.py".to_string(),
-            (0..PARKED_SITES_PER_FILE as i64)
-                .map(site)
-                .collect::<Vec<_>>(),
-        );
-        parked.insert(
-            "many.py".to_string(),
-            (0..=PARKED_SITES_PER_FILE as i64)
-                .map(site)
-                .collect::<Vec<_>>(),
-        );
-        let out = parked_sites(parked);
-        assert_eq!(out.len(), PARKED_SITES_PER_FILE + 1);
-        assert!(
-            out[..PARKED_SITES_PER_FILE]
-                .iter()
-                .all(|retry| retry.file_path == "few.py" && retry.site.is_some())
-        );
-        assert_eq!(out[PARKED_SITES_PER_FILE].file_path, "many.py");
-        assert!(out[PARKED_SITES_PER_FILE].site.is_none());
     }
 
     #[test]

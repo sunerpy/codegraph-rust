@@ -4147,6 +4147,111 @@ impl Store {
         Ok(out.into_iter().collect())
     }
 
+    /// The sites of the stored `calls` references `node_ids` make, resolved
+    /// or not, each with its file: those named in `names` when given, every
+    /// one when `None`. Sorted and deduplicated. Only valid while the
+    /// `resolved_refs_version` marker is ([`Self::stored_refs_of_file`]).
+    pub fn stored_call_sites_from_nodes(
+        &self,
+        node_ids: &[String],
+        names: Option<&[String]>,
+    ) -> rusqlite::Result<Vec<FileReferenceSite>> {
+        let mut unique = node_ids.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        let mut out = BTreeSet::new();
+        if unique.is_empty() || names.is_some_and(<[String]>::is_empty) {
+            return Ok(Vec::new());
+        }
+        // The names go as one JSON array, so the sources fill the chunks.
+        let names = names.map(|names| serde_json::Value::from(names.to_vec()).to_string());
+        let filter = if names.is_some() {
+            "AND reference_name IN (SELECT value FROM json_each(?1))"
+        } else {
+            ""
+        };
+        for chunk in unique.chunks(SQLITE_PARAM_CHUNK_SIZE) {
+            let placeholders = (0..chunk.len())
+                .map(|at| format!("?{}", at + 2))
+                .collect::<Vec<_>>()
+                .join(",");
+            let mut params: Vec<&dyn ToSql> = Vec::with_capacity(chunk.len() + 1);
+            let none = String::new();
+            params.push(names.as_ref().unwrap_or(&none));
+            params.extend(chunk.iter().map(|id| id as &dyn ToSql));
+            for table in ["resolved_refs", "unresolved_refs"] {
+                let sql = format!(
+                    "SELECT file_path, from_node_id, line, col FROM {table} \
+                     WHERE from_node_id IN ({placeholders}) AND reference_kind = 'calls' {filter}"
+                );
+                let mut stmt = self.conn.prepare(&sql)?;
+                let rows = stmt.query_map(params.as_slice(), row_to_file_reference_site)?;
+                for row in rows {
+                    out.insert(row?);
+                }
+            }
+        }
+        Ok(out.into_iter().collect())
+    }
+
+    /// The stored references of `kinds` that `node_ids` make, resolved or
+    /// not, by id and without it ([`Self::stored_refs_of_file`]).
+    pub fn stored_refs_from_nodes_of_kinds(
+        &self,
+        node_ids: &[String],
+        kinds: &[EdgeKind],
+    ) -> rusqlite::Result<Vec<UnresolvedRef>> {
+        let mut unique = node_ids.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        let mut out = Vec::new();
+        let kinds = serde_json::Value::from(
+            kinds
+                .iter()
+                .map(|kind| kind.as_str().to_string())
+                .collect::<Vec<_>>(),
+        )
+        .to_string();
+        for chunk in unique.chunks(SQLITE_PARAM_CHUNK_SIZE) {
+            let placeholders = (0..chunk.len())
+                .map(|at| format!("?{}", at + 2))
+                .collect::<Vec<_>>()
+                .join(",");
+            let mut params: Vec<&dyn ToSql> = Vec::with_capacity(chunk.len() + 1);
+            params.push(&kinds);
+            params.extend(chunk.iter().map(|id| id as &dyn ToSql));
+            let sql = format!(
+                "SELECT {UNRESOLVED_REF_COLUMNS} FROM unresolved_refs \
+                 WHERE from_node_id IN ({placeholders}) \
+                   AND reference_kind IN (SELECT value FROM json_each(?1)) \
+                 UNION ALL SELECT {UNRESOLVED_REF_COLUMNS} FROM resolved_refs \
+                 WHERE from_node_id IN ({placeholders}) \
+                   AND reference_kind IN (SELECT value FROM json_each(?1))"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(params.as_slice(), row_to_unresolved_ref)?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        out.sort_by_key(|reference| reference.id);
+        for reference in &mut out {
+            reference.id = None;
+        }
+        Ok(out)
+    }
+
+    /// How many references `file_path`'s last extraction made, the stored
+    /// ones resolved and not ([`Self::stored_refs_of_file`]).
+    pub fn stored_ref_count_by_file_path(&self, file_path: &str) -> rusqlite::Result<i64> {
+        self.conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM unresolved_refs WHERE file_path = ?1) \
+                  + (SELECT COUNT(*) FROM resolved_refs WHERE file_path = ?1)",
+            [file_path],
+            |row| row.get(0),
+        )
+    }
+
     /// The source sites of the function-value `references` edges
     /// (`{"fnRef": true}`) whose source lies in one of `file_paths`, sorted
     /// and deduplicated. Sync refreshes the ones that read through a Python
@@ -4833,49 +4938,6 @@ impl Store {
         names: &[String],
     ) -> rusqlite::Result<Vec<FileReferenceSite>> {
         self.reference_sites_to_named_targets(names, "=")
-    }
-
-    /// The reference sites of the `calls` and `instantiates` edges whose
-    /// target is named in `names`, in any file, each with its source's file;
-    /// a NULL coordinate gives its file whole (`site: None`). Sorted and
-    /// deduplicated. Sync re-resolves the calls a member of such a name, not
-    /// a method, may now answer or no longer answer.
-    pub fn reference_sites_of_call_edges_to_named_targets(
-        &self,
-        names: &[String],
-    ) -> rusqlite::Result<Vec<FileReferenceSite>> {
-        if names.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut unique_names = names.to_vec();
-        unique_names.sort_unstable();
-        unique_names.dedup();
-        let mut out = BTreeSet::new();
-        for chunk in unique_names.chunks(SQLITE_PARAM_CHUNK_SIZE) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(",");
-            let sql = format!(
-                r#"SELECT src.file_path, e.source, e.line, e.col
-                FROM edges e
-                JOIN nodes tgt ON tgt.id = e.target
-                JOIN nodes src ON src.id = e.source
-                WHERE tgt.name IN ({placeholders})
-                  AND e.kind IN ('calls', 'instantiates')
-                  AND NOT ({SYNTHESIZED_E})
-                ORDER BY src.file_path, e.source, e.line, e.col"#
-            );
-            let params = chunk
-                .iter()
-                .map(|name| name as &dyn ToSql)
-                .collect::<Vec<_>>();
-            let mut stmt = self.conn.prepare(&sql)?;
-            let rows = stmt.query_map(params.as_slice(), row_to_file_reference_site)?;
-            for row in rows {
-                out.insert(row?);
-            }
-        }
-        Ok(out.into_iter().collect())
     }
 
     /// The body of both named-target site queries; `file_relation` is the SQL
@@ -7991,56 +8053,6 @@ mod tests {
     /// A sync's site machinery never selects or deletes a synthesized edge
     /// (W7-14): a fresh index resolves before any exists.
     #[test]
-    fn the_call_edges_to_named_targets_are_their_sites_alone() {
-        let mut store = store("call-edges-to-named-targets");
-        store
-            .upsert_nodes(&[
-                node("method:show", "show", "src/user.py"),
-                node("class:form", "Form", "src/first.py"),
-                node("class:other", "Other", "src/first.py"),
-            ])
-            .unwrap();
-        let at = |line: i64, kind: EdgeKind, target: &str| Edge {
-            line: Some(line),
-            col: Some(4),
-            ..edge("method:show", target, kind)
-        };
-        store
-            .insert_edges(&[
-                at(2, EdgeKind::Instantiates, "class:form"),
-                at(3, EdgeKind::Calls, "class:form"),
-                // A type reference to a node of the name is not a call.
-                at(4, EdgeKind::References, "class:form"),
-                at(5, EdgeKind::Calls, "class:other"),
-                synthesized("method:show", "class:form", Some(6), Some(4)),
-            ])
-            .unwrap();
-        let site = |line: i64| FileReferenceSite {
-            file_path: "src/user.py".to_string(),
-            site: Some(ReferenceSite {
-                from_node_id: "method:show".to_string(),
-                line,
-                col: 4,
-            }),
-        };
-        assert_eq!(
-            store
-                .reference_sites_of_call_edges_to_named_targets(&[
-                    "Form".to_string(),
-                    "Form".to_string(),
-                ])
-                .unwrap(),
-            [site(2), site(3)]
-        );
-        assert!(
-            store
-                .reference_sites_of_call_edges_to_named_targets(&[])
-                .unwrap()
-                .is_empty()
-        );
-    }
-
-    #[test]
     fn synthesized_edges_are_outside_the_sync_site_machinery() {
         let mut store = store("synthesized-sites");
         store
@@ -9486,6 +9498,90 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// The stored references of given nodes, resolved and not: their call
+    /// sites, by name or all of them; their references of given kinds, by id
+    /// and without it; and a file's count.
+    #[test]
+    fn stored_references_of_nodes_read_by_kind_and_name() {
+        let mut store = store("stored-refs-of-nodes");
+        store
+            .upsert_nodes(&[
+                node("class:k", "K", "a.py"),
+                node("method:k", "run", "a.py"),
+                node("method:o", "other", "a.py"),
+            ])
+            .unwrap();
+        let mk = |from: &str, name: &str, kind: EdgeKind, line: i64| UnresolvedRef {
+            id: None,
+            from_node_id: from.to_string(),
+            reference_name: name.to_string(),
+            reference_kind: kind,
+            line,
+            col: 4,
+            candidates: None,
+            file_path: "a.py".to_string(),
+            language: Language::Python,
+            is_function_ref: false,
+            reference_subkind: None,
+        };
+        let written = vec![
+            mk("class:k", "Base", EdgeKind::Extends, 1),
+            mk("method:k", "ping", EdgeKind::Calls, 2),
+            mk("method:k", "pong", EdgeKind::Calls, 3),
+            mk("method:k", "ping", EdgeKind::References, 4),
+            mk("method:o", "ping", EdgeKind::Calls, 5),
+            mk("class:k", "Face", EdgeKind::Implements, 6),
+        ];
+        store.insert_unresolved_refs(&written).unwrap();
+        let ids: Vec<i64> = store
+            .unresolved_refs_by_file_path("a.py")
+            .unwrap()
+            .into_iter()
+            .map(|reference| reference.id.unwrap())
+            .collect();
+        // `Base` and the first `ping` call resolved.
+        store
+            .delete_resolved_unresolved_refs(&[ids[0], ids[1]])
+            .unwrap();
+        let site = |from: &str, line: i64| FileReferenceSite {
+            file_path: "a.py".to_string(),
+            site: Some(ReferenceSite {
+                from_node_id: from.to_string(),
+                line,
+                col: 4,
+            }),
+        };
+        let scope = ["method:k".to_string(), "class:k".to_string()];
+        assert_eq!(
+            store
+                .stored_call_sites_from_nodes(&scope, Some(&["ping".to_string()]))
+                .unwrap(),
+            [site("method:k", 2)],
+            "a call of the name, resolved; not a reference of it, nor another node's call"
+        );
+        assert_eq!(
+            store.stored_call_sites_from_nodes(&scope, None).unwrap(),
+            [site("method:k", 2), site("method:k", 3)]
+        );
+        assert!(
+            store
+                .stored_call_sites_from_nodes(&scope, Some(&[]))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .stored_refs_from_nodes_of_kinds(
+                    &["class:k".to_string()],
+                    &[EdgeKind::Extends, EdgeKind::Implements]
+                )
+                .unwrap(),
+            [written[0].clone(), written[5].clone()]
+        );
+        assert_eq!(store.stored_ref_count_by_file_path("a.py").unwrap(), 6);
+        assert_eq!(store.stored_ref_count_by_file_path("b.py").unwrap(), 0);
     }
 
     /// W5-09e: a reference resolution takes out of `unresolved_refs` moves

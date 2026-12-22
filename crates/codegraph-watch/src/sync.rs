@@ -2193,6 +2193,16 @@ fn sync_paths_with_store(
             stored_refs_marker.is_some(),
             &python_reexported,
             &resolver,
+            &|path: &str| {
+                class_head_dependent_refs(
+                    project_root,
+                    store,
+                    scope,
+                    &resolver,
+                    stored_refs_marker.is_some(),
+                    path,
+                )
+            },
         )?;
         merge_class_head_sites(
             store,
@@ -2941,6 +2951,7 @@ fn sync_paths_with_store(
                 &changed_names.removed_files,
                 &resolver,
                 &dependent_refs,
+                stored_refs_marker.is_some(),
             )?
             else {
                 break;

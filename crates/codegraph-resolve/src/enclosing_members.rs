@@ -82,6 +82,13 @@ pub fn walks_language(language: Language) -> bool {
     mode(language).is_some()
 }
 
+/// Whether a receiver-less call of `language` inside a class body means a
+/// member of the class, and goes on to the classes it is nested in (Java,
+/// Scala).
+pub fn walks_bare_calls(language: Language) -> bool {
+    mode(language) == Some(Mode::Implicit)
+}
+
 /// The languages the walk reads calls of (upstream `IMPLICIT_THIS_LANGUAGES`
 /// and `EXPLICIT_THIS_LANGUAGES`).
 fn mode(language: Language) -> Option<Mode> {
@@ -114,7 +121,7 @@ pub(crate) const WALK_BUDGET: usize = 1024;
 pub(crate) const SCOPE_BUDGET: usize = 64;
 
 /// How many levels up the supertypes are climbed (upstream's `depth < 4`).
-const SUPERTYPE_LEVELS: usize = 4;
+pub const SUPERTYPE_LEVELS: usize = 4;
 
 /// The kinds of node that own members (upstream `MEMBER_OWNER_KINDS`).
 fn owns_members(kind: NodeKind) -> bool {
@@ -802,10 +809,43 @@ fn ancestry_of(type_decl: &Node, context: &dyn ResolutionContext) -> Arc<Ancestr
         .ancestry(&type_decl.id, || climb(type_decl, context))
 }
 
+/// What a walk from a type reads of its supertypes, as a sync compares it
+/// before and after a change ([`walk_order`]).
+#[derive(Clone, Debug, Default)]
+pub struct WalkOrder {
+    /// The supertypes, in the order a call walks them.
+    pub supertypes: Vec<Arc<Node>>,
+    /// Whether the type has resolved supertypes of its own: a bare call
+    /// goes on to the class it is nested in only past one that has.
+    pub has_direct: bool,
+    /// Whether the type has more than [`WALK_BUDGET`] supertypes.
+    pub cut: bool,
+    /// Whether no call is answered through the supertypes: a Python class
+    /// whose order cannot be formed.
+    pub stopped: bool,
+}
+
+/// The [`WalkOrder`] of `type_decl`, each type's resolved `extends` and
+/// `implements` targets read through `supertypes_of`, in the order its
+/// clauses write them, as a call's walk reads them over a context.
+pub fn walk_order(type_decl: &Node, supertypes_of: &dyn Fn(&str) -> Vec<Arc<Node>>) -> WalkOrder {
+    let ancestry = climb_by(type_decl, supertypes_of);
+    WalkOrder {
+        supertypes: ancestry.types,
+        has_direct: ancestry.direct > 0,
+        cut: ancestry.cut,
+        stopped: ancestry.stopped,
+    }
+}
+
+fn climb(type_decl: &Node, context: &dyn ResolutionContext) -> Ancestry {
+    climb_by(type_decl, &|id| context.get_supertype_nodes(id))
+}
+
 /// The walk of [`Ancestry`]: breadth first, then, for a Python class, put
 /// in its method resolution order when the walk read all of its
 /// supertypes.
-fn climb(type_decl: &Node, context: &dyn ResolutionContext) -> Ancestry {
+fn climb_by(type_decl: &Node, supertypes_of: &dyn Fn(&str) -> Vec<Arc<Node>>) -> Ancestry {
     let python = type_decl.language == Language::Python;
     let mut ancestry = Ancestry::default();
     let mut seen: HashSet<String> = HashSet::from([type_decl.id.clone()]);
@@ -817,7 +857,7 @@ fn climb(type_decl: &Node, context: &dyn ResolutionContext) -> Ancestry {
         let mut next = Vec::new();
         for from in &frontier {
             step!(1);
-            let supertypes = context.get_supertype_nodes(&from.id);
+            let supertypes = supertypes_of(&from.id);
             if python {
                 let mut once: HashSet<&str> = HashSet::with_capacity(supertypes.len());
                 let listed: Vec<String> = supertypes
@@ -862,7 +902,7 @@ fn climb(type_decl: &Node, context: &dyn ResolutionContext) -> Ancestry {
         // after `D4`), so none is formed.
         if frontier.iter().any(|last| {
             step!(1);
-            !context.get_supertype_nodes(&last.id).is_empty()
+            !supertypes_of(&last.id).is_empty()
         }) {
             ancestry.stopped = true;
             return ancestry;
