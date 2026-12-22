@@ -1845,8 +1845,9 @@ above its class, not the rows' names (`class_heads/walks.rs`): the lane reads
 the supertype edges the change moves, as the sync will resolve them (a changed
 file's types with their new references, an unchanged type whose edge led into a
 changed file, or whose reference names a type that came, went or was renamed,
-and the moved types of the dependents re-resolved whole), and compares each
-with what it held before. The types whose direct supertypes differ, and those
+and the moved types of the dependents re-resolved whole or at sites that hold
+a reference to a supertype, as a Python import whose module now re-exports
+another class), and compares each with what it held before. The types whose direct supertypes differ, and those
 at most four edges below one along the stored edges and the new ones (so a head
 naming its base through an import alias is reached), have their walks read
 before and after. In each, the calls that may now answer otherwise are retried
@@ -1866,7 +1867,8 @@ edges did (an import naming another module, or one removed), with the types
 those edges led to and lead to among its supertypes: a type of a changed file,
 or of an unchanged file the sync re-resolves whole, such as an importer of a
 barrel whose re-exports moved, of a file that now answers its parked import, or
-of a module that now comes ahead of its import's answer. The unchanged files are
+of a module that now comes ahead of its import's answer, or at sites that hold
+such a reference (a Python import through a module whose re-exports moved). The unchanged files are
 compared once every lane has sent its files whole, before their edges are
 refreshed, and again for the files the moved types' sites send whole, until none
 joins; no lane sends a file whole after that point. The refresh itself still
