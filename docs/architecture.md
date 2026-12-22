@@ -1279,7 +1279,23 @@ its name's tail, the parked calls of its name through receivers the same
 reading types with the class, a class deriving from it or an alias naming
 them, and those qualified past such a class (`Foo::Make()`, `&Foo::Make`),
 the method it gained being the member they reach, since a typed call on a
-class that surely lacks a method waits unresolved; a C or C++ file whose namespace row moved (a namespace alias or a
+class that surely lacks a method waits unresolved; these lanes keep to a work
+budget, counting in every build each item of a loop over files, nodes, lines,
+names or targets, each byte of a text read or copied, each scope, using and
+name a class lookup reads, and each byte a closure, a reading or a kept answer
+holds as it grows, against what they read (each file's
+bytes once, each node and reference read from the index): at most 64 units for
+each unit read, plus 2^20, past which the charge unwinds out of the lane and the
+sync re-resolves whole every unchanged C or C++ file the change may reach (the
+name lane's files, and every file whose text writes a type that came or went, a
+class that gained a method or a name joined to one, a class deriving from it by
+its base's name or an alias whose declaration writes it, closed with nothing
+told apart, with a header's same-stem sources), or, when the budget runs out while
+the site lane tells a file's references, every file of the site lane, which
+holds every file the lanes would send and more, so the answers stay a fresh
+index's while the lanes' work and what they hold stay linear in what they read
+(a sync logs the lanes' work, what they read, the limit and whether it was
+passed at debug level); a C or C++ file whose namespace row moved (a namespace alias or a
 namespace macro definition that came, went or changed, with the names its body
 writes, or a changed use of an opener or closer, with the namespaces it opens,
 closed over every alias and macro whose body names a seed) sends every
