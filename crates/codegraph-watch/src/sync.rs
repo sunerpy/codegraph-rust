@@ -16049,6 +16049,47 @@ pub(crate) mod tests {
         assert_lanes_fell_back("namesakes each gaining a method", &run);
     }
 
+    /// A chain of classes whose last's base changes: the names lane closes
+    /// the class over every class deriving from it by its base's name, in
+    /// proportion to the bases, however long the chain. `C_i` derives from
+    /// `C_{i+1}`, so the bases in name order reach one more class each time
+    /// they are read.
+    #[test]
+    fn the_cpp_names_lane_closes_a_chain_of_derived_classes_in_proportion_to_its_bases() {
+        let counted = |n: usize| {
+            let chain = |last: &str| {
+                let mut text = String::from("struct BaseA {};\nstruct BaseB {};\n");
+                for at in 0..n - 1 {
+                    text.push_str(&format!("struct C{at:06} : C{:06} {{}};\n", at + 1));
+                }
+                text.push_str(&format!("struct C{:06} : {last} {{}};\n", n - 1));
+                text
+            };
+            let before = files(&[
+                ("g.h", chain("BaseA")),
+                (
+                    "walk.cc",
+                    "#include \"g.h\"\nvoid Walk() {\n}\n".to_string(),
+                ),
+            ]);
+            let run = lane_run(
+                &format!("cpp-budget-classfix-{n}"),
+                &before,
+                &files(&[("g.h", chain("BaseB"))]),
+            );
+            assert!(
+                run.converges,
+                "{n} classes: the synced edges are not a fresh index's"
+            );
+            run.counted
+        };
+        let (half, whole) = (counted(500), counted(1_000));
+        assert!(
+            whole <= half * 5 / 2,
+            "{half} steps and bytes kept for a chain of 500 classes, {whole} for 1000"
+        );
+    }
+
     /// As above, past the files the change reaches: a class comes 250
     /// namespaces deep, and a walker as deep elsewhere calls through it in
     /// each of its 400 functions, so the lanes pass their budget telling its

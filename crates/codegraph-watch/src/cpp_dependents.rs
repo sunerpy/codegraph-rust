@@ -837,6 +837,8 @@ impl CppChanges {
         loop {
             let before = classes.len();
             for (class, base) in &derivations {
+                #[cfg(test)]
+                STEPS.with(|steps| steps.set(steps.get().saturating_add(1)));
                 if classes.contains(base) {
                     classes.insert(class.clone());
                 }
