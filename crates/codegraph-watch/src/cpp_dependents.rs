@@ -1683,7 +1683,8 @@ struct ClassClosure {
 }
 
 /// The most closures a set's open names are told from one by one
-/// ([`ClassClosure::compose`]); a set of more closes on its own.
+/// ([`ClassClosure::compose`]), and the most classes a set's are made of
+/// ([`GainedClosures::open_of`]); a set of more closes on its own.
 const CLOSURES_COMPOSED: usize = 4;
 
 /// The closures of the classes that gained methods, each read once for
@@ -1704,12 +1705,19 @@ impl<'j, 'a> GainedClosures<'j, 'a> {
     /// The open names of the seeds of a set of `classes` (`(name, target)`
     /// of each, a base joining a target when `base_joins` says) from their
     /// closures, each closed alone on first use ([`ClassClosure::compose`]);
-    /// `None` when the set closes on its own.
+    /// `None` when the set closes on its own. A set of more classes than
+    /// [`CLOSURES_COMPOSED`] closes on its own before any of its classes is
+    /// closed alone: a class's closure tells every base and alias of its
+    /// name, which the set's own closure tells once for all its classes of
+    /// that name.
     fn open_of(
         &mut self,
         classes: &[(&str, &Target)],
         base_joins: &mut dyn FnMut(&NameTargets<'_>, &Derivation) -> bool,
     ) -> Option<OpenNames> {
+        if classes.len() > CLOSURES_COMPOSED {
+            return None;
+        }
         let mut parts: Vec<Arc<HashSet<String>>> = Vec::new();
         let mut names: BTreeMap<String, bool> = BTreeMap::new();
         for (name, target) in classes {
