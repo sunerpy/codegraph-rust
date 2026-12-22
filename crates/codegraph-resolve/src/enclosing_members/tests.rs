@@ -1412,46 +1412,68 @@ fn the_python_order_agrees_with_textbook_c3() {
     );
 }
 
-/// Layers of `width` classes, each extending every class of the layer
-/// above, under a caller extending the first layer: the order is formed in
-/// steps bounded by the types and edges read.
+/// Layers of `width` classes, each extending every class of the next
+/// layer up, under a caller extending the first layer; the last class of
+/// the top layer declares `m`.
+fn layers(width: usize) -> Ctx {
+    let p = Language::Python;
+    let mut ctx = Ctx::default().file("L.py", &format!("class Caller:\n{PY_RUN}\n"));
+    ctx = ctx
+        .with(node(NodeKind::Class, "Caller", "L.py", (1, 2), p))
+        .with(node(NodeKind::Method, "Caller::run", "L.py", (2, 2), p));
+    for level in 0..SUPERTYPE_LEVELS {
+        for i in 0..width {
+            ctx = ctx.with(node(
+                NodeKind::Class,
+                &format!("L{level}x{i}"),
+                "N.py",
+                (1, 1),
+                p,
+            ));
+        }
+    }
+    let last = SUPERTYPE_LEVELS - 1;
+    ctx = ctx.with(node(
+        NodeKind::Method,
+        &format!("L{last}x{}::m", width - 1),
+        "N.py",
+        (1, 1),
+        p,
+    ));
+    for i in 0..width {
+        ctx = ctx.extends("Caller", &format!("L0x{i}"));
+    }
+    for level in 1..SUPERTYPE_LEVELS {
+        for i in 0..width {
+            for j in 0..width {
+                ctx = ctx.extends(&format!("L{}x{i}", level - 1), &format!("L{level}x{j}"));
+            }
+        }
+    }
+    ctx
+}
+
+/// Forming an order whose merges take more than [`ORDER_BUDGET`] steps
+/// stops: the call keeps the ranking's answer. Layers of 128 classes take
+/// several times the budget; layers of 16 a small part of it.
+#[test]
+fn a_python_order_past_its_budget_leaves_the_call_to_the_ranking() {
+    for (width, answers) in [(16, true), (128, false)] {
+        let ctx = layers(width);
+        let reference = call(&ctx, "Caller::run", "m", 2, 31);
+        let [candidates, _] = both_orders(&ctx, "m");
+        let answer = match_enclosing_scope_member(&reference, &candidates, &ctx);
+        assert_eq!(answer.is_some(), answers, "width {width}");
+    }
+}
+
+/// The layers of [`layers`]: the order is formed in steps bounded by the
+/// types and edges read.
 #[test]
 fn the_python_order_is_formed_in_steps_bounded_by_its_input() {
-    let p = Language::Python;
     for width in [4, 8, 16, 32] {
-        let mut ctx = Ctx::default().file("L.py", &format!("class Caller:\n{PY_RUN}\n"));
-        ctx = ctx
-            .with(node(NodeKind::Class, "Caller", "L.py", (1, 2), p))
-            .with(node(NodeKind::Method, "Caller::run", "L.py", (2, 2), p));
-        for level in 0..SUPERTYPE_LEVELS {
-            for i in 0..width {
-                ctx = ctx.with(node(
-                    NodeKind::Class,
-                    &format!("L{level}x{i}"),
-                    "N.py",
-                    (1, 1),
-                    p,
-                ));
-            }
-        }
+        let ctx = layers(width);
         let last = SUPERTYPE_LEVELS - 1;
-        ctx = ctx.with(node(
-            NodeKind::Method,
-            &format!("L{last}x{}::m", width - 1),
-            "N.py",
-            (1, 1),
-            p,
-        ));
-        for i in 0..width {
-            ctx = ctx.extends("Caller", &format!("L0x{i}"));
-        }
-        for level in 1..SUPERTYPE_LEVELS {
-            for i in 0..width {
-                for j in 0..width {
-                    ctx = ctx.extends(&format!("L{}x{i}", level - 1), &format!("L{level}x{j}"));
-                }
-            }
-        }
         let reference = call(&ctx, "Caller::run", "m", 2, 31);
         let [candidates, _] = both_orders(&ctx, "m");
         reset_steps();
