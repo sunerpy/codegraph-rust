@@ -9,7 +9,8 @@
 //! changed file, that reference resolved again unless the type it led to is
 //! still there under the same name; an unchanged type whose reference names
 //! a type that came, went or was renamed, resolved again; and the types of a
-//! dependent the sync re-resolves whole whose edges moved. Each is compared
+//! dependent the sync re-resolves whole whose edges moved, every reference
+//! to a supertype resolved again, in place of the edge its site held. Each is compared
 //! with what it held before (the changed files' types as they were, the
 //! edges into them that went with their old nodes). The types whose direct
 //! supertypes differ, and the types below one at most as many edges as
@@ -345,8 +346,13 @@ impl<'a> Model<'a> {
                 for reference in again.into_iter().flatten() {
                     resolved(reference, &mut edges);
                 }
+                // A kept edge's reference resolved again (its dependent is
+                // re-resolved whole) answers for its site instead.
                 for edge in self.kept.get(id).into_iter().flatten() {
-                    edges.push((edge.line, edge.col, edge.target.clone(), edge.kind.as_str()));
+                    let at = edge.line.zip(edge.col);
+                    if !at.is_some_and(|at| sites.contains(&at)) {
+                        edges.push((edge.line, edge.col, edge.target.clone(), edge.kind.as_str()));
+                    }
                 }
             }
             None => {}
