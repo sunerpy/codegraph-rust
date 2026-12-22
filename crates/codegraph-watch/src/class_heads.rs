@@ -459,36 +459,32 @@ impl ClassHeadRefresh {
             return Ok(None);
         }
         self.compared.extend(fresh.iter().cloned());
-        let mut moved =
-            moved_dependent_supertypes(store, changes, &fresh, &self.seeded, resolver, refs_of)?;
-        let (site_moved, site_files) =
-            moved_site_supertypes(store, changes, &at_sites, &self.seeded, resolver)?;
+        let (mut moved, mut declarations) =
+            moved_dependent_supertypes(store, changes, &fresh, resolver, refs_of)?;
+        let (site_moved, site_declarations) =
+            moved_site_supertypes(store, changes, &at_sites, resolver)?;
         for (key, led_to) in site_moved {
             moved.entry(key).or_default().extend(led_to);
         }
-        fresh.extend(site_files);
+        declarations.extend(site_declarations);
         if moved.is_empty() {
             return Ok(Some(ClassHeadSpread::default()));
         }
+        // A type already a seed is left to its seed by name; the walks root
+        // by declaration, so they read the moved declarations of every
+        // moved type, a seed's namesakes too.
+        moved.retain(|key, _| !self.seeded.contains(key));
         let seeds: BTreeSet<TypeKey> = moved.keys().cloned().collect();
         self.seeded.extend(seeds.iter().cloned());
         let unchanged = |path: &str| !reindexed.contains(path) && !removed.contains(path);
-        let stored = rows_outside(store, changes)?;
+        let stored = if seeds.is_empty() {
+            Vec::new()
+        } else {
+            rows_outside(store, changes)?
+        };
         // The moved types' declarations, whose references to their
-        // supertypes the whole dependents resolve again.
-        let mut declarations = Vec::new();
-        for path in &fresh {
-            declarations.extend(
-                store
-                    .nodes_by_file_path(path)?
-                    .into_iter()
-                    .filter(|node| {
-                        is_edge_owner(node)
-                            && seeds.contains(&(node.language.as_str(), node.name.clone()))
-                    })
-                    .map(|node| node.id),
-            );
-        }
+        // supertypes the dependents resolve again.
+        let declarations: Vec<String> = declarations.into_iter().collect();
         Ok(Some(spread(
             store,
             &stored,
@@ -744,16 +740,18 @@ fn moved_supertypes(
 /// import names a barrel that now forwards another module's `Shape` moves
 /// a typed call that climbs it (upstream #2726), though no head changed.
 /// `refs_of` gives a dependent's references, `None` for one gone or
-/// unreadable. A type already a seed is left to its seed.
+/// unreadable. Every type is compared, a seed's namesakes too (the caller
+/// leaves those to their seed by name); the declarations of each moved type
+/// in its file are returned as well, which the walks root by.
 fn moved_dependent_supertypes(
     store: &Store,
     changes: &ClassHeadChanges,
     dependents: &BTreeSet<String>,
-    seeds: &BTreeSet<TypeKey>,
     resolver: &ReferenceResolver,
     refs_of: &dyn Fn(&str) -> Result<Option<Vec<UnresolvedRef>>>,
-) -> Result<BTreeMap<TypeKey, BTreeSet<TypeKey>>> {
-    let mut moved: BTreeMap<TypeKey, BTreeSet<TypeKey>> = BTreeMap::new();
+) -> Result<(MovedTypes, BTreeSet<String>)> {
+    let mut moved: MovedTypes = BTreeMap::new();
+    let mut moved_declarations = BTreeSet::new();
     let mut context = None;
     for path in dependents {
         if changes.changes.contains_key(path) {
@@ -818,9 +816,6 @@ fn moved_dependent_supertypes(
         }
         let keys: BTreeSet<&TypeKey> = before.keys().chain(after.keys()).collect();
         for key in keys {
-            if seeds.contains(key) {
-                continue;
-            }
             let led = before.get(key);
             let leads = after.get(key);
             // In the order a walk reads them, not only the same nodes.
@@ -838,6 +833,12 @@ fn moved_dependent_supertypes(
             if led_ids == lead_ids {
                 continue;
             }
+            moved_declarations.extend(
+                declarations
+                    .iter()
+                    .filter(|(_, declared)| *declared == key)
+                    .map(|(id, _)| (*id).to_string()),
+            );
             let led_to = moved.entry(key.clone()).or_default();
             for (_, id, typed) in led.into_iter().flatten() {
                 match typed {
@@ -858,7 +859,7 @@ fn moved_dependent_supertypes(
             }
         }
     }
-    Ok(moved)
+    Ok((moved, moved_declarations))
 }
 
 /// Each moved type with the types its edges led to and lead to.
@@ -889,20 +890,20 @@ fn declares_by_id(id: &str) -> bool {
 /// a Python import through a module whose re-exports moved goes back by
 /// site, and the class whose head names it now inherits another class. A
 /// reference whose edge led into a changed file's old type is the walks'
-/// to read again ([`walks`]); a type already a seed is left to its seed.
+/// to read again ([`walks`]); a seed's namesakes are compared too, as
+/// [`moved_dependent_supertypes`] does.
 /// Each moved type with the types its edges led to and lead to, and the
-/// files declaring one.
+/// declarations of each moved type in its file.
 fn moved_site_supertypes(
     store: &Store,
     changes: &ClassHeadChanges,
     sites: &[(&str, &BTreeSet<ReferenceSite>)],
-    seeds: &BTreeSet<TypeKey>,
     resolver: &ReferenceResolver,
 ) -> Result<(MovedTypes, BTreeSet<String>)> {
     let mut moved: MovedTypes = BTreeMap::new();
-    let mut files = BTreeSet::new();
+    let mut moved_declarations = BTreeSet::new();
     if sites.is_empty() {
-        return Ok((moved, files));
+        return Ok((moved, moved_declarations));
     }
     let gone: std::collections::HashSet<(&str, i64, i64)> = changes
         .old_types
@@ -948,9 +949,6 @@ fn moved_site_supertypes(
             let Some(key) = declarations.get(reference.from_node_id.as_str()) else {
                 continue;
             };
-            if seeds.contains(key) {
-                continue;
-            }
             let mut led: BTreeSet<String> = BTreeSet::new();
             for kind in [EdgeKind::Extends, EdgeKind::Implements] {
                 for edge in store.edges_by_source_kind(&reference.from_node_id, Some(kind))? {
@@ -973,10 +971,15 @@ fn moved_site_supertypes(
                     led_to.insert((node.language.as_str(), node.name));
                 }
             }
-            files.insert(path.to_string());
+            moved_declarations.extend(
+                declarations
+                    .iter()
+                    .filter(|(_, declared)| *declared == key)
+                    .map(|(id, _)| (*id).to_string()),
+            );
         }
     }
-    Ok((moved, files))
+    Ok((moved, moved_declarations))
 }
 
 /// Whether a node of `kind` named like a call can be what a walk from the
@@ -996,8 +999,8 @@ fn is_walked_member(kind: NodeKind) -> bool {
 /// What the walks of the calls on the caller's own class need of a spread
 /// ([`walks::walk_retry_sites`]): the resolver, the unchanged files'
 /// references as the sync reads them, the declarations of the moved types
-/// of dependents re-resolved whole, and what the sync's first walks read of
-/// the changed files.
+/// of dependents re-resolved whole or at sites, and what the sync's first
+/// walks read of the changed files.
 struct Walks<'w> {
     resolver: &'w ReferenceResolver,
     stored_refs: bool,

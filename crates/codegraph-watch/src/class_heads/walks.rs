@@ -601,8 +601,9 @@ pub(super) struct WalkInputs<'a> {
     pub(super) stored_refs: bool,
     /// An unchanged file's references as the sync reads them.
     pub(super) refs_of: &'a dyn Fn(&str) -> Result<Option<Vec<UnresolvedRef>>>,
-    /// The declarations, in dependents the sync re-resolves whole, of types
-    /// whose supertype edges moved.
+    /// The declarations, in dependents the sync re-resolves whole or at
+    /// sites, of the types whose supertype edges moved, a seed's namesakes
+    /// too.
     pub(super) moved: &'a [String],
     /// What the walks read of the changed files themselves, once a sync.
     pub(super) memo: &'a RefCell<WalkMemo>,
