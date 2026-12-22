@@ -1842,9 +1842,11 @@ retried at their sites too, however many there are. A call on the caller's own
 class or what it inherits (Java, Scala, Python, TS/JS) climbs the resolved edges
 above its class too, and may answer with any member a supertype declares under
 its name, a property, a field or a nested class as well as a method: in those
-languages every member of a seed's supertypes counts by its name, and the calls
-parked under such a bare name are retried at their sites, whatever class makes
-them, however many there are. The walk's answer may also move with a seed that
+languages every member of a seed's supertypes counts by its name for the calls,
+the `calls` and `instantiates` edges to a member of such a name that is not a
+method re-resolve at their sites, and the calls parked under such a bare name
+are retried at theirs, whatever class makes them, however many there are. The
+walk's answer may also move with a seed that
 declares nothing the call names (a bare call stops at a type with no resolved
 supertype edge, a walk past its budget or a Python class's bases with no
 consistent order leave the call to the ranking), so every reference made in a
