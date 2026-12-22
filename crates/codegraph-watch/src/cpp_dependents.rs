@@ -56,6 +56,20 @@
 //!   receiver the same reading may type with the class, or whose name is
 //!   qualified past the class, at its site ([`gained_method_sites`]).
 //!
+//! - **Budget:** the lanes' work is limited by what they read
+//!   ([`budget`]): each unit of it a loop's item, a text's byte read or
+//!   copied, or a byte a closure, a reading or a kept answer holds, at most
+//!   [`budget::WORK_PER_INPUT`] of them for each byte, node or reference the
+//!   lanes have read, and [`budget::WORK_FLOOR`] besides. Past that the sync
+//!   stops telling the references apart and re-resolves whole every file
+//!   the change may reach ([`CppChanges::reached_files`]): the names lane's
+//!   files, every file whose text writes a name the declared-type or the
+//!   gained-method lane may follow, closed with nothing told apart, with a
+//!   header's same-stem sources; past it while the sync tells the sites of
+//!   the declared-type lane's files, each of those files whole. The lanes
+//!   send sites and files of those only, so the sync re-resolves what they
+//!   would and more, and a fresh index's answers come out.
+//!
 //! The surfaces before the change come from one snapshot of the store taken
 //! before the sync first changes a C/C++ file, so a file changed earlier in
 //! the batch, whose nodes took other files' `extends` edges with them, cannot
@@ -109,13 +123,18 @@ thread_local! {
 /// read, as `CppDeclarationsBegunAbove::first_line` scans a line for a name
 /// that is no run of word characters). The tests bound the steps by the
 /// files and namesakes, and a line's reading by its text, so a test whose
-/// counted steps grow faster fails however loaded the machine is.
+/// counted steps grow faster fails however loaded the machine is. In every
+/// build the steps are the work the lanes' budget limits ([`budget`]).
 macro_rules! step {
-    ($n:expr) => {
+    ($n:expr) => {{
+        let steps: usize = $n;
         #[cfg(test)]
-        STEPS.with(|steps| steps.set(steps.get().saturating_add($n)));
-    };
+        STEPS.with(|counted| counted.set(counted.get().saturating_add(steps)));
+        budget::charge(steps);
+    }};
 }
+
+pub(crate) mod budget;
 
 #[cfg(test)]
 thread_local! {
@@ -126,12 +145,13 @@ thread_local! {
 
 /// Counts `bytes` a closure, a reading or a kept answer of the lanes holds,
 /// as it grows: a name's bytes and an [`ENTRY`] for each name a closure
-/// opens, a given, a written path or a kept answer, in a test build only.
+/// opens, a given, a written path or a kept answer. In every build the bytes
+/// are work the lanes' budget limits ([`budget`]), which so limits what the
+/// lanes keep as it limits what they do.
 fn count_kept(bytes: usize) {
     #[cfg(test)]
     KEPT.with(|kept| kept.set(kept.get().saturating_add(bytes)));
-    #[cfg(not(test))]
-    let _ = bytes;
+    budget::charge(bytes);
 }
 
 /// The bytes [`count_kept`] counts for an entry of a set, a map or a list besides
@@ -366,6 +386,8 @@ struct Snapshot {
     declarations: HashMap<String, Vec<Declaration>>,
     /// Each base a C/C++ class writes.
     derivations: Vec<Derivation>,
+    /// The C/C++ type nodes and bases read ([`budget::read`]).
+    rows: usize,
 }
 
 /// A base a C/C++ class writes, as the store holds it.
@@ -457,10 +479,12 @@ impl Snapshot {
         for surface in files.values_mut() {
             surface.sort();
         }
+        let rows = nodes.len() + derivations.len();
         Ok(Self {
             files,
             declarations,
             derivations,
+            rows,
         })
     }
 }
@@ -626,9 +650,18 @@ pub(crate) struct CppChanges {
     derivations_after: BTreeMap<String, Vec<Derivation>>,
     /// What the changed files held for their namespace rows (W4-CPP-07).
     pub(crate) namespaces: crate::cpp_namespace_rows::NamespaceChanges,
+    /// The nodes and bases read for all of that, which the lanes' budget
+    /// counts as read ([`budget::read`]).
+    rows: usize,
 }
 
 impl CppChanges {
+    /// The budget of the sync's lanes ([`budget`]), opened before the first
+    /// of them runs, with what the changes read counted as read.
+    pub(crate) fn budget(&self) -> budget::Scope {
+        budget::Scope::begin(self.rows)
+    }
+
     /// Before `path` changes: take the snapshot on the batch's first C/C++
     /// change. `c_family` is whether the file is C or C++ before or after it.
     pub(crate) fn before_change(
@@ -641,10 +674,13 @@ impl CppChanges {
             self.headers.insert(path.to_string());
         }
         if c_family && self.snapshot.is_none() {
-            self.snapshot = Some(Snapshot::read(store)?);
+            let snapshot = Snapshot::read(store)?;
+            self.rows += snapshot.rows;
+            self.snapshot = Some(snapshot);
         }
         if c_family && !self.methods_before.contains_key(path) {
             let (methods, members) = members_of_file(store, path)?;
+            self.rows += members.len();
             self.methods_before.insert(path.to_string(), methods);
             self.members_before.insert(path.to_string(), members);
         }
@@ -667,12 +703,14 @@ impl CppChanges {
             } else {
                 TypeSurface::default()
             };
+            self.rows += surface.aliases.len() + surface.types.len() + surface.bases.len();
             self.after.insert(path.to_string(), surface);
             let (methods, members) = if present {
                 members_of_file(store, path)?
             } else {
                 (BTreeSet::new(), Vec::new())
             };
+            self.rows += members.len();
             self.methods_after.insert(path.to_string(), methods);
             self.members_after.insert(path.to_string(), members);
             let derivations = if present {
@@ -680,6 +718,7 @@ impl CppChanges {
             } else {
                 Vec::new()
             };
+            self.rows += derivations.len();
             self.derivations_after.insert(path.to_string(), derivations);
         }
         Ok(())
@@ -710,15 +749,12 @@ impl CppChanges {
         }
     }
 
-    /// The names a changed surface touches: see the module documentation.
-    fn touched_names(
-        &self,
-        store: &Store,
-        read: impl Fn(&str) -> Option<String>,
-    ) -> Result<Touched> {
-        let Some(snapshot) = &self.snapshot else {
-            return Ok(Touched::default());
-        };
+    /// What the names lane reads of the changed surfaces: the names whose
+    /// mentions it re-resolves whole (see the module documentation), every
+    /// alias the lookup may see, before the change and now, as `(qualified
+    /// name, name, declaration)`, and `(qualified name, name, file, came)` of
+    /// each type that came or went.
+    fn name_lane(&self, snapshot: &Snapshot, store: &Store) -> Result<NameLane> {
         let empty = TypeSurface::default();
         let mut aliases_changed = HashSet::new();
         let mut types_changed = HashSet::new();
@@ -766,7 +802,9 @@ impl CppChanges {
             .flat_map(|surface| surface.aliases.iter())
             .cloned()
             .collect();
-        for node in store.nodes_by_kind(NodeKind::TypeAlias)? {
+        let alias_nodes = store.nodes_by_kind(NodeKind::TypeAlias)?;
+        budget::read(alias_nodes.len());
+        for node in alias_nodes {
             if is_c_family(node.language) {
                 aliases.push((
                     node.qualified_name,
@@ -810,6 +848,28 @@ impl CppChanges {
         names.extend(classes);
         // Close over the aliases whose declarations mention a touched name.
         close_over_aliases(&mut names, &aliases);
+        Ok(NameLane {
+            names,
+            aliases,
+            changed_types,
+        })
+    }
+
+    /// The names a changed surface touches: see the module documentation.
+    fn touched_names(
+        &self,
+        store: &Store,
+        read: impl Fn(&str) -> Option<String>,
+    ) -> Result<Touched> {
+        let Some(snapshot) = &self.snapshot else {
+            return Ok(Touched::default());
+        };
+        let NameLane {
+            names,
+            aliases,
+            changed_types,
+        } = self.name_lane(snapshot, store)?;
+        let alias_names: HashSet<&str> = aliases.iter().map(|(_, name, _)| name.as_str()).collect();
         // What the class lookups read besides: every class, struct, union
         // and enum declaration of the files the sync left alone, every
         // qualified name a type has (a type nested in one is not narrowed),
@@ -856,6 +916,7 @@ impl CppChanges {
         let mut namespace_aliases = HashSet::new();
         if !changed_types.is_empty() || !gained_methods.is_empty() {
             namespace_aliases = crate::cpp_namespace_rows::row_alias_names(store)?;
+            budget::read(namespace_aliases.len());
             namespace_aliases.extend(self.namespaces.new_alias_names().map(str::to_string));
         }
         let lookups = Lookups {
@@ -1133,77 +1194,137 @@ impl CppChanges {
                         .cloned(),
                 );
             }
+            // A file's text, its bytes counted once as read.
             let read = |path: &str| match read_stored_source(project_root, path, max_file_size) {
-                Ok((_, SourceText::Text(text))) => Some(text),
+                Ok((_, SourceText::Text(text))) => {
+                    budget::read_file(path, text.len());
+                    Some(text)
+                }
                 _ => None,
             };
-            let touched = self.touched_names(store, read)?;
-            let mut names = touched.names;
-            names.extend(namespace_names.iter().cloned());
-            declared = touched.declared;
-            lookups = touched.lookups;
-            let declared_names = declared.names();
-            #[cfg(test)]
-            tests::LAST_NAMES.with(|last| {
-                let mut sorted: Vec<String> = names.iter().cloned().collect();
-                sorted.sort();
-                *last.borrow_mut() = Some(sorted);
-            });
-            // The texts of the files mentioning a declared type's name, for
-            // the declared-type lane.
-            let mut mentioning: BTreeMap<String, String> = BTreeMap::new();
-            // Many names are read in one pass over a text's names.
-            let writes_declared = |text: &str| {
-                if declared_names.len() <= SCOPES_COMPARED {
-                    declared_names.iter().any(|name| writes_name(text, name))
-                } else {
-                    mentions(text, &declared_names)
-                }
-            };
-            if !names.is_empty() || !declared_names.is_empty() {
-                for file in &files {
-                    if !(is_c_family(file.language) || is_header_path(&file.path))
-                        || reindexed.contains(&file.path)
-                    {
-                        continue;
+            let lanes = budget::within(|| -> Result<Lanes> {
+                let touched = self.touched_names(store, read)?;
+                let mut names = touched.names;
+                names.extend(namespace_names.iter().cloned());
+                let declared = touched.declared;
+                let lookups = touched.lookups;
+                let declared_names = declared.names();
+                #[cfg(test)]
+                tests::LAST_NAMES.with(|last| {
+                    let mut sorted: Vec<String> = names.iter().cloned().collect();
+                    sorted.sort();
+                    *last.borrow_mut() = Some(sorted);
+                });
+                let mut whole = BTreeSet::new();
+                // The texts of the files mentioning a declared type's name, for
+                // the declared-type lane.
+                let mut mentioning: BTreeMap<String, String> = BTreeMap::new();
+                // Many names are read in one pass over a text's names.
+                let writes_declared = |text: &str| {
+                    if declared_names.len() <= SCOPES_COMPARED {
+                        declared_names.iter().any(|name| writes_name(text, name))
+                    } else {
+                        mentions(text, &declared_names)
                     }
-                    let Ok((_, SourceText::Text(text))) =
-                        read_stored_source(project_root, &file.path, max_file_size)
-                    else {
-                        continue;
-                    };
-                    if !names.is_empty() && mentions(&text, &names) {
-                        out.insert(file.path.clone());
-                        if is_header_path(&file.path) {
-                            out.extend(
-                                sources
-                                    .get(header_stem(&file.path))
-                                    .into_iter()
-                                    .flatten()
-                                    .cloned(),
+                };
+                if !names.is_empty() || !declared_names.is_empty() {
+                    for file in &files {
+                        if !(is_c_family(file.language) || is_header_path(&file.path))
+                            || reindexed.contains(&file.path)
+                        {
+                            continue;
+                        }
+                        let Some(text) = read(&file.path) else {
+                            continue;
+                        };
+                        budget::charge(text.len());
+                        if !names.is_empty() && mentions(&text, &names) {
+                            whole.insert(file.path.clone());
+                            if is_header_path(&file.path) {
+                                whole.extend(
+                                    sources
+                                        .get(header_stem(&file.path))
+                                        .into_iter()
+                                        .flatten()
+                                        .cloned(),
+                                );
+                            }
+                        } else if writes_declared(&text) {
+                            count_kept(text.len());
+                            mentioning.insert(file.path.clone(), text);
+                        }
+                    }
+                }
+                whole.extend(out.iter().cloned());
+                let reads = declared_type_reads(
+                    store,
+                    &mentioning,
+                    &sources,
+                    &whole,
+                    &declared,
+                    &lookups,
+                    stored_refs,
+                    read,
+                )?;
+                let gained_sites = gained_method_sites(store, &touched.gained, &lookups, read)?;
+                Ok(Lanes {
+                    whole,
+                    reads,
+                    declared,
+                    lookups,
+                    gained_sites,
+                })
+            });
+            match lanes {
+                Ok(lanes) => {
+                    let lanes = lanes?;
+                    // Every file the lanes send, by its sites or whole, is
+                    // one the budget's fallback sends whole.
+                    #[cfg(test)]
+                    {
+                        let counted = (tests::take_steps(), tests::take_kept());
+                        let reached = budget::aside(|| {
+                            self.reached_files(
+                                store,
+                                &files,
+                                &sources,
+                                namespace_names,
+                                reindexed,
+                                read,
+                            )
+                        })?;
+                        STEPS.with(|steps| steps.set(counted.0));
+                        KEPT.with(|kept| kept.set(counted.1));
+                        for file in lanes
+                            .whole
+                            .iter()
+                            .chain(lanes.reads.keys())
+                            .chain(lanes.gained_sites.keys())
+                        {
+                            assert!(
+                                reindexed.contains(file)
+                                    || out.contains(file)
+                                    || reached.contains(file),
+                                "the lanes send {file}, which the fallback leaves alone"
                             );
                         }
-                    } else if writes_declared(&text) {
-                        count_kept(text.len());
-                        mentioning.insert(file.path.clone(), text);
                     }
+                    out = lanes.whole;
+                    reads = lanes.reads;
+                    declared = lanes.declared;
+                    lookups = lanes.lookups;
+                    gained_sites = lanes.gained_sites;
                 }
+                // Past the budget: every file the change may reach, whole.
+                Err(budget::Spent) => out.extend(self.reached_files(
+                    store,
+                    &files,
+                    &sources,
+                    namespace_names,
+                    reindexed,
+                    read,
+                )?),
             }
-            let read = |path: &str| match read_stored_source(project_root, path, max_file_size) {
-                Ok((_, SourceText::Text(text))) => Some(text),
-                _ => None,
-            };
-            reads = declared_type_reads(
-                store,
-                &mentioning,
-                &sources,
-                &out,
-                &declared,
-                &lookups,
-                stored_refs,
-                read,
-            )?;
-            gained_sites = gained_method_sites(store, &touched.gained, &lookups, read)?;
         }
         out.retain(|file| !reindexed.contains(file));
         reads.retain(|file, _| !reindexed.contains(file) && !out.contains(file));
@@ -1215,6 +1336,146 @@ impl CppChanges {
             lookups,
             gained_sites,
         })
+    }
+
+    /// Every unchanged file the changes may reach a reference of, for the
+    /// sync to re-resolve whole once the lanes' work passed their budget
+    /// ([`budget`]): the names lane's files, as [`Self::dependent_files`]
+    /// finds them; every file whose text writes a name the declared-type or
+    /// the gained-method lane may follow, each type that came or went and
+    /// each class that gained a method closed over every class deriving
+    /// from one by its base's name and every alias whose declaration writes
+    /// one, as their closures join with nothing told apart
+    /// ([`Seeds::close_with`]), with a header's same-stem sources; and every
+    /// file holding a waiting C/C++ call of a method a class gained. A lane
+    /// sends sites of those files only, and files only of those, so these
+    /// are every file it would send, and more. Linear in what it reads.
+    fn reached_files(
+        &self,
+        store: &Store,
+        files: &[codegraph_core::types::FileRecord],
+        sources: &HashMap<&str, Vec<String>>,
+        namespace_names: &HashSet<String>,
+        reindexed: &HashSet<String>,
+        read: impl Fn(&str) -> Option<String>,
+    ) -> Result<BTreeSet<String>> {
+        let mut out = BTreeSet::new();
+        let Some(snapshot) = &self.snapshot else {
+            return Ok(out);
+        };
+        let NameLane {
+            mut names,
+            aliases,
+            changed_types,
+        } = self.name_lane(snapshot, store)?;
+        names.extend(namespace_names.iter().cloned());
+        #[cfg(test)]
+        tests::LAST_NAMES.with(|last| {
+            let mut sorted: Vec<String> = names.iter().cloned().collect();
+            sorted.sort();
+            *last.borrow_mut() = Some(sorted);
+        });
+        let gained = self.gained_methods();
+        // The names the closures start from, and every name joining them.
+        let mut reached: HashSet<&str> = changed_types
+            .iter()
+            .map(|(_, name, _, _)| name.as_str())
+            .chain(
+                gained
+                    .values()
+                    .flatten()
+                    .map(|owner| owner.rsplit("::").next().unwrap_or(owner)),
+            )
+            .collect();
+        let bases: Vec<&Derivation> = snapshot
+            .derivations
+            .iter()
+            .chain(self.derivations_after.values().flatten())
+            .collect();
+        let joins = Joins::of(&bases, &aliases);
+        let mut queue: Vec<&str> = reached.iter().copied().collect();
+        while let Some(name) = queue.pop() {
+            let deriving = joins
+                .bases_of
+                .get(name)
+                .into_iter()
+                .flatten()
+                .map(|base| base.class_name.as_str());
+            let writing = joins
+                .aliases_of
+                .get(name)
+                .into_iter()
+                .flatten()
+                .map(|&at| aliases[at].1.as_str());
+            for joined in deriving.chain(writing) {
+                if reached.insert(joined) {
+                    queue.push(joined);
+                }
+            }
+        }
+        // A name is written where one of the text's words is it
+        // ([`writes_name`]); one that is no identifier where each name run
+        // it starts with a letter or `_` is one, so its first such run is
+        // looked for, and a name with none is taken as written anywhere.
+        let mut words: HashSet<&str> = HashSet::new();
+        let mut anywhere = false;
+        for name in &reached {
+            if is_identifier(name) {
+                words.insert(name);
+            } else {
+                match identifiers(name).next() {
+                    Some(run) => {
+                        words.insert(run);
+                    }
+                    None => anywhere = true,
+                }
+            }
+        }
+        if !names.is_empty() || !words.is_empty() || anywhere {
+            for file in files {
+                if !(is_c_family(file.language) || is_header_path(&file.path))
+                    || reindexed.contains(&file.path)
+                {
+                    continue;
+                }
+                let Some(text) = read(&file.path) else {
+                    continue;
+                };
+                if (!names.is_empty() && mentions(&text, &names))
+                    || anywhere
+                    || identifiers(&text).any(|word| words.contains(word))
+                {
+                    out.insert(file.path.clone());
+                    if is_header_path(&file.path) {
+                        out.extend(
+                            sources
+                                .get(header_stem(&file.path))
+                                .into_iter()
+                                .flatten()
+                                .cloned(),
+                        );
+                    }
+                }
+            }
+        }
+        // The files of the waiting calls of a method a class gained.
+        if !gained.is_empty() {
+            let methods: Vec<String> = gained.keys().cloned().collect();
+            let waiting = store.unresolved_refs_by_name_tails(&methods, usize::MAX)?;
+            budget::read(waiting.len());
+            for reference in waiting {
+                if is_c_family(reference.language)
+                    && reference.reference_kind == EdgeKind::Calls
+                    && gained.contains_key(&codegraph_store::reference_name_tail(
+                        &reference.reference_name,
+                        reference.reference_kind,
+                    ))
+                {
+                    out.insert(reference.file_path);
+                }
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -1295,7 +1556,9 @@ pub(crate) fn from_nodes(store: &Store, file: &str) -> Result<FileNodes> {
 /// is read for its lines alone).
 fn file_nodes(store: &Store, file: &str, by_id: bool) -> Result<FileNodes> {
     let mut nodes = FileNodes::default();
-    for node in store.node_names_and_spans_in_file(file)? {
+    let read = store.node_names_and_spans_in_file(file)?;
+    budget::read(read.len());
+    for node in read {
         let end = if node.end_line != 0 {
             node.end_line
         } else {
@@ -1328,6 +1591,23 @@ fn file_nodes(store: &Store, file: &str, by_id: bool) -> Result<FileNodes> {
         );
     }
     Ok(nodes)
+}
+
+/// What [`CppChanges::name_lane`] reads.
+struct NameLane {
+    names: HashSet<String>,
+    aliases: Vec<(String, String, String)>,
+    changed_types: BTreeSet<(String, String, String, bool)>,
+}
+
+/// What the lanes of [`CppChanges::dependent_files`] send within their
+/// budget.
+struct Lanes {
+    whole: BTreeSet<String>,
+    reads: BTreeMap<String, FileReads>,
+    declared: Seeds,
+    lookups: Lookups,
+    gained_sites: BTreeMap<String, BTreeSet<ReferenceSite>>,
 }
 
 /// The names of [`CppChanges::touched_names`].
@@ -6487,6 +6767,7 @@ fn declared_type_reads(
         }
         let text_files: Vec<String> = text_files.into_iter().map(str::to_string).collect();
         let nodes = store.node_names_and_spans_in_files(&text_files, &SCOPE_AND_CALLER_KINDS)?;
+        budget::read(nodes.values().map(Vec::len).sum());
         let tests = declared.name_tests(lookups);
         let mut names: Vec<&str> = tests.keys().copied().collect();
         names.sort_unstable();
@@ -6530,6 +6811,7 @@ fn declared_type_reads(
             let mut needles: Vec<String> = declared.targets.keys().cloned().collect();
             needles.sort_unstable();
             let refs = store.stored_ref_names_through(&ref_files, &needles)?;
+            budget::read(refs.values().map(Vec::len).sum());
             for at in by_refs {
                 let (file, _, headers) = &texts_of[at];
                 let own_nodes = nodes.get(*file).map_or(&[][..], Vec::as_slice);
@@ -6794,7 +7076,9 @@ fn gained_method_sites(
     // Each file's waiting calls, by the method they name.
     let mut by_file: BTreeMap<String, Vec<(String, codegraph_core::types::UnresolvedRef)>> =
         BTreeMap::new();
-    for reference in store.unresolved_refs_by_name_tails(&names, usize::MAX)? {
+    let waiting = store.unresolved_refs_by_name_tails(&names, usize::MAX)?;
+    budget::read(waiting.len());
+    for reference in waiting {
         if !is_c_family(reference.language) || reference.reference_kind != EdgeKind::Calls {
             continue;
         }
@@ -7604,7 +7888,6 @@ fn auto_variables(line: &str) -> Option<Vec<&str>> {
     for word in identifiers(line).filter(|word| *word == "auto") {
         let mut at = word.as_ptr() as usize - line.as_ptr() as usize + word.len();
         loop {
-            #[cfg(test)]
             let from = at;
             while at < bytes.len()
                 && (bytes[at].is_ascii_whitespace() || matches!(bytes[at], b'*' | b'&'))

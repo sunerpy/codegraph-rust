@@ -1900,6 +1900,9 @@ fn sync_paths_with_store(
             &reindexed,
             cpp_bootstrap,
         )?;
+        // The C/C++ lanes' work, limited in proportion to what they read: past
+        // it, every file a change may reach goes whole.
+        let cpp_budget = changed_names.cpp.budget();
         let cpp = changed_names.cpp.dependent_files(
             store,
             project_root,
@@ -1946,6 +1949,22 @@ fn sync_paths_with_store(
                 );
             }
         }
+        let lanes = cpp_budget.summary();
+        tracing::debug!(
+            work = lanes.work,
+            read = lanes.input,
+            limit = lanes.limit,
+            peak_per_mille = lanes.peak,
+            spent = lanes.spent,
+            spent_in = lanes.spent_in,
+            whole = cpp.files.len(),
+            "C/C++ lanes' work budget"
+        );
+        #[cfg(test)]
+        crate::cpp_dependents::tests::LAST_BUDGET.with(|last| {
+            last.set(Some((lanes.work, lanes.input, lanes.limit, lanes.spent_in)));
+        });
+        drop(cpp_budget);
         // What Java resolution in an unchanged file read from a changed
         // file: the heads its scope walks pass through, the packages its
         // imports are from (W4-JVM-01), and the namesakes the heads' names
@@ -3440,54 +3459,71 @@ fn cpp_declared_type_sites(
     dependent_sites: &mut BTreeMap<String, BTreeSet<ReferenceSite>>,
     dependent_fallbacks: &mut BTreeSet<String>,
 ) -> Result<()> {
-    for file in cpp.reads.keys() {
-        if dependent_fallbacks.contains(file)
-            // A stored row outside the root is never probed (S1f).
-            || !is_stored_form(file)
-            || !project_root.join(file).exists()
-        {
-            continue;
-        }
-        let refs = if stored_refs && !resolver.framework_extraction_reads_other_files(file) {
-            store.stored_ref_names_of_file(file)?
-        } else {
-            let Some(refs) = extract_dependent_refs(project_root, file, scope, resolver) else {
+    let told = crate::cpp_dependents::budget::within(|| -> Result<()> {
+        for file in cpp.reads.keys() {
+            if dependent_fallbacks.contains(file)
+                // A stored row outside the root is never probed (S1f).
+                || !is_stored_form(file)
+                || !project_root.join(file).exists()
+            {
                 continue;
+            }
+            let refs = if stored_refs && !resolver.framework_extraction_reads_other_files(file) {
+                store.stored_ref_names_of_file(file)?
+            } else {
+                let Some(refs) = extract_dependent_refs(project_root, file, scope, resolver) else {
+                    continue;
+                };
+                refs.into_iter()
+                    .map(|reference| codegraph_store::queries::StoredRefName {
+                        site: ReferenceSite {
+                            from_node_id: reference.from_node_id,
+                            line: reference.line,
+                            col: reference.col,
+                        },
+                        reference_name: reference.reference_name,
+                        reference_kind: reference.reference_kind,
+                    })
+                    .collect()
             };
-            refs.into_iter()
-                .map(|reference| codegraph_store::queries::StoredRefName {
-                    site: ReferenceSite {
-                        from_node_id: reference.from_node_id,
-                        line: reference.line,
-                        col: reference.col,
-                    },
-                    reference_name: reference.reference_name,
-                    reference_kind: reference.reference_kind,
-                })
-                .collect()
-        };
-        let nodes = cpp.text_nodes(store, file, crate::cpp_dependents::from_nodes(store, file)?)?;
-        for reference in refs {
-            if cpp.may_change(
-                file,
-                &nodes,
-                &reference.reference_name,
-                reference.reference_kind,
-                nodes[0].by_id.get(&reference.site.from_node_id),
-                reference.site.line,
-            ) {
-                merge_dependent_site(
-                    dependent_sites,
-                    dependent_fallbacks,
-                    FileReferenceSite {
-                        file_path: file.clone(),
-                        site: Some(reference.site),
-                    },
-                );
+            crate::cpp_dependents::budget::read(refs.len());
+            let nodes =
+                cpp.text_nodes(store, file, crate::cpp_dependents::from_nodes(store, file)?)?;
+            for reference in refs {
+                if cpp.may_change(
+                    file,
+                    &nodes,
+                    &reference.reference_name,
+                    reference.reference_kind,
+                    nodes[0].by_id.get(&reference.site.from_node_id),
+                    reference.site.line,
+                ) {
+                    merge_dependent_site(
+                        dependent_sites,
+                        dependent_fallbacks,
+                        FileReferenceSite {
+                            file_path: file.clone(),
+                            site: Some(reference.site),
+                        },
+                    );
+                }
             }
         }
+        Ok(())
+    });
+    match told {
+        Ok(told) => told,
+        // Past the lanes' budget: every file the lane names goes whole.
+        Err(crate::cpp_dependents::budget::Spent) => {
+            for file in cpp.reads.keys() {
+                if is_stored_form(file) && project_root.join(file).exists() {
+                    dependent_sites.remove(file);
+                    dependent_fallbacks.insert(file.clone());
+                }
+            }
+            Ok(())
+        }
     }
-    Ok(())
 }
 
 /// Lane B's sites (W7-31): for each importer with a binding into a module
