@@ -21,7 +21,9 @@
 //! left to the ranking then. A Python class's supertypes are walked in its
 //! method resolution order (C3), as Python looks `self.m` up, where
 //! upstream walks them breadth first; a class whose bases have no such
-//! order leaves the call to the ranking. C, C++ and Objective-C do not take
+//! order, or whose supertypes reach past the levels the walk reads (the
+//! order of the types it read may differ then), leaves the call to the
+//! ranking. C, C++ and Objective-C do not take
 //! part yet (the C++ implicit-`this` lookup opens them).
 //!
 //! Work per call is bounded: the line is read within [`RECEIVER_WINDOW`]
@@ -782,8 +784,9 @@ pub(crate) struct Ancestry {
     /// Whether the walk had more than [`WALK_BUDGET`].
     cut: bool,
     /// Whether no call is answered through them: a Python class whose
-    /// order cannot be formed (its bases conflict, a cycle leads back, or
-    /// they are past a budget).
+    /// order cannot be formed (its bases conflict, a cycle leads back, a
+    /// type at the last level has bases of its own, or they are past a
+    /// budget).
     stopped: bool,
     /// The places in `types` of each qualified name.
     places: HashMap<String, Vec<usize>>,
@@ -800,7 +803,8 @@ fn ancestry_of(type_decl: &Node, context: &dyn ResolutionContext) -> Arc<Ancestr
 }
 
 /// The walk of [`Ancestry`]: breadth first, then, for a Python class, put
-/// in its method resolution order.
+/// in its method resolution order when the walk read all of its
+/// supertypes.
 fn climb(type_decl: &Node, context: &dyn ResolutionContext) -> Ancestry {
     let python = type_decl.language == Language::Python;
     let mut ancestry = Ancestry::default();
@@ -852,6 +856,17 @@ fn climb(type_decl: &Node, context: &dyn ResolutionContext) -> Ancestry {
         }
     }
     if python {
+        // The types first reached at the last level are read without their
+        // bases. When one has any, Python's order may put the types read
+        // otherwise (`S(A, B)`, `A(Y)`, … `D4(Y)` four levels up puts `Y`
+        // after `D4`), so none is formed.
+        if frontier.iter().any(|last| {
+            step!(1);
+            !context.get_supertype_nodes(&last.id).is_empty()
+        }) {
+            ancestry.stopped = true;
+            return ancestry;
+        }
         python_order(&mut ancestry, &type_decl.id, &bases);
     }
     ancestry
