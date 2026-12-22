@@ -696,9 +696,6 @@ fn changed_part(
             .entry(edge.source.clone())
             .or_default()
             .push(edge.clone());
-        if !is_unchanged(&edge.source, model) {
-            continue;
-        }
         let Some(was) = old.types.get(&edge.target) else {
             continue;
         };
@@ -709,12 +706,17 @@ fn changed_part(
             (Some(line), Some(col))
                 if !same || moved_names_set.contains(was.node.name.as_str()) =>
             {
-                again_sites.insert(ReferenceSite {
-                    from_node_id: edge.source.clone(),
-                    line,
-                    col,
-                });
+                if is_unchanged(&edge.source, model) {
+                    again_sites.insert(ReferenceSite {
+                        from_node_id: edge.source.clone(),
+                        line,
+                        col,
+                    });
+                }
             }
+            // Only an unchanged type's supertypes read the edges it keeps: a
+            // changed file's type reads its new references, a removed one
+            // nothing, so the source is not looked up for them.
             _ => model
                 .kept
                 .entry(edge.source.clone())
