@@ -813,6 +813,9 @@ fn moved_dependent_supertypes(
     Ok(moved)
 }
 
+/// Each moved type with the types its edges led to and lead to.
+type MovedTypes = BTreeMap<TypeKey, BTreeSet<TypeKey>>;
+
 /// The types of the dependents refreshed at `sites` (unchanged files whose
 /// stored references stand in for their extractions) whose `extends` or
 /// `implements` reference at one of those sites, `resolver` asked over the
@@ -823,9 +826,6 @@ fn moved_dependent_supertypes(
 /// to read again ([`walks`]); a type already a seed is left to its seed.
 /// Each moved type with the types its edges led to and lead to, and the
 /// files declaring one.
-/// Each moved type with the types its edges led to and lead to.
-type MovedTypes = BTreeMap<TypeKey, BTreeSet<TypeKey>>;
-
 fn moved_site_supertypes(
     store: &Store,
     changes: &ClassHeadChanges,
