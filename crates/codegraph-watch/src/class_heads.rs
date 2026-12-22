@@ -233,10 +233,10 @@ pub(crate) struct ClassHeadChanges {
     changes: BTreeMap<String, Change>,
     /// The `extends` and `implements` edges into the changed files'
     /// declarations whose calls climb them ([`climbs_edges`]) before the
-    /// change, by source node: each target and its
-    /// type. They went with the old nodes, and a dependent's walk climbed
-    /// them.
-    old_incoming: BTreeMap<String, BTreeSet<(String, TypeKey)>>,
+    /// change, by source node: each edge's site, its target and the
+    /// target's type. They went with the old nodes, and a dependent's walk
+    /// climbed them.
+    old_incoming: BTreeMap<String, BTreeSet<(Site, String, TypeKey)>>,
     /// The changed files' types as a call on its own class read them before
     /// the change ([`walks`]).
     old_types: walks::OldTypes,
@@ -277,10 +277,11 @@ impl ClassHeadChanges {
                 for kind in [EdgeKind::Extends, EdgeKind::Implements] {
                     for edge in store.edges_by_targets_kind(&ids, kind)? {
                         if let Some(key) = declarations.get(edge.target.as_str()) {
-                            self.old_incoming
-                                .entry(edge.source)
-                                .or_default()
-                                .insert((edge.target, key.clone()));
+                            self.old_incoming.entry(edge.source).or_default().insert((
+                                (edge.line, edge.col),
+                                edge.target,
+                                key.clone(),
+                            ));
                         }
                     }
                 }
@@ -537,6 +538,18 @@ fn read_text(project_root: &Path, path: &str, max_file_size: u64) -> Option<Stri
 /// A type as a walk reads it: its language (by name) and its name.
 type TypeKey = (&'static str, String);
 
+/// Where an edge's reference is written (line, column).
+type Site = (Option<i64>, Option<i64>);
+
+/// The targets of `edges`, in the order a walk reads a type's supertypes:
+/// by site, then target, each once ([`codegraph_resolve::context`]).
+fn in_walk_order<'e>(edges: impl IntoIterator<Item = (Site, &'e String)>) -> Vec<&'e String> {
+    let mut edges: Vec<(Site, &String)> = edges.into_iter().collect();
+    edges.sort();
+    edges.dedup();
+    edges.into_iter().map(|(_, target)| target).collect()
+}
+
 /// What `row` holds per type: the heads of each of its declarations, sorted.
 fn heads_by_type(row: Option<&HeadsRow>) -> BTreeMap<TypeKey, Vec<&[String]>> {
     let mut out: BTreeMap<TypeKey, Vec<&[String]>> = BTreeMap::new();
@@ -706,8 +719,10 @@ fn moved_supertypes(
 /// whole, among them every importer of a barrel whose re-exports moved, or
 /// of a file that now answers its import) whose `extends` or `implements`
 /// references, `resolver` asked over the
-/// store the sync has written, lead to other nodes than their edges did,
-/// each with the types its edges led to and lead to: a middle type whose
+/// store the sync has written, lead to other nodes than their edges did, or
+/// to the same ones in another order (a barrel swapping the two names a head
+/// writes; the walks read them in order), each with the types its edges led
+/// to and lead to: a middle type whose
 /// import names a barrel that now forwards another module's `Shape` moves
 /// a typed call that climbs it (upstream #2726), though no head changed.
 /// `refs_of` gives a dependent's references, `None` for one gone or
@@ -738,31 +753,33 @@ fn moved_dependent_supertypes(
             continue;
         }
         // Before: the edges the declarations hold, and those into a changed
-        // file's declarations, gone with its old nodes.
-        let mut before: BTreeMap<TypeKey, BTreeMap<String, Option<TypeKey>>> = BTreeMap::new();
+        // file's declarations, gone with its old nodes, each at its site.
+        let mut before: BTreeMap<TypeKey, Vec<(Site, String, Option<TypeKey>)>> = BTreeMap::new();
         let ids: Vec<String> = declarations.keys().map(|id| (*id).to_string()).collect();
         for kind in [EdgeKind::Extends, EdgeKind::Implements] {
             for edge in store.edges_by_sources_kind(&ids, kind)? {
                 if let Some(key) = declarations.get(edge.source.as_str()) {
-                    before
-                        .entry(key.clone())
-                        .or_default()
-                        .insert(edge.target, None);
+                    before.entry(key.clone()).or_default().push((
+                        (edge.line, edge.col),
+                        edge.target,
+                        None,
+                    ));
                 }
             }
         }
         for (id, key) in &declarations {
-            for (target, typed) in changes.old_incoming.get(*id).into_iter().flatten() {
-                before
-                    .entry(key.clone())
-                    .or_default()
-                    .insert(target.clone(), Some(typed.clone()));
+            for (site, target, typed) in changes.old_incoming.get(*id).into_iter().flatten() {
+                before.entry(key.clone()).or_default().push((
+                    *site,
+                    target.clone(),
+                    Some(typed.clone()),
+                ));
             }
         }
         let Some(refs) = refs_of(path)? else {
             continue;
         };
-        let mut after: BTreeMap<TypeKey, BTreeSet<String>> = BTreeMap::new();
+        let mut after: BTreeMap<TypeKey, Vec<(Site, String)>> = BTreeMap::new();
         for reference in &refs {
             if !matches!(
                 reference.reference_kind,
@@ -772,10 +789,13 @@ fn moved_dependent_supertypes(
             }
             if let Some(key) = declarations.get(reference.from_node_id.as_str()) {
                 let context = context.get_or_insert_with(|| resolver.store_context(store));
-                after
-                    .entry(key.clone())
-                    .or_default()
-                    .extend(resolver.targets_of(reference, &*context));
+                let site = (Some(reference.line), Some(reference.col));
+                after.entry(key.clone()).or_default().extend(
+                    resolver
+                        .targets_of(reference, &*context)
+                        .into_iter()
+                        .map(|target| (site, target)),
+                );
             }
         }
         let keys: BTreeSet<&TypeKey> = before.keys().chain(after.keys()).collect();
@@ -785,13 +805,23 @@ fn moved_dependent_supertypes(
             }
             let led = before.get(key);
             let leads = after.get(key);
-            let led_ids: BTreeSet<&String> = led.into_iter().flat_map(BTreeMap::keys).collect();
-            let lead_ids: BTreeSet<&String> = leads.into_iter().flatten().collect();
+            // In the order a walk reads them, not only the same nodes.
+            let led_ids = in_walk_order(
+                led.into_iter()
+                    .flatten()
+                    .map(|(site, target, _)| (*site, target)),
+            );
+            let lead_ids = in_walk_order(
+                leads
+                    .into_iter()
+                    .flatten()
+                    .map(|(site, target)| (*site, target)),
+            );
             if led_ids == lead_ids {
                 continue;
             }
             let led_to = moved.entry(key.clone()).or_default();
-            for (id, typed) in led.into_iter().flatten() {
+            for (_, id, typed) in led.into_iter().flatten() {
                 match typed {
                     Some(typed) => {
                         led_to.insert(typed.clone());
@@ -803,7 +833,7 @@ fn moved_dependent_supertypes(
                     }
                 }
             }
-            for id in leads.into_iter().flatten() {
+            for (_, id) in leads.into_iter().flatten() {
                 if let Some(node) = store.node_by_id(id)? {
                     led_to.insert((node.language.as_str(), node.name));
                 }
