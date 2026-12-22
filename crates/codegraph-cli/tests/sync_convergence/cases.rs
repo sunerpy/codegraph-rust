@@ -11702,6 +11702,37 @@ pub fn python_enclosing_call_past_the_ceiling_loses_a_base_removed_through_an_al
         .no_edge_after("method User::show", "calls", "method First::render")
 }
 
+/// 600 callers as above whose heads name `Mid` by an import alias.
+static ENCLOSING_PY_600_ALIASED_CALLERS: LazyLock<String> = LazyLock::new(|| {
+    crowded_enclosing_callers(0, 600)
+        .replacen(
+            "from pkg.mid import Mid\n",
+            "from pkg.mid import Mid as Base\n",
+            1,
+        )
+        .replace("(Mid):\n", "(Base):\n")
+});
+
+/// 600 parked calls of one name below a base named by an import alias all
+/// reach the base the middle class gains: more than a tail lookup's 500.
+pub fn python_enclosing_calls_past_the_tail_ceiling_follow_a_base_gained_through_an_alias() -> Case
+{
+    many_parked_enclosing_calls(
+        &[("pkg/user.py", ENCLOSING_PY_600_ALIASED_CALLERS.as_str())],
+        true,
+        ["method U0User0::show", "method U0User599::show"],
+    )
+}
+
+/// The other direction: the base removed, all 600 calls lose its method.
+pub fn python_enclosing_calls_past_the_tail_ceiling_lose_a_base_removed_through_an_alias() -> Case {
+    many_parked_enclosing_calls(
+        &[("pkg/user.py", ENCLOSING_PY_600_ALIASED_CALLERS.as_str())],
+        false,
+        ["method U0User0::show", "method U0User599::show"],
+    )
+}
+
 // ----- the TypeScript and JavaScript type hierarchy (upstream #2726, #2648) -----
 //
 // An interface's `extends` is an edge, a JavaScript class's `extends` too, and
