@@ -119,6 +119,27 @@ macro_rules! step {
 
 #[cfg(test)]
 thread_local! {
+    /// The bytes the lanes' closures, readings and kept answers hold on this
+    /// thread, counted as they grow ([`count_kept`]).
+    static KEPT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts `bytes` a closure, a reading or a kept answer of the lanes holds,
+/// as it grows: a name's bytes and an [`ENTRY`] for each name a closure
+/// opens, a given, a written path or a kept answer, in a test build only.
+fn count_kept(bytes: usize) {
+    #[cfg(test)]
+    KEPT.with(|kept| kept.set(kept.get().saturating_add(bytes)));
+    #[cfg(not(test))]
+    let _ = bytes;
+}
+
+/// The bytes [`count_kept`] counts for an entry of a set, a map or a list besides
+/// the bytes of its name: a `String`'s header and a slot's hash and pointer.
+const ENTRY: usize = 48;
+
+#[cfg(test)]
+thread_local! {
     /// The readings [`receivers_reading`]'s givens hold on this thread
     /// ([`held!`]): how many, and their entries.
     static HELD: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
@@ -1034,6 +1055,7 @@ impl CppChanges {
                             .iter()
                             .map(|target| {
                                 step!(1);
+                                count_kept(target.qualified.len() + method.len() + ENTRY);
                                 Target {
                                     members: members.clone(),
                                     ..target.clone()
@@ -1162,6 +1184,7 @@ impl CppChanges {
                             );
                         }
                     } else if writes_declared(&text) {
+                        count_kept(text.len());
                         mentioning.insert(file.path.clone(), text);
                     }
                 }
@@ -1578,6 +1601,7 @@ impl Seeds {
                     continue;
                 }
                 if open.contains(&base.base_name) || base_joins(told.name(name), base) {
+                    count_kept(2 * (base.class_name.len() + ENTRY));
                     open.insert(base.class_name.clone());
                     opened.push(base.class_name.clone());
                 }
@@ -1598,15 +1622,18 @@ impl Seeds {
             if identifiers(declaration).any(|word| open.contains(word))
                 || told.may_reach(qualified, name, declaration, owners)
             {
+                count_kept(2 * (name.len() + ENTRY));
                 open.insert(name.clone());
                 opened.push(name.clone());
             }
         }
+        count_kept(opened.iter().map(|name| name.len() + ENTRY).sum::<usize>());
         let direct = opened.clone();
         while let Some(name) = opened.pop() {
             for base in joins.bases_of.get(name.as_str()).into_iter().flatten() {
                 step!(1);
                 if !contains(open, &base.class_name) {
+                    count_kept(2 * (base.class_name.len() + ENTRY));
                     open.insert(base.class_name.clone());
                     opened.push(base.class_name.clone());
                 }
@@ -1615,6 +1642,7 @@ impl Seeds {
                 step!(1);
                 let alias = &joins.aliases[at].1;
                 if !contains(open, alias) {
+                    count_kept(2 * (alias.len() + ENTRY));
                     open.insert(alias.clone());
                     opened.push(alias.clone());
                 }
@@ -4960,6 +4988,7 @@ impl FileReads {
         }
         let givens = self.receivers.get(word).map_or(&[][..], Vec::as_slice);
         let index = std::rc::Rc::new(NameIndex::of(nodes, word, givens));
+        count_kept(word.len() + ENTRY * (1 + givens.len()));
         self.names
             .borrow_mut()
             .insert(word.to_string(), std::rc::Rc::clone(&index));
@@ -4991,6 +5020,7 @@ impl FileReads {
                 && !seeds.open.contains(name)
                 && seeds.targets.contains_key(name)
         });
+        count_kept(ENTRY);
         self.sited.borrow_mut().insert(address, known);
         known
     }
@@ -5020,6 +5050,7 @@ impl FileReads {
             return known;
         }
         let known = read();
+        count_kept(key.1.as_ref().map_or(0, String::len) + ENTRY);
         self.paths.borrow_mut().insert(key, known);
         known
     }
@@ -5334,6 +5365,19 @@ struct Given {
 /// once ([`held!`]).
 fn shared(readings: Readings) -> Arc<Readings> {
     held!(readings);
+    count_kept(
+        ENTRY
+            + readings
+                .written
+                .iter()
+                .map(|path| path.len() + ENTRY)
+                .sum::<usize>()
+            + readings
+                .elements
+                .iter()
+                .map(|(range, _, _)| range.len() + ENTRY)
+                .sum::<usize>(),
+    );
     Arc::new(readings)
 }
 
@@ -5836,7 +5880,11 @@ fn site_may_change(
         );
         let givens = reads.receivers.get(*head).map_or(&[][..], Vec::as_slice);
         let index = reads.name_index(nodes, head);
-        let mut read = reads.sites.borrow_mut().remove(&key).unwrap_or_default();
+        let known = reads.sites.borrow_mut().remove(&key);
+        if known.is_none() {
+            count_kept(key.0.len() + key.1.len() + ENTRY);
+        }
+        let mut read = known.unwrap_or_default();
         let (_, changes) = read.read(
             (&reads.shared, false, head),
             &index,
@@ -5902,7 +5950,11 @@ fn element_may_change(
         .get(range.as_str())
         .map_or(&[][..], Vec::as_slice);
     let index = reads.name_index(nodes, range);
-    let mut read = reads.ranges.borrow_mut().remove(&key).unwrap_or_default();
+    let known = reads.ranges.borrow_mut().remove(&key);
+    if known.is_none() {
+        count_kept(key.0.len() + key.1.len() + ENTRY);
+    }
+    let mut read = known.unwrap_or_default();
     // A reading whose answer reads nothing of the calling node, told once
     // for all the nodes and depths ([`SharedReads`]).
     let fixed = |reading: &Readings| {
@@ -6219,6 +6271,7 @@ impl NameReads {
                 self.own_at += 1;
             }
             let known = until(&given.readings).max(self.told.last().and_then(|(_, known)| *known));
+            count_kept(std::mem::size_of::<(i64, Option<i64>)>());
             self.told.push((given.line, known));
             self.any = known == Some(i64::MAX);
         }
@@ -7214,6 +7267,7 @@ fn receivers_reading_in(read: &TextsRead<'_>, seeds: &Seeds) -> HashMap<String, 
                 index: usize,
                 readings: &Arc<Readings>| {
         for word in words {
+            count_kept(word.len() + ENTRY);
             receivers
                 .entry((*word).to_string())
                 .or_default()
@@ -7686,6 +7740,23 @@ pub(crate) mod tests {
         /// on this thread touched, sorted.
         pub(crate) static LAST_NAMES: std::cell::RefCell<Option<Vec<String>>> =
             const { std::cell::RefCell::new(None) };
+        /// What the last sync's C/C++ lanes on this thread did of their work
+        /// budget, `(work, read, limit, the lane that passed it)` (lanes from
+        /// 1 in the order they ran, 0 for none), when a sync recorded it.
+        pub(crate) static LAST_BUDGET: std::cell::Cell<Option<(u64, u64, u64, u32)>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// The steps the lanes counted on this thread since the last call
+    /// ([`step!`]).
+    pub(crate) fn take_steps() -> usize {
+        STEPS.with(|steps| steps.replace(0))
+    }
+
+    /// The bytes the lanes counted as kept on this thread since the last call
+    /// ([`count_kept`]).
+    pub(crate) fn take_kept() -> usize {
+        KEPT.with(|kept| kept.replace(0))
     }
 
     #[test]

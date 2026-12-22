@@ -15589,6 +15589,644 @@ pub(crate) mod tests {
         );
     }
 
+    /// What a sync's C/C++ lanes did on one shape: the steps their tests
+    /// count and the bytes they keep ([`crate::cpp_dependents::tests::take_steps`],
+    /// [`crate::cpp_dependents::tests::take_kept`]), what their work budget
+    /// recorded, `(work, read, limit, the lane that passed it)` (none in a
+    /// build without one), what the index holds of the shape (each file's bytes and nodes,
+    /// every edge and waiting reference), its largest file, and whether the
+    /// synced edges are a fresh index's.
+    struct LaneRun {
+        counted: u64,
+        budget: Option<(u64, u64, u64, u32)>,
+        input: u64,
+        largest: u64,
+        converges: bool,
+    }
+
+    /// The work the C/C++ lanes may do for each byte, node or reference they
+    /// read, and besides.
+    const LANE_WORK_PER_INPUT: u64 = 32;
+    const LANE_WORK_FLOOR: u64 = 1 << 20;
+
+    type Files = Vec<(String, String)>;
+
+    /// The sizes of the shapes the lanes stop at their budget on: the
+    /// smallest each takes more steps at than the limit of what its index
+    /// holds, without a budget.
+    const LANE_SIZES: [usize; 7] = [1000, 125, 1000, 500, 125, 250, 500];
+
+    /// Indexes `before`, then makes each edit of `edits` in turn (a file
+    /// written, or removed for `None`) and syncs the paths it names: what the
+    /// lanes did in each sync.
+    fn lane_runs(
+        name: &str,
+        before: &Files,
+        edits: &[Vec<(String, Option<String>)>],
+    ) -> Vec<LaneRun> {
+        let dir = TestDir::new(name);
+        let db = default_db_path(dir.path()).unwrap();
+        let mut tree: BTreeMap<String, String> = before.iter().cloned().collect();
+        fn as_strs(files: &[(String, String)]) -> Vec<(&str, &str)> {
+            files
+                .iter()
+                .map(|(path, text)| (path.as_str(), text.as_str()))
+                .collect()
+        }
+        write_files(dir.path(), &as_strs(before));
+        sync_changed_paths(
+            dir.path(),
+            &db,
+            before.iter().map(|(path, _)| path.as_str()),
+        )
+        .unwrap();
+        let mut runs = Vec::new();
+        for (at, edit) in edits.iter().enumerate() {
+            crate::cpp_dependents::tests::take_steps();
+            crate::cpp_dependents::tests::take_kept();
+            crate::cpp_dependents::tests::LAST_BUDGET.with(|last| last.set(None));
+            for (path, text) in edit {
+                match text {
+                    Some(text) => {
+                        write_files(dir.path(), &[(path.as_str(), text.as_str())]);
+                        tree.insert(path.clone(), text.clone());
+                    }
+                    None => {
+                        fs::remove_file(dir.path().join(path)).unwrap();
+                        tree.remove(path);
+                    }
+                }
+            }
+            sync_changed_paths(dir.path(), &db, edit.iter().map(|(path, _)| path.as_str()))
+                .unwrap();
+            let counted = u64::try_from(
+                crate::cpp_dependents::tests::take_steps()
+                    + crate::cpp_dependents::tests::take_kept(),
+            )
+            .unwrap();
+            let budget = crate::cpp_dependents::tests::LAST_BUDGET.with(std::cell::Cell::get);
+            let store = Store::open(&db).unwrap();
+            let files = store.all_files().unwrap();
+            let held = |count: i64| u64::try_from(count.max(0)).unwrap();
+            let input = files
+                .iter()
+                .map(|file| held(file.size) + held(file.node_count))
+                .sum::<u64>()
+                + held(store.counts().unwrap().edge_count)
+                + held(store.unresolved_refs_count().unwrap());
+            let largest = files.iter().map(|file| held(file.size)).max().unwrap_or(0);
+            drop(store);
+            let after: Files = tree
+                .iter()
+                .map(|(path, text)| (path.clone(), text.clone()))
+                .collect();
+            let converges = edge_projection(&db)
+                == fresh_edges(&format!("{name}-fresh-{at}"), &as_strs(&after));
+            runs.push(LaneRun {
+                counted,
+                budget,
+                input,
+                largest,
+                converges,
+            });
+        }
+        runs
+    }
+
+    /// [`lane_runs`] of one edit writing `edit`.
+    fn lane_run(name: &str, before: &Files, edit: &Files) -> LaneRun {
+        let edit = edit
+            .iter()
+            .map(|(path, text)| (path.clone(), Some(text.clone())))
+            .collect();
+        lane_runs(name, before, &[edit]).remove(0)
+    }
+
+    /// That the lanes' work stayed within their budget: past its limit by one
+    /// charge at most (a text's bytes), the limit [`LANE_WORK_PER_INPUT`]
+    /// times what they read and [`LANE_WORK_FLOOR`], and what they read no
+    /// more than four times what the index holds. A build with no budget
+    /// records none: what its tests count is held to the limit of what the
+    /// index holds.
+    #[track_caller]
+    fn assert_lanes_within_budget(name: &str, run: &LaneRun) {
+        let (work, read, limit, _) = run.budget.unwrap_or((
+            run.counted,
+            run.input,
+            LANE_WORK_PER_INPUT * run.input + LANE_WORK_FLOOR,
+            0,
+        ));
+        assert!(
+            work >= run.counted,
+            "{name}: the budget counted {work}, less than the {} steps and bytes kept",
+            run.counted
+        );
+        assert!(
+            read <= 4 * run.input,
+            "{name}: the lanes read {read} of an index holding {}",
+            run.input
+        );
+        assert!(
+            limit <= LANE_WORK_PER_INPUT * read + LANE_WORK_FLOOR,
+            "{name}: a limit of {limit} for {read} read"
+        );
+        assert!(
+            work <= limit + run.largest,
+            "{name}: {work} of work ({} steps and bytes kept) past the limit {limit} for {read} \
+             read (the index holds {})",
+            run.counted,
+            run.input
+        );
+    }
+
+    /// [`assert_lanes_within_budget`], the lanes stopping at the limit in the
+    /// lane `lane` (1: the one telling the files and sites, 2: the one
+    /// telling the sites of the declared-type lane's files) and the change's
+    /// files going whole, as a fresh index resolves them.
+    #[track_caller]
+    fn assert_lanes_fell_back_in(name: &str, run: &LaneRun, lane: u32) {
+        assert_lanes_within_budget(name, run);
+        assert_eq!(
+            run.budget.map(|budget| budget.3),
+            Some(lane),
+            "{name}: the lane that passed the budget"
+        );
+        assert!(
+            run.converges,
+            "{name}: the synced edges are not a fresh index's"
+        );
+    }
+
+    #[track_caller]
+    fn assert_lanes_fell_back(name: &str, run: &LaneRun) {
+        assert_lanes_fell_back_in(name, run, 1);
+    }
+
+    fn files(files: &[(&str, String)]) -> Files {
+        files
+            .iter()
+            .map(|(path, text)| ((*path).to_string(), text.clone()))
+            .collect()
+    }
+
+    /// `g::C0` gains `M_j`, as do `extra` classes `C_j_t` of each of `sets`
+    /// sets; `derived` classes `D_i` derive from `C0` in `d.h`.
+    fn gained_sets(sets: usize, extra: usize, derived: usize) -> (Files, Files) {
+        let mut before = String::from("namespace g {\nstruct C0 { void N(); };\n");
+        let mut after = String::from("namespace g {\nstruct C0 { void N();\n");
+        for j in 0..sets {
+            after.push_str(&format!("  void M{j:06}() {{}}\n"));
+        }
+        after.push_str("};\n");
+        for j in 0..sets {
+            for t in 0..extra {
+                before.push_str(&format!("struct C{j:06}_{t} {{ void N(); }};\n"));
+                after.push_str(&format!(
+                    "struct C{j:06}_{t} {{ void N(); void M{j:06}() {{}} }};\n"
+                ));
+            }
+        }
+        before.push_str("}\n");
+        after.push_str("}\n");
+        let mut d = String::from("#include \"g.h\"\nnamespace g {\n");
+        for i in 0..derived {
+            d.push_str(&format!("struct D{i:06} : C0 {{}};\n"));
+        }
+        d.push_str("}\n");
+        (
+            files(&[
+                ("g.h", before),
+                ("d.h", d),
+                (
+                    "walk.cc",
+                    "#include \"d.h\"\nvoid Walk() {\n}\n".to_string(),
+                ),
+            ]),
+            files(&[("g.h", after)]),
+        )
+    }
+
+    fn aliases_writing_many_targets(n: usize) -> (Files, Files) {
+        let k = n / 2;
+        let mut targets: String = (0..32).map(|w| format!("struct B{w} {{}};\n")).collect();
+        for i in 0..k {
+            targets.push_str(&format!("namespace a{i:06}{{class Iterator{{}};}}\n"));
+        }
+        let words: Vec<String> = (0..32).map(|w| format!("B{w}")).collect();
+        let aliases: String = (0..(k / 4).max(1))
+            .map(|i| format!("typedef Iterator<{}> A{i:06};\n", words.join(",")))
+            .collect();
+        let before = files(&[
+            ("new.h", "// none yet\n".to_string()),
+            ("a.h", aliases),
+            (
+                "walk.cc",
+                "#include \"a.h\"\nvoid Walk() {\n}\n".to_string(),
+            ),
+        ]);
+        (before, files(&[("new.h", targets)]))
+    }
+
+    /// The C/C++ lanes stop at their work budget, and the files the change
+    /// may reach go whole, where telling their references apart costs a
+    /// product of two inputs: an alias's owner spelling told for each other
+    /// target name the alias writes over every target path it ends.
+    #[test]
+    fn the_cpp_lanes_stop_at_their_budget_on_aliases_writing_many_target_names() {
+        let (before, after) = aliases_writing_many_targets(LANE_SIZES[0]);
+        let run = lane_run("cpp-budget-own32", &before, &after);
+        assert_lanes_fell_back("aliases writing 32 target names", &run);
+    }
+
+    fn sets_of_five(n: usize) -> (Files, Files) {
+        gained_sets(n, 4, n)
+    }
+
+    /// As above: sets of five classes gaining methods, each sharing a class
+    /// many classes derive from.
+    #[test]
+    fn the_cpp_lanes_stop_at_their_budget_on_sets_of_five_gained_classes() {
+        let (before, after) = sets_of_five(LANE_SIZES[1]);
+        let run = lane_run("cpp-budget-gshare5", &before, &after);
+        assert_lanes_fell_back("sets of five classes", &run);
+    }
+
+    fn few_sets_of_five(n: usize) -> (Files, Files) {
+        gained_sets((n / 32).max(1), 4, n)
+    }
+
+    /// As above: few sets of five, with many classes deriving from the
+    /// class they share.
+    #[test]
+    fn the_cpp_lanes_stop_at_their_budget_on_few_sets_of_five_over_many_derived() {
+        let (before, after) = few_sets_of_five(LANE_SIZES[2]);
+        let run = lane_run("cpp-budget-gshare5m", &before, &after);
+        assert_lanes_fell_back("few sets of five, many derived", &run);
+    }
+
+    fn class_sets_reading_one_file(n: usize) -> (Files, Files) {
+        let sets = (n / 16).max(1);
+        let mut before = String::from("namespace g {\nstruct C0 { void N(); };\n}\n");
+        let mut after = String::from("namespace g {\nstruct C0 { void N();\n");
+        for j in 0..sets {
+            after.push_str(&format!("  void M{j:06}() {{}}\n"));
+        }
+        after.push_str("};\n}\n");
+        for j in 0..sets {
+            before.push_str(&format!(
+                "namespace h{j:06} {{ struct C {{ void N(); }}; }}\n"
+            ));
+            after.push_str(&format!(
+                "namespace h{j:06} {{ struct C {{ void N(); void M{j:06}() {{}} }}; }}\n"
+            ));
+        }
+        let mut aliases = String::from("#include \"g.h\"\n");
+        let mut walk = String::from("#include \"a.h\"\nvoid Walk() {\n");
+        for i in 0..n {
+            aliases.push_str(&format!("typedef g::C0 A{i:06};\n"));
+            walk.push_str(&format!("  A{i:06}* a{i:06} = nullptr;\n"));
+        }
+        for j in 0..sets {
+            walk.push_str(&format!("  a000000->M{j:06}();\n"));
+        }
+        walk.push_str("}\n");
+        let before = files(&[("g.h", before), ("a.h", aliases), ("walk.cc", walk)]);
+        (before, files(&[("g.h", after)]))
+    }
+
+    /// As above: many class sets reading one file's lines that write a name
+    /// their shared closure opens.
+    #[test]
+    fn the_cpp_lanes_stop_at_their_budget_on_many_class_sets_reading_one_file() {
+        let (before, after) = class_sets_reading_one_file(LANE_SIZES[3]);
+        let run = lane_run("cpp-budget-sets2", &before, &after);
+        assert_lanes_fell_back("class sets reading one file", &run);
+    }
+
+    fn sets_joined_loosely(n: usize) -> (Files, Files) {
+        let mut before = String::from("namespace g {\nstruct C0 { void N(); };\n");
+        let mut after = String::from("namespace g {\nstruct C0 { void N();\n");
+        for i in 0..n {
+            after.push_str(&format!("  void M{i:06}() {{}}\n"));
+        }
+        after.push_str("};\n");
+        let mut names = String::from("#include \"g.h\"\nnamespace h {\n");
+        for i in 0..n {
+            before.push_str(&format!("struct C{i:06} : C0 {{ void N(); }};\n"));
+            after.push_str(&format!(
+                "struct C{i:06} : C0 {{ void N(); void M{i:06}() {{}} }};\n"
+            ));
+            names.push_str(&format!("struct C{i:06} {{}};\n"));
+        }
+        before.push_str("}\n");
+        after.push_str("}\n");
+        let bases: Vec<String> = (0..n).map(|i| format!("h::C{i:06}")).collect();
+        names.push_str(&format!("}}\nstruct E : {} {{}};\n", bases.join(", ")));
+        for i in 0..n {
+            names.push_str(&format!("struct F{i:06} : E {{}};\n"));
+        }
+        let before = files(&[
+            ("g.h", before),
+            ("h.h", names),
+            (
+                "walk.cc",
+                "#include \"h.h\"\nvoid Walk() {\n}\n".to_string(),
+            ),
+        ]);
+        (before, files(&[("g.h", after)]))
+    }
+
+    /// As above: each set's other class with a namesake whose base joins it
+    /// loosely.
+    #[test]
+    fn the_cpp_lanes_stop_at_their_budget_on_sets_joined_loosely() {
+        let (before, after) = sets_joined_loosely(LANE_SIZES[4]);
+        let run = lane_run("cpp-budget-gsharel", &before, &after);
+        assert_lanes_fell_back("sets joined loosely", &run);
+    }
+
+    fn chain_of_gained_classes(n: usize) -> (Files, Files) {
+        let mut before = String::from("namespace g {\nstruct C000000 { void N(); };\n");
+        let mut after =
+            String::from("namespace g {\nstruct C000000 { void N(); void M000000() {} };\n");
+        for i in 1..n {
+            before.push_str(&format!(
+                "struct C{i:06} : C{:06} {{ void N(); }};\n",
+                i - 1
+            ));
+            after.push_str(&format!(
+                "struct C{i:06} : C{:06} {{ void N(); void M{i:06}() {{}} }};\n",
+                i - 1
+            ));
+        }
+        before.push_str("}\n");
+        after.push_str("}\n");
+        let before = files(&[
+            ("g.h", before),
+            (
+                "walk.cc",
+                "#include \"g.h\"\nvoid Walk() {\n}\n".to_string(),
+            ),
+        ]);
+        (before, files(&[("g.h", after)]))
+    }
+
+    /// As above: a chain of classes each gaining its own method.
+    #[test]
+    fn the_cpp_lanes_stop_at_their_budget_on_a_chain_of_gained_classes() {
+        let (before, after) = chain_of_gained_classes(LANE_SIZES[5]);
+        let run = lane_run("cpp-budget-gchain", &before, &after);
+        assert_lanes_fell_back("a chain of gained classes", &run);
+    }
+
+    fn namesakes_each_gaining(n: usize) -> (Files, Files) {
+        let k = n / 2;
+        let mut before = String::new();
+        let mut after = String::new();
+        let mut aliases = String::from("#include \"g.h\"\n");
+        for i in 0..k {
+            before.push_str(&format!(
+                "namespace e{i:06} {{\nclass Iterator {{ public: void N(); }};\n}}\n"
+            ));
+            after.push_str(&format!(
+                "namespace e{i:06} {{\nclass Iterator {{ public: void N(); void M{i:06}() {{}} }};\n}}\n"
+            ));
+            aliases.push_str(&format!("typedef Iterator A{i:06};\n"));
+        }
+        let before = files(&[
+            ("g.h", before),
+            ("a.h", aliases),
+            (
+                "walk.cc",
+                "#include \"a.h\"\nvoid Walk() {\n}\n".to_string(),
+            ),
+        ]);
+        (before, files(&[("g.h", after)]))
+    }
+
+    /// As above: classes of one name each gaining its own method, with many
+    /// aliases of the name.
+    #[test]
+    fn the_cpp_lanes_stop_at_their_budget_on_namesakes_each_gaining_a_method() {
+        let (before, after) = namesakes_each_gaining(LANE_SIZES[6]);
+        let run = lane_run("cpp-budget-gnamesakes", &before, &after);
+        assert_lanes_fell_back("namesakes each gaining a method", &run);
+    }
+
+    /// As above, past the files the change reaches: a class comes 250
+    /// namespaces deep, and a walker as deep elsewhere calls through it in
+    /// each of its 400 functions, so the lanes pass their budget telling its
+    /// sites, each site's lookups reading the 250 scopes around it.
+    #[test]
+    fn the_cpp_lanes_stop_at_their_budget_telling_sites_deep_in_namespaces() {
+        let class = format!(
+            "namespace {} {{\nclass T {{ public: void Next() {{}} }};\n}}\n",
+            vec!["a"; 250].join("::")
+        );
+        let mut walker = format!(
+            "#include \"deep.h\"\nnamespace {} {{\n",
+            vec!["q"; 250].join("::")
+        );
+        for at in 0..400 {
+            walker.push_str(&format!(
+                "void W{at:06}() {{ T* it = nullptr; it->Next(); }}\n"
+            ));
+        }
+        walker.push_str("}\n");
+        let before = files(&[("deep.h", "// none yet\n".to_string()), ("walk.cc", walker)]);
+        let run = lane_run(
+            "cpp-budget-deepsites",
+            &before,
+            &files(&[("deep.h", class)]),
+        );
+        assert_lanes_fell_back_in("sites deep in namespaces", &run, 2);
+    }
+
+    /// A small tree written as rocksdb writes its classes: a slice, a status,
+    /// an iterator interface and a database with its implementation, read
+    /// through declared, held and `auto` receivers, aliases and bases.
+    fn rocksdb_shaped() -> Files {
+        files(&[
+            (
+                "include/rocksdb/slice.h",
+                "#pragma once\n#include <string>\nnamespace rocksdb {\nclass Slice {\n public:\n  \
+                 Slice() : data_(\"\"), size_(0) {}\n  const char* data() const { return data_; }\n  \
+                 size_t size() const { return size_; }\n  bool empty() const { return size_ == 0; }\n  \
+                 std::string ToString() const { return std::string(data_, size_); }\n\n private:\n  \
+                 const char* data_;\n  size_t size_;\n};\ntypedef Slice Key;\n}  // namespace rocksdb\n"
+                    .to_string(),
+            ),
+            (
+                "include/rocksdb/status.h",
+                "#pragma once\nnamespace rocksdb {\nclass Status {\n public:\n  bool ok() const { return \
+                 code_ == 0; }\n  static Status OK() { return Status(); }\n  bool IsNotFound() const { \
+                 return code_ == 1; }\n\n private:\n  int code_ = 0;\n};\n}  // namespace rocksdb\n"
+                    .to_string(),
+            ),
+            (
+                "include/rocksdb/iterator.h",
+                "#pragma once\n#include \"rocksdb/slice.h\"\n#include \"rocksdb/status.h\"\nnamespace \
+                 rocksdb {\nclass Iterator {\n public:\n  virtual ~Iterator() {}\n  virtual bool Valid() \
+                 const = 0;\n  virtual void SeekToFirst() = 0;\n  virtual void Next() = 0;\n  virtual \
+                 Slice key() const = 0;\n  virtual Status status() const = 0;\n};\n}  // namespace \
+                 rocksdb\n"
+                    .to_string(),
+            ),
+            (
+                "include/rocksdb/db.h",
+                "#pragma once\n#include <string>\n#include \"rocksdb/iterator.h\"\nnamespace rocksdb {\n\
+                 class DB {\n public:\n  virtual ~DB() {}\n  virtual Status Get(const Slice& key, \
+                 std::string* value) = 0;\n  virtual Iterator* NewIterator() = 0;\n};\n}  // namespace \
+                 rocksdb\n"
+                    .to_string(),
+            ),
+            (
+                "db/db_impl.h",
+                "#pragma once\n#include <memory>\n#include <vector>\n#include \"rocksdb/db.h\"\nnamespace \
+                 rocksdb {\nclass DBImpl : public DB {\n public:\n  Status Get(const Slice& key, \
+                 std::string* value) override;\n  Iterator* NewIterator() override;\n  void \
+                 Scan(std::vector<Slice>* keys);\n\n private:\n  Slice name_;\n  \
+                 std::unique_ptr<Iterator> cursor_;\n};\n}  // namespace rocksdb\n"
+                    .to_string(),
+            ),
+            (
+                "db/db_impl.cc",
+                "#include \"db/db_impl.h\"\n#include \"db/db_iter.h\"\nnamespace rocksdb {\nStatus \
+                 DBImpl::Get(const Slice& key, std::string* value) {\n  if (key.empty()) {\n    return \
+                 Status::OK();\n  }\n  *value = key.ToString();\n  Status s = Status::OK();\n  if \
+                 (!s.ok()) {\n    return s;\n  }\n  return s;\n}\n\nIterator* DBImpl::NewIterator() { \
+                 return new DBIter(); }\n\nvoid DBImpl::Scan(std::vector<Slice>* keys) {\n  \
+                 std::unique_ptr<Iterator> it(NewIterator());\n  for (it->SeekToFirst(); it->Valid(); \
+                 it->Next()) {\n    keys->push_back(it->key());\n  }\n  for (auto& k : *keys) {\n    \
+                 k.size();\n  }\n  cursor_->Next();\n  name_.data();\n}\n}  // namespace rocksdb\n"
+                    .to_string(),
+            ),
+            (
+                "db/db_iter.h",
+                "#pragma once\n#include \"rocksdb/iterator.h\"\nnamespace rocksdb {\nclass DBIter : \
+                 public Iterator {\n public:\n  bool Valid() const override { return valid_; }\n  void \
+                 SeekToFirst() override;\n  void Next() override;\n  Slice key() const override { return \
+                 key_; }\n  Status status() const override { return status_; }\n\n private:\n  bool \
+                 valid_ = false;\n  Slice key_;\n  Status status_;\n};\n}  // namespace rocksdb\n"
+                    .to_string(),
+            ),
+            (
+                "db/db_iter.cc",
+                "#include \"db/db_iter.h\"\nnamespace rocksdb {\nvoid DBIter::SeekToFirst() {\n  valid_ \
+                 = !key_.empty();\n}\n\nvoid DBIter::Next() {\n  Key k = key_;\n  valid_ = k.size() > \
+                 0;\n  status_.ok();\n}\n}  // namespace rocksdb\n"
+                    .to_string(),
+            ),
+            (
+                "table/block.cc",
+                "#include \"rocksdb/slice.h\"\n#include \"rocksdb/status.h\"\nnamespace rocksdb {\nint \
+                 BlockSize(const Slice* s, Status* st) {\n  if (!st->ok()) {\n    return 0;\n  }\n  \
+                 return static_cast<int>(s->size());\n}\n}  // namespace rocksdb\n"
+                    .to_string(),
+            ),
+            (
+                "r2probe/probe.h",
+                "namespace rocksdb {\nclass R2Probe {\n public:\n  void Prev() {}\n};\n}  // namespace \
+                 rocksdb\n"
+                    .to_string(),
+            ),
+            (
+                "r2probe/use.cc",
+                "#include <memory>\n#include \"r2probe/probe.h\"\nnamespace rocksdb {\nint \
+                 UseDeclared(R2Probe* probe) {\n  return probe->size();\n}\nint UseHeld() {\n  \
+                 std::unique_ptr<R2Probe> probe;\n  return probe->size();\n}\n}  // namespace rocksdb\n"
+                    .to_string(),
+            ),
+        ])
+    }
+
+    /// The C/C++ lanes stay within their work budget on the edits the lanes'
+    /// performance is measured by on rocksdb (a method added to the class the
+    /// most files include, classes of its names coming in other namespaces
+    /// and going, a class of the most mentioned name coming, a probe class
+    /// gaining a method its parked calls wait for, a comment), each made and
+    /// taken back on a tree written as rocksdb writes its classes: no file
+    /// goes whole for the budget, and each sync leaves a fresh index's edges.
+    #[test]
+    fn the_cpp_lanes_stay_within_their_budget_on_a_rocksdb_shaped_tree() {
+        let before = rocksdb_shaped();
+        let text = |path: &str| -> String {
+            before
+                .iter()
+                .find(|(file, _)| file == path)
+                .map(|(_, text)| text.clone())
+                .unwrap()
+        };
+        let edit = |path: &str, old: &str, new: &str| -> Vec<(String, Option<String>)> {
+            let original = text(path);
+            assert_eq!(original.matches(old).count(), 1, "{old:?} in {path}");
+            vec![(path.to_string(), Some(original.replacen(old, new, 1)))]
+        };
+        let back = |path: &str| vec![(path.to_string(), Some(text(path)))];
+        let probe = |namespace: &str, classes: &[&str]| -> Vec<(String, Option<String>)> {
+            let mut header = format!("namespace rocksdb {{\nnamespace {namespace} {{\n");
+            for class in classes {
+                header.push_str(&format!(
+                    "class {class} {{\n public:\n  void R2Probe() {{}}\n}};\n"
+                ));
+            }
+            header.push_str("}\n}\n");
+            vec![("db/r2_probe.h".to_string(), Some(header))]
+        };
+        let gone = vec![("db/r2_probe.h".to_string(), None)];
+        let slice = "include/rocksdb/slice.h";
+        let edits = vec![
+            edit(
+                slice,
+                " public:\n",
+                " public:\n  int get() const { return 0; }\n",
+            ),
+            back(slice),
+            probe(
+                "r2probe",
+                &["Slice", "Status", "Options", "Iterator", "Env", "DB"],
+            ),
+            gone.clone(),
+            probe("blob_db", &["Slice"]),
+            gone.clone(),
+            probe("log", &["Slice"]),
+            gone,
+            edit(
+                "table/block.cc",
+                "namespace rocksdb {\n",
+                "namespace rocksdb {\nnamespace cgprobe {\nclass Slice {\n public:\n  void Probe() \
+                 {}\n};\n}  // namespace cgprobe\n",
+            ),
+            back("table/block.cc"),
+            edit(
+                "r2probe/probe.h",
+                "  void Prev() {}\n",
+                "  void Prev() {}\n  int size() const { return 0; }\n",
+            ),
+            back("r2probe/probe.h"),
+            edit(
+                "db/db_iter.cc",
+                "namespace rocksdb {\n",
+                "// a comment\nnamespace rocksdb {\n",
+            ),
+            back("db/db_iter.cc"),
+        ];
+        let runs = lane_runs("cpp-budget-rocksdb-shaped", &before, &edits);
+        for (at, run) in runs.iter().enumerate() {
+            let name = format!("edit {at}");
+            assert_lanes_within_budget(&name, run);
+            assert_eq!(
+                run.budget.map(|budget| budget.3),
+                Some(0),
+                "{name}: the lane that passed the budget"
+            );
+            assert!(
+                run.converges,
+                "{name}: the synced edges are not a fresh index's"
+            );
+        }
+    }
+
     #[test]
     fn unchanged_file_hash_is_not_reindexed() {
         let dir = TestDir::new("watch-skip");

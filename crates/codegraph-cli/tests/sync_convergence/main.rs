@@ -31,6 +31,7 @@ mod support;
 
 mod c_preparse_cases;
 mod cases;
+mod cpp_budget;
 mod escalation;
 #[cfg(unix)]
 mod literal;
