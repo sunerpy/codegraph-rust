@@ -251,6 +251,62 @@ fn the_first_python_base_listed_with_the_member_is_the_one_self_reaches() {
     );
 }
 
+/// Python looks `self.m` up in the class's method resolution order (C3),
+/// which finishes a base's own bases before the next base: `C(A, B)` with
+/// `A(X)` reaches `X.m` before `B.m`, though `B` is one level nearer.
+#[test]
+fn python_self_reaches_a_bases_own_base_before_the_next_base() {
+    let indexed = one_file(
+        "left.py",
+        "class B:\n    def m(self):\n        return \"b\"\n\nclass X:\n    def m(self):\n        return \"x\"\n\nclass A(X):\n    pass\n\nclass C(A, B):\n    def run(self):\n        return self.m()\n",
+    );
+    let graph = indexed.graph();
+    assert_eq!(
+        scored_callees_in(graph, "C::run"),
+        ["X::m@left.py 0.9 exact-match"],
+        "{}",
+        graph.report()
+    );
+}
+
+/// A diamond, `D(B, C)` with `B(A)` and `C(A)`: the order is `D, B, C, A`,
+/// so `C`'s override wins over the shared base's method.
+#[test]
+fn a_python_diamond_reaches_the_override_before_the_shared_base() {
+    let indexed = one_file(
+        "diamond.py",
+        "class A:\n    def m(self):\n        return \"a\"\n\nclass B(A):\n    pass\n\nclass C(A):\n    def m(self):\n        return \"c\"\n\nclass D(B, C):\n    def run(self):\n        return self.m()\n",
+    );
+    let graph = indexed.graph();
+    assert_eq!(
+        scored_callees_in(graph, "D::run"),
+        ["C::m@diamond.py 0.9 exact-match"],
+        "{}",
+        graph.report()
+    );
+}
+
+/// `Z(X, Y)` with `Y(X)` has no consistent order (Python refuses the
+/// class): the walk does not guess one, and the call keeps the ranking's
+/// answer, the nearer sibling's, at its guessed confidence.
+#[test]
+fn a_python_class_with_no_consistent_order_keeps_the_ranking() {
+    let indexed = one_file(
+        "bad.py",
+        &format!(
+            "class X:\n    def m(self):\n        return \"x\"\n{}\n\nclass Y(X):\n    pass\n\nclass Z(X, Y):\n    def run(self):\n        return self.m()\n\nclass Sib:\n    def m(self):\n        return \"sib\"\n",
+            filler("#")
+        ),
+    );
+    let graph = indexed.graph();
+    assert_eq!(
+        scored_callees_in(graph, "Z::run"),
+        ["Sib::m@bad.py 0.4 exact-match"],
+        "{}",
+        graph.report()
+    );
+}
+
 /// Upstream "Java: a class further up that implements the member wins over
 /// an interface that only declares it". The ranking reached the same method
 /// by proximity; the walk decides it.

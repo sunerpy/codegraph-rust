@@ -1104,3 +1104,371 @@ fn an_owners_members_read_by_scan_and_by_chain_agree() {
         }
     }
 }
+
+// ---- Python's method resolution order ---------------------------------------
+
+/// The line of `Caller::run`, the call `self.m()` at column 31.
+const PY_RUN: &str = "    def run(self): return self.m()";
+
+/// Python classes in `M.py`, each with its bases in the order its head
+/// writes them (edges by qualified name); `declaring` declare `m`, each in
+/// its class's line; `Caller` has `bases` and its `run` calls `self.m()`.
+fn python_mro(classes: &[(&str, &[&str])], declaring: &[&str], bases: &[&str]) -> Ctx {
+    let p = Language::Python;
+    let mut text = String::new();
+    let mut ctx = Ctx::default();
+    for (line, (name, _)) in classes.iter().enumerate() {
+        let line = line as i64 + 1;
+        text.push_str(&format!("class {name}: pass\n"));
+        ctx = ctx.with(node(NodeKind::Class, name, "M.py", (line, line), p));
+        if declaring.contains(name) {
+            ctx = ctx.with(node(
+                NodeKind::Method,
+                &format!("{name}::m"),
+                "M.py",
+                (line, line),
+                p,
+            ));
+        }
+    }
+    let at = classes.len() as i64 + 1;
+    text.push_str(&format!("class Caller:\n{PY_RUN}\n"));
+    ctx = ctx
+        .file("M.py", &text)
+        .with(node(NodeKind::Class, "Caller", "M.py", (at, at + 1), p))
+        .with(node(
+            NodeKind::Method,
+            "Caller::run",
+            "M.py",
+            (at + 1, at + 1),
+            p,
+        ));
+    for (name, supers) in classes {
+        for base in *supers {
+            ctx = ctx.extends(name, base);
+        }
+    }
+    for base in bases {
+        ctx = ctx.extends("Caller", base);
+    }
+    ctx
+}
+
+fn python_answer(ctx: &Ctx) -> Vec<Option<String>> {
+    let line = ctx.named("Caller::run").start_line;
+    let reference = call(ctx, "Caller::run", "m", line, 31);
+    walk_answer(ctx, &reference)
+}
+
+fn both(answer: &str) -> Vec<Option<String>> {
+    vec![Some(answer.to_string()); 2]
+}
+
+#[test]
+fn python_climbs_its_bases_in_method_resolution_order() {
+    // `Caller(A, B)` with `A(X)`: Caller, A, X, B.
+    let ctx = python_mro(
+        &[("B", &[]), ("X", &[]), ("A", &["X"])],
+        &["B", "X"],
+        &["A", "B"],
+    );
+    assert_eq!(python_answer(&ctx), both("X::m"));
+    // The diamond `Caller(B, C)`, `B(A)`, `C(A)`: Caller, B, C, A.
+    let ctx = python_mro(
+        &[("A", &[]), ("B", &["A"]), ("C", &["A"])],
+        &["A", "C"],
+        &["B", "C"],
+    );
+    assert_eq!(python_answer(&ctx), both("C::m"));
+    // The shared base answers when no override comes before it.
+    let ctx = python_mro(
+        &[("A", &[]), ("B", &["A"]), ("C", &["A"])],
+        &["A"],
+        &["B", "C"],
+    );
+    assert_eq!(python_answer(&ctx), both("A::m"));
+    // Java keeps the breadth-first walk: the interface's class one level
+    // nearer answers first.
+    let mut ctx = python_mro(
+        &[("B", &[]), ("X", &[]), ("A", &["X"])],
+        &["B", "X"],
+        &["A", "B"],
+    );
+    for node in &mut ctx.nodes {
+        node.language = Language::Java;
+    }
+    let line = ctx.named("Caller::run").start_line;
+    let reference = call(&ctx, "Caller::run", "m", line, 31);
+    assert_eq!(walk_answer(&ctx, &reference), both("B::m"));
+}
+
+#[test]
+fn a_python_order_that_cannot_be_formed_leaves_the_call_to_the_ranking() {
+    // `Caller(X, Y)` with `Y(X)`: X must come before and after Y.
+    let ctx = python_mro(&[("X", &[]), ("Y", &["X"])], &["X"], &["X", "Y"]);
+    assert_eq!(python_answer(&ctx), [None, None]);
+    // A cycle above the class: `A(B)`, `B(A)`.
+    let ctx = python_mro(&[("A", &["B"]), ("B", &["A"])], &["B"], &["A"]);
+    assert_eq!(python_answer(&ctx), [None, None]);
+    // The class's own member answers whatever its bases are.
+    let mut ctx = python_mro(&[("X", &[]), ("Y", &["X"])], &["X"], &["X", "Y"]);
+    ctx = ctx.with(node(
+        NodeKind::Method,
+        "Caller::m",
+        "M.py",
+        (3, 3),
+        Language::Python,
+    ));
+    assert_eq!(python_answer(&ctx), both("Caller::m"));
+}
+
+#[test]
+fn python_bases_past_the_budget_leave_the_call_to_the_ranking() {
+    for (n, answers) in [(WALK_BUDGET, true), (WALK_BUDGET + 1, false)] {
+        let names: Vec<String> = (0..n).map(|i| format!("B{i}")).collect();
+        let classes: Vec<(&str, &[&str])> =
+            names.iter().map(|name| (name.as_str(), &[][..])).collect();
+        let bases: Vec<&str> = names.iter().map(String::as_str).collect();
+        let ctx = python_mro(&classes, &["B0"], &bases);
+        let expected = if answers {
+            both("B0::m")
+        } else {
+            vec![None, None]
+        };
+        assert_eq!(python_answer(&ctx), expected, "{n} bases");
+    }
+}
+
+/// Textbook C3 over the supertypes a walk reads: the types at most
+/// [`SUPERTYPE_LEVELS`] edges up, those at the last level read as having no
+/// bases. `None` for no consistent order or a cycle.
+fn oracle_mro(ctx: &Ctx, start: &str) -> Option<Vec<String>> {
+    let mut depth: HashMap<String, usize> = HashMap::from([(start.to_string(), 0)]);
+    let mut frontier = vec![start.to_string()];
+    for level in 1..=SUPERTYPE_LEVELS {
+        let mut next = Vec::new();
+        for id in &frontier {
+            for to in ctx.supertypes.get(id).into_iter().flatten() {
+                if !depth.contains_key(to) {
+                    depth.insert(to.clone(), level);
+                    next.push(to.clone());
+                }
+            }
+        }
+        frontier = next;
+    }
+    fn linearize(
+        ctx: &Ctx,
+        depth: &HashMap<String, usize>,
+        id: &str,
+        active: &mut Vec<String>,
+    ) -> Option<Vec<String>> {
+        if active.iter().any(|seen| seen == id) {
+            return None;
+        }
+        let mut bases: Vec<String> = Vec::new();
+        if depth[id] < SUPERTYPE_LEVELS {
+            for to in ctx.supertypes.get(id).into_iter().flatten() {
+                if !bases.contains(to) {
+                    bases.push(to.clone());
+                }
+            }
+        }
+        active.push(id.to_string());
+        let mut seqs: Vec<Vec<String>> = Vec::new();
+        for base in &bases {
+            seqs.push(linearize(ctx, depth, base, active)?);
+        }
+        active.pop();
+        seqs.push(bases);
+        let mut out = vec![id.to_string()];
+        loop {
+            seqs.retain(|seq| !seq.is_empty());
+            if seqs.is_empty() {
+                return Some(out);
+            }
+            let head = seqs
+                .iter()
+                .map(|seq| seq[0].clone())
+                .find(|head| !seqs.iter().any(|seq| seq[1..].contains(head)))?;
+            for seq in &mut seqs {
+                if seq[0] == head {
+                    seq.remove(0);
+                }
+            }
+            out.push(head);
+        }
+    }
+    linearize(ctx, &depth, start, &mut Vec::new())
+}
+
+#[test]
+fn the_python_order_agrees_with_textbook_c3() {
+    let p = Language::Python;
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let (mut answered, mut declined, mut differs_from_breadth) = (0, 0, 0);
+    for _ in 0..3000 {
+        let types = 2 + rng.below(14);
+        let mut ctx = Ctx::default().file("M.py", &format!("class Caller:\n{PY_RUN}\n"));
+        ctx = ctx
+            .with(node(NodeKind::Class, "Caller", "M.py", (1, 2), p))
+            .with(node(NodeKind::Method, "Caller::run", "M.py", (2, 2), p));
+        let caller = ctx.named("Caller").id.clone();
+        for t in 0..types {
+            let mut class = node(NodeKind::Class, &format!("T{t}"), "N.py", (1, 1), p);
+            class.id = format!("type:{t}");
+            ctx = ctx.with(class);
+            if rng.below(3) == 0 {
+                let mut member = node(NodeKind::Method, &format!("T{t}::m"), "N.py", (1, 1), p);
+                member.id = format!("member:{t}");
+                member.is_abstract = rng.below(5) == 0;
+                ctx = ctx.with(member);
+            }
+        }
+        // Mostly edges to later types, so most orders can be formed; a few
+        // back edges make cycles and conflicts.
+        let mut from: Vec<String> = vec![caller.clone()];
+        from.extend((0..types).map(|t| format!("type:{t}")));
+        for (at, id) in from.iter().enumerate() {
+            let mut bases: Vec<String> = Vec::new();
+            for _ in 0..rng.below(4) {
+                let to = if at > 0 && rng.below(8) == 0 {
+                    rng.below(types)
+                } else {
+                    (at + rng.below(types)).min(types - 1)
+                };
+                let to = format!("type:{to}");
+                if &to != id && !bases.contains(&to) {
+                    bases.push(to);
+                }
+            }
+            if !bases.is_empty() {
+                ctx.supertypes.insert(id.clone(), bases);
+            }
+        }
+        let expected = oracle_mro(&ctx, &caller).and_then(|order| {
+            let members: Vec<&Node> = order[1..]
+                .iter()
+                .filter_map(|id| {
+                    let t = id.strip_prefix("type:")?;
+                    ctx.nodes.iter().find(|n| n.id == format!("member:{t}"))
+                })
+                .collect();
+            members
+                .iter()
+                .find(|member| !member.is_abstract)
+                .or(members.first())
+                .map(|member| member.qualified_name.clone())
+        });
+        let breadth_first = {
+            // What the breadth-first order of the same types would take.
+            let mut seen = vec![caller.clone()];
+            let mut frontier = vec![caller.clone()];
+            for _ in 0..SUPERTYPE_LEVELS {
+                let mut next = Vec::new();
+                for id in &frontier {
+                    for to in ctx.supertypes.get(id).into_iter().flatten() {
+                        if !seen.contains(to) {
+                            seen.push(to.clone());
+                            next.push(to.clone());
+                        }
+                    }
+                }
+                frontier = next;
+            }
+            let members: Vec<&Node> = seen[1..]
+                .iter()
+                .filter_map(|id| {
+                    let t = id.strip_prefix("type:")?;
+                    ctx.nodes.iter().find(|n| n.id == format!("member:{t}"))
+                })
+                .collect();
+            members
+                .iter()
+                .find(|member| !member.is_abstract)
+                .or(members.first())
+                .map(|member| member.qualified_name.clone())
+        };
+        let reference = call(&ctx, "Caller::run", "m", 2, 31);
+        for candidates in both_orders(&ctx, "m") {
+            for forced in [false, true] {
+                FORCE_MEMBER_SIDE.with(|force| force.set(Some(forced)));
+                let answer = match_enclosing_scope_member(&reference, &candidates, &ctx)
+                    .map(|n| n.qualified_name.clone());
+                assert_eq!(answer, expected, "{:?}", ctx.supertypes);
+            }
+            FORCE_MEMBER_SIDE.with(|force| force.set(None));
+        }
+        if expected.is_some() {
+            answered += 1;
+        } else {
+            declined += 1;
+        }
+        differs_from_breadth += usize::from(expected.is_some() && expected != breadth_first);
+    }
+    assert!(
+        answered > 600 && declined > 300 && differs_from_breadth > 30,
+        "{answered} answered, {declined} declined, {differs_from_breadth} differ from breadth first"
+    );
+}
+
+/// Layers of `width` classes, each extending every class of the layer
+/// above, under a caller extending the first layer: the order is formed in
+/// steps bounded by the types and edges read.
+#[test]
+fn the_python_order_is_formed_in_steps_bounded_by_its_input() {
+    let p = Language::Python;
+    for width in [4, 8, 16, 32] {
+        let mut ctx = Ctx::default().file("L.py", &format!("class Caller:\n{PY_RUN}\n"));
+        ctx = ctx
+            .with(node(NodeKind::Class, "Caller", "L.py", (1, 2), p))
+            .with(node(NodeKind::Method, "Caller::run", "L.py", (2, 2), p));
+        for level in 0..SUPERTYPE_LEVELS {
+            for i in 0..width {
+                ctx = ctx.with(node(
+                    NodeKind::Class,
+                    &format!("L{level}x{i}"),
+                    "N.py",
+                    (1, 1),
+                    p,
+                ));
+            }
+        }
+        let last = SUPERTYPE_LEVELS - 1;
+        ctx = ctx.with(node(
+            NodeKind::Method,
+            &format!("L{last}x{}::m", width - 1),
+            "N.py",
+            (1, 1),
+            p,
+        ));
+        for i in 0..width {
+            ctx = ctx.extends("Caller", &format!("L0x{i}"));
+        }
+        for level in 1..SUPERTYPE_LEVELS {
+            for i in 0..width {
+                for j in 0..width {
+                    ctx = ctx.extends(&format!("L{}x{i}", level - 1), &format!("L{level}x{j}"));
+                }
+            }
+        }
+        let reference = call(&ctx, "Caller::run", "m", 2, 31);
+        let [candidates, _] = both_orders(&ctx, "m");
+        reset_steps();
+        let answer = match_enclosing_scope_member(&reference, &candidates, &ctx);
+        assert_eq!(
+            answer.map(|node| node.qualified_name.clone()),
+            Some(format!("L{last}x{}::m", width - 1))
+        );
+        let types = SUPERTYPE_LEVELS * width;
+        let edges = width + (SUPERTYPE_LEVELS - 1) * width * width;
+        // Each type's order is merged from its bases' once: the merge reads
+        // each base's order and its own list a bounded number of times.
+        let bound = 8 * types * (edges + types) + 5 * RECEIVER_WINDOW + 256;
+        assert!(
+            steps() <= bound,
+            "width {width}: {} steps, bound {bound}",
+            steps()
+        );
+    }
+}
