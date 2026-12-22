@@ -1849,11 +1849,11 @@ changed file, or whose reference names a type that came, went or was renamed,
 and the moved types of the dependents re-resolved whole or at sites that hold
 a reference to a supertype, as a Python import whose module now re-exports
 another class), and compares each with what it held before, in the order the walk reads them,
-on every sync that changes a file, whether or not a head moved (two import
-aliases swapped in a file leave its heads and the set of its supertypes and
-reverse their order); a dependent re-resolved whole moves a type when its
-targets differ in that order. What the changed files themselves move is read
-once a sync, however many times the dependents are compared. The types whose
+whenever a seed moved; a type whose targets keep their nodes and move their order
+is a seed (two import aliases swapped in a changed file, or a barrel swapping
+two names a whole dependent's head writes, leave its heads and the set of its
+supertypes and reverse their order). What the changed files themselves move is
+read once a sync, however many times the dependents are compared. The types whose
 direct supertypes differ, and those below one along the stored edges and the
 new ones (so a head naming its base through an import alias is reached), as
 many edges as their own walk climbs levels (five for Python, whose walk also

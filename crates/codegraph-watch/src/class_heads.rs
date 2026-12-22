@@ -1110,23 +1110,6 @@ pub(crate) fn class_head_refresh(
         refresh.names = names;
         refresh.sites = sites;
         instance_classes.extend(python_receivers);
-    } else {
-        // No seed: a changed file's type whose head and set of supertypes
-        // read as before may still list them in another order (two import
-        // aliases swapped), which moves the walk below it. The walks compare
-        // the changed files' types in order on every sync.
-        refresh.sites.extend(walks::walk_retry_sites(
-            store,
-            changes,
-            &walks::WalkInputs {
-                resolver,
-                unchanged: &unchanged,
-                stored_refs,
-                refs_of,
-                moved: &[],
-                memo: &refresh.walk_memo,
-            },
-        )?);
     }
     if !instance_classes.is_empty() {
         let aliases = match aliases {
