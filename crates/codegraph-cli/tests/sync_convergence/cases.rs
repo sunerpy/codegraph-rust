@@ -12388,6 +12388,39 @@ pub fn typescript_this_call_follows_a_barrel_swapping_back_the_names_a_class_imp
     .edge_after("method W::run", "calls", "method X::m")
 }
 
+const ENCLOSING_SWAP_TS_X_EDITED: &str = "export interface X {\n  m(): string;\n}\n// edited\n";
+const ENCLOSING_SWAP_TS_Y_EDITED: &str = "export interface Y {\n  m(): string;\n}\n// edited\n";
+
+/// The barrel swap of [`typescript_this_call_follows_a_barrel_swapping_the_names_an_interface_extends`]
+/// in the sync that also edits `Y`'s file: `Z`'s edge to `Y`, at the second
+/// name's site, went with `Y`'s old node, and still counts at its site.
+pub fn typescript_this_call_follows_a_barrel_swapping_the_names_with_the_second_targets_file_edited()
+-> Case {
+    typescript_barrel_swapped_bases(
+        ENCLOSING_SWAP_TS_NAMES_XY,
+        ENCLOSING_SWAP_TS_Z_BARREL,
+        ENCLOSING_SWAP_TS_W.as_str(),
+    )
+    .write("src/names.ts", ENCLOSING_SWAP_TS_NAMES_YX)
+    .write("src/y.ts", ENCLOSING_SWAP_TS_Y_EDITED)
+    .edge_before("method W::run", "calls", "method X::m")
+    .edge_after("method W::run", "calls", "method Y::m")
+}
+
+/// The other direction, editing `X`'s file, then at the second name's site.
+pub fn typescript_this_call_follows_a_barrel_swapping_back_the_names_with_the_second_targets_file_edited()
+-> Case {
+    typescript_barrel_swapped_bases(
+        ENCLOSING_SWAP_TS_NAMES_YX,
+        ENCLOSING_SWAP_TS_Z_BARREL,
+        ENCLOSING_SWAP_TS_W.as_str(),
+    )
+    .write("src/names.ts", ENCLOSING_SWAP_TS_NAMES_XY)
+    .write("src/x.ts", ENCLOSING_SWAP_TS_X_EDITED)
+    .edge_before("method W::run", "calls", "method Y::m")
+    .edge_after("method W::run", "calls", "method X::m")
+}
+
 const ENCLOSING_KEPT_TS_XB: &str = "export interface XB {\n  n: () => string;\n}\n";
 const ENCLOSING_KEPT_TS_X: &str =
     "import { XB } from \"./xb\";\n\nexport interface X extends XB {}\n";
