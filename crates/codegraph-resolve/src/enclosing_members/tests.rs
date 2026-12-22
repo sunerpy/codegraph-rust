@@ -1222,6 +1222,53 @@ fn a_python_order_that_cannot_be_formed_leaves_the_call_to_the_ranking() {
     assert_eq!(python_answer(&ctx), both("Caller::m"));
 }
 
+/// `Caller(A, B)`, `A(Y)`, `B(P)`, `P(Q)`, `Q(D4)`, `D4(Y)`, `B` and `Y`
+/// declaring `m`: Python's order is `Caller A B P Q D4 Y`, so `self.m()` is
+/// `B.m`. `D4` is four levels up and `D4 < Y` lies past what the walk
+/// reads; formed without it, the order would put `Y` before `B`. The walk
+/// leaves the call to the ranking instead; with `D4` declaring no base the
+/// order is formed.
+#[test]
+fn a_python_order_with_bases_past_the_last_level_leaves_the_call_to_the_ranking() {
+    let classes: [(&str, &[&str]); 6] = [
+        ("Y", &[]),
+        ("D4", &["Y"]),
+        ("Q", &["D4"]),
+        ("P", &["Q"]),
+        ("B", &["P"]),
+        ("A", &["Y"]),
+    ];
+    let ctx = python_mro(&classes, &["B", "Y"], &["A", "B"]);
+    assert_eq!(python_answer(&ctx), [None, None]);
+    let mut short = classes;
+    short[1] = ("D4", &[]);
+    let ctx = python_mro(&short, &["B", "Y"], &["A", "B"]);
+    // `Caller A Y B P Q D4`: the order of the types the walk reads.
+    assert_eq!(python_answer(&ctx), both("Y::m"));
+    // Four levels of single bases, the last with none: answered there.
+    let chain: [(&str, &[&str]); 4] = [("D", &[]), ("C", &["D"]), ("B", &["C"]), ("A", &["B"])];
+    let ctx = python_mro(&chain, &["D"], &["A"]);
+    assert_eq!(python_answer(&ctx), both("D::m"));
+    // One more level above the last: not read, so not answered.
+    let longer: [(&str, &[&str]); 5] = [
+        ("E", &[]),
+        ("D", &["E"]),
+        ("C", &["D"]),
+        ("B", &["C"]),
+        ("A", &["B"]),
+    ];
+    let ctx = python_mro(&longer, &["D"], &["A"]);
+    assert_eq!(python_answer(&ctx), [None, None]);
+    // Java keeps the breadth-first walk of the four levels it reads.
+    let mut ctx = python_mro(&classes, &["B", "Y"], &["A", "B"]);
+    for node in &mut ctx.nodes {
+        node.language = Language::Java;
+    }
+    let line = ctx.named("Caller::run").start_line;
+    let reference = call(&ctx, "Caller::run", "m", line, 31);
+    assert_eq!(walk_answer(&ctx, &reference), both("B::m"));
+}
+
 #[test]
 fn python_bases_past_the_budget_leave_the_call_to_the_ranking() {
     for (n, answers) in [(WALK_BUDGET, true), (WALK_BUDGET + 1, false)] {
@@ -1239,45 +1286,23 @@ fn python_bases_past_the_budget_leave_the_call_to_the_ranking() {
     }
 }
 
-/// Textbook C3 over the supertypes a walk reads: the types at most
-/// [`SUPERTYPE_LEVELS`] edges up, those at the last level read as having no
-/// bases. `None` for no consistent order or a cycle.
+/// Textbook C3 over every supertype the edges lead to, however far up:
+/// `None` for no consistent order or a cycle.
 fn oracle_mro(ctx: &Ctx, start: &str) -> Option<Vec<String>> {
-    let mut depth: HashMap<String, usize> = HashMap::from([(start.to_string(), 0)]);
-    let mut frontier = vec![start.to_string()];
-    for level in 1..=SUPERTYPE_LEVELS {
-        let mut next = Vec::new();
-        for id in &frontier {
-            for to in ctx.supertypes.get(id).into_iter().flatten() {
-                if !depth.contains_key(to) {
-                    depth.insert(to.clone(), level);
-                    next.push(to.clone());
-                }
-            }
-        }
-        frontier = next;
-    }
-    fn linearize(
-        ctx: &Ctx,
-        depth: &HashMap<String, usize>,
-        id: &str,
-        active: &mut Vec<String>,
-    ) -> Option<Vec<String>> {
+    fn linearize(ctx: &Ctx, id: &str, active: &mut Vec<String>) -> Option<Vec<String>> {
         if active.iter().any(|seen| seen == id) {
             return None;
         }
         let mut bases: Vec<String> = Vec::new();
-        if depth[id] < SUPERTYPE_LEVELS {
-            for to in ctx.supertypes.get(id).into_iter().flatten() {
-                if !bases.contains(to) {
-                    bases.push(to.clone());
-                }
+        for to in ctx.supertypes.get(id).into_iter().flatten() {
+            if !bases.contains(to) {
+                bases.push(to.clone());
             }
         }
         active.push(id.to_string());
         let mut seqs: Vec<Vec<String>> = Vec::new();
         for base in &bases {
-            seqs.push(linearize(ctx, depth, base, active)?);
+            seqs.push(linearize(ctx, base, active)?);
         }
         active.pop();
         seqs.push(bases);
@@ -1299,7 +1324,29 @@ fn oracle_mro(ctx: &Ctx, start: &str) -> Option<Vec<String>> {
             out.push(head);
         }
     }
-    linearize(ctx, &depth, start, &mut Vec::new())
+    linearize(ctx, start, &mut Vec::new())
+}
+
+/// Whether a walk from `start` reads only part of its supertypes: a type
+/// first reached [`SUPERTYPE_LEVELS`] edges up has supertypes of its own.
+fn walk_is_cut_short(ctx: &Ctx, start: &str) -> bool {
+    let mut seen: Vec<String> = vec![start.to_string()];
+    let mut frontier = vec![start.to_string()];
+    for _ in 0..SUPERTYPE_LEVELS {
+        let mut next = Vec::new();
+        for id in &frontier {
+            for to in ctx.supertypes.get(id).into_iter().flatten() {
+                if !seen.contains(to) {
+                    seen.push(to.clone());
+                    next.push(to.clone());
+                }
+            }
+        }
+        frontier = next;
+    }
+    frontier
+        .iter()
+        .any(|id| ctx.supertypes.get(id).is_some_and(|to| !to.is_empty()))
 }
 
 #[test]
@@ -1346,20 +1393,25 @@ fn the_python_order_agrees_with_textbook_c3() {
                 ctx.supertypes.insert(id.clone(), bases);
             }
         }
-        let expected = oracle_mro(&ctx, &caller).and_then(|order| {
-            let members: Vec<&Node> = order[1..]
-                .iter()
-                .filter_map(|id| {
-                    let t = id.strip_prefix("type:")?;
-                    ctx.nodes.iter().find(|n| n.id == format!("member:{t}"))
-                })
-                .collect();
-            members
-                .iter()
-                .find(|member| !member.is_abstract)
-                .or(members.first())
-                .map(|member| member.qualified_name.clone())
-        });
+        // Past the levels the walk reads, Python's order may put the types
+        // it read otherwise: the walk answers only within them.
+        let cut_short = walk_is_cut_short(&ctx, &caller);
+        let expected = oracle_mro(&ctx, &caller)
+            .filter(|_| !cut_short)
+            .and_then(|order| {
+                let members: Vec<&Node> = order[1..]
+                    .iter()
+                    .filter_map(|id| {
+                        let t = id.strip_prefix("type:")?;
+                        ctx.nodes.iter().find(|n| n.id == format!("member:{t}"))
+                    })
+                    .collect();
+                members
+                    .iter()
+                    .find(|member| !member.is_abstract)
+                    .or(members.first())
+                    .map(|member| member.qualified_name.clone())
+            });
         let breadth_first = {
             // What the breadth-first order of the same types would take.
             let mut seen = vec![caller.clone()];

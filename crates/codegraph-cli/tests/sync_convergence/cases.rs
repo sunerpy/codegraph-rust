@@ -11733,6 +11733,55 @@ pub fn python_enclosing_calls_past_the_tail_ceiling_lose_a_base_removed_through_
     )
 }
 
+const ENCLOSING_PY_DEEP_Y: &str = "class Y:\n    def m(self):\n        return \"y\"\n";
+const ENCLOSING_PY_DEEP_D4_ON_Y: &str = "from pkg.y import Y\n\n\nclass D4(Y):\n    pass\n";
+const ENCLOSING_PY_DEEP_D4_PLAIN: &str = "from pkg.y import Y\n\n\nclass D4:\n    pass\n";
+const ENCLOSING_PY_DEEP_Q: &str = "from pkg.d4 import D4\n\n\nclass Q(D4):\n    pass\n";
+const ENCLOSING_PY_DEEP_P: &str = "from pkg.q import Q\n\n\nclass P(Q):\n    pass\n";
+const ENCLOSING_PY_DEEP_B: &str =
+    "from pkg.p import P\n\n\nclass B(P):\n    def m(self):\n        return \"b\"\n";
+const ENCLOSING_PY_DEEP_A: &str = "from pkg.y import Y\n\n\nclass A(Y):\n    pass\n";
+/// `S(A, B)`, its `self.m()` far above a sibling's `m`.
+static ENCLOSING_PY_DEEP_S: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "from pkg.a import A\nfrom pkg.b import B\n\n\nclass S(A, B):\n    def run(self):\n        return self.m()\n\n\n{}\nclass Sib:\n    def m(self):\n        return \"sib\"\n",
+        enclosing_filler("#")
+    )
+});
+
+/// The files of `S(A, B)`, `A(Y)`, `B(P)`, `P(Q)`, `Q(D4)`, `D4` as `d4`
+/// writes it; `B` and `Y` declare `m`.
+fn deep_python_order(d4: &'static str) -> Case {
+    Case::new(Change::EditHeritage, &[Language::Python])
+        .file("pkg/y.py", ENCLOSING_PY_DEEP_Y)
+        .file("pkg/d4.py", d4)
+        .file("pkg/q.py", ENCLOSING_PY_DEEP_Q)
+        .file("pkg/p.py", ENCLOSING_PY_DEEP_P)
+        .file("pkg/b.py", ENCLOSING_PY_DEEP_B)
+        .file("pkg/a.py", ENCLOSING_PY_DEEP_A)
+        .file("pkg/s.py", ENCLOSING_PY_DEEP_S.as_str())
+}
+
+/// The class four levels above `S` drops its base: the walk now reads all
+/// of `S`'s hierarchy, `S A Y B P Q D4`, and `self.m()` is `Y.m`, as Python
+/// has it; with that base `D4 < Y` lay past the walk and the call kept the
+/// ranking's answer.
+pub fn python_self_call_ordered_once_a_base_past_the_walks_levels_goes() -> Case {
+    deep_python_order(ENCLOSING_PY_DEEP_D4_ON_Y)
+        .write("pkg/d4.py", ENCLOSING_PY_DEEP_D4_PLAIN)
+        .edge_before("method S::run", "calls", "method Sib::m")
+        .edge_after("method S::run", "calls", "method Y::m")
+}
+
+/// The other direction: that class gains a base, and the call goes back to
+/// the ranking.
+pub fn python_self_call_back_to_the_ranking_once_a_base_past_the_walks_levels_comes() -> Case {
+    deep_python_order(ENCLOSING_PY_DEEP_D4_PLAIN)
+        .write("pkg/d4.py", ENCLOSING_PY_DEEP_D4_ON_Y)
+        .edge_before("method S::run", "calls", "method Y::m")
+        .edge_after("method S::run", "calls", "method Sib::m")
+}
+
 // ----- the TypeScript and JavaScript type hierarchy (upstream #2726, #2648) -----
 //
 // An interface's `extends` is an edge, a JavaScript class's `extends` too, and

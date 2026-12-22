@@ -307,6 +307,30 @@ fn a_python_class_with_no_consistent_order_keeps_the_ranking() {
     );
 }
 
+/// `S(A, B)`, `A(Y)`, `B(P)`, `P(Q)`, `Q(D4)`, `D4(Y)`, `B` and `Y`
+/// declaring `m`: Python's order is `S A B P Q D4 Y`, so `self.m()` is
+/// `B.m`. `D4 < Y` lies past the four levels the walk reads, and the order
+/// formed without it puts `Y` first: the walk does not answer through a
+/// hierarchy it reads only part of, and the call keeps the ranking's
+/// answer, the nearer sibling's.
+#[test]
+fn a_python_order_with_bases_past_the_walks_levels_keeps_the_ranking() {
+    let indexed = one_file(
+        "deep.py",
+        &format!(
+            "class Y:\n    def m(self):\n        return \"y\"\n\nclass D4(Y):\n    pass\n\nclass Q(D4):\n    pass\n\nclass P(Q):\n    pass\n\nclass B(P):\n    def m(self):\n        return \"b\"\n\nclass A(Y):\n    pass\n{}\n\nclass S(A, B):\n    def run(self):\n        return self.m()\n\nclass Sib:\n    def m(self):\n        return \"sib\"\n",
+            filler("#")
+        ),
+    );
+    let graph = indexed.graph();
+    assert_eq!(
+        scored_callees_in(graph, "S::run"),
+        ["Sib::m@deep.py 0.4 exact-match"],
+        "{}",
+        graph.report()
+    );
+}
+
 /// Upstream "Java: a class further up that implements the member wins over
 /// an interface that only declares it". The ranking reached the same method
 /// by proximity; the walk decides it.

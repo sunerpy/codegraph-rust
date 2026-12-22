@@ -2374,6 +2374,8 @@ matrix! {
     python_enclosing_call_past_the_ceiling_loses_a_base_removed_through_an_alias,
     python_enclosing_calls_past_the_tail_ceiling_follow_a_base_gained_through_an_alias,
     python_enclosing_calls_past_the_tail_ceiling_lose_a_base_removed_through_an_alias,
+    python_self_call_ordered_once_a_base_past_the_walks_levels_goes,
+    python_self_call_back_to_the_ranking_once_a_base_past_the_walks_levels_comes,
     typescript_static_call_through_an_imported_subclass_reads_no_head,
     typescript_interface_gains_an_extends_moves_a_typed_call,
     typescript_interface_loses_its_extends_drops_a_typed_call,
