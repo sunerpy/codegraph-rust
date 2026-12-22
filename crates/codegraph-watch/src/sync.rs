@@ -3551,13 +3551,15 @@ fn refresh_dependent_refs(
             },
         };
         let sites = dependent_sites.get(&relative);
+        // Each site is looked up among the references' coordinates, and each
+        // reference among the sites', so a file refreshed at many sites costs
+        // about as many steps as it has sites and references.
         let needs_fallback = fallback_files.contains(&relative)
             || sites.is_some_and(|sites| {
-                sites.iter().any(|site| {
-                    !refs
-                        .iter()
-                        .any(|reference| reference_matches_site(reference, site))
-                })
+                let at: HashSet<(&str, i64, i64)> = refs.iter().map(reference_coordinate).collect();
+                sites
+                    .iter()
+                    .any(|site| !at.contains(&site_coordinate(site)))
             });
         #[cfg(test)]
         tests::note_dependent_refresh(&relative, from_store(&relative), needs_fallback);
@@ -3595,13 +3597,10 @@ fn refresh_dependent_refs(
         if site_set.is_empty() {
             continue;
         }
+        let wanted: HashSet<(&str, i64, i64)> = site_set.iter().map(site_coordinate).collect();
         let selected = refs
             .into_iter()
-            .filter(|reference| {
-                site_set
-                    .iter()
-                    .any(|site| reference_matches_site(reference, site))
-            })
+            .filter(|reference| wanted.contains(&reference_coordinate(reference)))
             .collect::<Vec<_>>();
         let site_list = site_set.iter().cloned().collect::<Vec<_>>();
         #[cfg(test)]
@@ -3650,13 +3649,18 @@ fn extract_dependent_refs(
     Some(refs)
 }
 
-fn reference_matches_site(
-    reference: &codegraph_core::types::UnresolvedRef,
-    site: &ReferenceSite,
-) -> bool {
-    reference.from_node_id == site.from_node_id
-        && reference.line == site.line
-        && reference.col == site.col
+/// A reference's source and coordinate, as a [`ReferenceSite`] holds them.
+fn reference_coordinate(reference: &codegraph_core::types::UnresolvedRef) -> (&str, i64, i64) {
+    (
+        reference.from_node_id.as_str(),
+        reference.line,
+        reference.col,
+    )
+}
+
+/// A site's source and coordinate ([`reference_coordinate`]).
+fn site_coordinate(site: &ReferenceSite) -> (&str, i64, i64) {
+    (site.from_node_id.as_str(), site.line, site.col)
 }
 
 /// Send what the class-head lane calls for to the dependents: the `files`
