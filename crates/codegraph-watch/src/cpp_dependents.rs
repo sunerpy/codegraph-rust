@@ -12606,6 +12606,99 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_method_many_classes_of_one_name_gained_closes_their_seeds_once() {
+        // `k` namespaces each bring a class `Iterator` with a method
+        // `Next`: one set of `k` classes gained `Next`. An unchanged header
+        // writes `k` aliases `typedef Iterator A_i;` in the global scope,
+        // none of which names a class of the set (none is global): the set's
+        // seeds are told past each alias once, not once for each class.
+        let cost = |k: usize| {
+            let dir = std::env::temp_dir().join(format!(
+                "cg-cpp-gained-namesakes-{}-{k}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock after epoch")
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            let mut store = Store::open(&dir.join("index.db")).expect("open");
+            let node = |kind: NodeKind, file: &str, qualified: String, line: usize| Node {
+                id: format!("{}:{file}:{qualified}", kind.as_str()),
+                kind,
+                name: qualified
+                    .rsplit("::")
+                    .next()
+                    .unwrap_or_default()
+                    .to_string(),
+                qualified_name: qualified,
+                file_path: file.to_string(),
+                language: Language::Cpp,
+                start_line: i64::try_from(line).unwrap(),
+                end_line: i64::try_from(line).unwrap(),
+                start_column: 0,
+                end_column: 0,
+                docstring: None,
+                signature: None,
+                visibility: None,
+                is_exported: false,
+                is_async: false,
+                is_static: false,
+                is_abstract: false,
+                decorators: Vec::new(),
+                type_parameters: Vec::new(),
+                return_type: None,
+                updated_at: 0,
+            };
+            let file = "ns/inner/iter2.h";
+            let classes: Vec<Node> = (0..k)
+                .map(|i| node(NodeKind::Class, file, format!("e{i}::Iterator"), i + 1))
+                .collect();
+            store.upsert_nodes(&classes).expect("classes");
+            let aliases: Vec<Node> = (0..k)
+                .map(|i| {
+                    let name = format!("A{i:06}");
+                    Node {
+                        signature: Some(format!("typedef Iterator {name}")),
+                        ..node(NodeKind::TypeAlias, "aliases.h", name, i + 1)
+                    }
+                })
+                .collect();
+            store.upsert_nodes(&aliases).expect("aliases");
+            let mut changes = CppChanges::default();
+            changes.before_change(&store, file, true).expect("before");
+            let methods: Vec<Node> = (0..k)
+                .map(|i| {
+                    node(
+                        NodeKind::Method,
+                        file,
+                        format!("e{i}::Iterator::Next"),
+                        i + 1,
+                    )
+                })
+                .collect();
+            store.upsert_nodes(&methods).expect("methods");
+            changes
+                .after_change(&store, file, true, true)
+                .expect("after");
+            STEPS.with(|steps| steps.set(0));
+            let touched = changes.touched_names(&store, |_| None).expect("touched");
+            let steps = STEPS.with(std::cell::Cell::get);
+            let seeds = &touched.gained["Next"];
+            assert_eq!(seeds.targets["Iterator"].len(), k);
+            assert!(seeds.open.is_empty());
+            drop(store);
+            let _ = std::fs::remove_dir_all(&dir);
+            steps
+        };
+        let (half, whole) = (cost(500), cost(1_000));
+        assert!(
+            whole <= half * 5 / 2 && whole <= 1_000 * 64,
+            "{half} steps for 500 classes and aliases, {whole} for 1000"
+        );
+    }
+
+    #[test]
     fn the_open_names_of_a_set_made_of_its_classes_closures_are_those_it_closes_to() {
         // Classes of a few names in a few namespaces (namesakes among them),
         // bases of those names whose edges reach a class of the name, one
