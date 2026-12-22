@@ -2521,7 +2521,12 @@ impl<'t> TestText<'t> {
                     .collect()
             })
             .collect();
-        let open = self.open && open.iter().any(|name| writes_name(&text, name));
+        let open = self.open
+            && open.iter().any(|name| {
+                // An open name told reads the code.
+                step!(text.len());
+                writes_name(&text, name)
+            });
         CodeText {
             text,
             offsets,
@@ -2821,7 +2826,11 @@ fn writes_name(text: &str, name: &str) -> bool {
 fn names_in(text: &str, names: &[&str], others: &[&str]) -> (Vec<Vec<usize>>, bool) {
     (
         offsets_of_names(text, names),
-        others.iter().any(|name| writes_name(text, name)),
+        others.iter().any(|name| {
+            // An open name told reads the text.
+            step!(text.len());
+            writes_name(text, name)
+        }),
     )
 }
 
@@ -7210,7 +7219,11 @@ fn receivers_reading_in(read: &TextsRead<'_>, seeds: &Seeds) -> HashMap<String, 
             .targets
             .keys()
             .chain(seeds.open.iter())
-            .filter_map(|word| lines_of.get(word.as_str()))
+            .filter_map(|word| {
+                // A seed's name told.
+                step!(1);
+                lines_of.get(word.as_str())
+            })
             .flatten()
             .copied()
             .collect();
@@ -7781,6 +7794,84 @@ pub(crate) mod tests {
                 });
         }
         out
+    }
+
+    #[test]
+    fn a_text_s_open_names_are_told_in_proportion_to_the_text_and_the_names() {
+        // `n` open names, and a text of `n` lines writing the target's name
+        // (none an open one) with one open name in a comment: whether the
+        // text, its code and receiver inference's code write an open name
+        // is told once for the text, not again for each open name.
+        let cost = |n: usize| {
+            let names: Vec<String> = (0..n).map(|i| format!("D{i:06}")).collect();
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            let seeds = open_seeds(&names);
+            let text: String = std::iter::once("// D000000\n".to_string())
+                .chain((0..n).map(|i| format!("void W{i:06}() {{ Iterator* it = nullptr; }}\n")))
+                .collect();
+            STEPS.with(|steps| steps.set(0));
+            let read = seeds.test_text(&text, &["Iterator"]);
+            let code = read.code(&["Iterator"], &seeds.open).open;
+            let resolver = read.resolver_code(&["Iterator"], &seeds.open).open;
+            (
+                STEPS.with(std::cell::Cell::get),
+                (read.open, code, resolver),
+                text.len(),
+            )
+        };
+        let (half, opens, _) = cost(1_000);
+        assert_eq!(opens, (true, false, false));
+        let (whole, opens, bytes) = cost(2_000);
+        assert_eq!(opens, (true, false, false));
+        assert!(
+            whole <= half * 5 / 2 && whole <= 8 * bytes,
+            "{half} steps for 1000 open names and lines, {whole} for 2000 ({bytes} bytes)"
+        );
+    }
+
+    #[test]
+    fn the_lines_writing_seeds_are_found_in_proportion_to_each_text_s_words() {
+        // `n` open names, and `n` texts each of a few lines writing the
+        // target's name and one of the open names: each text's lines writing
+        // a seed are found by the fewer of its words and the seeds' names,
+        // not by every open name for every text.
+        let cost = |n: usize| {
+            let names: Vec<String> = (0..n).map(|i| format!("D{i:06}")).collect();
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            let mut seeds = open_seeds(&refs);
+            seeds.targets.insert(
+                "Iterator".to_string(),
+                vec![target("ns::inner::Iterator", "ns/inner/iter2.h")],
+            );
+            let texts: Vec<String> = (0..n)
+                .map(|i| {
+                    format!(
+                        "void W{i}() {{\n  Iterator* it = nullptr;\n  {}* d = nullptr;\n  it->Next();\n}}\n",
+                        names[i]
+                    )
+                })
+                .collect();
+            let codes: Vec<Vec<Vec<String>>> = texts
+                .iter()
+                .map(|text| texts_code(&[text.as_str()]))
+                .collect();
+            STEPS.with(|steps| steps.set(0));
+            let mut given = 0usize;
+            for code in &codes {
+                let read = TextsRead::of(code);
+                given += receivers_reading_in(&read, &seeds).len();
+            }
+            (STEPS.with(std::cell::Cell::get), given)
+        };
+        // Each text gives its receivers alike.
+        let (half, given) = cost(500);
+        assert!(given >= 2 * 500 && given.is_multiple_of(500));
+        let (whole, twice) = cost(1_000);
+        assert_eq!(twice, 2 * given);
+        assert!(
+            whole <= half * 5 / 2 && whole <= 1_000 * 64,
+            "{half} steps for 500 texts and open names, {whole} for 1000"
+        );
     }
 
     #[test]
