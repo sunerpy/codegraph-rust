@@ -1848,7 +1848,8 @@ file's types with their new references, an unchanged type whose edge led into a
 changed file, or whose reference names a type that came, went or was renamed,
 and the moved types of the dependents re-resolved whole or at sites that hold
 a reference to a supertype, as a Python import whose module now re-exports
-another class), and compares each with what it held before, in the order the walk reads them,
+another class under that class's own name, a seed's namesakes among them), and
+compares each with what it held before, in the order the walk reads them,
 whenever a seed moved; a type whose targets keep their nodes and move their order
 is a seed (two import aliases swapped in a changed file, or a barrel swapping
 two names a whole dependent's head writes, leave its heads and the set of its
@@ -1878,7 +1879,11 @@ those edges led to and lead to among its supertypes: a type of a changed file,
 or of an unchanged file the sync re-resolves whole, such as an importer of a
 barrel whose re-exports moved, of a file that now answers its parked import, or
 of a module that now comes ahead of its import's answer, or at sites that hold
-such a reference (a Python import through a module whose re-exports moved). The unchanged files are
+such a reference (a Python import through a module whose re-exports moved).
+A Python module that binds an import alias to another class instead (`from
+pkg.y import Y as First` for `from pkg.x import X as First`, or two such aliases
+swapped) leaves an importer the sync does not otherwise re-resolve with its own
+`imports` and `extends` edges, and the walks below it, at the old class. The unchanged files are
 compared once every lane has sent its files whole, before their edges are
 refreshed, and again for the files the moved types' sites send whole, until none
 joins; no lane sends a file whole after that point. The refresh itself still
