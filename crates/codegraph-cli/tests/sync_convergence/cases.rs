@@ -11982,6 +11982,83 @@ pub fn java_anonymous_class_bare_call_walks_on_once_its_supertype_is_named_again
         )
 }
 
+const ENCLOSING_PY_REEXPORT_X: &str = "class X:\n    def other(self):\n        return \"x\"\n";
+const ENCLOSING_PY_REEXPORT_W: &str = "class W:\n    def m(self):\n        return \"w\"\n";
+const ENCLOSING_PY_REEXPORT_A: &str = "class Base:\n    pass\n";
+const ENCLOSING_PY_REEXPORT_B: &str = "from pkg.x import X\n\n\nclass Base(X):\n    pass\n";
+const ENCLOSING_PY_REEXPORT_FROM_A: &str = "from pkg.a import Base\n";
+const ENCLOSING_PY_REEXPORT_FROM_B: &str = "from pkg.b import Base\n";
+const ENCLOSING_PY_REEXPORT_USER: &str = "from pkg import Base\n\n\nclass User(Base):\n    pass\n";
+/// `Kid(X, W, User)`, its `self.m()` far above a sibling's `m`: with `User`
+/// on `a.Base` the order is `Kid X W User Base` and the call is `W.m`; on
+/// `b.Base(X)` it has no consistent order.
+static ENCLOSING_PY_REEXPORT_KID: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "from pkg.user import User\nfrom pkg.w import W\nfrom pkg.x import X\n\n\nclass Kid(X, W, User):\n    def run(self):\n        return self.m()\n\n\n{}\nclass Sib:\n    def m(self):\n        return \"sib\"\n",
+        enclosing_filler("#")
+    )
+});
+
+/// The package's files, its `__init__.py` as `init` writes it.
+fn enclosing_py_reexport(init: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Python])
+        .file("pkg/x.py", ENCLOSING_PY_REEXPORT_X)
+        .file("pkg/w.py", ENCLOSING_PY_REEXPORT_W)
+        .file("pkg/a.py", ENCLOSING_PY_REEXPORT_A)
+        .file("pkg/b.py", ENCLOSING_PY_REEXPORT_B)
+        .file("pkg/__init__.py", init)
+        .file("pkg/user.py", ENCLOSING_PY_REEXPORT_USER)
+        .file("pkg/kid.py", ENCLOSING_PY_REEXPORT_KID.as_str())
+}
+
+/// The package re-exports another `Base`: `User`'s head reads the same,
+/// but its edge now leads to `b.Base(X)`, and `Kid(X, W, User)` below it has
+/// no consistent order, so its `self.m()` goes back to the ranking.
+pub fn python_self_call_loses_its_order_when_a_reexport_moves_a_base() -> Case {
+    enclosing_py_reexport(ENCLOSING_PY_REEXPORT_FROM_A)
+        .write("pkg/__init__.py", ENCLOSING_PY_REEXPORT_FROM_B)
+        .edge_before("method Kid::run", "calls", "method W::m")
+        .edge_after("method Kid::run", "calls", "method Sib::m")
+}
+
+/// The other direction: the re-export goes back, and the call reaches
+/// `W.m`.
+pub fn python_self_call_regains_its_order_when_a_reexport_moves_a_base_back() -> Case {
+    enclosing_py_reexport(ENCLOSING_PY_REEXPORT_FROM_B)
+        .write("pkg/__init__.py", ENCLOSING_PY_REEXPORT_FROM_A)
+        .edge_before("method Kid::run", "calls", "method Sib::m")
+        .edge_after("method Kid::run", "calls", "method W::m")
+}
+
+const ENCLOSING_PY_DEEP_E: &str = "class E:\n    def other(self):\n        return \"e\"\n";
+const ENCLOSING_PY_DEEP_D4_ON_E: &str = "from pkg.e import E\n\n\nclass D4(E):\n    pass\n";
+const ENCLOSING_PY_DEEP_D4_OFF_E: &str = "from pkg.e import E\n\n\nclass D4:\n    pass\n";
+
+/// [`deep_python_order`] with `pkg/e.py`: `E` declares nothing the call
+/// names, so no name a seed's supertypes declare reaches the call.
+fn deep_python_order_below_e(d4: &'static str) -> Case {
+    deep_python_order(d4).file("pkg/e.py", ENCLOSING_PY_DEEP_E)
+}
+
+/// The class four levels above `S` drops a base that declares nothing the
+/// call names: the walk reads all of `S`'s hierarchy again, and
+/// `self.m()` is `Y.m`, four levels below the class whose edges moved.
+pub fn python_self_call_ordered_once_a_bare_base_past_the_walks_levels_goes() -> Case {
+    deep_python_order_below_e(ENCLOSING_PY_DEEP_D4_ON_E)
+        .write("pkg/d4.py", ENCLOSING_PY_DEEP_D4_OFF_E)
+        .edge_before("method S::run", "calls", "method Sib::m")
+        .edge_after("method S::run", "calls", "method Y::m")
+}
+
+/// The other direction: that class gains the base, and the call goes back
+/// to the ranking.
+pub fn python_self_call_back_to_the_ranking_once_a_bare_base_past_the_walks_levels_comes() -> Case {
+    deep_python_order_below_e(ENCLOSING_PY_DEEP_D4_OFF_E)
+        .write("pkg/d4.py", ENCLOSING_PY_DEEP_D4_ON_E)
+        .edge_before("method S::run", "calls", "method Y::m")
+        .edge_after("method S::run", "calls", "method Sib::m")
+}
+
 // ----- the TypeScript and JavaScript type hierarchy (upstream #2726, #2648) -----
 //
 // An interface's `extends` is an edge, a JavaScript class's `extends` too, and
