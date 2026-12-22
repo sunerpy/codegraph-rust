@@ -1003,7 +1003,10 @@ impl CppChanges {
             // base the store holds (a parser's recovery may name another).
             let Some(written) = text
                 .line(base.line)
-                .and_then(|line| base_written_in(line, base.col))
+                .and_then(|line| {
+                    budget::charge(line.len());
+                    base_written_in(line, base.col)
+                })
                 .filter(|written| base_name(written) == base.base_name)
             else {
                 return true;
@@ -2686,7 +2689,10 @@ fn code_brackets_balance(text: &str) -> bool {
             b'/' if bytes.get(at + 1) == Some(&b'*') => {
                 match bytes[at + 2..].windows(2).position(|pair| pair == b"*/") {
                     Some(offset) => at += 2 + offset + 2,
-                    None => at += 2,
+                    None => {
+                        budget::charge(bytes.len() - at);
+                        at += 2;
+                    }
                 }
             }
             b'"' => {
@@ -3040,6 +3046,7 @@ fn name_may_change_file<'u>(
     // code may blank one the resolver reads (a literal's `;`, the rest of a
     // line past `'"'`), so that is told from the text.
     let through = |text: usize, last: &str| {
+        budget::charge(texts[text].len() + raws[text].len());
         let written = writes_namespace_path(texts[text], last, name);
         let may_end = if std::ptr::eq(texts[text], raws[text]) {
             written.may_end
@@ -4628,6 +4635,7 @@ impl Lookups {
             return true;
         }
         // Through what the file writes.
+        budget::charge(usings.directives.len() + usings.declarations.len());
         if usings.directives.iter().any(|directive| {
             !enclosing.is_empty() && ends_in(enclosing, directive.trim_start_matches("::"))
         }) || usings.declarations.iter().any(|declaration| {
@@ -4641,6 +4649,7 @@ impl Lookups {
         // name is spelled into one buffer for every lookup.
         let candidate = std::cell::RefCell::new(String::new());
         let held_spelled = |at: &str, spelled: &[&str]| {
+            budget::charge(1 + at.len() + spelled.iter().map(|part| part.len()).sum::<usize>());
             let mut candidate = candidate.borrow_mut();
             candidate.clear();
             for part in std::iter::once(at).chain(spelled.iter().copied()) {
@@ -4662,6 +4671,7 @@ impl Lookups {
         let held_at = |at: &str| held_spelled(at, &[name]);
         // Innermost first, the global scope last (`scopes_within`).
         let scopes: Vec<&str> = scopes_around(scope).collect();
+        budget::charge(scope.len() + scopes.len());
         // Or one a using the file surely writes before the site spells.
         let held_through_usings = || {
             usings
@@ -4899,6 +4909,7 @@ impl Lookups {
         // name is spelled into one buffer for every lookup.
         let candidate = std::cell::RefCell::new(String::new());
         let held_spelled = |at: &str, spelled: &[&str]| {
+            budget::charge(1 + at.len() + spelled.iter().map(|part| part.len()).sum::<usize>());
             let mut candidate = candidate.borrow_mut();
             candidate.clear();
             for part in std::iter::once(at).chain(spelled.iter().copied()) {
@@ -4920,6 +4931,7 @@ impl Lookups {
         let held_at = |at: &str| held_spelled(at, &[name]);
         // Innermost first, the global scope last (`scopes_within`).
         let scopes: Vec<&str> = scopes_around(scope).collect();
+        budget::charge(scope.len() + scopes.len());
         // Or one a using the file surely writes before the site spells: the
         // site may be on its line at the latest. The usings are in line
         // order ([`usings_from`]), so the first that spells one is on it;
@@ -5075,6 +5087,7 @@ impl Lookups {
             return true;
         }
         // Through what the file writes.
+        budget::charge(usings.directives.len() + usings.declarations.len());
         if usings.directives.iter().any(|directive| {
             step!(1);
             let directive = directive.trim_start_matches("::");
@@ -5123,6 +5136,7 @@ impl Lookups {
         };
         let (mut nested, mut global_found): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
         let scopes: Vec<&str> = scopes_around(scope).collect();
+        budget::charge(scope.len() + scopes.len());
         for at in &scopes {
             step!(1);
             let candidate = spell(at, &[name]);
@@ -5197,6 +5211,7 @@ impl Lookups {
         let name = spelled.rsplit("::").next().unwrap_or(spelled);
         // Unless an unchanged one around the caller is picked either way.
         !scopes_within(caller).iter().any(|at| {
+            budget::charge(1 + at.len() + name.len());
             let candidate = if at.is_empty() {
                 name.to_string()
             } else {
