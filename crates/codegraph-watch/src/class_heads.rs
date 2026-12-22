@@ -223,8 +223,8 @@ struct Change {
     new_row: Option<HeadsRow>,
     /// The nodes each type of the old row whose calls climb its edges
     /// ([`climbs_edges`]) reached through its declarations' `extends` and
-    /// `implements` edges before the change.
-    old_supertypes: BTreeMap<TypeKey, BTreeSet<String>>,
+    /// `implements` edges before the change, each at its edge's site.
+    old_supertypes: BTreeMap<TypeKey, Vec<(Site, String)>>,
 }
 
 /// What a sync's changed files held for this lane.
@@ -343,14 +343,14 @@ fn edge_declarations<'n>(row: &HeadsRow, nodes: &'n [Node]) -> HashMap<&'n str, 
 
 /// The nodes each type of `row` whose calls climb its edges reaches
 /// through its declarations' `extends` and `implements` edges in the store,
-/// the declarations being among `nodes`.
+/// each at its edge's site, the declarations being among `nodes`.
 fn edge_supertype_targets(
     store: &Store,
     row: &HeadsRow,
     nodes: &[Node],
-) -> Result<BTreeMap<TypeKey, BTreeSet<String>>> {
+) -> Result<BTreeMap<TypeKey, Vec<(Site, String)>>> {
     let declarations = edge_declarations(row, nodes);
-    let mut out: BTreeMap<TypeKey, BTreeSet<String>> = BTreeMap::new();
+    let mut out: BTreeMap<TypeKey, Vec<(Site, String)>> = BTreeMap::new();
     if declarations.is_empty() {
         return Ok(out);
     }
@@ -358,7 +358,9 @@ fn edge_supertype_targets(
     for kind in [EdgeKind::Extends, EdgeKind::Implements] {
         for edge in store.edges_by_sources_kind(&ids, kind)? {
             if let Some(key) = declarations.get(edge.source.as_str()) {
-                out.entry(key.clone()).or_default().insert(edge.target);
+                out.entry(key.clone())
+                    .or_default()
+                    .push(((edge.line, edge.col), edge.target));
             }
         }
     }
@@ -649,7 +651,9 @@ fn member_owner_name(qualified_name: &str) -> &str {
 
 /// The types of the changed files whose calls climb their edges
 /// ([`climbs_edges`]), whose heads read as before but whose
-/// `extends` or `implements` references now lead elsewhere, `resolver`
+/// `extends` or `implements` references now lead elsewhere, or to the same
+/// nodes in another order (two import aliases swapped; a typed call and the
+/// walks read them in order), `resolver`
 /// asked over the store the sync has written (an import that names another
 /// module now, or one removed), each with the types its edges led to before
 /// and lead to now: a typed call climbs the edges, not the names (upstream
@@ -680,7 +684,7 @@ fn moved_supertypes(
         }
         let nodes = store.nodes_by_file_path(path)?;
         let declarations = edge_declarations(new_row, &nodes);
-        let mut now: BTreeMap<TypeKey, BTreeSet<String>> = BTreeMap::new();
+        let mut now: BTreeMap<TypeKey, Vec<(Site, String)>> = BTreeMap::new();
         if !declarations.is_empty() {
             let context = context.get_or_insert_with(|| resolver.store_context(store));
             for reference in store.unresolved_refs_by_files(std::slice::from_ref(path))? {
@@ -691,22 +695,33 @@ fn moved_supertypes(
                     continue;
                 }
                 if let Some(key) = declarations.get(reference.from_node_id.as_str()) {
-                    now.entry(key.clone())
-                        .or_default()
-                        .extend(resolver.targets_of(&reference, &*context));
+                    let site = (Some(reference.line), Some(reference.col));
+                    now.entry(key.clone()).or_default().extend(
+                        resolver
+                            .targets_of(&reference, &*context)
+                            .into_iter()
+                            .map(|target| (site, target)),
+                    );
                 }
             }
         }
         for key in kept {
-            let before = change.old_supertypes.get(&key);
-            let after = now.get(&key);
-            if (before.is_none_or(BTreeSet::is_empty) && after.is_none_or(BTreeSet::is_empty))
-                || before == after
-            {
+            // In the order a walk reads them, not only the same nodes.
+            fn order(edges: Option<&Vec<(Site, String)>>) -> Vec<&String> {
+                in_walk_order(
+                    edges
+                        .into_iter()
+                        .flatten()
+                        .map(|(site, target)| (*site, target)),
+                )
+            }
+            let before = order(change.old_supertypes.get(&key));
+            let after = order(now.get(&key));
+            if before == after {
                 continue;
             }
             let mut led_to = BTreeSet::new();
-            for id in before.into_iter().chain(after).flatten() {
+            for id in before.into_iter().chain(after) {
                 if let Some(node) = store.node_by_id(id)? {
                     led_to.insert((node.language.as_str(), node.name));
                 }
