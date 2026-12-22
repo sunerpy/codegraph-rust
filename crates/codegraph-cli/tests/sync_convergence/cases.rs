@@ -11669,6 +11669,39 @@ pub fn python_nested_class_member_lost_through_an_aliased_base() -> Case {
         .edge_after("method User::show", "instantiates", "class Sib::Form")
 }
 
+/// `pkg/user.py` as above, `User`'s head naming `Mid` by the name its
+/// import binds it to: no head names `Mid`.
+static ENCLOSING_PY_CROWDED_ALIASED_USER: LazyLock<String> = LazyLock::new(|| {
+    ENCLOSING_PY_CROWDED_USER.replacen(
+        "from pkg.mid import Mid\n\n\nclass User(Mid):",
+        "from pkg.mid import Mid as Base\n\n\nclass User(Base):",
+        1,
+    )
+});
+
+/// Past the ceiling, through an aliased base: the parked call named like
+/// the gained base's member is retried and reaches it.
+pub fn python_enclosing_call_past_the_ceiling_follows_a_base_gained_through_an_alias() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Python])
+        .file("pkg/first.py", ENCLOSING_PY_RENDER_BASE)
+        .file("pkg/mid.py", ENCLOSING_PY_MID_PLAIN)
+        .file("pkg/user.py", ENCLOSING_PY_CROWDED_ALIASED_USER.as_str())
+        .write("pkg/mid.py", ENCLOSING_PY_MID_ON_FIRST)
+        .no_edge_before("method User::show", "calls", "method First::render")
+        .edge_after("method User::show", "calls", "method First::render")
+}
+
+/// The other direction through the alias.
+pub fn python_enclosing_call_past_the_ceiling_loses_a_base_removed_through_an_alias() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Python])
+        .file("pkg/first.py", ENCLOSING_PY_RENDER_BASE)
+        .file("pkg/mid.py", ENCLOSING_PY_MID_ON_FIRST)
+        .file("pkg/user.py", ENCLOSING_PY_CROWDED_ALIASED_USER.as_str())
+        .write("pkg/mid.py", ENCLOSING_PY_MID_PLAIN)
+        .edge_before("method User::show", "calls", "method First::render")
+        .no_edge_after("method User::show", "calls", "method First::render")
+}
+
 // ----- the TypeScript and JavaScript type hierarchy (upstream #2726, #2648) -----
 //
 // An interface's `extends` is an edge, a JavaScript class's `extends` too, and
