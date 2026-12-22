@@ -2416,6 +2416,8 @@ matrix! {
     typescript_static_call_through_an_imported_subclass_reads_no_head,
     typescript_interface_gains_an_extends_moves_a_typed_call,
     typescript_interface_loses_its_extends_drops_a_typed_call,
+    typescript_typed_call_follows_two_aliases_swapped_in_the_bases_file,
+    typescript_typed_call_follows_two_aliases_swapped_back_in_the_bases_file,
     typescript_interface_gains_an_extends_moves_a_typed_call_past_the_tail_ceiling,
     typescript_generic_class_head_changes_its_base,
     javascript_subclass_base_renamed,

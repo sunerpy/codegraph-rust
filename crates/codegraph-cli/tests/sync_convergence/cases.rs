@@ -12515,6 +12515,41 @@ pub fn typescript_interface_loses_its_extends_drops_a_typed_call() -> Case {
         .no_edge_after("function measure", "calls", "method Shape::area")
 }
 
+const TS_TYPED_X: &str = "export interface X {\n  m(): string;\n}\n";
+const TS_TYPED_Y: &str = "export interface Y {\n  m(): string;\n}\n";
+const TS_TYPED_Z_XY: &str = "import { X as First } from \"./x\";\nimport { Y as Second } from \"./y\";\n\nexport interface Z extends First, Second {}\n";
+const TS_TYPED_Z_YX: &str = "import { Y as First } from \"./y\";\nimport { X as Second } from \"./x\";\n\nexport interface Z extends First, Second {}\n";
+const TS_TYPED_USE: &str = "import { Z } from \"./z\";\ninterface Local extends Z {}\nexport function use(s: Local): string {\n  return s.m();\n}\n";
+
+/// `s.m()` on a value of an interface over `Z`, `Z` as `z` writes it over
+/// `X` and `Y`, both declaring `m`.
+fn typescript_typed_call_over_swapped_bases(z: &'static str) -> Case {
+    Case::new(Change::EditHeritage, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/x.ts", TS_TYPED_X)
+        .file("src/y.ts", TS_TYPED_Y)
+        .file("src/z.ts", z)
+        .file("src/use.ts", TS_TYPED_USE)
+}
+
+/// `Z`'s file swaps the interfaces its two import aliases name: its head and
+/// the set of its supertypes read as before, in the other order, and the
+/// typed call, which climbs the edges in that order, takes `Y.m`.
+pub fn typescript_typed_call_follows_two_aliases_swapped_in_the_bases_file() -> Case {
+    typescript_typed_call_over_swapped_bases(TS_TYPED_Z_XY)
+        .write("src/z.ts", TS_TYPED_Z_YX)
+        .edge_before("function use", "calls", "method X::m")
+        .edge_after("function use", "calls", "method Y::m")
+}
+
+/// The other direction: the aliases swap back.
+pub fn typescript_typed_call_follows_two_aliases_swapped_back_in_the_bases_file() -> Case {
+    typescript_typed_call_over_swapped_bases(TS_TYPED_Z_YX)
+        .write("src/z.ts", TS_TYPED_Z_XY)
+        .edge_before("function use", "calls", "method Y::m")
+        .edge_after("function use", "calls", "method X::m")
+}
+
 /// 501 parked calls of `area` through receivers named after nothing, so the
 /// shared tail retry skips that tail.
 static AREA_CALLS: LazyLock<String> = LazyLock::new(|| {
