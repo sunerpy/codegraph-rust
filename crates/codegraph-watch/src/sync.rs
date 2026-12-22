@@ -10508,6 +10508,91 @@ pub(crate) mod tests {
         assert_eq!(more_pings, few + 2, "{refreshed:?}");
     }
 
+    const TS_BARREL_X: (&str, &str) = ("src/x.ts", "export interface X {\n  m(): string;\n}\n");
+    const TS_BARREL_Y: (&str, &str) = ("src/y.ts", "export interface Y {\n  m(): string;\n}\n");
+    const TS_BARREL_NAMES_X: (&str, &str) =
+        ("src/names.ts", "export { X as First } from \"./x\";\n");
+    const TS_BARREL_NAMES_Y: (&str, &str) =
+        ("src/names.ts", "export { Y as First } from \"./y\";\n");
+    const TS_BARREL_Z: (&str, &str) = (
+        "src/z.ts",
+        "import { First } from \"./names\";\n\nexport interface Z extends First {}\n",
+    );
+    const TS_BARREL_W: (&str, &str) = (
+        "src/w.ts",
+        "import { Z } from \"./z\";\n\nexport class W implements Z {\n  run() {\n    return this.m();\n  }\n}\n",
+    );
+    const TS_BARREL_OTHER: (&str, &str) = (
+        "src/other.ts",
+        "export class Other {\n  ping() {\n    return 1;\n  }\n}\n",
+    );
+    const TS_BARREL_BASE: (&str, &str) = (
+        "src/base.ts",
+        "import { Other } from \"./other\";\n\nexport class Base {}\n",
+    );
+    const TS_BARREL_BASE_ON_OTHER: (&str, &str) = (
+        "src/base.ts",
+        "import { Other } from \"./other\";\n\nexport class Base extends Other {}\n",
+    );
+    const TS_BARREL_KID: (&str, &str) = (
+        "src/kid.ts",
+        "import { Base } from \"./base\";\n\nexport class Kid extends Base {\n  run() {\n    return this.ping();\n  }\n}\n",
+    );
+
+    /// One sync both gives a base class a base of its own and moves a
+    /// barrel's re-export, so the importer of the barrel is re-resolved
+    /// whole and its type's supertype moves: the walks of the calls on the
+    /// caller's own class read the changed files' part once, however many
+    /// times the dependents are compared, and the index ends where a fresh
+    /// one does.
+    #[test]
+    fn a_sync_reads_the_changed_files_part_of_the_walks_once() {
+        let dir = TestDir::new("ts-walks-changed-part-once");
+        let db = default_db_path(dir.path()).unwrap();
+        let initial = [
+            TS_BARREL_X,
+            TS_BARREL_Y,
+            TS_BARREL_NAMES_X,
+            TS_BARREL_Z,
+            TS_BARREL_W,
+            TS_BARREL_OTHER,
+            TS_BARREL_BASE,
+            TS_BARREL_KID,
+        ];
+        write_files(dir.path(), &initial);
+        sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+        crate::class_heads::take_walk_changed_parts();
+        write_files(dir.path(), &[TS_BARREL_NAMES_Y, TS_BARREL_BASE_ON_OTHER]);
+        sync_changed_paths(
+            dir.path(),
+            &db,
+            [TS_BARREL_NAMES_Y.0, TS_BARREL_BASE_ON_OTHER.0],
+        )
+        .unwrap();
+        assert_eq!(crate::class_heads::take_walk_changed_parts(), 1);
+        let after = [
+            TS_BARREL_X,
+            TS_BARREL_Y,
+            TS_BARREL_NAMES_Y,
+            TS_BARREL_Z,
+            TS_BARREL_W,
+            TS_BARREL_OTHER,
+            TS_BARREL_BASE_ON_OTHER,
+            TS_BARREL_KID,
+        ];
+        let synced = edge_projection(&db);
+        assert!(
+            synced
+                .iter()
+                .any(|edge| edge.contains("run -[calls]-> src/y.ts:Y::m")),
+            "{synced:#?}"
+        );
+        assert_eq!(
+            synced,
+            fresh_edges("ts-walks-changed-part-once-fresh", &after)
+        );
+    }
+
     fn class_heads_marker(db: &Path) -> Option<String> {
         Store::open(db)
             .unwrap()

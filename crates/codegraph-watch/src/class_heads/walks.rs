@@ -607,6 +607,8 @@ pub(super) fn walk_retry_sites(
     let unchanged = inputs.unchanged;
     let moved = inputs.moved;
     let old = &changes.old_types;
+    #[cfg(test)]
+    tests::note_changed_part();
     // The changed files' types after the change.
     let mut new_types: Vec<Node> = Vec::new();
     for path in changes.changes.keys() {
@@ -902,8 +904,23 @@ pub(super) fn walk_retry_sites(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    thread_local! {
+        /// How many times this thread read the changed files' part of the
+        /// walks ([`walk_retry_sites`]).
+        static CHANGED_PARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(in crate::class_heads) fn note_changed_part() {
+        CHANGED_PARTS.with(|parts| parts.set(parts.get() + 1));
+    }
+
+    /// The reads of the changed files' part since the last call.
+    pub(in crate::class_heads) fn take_changed_parts() -> usize {
+        CHANGED_PARTS.with(|parts| parts.replace(0))
+    }
 
     fn order(names: &[&str]) -> WalkOrder {
         WalkOrder {

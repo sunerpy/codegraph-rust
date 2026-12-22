@@ -1372,6 +1372,13 @@ fn spread(
     Ok(refresh)
 }
 
+/// How many times this thread read the changed files' part of the walks
+/// since the last call.
+#[cfg(test)]
+pub(crate) fn take_walk_changed_parts() -> usize {
+    walks::tests::take_changed_parts()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

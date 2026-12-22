@@ -11734,9 +11734,10 @@ pub fn python_enclosing_calls_past_the_tail_ceiling_lose_a_base_removed_through_
 }
 
 const ENCLOSING_PY_DEEP_Y: &str = "class Y:\n    def m(self):\n        return \"y\"\n";
-const ENCLOSING_PY_DEEP_D4_ON_Y: &str = "from pkg.y import Y\n\n\nclass D4(Y):\n    pass\n";
-const ENCLOSING_PY_DEEP_D4_PLAIN: &str = "from pkg.y import Y\n\n\nclass D4:\n    pass\n";
-const ENCLOSING_PY_DEEP_Q: &str = "from pkg.d4 import D4\n\n\nclass Q(D4):\n    pass\n";
+const ENCLOSING_PY_DEEP_D5_ON_Y: &str = "from pkg.y import Y\n\n\nclass D5(Y):\n    pass\n";
+const ENCLOSING_PY_DEEP_D5_PLAIN: &str = "from pkg.y import Y\n\n\nclass D5:\n    pass\n";
+const ENCLOSING_PY_DEEP_R: &str = "from pkg.d5 import D5\n\n\nclass R(D5):\n    pass\n";
+const ENCLOSING_PY_DEEP_Q: &str = "from pkg.r import R\n\n\nclass Q(R):\n    pass\n";
 const ENCLOSING_PY_DEEP_P: &str = "from pkg.q import Q\n\n\nclass P(Q):\n    pass\n";
 const ENCLOSING_PY_DEEP_B: &str =
     "from pkg.p import P\n\n\nclass B(P):\n    def m(self):\n        return \"b\"\n";
@@ -11749,12 +11750,14 @@ static ENCLOSING_PY_DEEP_S: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-/// The files of `S(A, B)`, `A(Y)`, `B(P)`, `P(Q)`, `Q(D4)`, `D4` as `d4`
-/// writes it; `B` and `Y` declare `m`.
-fn deep_python_order(d4: &'static str) -> Case {
+/// The files of `S(A, B)`, `A(Y)`, `B(P)`, `P(Q)`, `Q(R)`, `R(D5)`, `D5` as
+/// `d5` writes it; `B` and `Y` declare `m`. `D5` is five levels above `S`,
+/// the last level a Python walk reads.
+fn deep_python_order(d5: &'static str) -> Case {
     Case::new(Change::EditHeritage, &[Language::Python])
         .file("pkg/y.py", ENCLOSING_PY_DEEP_Y)
-        .file("pkg/d4.py", d4)
+        .file("pkg/d5.py", d5)
+        .file("pkg/r.py", ENCLOSING_PY_DEEP_R)
         .file("pkg/q.py", ENCLOSING_PY_DEEP_Q)
         .file("pkg/p.py", ENCLOSING_PY_DEEP_P)
         .file("pkg/b.py", ENCLOSING_PY_DEEP_B)
@@ -11762,13 +11765,13 @@ fn deep_python_order(d4: &'static str) -> Case {
         .file("pkg/s.py", ENCLOSING_PY_DEEP_S.as_str())
 }
 
-/// The class four levels above `S` drops its base: the walk now reads all
-/// of `S`'s hierarchy, `S A Y B P Q D4`, and `self.m()` is `Y.m`, as Python
-/// has it; with that base `D4 < Y` lay past the walk and the call kept the
+/// The class five levels above `S` drops its base: the walk now reads all
+/// of `S`'s hierarchy, `S A Y B P Q R D5`, and `self.m()` is `Y.m`, as Python
+/// has it; with that base `D5 < Y` lay past the walk and the call kept the
 /// ranking's answer.
 pub fn python_self_call_ordered_once_a_base_past_the_walks_levels_goes() -> Case {
-    deep_python_order(ENCLOSING_PY_DEEP_D4_ON_Y)
-        .write("pkg/d4.py", ENCLOSING_PY_DEEP_D4_PLAIN)
+    deep_python_order(ENCLOSING_PY_DEEP_D5_ON_Y)
+        .write("pkg/d5.py", ENCLOSING_PY_DEEP_D5_PLAIN)
         .edge_before("method S::run", "calls", "method Sib::m")
         .edge_after("method S::run", "calls", "method Y::m")
 }
@@ -11776,8 +11779,8 @@ pub fn python_self_call_ordered_once_a_base_past_the_walks_levels_goes() -> Case
 /// The other direction: that class gains a base, and the call goes back to
 /// the ranking.
 pub fn python_self_call_back_to_the_ranking_once_a_base_past_the_walks_levels_comes() -> Case {
-    deep_python_order(ENCLOSING_PY_DEEP_D4_PLAIN)
-        .write("pkg/d4.py", ENCLOSING_PY_DEEP_D4_ON_Y)
+    deep_python_order(ENCLOSING_PY_DEEP_D5_PLAIN)
+        .write("pkg/d5.py", ENCLOSING_PY_DEEP_D5_ON_Y)
         .edge_before("method S::run", "calls", "method Y::m")
         .edge_after("method S::run", "calls", "method Sib::m")
 }
@@ -12031,21 +12034,21 @@ pub fn python_self_call_regains_its_order_when_a_reexport_moves_a_base_back() ->
 }
 
 const ENCLOSING_PY_DEEP_E: &str = "class E:\n    def other(self):\n        return \"e\"\n";
-const ENCLOSING_PY_DEEP_D4_ON_E: &str = "from pkg.e import E\n\n\nclass D4(E):\n    pass\n";
-const ENCLOSING_PY_DEEP_D4_OFF_E: &str = "from pkg.e import E\n\n\nclass D4:\n    pass\n";
+const ENCLOSING_PY_DEEP_D5_ON_E: &str = "from pkg.e import E\n\n\nclass D5(E):\n    pass\n";
+const ENCLOSING_PY_DEEP_D5_OFF_E: &str = "from pkg.e import E\n\n\nclass D5:\n    pass\n";
 
 /// [`deep_python_order`] with `pkg/e.py`: `E` declares nothing the call
 /// names, so no name a seed's supertypes declare reaches the call.
-fn deep_python_order_below_e(d4: &'static str) -> Case {
-    deep_python_order(d4).file("pkg/e.py", ENCLOSING_PY_DEEP_E)
+fn deep_python_order_below_e(d5: &'static str) -> Case {
+    deep_python_order(d5).file("pkg/e.py", ENCLOSING_PY_DEEP_E)
 }
 
-/// The class four levels above `S` drops a base that declares nothing the
+/// The class five levels above `S` drops a base that declares nothing the
 /// call names: the walk reads all of `S`'s hierarchy again, and
-/// `self.m()` is `Y.m`, four levels below the class whose edges moved.
+/// `self.m()` is `Y.m`, five levels below the class whose edges moved.
 pub fn python_self_call_ordered_once_a_bare_base_past_the_walks_levels_goes() -> Case {
-    deep_python_order_below_e(ENCLOSING_PY_DEEP_D4_ON_E)
-        .write("pkg/d4.py", ENCLOSING_PY_DEEP_D4_OFF_E)
+    deep_python_order_below_e(ENCLOSING_PY_DEEP_D5_ON_E)
+        .write("pkg/d5.py", ENCLOSING_PY_DEEP_D5_OFF_E)
         .edge_before("method S::run", "calls", "method Sib::m")
         .edge_after("method S::run", "calls", "method Y::m")
 }
@@ -12053,10 +12056,390 @@ pub fn python_self_call_ordered_once_a_bare_base_past_the_walks_levels_goes() ->
 /// The other direction: that class gains the base, and the call goes back
 /// to the ranking.
 pub fn python_self_call_back_to_the_ranking_once_a_bare_base_past_the_walks_levels_comes() -> Case {
-    deep_python_order_below_e(ENCLOSING_PY_DEEP_D4_OFF_E)
-        .write("pkg/d4.py", ENCLOSING_PY_DEEP_D4_ON_E)
+    deep_python_order_below_e(ENCLOSING_PY_DEEP_D5_OFF_E)
+        .write("pkg/d5.py", ENCLOSING_PY_DEEP_D5_ON_E)
         .edge_before("method S::run", "calls", "method Y::m")
         .edge_after("method S::run", "calls", "method Sib::m")
+}
+
+const ENCLOSING_PY_DEEP_F: &str = "class F:\n    def other2(self):\n        return \"f\"\n";
+const ENCLOSING_PY_DEEP_D5_ON_F: &str = "from pkg.f import F\n\n\nclass D5(F):\n    pass\n";
+const ENCLOSING_PY_DEEP_D5_ON_D6: &str = "from pkg.d6 import D6\n\n\nclass D5(D6):\n    pass\n";
+const ENCLOSING_PY_DEEP_D6: &str = "class D6:\n    pass\n";
+const ENCLOSING_PY_DEEP_D6_RENAMED: &str = "class D6x:\n    pass\n";
+const ENCLOSING_PY_DEEP_D6_ON_E: &str = "from pkg.e import E\n\n\nclass D6(E):\n    pass\n";
+const ENCLOSING_PY_DEEP_D6_ON_EF: &str =
+    "from pkg.e import E\nfrom pkg.f import F\n\n\nclass D6(E, F):\n    pass\n";
+const ENCLOSING_PY_DEEP_D6_ON_FE: &str =
+    "from pkg.e import E\nfrom pkg.f import F\n\n\nclass D6(F, E):\n    pass\n";
+
+/// [`deep_python_order`] with `D5(D6)` and `D6` six levels above `S` as
+/// `d6` writes it; `E` and `F` declare nothing the call names.
+fn deep_python_order_below_d6(d6: &'static str) -> Case {
+    deep_python_order(ENCLOSING_PY_DEEP_D5_ON_D6)
+        .file("pkg/d6.py", d6)
+        .file("pkg/e.py", ENCLOSING_PY_DEEP_E)
+        .file("pkg/f.py", ENCLOSING_PY_DEEP_F)
+}
+
+/// The class six levels above `S` is renamed: `D5`'s base no longer
+/// resolves, the walk reads all of `S`'s hierarchy, and `self.m()` is `Y.m`,
+/// five levels below the class whose edge went.
+pub fn python_self_call_ordered_once_the_class_past_the_walks_levels_is_renamed() -> Case {
+    deep_python_order_below_d6(ENCLOSING_PY_DEEP_D6)
+        .write("pkg/d6.py", ENCLOSING_PY_DEEP_D6_RENAMED)
+        .edge_before("method S::run", "calls", "method Sib::m")
+        .edge_after("method S::run", "calls", "method Y::m")
+}
+
+/// The other direction: the class gets its name back, `D5 < D6` lies past
+/// the walk again, and the call goes back to the ranking.
+pub fn python_self_call_back_to_the_ranking_once_the_class_past_the_walks_levels_is_named_again()
+-> Case {
+    deep_python_order_below_d6(ENCLOSING_PY_DEEP_D6_RENAMED)
+        .write("pkg/d6.py", ENCLOSING_PY_DEEP_D6)
+        .edge_before("method S::run", "calls", "method Y::m")
+        .edge_after("method S::run", "calls", "method Sib::m")
+}
+
+/// The class six levels above `S` gains a base: `D5` has one either way, so
+/// the call keeps the ranking's answer.
+pub fn python_self_call_keeps_the_ranking_when_the_class_past_the_walks_levels_gains_a_base() -> Case
+{
+    deep_python_order_below_d6(ENCLOSING_PY_DEEP_D6)
+        .write("pkg/d6.py", ENCLOSING_PY_DEEP_D6_ON_E)
+        .edge_before("method S::run", "calls", "method Sib::m")
+        .edge_after("method S::run", "calls", "method Sib::m")
+}
+
+/// The other direction: it loses the base.
+pub fn python_self_call_keeps_the_ranking_when_the_class_past_the_walks_levels_loses_its_base()
+-> Case {
+    deep_python_order_below_d6(ENCLOSING_PY_DEEP_D6_ON_E)
+        .write("pkg/d6.py", ENCLOSING_PY_DEEP_D6)
+        .edge_before("method S::run", "calls", "method Sib::m")
+        .edge_after("method S::run", "calls", "method Sib::m")
+}
+
+/// The class six levels above `S` lists its bases the other way round.
+pub fn python_self_call_keeps_the_ranking_when_the_class_past_the_walks_levels_swaps_its_bases()
+-> Case {
+    deep_python_order_below_d6(ENCLOSING_PY_DEEP_D6_ON_EF)
+        .write("pkg/d6.py", ENCLOSING_PY_DEEP_D6_ON_FE)
+        .edge_before("method S::run", "calls", "method Sib::m")
+        .edge_after("method S::run", "calls", "method Sib::m")
+}
+
+/// The other direction: back to the first order.
+pub fn python_self_call_keeps_the_ranking_when_the_class_past_the_walks_levels_swaps_its_bases_back()
+-> Case {
+    deep_python_order_below_d6(ENCLOSING_PY_DEEP_D6_ON_FE)
+        .write("pkg/d6.py", ENCLOSING_PY_DEEP_D6_ON_EF)
+        .edge_before("method S::run", "calls", "method Sib::m")
+        .edge_after("method S::run", "calls", "method Sib::m")
+}
+
+/// The class five levels above `S` names another bare base: it has a base
+/// either way, so the call keeps the ranking's answer.
+pub fn python_self_call_keeps_the_ranking_when_the_walks_last_level_names_another_base() -> Case {
+    deep_python_order_below_e(ENCLOSING_PY_DEEP_D5_ON_E)
+        .file("pkg/f.py", ENCLOSING_PY_DEEP_F)
+        .write("pkg/d5.py", ENCLOSING_PY_DEEP_D5_ON_F)
+        .edge_before("method S::run", "calls", "method Sib::m")
+        .edge_after("method S::run", "calls", "method Sib::m")
+}
+
+/// The other direction: back to the first base.
+pub fn python_self_call_keeps_the_ranking_when_the_walks_last_level_names_its_first_base_again()
+-> Case {
+    deep_python_order_below_e(ENCLOSING_PY_DEEP_D5_ON_F)
+        .file("pkg/f.py", ENCLOSING_PY_DEEP_F)
+        .write("pkg/d5.py", ENCLOSING_PY_DEEP_D5_ON_E)
+        .edge_before("method S::run", "calls", "method Sib::m")
+        .edge_after("method S::run", "calls", "method Sib::m")
+}
+
+const ENCLOSING_PY_LAST_U: &str = "class U:\n    def m(self):\n        return \"u\"\n";
+const ENCLOSING_PY_LAST_V: &str = "class V:\n    def m(self):\n        return \"v\"\n";
+const ENCLOSING_PY_LAST_R_UV: &str = "from pkg.u import U as First\nfrom pkg.v import V as Second\n\n\nclass R(First, Second):\n    pass\n";
+const ENCLOSING_PY_LAST_R_VU: &str = "from pkg.v import V as First\nfrom pkg.u import U as Second\n\n\nclass R(First, Second):\n    pass\n";
+const ENCLOSING_PY_LAST_R_HEAD_UV: &str =
+    "from pkg.u import U\nfrom pkg.v import V\n\n\nclass R(U, V):\n    pass\n";
+const ENCLOSING_PY_LAST_R_HEAD_VU: &str =
+    "from pkg.u import U\nfrom pkg.v import V\n\n\nclass R(V, U):\n    pass\n";
+const ENCLOSING_PY_LAST_Q: &str = "from pkg.r import R\n\n\nclass Q(R):\n    pass\n";
+const ENCLOSING_PY_LAST_P: &str = "from pkg.q import Q\n\n\nclass P(Q):\n    pass\n";
+const ENCLOSING_PY_LAST_A: &str = "from pkg.p import P\n\n\nclass A(P):\n    pass\n";
+static ENCLOSING_PY_LAST_S: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "from pkg.a import A\n\n\nclass S(A):\n    def run(self):\n        return self.m()\n\n\n{}\nclass Sib:\n    def m(self):\n        return \"sib\"\n",
+        enclosing_filler("#")
+    )
+});
+
+/// `S(A)`, `A(P)`, `P(Q)`, `Q(R)`, `R` as `r` writes it over `U` and `V`,
+/// both declaring `m`, five levels above `S`.
+fn python_order_at_the_walks_last_level(r: &'static str) -> Case {
+    Case::new(Change::EditHeritage, &[Language::Python])
+        .file("pkg/u.py", ENCLOSING_PY_LAST_U)
+        .file("pkg/v.py", ENCLOSING_PY_LAST_V)
+        .file("pkg/r.py", r)
+        .file("pkg/q.py", ENCLOSING_PY_LAST_Q)
+        .file("pkg/p.py", ENCLOSING_PY_LAST_P)
+        .file("pkg/a.py", ENCLOSING_PY_LAST_A)
+        .file("pkg/s.py", ENCLOSING_PY_LAST_S.as_str())
+}
+
+/// `R`'s file swaps the classes its two import aliases name: its head reads
+/// the same and its bases are the same two classes, in the other order, so
+/// `self.m()` four levels below takes `V.m`.
+pub fn python_self_call_follows_two_aliases_swapped_at_the_walks_last_level() -> Case {
+    python_order_at_the_walks_last_level(ENCLOSING_PY_LAST_R_UV)
+        .write("pkg/r.py", ENCLOSING_PY_LAST_R_VU)
+        .edge_before("method S::run", "calls", "method U::m")
+        .edge_after("method S::run", "calls", "method V::m")
+}
+
+/// The other direction: the aliases swap back.
+pub fn python_self_call_follows_two_aliases_swapped_back_at_the_walks_last_level() -> Case {
+    python_order_at_the_walks_last_level(ENCLOSING_PY_LAST_R_VU)
+        .write("pkg/r.py", ENCLOSING_PY_LAST_R_UV)
+        .edge_before("method S::run", "calls", "method V::m")
+        .edge_after("method S::run", "calls", "method U::m")
+}
+
+/// `R`'s head lists its bases the other way round.
+pub fn python_self_call_follows_a_head_reordered_at_the_walks_last_level() -> Case {
+    python_order_at_the_walks_last_level(ENCLOSING_PY_LAST_R_HEAD_UV)
+        .write("pkg/r.py", ENCLOSING_PY_LAST_R_HEAD_VU)
+        .edge_before("method S::run", "calls", "method U::m")
+        .edge_after("method S::run", "calls", "method V::m")
+}
+
+const ENCLOSING_SWAP_PY_X: &str = "class X:\n    def m(self):\n        return \"x\"\n";
+const ENCLOSING_SWAP_PY_Y: &str = "class Y:\n    def m(self):\n        return \"y\"\n";
+const ENCLOSING_SWAP_PY_Z_XY: &str = "from pkg.x import X as First\nfrom pkg.y import Y as Second\n\n\nclass Z(First, Second):\n    pass\n";
+const ENCLOSING_SWAP_PY_Z_YX: &str = "from pkg.y import Y as First\nfrom pkg.x import X as Second\n\n\nclass Z(First, Second):\n    pass\n";
+const ENCLOSING_SWAP_PY_Z_HEAD_XY: &str =
+    "from pkg.x import X\nfrom pkg.y import Y\n\n\nclass Z(X, Y):\n    pass\n";
+const ENCLOSING_SWAP_PY_Z_HEAD_YX: &str =
+    "from pkg.x import X\nfrom pkg.y import Y\n\n\nclass Z(Y, X):\n    pass\n";
+/// `W(Z)`, its `self.m()` far above a sibling's `m`.
+static ENCLOSING_SWAP_PY_W: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "from pkg.z import Z\n\n\nclass W(Z):\n    def run(self):\n        return self.m()\n\n\n{}\nclass Sib:\n    def m(self):\n        return \"sib\"\n",
+        enclosing_filler("#")
+    )
+});
+
+/// `W(Z)` below `Z` as `z` writes it over `X` and `Y`, both declaring `m`.
+fn python_swapped_bases(z: &'static str) -> Case {
+    Case::new(Change::EditHeritage, &[Language::Python])
+        .file("pkg/__init__.py", "")
+        .file("pkg/x.py", ENCLOSING_SWAP_PY_X)
+        .file("pkg/y.py", ENCLOSING_SWAP_PY_Y)
+        .file("pkg/z.py", z)
+        .file("pkg/w.py", ENCLOSING_SWAP_PY_W.as_str())
+}
+
+/// `Z`'s file swaps the classes its two import aliases name: its head and
+/// the set of its bases read as before, only their order moves, and
+/// `self.m()` in `W(Z)` takes `Y.m`.
+pub fn python_self_call_follows_two_aliases_swapped_in_the_bases_file() -> Case {
+    python_swapped_bases(ENCLOSING_SWAP_PY_Z_XY)
+        .write("pkg/z.py", ENCLOSING_SWAP_PY_Z_YX)
+        .edge_before("method W::run", "calls", "method X::m")
+        .edge_after("method W::run", "calls", "method Y::m")
+}
+
+/// The other direction: the aliases swap back.
+pub fn python_self_call_follows_two_aliases_swapped_back_in_the_bases_file() -> Case {
+    python_swapped_bases(ENCLOSING_SWAP_PY_Z_YX)
+        .write("pkg/z.py", ENCLOSING_SWAP_PY_Z_XY)
+        .edge_before("method W::run", "calls", "method Y::m")
+        .edge_after("method W::run", "calls", "method X::m")
+}
+
+/// `Z`'s head itself lists its bases the other way round.
+pub fn python_self_call_follows_a_bases_head_reordered() -> Case {
+    python_swapped_bases(ENCLOSING_SWAP_PY_Z_HEAD_XY)
+        .write("pkg/z.py", ENCLOSING_SWAP_PY_Z_HEAD_YX)
+        .edge_before("method W::run", "calls", "method X::m")
+        .edge_after("method W::run", "calls", "method Y::m")
+}
+
+const ENCLOSING_SWAP_TS_X: &str = "export interface X {\n  m(): string;\n}\n";
+const ENCLOSING_SWAP_TS_Y: &str = "export interface Y {\n  m(): string;\n}\n";
+const ENCLOSING_SWAP_TS_Z_XY: &str = "import { X as First } from \"./x\";\nimport { Y as Second } from \"./y\";\n\nexport interface Z extends First, Second {}\n";
+const ENCLOSING_SWAP_TS_Z_YX: &str = "import { Y as First } from \"./y\";\nimport { X as Second } from \"./x\";\n\nexport interface Z extends First, Second {}\n";
+/// `W implements Z`, its `this.m()` far above a sibling's `m`.
+static ENCLOSING_SWAP_TS_W: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "import {{ Z }} from \"./z\";\n\nexport class W implements Z {{\n  run() {{\n    return this.m();\n  }}\n}}\n{}\nclass Sib {{\n  m() {{\n    return \"sib\";\n  }}\n}}\n",
+        enclosing_filler("//")
+    )
+});
+/// `W extends Z`, as above.
+static ENCLOSING_SWAP_TS_W_EXTENDS: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "import {{ Z }} from \"./z\";\n\nexport class W extends Z {{\n  run() {{\n    return this.m();\n  }}\n}}\n{}\nclass Sib {{\n  m() {{\n    return \"sib\";\n  }}\n}}\n",
+        enclosing_filler("//")
+    )
+});
+
+/// `W implements Z` below `Z` as `z` writes it over `X` and `Y`, both
+/// declaring `m`.
+fn typescript_swapped_bases(z: &'static str) -> Case {
+    Case::new(Change::EditHeritage, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/x.ts", ENCLOSING_SWAP_TS_X)
+        .file("src/y.ts", ENCLOSING_SWAP_TS_Y)
+        .file("src/z.ts", z)
+        .file("src/w.ts", ENCLOSING_SWAP_TS_W.as_str())
+}
+
+/// The TS form: `Z`'s file swaps what `First` and `Second` import, and
+/// `this.m()` in `W implements Z` takes `Y.m`.
+pub fn typescript_this_call_follows_two_aliases_swapped_in_the_bases_file() -> Case {
+    typescript_swapped_bases(ENCLOSING_SWAP_TS_Z_XY)
+        .write("src/z.ts", ENCLOSING_SWAP_TS_Z_YX)
+        .edge_before("method W::run", "calls", "method X::m")
+        .edge_after("method W::run", "calls", "method Y::m")
+}
+
+/// The other direction: the aliases swap back.
+pub fn typescript_this_call_follows_two_aliases_swapped_back_in_the_bases_file() -> Case {
+    typescript_swapped_bases(ENCLOSING_SWAP_TS_Z_YX)
+        .write("src/z.ts", ENCLOSING_SWAP_TS_Z_XY)
+        .edge_before("method W::run", "calls", "method Y::m")
+        .edge_after("method W::run", "calls", "method X::m")
+}
+
+const ENCLOSING_SWAP_TS_NAMES_XY: &str =
+    "export { X as First } from \"./x\";\nexport { Y as Second } from \"./y\";\n";
+const ENCLOSING_SWAP_TS_NAMES_YX: &str =
+    "export { Y as First } from \"./y\";\nexport { X as Second } from \"./x\";\n";
+const ENCLOSING_SWAP_TS_Z_BARREL: &str =
+    "import { First, Second } from \"./names\";\n\nexport interface Z extends First, Second {}\n";
+const ENCLOSING_SWAP_TS_Z_BARREL_CLASS: &str =
+    "import { First, Second } from \"./names\";\n\nexport class Z implements First, Second {}\n";
+
+/// `Z` in an unchanged file names `First` and `Second` through a barrel as
+/// `names` writes it, `z` its head; `W` below it as `w` writes it.
+fn typescript_barrel_swapped_bases(names: &'static str, z: &'static str, w: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/x.ts", ENCLOSING_SWAP_TS_X)
+        .file("src/y.ts", ENCLOSING_SWAP_TS_Y)
+        .file("src/names.ts", names)
+        .file("src/z.ts", z)
+        .file("src/w.ts", w)
+}
+
+/// A barrel swaps the two names an unchanged interface extends: the
+/// importer is re-resolved whole, its type's supertypes are the same two
+/// interfaces, in the other order, and `this.m()` in `W implements Z`, in
+/// another unchanged file, takes `Y.m`.
+pub fn typescript_this_call_follows_a_barrel_swapping_the_names_an_interface_extends() -> Case {
+    typescript_barrel_swapped_bases(
+        ENCLOSING_SWAP_TS_NAMES_XY,
+        ENCLOSING_SWAP_TS_Z_BARREL,
+        ENCLOSING_SWAP_TS_W.as_str(),
+    )
+    .write("src/names.ts", ENCLOSING_SWAP_TS_NAMES_YX)
+    .edge_before("method W::run", "calls", "method X::m")
+    .edge_after("method W::run", "calls", "method Y::m")
+}
+
+/// The other direction: the barrel swaps them back.
+pub fn typescript_this_call_follows_a_barrel_swapping_back_the_names_an_interface_extends() -> Case
+{
+    typescript_barrel_swapped_bases(
+        ENCLOSING_SWAP_TS_NAMES_YX,
+        ENCLOSING_SWAP_TS_Z_BARREL,
+        ENCLOSING_SWAP_TS_W.as_str(),
+    )
+    .write("src/names.ts", ENCLOSING_SWAP_TS_NAMES_XY)
+    .edge_before("method W::run", "calls", "method Y::m")
+    .edge_after("method W::run", "calls", "method X::m")
+}
+
+/// The same swap below a class implementing both names, `W extends Z`.
+pub fn typescript_this_call_follows_a_barrel_swapping_the_names_a_class_implements() -> Case {
+    typescript_barrel_swapped_bases(
+        ENCLOSING_SWAP_TS_NAMES_XY,
+        ENCLOSING_SWAP_TS_Z_BARREL_CLASS,
+        ENCLOSING_SWAP_TS_W_EXTENDS.as_str(),
+    )
+    .write("src/names.ts", ENCLOSING_SWAP_TS_NAMES_YX)
+    .edge_before("method W::run", "calls", "method X::m")
+    .edge_after("method W::run", "calls", "method Y::m")
+}
+
+/// The other direction.
+pub fn typescript_this_call_follows_a_barrel_swapping_back_the_names_a_class_implements() -> Case {
+    typescript_barrel_swapped_bases(
+        ENCLOSING_SWAP_TS_NAMES_YX,
+        ENCLOSING_SWAP_TS_Z_BARREL_CLASS,
+        ENCLOSING_SWAP_TS_W_EXTENDS.as_str(),
+    )
+    .write("src/names.ts", ENCLOSING_SWAP_TS_NAMES_XY)
+    .edge_before("method W::run", "calls", "method Y::m")
+    .edge_after("method W::run", "calls", "method X::m")
+}
+
+const ENCLOSING_KEPT_TS_XB: &str = "export interface XB {\n  n: () => string;\n}\n";
+const ENCLOSING_KEPT_TS_X: &str =
+    "import { XB } from \"./xb\";\n\nexport interface X extends XB {}\n";
+const ENCLOSING_KEPT_TS_X_EDITED: &str =
+    "import { XB } from \"./xb\";\n\nexport interface X extends XB {}\n// edited\n";
+const ENCLOSING_KEPT_TS_Y: &str = "export interface Y {\n  m(): string;\n}\n";
+const ENCLOSING_KEPT_TS_Y_EDITED: &str = "export interface Y {\n  m(): string;\n}\n// edited\n";
+const ENCLOSING_KEPT_TS_NAMES_X: &str = "export { X as First } from \"./x\";\n";
+const ENCLOSING_KEPT_TS_NAMES_Y: &str = "export { Y as First } from \"./y\";\n";
+const ENCLOSING_KEPT_TS_Z: &str =
+    "import { First } from \"./names\";\n\nexport interface Z extends First {}\n";
+/// `W implements Z`, its `this.n()` far above a sibling's `n`.
+static ENCLOSING_KEPT_TS_W: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "import {{ Z }} from \"./z\";\n\nexport class W implements Z {{\n  run() {{\n    return this.n();\n  }}\n}}\n{}\nclass Sib {{\n  n() {{\n    return \"sib\";\n  }}\n}}\n",
+        enclosing_filler("//")
+    )
+});
+
+/// `Z` names `First` through a barrel as `names` writes it; `X extends XB`,
+/// `XB` declaring the property `n`, `Y` declaring nothing of the name.
+fn typescript_barrel_moving_a_changed_files_name(names: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/xb.ts", ENCLOSING_KEPT_TS_XB)
+        .file("src/x.ts", ENCLOSING_KEPT_TS_X)
+        .file("src/y.ts", ENCLOSING_KEPT_TS_Y)
+        .file("src/names.ts", names)
+        .file("src/z.ts", ENCLOSING_KEPT_TS_Z)
+        .file("src/w.ts", ENCLOSING_KEPT_TS_W.as_str())
+}
+
+/// A barrel's `First` moves from `X` to `Y` in the sync that also edits both
+/// files: `Z`'s edge into `X` led into a changed file whose type is still
+/// there, and the re-resolved reference at that site now leads to `Y`, so
+/// `this.n()` in `W implements Z` no longer reaches `XB`'s property.
+pub fn typescript_this_call_follows_a_barrel_moving_a_name_whose_files_also_changed() -> Case {
+    typescript_barrel_moving_a_changed_files_name(ENCLOSING_KEPT_TS_NAMES_X)
+        .write("src/names.ts", ENCLOSING_KEPT_TS_NAMES_Y)
+        .write("src/x.ts", ENCLOSING_KEPT_TS_X_EDITED)
+        .write("src/y.ts", ENCLOSING_KEPT_TS_Y_EDITED)
+        .edge_before("method W::run", "calls", "property XB::n")
+}
+
+/// The other direction: `First` moves back to `X` with both files edited,
+/// and the call reaches `XB`'s property again.
+pub fn typescript_this_call_follows_a_barrel_moving_back_a_name_whose_files_also_changed() -> Case {
+    typescript_barrel_moving_a_changed_files_name(ENCLOSING_KEPT_TS_NAMES_Y)
+        .write("src/names.ts", ENCLOSING_KEPT_TS_NAMES_X)
+        .write("src/x.ts", ENCLOSING_KEPT_TS_X_EDITED)
+        .write("src/y.ts", ENCLOSING_KEPT_TS_Y_EDITED)
+        .edge_after("method W::run", "calls", "property XB::n")
 }
 
 // ----- the TypeScript and JavaScript type hierarchy (upstream #2726, #2648) -----
