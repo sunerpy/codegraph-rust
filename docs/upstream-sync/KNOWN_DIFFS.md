@@ -2774,18 +2774,21 @@ to match.
   next base, so with `class C(A, B)` and `class A(X)`, both `X` and `B`
   declaring `m`, colby binds `C`'s `self.m()` to `B.m` at 0.9 where Python
   calls `X.m`. The port walks a Python class's supertypes in that order,
-  formed from the resolved edges at most four levels up
-  (`enclosing_members.rs` `python_order`); a class whose bases have no
-  consistent order (Python refuses to create it), whose bases lead back to a
-  type being ordered, that has more supertypes than the walk reads, or one of
-  whose supertypes four levels up has resolved bases of its own keeps the
-  ranking's answer. The last: the walk reads only four levels, and an order
-  formed without a constraint past them can put the types it read otherwise
-  than Python does (`S(A, B)`, `A(Y)`, `B(P)`, `P(Q)`, `Q(D4)`, `D4(Y)`:
-  Python's order is `S A B P Q D4 Y`, while one formed without `D4 < Y` puts
-  `Y` before `B`), so the walk does not answer through a hierarchy it reads in
-  part, even where Python would agree. Other languages keep colby's
-  breadth-first order of the four levels.
+  formed from the resolved edges at most five levels up, where colby reads
+  four, as a call through a class name reads a Python class's supertypes
+  (`enclosing_members.rs` `python_order`, `PYTHON_SUPERTYPE_LEVELS`): a
+  hierarchy five levels deep, as netbox's test classes are, has its whole
+  order formed. A class whose bases have no consistent order (Python refuses
+  to create it), whose bases lead back to a type being ordered, that has more
+  supertypes than the walk reads, or one of whose supertypes five levels up
+  has resolved bases of its own keeps the ranking's answer. The last: the
+  walk reads only five levels, and an order formed without a constraint past
+  them can put the types it read otherwise than Python does (`S(A, B)`,
+  `A(Y)`, `B(P)`, `P(Q)`, `Q(R)`, `R(D5)`, `D5(Y)`: Python's order is
+  `S A B P Q R D5 Y`, while one formed without `D5 < Y` puts `Y` before `B`),
+  so the walk does not answer through a hierarchy it reads in part, even
+  where Python would agree. Other languages keep colby's breadth-first order
+  of the four levels.
 
 ### Path order, not index order
 

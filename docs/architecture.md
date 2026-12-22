@@ -395,7 +395,8 @@ member of the class it is written in is looked up by scope (upstream
 a `this.`, `self.` or `super.` call in TypeScript, JavaScript or Python
 (Python's `cls.` too), whose receiver is read back from the call's line. The
 caller's own class's member comes first, then what the class inherits through
-its resolved `extends` and `implements` edges, at most four levels up, a
+its resolved `extends` and `implements` edges, at most four levels up (five
+for Python, as a call through a class name reads them), a
 class's member before an interface's or an abstract declaration; then, for a
 bare call only, the classes it is nested in. The supertypes are walked breadth
 first, in the order the clauses write them; a Python class's in its method
@@ -407,7 +408,7 @@ declared nearer the call stays out. A bare call stops at a type that has no
 resolved supertype edge but whose head names a supertype, which may declare
 the member, and the call keeps the ranking's answer; so does a call the edges
 reach no member through, a Python class whose bases have no consistent order
-(or lead back to a type being ordered, or reach past the four levels: a type
+(or lead back to a type being ordered, or reach past the five levels: a type
 read at the last level has resolved bases of its own), a JS `self.` (the browser's global
 unless the file binds it), a line too long around the call's column to read, a
 class with more supertypes than the walk's budget, and C, C++ and Objective-C,
@@ -1847,10 +1848,17 @@ file's types with their new references, an unchanged type whose edge led into a
 changed file, or whose reference names a type that came, went or was renamed,
 and the moved types of the dependents re-resolved whole or at sites that hold
 a reference to a supertype, as a Python import whose module now re-exports
-another class), and compares each with what it held before. The types whose direct supertypes differ, and those
-at most four edges below one along the stored edges and the new ones (so a head
-naming its base through an import alias is reached), have their walks read
-before and after. In each, the calls that may now answer otherwise are retried
+another class), and compares each with what it held before, in the order the walk reads them,
+on every sync that changes a file, whether or not a head moved (two import
+aliases swapped in a file leave its heads and the set of its supertypes and
+reverse their order); a dependent re-resolved whole moves a type when its
+targets differ in that order. What the changed files themselves move is read
+once a sync, however many times the dependents are compared. The types whose
+direct supertypes differ, and those below one along the stored edges and the
+new ones (so a head naming its base through an import alias is reached), as
+many edges as their own walk climbs levels (five for Python, whose walk also
+reads whether the types at its last level have bases, four for the others),
+have their walks read before and after. In each, the calls that may now answer otherwise are retried
 at their sites, resolved or not, however many share a name: those named like a
 member, of any kind, of a supertype in the part of the walk that differs
 (between what both sides start and end with alike), or of any supertype when
