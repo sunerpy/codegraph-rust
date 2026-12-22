@@ -11782,6 +11782,154 @@ pub fn python_self_call_back_to_the_ranking_once_a_base_past_the_walks_levels_co
         .edge_after("method S::run", "calls", "method Sib::m")
 }
 
+const ENCLOSING_PY_ORDER_X: &str = "class X:\n    def other(self):\n        return \"x\"\n";
+const ENCLOSING_PY_ORDER_Y: &str = "class Y:\n    def other2(self):\n        return \"y\"\n";
+const ENCLOSING_PY_ORDER_A: &str = "from pkg.x import X\nfrom pkg.y import Y\n\n\nclass A(X, Y):\n    def m(self):\n        return \"a\"\n";
+const ENCLOSING_PY_ORDER_B_ON_Y: &str =
+    "from pkg.x import X\nfrom pkg.y import Y\n\n\nclass B(Y):\n    pass\n";
+const ENCLOSING_PY_ORDER_B_ON_YX: &str =
+    "from pkg.x import X\nfrom pkg.y import Y\n\n\nclass B(Y, X):\n    pass\n";
+
+/// `Z(A, …)` naming `B` as `import` and `base` write it, its `self.m()` far
+/// above a sibling's `m`; `A(X, Y)` declares `m`.
+fn enclosing_py_order_z(import: &str, base: &str) -> String {
+    format!(
+        "from pkg.a import A\n{import}\n\n\nclass Z(A, {base}):\n    def run(self):\n        return self.m()\n\n\n{}\nclass Sib:\n    def m(self):\n        return \"sib\"\n",
+        enclosing_filler("#")
+    )
+}
+static ENCLOSING_PY_ORDER_Z_ALIASED: LazyLock<String> =
+    LazyLock::new(|| enclosing_py_order_z("from pkg.b import B as BB", "BB"));
+static ENCLOSING_PY_ORDER_Z_PLAIN: LazyLock<String> =
+    LazyLock::new(|| enclosing_py_order_z("from pkg.b import B", "B"));
+
+/// `Z(A, B)`'s files, `Z` as `z` writes it, `B` as `b` does.
+fn enclosing_py_order(z: &'static str, b: &'static str) -> Case {
+    Case::new(Change::EditHeritage, &[Language::Python])
+        .file("pkg/x.py", ENCLOSING_PY_ORDER_X)
+        .file("pkg/y.py", ENCLOSING_PY_ORDER_Y)
+        .file("pkg/a.py", ENCLOSING_PY_ORDER_A)
+        .file("pkg/b.py", b)
+        .file("pkg/z.py", z)
+}
+
+/// `B(Y)` becomes `B(Y, X)`: `Z(A, B)` with `A(X, Y)` has no consistent
+/// order then, though nothing `B` reaches declares `m`, and `Z`'s
+/// `self.m()` goes back to the ranking. `Z` names `B` through an import
+/// alias, which no row links to `B`.
+pub fn python_self_call_below_an_aliased_base_whose_head_breaks_the_order() -> Case {
+    enclosing_py_order(
+        ENCLOSING_PY_ORDER_Z_ALIASED.as_str(),
+        ENCLOSING_PY_ORDER_B_ON_Y,
+    )
+    .write("pkg/b.py", ENCLOSING_PY_ORDER_B_ON_YX)
+    .edge_before("method Z::run", "calls", "method A::m")
+    .edge_after("method Z::run", "calls", "method Sib::m")
+}
+
+/// The other direction: the order comes back, and the call reaches `A.m`.
+pub fn python_self_call_below_an_aliased_base_whose_head_restores_the_order() -> Case {
+    enclosing_py_order(
+        ENCLOSING_PY_ORDER_Z_ALIASED.as_str(),
+        ENCLOSING_PY_ORDER_B_ON_YX,
+    )
+    .write("pkg/b.py", ENCLOSING_PY_ORDER_B_ON_Y)
+    .edge_before("method Z::run", "calls", "method Sib::m")
+    .edge_after("method Z::run", "calls", "method A::m")
+}
+
+/// The same with `Z` naming `B` itself.
+pub fn python_self_call_below_a_plain_base_whose_head_breaks_the_order() -> Case {
+    enclosing_py_order(
+        ENCLOSING_PY_ORDER_Z_PLAIN.as_str(),
+        ENCLOSING_PY_ORDER_B_ON_Y,
+    )
+    .write("pkg/b.py", ENCLOSING_PY_ORDER_B_ON_YX)
+    .edge_before("method Z::run", "calls", "method A::m")
+    .edge_after("method Z::run", "calls", "method Sib::m")
+}
+
+/// The other direction with `Z` naming `B` itself.
+pub fn python_self_call_below_a_plain_base_whose_head_restores_the_order() -> Case {
+    enclosing_py_order(
+        ENCLOSING_PY_ORDER_Z_PLAIN.as_str(),
+        ENCLOSING_PY_ORDER_B_ON_YX,
+    )
+    .write("pkg/b.py", ENCLOSING_PY_ORDER_B_ON_Y)
+    .edge_before("method Z::run", "calls", "method Sib::m")
+    .edge_after("method Z::run", "calls", "method A::m")
+}
+
+const ENCLOSING_PY_ORDER_Q: &str = "class Q:\n    def other(self):\n        return \"q\"\n";
+const ENCLOSING_PY_ALIASED_P: &str =
+    "from pkg.q import Q as Base\n\n\nclass P(Base):\n    def m(self):\n        return \"p\"\n";
+/// `Z(Q, P)` naming `Q` through an import alias, `P(Q)` too.
+static ENCLOSING_PY_ALIASED_ZQ: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "from pkg.p import P\nfrom pkg.q import Q as QQ\n\n\nclass Z(QQ, P):\n    def run(self):\n        return self.m()\n\n\n{}\nclass Sib:\n    def m(self):\n        return \"sib\"\n",
+        enclosing_filler("#")
+    )
+});
+
+/// `Q` leaves the index: `Z(Q, P)` with `P(Q)`, which had no consistent
+/// order, is `Z, P` again, and `self.m()` reaches `P.m`. Both heads name
+/// `Q` through import aliases.
+pub fn python_self_call_regains_its_order_when_an_aliased_base_is_removed() -> Case {
+    Case::new(Change::DeleteImportedModule, &[Language::Python])
+        .file("pkg/p.py", ENCLOSING_PY_ALIASED_P)
+        .file("pkg/z.py", ENCLOSING_PY_ALIASED_ZQ.as_str())
+        .file("pkg/q.py", ENCLOSING_PY_ORDER_Q)
+        .remove("pkg/q.py")
+        .edge_before("method Z::run", "calls", "method Sib::m")
+        .edge_after("method Z::run", "calls", "method P::m")
+}
+
+/// 1,023 global TypeScript interfaces, each declaring `render`.
+static ENCLOSING_TS_FACES_1023: LazyLock<String> = LazyLock::new(|| {
+    (0..1023)
+        .map(|i| format!("interface Face{i} {{\n  render(): string;\n}}\n"))
+        .collect()
+});
+/// `Wide extends Root implements Face0..Face1022`, `Root` the name its
+/// import binds `Mid` to: with `Mid`, 1,024 supertypes, the walk's budget.
+static ENCLOSING_TS_WIDE_ALIASED: LazyLock<String> = LazyLock::new(|| {
+    let faces: Vec<String> = (0..1023).map(|i| format!("Face{i}")).collect();
+    format!(
+        "import {{ Mid as Root }} from \"./mid\";\n\nexport class Wide extends Root implements {} {{\n  show() {{\n    return this.render();\n  }}\n}}\n",
+        faces.join(", ")
+    )
+});
+const ENCLOSING_TS_EXTRA: &str = "export class Extra {\n  other2() {\n    return \"e\";\n  }\n}\n";
+const ENCLOSING_TS_WIDE_MID_PLAIN: &str = "import { Extra } from \"./extra\";\n\nexport class Mid {\n  other() {\n    return \"m\";\n  }\n}\n";
+const ENCLOSING_TS_WIDE_MID_EXTRA: &str = "import { Extra } from \"./extra\";\n\nexport class Mid extends Extra {\n  other() {\n    return \"m\";\n  }\n}\n";
+
+/// `Wide`'s files, `Mid` as `mid` writes it.
+fn enclosing_ts_wide_aliased(mid: &'static str) -> Case {
+    Case::new(Change::EditHeritage, &[Language::TypeScript])
+        .file("src/faces.ts", ENCLOSING_TS_FACES_1023.as_str())
+        .file("src/extra.ts", ENCLOSING_TS_EXTRA)
+        .file("src/mid.ts", mid)
+        .file("src/wide.ts", ENCLOSING_TS_WIDE_ALIASED.as_str())
+}
+
+/// `Mid` gains a base that declares nothing the call names and takes
+/// `Wide`, whose head names `Mid` through an import alias, past the walk's
+/// budget: its `this.render()` goes back to the ranking.
+pub fn typescript_this_call_below_an_aliased_base_goes_past_the_walks_budget() -> Case {
+    enclosing_ts_wide_aliased(ENCLOSING_TS_WIDE_MID_PLAIN)
+        .write("src/mid.ts", ENCLOSING_TS_WIDE_MID_EXTRA)
+        .edge_before("method Wide::show", "calls", "method Face0::render")
+        .no_edge_after("method Wide::show", "calls", "method Face0::render")
+}
+
+/// The other direction: `Mid` loses that base, and the walk answers again.
+pub fn typescript_this_call_below_an_aliased_base_comes_back_within_the_walks_budget() -> Case {
+    enclosing_ts_wide_aliased(ENCLOSING_TS_WIDE_MID_EXTRA)
+        .write("src/mid.ts", ENCLOSING_TS_WIDE_MID_PLAIN)
+        .no_edge_before("method Wide::show", "calls", "method Face0::render")
+        .edge_after("method Wide::show", "calls", "method Face0::render")
+}
+
 // ----- the TypeScript and JavaScript type hierarchy (upstream #2726, #2648) -----
 //
 // An interface's `extends` is an edge, a JavaScript class's `extends` too, and

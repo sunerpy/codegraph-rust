@@ -3604,6 +3604,8 @@ fn refresh_dependent_refs(
             })
             .collect::<Vec<_>>();
         let site_list = site_set.iter().cloned().collect::<Vec<_>>();
+        #[cfg(test)]
+        tests::note_dependent_sites(&relative, site_list.len());
         replacements.push(ResolutionReplacement::Sites {
             sites: site_list,
             refs: selected,
@@ -5751,6 +5753,10 @@ pub(crate) mod tests {
         /// How the syncs on this thread refreshed each dependent file.
         static DEPENDENT_REFRESHES: std::cell::RefCell<Vec<DependentRefresh>> =
             const { std::cell::RefCell::new(Vec::new()) };
+        /// How many sites the syncs on this thread refreshed in each
+        /// dependent file they refreshed at its sites.
+        static DEPENDENT_SITES: std::cell::RefCell<Vec<(String, usize)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
         /// What lane B (W7-31) did with each importer on this thread: the
         /// number of sites it selected, or `None` when the importer went
         /// whole.
@@ -5904,6 +5910,20 @@ pub(crate) mod tests {
                 whole,
             });
         });
+    }
+
+    pub(crate) fn note_dependent_sites(file: &str, sites: usize) {
+        DEPENDENT_SITES.with(|noted| noted.borrow_mut().push((file.to_string(), sites)));
+    }
+
+    /// The sites refreshed in each dependent file since the last call.
+    fn take_dependent_sites() -> BTreeMap<String, usize> {
+        let mut out = BTreeMap::new();
+        for (file, sites) in DEPENDENT_SITES.with(|noted| std::mem::take(&mut *noted.borrow_mut()))
+        {
+            *out.entry(file).or_default() += sites;
+        }
+        out
     }
 
     /// The dependent refreshes since the last call, sorted by file.
@@ -10355,6 +10375,103 @@ pub(crate) mod tests {
         assert_eq!(php_marker(&db), version);
         assert_eq!(php_rows(&db), rows);
         assert_eq!(edge_projection(&db), expected);
+    }
+
+    /// `files` subclass files, each declaring six classes below `Base` with
+    /// `calls` calls to their own methods and one to `Base`'s; the first
+    /// `pings` classes of the first file also call `self.ping()`.
+    fn wide_subclass_files(files: usize, calls: usize, pings: usize) -> Vec<(String, String)> {
+        (0..files)
+            .map(|file| {
+                let mut text = String::from("from pkg.base import Base\n");
+                for class in 0..6 {
+                    text.push_str(&format!("\n\nclass S{file}x{class}(Base):\n"));
+                    for call in 0..calls {
+                        text.push_str(&format!(
+                            "    def own{call}(self):\n        return {call}\n\n"
+                        ));
+                    }
+                    text.push_str("    def work(self):\n");
+                    for call in 0..calls {
+                        text.push_str(&format!("        self.own{call}()\n"));
+                    }
+                    if file == 0 && class < pings {
+                        text.push_str("        self.ping()\n");
+                    }
+                    text.push_str("        return self.helper()\n");
+                }
+                (format!("pkg/sub{file}.py"), text)
+            })
+            .collect()
+    }
+
+    const PY_WIDE_FIRST: (&str, &str) = (
+        "pkg/first.py",
+        "class First:\n    def ping(self):\n        return 1\n",
+    );
+    const PY_WIDE_BASE: (&str, &str) = (
+        "pkg/base.py",
+        "from pkg.first import First\n\n\nclass Base:\n    def helper(self):\n        return 2\n",
+    );
+    const PY_WIDE_BASE_ON_FIRST: (&str, &str) = (
+        "pkg/base.py",
+        "from pkg.first import First\n\n\nclass Base(First):\n    def helper(self):\n        return 2\n",
+    );
+
+    /// A base inherited by the classes of many files gains a base of its own
+    /// (a netbox `TestCase`): only the calls named like what the gained base
+    /// brings may move, and the sync retries those at their sites. The sites
+    /// it refreshes in the subclass files grow with those calls, one each,
+    /// not with the other calls the subclasses make, and no subclass file
+    /// goes whole; the index ends where a fresh one does.
+    #[test]
+    fn a_base_gained_above_many_subclasses_retries_the_calls_it_may_answer_alone() {
+        let mut refreshed: Vec<((usize, usize), usize)> = Vec::new();
+        for (calls, pings) in [(4, 1), (24, 1), (4, 3)] {
+            let name = format!("python-wide-base-{calls}-{pings}");
+            let dir = TestDir::new(&name);
+            let db = default_db_path(dir.path()).unwrap();
+            let subs = wide_subclass_files(8, calls, pings);
+            let mut initial: Vec<(&str, &str)> = vec![PY_WIDE_FIRST, PY_WIDE_BASE];
+            initial.extend(
+                subs.iter()
+                    .map(|(path, text)| (path.as_str(), text.as_str())),
+            );
+            write_files(dir.path(), &initial);
+            sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+            take_dependent_refreshes();
+            take_dependent_sites();
+            write_files(dir.path(), &[PY_WIDE_BASE_ON_FIRST]);
+            sync_changed_paths(dir.path(), &db, [PY_WIDE_BASE_ON_FIRST.0]).unwrap();
+            let (whole, _) = whole_and_site_refreshes();
+            assert!(
+                !whole.iter().any(|file| file.starts_with("pkg/sub")),
+                "{calls} calls, {pings} pings: files sent whole: {whole:?}"
+            );
+            let sites: usize = take_dependent_sites()
+                .iter()
+                .filter(|(file, _)| file.starts_with("pkg/sub"))
+                .map(|(_, sites)| sites)
+                .sum();
+            refreshed.push(((calls, pings), sites));
+            let mut after: Vec<(&str, &str)> = vec![PY_WIDE_FIRST, PY_WIDE_BASE_ON_FIRST];
+            after.extend(
+                subs.iter()
+                    .map(|(path, text)| (path.as_str(), text.as_str())),
+            );
+            assert_eq!(
+                edge_projection(&db),
+                fresh_edges(&format!("{name}-fresh"), &after),
+                "{calls} calls, {pings} pings"
+            );
+        }
+        let [(_, few), (_, many_calls), (_, more_pings)] = refreshed[..] else {
+            unreachable!()
+        };
+        // Six times as many other calls: the same sites.
+        assert_eq!(many_calls, few, "{refreshed:?}");
+        // Two more calls the gained base answers: two more sites.
+        assert_eq!(more_pings, few + 2, "{refreshed:?}");
     }
 
     fn class_heads_marker(db: &Path) -> Option<String> {
