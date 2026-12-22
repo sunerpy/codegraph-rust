@@ -18,14 +18,18 @@
 //!
 //! KEEP-RUST: only resolved edges are climbed. Upstream falls back to a
 //! walk by supertype name when the edges reach nothing; here the call is
-//! left to the ranking then. C, C++ and Objective-C do not take part yet
-//! (the C++ implicit-`this` lookup opens them).
+//! left to the ranking then. A Python class's supertypes are walked in its
+//! method resolution order (C3), as Python looks `self.m` up, where
+//! upstream walks them breadth first; a class whose bases have no such
+//! order leaves the call to the ranking. C, C++ and Objective-C do not take
+//! part yet (the C++ implicit-`this` lookup opens them).
 //!
 //! Work per call is bounded: the line is read within [`RECEIVER_WINDOW`]
 //! bytes of the call's column; each type's supertypes, at most
 //! [`WALK_BUDGET`] of them, and its head are read once a pass
-//! ([`crate::name_matcher::NameMatcherTables`]); and the candidates are read
-//! once into chains by owner. Past either bound the call keeps the
+//! ([`crate::name_matcher::NameMatcherTables`]), a Python class's order
+//! formed within [`ORDER_BUDGET`] steps; and the candidates are read once
+//! into chains by owner. Past any of these bounds the call keeps the
 //! ranking's answer.
 
 use std::collections::{HashMap, HashSet};
@@ -683,8 +687,12 @@ impl Walk<'_> {
     /// member wins over an interface's or an abstract declaration, which
     /// answers only when no class further up implements it; a `super.` call
     /// reaches neither. `Some(None)` when none has it, `None` when the walk
-    /// was cut at its budget before a class's member was found.
+    /// was cut at its budget before a class's member was found or the
+    /// supertypes have no order ([`Ancestry::stopped`]).
     fn inherited(&self, ancestry: &Ancestry) -> Option<Option<Arc<Node>>> {
+        if ancestry.stopped {
+            return None;
+        }
         // The member each supertype that has one offers, by the supertype's
         // place in the walk: read from the supertypes' side, or, when the
         // candidates name fewer owners than there are supertypes, from the
@@ -761,9 +769,10 @@ thread_local! {
 }
 
 /// The supertypes a type's resolved `extends` and `implements` edges lead
-/// to, breadth first, at most [`SUPERTYPE_LEVELS`] levels up, each once, in
-/// the order the clauses write them, read once a pass: a call walks them in
-/// this order.
+/// to, at most [`SUPERTYPE_LEVELS`] levels up, each once, read once a pass:
+/// a call walks them in this order. It is breadth first, in the order the
+/// clauses write them; a Python class's is its method resolution order
+/// ([`python_order`]).
 #[derive(Debug, Default)]
 pub(crate) struct Ancestry {
     /// The supertypes, at most [`WALK_BUDGET`] of them.
@@ -772,6 +781,10 @@ pub(crate) struct Ancestry {
     direct: usize,
     /// Whether the walk had more than [`WALK_BUDGET`].
     cut: bool,
+    /// Whether no call is answered through them: a Python class whose
+    /// order cannot be formed (its bases conflict, a cycle leads back, or
+    /// they are past a budget).
+    stopped: bool,
     /// The places in `types` of each qualified name.
     places: HashMap<String, Vec<usize>>,
 }
@@ -786,22 +799,39 @@ fn ancestry_of(type_decl: &Node, context: &dyn ResolutionContext) -> Arc<Ancestr
         .ancestry(&type_decl.id, || climb(type_decl, context))
 }
 
-/// The breadth-first walk of [`Ancestry`].
+/// The walk of [`Ancestry`]: breadth first, then, for a Python class, put
+/// in its method resolution order.
 fn climb(type_decl: &Node, context: &dyn ResolutionContext) -> Ancestry {
+    let python = type_decl.language == Language::Python;
     let mut ancestry = Ancestry::default();
     let mut seen: HashSet<String> = HashSet::from([type_decl.id.clone()]);
     let mut frontier: Vec<Arc<Node>> = vec![Arc::new(type_decl.clone())];
+    // Each type read, by id, with its bases' ids in its edges' order: the
+    // types at the last level are not read, and have none.
+    let mut bases: Vec<(String, Vec<String>)> = Vec::new();
     for level in 0..SUPERTYPE_LEVELS {
         let mut next = Vec::new();
         for from in &frontier {
             step!(1);
-            for supertype in context.get_supertype_nodes(&from.id) {
+            let supertypes = context.get_supertype_nodes(&from.id);
+            if python {
+                let mut once: HashSet<&str> = HashSet::with_capacity(supertypes.len());
+                let listed: Vec<String> = supertypes
+                    .iter()
+                    .filter(|supertype| once.insert(supertype.id.as_str()))
+                    .map(|supertype| supertype.id.clone())
+                    .collect();
+                step!(supertypes.len());
+                bases.push((from.id.clone(), listed));
+            }
+            for supertype in supertypes {
                 step!(1);
                 if !seen.insert(supertype.id.clone()) {
                     continue;
                 }
                 if ancestry.types.len() == WALK_BUDGET {
                     ancestry.cut = true;
+                    ancestry.stopped = python;
                     return ancestry;
                 }
                 ancestry
@@ -821,7 +851,156 @@ fn climb(type_decl: &Node, context: &dyn ResolutionContext) -> Ancestry {
             break;
         }
     }
+    if python {
+        python_order(&mut ancestry, &type_decl.id, &bases);
+    }
     ancestry
+}
+
+/// The most steps forming one Python class's order may take: past it no
+/// call is answered through its supertypes.
+pub(crate) const ORDER_BUDGET: usize = 1 << 20;
+
+/// Put `ancestry`, the supertypes of the class `start`, in Python's method
+/// resolution order (C3) over the `bases` the walk read: a class first,
+/// then the merge of its bases' orders and the list of its bases, each
+/// next type the first head of those lists that is in no list's tail.
+/// Python refuses a class whose bases admit no such order; the walk does
+/// not guess one either: with no order, a cycle back to a type being
+/// ordered, or past [`ORDER_BUDGET`], the supertypes answer nothing
+/// ([`Ancestry::stopped`]).
+fn python_order(ancestry: &mut Ancestry, start: &str, bases: &[(String, Vec<String>)]) {
+    let mut index: HashMap<&str, usize> = HashMap::with_capacity(ancestry.types.len() + 1);
+    index.insert(start, 0);
+    for (at, supertype) in ancestry.types.iter().enumerate() {
+        index.insert(supertype.id.as_str(), at + 1);
+    }
+    let count = ancestry.types.len() + 1;
+    let mut listed: Vec<Vec<usize>> = vec![Vec::new(); count];
+    for (id, of) in bases {
+        let (Some(&at), Some(of)) = (
+            index.get(id.as_str()),
+            of.iter()
+                .map(|base| index.get(base.as_str()).copied())
+                .collect::<Option<Vec<usize>>>(),
+        ) else {
+            ancestry.stopped = true;
+            return;
+        };
+        listed[at] = of;
+    }
+    match c3_order(&listed) {
+        Some(order) if order.len() == count => {
+            let types: Vec<Arc<Node>> = order[1..]
+                .iter()
+                .map(|&at| Arc::clone(&ancestry.types[at - 1]))
+                .collect();
+            ancestry.places.clear();
+            for (at, supertype) in types.iter().enumerate() {
+                ancestry
+                    .places
+                    .entry(supertype.qualified_name.clone())
+                    .or_default()
+                    .push(at);
+            }
+            ancestry.types = types;
+        }
+        _ => ancestry.stopped = true,
+    }
+}
+
+/// The C3 order of type 0 over `bases` (each type's bases, by index, in
+/// order), each type's order formed once, after its bases', without
+/// recursion. `None` when a merge finds no head, a base leads back to a
+/// type being ordered, or past [`ORDER_BUDGET`] steps.
+fn c3_order(bases: &[Vec<usize>]) -> Option<Vec<usize>> {
+    let mut work = 0usize;
+    let mut orders: Vec<Option<Vec<usize>>> = vec![None; bases.len()];
+    let mut active = vec![false; bases.len()];
+    let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+    active[0] = true;
+    while let Some(&mut (at, ref mut next)) = stack.last_mut() {
+        if let Some(&base) = bases[at].get(*next) {
+            *next += 1;
+            if active[base] {
+                return None;
+            }
+            if orders[base].is_none() {
+                active[base] = true;
+                stack.push((base, 0));
+            }
+            continue;
+        }
+        stack.pop();
+        active[at] = false;
+        let lists: Vec<&[usize]> = bases[at]
+            .iter()
+            .map(|&base| orders[base].as_deref().unwrap_or_default())
+            .chain(std::iter::once(bases[at].as_slice()))
+            .collect();
+        orders[at] = Some(c3_merge(at, &lists, &mut work)?);
+    }
+    orders[0].take()
+}
+
+/// `at` followed by the C3 merge of `lists`; `work` counts the steps taken
+/// across one class's order, `None` past [`ORDER_BUDGET`] or with no head.
+/// The lists not yet used up are read in order for the next head, and the
+/// lists starting with it are found by their head, so a class with many
+/// bases is merged in steps about as many as the types its lists hold.
+fn c3_merge(at: usize, lists: &[&[usize]], work: &mut usize) -> Option<Vec<usize>> {
+    // How many lists hold each type past their head, and the lists each
+    // type heads.
+    let mut tails: HashMap<usize, usize> = HashMap::new();
+    let mut by_head: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut live: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    for (index, list) in lists.iter().enumerate() {
+        for &later in list.iter().skip(1) {
+            *tails.entry(later).or_default() += 1;
+        }
+        if let Some(&head) = list.first() {
+            by_head.entry(head).or_default().push(index);
+            live.insert(index);
+        }
+        *work += list.len();
+        step!(list.len());
+    }
+    let mut heads = vec![0usize; lists.len()];
+    let mut order = vec![at];
+    while !live.is_empty() {
+        let mut found = None;
+        for &index in &live {
+            *work += 1;
+            step!(1);
+            let candidate = lists[index][heads[index]];
+            if tails.get(&candidate).copied().unwrap_or(0) == 0 {
+                found = Some(candidate);
+                break;
+            }
+        }
+        if *work > ORDER_BUDGET {
+            return None;
+        }
+        let next = found?;
+        order.push(next);
+        for index in by_head.remove(&next).unwrap_or_default() {
+            *work += 1;
+            step!(1);
+            heads[index] += 1;
+            match lists[index].get(heads[index]) {
+                Some(&later) => {
+                    if let Some(count) = tails.get_mut(&later) {
+                        *count -= 1;
+                    }
+                    by_head.entry(later).or_default().push(index);
+                }
+                None => {
+                    live.remove(&index);
+                }
+            }
+        }
+    }
+    Some(order)
 }
 
 /// Whether `decl`'s head names a supertype: an anonymous class always has
