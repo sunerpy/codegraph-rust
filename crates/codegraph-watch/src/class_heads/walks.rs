@@ -99,6 +99,12 @@ pub(super) struct OldTypes {
 }
 
 impl OldTypes {
+    /// The `extends` and `implements` edges into the changed files' old
+    /// types.
+    pub(super) fn incoming(&self) -> &[Edge] {
+        &self.incoming
+    }
+
     /// Note `old_nodes`, a changed file's nodes before the change, their
     /// edges still in the store.
     pub(super) fn note(&mut self, store: &Store, old_nodes: &[Node]) -> Result<()> {

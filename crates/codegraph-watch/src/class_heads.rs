@@ -385,8 +385,8 @@ pub(crate) struct ClassHeadRefresh {
     /// The dependents whose supertype edges were compared
     /// ([`Self::compare_dependents`]).
     compared: BTreeSet<String>,
-    /// The dependents refreshed at sites that hold no reference to a
-    /// supertype ([`Self::compare_dependents`]).
+    /// The dependents refreshed at sites whose references to supertypes
+    /// were compared ([`Self::compare_dependents`]).
     sites_read: BTreeSet<String>,
 }
 
@@ -403,10 +403,10 @@ pub(crate) struct ClassHeadSpread {
 
 impl ClassHeadRefresh {
     /// Compare the supertype edges of the files of `dependents` not
-    /// compared yet ([`moved_dependent_supertypes`]), and of the files of
-    /// `site_dependents` whose sites hold a reference to a supertype (a
-    /// Python import whose module re-exports another class now goes back by
-    /// site), and spread what the moved types call for. `None` when every
+    /// compared yet ([`moved_dependent_supertypes`]), and those at the sites
+    /// of `site_dependents` ([`moved_site_supertypes`]: a Python import whose
+    /// module re-exports another class now goes back by site), and spread
+    /// what the moved types call for. `None` when every
     /// one was compared already, or the rows were rebuilt (every file a walk
     /// reads re-resolves whole then). A sync calls it after every lane that
     /// sends a file whole, again for the files its spread sent whole, until
@@ -428,6 +428,7 @@ impl ClassHeadRefresh {
             return Ok(None);
         }
         let mut fresh: BTreeSet<String> = dependents.difference(&self.compared).cloned().collect();
+        let mut at_sites: Vec<(&str, &BTreeSet<ReferenceSite>)> = Vec::new();
         for (path, sites) in site_dependents {
             if self.compared.contains(path)
                 || self.sites_read.contains(path)
@@ -436,30 +437,31 @@ impl ClassHeadRefresh {
             {
                 continue;
             }
-            let climbs = read_row(store, path)?
-                .is_some_and(|row| row.entries.iter().any(|entry| climbs_edges(entry.language)));
-            if climbs
-                && (!stored_refs
-                    || store.stored_refs_at_sites(sites)?.iter().any(|reference| {
-                        matches!(
-                            reference.reference_kind,
-                            EdgeKind::Extends | EdgeKind::Implements
-                        )
-                    }))
+            // Read once: the sites lanes add later are calls. The file is
+            // compared whole still if a lane sends it whole.
+            self.sites_read.insert(path.clone());
+            if stored_refs {
+                at_sites.push((path.as_str(), sites));
+            } else if read_row(store, path)?
+                .is_some_and(|row| row.entries.iter().any(|entry| climbs_edges(entry.language)))
             {
+                // Without the stored references the file's own are its
+                // extraction's: compared as a whole dependent is.
                 fresh.insert(path.clone());
-            } else {
-                // Read once: the sites lanes add later are calls. The file
-                // is compared still if a lane sends it whole.
-                self.sites_read.insert(path.clone());
             }
         }
-        if fresh.is_empty() {
+        if fresh.is_empty() && at_sites.is_empty() {
             return Ok(None);
         }
         self.compared.extend(fresh.iter().cloned());
-        let moved =
+        let mut moved =
             moved_dependent_supertypes(store, changes, &fresh, &self.seeded, resolver, refs_of)?;
+        let (site_moved, site_files) =
+            moved_site_supertypes(store, changes, &at_sites, &self.seeded, resolver)?;
+        for (key, led_to) in site_moved {
+            moved.entry(key).or_default().extend(led_to);
+        }
+        fresh.extend(site_files);
         if moved.is_empty() {
             return Ok(Some(ClassHeadSpread::default()));
         }
@@ -809,6 +811,96 @@ fn moved_dependent_supertypes(
         }
     }
     Ok(moved)
+}
+
+/// The types of the dependents refreshed at `sites` (unchanged files whose
+/// stored references stand in for their extractions) whose `extends` or
+/// `implements` reference at one of those sites, `resolver` asked over the
+/// store the sync has written, leads to other nodes than its edge there did:
+/// a Python import through a module whose re-exports moved goes back by
+/// site, and the class whose head names it now inherits another class. A
+/// reference whose edge led into a changed file's old type is the walks'
+/// to read again ([`walks`]); a type already a seed is left to its seed.
+/// Each moved type with the types its edges led to and lead to, and the
+/// files declaring one.
+/// Each moved type with the types its edges led to and lead to.
+type MovedTypes = BTreeMap<TypeKey, BTreeSet<TypeKey>>;
+
+fn moved_site_supertypes(
+    store: &Store,
+    changes: &ClassHeadChanges,
+    sites: &[(&str, &BTreeSet<ReferenceSite>)],
+    seeds: &BTreeSet<TypeKey>,
+    resolver: &ReferenceResolver,
+) -> Result<(MovedTypes, BTreeSet<String>)> {
+    let mut moved: MovedTypes = BTreeMap::new();
+    let mut files = BTreeSet::new();
+    if sites.is_empty() {
+        return Ok((moved, files));
+    }
+    let gone: std::collections::HashSet<(&str, i64, i64)> = changes
+        .old_types
+        .incoming()
+        .iter()
+        .filter_map(|edge| Some((edge.source.as_str(), edge.line?, edge.col?)))
+        .collect();
+    let mut context = None;
+    for &(path, file_sites) in sites {
+        let refs: Vec<UnresolvedRef> = store
+            .stored_refs_at_sites(file_sites)?
+            .into_iter()
+            .filter(|reference| {
+                matches!(
+                    reference.reference_kind,
+                    EdgeKind::Extends | EdgeKind::Implements
+                ) && !gone.contains(&(
+                    reference.from_node_id.as_str(),
+                    reference.line,
+                    reference.col,
+                ))
+            })
+            .collect();
+        if refs.is_empty() {
+            continue;
+        }
+        let Some(row) = read_row(store, path)? else {
+            continue;
+        };
+        let nodes = store.nodes_by_file_path(path)?;
+        let declarations = edge_declarations(&row, &nodes);
+        for reference in &refs {
+            let Some(key) = declarations.get(reference.from_node_id.as_str()) else {
+                continue;
+            };
+            if seeds.contains(key) {
+                continue;
+            }
+            let mut led: BTreeSet<String> = BTreeSet::new();
+            for kind in [EdgeKind::Extends, EdgeKind::Implements] {
+                for edge in store.edges_by_source_kind(&reference.from_node_id, Some(kind))? {
+                    if edge.line == Some(reference.line) && edge.col == Some(reference.col) {
+                        led.insert(edge.target);
+                    }
+                }
+            }
+            let context = context.get_or_insert_with(|| resolver.store_context(store));
+            let leads: BTreeSet<String> = resolver
+                .targets_of(reference, &*context)
+                .into_iter()
+                .collect();
+            if led == leads {
+                continue;
+            }
+            let led_to = moved.entry(key.clone()).or_default();
+            for id in led.iter().chain(&leads) {
+                if let Some(node) = store.node_by_id(id)? {
+                    led_to.insert((node.language.as_str(), node.name));
+                }
+            }
+            files.insert(path.to_string());
+        }
+    }
+    Ok((moved, files))
 }
 
 /// Whether a node of `kind` named like a call can be what a walk from the
