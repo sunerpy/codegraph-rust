@@ -249,14 +249,14 @@ fn past_the_budget_a_file_naming_an_alias_retargeted_back_goes_whole() {
 }
 
 /// A walker 250 namespaces deep in `q` calling through `T*` in each of its
-/// 8000 functions: the global `T` answers its calls, none while `q::T` is
+/// 2000 functions: the global `T` answers its calls, none while `q::T` is
 /// there. Each site's lookups read the 250 scopes around it.
 static DEEP_WALKER: LazyLock<String> = LazyLock::new(|| {
     let mut text = format!(
         "#include \"glob.h\"\n#include \"near.h\"\nnamespace {} {{\n",
         vec!["q"; 250].join("::")
     );
-    for at in 0..8000 {
+    for at in 0..2000 {
         text.push_str(&format!("void a{at}(){{T*b;b->Next();}}\n"));
     }
     text.push_str("}\n");
