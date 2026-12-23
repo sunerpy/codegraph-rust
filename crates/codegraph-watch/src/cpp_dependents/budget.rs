@@ -25,8 +25,8 @@ use std::collections::HashSet;
 /// The work the lanes may do for each byte, node or reference they read.
 /// Over the edits the lanes' performance is measured by on leveldb, redis,
 /// rocksdb and the C/C++ goldens, the most work they had done for each unit
-/// read, at any moment of a sync, was 13.74 (rocksdb, six classes coming in
-/// a new namespace); more than four times that.
+/// read, at any moment of a sync, was 18.51 (rocksdb, six classes coming in
+/// a new namespace); more than three times that.
 pub(crate) const WORK_PER_INPUT: u64 = 64;
 
 /// The work the lanes may do besides, whatever they read: a small tree's
