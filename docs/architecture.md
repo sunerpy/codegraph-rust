@@ -1298,7 +1298,18 @@ the site lane tells a file's references, every file of the site lane, which
 holds every file the lanes would send and more, so the answers stay a fresh
 index's while the lanes' work and what they hold stay linear in what they read
 (a sync logs the lanes' work, what they read, the limit and whether it was
-passed at debug level); a C or C++ file whose namespace row moved (a namespace alias or a
+passed at debug level); a second limit rests on nothing the lanes count: while
+a lane runs, the process's own memory is read every 65,536 units of work (on
+Linux its resident pages less those shared with files, from `/proc/self/statm`;
+on macOS its physical footprint, from `proc_pid_rusage`; on Windows its private
+committed bytes, from `GetProcessMemoryInfo`), and once it has grown since the
+sync's first lane began by 16 bytes for each unit read plus 128 MiB, the lane
+stops and the sync goes the same way as past the budget; the process is shared
+with other threads (a daemon serves other projects and requests), so whether a
+sync reaches this watermark may differ between runs of one edit, but the files
+it then re-resolves whole hold every file the lanes would send, so the graph
+comes out the same either way (the debug line adds the readings, the most the
+memory grew by at one, the watermark and whether the lanes stopped at it); a C or C++ file whose namespace row moved (a namespace alias or a
 namespace macro definition that came, went or changed, with the names its body
 writes, or a changed use of an opener or closer, with the namespaces it opens,
 closed over every alias and macro whose body names a seed) sends every
