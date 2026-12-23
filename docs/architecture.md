@@ -1299,7 +1299,7 @@ holds every file the lanes would send and more, so the answers stay a fresh
 index's while the lanes' work and what they hold stay linear in what they read
 (a sync logs the lanes' work, what they read, the limit and whether it was
 passed at debug level); a second limit rests on nothing the lanes count: while
-a lane runs, the process's own memory is read every 16,384 units of work (on
+a lane runs, the process's own memory is read every 8,192 units of work (on
 Linux its resident pages less those shared with files, from `/proc/self/statm`;
 on macOS its physical footprint, from `proc_pid_rusage`; on Windows its private
 committed bytes, from `GetProcessMemoryInfo`), and once it has grown since the
