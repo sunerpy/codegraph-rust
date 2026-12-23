@@ -94,6 +94,7 @@ use codegraph_resolve::{
 };
 use codegraph_store::Store;
 use codegraph_store::queries::ReferenceSite;
+use rayon::prelude::*;
 
 /// Metadata key present when no sync left a C/C++ dependent unrefreshed.
 pub const VERSION_KEY: &str = "cpp_type_surface_version";
@@ -247,6 +248,10 @@ const NOT_RECEIVERS: &[&str] = &[
     "volatile",
     "while",
 ];
+
+/// The texts the lanes' pass over every C/C++ file reads on the thread pool
+/// at once, before telling them in order ([`CppChanges::dependent_files`]).
+const TEXTS_READ_AT_ONCE: usize = 64;
 
 /// Kinds of the nodes a type surface reads.
 const SURFACE_KINDS: [NodeKind; 5] = [
@@ -1231,13 +1236,16 @@ impl CppChanges {
                         .cloned(),
                 );
             }
-            // A file's text, its bytes counted once as read.
-            let read = |path: &str| match read_stored_source(project_root, path, max_file_size) {
-                Ok((_, SourceText::Text(text))) => {
-                    budget::read_file(path, text.len());
-                    Some(text)
-                }
+            // A file's text, and the same with its bytes counted once as read.
+            let read_text = |path: &str| match read_stored_source(project_root, path, max_file_size)
+            {
+                Ok((_, SourceText::Text(text))) => Some(text),
                 _ => None,
+            };
+            let read = |path: &str| {
+                let text = read_text(path)?;
+                budget::read_file(path, text.len());
+                Some(text)
             };
             let lanes = budget::within(|| -> Result<Lanes> {
                 let touched = self.touched_names(store, read)?;
@@ -1265,22 +1273,33 @@ impl CppChanges {
                     }
                 };
                 if !names.is_empty() || !declared_names.is_empty() {
-                    for file in &files {
-                        if !(is_c_family(file.language) || is_header_path(&file.path))
-                            || reindexed.contains(&file.path)
-                        {
-                            continue;
-                        }
-                        let Some(text) = read(&file.path) else {
+                    let candidates: Vec<&str> = files
+                        .iter()
+                        .filter(|file| {
+                            (is_c_family(file.language) || is_header_path(&file.path))
+                                && !reindexed.contains(&file.path)
+                        })
+                        .map(|file| file.path.as_str())
+                        .collect();
+                    // Read a batch at a time on the pool, then told in order
+                    // here, each counted as read as it is told.
+                    let batches = candidates.chunks(TEXTS_READ_AT_ONCE).flat_map(|batch| {
+                        let texts: Vec<Option<String>> =
+                            batch.par_iter().map(|path| read_text(path)).collect();
+                        batch.iter().copied().zip(texts)
+                    });
+                    for (path, text) in batches {
+                        let Some(text) = text else {
                             continue;
                         };
+                        budget::read_file(path, text.len());
                         budget::charge(text.len());
                         if !names.is_empty() && mentions(&text, &names) {
-                            whole.insert(file.path.clone());
-                            if is_header_path(&file.path) {
+                            whole.insert(path.to_string());
+                            if is_header_path(path) {
                                 whole.extend(
                                     sources
-                                        .get(header_stem(&file.path))
+                                        .get(header_stem(path))
                                         .into_iter()
                                         .flatten()
                                         .cloned(),
@@ -1288,7 +1307,7 @@ impl CppChanges {
                             }
                         } else if writes_declared(&text) {
                             count_kept(text.len());
-                            mentioning.insert(file.path.clone(), text);
+                            mentioning.insert(path.to_string(), text);
                         }
                     }
                 }
