@@ -51,6 +51,8 @@ pub mod vapor_routes;
 mod watcher;
 mod worktree;
 
+#[cfg(feature = "test-hooks")]
+pub use cpp_dependents::budget::test_hooks as cpp_lane_hooks;
 pub use git::{
     DEFAULT_SYNC_HOOKS, GitHookName, GitHookResult, GitTracking, git_tracks, hide_console_window,
     install_git_sync_hooks, is_git_repo, is_sync_hook_installed, remove_git_sync_hooks,

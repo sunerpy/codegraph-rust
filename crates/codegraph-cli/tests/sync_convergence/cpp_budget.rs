@@ -12,6 +12,11 @@
 //! Most cases pass the budget by a header in the same edit whose chain of
 //! classes each gains its own method: each class's closure is the rest of
 //! the chain. The site lane's pass it by a walker deep in namespaces.
+//!
+//! The lanes stop at their memory watermark as they do at their budget: the
+//! last cases set it at nothing, for the CLI driver's process and on the
+//! thread the watch driver's syncs run on, so the lanes stop at their first
+//! reading of the memory, well within their budget.
 
 use std::sync::LazyLock;
 
@@ -309,4 +314,99 @@ fn past_the_budget_in_the_site_lane_its_files_go_whole_as_a_class_goes() {
     run_case_observing(name, &case, DEBUG_LANES, |syncs| {
         expect_budget_passed(name, syncs, 2);
     });
+}
+
+/// The CLI driver's sync logs its lanes' budget, with their memory watermark
+/// at nothing: the lanes stop at their first reading of the memory.
+const PAST_THE_WATERMARK: &[(&str, &str)] = &[
+    ("RUST_LOG", "codegraph_watch::sync=debug"),
+    ("CODEGRAPH_TEST_CPP_LANE_WATERMARK", "0"),
+];
+
+/// The watch driver's lanes' memory watermark at nothing on this thread, the
+/// one its syncs run on, for as long as it lives.
+struct WatermarkAtNothing;
+
+impl WatermarkAtNothing {
+    fn set() -> Self {
+        codegraph_watch::cpp_lane_hooks::set_memory_watermark(Some(0));
+        Self
+    }
+}
+
+impl Drop for WatermarkAtNothing {
+    fn drop(&mut self) {
+        codegraph_watch::cpp_lane_hooks::set_memory_watermark(None);
+    }
+}
+
+/// That both drivers' last syncs stopped their lanes at the memory
+/// watermark, in the lane telling the files and sites.
+fn expect_watermark_passed(name: &str, syncs: &LastSyncs<'_>) {
+    let stderr = plain(syncs.cli_stderr);
+    let line = stderr
+        .lines()
+        .rfind(|line| line.contains("C/C++ lanes' work budget"))
+        .unwrap_or_else(|| panic!("[{name}] the sync logs no lanes' budget\n--- stderr\n{stderr}"));
+    for field in ["spent=true", "spent_in=1", "by_memory=true"] {
+        assert!(
+            line.contains(field),
+            "[{name}] the CLI driver's lanes did not stop at the watermark ({field}): {line}"
+        );
+    }
+    assert_eq!(
+        codegraph_watch::cpp_lane_hooks::last_stopped_at_the_watermark(),
+        Some(true),
+        "[{name}] the watch driver's lanes did not stop at the watermark"
+    );
+}
+
+/// A class comes into `ns::inner` (or goes) whose lack of the `Next` the
+/// unchanged `walk.cc` calls it reaches through `It`, an alias another
+/// header writes there, with no chain gaining methods: within their budget,
+/// only the lanes' watermark stops them.
+fn through_the_alias(comes: bool) -> Case {
+    let case = Case::new(Change::AddCompetitor, &[Language::Cpp, Language::Python])
+        .file("glob.h", GLOBAL_ITERATOR)
+        .file("alias.h", INNER_ALIAS)
+        .file("noise.py", NOISE.as_str())
+        .file("walk.cc", WALK_THROUGH_THE_ALIAS);
+    if comes {
+        case.write("ns/inner/iter2.h", INNER_ITERATOR)
+            .edge_before("function Walk", "calls", "method Iterator::Next")
+            .no_edge_after("function Walk", "calls", "method Iterator::Next")
+    } else {
+        case.file("ns/inner/iter2.h", INNER_ITERATOR)
+            .remove("ns/inner/iter2.h")
+            .no_edge_before("function Walk", "calls", "method Iterator::Next")
+            .edge_after("function Walk", "calls", "method Iterator::Next")
+    }
+}
+
+#[test]
+fn past_the_memory_watermark_a_file_writing_an_alias_of_a_class_that_comes_goes_whole() {
+    let name = "past_the_memory_watermark_a_file_writing_an_alias_of_a_class_that_comes_goes_whole";
+    let _watermark = WatermarkAtNothing::set();
+    run_case_observing(
+        name,
+        &through_the_alias(true),
+        PAST_THE_WATERMARK,
+        |syncs| {
+            expect_watermark_passed(name, syncs);
+        },
+    );
+}
+
+#[test]
+fn past_the_memory_watermark_a_file_writing_an_alias_of_a_class_that_goes_goes_whole() {
+    let name = "past_the_memory_watermark_a_file_writing_an_alias_of_a_class_that_goes_goes_whole";
+    let _watermark = WatermarkAtNothing::set();
+    run_case_observing(
+        name,
+        &through_the_alias(false),
+        PAST_THE_WATERMARK,
+        |syncs| {
+            expect_watermark_passed(name, syncs);
+        },
+    );
 }

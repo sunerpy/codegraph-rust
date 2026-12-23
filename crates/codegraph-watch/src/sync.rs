@@ -16141,6 +16141,127 @@ pub(crate) mod tests {
         );
     }
 
+    /// Every node, edge, waiting reference and file row of `db` but the
+    /// times, each as a line, sorted.
+    fn graph_rows(db: &Path) -> Vec<String> {
+        let store = Store::open(db).unwrap();
+        let mut rows = Vec::new();
+        for query in [
+            "SELECT 'node ' || id || ' ' || kind || ' ' || qualified_name || ' ' || file_path || ' ' \
+             || start_line || ':' || start_column || '-' || end_line || ':' || end_column || ' ' \
+             || COALESCE(signature, '') FROM nodes",
+            "SELECT 'edge ' || source || ' ' || target || ' ' || kind || ' ' || COALESCE(line, '') \
+             || ':' || COALESCE(col, '') || ' ' || COALESCE(metadata, '') || ' ' \
+             || COALESCE(provenance, '') FROM edges",
+            "SELECT 'ref ' || from_node_id || ' ' || reference_name || ' ' || reference_kind || ' ' \
+             || line || ':' || col || ' ' || COALESCE(candidates, '') || ' ' || file_path || ' ' \
+             || language || ' ' || COALESCE(reference_subkind, '') FROM unresolved_refs",
+            "SELECT 'file ' || path || ' ' || content_hash || ' ' || language || ' ' || size || ' ' \
+             || COALESCE(node_count, '') FROM files",
+        ] {
+            let mut stmt = store.connection().prepare(query).unwrap();
+            let found: Vec<String> = stmt
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            rows.extend(found);
+        }
+        rows.sort_unstable();
+        rows
+    }
+
+    /// Past their memory watermark the C/C++ lanes stop as they do past
+    /// their budget, and the sync gives the graph it gives within it, a
+    /// fresh index's: a class comes into `ns::inner` (or goes) whose lack of
+    /// `Next` an unchanged `walk.cc` reaches through an alias another header
+    /// writes there, past the sync's retry by a name's tail. Each way is
+    /// synced with the watermark at nothing, where the lanes stop at the
+    /// first reading, and with it off.
+    #[test]
+    fn the_cpp_lanes_give_the_same_graph_past_their_memory_watermark() {
+        use crate::cpp_dependents::budget;
+        let mut noise = String::from("def noise():\n");
+        for index in 0..600 {
+            noise.push_str(&format!("    o{index}.Iterator()\n    p{index}.Next()\n"));
+        }
+        let inner = "namespace ns {\nnamespace inner {\nclass Iterator {\n public:\n  void Prev() {}\n};\n}  // namespace inner\n}  // namespace ns\n";
+        let base = [
+            ("glob.h", "class Iterator {\n public:\n  void Next() {}\n};\n".to_string()),
+            ("alias.h", "#include \"glob.h\"\nnamespace ns {\nnamespace inner {\ntypedef Iterator It;\n}  // namespace inner\n}  // namespace ns\n".to_string()),
+            ("walk.cc", "#include \"alias.h\"\nvoid Walk() {\n  ns::inner::It* it = nullptr;\n  it->Next();\n}\n".to_string()),
+            ("noise.py", noise),
+        ];
+        let reaches = |rows: &[String]| {
+            rows.iter()
+                .any(|row| row.starts_with("walk.cc:Walk -[calls]-> glob.h:Iterator::Next"))
+        };
+        for comes in [true, false] {
+            let way = if comes { "comes" } else { "goes" };
+            let mut before: Vec<(&str, String)> = base.to_vec();
+            if !comes {
+                before.push(("ns/inner/iter2.h", inner.to_string()));
+            }
+            let run = |label: &str, mode: Option<budget::Mode>| {
+                let dir = TestDir::new(&format!("cpp-watermark-{way}-{label}"));
+                let db = default_db_path(dir.path()).unwrap();
+                let files: Vec<(&str, &str)> = before
+                    .iter()
+                    .map(|(path, text)| (*path, text.as_str()))
+                    .collect();
+                write_files(dir.path(), &files);
+                sync_changed_paths(dir.path(), &db, files.iter().map(|(path, _)| *path)).unwrap();
+                if comes {
+                    write_files(dir.path(), &[("ns/inner/iter2.h", inner)]);
+                } else {
+                    fs::remove_file(dir.path().join("ns/inner/iter2.h")).unwrap();
+                }
+                budget::set_mode(mode);
+                let synced = sync_changed_paths(dir.path(), &db, ["ns/inner/iter2.h"]);
+                budget::set_mode(None);
+                synced.unwrap();
+                let summary = budget::last().expect("the sync summed up its lanes");
+                (graph_rows(&db), edge_projection(&db), summary)
+            };
+            let (past, past_edges, stopped) = run("past", Some(budget::Mode::Fixed(0)));
+            let (within, within_edges, ran) = run("within", None);
+            assert!(
+                stopped.spent && stopped.by_memory && stopped.spent_in == 1,
+                "{way}: the lanes did not stop at a watermark of nothing: {stopped:?}"
+            );
+            assert!(
+                !ran.spent,
+                "{way}: the lanes stopped with the watermark off: {ran:?}"
+            );
+            assert_eq!(
+                past, within,
+                "{way}: the graphs past and within the watermark differ"
+            );
+            let mut after: Vec<(&str, String)> = base.to_vec();
+            if comes {
+                after.push(("ns/inner/iter2.h", inner.to_string()));
+            }
+            let after: Vec<(&str, &str)> = after
+                .iter()
+                .map(|(path, text)| (*path, text.as_str()))
+                .collect();
+            let fresh = fresh_edges(&format!("cpp-watermark-{way}-fresh"), &after);
+            assert_eq!(
+                past_edges, fresh,
+                "{way}: past the watermark the edges are not a fresh index's"
+            );
+            assert_eq!(
+                within_edges, fresh,
+                "{way}: within it the edges are not a fresh index's"
+            );
+            assert_eq!(
+                reaches(&fresh),
+                !comes,
+                "{way}: the walker's call of the global `Next` is not as the change makes it"
+            );
+        }
+    }
+
     /// A class declared in many files gains many methods: the gained-method
     /// lane keeps the class's files once for all the methods, reads a file
     /// by the class's identity rather than by those files, and counts what it
