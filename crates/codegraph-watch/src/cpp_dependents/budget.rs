@@ -743,4 +743,51 @@ mod tests {
             "{summary:?}"
         );
     }
+
+    /// Readings of the memory on the release builds the binary ships as
+    /// (Linux musl with mimalloc, macOS arm64, Windows x64) and on a glibc
+    /// build: the plan's edits on leveldb, redis, rocksdb and the C/C++
+    /// goldens, and rocksdb's six new classes with 6, 12 and 24 names,
+    /// synced with every reading recorded (about 108,600 a build). Of each
+    /// build's readings these are the ones a watermark of so many bytes for
+    /// each unit read plus a floor comes closest to, whatever the two are:
+    /// (build, bytes grown since the first lane began, units read then).
+    const RELEASE_READINGS: &[(&str, u64, u64)] = &[
+        ("x86_64-unknown-linux-musl", 14_274_560, 17_177),
+        ("x86_64-unknown-linux-musl", 20_721_664, 67_094),
+        ("x86_64-unknown-linux-musl", 31_272_960, 1_087_033),
+        ("x86_64-unknown-linux-musl", 50_221_056, 4_790_867),
+        ("x86_64-unknown-linux-musl", 196_964_352, 37_494_885),
+        // The most an earlier musl build grew by (rocksdb, twelve names
+        // removed), with what its sync had read in the end.
+        ("x86_64-unknown-linux-musl", 205_914_112, 37_542_632),
+        ("aarch64-apple-darwin", 2_228_224, 10_035),
+        ("aarch64-apple-darwin", 3_522_560, 16_192),
+        ("aarch64-apple-darwin", 4_538_368, 98_879),
+        ("aarch64-apple-darwin", 81_428_608, 37_494_430),
+        ("x86_64-pc-windows-msvc", 5_832_704, 16_192),
+        ("x86_64-pc-windows-msvc", 6_365_184, 98_879),
+        ("x86_64-pc-windows-msvc", 89_108_480, 37_495_322),
+        ("x86_64-unknown-linux-gnu", 1_511_424, 10_006),
+        ("x86_64-unknown-linux-gnu", 3_698_688, 28_180),
+        ("x86_64-unknown-linux-gnu", 6_234_112, 1_098_021),
+        ("x86_64-unknown-linux-gnu", 82_608_128, 37_495_322),
+    ];
+
+    /// The watermark the lanes ship with is at least four times what any
+    /// release build's memory had grown by at a reading on those edits, so
+    /// a real edit's lanes stop at it on no platform unless something else
+    /// in the process holds three times as much again meanwhile.
+    #[test]
+    fn the_shipped_watermark_is_four_times_what_the_release_builds_grew_by() {
+        for &(build, grown, read) in RELEASE_READINGS {
+            let watermark = watermark_of(read, Mode::Real);
+            assert!(
+                watermark >= 4 * grown,
+                "{build}: grown by {grown} bytes at {read} units read, more than a quarter of \
+                 the watermark, {watermark} bytes ({:.2} times the growth)",
+                watermark as f64 / grown as f64
+            );
+        }
+    }
 }
