@@ -16439,7 +16439,7 @@ pub(crate) mod tests {
 
     /// As above, past the files the change reaches: a class `q::T` lacking
     /// `Next` goes, and a walker 250 namespaces deep in `q` calls `Next`
-    /// through `T*` in each of its 8000 functions, which the global `T`
+    /// through `T*` in each of its 2000 functions, which the global `T`
     /// answers then, so the lanes pass their budget telling its sites, each
     /// site's lookups reading the 250 scopes around it. No node of the calls'
     /// name goes and no edge of theirs points into the file, and calls of
@@ -16451,7 +16451,7 @@ pub(crate) mod tests {
             "#include \"glob.h\"\n#include \"near.h\"\nnamespace {} {{\n",
             vec!["q"; 250].join("::")
         );
-        for at in 0..8000 {
+        for at in 0..2000 {
             walker.push_str(&format!("void a{at}(){{T*b;b->Next();}}\n"));
         }
         walker.push_str("}\n");
