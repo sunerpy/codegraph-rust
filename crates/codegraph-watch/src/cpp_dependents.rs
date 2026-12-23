@@ -141,6 +141,11 @@ thread_local! {
     /// The bytes the lanes' closures, readings and kept answers hold on this
     /// thread, counted as they grow ([`count_kept`]).
     static KEPT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The bytes the gained-method lane's seeds hold of their classes' files
+    /// (each list once however many targets share it, a path's bytes and an
+    /// [`ENTRY`]) and of the keys it reads a file by, measured from what it
+    /// built, on this thread.
+    static GAINED_HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Counts `bytes` a closure, a reading or a kept answer of the lanes holds,
@@ -1147,6 +1152,23 @@ impl CppChanges {
                     },
                 );
             }
+        }
+        #[cfg(test)]
+        {
+            let mut lists = HashSet::new();
+            let held: usize = gained
+                .values()
+                .flat_map(|seeds| seeds.targets.values().flatten())
+                .filter(|target| lists.insert(target.files.as_ptr().addr()))
+                .map(|target| {
+                    target
+                        .files
+                        .iter()
+                        .map(|path| path.len() + ENTRY)
+                        .sum::<usize>()
+                })
+                .sum();
+            GAINED_HELD.with(|counted| counted.set(counted.get().saturating_add(held)));
         }
         Ok(Touched {
             names,
@@ -7156,6 +7178,14 @@ fn gained_method_sites(
             (seeds.targets_key(), format!("{made_of:?} {removed:?}")),
         );
     }
+    #[cfg(test)]
+    GAINED_HELD.with(|counted| {
+        let held: usize = keys
+            .values()
+            .map(|(targets, parts)| targets.len() + parts.len())
+            .sum();
+        counted.set(counted.get().saturating_add(held));
+    });
     for (file, references) in by_file {
         let Some(own) = read(&file) else {
             continue;
@@ -8064,6 +8094,12 @@ pub(crate) mod tests {
     /// ([`count_kept`]).
     pub(crate) fn take_kept() -> usize {
         KEPT.with(|kept| kept.replace(0))
+    }
+
+    /// The bytes the gained-method lane held of its classes' files and its
+    /// keys on this thread since the last call ([`GAINED_HELD`]).
+    pub(crate) fn take_gained_held() -> usize {
+        GAINED_HELD.with(|held| held.replace(0))
     }
 
     #[test]

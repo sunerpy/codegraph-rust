@@ -15627,13 +15627,17 @@ pub(crate) mod tests {
 
     /// What a sync's C/C++ lanes did on one shape: the steps their tests
     /// count and the bytes they keep ([`crate::cpp_dependents::tests::take_steps`],
-    /// [`crate::cpp_dependents::tests::take_kept`]), what their work budget
-    /// recorded, `(work, read, limit, the lane that passed it)` (none in a
+    /// [`crate::cpp_dependents::tests::take_kept`]), the kept bytes alone, the
+    /// bytes the gained-method lane held of its classes' files and its keys
+    /// ([`crate::cpp_dependents::tests::take_gained_held`]), what their work
+    /// budget recorded, `(work, read, limit, the lane that passed it)` (none in a
     /// build without one), what the index holds of the shape (each file's bytes and nodes,
     /// every edge and waiting reference), its largest file, and whether the
     /// synced edges are a fresh index's.
     struct LaneRun {
         counted: u64,
+        kept: u64,
+        held: u64,
         budget: Option<(u64, u64, u64, u32)>,
         input: u64,
         largest: u64,
@@ -15680,6 +15684,7 @@ pub(crate) mod tests {
         for (at, edit) in edits.iter().enumerate() {
             crate::cpp_dependents::tests::take_steps();
             crate::cpp_dependents::tests::take_kept();
+            crate::cpp_dependents::tests::take_gained_held();
             crate::cpp_dependents::tests::LAST_BUDGET.with(|last| last.set(None));
             for (path, text) in edit {
                 match text {
@@ -15695,11 +15700,10 @@ pub(crate) mod tests {
             }
             sync_changed_paths(dir.path(), &db, edit.iter().map(|(path, _)| path.as_str()))
                 .unwrap();
-            let counted = u64::try_from(
-                crate::cpp_dependents::tests::take_steps()
-                    + crate::cpp_dependents::tests::take_kept(),
-            )
-            .unwrap();
+            let kept = u64::try_from(crate::cpp_dependents::tests::take_kept()).unwrap();
+            let counted = u64::try_from(crate::cpp_dependents::tests::take_steps()).unwrap() + kept;
+            let gained_held =
+                u64::try_from(crate::cpp_dependents::tests::take_gained_held()).unwrap();
             let budget = crate::cpp_dependents::tests::LAST_BUDGET.with(std::cell::Cell::get);
             let store = Store::open(&db).unwrap();
             let files = store.all_files().unwrap();
@@ -15720,6 +15724,8 @@ pub(crate) mod tests {
                 == fresh_edges(&format!("{name}-fresh-{at}"), &as_strs(&after));
             runs.push(LaneRun {
                 counted,
+                kept,
+                held: gained_held,
                 budget,
                 input,
                 largest,
@@ -16125,6 +16131,63 @@ pub(crate) mod tests {
         assert!(
             whole <= half * 5 / 2,
             "{half} steps and bytes kept for 1000 types going and 1000 coming, {whole} for 2000"
+        );
+    }
+
+    /// A class declared in many files gains many methods: the gained-method
+    /// lane keeps the class's files once for all the methods, reads a file
+    /// by the class's identity rather than by those files, and counts what it
+    /// keeps, so what it holds grows with the methods and the files rather
+    /// than with their product. `g::C0` is declared in each of `n / 2`
+    /// headers `d/f_i.h` and gains `n / 2` methods in `g.h`; no call waits.
+    #[test]
+    fn the_cpp_gained_lane_keeps_a_class_files_once_for_all_its_methods() {
+        let held = |n: usize| {
+            let k = n / 2;
+            let mut before: Files = vec![(
+                "g.h".to_string(),
+                "namespace g {\nstruct C0 { void N(); };\n}\n".to_string(),
+            )];
+            for i in 0..k {
+                before.push((
+                    format!("d/f{i:06}.h"),
+                    "namespace g { struct C0 { void N(); }; }\n".to_string(),
+                ));
+            }
+            before.push((
+                "walk.cc".to_string(),
+                "#include \"g.h\"\nvoid Walk() {\n}\n".to_string(),
+            ));
+            let mut after = String::from("namespace g {\nstruct C0 { void N();\n");
+            for j in 0..k {
+                after.push_str(&format!("  void M{j:06}() {{}}\n"));
+            }
+            after.push_str("};\n}\n");
+            let run = lane_run(
+                &format!("cpp-budget-gained-files-{n}"),
+                &before,
+                &files(&[("g.h", after)]),
+            );
+            let name = format!("{k} methods of a class {k} headers declare");
+            assert_lanes_within_budget(&name, &run);
+            assert!(
+                run.converges,
+                "{name}: the synced edges are not a fresh index's"
+            );
+            assert!(
+                run.kept >= run.held,
+                "{name}: the budget counted {} bytes kept, less than the {} the gained-method lane \
+                 holds of its classes' files and its keys",
+                run.kept,
+                run.held
+            );
+            run.held
+        };
+        let (half, whole) = (held(400), held(800));
+        assert!(
+            whole <= half * 5 / 2,
+            "the gained-method lane holds {half} bytes of files and keys for 200 methods of a \
+             class 200 headers declare, {whole} for 400 of one 400 declare"
         );
     }
 
