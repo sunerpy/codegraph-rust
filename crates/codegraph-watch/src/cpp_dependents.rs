@@ -1095,9 +1095,10 @@ impl CppChanges {
                     let file_names: Vec<&str> = files.iter().map(String::as_str).collect();
                     let (narrowable, macro_prefixed) = is_narrowable(owner, &file_names, false)?;
                     let name = owner.rsplit("::").next().unwrap_or(owner).to_string();
-                    // The class's own target, its files kept once for every
-                    // set of classes and every method it is in.
-                    count_kept(files.kept_bytes() + owner.len() + name.len() + ENTRY);
+                    // The class's files, kept once for every set of classes
+                    // and every method it is in. Its own target holds what
+                    // its node's row holds, as the rows read hold it.
+                    count_kept(files.kept_bytes());
                     let target = Target {
                         qualified: owner.clone(),
                         files,
@@ -1109,8 +1110,8 @@ impl CppChanges {
                     owner_targets.insert(owner.clone(), (name, target));
                 }
                 let (name, target) = &owner_targets[owner];
-                // A copy for the set: its names, the files shared.
-                count_kept(name.len() + target.qualified.len() + ENTRY);
+                // A copy for the set, the files shared: no more than its
+                // methods' copies below, each set gaining one at least.
                 seeds
                     .targets
                     .entry(name.clone())
@@ -1134,7 +1135,7 @@ impl CppChanges {
                 // A name past an owner reaches a member of its last name only
                 // (`Foo::Make`): the method it gained. The method's seeds
                 // share the set's open names (a few closures).
-                count_kept(method.len() + ENTRY * (1 + seeds.open.parts.len()));
+                count_kept(ENTRY * seeds.open.parts.len());
                 let members: BTreeSet<String> = [method.clone()].into();
                 let targets = seeds
                     .targets
@@ -1144,10 +1145,8 @@ impl CppChanges {
                             .iter()
                             .map(|target| {
                                 step!(1);
-                                // Its names and its member; the files shared.
-                                count_kept(
-                                    name.len() + target.qualified.len() + method.len() + ENTRY,
-                                );
+                                // Its name and its member; the files shared.
+                                count_kept(target.qualified.len() + method.len() + ENTRY);
                                 Target {
                                     members: members.clone(),
                                     ..target.clone()
