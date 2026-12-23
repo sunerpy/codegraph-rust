@@ -45,16 +45,19 @@ pub(crate) const WORK_FLOOR: u64 = 1 << 20;
 
 /// The bytes the process may grow by while the lanes run, for each byte,
 /// node or reference they read. Over the edits the lanes' performance is
-/// measured by on leveldb, redis, rocksdb and the C/C++ goldens, the most the
-/// process had grown by in a sync was 2.19 bytes for each unit read then
-/// (rocksdb, six classes coming in a new namespace: 78 MB for 37.5 million);
-/// seven times that.
-pub(crate) const MEMORY_PER_INPUT: u64 = 16;
+/// measured by on leveldb, redis, rocksdb and the C/C++ goldens, on the
+/// release builds (Linux's musl with mimalloc, macOS, Windows) and a glibc
+/// build, the most the process had grown by in a sync was 5.25 bytes for
+/// each unit read then (musl; rocksdb, twelve classes coming in a new
+/// namespace: 188 MB for 37.5 million), 2.17 to 2.38 bytes on the other
+/// builds; six times that.
+pub(crate) const MEMORY_PER_INPUT: u64 = 32;
 
 /// The bytes the process may grow by while the lanes run, besides: on those
-/// edits the most it had grown by at a reading was 78 MB (the same edit),
-/// and with [`MEMORY_PER_INPUT`] each reading was at most an eighth of the
-/// watermark.
+/// edits the most it had grown by at a reading was 188 MB (the same edit on
+/// musl, at most 85 MB on the other builds), and with [`MEMORY_PER_INPUT`]
+/// the watermark was at least 5.4 times the growth at every reading (musl,
+/// 30 MB grown with 1.1 million units read), 14.9 times on the other builds.
 pub(crate) const MEMORY_FLOOR: u64 = 128 << 20;
 
 /// The work between two readings of the process's memory while a lane
