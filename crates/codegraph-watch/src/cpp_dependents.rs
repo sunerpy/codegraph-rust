@@ -2763,6 +2763,19 @@ fn brackets_balance(code: &str) -> bool {
     open.is_empty()
 }
 
+/// The bytes [`code_brackets_balance`] does anything at: past any other it
+/// goes on to the next of these at once.
+const BRACKET_READING: [bool; 256] = {
+    let mut acts = [false; 256];
+    let bytes = *b"/\"'()[]{}";
+    let mut at = 0;
+    while at < bytes.len() {
+        acts[bytes[at] as usize] = true;
+        at += 1;
+    }
+    acts
+};
+
 /// [`brackets_balance`] of [`code_text`] of `text`, read in one pass
 /// without spelling the code: a comment's brackets are none, a literal's
 /// `(`, `)`, `[` and `]` count, its `{` and `}` don't (the code blanks a
@@ -2885,7 +2898,13 @@ fn code_brackets_balance(text: &str) -> bool {
                 }
                 at += 1;
             }
-            _ => at += 1,
+            _ => {
+                at += 1;
+                at += bytes[at..]
+                    .iter()
+                    .position(|&byte| BRACKET_READING[usize::from(byte)])
+                    .unwrap_or(bytes.len() - at);
+            }
         }
     }
     open.is_empty()
