@@ -1783,9 +1783,20 @@ pub(crate) struct Seeds {
 pub(crate) struct OpenNames {
     parts: Vec<Arc<HashSet<String>>>,
     removed: Arc<HashSet<String>>,
-    /// Those that are no identifier (`[A-Za-z_][A-Za-z0-9_]*`), which a
-    /// text's words never are, found on first use ([`Self::written_in`]).
-    odd: std::sync::OnceLock<Vec<String>>,
+    /// Those that are no identifier, and those that are when there are few,
+    /// found on first use ([`Self::written_in`]).
+    odd: std::sync::OnceLock<OpenWords>,
+}
+
+/// How [`OpenNames::written_in`] finds the names in a text: those that are
+/// no identifier (`[A-Za-z_][A-Za-z0-9_]*`), which a text's words never
+/// are, one by one; the identifiers, when no more than [`SCOPES_COMPARED`],
+/// each searched for whole ([`name_offsets`]), else (`None`) by each of the
+/// text's words.
+#[derive(Debug, Default, Clone)]
+struct OpenWords {
+    odd: Vec<String>,
+    few: Option<Vec<String>>,
 }
 
 impl From<HashSet<String>> for OpenNames {
@@ -1806,23 +1817,42 @@ impl OpenNames {
     /// Whether `text` writes one of the names ([`writes_name`]): an
     /// identifier is written where it is one of the text's words
     /// ([`identifiers`], which `writes_name` finds whole), so the text is
-    /// read once for all of them, and those that are none one by one.
+    /// read once for all of them, or, when they are few, where a search for
+    /// it finds it whole ([`name_offsets`]: a whole-word occurrence of an
+    /// identifier is one of the words), and those that are none one by one.
     fn written_in(&self, text: &str) -> bool {
         if self.parts.is_empty() {
             return false;
         }
         step!(text.len());
-        let odd = self.odd.get_or_init(|| {
-            self.iter()
-                .filter(|name| {
-                    step!(1);
-                    !is_identifier(name)
-                })
-                .cloned()
-                .collect()
+        let words = self.odd.get_or_init(|| {
+            let mut words = OpenWords {
+                odd: Vec::new(),
+                few: Some(Vec::new()),
+            };
+            for name in self.iter() {
+                step!(1);
+                if !is_identifier(name) {
+                    words.odd.push(name.clone());
+                } else if let Some(few) = &mut words.few {
+                    if few.len() < SCOPES_COMPARED {
+                        few.push(name.clone());
+                    } else {
+                        words.few = None;
+                    }
+                }
+            }
+            words
         });
-        identifiers(text).any(|word| self.contains(word))
-            || odd.iter().any(|name| {
+        let written = match &words.few {
+            Some(few) => few.iter().any(|name| {
+                budget::charge(text.len());
+                name_offsets(text, name).next().is_some()
+            }),
+            None => identifiers(text).any(|word| self.contains(word)),
+        };
+        written
+            || words.odd.iter().any(|name| {
                 step!(text.len());
                 writes_name(text, name)
             })
