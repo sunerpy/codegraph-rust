@@ -768,6 +768,14 @@ fn moved_dependent_supertypes(
         if declarations.is_empty() {
             continue;
         }
+        // Each type's declarations in the file, grouped once: a moved type
+        // takes its own without a scan of the file's.
+        let mut by_type: HashMap<&TypeKey, Vec<&str>> = HashMap::new();
+        for (id, key) in &declarations {
+            #[cfg(test)]
+            tests::note_whole_declaration_step();
+            by_type.entry(key).or_default().push(id);
+        }
         // Before: the edges the declarations hold, and those into a changed
         // file's declarations, gone with its old nodes, each at its site.
         let mut before: BTreeMap<TypeKey, Vec<(Site, String, Option<TypeKey>)>> = BTreeMap::new();
@@ -833,16 +841,11 @@ fn moved_dependent_supertypes(
             if led_ids == lead_ids {
                 continue;
             }
-            moved_declarations.extend(
-                declarations
-                    .iter()
-                    .filter(|(_, declared)| {
-                        #[cfg(test)]
-                        tests::note_whole_declaration_step();
-                        *declared == key
-                    })
-                    .map(|(id, _)| (*id).to_string()),
-            );
+            moved_declarations.extend(by_type.get(key).into_iter().flatten().map(|id| {
+                #[cfg(test)]
+                tests::note_whole_declaration_step();
+                (*id).to_string()
+            }));
             let led_to = moved.entry(key.clone()).or_default();
             for (_, id, typed) in led.into_iter().flatten() {
                 match typed {
@@ -949,6 +952,14 @@ fn moved_site_supertypes(
         };
         let nodes = store.nodes_by_file_path(path)?;
         let declarations = edge_declarations(&row, &nodes);
+        // Each type's declarations in the file, grouped once: a moved type
+        // takes its own without a scan of the file's.
+        let mut by_type: HashMap<&TypeKey, Vec<&str>> = HashMap::new();
+        for (id, key) in &declarations {
+            #[cfg(test)]
+            tests::note_site_declaration_step();
+            by_type.entry(key).or_default().push(id);
+        }
         for reference in &refs {
             let Some(key) = declarations.get(reference.from_node_id.as_str()) else {
                 continue;
@@ -975,16 +986,11 @@ fn moved_site_supertypes(
                     led_to.insert((node.language.as_str(), node.name));
                 }
             }
-            moved_declarations.extend(
-                declarations
-                    .iter()
-                    .filter(|(_, declared)| {
-                        #[cfg(test)]
-                        tests::note_site_declaration_step();
-                        *declared == key
-                    })
-                    .map(|(id, _)| (*id).to_string()),
-            );
+            moved_declarations.extend(by_type.get(key).into_iter().flatten().map(|id| {
+                #[cfg(test)]
+                tests::note_site_declaration_step();
+                (*id).to_string()
+            }));
         }
     }
     Ok((moved, moved_declarations))
