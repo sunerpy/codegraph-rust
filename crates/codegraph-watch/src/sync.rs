@@ -10593,6 +10593,124 @@ pub(crate) mod tests {
         );
     }
 
+    const TS_SWAP_NAMES_XY: (&str, &str) = (
+        "src/names.ts",
+        "export { X as First } from \"./x\";\nexport { Y as Second } from \"./y\";\n",
+    );
+    const TS_SWAP_NAMES_YX: (&str, &str) = (
+        "src/names.ts",
+        "export { Y as First } from \"./y\";\nexport { X as Second } from \"./x\";\n",
+    );
+    const PY_REEXPORT_A: (&str, &str) = ("pkg/a.py", "class Base:\n    pass\n");
+    const PY_REEXPORT_B: (&str, &str) = ("pkg/b.py", "class Base:\n    pass\n");
+    const PY_REEXPORT_FROM_A: (&str, &str) = ("pkg/__init__.py", "from pkg.a import Base\n");
+    const PY_REEXPORT_FROM_B: (&str, &str) = ("pkg/__init__.py", "from pkg.b import Base\n");
+
+    /// `count` interfaces, each extending the barrel's `First` and `Second`
+    /// in that order.
+    fn ts_barrel_extenders(count: usize) -> String {
+        let mut text = String::from("import { First, Second } from \"./names\";\n");
+        for index in 0..count {
+            text.push_str(&format!(
+                "\nexport interface Z{index} extends First, Second {{}}\n"
+            ));
+        }
+        text
+    }
+
+    /// `count` classes on the package's `Base`.
+    fn py_reexport_users(count: usize) -> String {
+        let mut text = String::from("from pkg import Base\n");
+        for index in 0..count {
+            text.push_str(&format!("\n\nclass U{index}(Base):\n    pass\n"));
+        }
+        text
+    }
+
+    /// Index `initial` (`full`: a full index, whose stored references stand
+    /// in for an unchanged file's), sync `edit`, and count the steps that
+    /// found the moved types' declarations (whole, at sites); the index ends
+    /// where a fresh one does.
+    fn moved_declaration_steps(
+        name: &str,
+        initial: &[(&str, &str)],
+        edit: (&str, &str),
+        full: bool,
+    ) -> (usize, usize) {
+        let (dir, db) = if full {
+            fully_indexed(name, initial)
+        } else {
+            let dir = TestDir::new(name);
+            let db = default_db_path(dir.path()).unwrap();
+            write_files(dir.path(), initial);
+            sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+            (dir, db)
+        };
+        crate::class_heads::take_moved_declaration_steps();
+        write_files(dir.path(), &[edit]);
+        sync_changed_paths(dir.path(), &db, [edit.0]).unwrap();
+        let steps = crate::class_heads::take_moved_declaration_steps();
+        let after: Vec<(&str, &str)> = initial
+            .iter()
+            .map(|file| if file.0 == edit.0 { edit } else { *file })
+            .collect();
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges(&format!("{name}-fresh"), &after),
+            "{name}"
+        );
+        steps
+    }
+
+    /// Every type of one file moves its supertypes: a barrel swaps the two
+    /// names its interfaces extend (the file is compared whole), or a
+    /// package re-exports another base for its classes under a full index
+    /// (the file is compared at its sites). Finding the moved types' declarations takes
+    /// steps in proportion to the file's types, about twice the steps for
+    /// twice the types.
+    #[test]
+    fn finding_the_moved_types_declarations_grows_with_a_files_types() {
+        let mut steps: Vec<(usize, usize, usize)> = Vec::new();
+        for count in [40, 80] {
+            let extenders = ts_barrel_extenders(count);
+            let (whole, _) = moved_declaration_steps(
+                &format!("ts-moved-declarations-{count}"),
+                &[
+                    TS_BARREL_X,
+                    TS_BARREL_Y,
+                    TS_SWAP_NAMES_XY,
+                    ("src/zs.ts", extenders.as_str()),
+                ],
+                TS_SWAP_NAMES_YX,
+                false,
+            );
+            let users = py_reexport_users(count);
+            let (_, sites) = moved_declaration_steps(
+                &format!("py-moved-declarations-{count}"),
+                &[
+                    PY_REEXPORT_A,
+                    PY_REEXPORT_B,
+                    PY_REEXPORT_FROM_A,
+                    ("pkg/users.py", users.as_str()),
+                ],
+                PY_REEXPORT_FROM_B,
+                true,
+            );
+            steps.push((count, whole, sites));
+        }
+        for &(count, whole, sites) in &steps {
+            // Each moved type's declaration is found, in steps in proportion
+            // to the file's types.
+            assert!((count..=3 * count).contains(&whole), "{steps:?}");
+            assert!((count..=3 * count).contains(&sites), "{steps:?}");
+        }
+        let [(_, whole, sites), (_, doubled_whole, doubled_sites)] = steps[..] else {
+            unreachable!()
+        };
+        assert!(2 * doubled_whole <= 5 * whole, "{steps:?}");
+        assert!(2 * doubled_sites <= 5 * sites, "{steps:?}");
+    }
+
     fn class_heads_marker(db: &Path) -> Option<String> {
         Store::open(db)
             .unwrap()

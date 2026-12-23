@@ -836,7 +836,11 @@ fn moved_dependent_supertypes(
             moved_declarations.extend(
                 declarations
                     .iter()
-                    .filter(|(_, declared)| *declared == key)
+                    .filter(|(_, declared)| {
+                        #[cfg(test)]
+                        tests::note_whole_declaration_step();
+                        *declared == key
+                    })
                     .map(|(id, _)| (*id).to_string()),
             );
             let led_to = moved.entry(key.clone()).or_default();
@@ -974,7 +978,11 @@ fn moved_site_supertypes(
             moved_declarations.extend(
                 declarations
                     .iter()
-                    .filter(|(_, declared)| *declared == key)
+                    .filter(|(_, declared)| {
+                        #[cfg(test)]
+                        tests::note_site_declaration_step();
+                        *declared == key
+                    })
                     .map(|(id, _)| (*id).to_string()),
             );
         }
@@ -1434,9 +1442,43 @@ pub(crate) fn take_walk_changed_parts() -> usize {
     walks::tests::take_changed_parts()
 }
 
+/// How many declarations this thread looked at since the last call to find
+/// the moved types' declarations: in the dependents compared whole, and in
+/// those compared at their sites.
+#[cfg(test)]
+pub(crate) fn take_moved_declaration_steps() -> (usize, usize) {
+    tests::take_declaration_steps()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// The declarations looked at to find the moved types' declarations
+        /// ([`moved_dependent_supertypes`], [`moved_site_supertypes`]).
+        static DECLARATION_STEPS: std::cell::Cell<(usize, usize)> =
+            const { std::cell::Cell::new((0, 0)) };
+    }
+
+    pub(super) fn note_whole_declaration_step() {
+        DECLARATION_STEPS.with(|steps| {
+            let (whole, sites) = steps.get();
+            steps.set((whole + 1, sites));
+        });
+    }
+
+    pub(super) fn note_site_declaration_step() {
+        DECLARATION_STEPS.with(|steps| {
+            let (whole, sites) = steps.get();
+            steps.set((whole, sites + 1));
+        });
+    }
+
+    /// The steps since the last call.
+    pub(super) fn take_declaration_steps() -> (usize, usize) {
+        DECLARATION_STEPS.with(|steps| steps.replace((0, 0)))
+    }
 
     fn entry(language: Language, name: &str, heads: &[&str]) -> HeadEntry {
         HeadEntry {
