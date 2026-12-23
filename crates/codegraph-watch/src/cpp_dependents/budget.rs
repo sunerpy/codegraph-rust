@@ -59,8 +59,9 @@ pub(crate) const MEMORY_FLOOR: u64 = 128 << 20;
 
 /// The work between two readings of the process's memory while a lane
 /// runs. A reading is a system call (about a microsecond on Linux), so at
-/// most one for 65,536 units of work.
-pub(crate) const PROBE_EVERY: u64 = 1 << 16;
+/// most one for 16,384 units of work; what a lane holds without counting it
+/// passes the watermark by what it builds between two readings at most.
+pub(crate) const PROBE_EVERY: u64 = 1 << 14;
 
 /// The payload a lane unwinds with once its work passes the limit.
 #[derive(Debug)]
@@ -691,7 +692,8 @@ mod tests {
 
     /// The watermark the lanes ship with: a lane whose memory grows past
     /// [`MEMORY_FLOOR`] (it read nothing) stops, however little work it
-    /// counts for what it holds, within two readings of it.
+    /// counts for what it holds, within two readings of it and the 64 MiB
+    /// the other tests of the process may free meanwhile.
     #[test]
     fn a_lane_holding_more_than_the_watermark_stops_whatever_it_counts() {
         if memory::current().is_none() {
@@ -721,7 +723,7 @@ mod tests {
             summary.work
         );
         assert!(summary.work < WORK_FLOOR, "{summary:?}");
-        let slack = 2 * usize::try_from(PROBE_EVERY).unwrap() * CHUNK;
+        let slack = 2 * usize::try_from(PROBE_EVERY).unwrap() * CHUNK + (64 << 20);
         assert!(
             bytes <= usize::try_from(MEMORY_FLOOR).unwrap() + slack,
             "the lane stopped holding {bytes} bytes: {summary:?}"
