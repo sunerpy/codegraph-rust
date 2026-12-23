@@ -793,4 +793,70 @@ mod tests {
             );
         }
     }
+
+    /// A lane that holds what it does not count passes the watermark by what
+    /// it builds between its last two readings. Measured on the musl release
+    /// build with the declared-type lane's count of what it keeps taken out
+    /// (a slot for every tested name in every text mentioning one, counted by
+    /// nothing), a header declaring a class and n / 2 classes besides removed
+    /// while n / 2 headers declare the class too, at n = 16,000: read every
+    /// 16,384 units, the lane stopped at a reading 442,621,952 bytes grown,
+    /// where the reading before had not reached a watermark of 140,293,968
+    /// (16 bytes a unit read); read every 8,192, at 291,614,720 bytes grown
+    /// past 146,370,208. (Units of work between the two readings, bytes grown
+    /// at the second, a watermark the first had not reached.)
+    const BETWEEN_READINGS: &[(u64, u64, u64)] = &[
+        (16_384, 442_621_952, 140_293_968),
+        (8_192, 291_614_720, 146_370_208),
+    ];
+
+    /// Those syncs, read every 16,384 units, on each shape and size of the
+    /// stress check where only the watermark stopped the lane: (shape, n, the
+    /// sync's peak RSS in MiB, bytes grown at the reading the lane stopped
+    /// at, units read then, a fresh init's peak RSS in MiB).
+    const STOPPED_SYNCS: &[(&str, u64, u64, u64, u64, u64)] = &[
+        ("gone", 4_000, 235, 142_385_152, 160_785, 70),
+        ("gone", 8_000, 270, 166_866_944, 306_785, 94),
+        ("gone", 16_000, 311, 168_349_696, 598_785, 127),
+        ("comes and goes", 4_000, 243, 143_507_456, 160_785, 76),
+        ("comes and goes", 8_000, 270, 158_326_784, 306_785, 103),
+        ("comes and goes", 16_000, 306, 174_059_520, 598_785, 147),
+        ("gone, many headers", 2_000, 326, 231_305_216, 71_765, 53),
+        ("gone, many headers", 4_000, 494, 404_611_072, 115_765, 58),
+        ("gone, many headers", 8_000, 533, 440_373_248, 203_765, 72),
+        ("gone, many headers", 16_000, 544, 442_617_856, 379_765, 94),
+        ("gone, many names", 2_000, 305, 209_756_160, 365_765, 93),
+        ("gone, many names", 4_000, 358, 265_752_576, 367_765, 95),
+        ("gone, many names", 8_000, 477, 384_200_704, 371_765, 90),
+        ("gone, many names", 16_000, 543, 442_626_048, 379_765, 91),
+    ];
+
+    /// A reading every [`PROBE_EVERY`] units keeps those syncs under the
+    /// stress check's bar, max(2 × fresh init, 500 MiB): what the process
+    /// held besides the growth, plus the watermark for what was read at the
+    /// stop, plus what the lane builds in [`PROBE_EVERY`] units of work at
+    /// the most it built for each unit between two readings above. A lane
+    /// building faster in part of an interval passes by more: the bound is
+    /// per reading.
+    #[test]
+    fn what_a_lane_builds_between_two_readings_keeps_its_sync_under_the_bar() {
+        let per_unit = BETWEEN_READINGS
+            .iter()
+            .map(|&(units, grown, below)| (grown - below).div_ceil(units))
+            .max()
+            .expect("a reading interval measured");
+        let between = per_unit * PROBE_EVERY;
+        for &(shape, n, peak_mib, grown, read, fresh_mib) in STOPPED_SYNCS {
+            let held = (peak_mib << 20).saturating_sub(grown);
+            let watermark = watermark_of(read, Mode::Real);
+            let peak = held.saturating_add(watermark).saturating_add(between);
+            let bar = (2 * fresh_mib).max(500) << 20;
+            assert!(
+                peak <= bar,
+                "{shape} at {n}: {held} bytes held besides the growth, a watermark of {watermark} \
+                 at {read} units read and {between} built in {PROBE_EVERY} units of work \
+                 ({per_unit} a unit) come to {peak} bytes, past the bar's {bar}"
+            );
+        }
+    }
 }
