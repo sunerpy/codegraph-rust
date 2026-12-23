@@ -16191,6 +16191,46 @@ pub(crate) mod tests {
         );
     }
 
+    /// As above with the files many and the methods few: `g::C0` is declared
+    /// in each of 2000 headers and gains two methods, so what the lane keeps
+    /// is the class's files, which the budget counts as kept.
+    #[test]
+    fn the_cpp_gained_lane_counts_the_files_of_a_class_it_keeps() {
+        let mut before: Files = vec![(
+            "g.h".to_string(),
+            "namespace g {\nstruct C0 { void N(); };\n}\n".to_string(),
+        )];
+        for i in 0..2_000 {
+            before.push((
+                format!("d/f{i:06}.h"),
+                "namespace g { struct C0 { void N(); }; }\n".to_string(),
+            ));
+        }
+        before.push((
+            "walk.cc".to_string(),
+            "#include \"g.h\"\nvoid Walk() {\n}\n".to_string(),
+        ));
+        let after = "namespace g {\nstruct C0 { void N();\n  void Ma() {}\n  void Mb() {}\n};\n}\n";
+        let run = lane_run(
+            "cpp-budget-gained-many-files",
+            &before,
+            &files(&[("g.h", after.to_string())]),
+        );
+        let name = "two methods of a class 2000 headers declare";
+        assert_lanes_within_budget(name, &run);
+        assert!(
+            run.converges,
+            "{name}: the synced edges are not a fresh index's"
+        );
+        assert!(
+            run.held > 100_000 && run.kept >= run.held,
+            "{name}: the budget counted {} bytes kept, less than the {} the gained-method lane holds \
+             of its classes' files and its keys",
+            run.kept,
+            run.held
+        );
+    }
+
     /// As above, past the files the change reaches: a class `q::T` lacking
     /// `Next` goes, and a walker 250 namespaces deep in `q` calls `Next`
     /// through `T*` in each of its 8000 functions, which the global `T`
