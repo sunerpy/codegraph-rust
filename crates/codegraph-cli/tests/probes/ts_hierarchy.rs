@@ -1710,7 +1710,6 @@ fn a_javascript_class_extends_its_base() {
 /// A `.jsx` file's classes, which extend their bases as a `.js` file's do,
 /// pair overrides as the TypeScript file does.
 #[test]
-#[ignore = "B-TS2: the override pass covers tsx and jsx"]
 fn a_jsx_class_pairs_overrides_as_typescript_does() {
     let classes = override_classes();
     let project = Project::new()
