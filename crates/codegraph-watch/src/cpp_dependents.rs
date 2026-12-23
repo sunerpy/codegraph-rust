@@ -147,6 +147,10 @@ thread_local! {
     /// [`ENTRY`]) and of the keys it reads a file by, measured from what it
     /// built, on this thread.
     static GAINED_HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The bytes the declared-type lane's file-level test holds, for the
+    /// texts it reads, of where each writes the tested names (a text's and
+    /// its codes'), measured from what it built, on this thread.
+    static DECLARED_HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Counts `bytes` a closure, a reading or a kept answer of the lanes holds,
@@ -3088,6 +3092,25 @@ impl<'t> TestText<'t> {
 
     fn usings(&self) -> &UsingReading {
         self.usings.get_or_init(|| using_reading(self.text))
+    }
+
+    /// The bytes this text holds of where it and its codes write the tested
+    /// names ([`DECLARED_HELD`]).
+    #[cfg(test)]
+    fn held_bytes(&self) -> usize {
+        let of = |offsets: &Vec<Vec<usize>>| {
+            offsets.capacity() * std::mem::size_of::<Vec<usize>>()
+                + offsets
+                    .iter()
+                    .map(|offsets| offsets.capacity() * std::mem::size_of::<usize>())
+                    .sum::<usize>()
+        };
+        of(&self.offsets)
+            + [&self.code, &self.resolver_code]
+                .into_iter()
+                .filter_map(std::cell::OnceCell::get)
+                .map(|code| of(&code.offsets))
+                .sum::<usize>()
     }
 }
 
@@ -7073,6 +7096,11 @@ fn declared_type_reads(
                 FileTest::ReadRefs => {}
             }
         }
+        #[cfg(test)]
+        DECLARED_HELD.with(|counted| {
+            let held: usize = test_texts.values().map(TestText::held_bytes).sum();
+            counted.set(counted.get().saturating_add(held));
+        });
         if !by_refs.is_empty() {
             let ref_files: Vec<String> = by_refs
                 .iter()
@@ -8355,6 +8383,13 @@ pub(crate) mod tests {
     /// keys on this thread since the last call ([`GAINED_HELD`]).
     pub(crate) fn take_gained_held() -> usize {
         GAINED_HELD.with(|held| held.replace(0))
+    }
+
+    /// The bytes the declared-type lane's file-level test held of where its
+    /// texts write the tested names, on this thread since the last call
+    /// ([`DECLARED_HELD`]).
+    pub(crate) fn take_declared_held() -> usize {
+        DECLARED_HELD.with(|held| held.replace(0))
     }
 
     #[test]

@@ -15629,7 +15629,9 @@ pub(crate) mod tests {
     /// count and the bytes they keep ([`crate::cpp_dependents::tests::take_steps`],
     /// [`crate::cpp_dependents::tests::take_kept`]), the kept bytes alone, the
     /// bytes the gained-method lane held of its classes' files and its keys
-    /// ([`crate::cpp_dependents::tests::take_gained_held`]), what their work
+    /// ([`crate::cpp_dependents::tests::take_gained_held`]), the bytes the
+    /// declared-type lane's file-level test held of where its texts write the
+    /// tested names ([`crate::cpp_dependents::tests::take_declared_held`]), what their work
     /// budget recorded, `(work, read, limit, the lane that passed it)` (none in a
     /// build without one), what the index holds of the shape (each file's bytes and nodes,
     /// every edge and waiting reference), its largest file, and whether the
@@ -15638,6 +15640,7 @@ pub(crate) mod tests {
         counted: u64,
         kept: u64,
         held: u64,
+        text_held: u64,
         budget: Option<(u64, u64, u64, u32)>,
         input: u64,
         largest: u64,
@@ -15685,6 +15688,7 @@ pub(crate) mod tests {
             crate::cpp_dependents::tests::take_steps();
             crate::cpp_dependents::tests::take_kept();
             crate::cpp_dependents::tests::take_gained_held();
+            crate::cpp_dependents::tests::take_declared_held();
             crate::cpp_dependents::tests::LAST_BUDGET.with(|last| last.set(None));
             for (path, text) in edit {
                 match text {
@@ -15704,6 +15708,8 @@ pub(crate) mod tests {
             let counted = u64::try_from(crate::cpp_dependents::tests::take_steps()).unwrap() + kept;
             let gained_held =
                 u64::try_from(crate::cpp_dependents::tests::take_gained_held()).unwrap();
+            let text_held =
+                u64::try_from(crate::cpp_dependents::tests::take_declared_held()).unwrap();
             let budget = crate::cpp_dependents::tests::LAST_BUDGET.with(std::cell::Cell::get);
             let store = Store::open(&db).unwrap();
             let files = store.all_files().unwrap();
@@ -15726,6 +15732,7 @@ pub(crate) mod tests {
                 counted,
                 kept,
                 held: gained_held,
+                text_held,
                 budget,
                 input,
                 largest,
@@ -16189,6 +16196,79 @@ pub(crate) mod tests {
             "the gained-method lane holds {half} bytes of files and keys for 200 methods of a \
              class 200 headers declare, {whole} for 400 of one 400 declare"
         );
+    }
+
+    /// Many types come or go and many files write one of them: the
+    /// declared-type lane's file-level test keeps, for each text it reads,
+    /// where the text writes the names it writes, and counts what it keeps,
+    /// so what it holds grows with the files and the names rather than with
+    /// their product. `g.h` declares `g::C0` and `n / 2` classes `g::E_j`,
+    /// each of `n / 2` headers `d/f_i.h` declares `g::C0` too, and `g.h`
+    /// goes (or comes): every header writes one of the `n / 2 + 1` names
+    /// tested.
+    #[test]
+    fn the_cpp_declared_lane_keeps_what_a_text_writes_of_the_names_it_tests() {
+        let held = |n: usize, goes: bool| {
+            let k = n / 2;
+            let mut g = String::from("namespace g {\nstruct C0 { void N(); };\n");
+            for j in 0..k {
+                g.push_str(&format!("struct E{j:06} {{ void N(); }};\n"));
+            }
+            g.push_str("}\n");
+            let mut headers: Files = (0..k)
+                .map(|i| {
+                    (
+                        format!("d/f{i:06}.h"),
+                        "namespace g { struct C0 { void N(); }; }\n".to_string(),
+                    )
+                })
+                .collect();
+            headers.push((
+                "walk.cc".to_string(),
+                "#include \"d/f000000.h\"\nvoid Walk() {\n}\n".to_string(),
+            ));
+            let (before, edit) = if goes {
+                let mut before = headers;
+                before.push(("g.h".to_string(), g));
+                (before, vec![("g.h".to_string(), None)])
+            } else {
+                (headers, vec![("g.h".to_string(), Some(g))])
+            };
+            let way = if goes { "goes" } else { "comes" };
+            let run = lane_runs(&format!("cpp-budget-texts-{way}-{n}"), &before, &[edit]).remove(0);
+            let name = format!("g.h {way} with {} names {k} headers write one of", k + 1);
+            assert_lanes_within_budget(&name, &run);
+            assert!(
+                run.converges,
+                "{name}: the synced edges are not a fresh index's"
+            );
+            assert!(
+                run.text_held > 0 && run.kept >= run.text_held,
+                "{name}: the budget counted {} bytes kept, less than the {} the declared-type \
+                 lane's file-level test holds of where its texts write the names",
+                run.kept,
+                run.text_held
+            );
+            (run.text_held, run.counted)
+        };
+        for goes in [true, false] {
+            let way = if goes { "goes" } else { "comes" };
+            let (half, whole) = (held(400, goes), held(800, goes));
+            assert!(
+                whole.0 <= half.0 * 5 / 2,
+                "g.h {way}: the file-level test holds {} bytes of where 200 headers write 201 names, \
+                 {} for 400 and 401",
+                half.0,
+                whole.0
+            );
+            assert!(
+                whole.1 <= half.1 * 5 / 2,
+                "g.h {way}: {} steps and bytes kept for 200 headers and 201 names, {} for 400 and \
+                 401",
+                half.1,
+                whole.1
+            );
+        }
     }
 
     /// As above with the files many and the methods few: `g::C0` is declared
