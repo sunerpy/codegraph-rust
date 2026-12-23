@@ -1283,7 +1283,10 @@ class that surely lacks a method waits unresolved; these lanes keep to a work
 budget, counting in every build each item of a loop over files, nodes, lines,
 names or targets, each byte of a text read or copied, each scope, using and
 name a class lookup reads, and each byte a closure, a reading or a kept answer
-holds as it grows, against what they read (each file's
+holds as it grows (a class's declaring files once, one list shared by every
+copy of its target however many methods it gained, each copy's names, and the
+keys a file is read by, which number each list of files and each set of names
+once rather than spell them out for every method), against what they read (each file's
 bytes once, each node and reference read from the index): at most 64 units for
 each unit read, plus 2^20, past which the charge unwinds out of the lane and the
 sync re-resolves whole every unchanged C or C++ file the change may reach (the
