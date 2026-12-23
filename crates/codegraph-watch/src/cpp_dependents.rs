@@ -3027,17 +3027,22 @@ impl<'t> TestText<'t> {
     fn balanced(&self) -> bool {
         *self.balanced.get_or_init(|| {
             step!(self.text.len());
-            // Each opening bracket counts one up, its closing one down.
+            // Each opening bracket counts one up, its closing one down,
+            // counted a run of bytes at a time into counts a run cannot
+            // overflow.
             let mut depths = [0i64; 3];
-            for byte in self.text.bytes() {
-                match byte {
-                    b'(' => depths[0] += 1,
-                    b')' => depths[0] -= 1,
-                    b'[' => depths[1] += 1,
-                    b']' => depths[1] -= 1,
-                    b'{' => depths[2] += 1,
-                    b'}' => depths[2] -= 1,
-                    _ => {}
+            for run in self.text.as_bytes().chunks(usize::from(u8::MAX)) {
+                let mut counts = [0u8; 6];
+                for &byte in run {
+                    counts[0] += u8::from(byte == b'(');
+                    counts[1] += u8::from(byte == b')');
+                    counts[2] += u8::from(byte == b'[');
+                    counts[3] += u8::from(byte == b']');
+                    counts[4] += u8::from(byte == b'{');
+                    counts[5] += u8::from(byte == b'}');
+                }
+                for (depth, pair) in depths.iter_mut().zip(counts.chunks(2)) {
+                    *depth += i64::from(pair[0]) - i64::from(pair[1]);
                 }
             }
             depths == [0; 3] || code_brackets_balance(self.text)
