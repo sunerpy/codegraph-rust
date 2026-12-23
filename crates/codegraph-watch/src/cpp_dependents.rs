@@ -6905,12 +6905,13 @@ fn declared_type_reads(
     let mut files: BTreeSet<&str> = mentioning.keys().map(String::as_str).collect();
     files.extend(headers_of.keys().copied());
     files.retain(|file| !whole.contains(*file));
-    // Each file's own text and the headers whose texts follow it.
-    let mut texts_of: Vec<(&str, String, Vec<String>)> = Vec::new();
+    // Each file's own text (a mentioning one borrowed) and the headers
+    // whose texts follow it.
+    let mut texts_of: Vec<(&str, std::borrow::Cow<'_, str>, Vec<String>)> = Vec::new();
     for file in files {
         let own = match mentioning.get(file) {
-            Some(text) => Some(text.clone()),
-            None => read(file),
+            Some(text) => Some(std::borrow::Cow::Borrowed(text.as_str())),
+            None => read(file).map(std::borrow::Cow::Owned),
         };
         let Some(own) = own else {
             continue;
