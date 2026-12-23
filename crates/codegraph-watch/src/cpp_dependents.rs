@@ -971,7 +971,7 @@ impl CppChanges {
                 .or_default()
                 .push(Target {
                     qualified: qualified.clone(),
-                    files: vec![file.clone()],
+                    files: DeclaringFiles::of(vec![file.clone()]),
                     narrowable,
                     macro_prefixed,
                     came: *came,
@@ -1086,11 +1086,13 @@ impl CppChanges {
                             .flatten()
                             .map(|path| (*path).to_string()),
                     );
-                    files.sort();
-                    files.dedup();
+                    let files = DeclaringFiles::of(files);
                     let file_names: Vec<&str> = files.iter().map(String::as_str).collect();
                     let (narrowable, macro_prefixed) = is_narrowable(owner, &file_names, false)?;
                     let name = owner.rsplit("::").next().unwrap_or(owner).to_string();
+                    // The class's own target, its files kept once for every
+                    // set of classes and every method it is in.
+                    count_kept(files.kept_bytes() + owner.len() + name.len() + ENTRY);
                     let target = Target {
                         qualified: owner.clone(),
                         files,
@@ -1102,6 +1104,8 @@ impl CppChanges {
                     owner_targets.insert(owner.clone(), (name, target));
                 }
                 let (name, target) = &owner_targets[owner];
+                // A copy for the set: its names, the files shared.
+                count_kept(name.len() + target.qualified.len() + ENTRY);
                 seeds
                     .targets
                     .entry(name.clone())
@@ -1123,7 +1127,9 @@ impl CppChanges {
             }
             for method in methods {
                 // A name past an owner reaches a member of its last name only
-                // (`Foo::Make`): the method it gained.
+                // (`Foo::Make`): the method it gained. The method's seeds
+                // share the set's open names (a few closures).
+                count_kept(method.len() + ENTRY * (1 + seeds.open.parts.len()));
                 let members: BTreeSet<String> = [method.clone()].into();
                 let targets = seeds
                     .targets
@@ -1133,7 +1139,10 @@ impl CppChanges {
                             .iter()
                             .map(|target| {
                                 step!(1);
-                                count_kept(target.qualified.len() + method.len() + ENTRY);
+                                // Its names and its member; the files shared.
+                                count_kept(
+                                    name.len() + target.qualified.len() + method.len() + ENTRY,
+                                );
                                 Target {
                                     members: members.clone(),
                                     ..target.clone()
@@ -1159,14 +1168,8 @@ impl CppChanges {
             let held: usize = gained
                 .values()
                 .flat_map(|seeds| seeds.targets.values().flatten())
-                .filter(|target| lists.insert(target.files.as_ptr().addr()))
-                .map(|target| {
-                    target
-                        .files
-                        .iter()
-                        .map(|path| path.len() + ENTRY)
-                        .sum::<usize>()
-                })
+                .filter(|target| lists.insert(target.files.identity()))
+                .map(|target| target.files.kept_bytes())
                 .sum();
             GAINED_HELD.with(|counted| counted.set(counted.get().saturating_add(held)));
         }
@@ -1664,8 +1667,9 @@ struct Touched {
 #[derive(Debug, Clone)]
 struct Target {
     qualified: String,
-    /// The files declaring it.
-    files: Vec<String>,
+    /// The files declaring it, one list for the class shared by every copy
+    /// of its target ([`DeclaringFiles`]).
+    files: DeclaringFiles,
     /// Whether the sites the lookup may find it from can be told apart
     /// ([`Lookups::may_find`]); not for a type nested in another (a scope's
     /// bases are looked in), one with an odd name, one another file also
@@ -1680,6 +1684,80 @@ struct Target {
     /// The names of the nodes inside it (at any depth) in the file it came
     /// to or went from: a qualified name past it reaches one of them only.
     members: BTreeSet<String>,
+}
+
+/// The files declaring a class ([`Target::files`]): sorted, each once, and
+/// shared by every copy of its target, so a class's seeds hold them once
+/// however many methods it gained, and a lookup tells whether a file sees
+/// one of them without reading the list.
+#[derive(Debug, Clone)]
+struct DeclaringFiles {
+    paths: Arc<[String]>,
+    /// Whether one of them is a header, which every file sees.
+    header: bool,
+}
+
+impl DeclaringFiles {
+    fn of(mut paths: Vec<String>) -> Self {
+        paths.sort_unstable();
+        paths.dedup();
+        let header = paths.iter().any(|path| !is_source_file(path));
+        Self {
+            paths: paths.into(),
+            header,
+        }
+    }
+
+    /// Whether `file` sees the class: a header declares it, or `file` does
+    /// (a class in another translation unit is none the file sees).
+    fn seen_from(&self, file: &str) -> bool {
+        self.header
+            || self
+                .paths
+                .binary_search_by(|path| path.as_str().cmp(file))
+                .is_ok()
+    }
+
+    /// The list's identity: one class's, whatever copy of its target holds
+    /// it ([`FileLists`]).
+    fn identity(&self) -> usize {
+        Arc::as_ptr(&self.paths).cast::<String>().addr()
+    }
+
+    fn iter(&self) -> std::slice::Iter<'_, String> {
+        self.paths.iter()
+    }
+
+    /// The bytes [`count_kept`] counts for the list: each path's and an
+    /// [`ENTRY`].
+    fn kept_bytes(&self) -> usize {
+        self.paths.iter().map(|path| path.len() + ENTRY).sum()
+    }
+}
+
+/// Each distinct list of files declaring a class, numbered once for
+/// [`Seeds::targets_key`]: a list is told by its identity first, so a
+/// class's list is read once however many copies of its target hold it, and
+/// by its paths when first met, so lists alike are numbered alike.
+#[derive(Debug, Default)]
+struct FileLists<'s> {
+    by_identity: HashMap<usize, usize>,
+    by_paths: HashMap<&'s [String], usize>,
+}
+
+impl<'s> FileLists<'s> {
+    fn number(&mut self, files: &'s DeclaringFiles) -> usize {
+        budget::charge(1);
+        if let Some(&known) = self.by_identity.get(&files.identity()) {
+            return known;
+        }
+        budget::charge(files.kept_bytes());
+        let next = self.by_paths.len();
+        let number = *self.by_paths.entry(&files.paths[..]).or_insert(next);
+        count_kept(2 * ENTRY);
+        self.by_identity.insert(files.identity(), number);
+        number
+    }
 }
 
 /// The names a site lane follows.
@@ -1842,25 +1920,27 @@ impl Seeds {
     /// qualified name, files and lookup flags, not the members past it),
     /// in two parts, the targets' here and the open names' (by the parts
     /// they are made of, [`gained_method_sites`]): seeds alike in both read
-    /// a file alike.
-    fn targets_key(&self) -> String {
-        let mut targets: Vec<(&str, &str, &[String], bool, bool)> = self
-            .targets
-            .iter()
-            .flat_map(|(name, targets)| {
-                targets.iter().map(move |target| {
-                    (
-                        name.as_str(),
-                        target.qualified.as_str(),
-                        target.files.as_slice(),
-                        target.narrowable,
-                        target.macro_prefixed,
-                    )
-                })
-            })
-            .collect();
+    /// a file alike. A target's files are told by their list's number
+    /// ([`FileLists`]), so the key holds no path, and a class's list, one
+    /// for every copy of its target, is read once for all of them.
+    fn targets_key<'s>(&'s self, lists: &mut FileLists<'s>) -> String {
+        let mut targets: Vec<(&str, &str, usize, bool, bool)> = Vec::new();
+        for (name, of_name) in &self.targets {
+            for target in of_name {
+                budget::charge(1);
+                targets.push((
+                    name.as_str(),
+                    target.qualified.as_str(),
+                    lists.number(&target.files),
+                    target.narrowable,
+                    target.macro_prefixed,
+                ));
+            }
+        }
         targets.sort_unstable();
-        format!("{targets:?}")
+        let key = format!("{targets:?}");
+        budget::charge(key.len());
+        key
     }
 
     /// [`Self::close_with`] through the joins of `bases` and `aliases`.
@@ -3638,13 +3718,11 @@ impl<'s> FindTargets<'s> {
         for &target in &out.all {
             if !is_plain_path(&target.qualified) {
                 out.odd.push(target);
-            } else if target.files.iter().any(|path| !is_source_file(path)) {
+            } else if target.files.header {
                 out.header.add(target);
             } else {
-                let mut files: Vec<&str> = target.files.iter().map(String::as_str).collect();
-                files.sort_unstable();
-                files.dedup();
-                for file in files {
+                // Sorted, each once ([`DeclaringFiles`]).
+                for file in target.files.iter() {
                     out.sources.entry(file).or_default().add(target);
                 }
             }
@@ -4621,7 +4699,7 @@ impl Lookups {
         }
         let visible = |path: &str| path == file || !is_source_file(path);
         // A class in another translation unit is none the file sees.
-        if !target.files.iter().any(|path| visible(path)) {
+        if !target.files.seen_from(file) {
             return false;
         }
         let global = written.trim_start().starts_with("::");
@@ -4868,7 +4946,7 @@ impl Lookups {
         }
         let visible = |path: &str| path == file || !is_source_file(path);
         // A class in another translation unit is none the file sees.
-        if !target.files.iter().any(|path| visible(path)) {
+        if !target.files.seen_from(file) {
             return None;
         }
         let global = written.trim_start().starts_with("::");
@@ -5005,6 +5083,19 @@ impl Lookups {
                 }
             }
             let until = known.until(qualified);
+            // Kept for the lookup, with the class's name it copies.
+            count_kept(
+                key.0.len()
+                    + key.1.len()
+                    + key.2.as_ref().map_or(0, String::len)
+                    + key.3.len()
+                    + known
+                        .first
+                        .as_ref()
+                        .and_then(|(_, class)| class.as_ref())
+                        .map_or(0, String::len)
+                    + ENTRY,
+            );
             index
                 .firsts
                 .lock()
@@ -5954,6 +6045,9 @@ impl QualifiedTargets {
                 continue;
             }
             out.longest = out.longest.max(qualified.len());
+            // Its names copied into the indexes, for each seed set holding
+            // it (each method's that gained one).
+            count_kept(2 * (qualified.len() + ENTRY));
             out.by_qualified
                 .entry(qualified.to_string())
                 .or_default()
@@ -5964,6 +6058,7 @@ impl QualifiedTargets {
                 .push(at);
             for (colons, _) in qualified.match_indices("::") {
                 step!(1);
+                count_kept(qualified.len() - colons - 2 + ENTRY);
                 out.by_tail
                     .entry(qualified[colons + 2..].to_string())
                     .or_default()
@@ -6198,6 +6293,8 @@ fn site_may_change(
     // whatever line the site is on ([`NameReads`]).
     receivers.iter().any(|head| {
         step!(1);
+        // The calling node's name copied into the key for each site.
+        budget::charge(head.len() + from.qualified.len());
         let key = (
             (*head).to_string(),
             from.qualified.clone(),
@@ -6265,6 +6362,8 @@ fn element_may_change(
         return true;
     }
     step!(1);
+    // The calling node's name copied into the key.
+    budget::charge(range.len() + from.qualified.len());
     let key = (
         range.clone(),
         from.qualified.clone(),
@@ -6498,6 +6597,7 @@ impl NameReads {
     ) -> (bool, bool) {
         let (kept, lane, name) = shared;
         let shared = |pick: &dyn Fn(&mut SharedReads) -> std::rc::Rc<Split>| {
+            budget::charge(name.len());
             let mut kept = kept.borrow_mut();
             pick(kept.entry((lane, name.to_string())).or_default())
         };
@@ -6538,6 +6638,7 @@ impl NameReads {
                 }))
             });
             if held.is_some() {
+                budget::charge(name.len() + owner.len());
                 let mut kept = kept.borrow_mut();
                 let reads = kept.entry((lane, name.to_string())).or_default();
                 let class = reads.classes.entry(owner.to_string()).or_insert_with(|| {
@@ -7145,12 +7246,30 @@ fn gained_method_sites(
     // sharing it, and its names told apart by what they are: seeds made of
     // closures alike, less the same names, read a file alike.
     let mut seed_names: HashSet<String> = HashSet::new();
+    // A name joins once, its bytes kept.
+    let mut seed_name = |name: &String| {
+        budget::charge(1);
+        if !seed_names.contains(name) {
+            count_kept(name.len() + ENTRY);
+            seed_names.insert(name.clone());
+        }
+    };
     let mut parts: HashMap<*const HashSet<String>, usize> = HashMap::new();
     let mut part_keys: HashMap<String, usize> = HashMap::new();
-    let mut keys: HashMap<&str, (String, String)> = HashMap::new();
+    // Each distinct key once, by its number: a method's key is two numbers.
+    let mut keyed: HashMap<String, usize> = HashMap::new();
+    let mut number = |key: String| -> usize {
+        let next = keyed.len();
+        *keyed.entry(key).or_insert_with_key(|key| {
+            count_kept(key.len() + ENTRY);
+            next
+        })
+    };
+    let mut lists = FileLists::default();
+    let mut keys: HashMap<&str, (usize, usize)> = HashMap::new();
     for (method, seeds) in gained {
         step!(1);
-        seed_names.extend(seeds.targets.keys().cloned());
+        seeds.targets.keys().for_each(&mut seed_name);
         let mut made_of: Vec<usize> = Vec::new();
         for part in &seeds.open.parts {
             step!(1);
@@ -7158,11 +7277,16 @@ fn gained_method_sites(
             let id = match parts.get(&shared) {
                 Some(&id) => id,
                 None => {
-                    seed_names.extend(part.iter().cloned());
+                    part.iter().for_each(&mut seed_name);
                     let mut names: Vec<&str> = part.iter().map(String::as_str).collect();
                     names.sort_unstable();
+                    let key = format!("{names:?}");
+                    budget::charge(names.len() + key.len());
                     let next = part_keys.len();
-                    let id = *part_keys.entry(format!("{names:?}")).or_insert(next);
+                    let id = *part_keys.entry(key).or_insert_with_key(|key| {
+                        count_kept(key.len() + ENTRY);
+                        next
+                    });
                     parts.insert(shared, id);
                     id
                 }
@@ -7173,17 +7297,16 @@ fn gained_method_sites(
         made_of.dedup();
         let mut removed: Vec<&str> = seeds.open.removed.iter().map(String::as_str).collect();
         removed.sort_unstable();
-        keys.insert(
-            method.as_str(),
-            (seeds.targets_key(), format!("{made_of:?} {removed:?}")),
-        );
+        let open = format!("{made_of:?} {removed:?}");
+        budget::charge(removed.len() + open.len());
+        let key = (number(seeds.targets_key(&mut lists)), number(open));
+        count_kept(ENTRY);
+        keys.insert(method.as_str(), key);
     }
     #[cfg(test)]
     GAINED_HELD.with(|counted| {
-        let held: usize = keys
-            .values()
-            .map(|(targets, parts)| targets.len() + parts.len())
-            .sum();
+        let held: usize = keyed.keys().map(String::len).sum::<usize>()
+            + keys.len() * std::mem::size_of::<(usize, usize)>();
         counted.set(counted.get().saturating_add(held));
     });
     for (file, references) in by_file {
@@ -7211,23 +7334,32 @@ fn gained_method_sites(
         // The texts' lines read once for every set of classes.
         let code = texts_code(&texts);
         let read_texts = TextsRead::of(&code);
-        let mut reads: HashMap<&(String, String), FileReads> = HashMap::new();
+        let mut reads: HashMap<(usize, usize), FileReads> = HashMap::new();
         for (tail, reference) in references {
             let Some((method, classes)) = gained.get_key_value(&tail) else {
                 continue;
             };
-            let key = &keys[method.as_str()];
-            let read = reads.entry(key).or_insert_with(|| FileReads {
-                receivers: receivers_reading_in(&read_texts, classes),
-                usings: Arc::clone(&usings),
-                headers: header_paths.clone(),
-                loose: Arc::clone(&loose),
-                paths: std::cell::RefCell::default(),
-                sited: std::cell::RefCell::default(),
-                ranges: std::cell::RefCell::default(),
-                sites: std::cell::RefCell::default(),
-                shared: std::cell::RefCell::default(),
-                names: std::cell::RefCell::default(),
+            let key = keys[method.as_str()];
+            let read = reads.entry(key).or_insert_with(|| {
+                // The file's headers for each set of classes reading it.
+                count_kept(
+                    header_paths
+                        .iter()
+                        .map(|path| path.len() + ENTRY)
+                        .sum::<usize>(),
+                );
+                FileReads {
+                    receivers: receivers_reading_in(&read_texts, classes),
+                    usings: Arc::clone(&usings),
+                    headers: header_paths.clone(),
+                    loose: Arc::clone(&loose),
+                    paths: std::cell::RefCell::default(),
+                    sited: std::cell::RefCell::default(),
+                    ranges: std::cell::RefCell::default(),
+                    sites: std::cell::RefCell::default(),
+                    shared: std::cell::RefCell::default(),
+                    names: std::cell::RefCell::default(),
+                }
             });
             if site_may_change(
                 classes,
@@ -8240,7 +8372,7 @@ pub(crate) mod tests {
     fn target(qualified: &str, file: &str) -> Target {
         Target {
             qualified: qualified.to_string(),
-            files: vec![file.to_string()],
+            files: DeclaringFiles::of(vec![file.to_string()]),
             narrowable: true,
             macro_prefixed: false,
             came: true,
@@ -14270,7 +14402,9 @@ pub(crate) mod tests {
                     let mut target =
                         target(qualified[pick(qualified.len())], files[pick(files.len())]);
                     if pick(4) == 0 {
-                        target.files.push(files[pick(files.len())].to_string());
+                        let mut both: Vec<String> = target.files.iter().cloned().collect();
+                        both.push(files[pick(files.len())].to_string());
+                        target.files = DeclaringFiles::of(both);
                     }
                     target.macro_prefixed = pick(12) == 0;
                     target
