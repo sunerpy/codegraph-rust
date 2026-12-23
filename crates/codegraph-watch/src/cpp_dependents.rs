@@ -3357,16 +3357,66 @@ fn offsets_of_names(text: &str, names: &[&str]) -> Vec<Vec<usize>> {
     out
 }
 
+/// The bytes of a text [`matches_of`] searches at a time.
+const SEARCH_WINDOW: usize = 4096;
+
+/// Where `needle` is in `text`, as `text.match_indices(needle)` finds it:
+/// from the left, each match after the one before it. The text is searched
+/// a window at a time ([`SEARCH_WINDOW`], with the bytes a match begun in
+/// it may run on to): a window holding no match is told so by
+/// `str::contains`, which reads many bytes at once, and one that holds one
+/// is searched from where the last match ended.
+fn matches_of<'t>(text: &'t str, needle: &'t str) -> impl Iterator<Item = usize> + 't {
+    matches_in(text, needle, SEARCH_WINDOW)
+}
+
+/// [`matches_of`] with windows of `window` bytes (at least one).
+fn matches_in<'t>(
+    text: &'t str,
+    needle: &'t str,
+    window: usize,
+) -> impl Iterator<Item = usize> + 't {
+    // An empty needle matches at every character boundary.
+    let empty = needle
+        .is_empty()
+        .then(|| text.match_indices(needle).map(|(at, _)| at))
+        .into_iter()
+        .flatten();
+    let char_end = |mut at: usize| {
+        while !text.is_char_boundary(at) {
+            at += 1;
+        }
+        at
+    };
+    let mut at = if needle.is_empty() { text.len() } else { 0 };
+    let windowed = std::iter::from_fn(move || {
+        while at < text.len() {
+            let core = char_end(at.saturating_add(window.max(1)).min(text.len()));
+            let area = char_end(core.saturating_add(needle.len() - 1).min(text.len()));
+            let searched = &text[at..area];
+            if searched.contains(needle)
+                && let Some(found) = searched.find(needle).map(|found| at + found)
+                && found < core
+            {
+                at = found + needle.len();
+                return Some(found);
+            }
+            at = core;
+        }
+        None
+    });
+    empty.chain(windowed)
+}
+
 /// Each whole-word occurrence of `name` in `text`, with its byte offset.
 fn name_offsets<'t>(text: &'t str, name: &'t str) -> impl Iterator<Item = usize> + 't {
     let bytes = text.as_bytes();
     let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
     let found = !name.is_empty() && text.contains(name);
     found
-        .then(|| text.match_indices(name))
+        .then(|| matches_of(text, name))
         .into_iter()
         .flatten()
-        .map(|(at, _)| at)
         .filter(move |&at| {
             (at == 0 || !is_name(bytes[at - 1]))
                 && bytes
@@ -4316,7 +4366,7 @@ fn alias_may_own(
 fn writes_path(text: &str, path: &str) -> bool {
     let bytes = text.as_bytes();
     let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
-    text.match_indices(path).any(|(at, _)| {
+    matches_of(text, path).any(|at| {
         (at == 0 || !is_name(bytes[at - 1]))
             && bytes
                 .get(at + path.len())
@@ -9542,6 +9592,54 @@ pub(crate) mod tests {
             found > 100_000 && long > 500,
             "{found} found, {long} long texts"
         );
+    }
+
+    /// [`matches_in`] finds what `match_indices` does with windows of any
+    /// size, matches across their ends and characters outside ASCII among
+    /// them.
+    #[test]
+    fn a_search_a_window_at_a_time_finds_what_one_over_the_text_does() {
+        let code = [
+            "aa",
+            "a",
+            "ab",
+            "b",
+            "\u{e9}",
+            "\u{1f600}",
+            " ",
+            "::",
+            "aab",
+        ];
+        let needles = [
+            "",
+            "a",
+            "aa",
+            "aaa",
+            "ab",
+            "aab",
+            "\u{e9}a",
+            "a\u{1f600}",
+            "b::a",
+            "zz",
+        ];
+        let mut texts = RandomTexts(0x3c6e_f372_fe94_f82b);
+        let mut found = 0usize;
+        for case in 0..20_000 {
+            let text = texts.text(&code, &[], if case % 8 == 0 { 400 } else { 30 });
+            for needle in needles {
+                let want: Vec<usize> = text.match_indices(needle).map(|(at, _)| at).collect();
+                found += want.len();
+                for window in [1, 2, 3, 5, 8, 64] {
+                    assert_eq!(
+                        matches_in(&text, needle, window).collect::<Vec<_>>(),
+                        want,
+                        "{needle:?} in {text:?}, windows of {window}"
+                    );
+                }
+                assert_eq!(matches_of(&text, needle).collect::<Vec<_>>(), want);
+            }
+        }
+        assert!(found > 1_000_000, "{found} found");
     }
 
     /// [`TestText::balanced`] tells a text as its counts of each bracket and,
