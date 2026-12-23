@@ -1303,7 +1303,7 @@ a lane runs, the process's own memory is read every 16,384 units of work (on
 Linux its resident pages less those shared with files, from `/proc/self/statm`;
 on macOS its physical footprint, from `proc_pid_rusage`; on Windows its private
 committed bytes, from `GetProcessMemoryInfo`), and once it has grown since the
-sync's first lane began by 16 bytes for each unit read plus 128 MiB, the lane
+sync's first lane began by 32 bytes for each unit read plus 128 MiB, the lane
 stops and the sync goes the same way as past the budget; the process is shared
 with other threads (a daemon serves other projects and requests), so whether a
 sync reaches this watermark may differ between runs of one edit, but the files
