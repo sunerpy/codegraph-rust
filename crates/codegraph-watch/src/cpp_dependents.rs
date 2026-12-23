@@ -2391,7 +2391,14 @@ impl Seeds {
 
     /// What the file-level test reads of `text` for the tests' `names`, in
     /// their order ([`TestText`]).
+    #[cfg(test)]
     fn test_text<'t>(&self, text: &'t str, names: &[&str]) -> TestText<'t> {
+        self.test_text_of(text, &TestNames::of(names))
+    }
+
+    /// [`Self::test_text`] with the tests' names in a table made once for
+    /// every text read ([`TestNames`]).
+    fn test_text_of<'t>(&self, text: &'t str, names: &TestNames<'_>) -> TestText<'t> {
         let (offsets, open) = names_in(text, names, &self.open);
         TestText {
             text,
@@ -2451,10 +2458,13 @@ impl Seeds {
                 };
                 let code = own.code(names, &self.open);
                 let balanced = own.balanced();
-                let through = names.iter().enumerate().any(|(index, name)| {
+                // A name the code does not write is written through none.
+                let through = code.offsets.iter().any(|(index, offsets)| {
+                    step!(1);
+                    let name = names[index];
                     tests.get(name).is_some_and(|test| {
-                        writes_seed_through(&code.text, name, &test.members, &code.offsets[index])
-                            || (!balanced && !code.offsets[index].is_empty())
+                        writes_seed_through(&code.text, name, &test.members, offsets)
+                            || (!balanced && !offsets.is_empty())
                     })
                 });
                 if through {
@@ -2510,25 +2520,28 @@ impl Seeds {
             .collect();
         let usings = |text: usize| texts[text].usings();
         let raws: Vec<&str> = texts.iter().map(|text| text.text).collect();
+        let written: Vec<&WrittenNames> = if code {
+            codes.iter().map(|code| &code.offsets).collect()
+        } else {
+            texts.iter().map(|text| &text.offsets).collect()
+        };
+        // The names some text writes, in their order: one no text writes
+        // can't change the file by it.
+        let mut indexes: Vec<usize> = written
+            .iter()
+            .flat_map(|written| written.indexes())
+            .collect();
+        step!(indexes.len());
+        indexes.sort_unstable();
+        indexes.dedup();
         let mut through = false;
-        for (index, name) in names.iter().enumerate() {
+        for index in indexes {
+            let name = &names[index];
             let Some(test) = tests.get(name) else {
                 continue;
             };
-            let offsets: Vec<&[usize]> = if code {
-                codes
-                    .iter()
-                    .map(|code| code.offsets[index].as_slice())
-                    .collect()
-            } else {
-                texts
-                    .iter()
-                    .map(|text| text.offsets[index].as_slice())
-                    .collect()
-            };
-            if offsets.iter().all(|offsets| offsets.is_empty()) {
-                continue;
-            }
+            let offsets: Vec<&[usize]> = written.iter().map(|written| written.of(index)).collect();
+            step!(offsets.len());
             if name_may_change_file(
                 test,
                 name,
@@ -2989,7 +3002,7 @@ fn using_reading(text: &str) -> UsingReading {
 /// ([`UsingReading`]) when first asked for.
 struct TestText<'t> {
     text: &'t str,
-    offsets: Vec<Vec<usize>>,
+    offsets: WrittenNames,
     open: bool,
     code: std::cell::OnceCell<CodeText>,
     resolver_code: std::cell::OnceCell<CodeText>,
@@ -3003,8 +3016,73 @@ struct TestText<'t> {
 /// an open seed.
 struct CodeText {
     text: String,
-    offsets: Vec<Vec<usize>>,
+    offsets: WrittenNames,
     open: bool,
+}
+
+/// Where a text writes each tested name it writes ([`name_offsets`]), by
+/// the name's place in the tests' names, in that order: a name the text
+/// does not write has no entry, so a text holds what it writes however many
+/// names are tested.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct WrittenNames(Vec<(usize, Vec<usize>)>);
+
+impl WrittenNames {
+    /// Where the text writes the name at `index`.
+    fn of(&self, index: usize) -> &[usize] {
+        self.0
+            .binary_search_by_key(&index, |(at, _)| *at)
+            .map_or(&[][..], |found| self.0[found].1.as_slice())
+    }
+
+    /// The places of the names the text writes, in order.
+    fn indexes(&self) -> impl Iterator<Item = usize> + '_ {
+        self.0.iter().map(|(index, _)| *index)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (usize, &[usize])> + '_ {
+        self.0
+            .iter()
+            .map(|(index, offsets)| (*index, offsets.as_slice()))
+    }
+
+    /// The bytes [`count_kept`] counts of it: an [`ENTRY`] and the offsets
+    /// of each name written.
+    fn kept_bytes(&self) -> usize {
+        self.0
+            .iter()
+            .map(|(_, offsets)| ENTRY + offsets.len() * std::mem::size_of::<usize>())
+            .sum()
+    }
+
+    /// Every name's offsets, written or not, as `names` many lists.
+    #[cfg(test)]
+    fn dense(&self, names: usize) -> Vec<Vec<usize>> {
+        (0..names).map(|index| self.of(index).to_vec()).collect()
+    }
+}
+
+/// The file-level test's names in their order, with a table of their
+/// places by name when they are more than a few ([`SCOPES_COMPARED`]): made
+/// once for every text the test reads, and counted as kept.
+struct TestNames<'n> {
+    names: &'n [&'n str],
+    by_name: Option<HashMap<&'n str, usize>>,
+}
+
+impl<'n> TestNames<'n> {
+    fn of(names: &'n [&'n str]) -> Self {
+        let by_name = (names.len() > SCOPES_COMPARED).then(|| {
+            step!(names.len());
+            count_kept(names.len() * ENTRY);
+            names
+                .iter()
+                .enumerate()
+                .map(|(index, name)| (*name, index))
+                .collect()
+        });
+        Self { names, by_name }
+    }
 }
 
 impl<'t> TestText<'t> {
@@ -3038,22 +3116,23 @@ impl<'t> TestText<'t> {
     fn code_of(&self, text: String, names: &[&str], open: &OpenNames) -> CodeText {
         step!(text.len());
         let bytes = text.as_bytes();
-        let offsets = self
-            .offsets
-            .iter()
-            .zip(names)
-            .map(|(offsets, name)| {
-                offsets
-                    .iter()
-                    .copied()
-                    .filter(|&at| {
-                        bytes
-                            .get(at..)
-                            .is_some_and(|rest| rest.starts_with(name.as_bytes()))
-                    })
-                    .collect()
-            })
-            .collect();
+        let mut offsets = Vec::new();
+        for (index, written) in self.offsets.iter() {
+            step!(written.len());
+            let name = names[index].as_bytes();
+            let kept: Vec<usize> = written
+                .iter()
+                .copied()
+                .filter(|&at| bytes.get(at..).is_some_and(|rest| rest.starts_with(name)))
+                .collect();
+            if !kept.is_empty() {
+                offsets.push((index, kept.into_boxed_slice().into_vec()));
+            }
+        }
+        offsets.shrink_to_fit();
+        let offsets = WrittenNames(offsets);
+        // What the code keeps: its text and where it writes the names.
+        count_kept(ENTRY + text.len() + offsets.kept_bytes());
         let open = self.open && open.written_in(&text);
         CodeText {
             text,
@@ -3098,11 +3177,12 @@ impl<'t> TestText<'t> {
     /// names ([`DECLARED_HELD`]).
     #[cfg(test)]
     fn held_bytes(&self) -> usize {
-        let of = |offsets: &Vec<Vec<usize>>| {
-            offsets.capacity() * std::mem::size_of::<Vec<usize>>()
+        let of = |offsets: &WrittenNames| {
+            offsets.0.capacity() * std::mem::size_of::<(usize, Vec<usize>)>()
                 + offsets
+                    .0
                     .iter()
-                    .map(|offsets| offsets.capacity() * std::mem::size_of::<usize>())
+                    .map(|(_, offsets)| offsets.capacity() * std::mem::size_of::<usize>())
                     .sum::<usize>()
         };
         of(&self.offsets)
@@ -3376,7 +3456,7 @@ fn writes_name(text: &str, name: &str) -> bool {
 
 /// [`name_offsets`] of each of `names` in `text`, and whether it writes
 /// one of `others` ([`writes_name`], [`OpenNames::written_in`]).
-fn names_in(text: &str, names: &[&str], others: &OpenNames) -> (Vec<Vec<usize>>, bool) {
+fn names_in(text: &str, names: &TestNames<'_>, others: &OpenNames) -> (WrittenNames, bool) {
     (offsets_of_names(text, names), others.written_in(text))
 }
 
@@ -3389,31 +3469,42 @@ fn is_identifier(name: &str) -> bool {
         && bytes.all(|byte| byte == b'_' || byte.is_ascii_alphanumeric())
 }
 
-/// [`name_offsets`] of each of `names` in `text`: a few searched for one by
-/// one, more found in one pass over the text's names.
-fn offsets_of_names(text: &str, names: &[&str]) -> Vec<Vec<usize>> {
-    if names.len() <= SCOPES_COMPARED {
-        return names
-            .iter()
-            .map(|name| {
+/// [`name_offsets`] of each of `names` that `text` writes: a few searched
+/// for one by one, more found in one pass over the text's names. What it
+/// keeps, an entry for each name written and its offsets, is counted as
+/// kept.
+fn offsets_of_names(text: &str, names: &TestNames<'_>) -> WrittenNames {
+    let mut out = Vec::new();
+    match &names.by_name {
+        None => {
+            for (index, name) in names.names.iter().enumerate() {
+                step!(1);
                 let offsets: Vec<usize> = name_offsets(text, name).collect();
                 step!(offsets.len());
-                offsets
-            })
-            .collect();
-    }
-    let mut out = vec![Vec::new(); names.len()];
-    let by_name: HashMap<&str, usize> = names
-        .iter()
-        .enumerate()
-        .map(|(index, name)| (*name, index))
-        .collect();
-    for word in identifiers(text) {
-        step!(1);
-        if let Some(&index) = by_name.get(word) {
-            out[index].push(word.as_ptr() as usize - text.as_ptr() as usize);
+                if !offsets.is_empty() {
+                    out.push((index, offsets.into_boxed_slice().into_vec()));
+                }
+            }
+        }
+        Some(by_name) => {
+            // Each name written and where, in the text's order, then by name.
+            let mut found: Vec<(usize, usize)> = Vec::new();
+            for word in identifiers(text) {
+                step!(1);
+                if let Some(&index) = by_name.get(word) {
+                    found.push((index, word.as_ptr() as usize - text.as_ptr() as usize));
+                }
+            }
+            step!(found.len());
+            found.sort_by_key(|(index, _)| *index);
+            for run in found.chunk_by(|a, b| a.0 == b.0) {
+                out.push((run[0].0, run.iter().map(|(_, at)| *at).collect()));
+            }
         }
     }
+    out.shrink_to_fit();
+    let out = WrittenNames(out);
+    count_kept(ENTRY + out.kept_bytes());
     out
 }
 
@@ -7064,18 +7155,19 @@ fn declared_type_reads(
         let tests = declared.name_tests(lookups);
         let mut names: Vec<&str> = tests.keys().copied().collect();
         names.sort_unstable();
+        let table = TestNames::of(&names);
         // Each text read once, for every file whose test reads it (a header
         // is its own and its sources').
         let mut test_texts: HashMap<&str, TestText<'_>> = HashMap::new();
         for (file, own, headers) in &texts_of {
             test_texts
                 .entry(*file)
-                .or_insert_with(|| declared.test_text(own, &names));
+                .or_insert_with(|| declared.test_text_of(own, &table));
             for header in headers {
                 if let Some(text) = mentioning.get(header) {
                     test_texts
                         .entry(header.as_str())
-                        .or_insert_with(|| declared.test_text(text, &names));
+                        .or_insert_with(|| declared.test_text_of(text, &table));
                 }
             }
         }
@@ -8931,7 +9023,13 @@ pub(crate) mod tests {
                     .iter()
                     .map(|name| name_offsets(text, name).collect())
                     .collect();
-                assert_eq!(offsets_of_names(text, names), one_by_one, "{count} names");
+                let table = TestNames::of(names);
+                let found = offsets_of_names(text, &table);
+                assert_eq!(found.dense(count), one_by_one, "{count} names");
+                assert!(
+                    found.iter().all(|(_, offsets)| !offsets.is_empty()),
+                    "{count} names: an entry for a name the text does not write"
+                );
                 for others in [
                     &["Missing"][..],
                     &["Missing", "Status_"],
@@ -8951,8 +9049,9 @@ pub(crate) mod tests {
                             .map(|other| (*other).to_string())
                             .collect::<HashSet<String>>(),
                     );
+                    let (found, written) = names_in(text, &table, &open);
                     assert_eq!(
-                        names_in(text, names, &open),
+                        (found.dense(count), written),
                         (
                             one_by_one.clone(),
                             others.iter().any(|other| writes_name(text, other))
