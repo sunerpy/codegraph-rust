@@ -9443,6 +9443,109 @@ pub(crate) mod tests {
         assert!(unbalanced > 10_000, "{unbalanced} unbalanced");
     }
 
+    /// [`TestText::balanced`] tells a text as its counts of each bracket and,
+    /// when they disagree, its code ([`code_brackets_balance`]) do, over
+    /// texts long and short.
+    #[test]
+    fn a_text_is_balanced_as_its_bracket_counts_and_its_code_tell() {
+        let code = [
+            "(", ")", "[", "]", "{", "}", "x", "Slice", "\"(\"", "')'", "/* { */",
+        ];
+        let mut texts = RandomTexts(0x2b99_0ab4_6e3c_d571);
+        let mut unbalanced = 0usize;
+        for case in 0..DIFFERENTIAL_CASES / 10 {
+            let text = texts.text(&code, &NOISE, if case % 4 == 0 { 2_000 } else { 24 });
+            let mut depths = [0i64; 3];
+            for byte in text.bytes() {
+                match byte {
+                    b'(' => depths[0] += 1,
+                    b')' => depths[0] -= 1,
+                    b'[' => depths[1] += 1,
+                    b']' => depths[1] -= 1,
+                    b'{' => depths[2] += 1,
+                    b'}' => depths[2] -= 1,
+                    _ => {}
+                }
+            }
+            let want = depths == [0; 3] || code_brackets_balance(&text);
+            unbalanced += usize::from(!want);
+            assert_eq!(
+                Seeds::default().test_text(&text, &[]).balanced(),
+                want,
+                "{text:?}"
+            );
+        }
+        assert!(unbalanced > 1_000, "{unbalanced} unbalanced");
+    }
+
+    /// [`OpenNames::written_in`] tells a text as its words and its odd names
+    /// do: an open identifier is written where it is one of the text's words
+    /// ([`identifiers`]), one that is none where [`writes_name`] finds it,
+    /// for few names and many, some of the set's own removed.
+    #[test]
+    fn a_text_writes_an_open_name_where_one_of_its_words_is_one() {
+        let pool = [
+            "Slice",
+            "PinnableSlice",
+            "S",
+            "_S",
+            "S9",
+            "Iterator",
+            "a::Slice",
+            "operator()",
+            "x",
+            "Slice2",
+        ];
+        let code = [
+            "Slice", "Pinnable", "S", "_", "9", "x", "::", "a", "operator", "()", "2", "\u{e9}",
+            ".",
+        ];
+        let mut texts = RandomTexts(0x51f0_6c3e_9a27_b48d);
+        let mut pick = |len: usize| usize::try_from(texts.next()).unwrap_or(0) % len;
+        let mut cases = RandomTexts(0x0c4d_9e21_7f36_a5b8);
+        let (mut written, mut many) = (0usize, 0usize);
+        for _ in 0..DIFFERENTIAL_CASES / 10 {
+            let mut parts = Vec::new();
+            for _ in 0..1 + pick(2) {
+                let mut part: HashSet<String> = HashSet::new();
+                for _ in 0..1 + pick(12) {
+                    part.insert(pool[pick(pool.len())].to_string());
+                }
+                if pick(3) == 0 {
+                    for at in 0..pick(12) {
+                        part.insert(format!("N{at}"));
+                    }
+                }
+                parts.push(Arc::new(part));
+            }
+            let removed: HashSet<String> = (0..pick(3))
+                .map(|_| pool[pick(pool.len())].to_string())
+                .collect();
+            let open = OpenNames {
+                parts,
+                removed: Arc::new(removed),
+                odd: std::sync::OnceLock::new(),
+            };
+            many += usize::from(
+                open.iter().filter(|name| is_identifier(name)).count() > SCOPES_COMPARED,
+            );
+            for _ in 0..4 {
+                let text = cases.text(&code, &NOISE, 24);
+                let want = identifiers(&text).any(|word| open.contains(word))
+                    || open
+                        .iter()
+                        .filter(|name| !is_identifier(name))
+                        .any(|name| writes_name(&text, name));
+                written += usize::from(want);
+                assert_eq!(open.written_in(&text), want, "{text:?} {open:?}");
+            }
+        }
+        assert!(
+            written > 5_000 && many > 500,
+            "{written} written, {many} with many names"
+        );
+    }
+
     #[test]
     fn the_file_test_reads_every_reference_the_extractor_makes_through_a_seed() {
         let code = [
