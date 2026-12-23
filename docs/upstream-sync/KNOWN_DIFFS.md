@@ -498,10 +498,13 @@ mini golden does not hold.
   each); the port reads fixed `.git` names and compares a worktree's `gitdir:`
   line with the index root's git directory as a path, never opening what it
   names. The port also says nothing when the index holds files under the
-  worktree's folder (a worktree the main checkout does not ignore is indexed
-  with it), where colby warns. A layout this reading cannot tell from another
-  repository, such as a `.git` that is a link, counts as a repository of its
-  own: no warning, and for an explicit `projectPath` the not-indexed error
+  worktree's folder, where colby warns; indexing skips a nested worktree whose
+  `gitdir:` runs through `.git/worktrees/` whatever the ignore settings, so the
+  index holds such files only for a worktree made another way, such as with
+  `--separate-git-dir`, that the main checkout does not ignore. A layout this
+  reading cannot tell from another repository, such as a `.git` that is a link,
+  counts as a repository of its own: no warning, and for an explicit
+  `projectPath` the not-indexed error
   when the index holds none of its files. So does a worktree nested in an
   index root that is itself a linked worktree of a common directory not named
   `.git` or `*.git`: the root's `.git` file names `<common>/worktrees/<name>`,

@@ -71,8 +71,10 @@ pub fn worktree_mismatch_notice(mismatch: &WorktreeIndexMismatch) -> String {
 /// The mismatch a call reports when its folder is in a linked worktree below
 /// `index_root` whose files the index does not hold: `holds` answers that for
 /// the worktree's prefix. `None` for any other boundary, and when the index
-/// holds the worktree's files (a worktree the main checkout does not ignore is
-/// indexed with it) or cannot say.
+/// holds the worktree's files or cannot say. Indexing skips a nested worktree
+/// whose `gitdir:` runs through `.git/worktrees/` whatever the ignore
+/// settings, so the index holds one only when it was made another way, such
+/// as with `--separate-git-dir`, and the main checkout does not ignore it.
 pub fn borrowed_worktree<E>(
     boundary: &GitBoundary,
     index_root: &Path,
