@@ -1957,6 +1957,11 @@ fn sync_paths_with_store(
             peak_per_mille = lanes.peak,
             spent = lanes.spent,
             spent_in = lanes.spent_in,
+            by_memory = lanes.by_memory,
+            probes = lanes.probes,
+            grown = lanes.grown,
+            grown_per_mille = lanes.grown_peak,
+            watermark = lanes.watermark,
             whole = cpp.files.len(),
             "C/C++ lanes' work budget"
         );

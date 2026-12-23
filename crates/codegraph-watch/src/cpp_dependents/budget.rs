@@ -16,6 +16,15 @@
 //! Every charge is checked, so the work never passes the limit by more than
 //! one charge, and neither do the bytes the lanes keep.
 //!
+//! Besides, whatever the lanes count, the process's own memory is read
+//! ([`memory::current`]) every [`PROBE_EVERY`] units of work while a lane
+//! runs, and once it has grown since the scope's first lane began by
+//! [`MEMORY_PER_INPUT`] bytes for each unit read plus [`MEMORY_FLOOR`] (the
+//! watermark), the lane unwinds as it does past the work limit. The process
+//! is shared with other threads, so whether a lane reaches the watermark
+//! may differ from run to run; the files the sync then re-resolves whole
+//! give the answers the lanes would, so the graph does not.
+//!
 //! A sync opens a [`Scope`] around its lanes; outside one, or in a build
 //! that aborts on a panic, nothing is limited.
 
@@ -35,36 +44,27 @@ pub(crate) const WORK_PER_INPUT: u64 = 64;
 pub(crate) const WORK_FLOOR: u64 = 1 << 20;
 
 /// The bytes the process may grow by while the lanes run, for each byte,
-/// node or reference they read.
-#[allow(dead_code)]
-pub(crate) const MEMORY_PER_INPUT: u64 = 64;
+/// node or reference they read. Over the edits the lanes' performance is
+/// measured by on leveldb, redis, rocksdb and the C/C++ goldens, the most the
+/// process had grown by in a sync was 2.19 bytes for each unit read then
+/// (rocksdb, six classes coming in a new namespace: 78 MB for 37.5 million);
+/// seven times that.
+pub(crate) const MEMORY_PER_INPUT: u64 = 16;
 
-/// The bytes the process may grow by while the lanes run, besides.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const MEMORY_FLOOR: u64 = 256 << 20;
+/// The bytes the process may grow by while the lanes run, besides: on those
+/// edits the most it had grown by at a reading was 78 MB (the same edit),
+/// and with [`MEMORY_PER_INPUT`] each reading was at most an eighth of the
+/// watermark.
+pub(crate) const MEMORY_FLOOR: u64 = 128 << 20;
 
 /// The work between two readings of the process's memory while a lane
-/// runs.
-#[cfg_attr(not(test), allow(dead_code))]
+/// runs. A reading is a system call (about a microsecond on Linux), so at
+/// most one for 65,536 units of work.
 pub(crate) const PROBE_EVERY: u64 = 1 << 16;
 
 /// The payload a lane unwinds with once its work passes the limit.
 #[derive(Debug)]
 pub(crate) struct Spent;
-
-/// How the lanes' memory watermark is set ([`set_mode`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
-pub(crate) enum Mode {
-    /// [`MEMORY_PER_INPUT`] for each unit read and [`MEMORY_FLOOR`], read
-    /// every [`PROBE_EVERY`] units of work.
-    Real,
-    /// This many bytes whatever was read, read at every charge: a test's.
-    Fixed(u64),
-    /// Not read: the default of this crate's own tests, which share one
-    /// process.
-    Off,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -74,8 +74,33 @@ enum State {
     Open,
     /// Inside [`within`]: a charge past the limit unwinds.
     Armed,
-    /// The work passed the limit.
+    /// The work passed the limit, or the memory the watermark.
     Spent,
+}
+
+/// What the lanes' memory is measured from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Base {
+    /// Not read yet in this scope.
+    Unread,
+    /// The process's memory can't be read here.
+    Unknown,
+    /// The process's memory when the scope's first lane began.
+    At(u64),
+}
+
+/// How the watermark is set ([`watermark_mode`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// [`MEMORY_PER_INPUT`] for each unit read and [`MEMORY_FLOOR`], read
+    /// every [`PROBE_EVERY`] units of work.
+    Real,
+    /// This many bytes whatever was read, read at every charge: a test's.
+    #[cfg_attr(not(any(test, feature = "test-hooks")), allow(dead_code))]
+    Fixed(u64),
+    /// Not read: the default of this crate's own tests, which share one
+    /// process ([`set_mode`]).
+    Off,
 }
 
 thread_local! {
@@ -84,6 +109,12 @@ thread_local! {
     static INPUT: Cell<u64> = const { Cell::new(0) };
     /// The work past which a charge unwinds: [`u64::MAX`] unless armed.
     static LIMIT: Cell<u64> = const { Cell::new(u64::MAX) };
+    /// The work past which a charge is looked at again: the lower of
+    /// [`LIMIT`] and [`NEXT_PROBE`], so a charge between compares once.
+    static TRIP: Cell<u64> = const { Cell::new(u64::MAX) };
+    /// The work at which the memory is next read: [`u64::MAX`] unless armed
+    /// and readable.
+    static NEXT_PROBE: Cell<u64> = const { Cell::new(u64::MAX) };
     /// The most work for each unit read, in thousandths, at the moments
     /// before something more was read and at the end (the diagnostic).
     static PEAK: Cell<u64> = const { Cell::new(0) };
@@ -91,6 +122,12 @@ thread_local! {
     static FILES: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     /// The lanes [`within`] ran, and the one whose work passed the limit.
     static LANES: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
+    /// Whether the lanes stopped at the watermark rather than the limit.
+    static BY_MEMORY: Cell<bool> = const { Cell::new(false) };
+    static BASE: Cell<Base> = const { Cell::new(Base::Unread) };
+    /// The memory readings: how many, the most the process had grown by,
+    /// and the most it had grown by for each unit read, in thousandths.
+    static GROWN: Cell<(u32, u64, u64)> = const { Cell::new((0, 0, 0)) };
     /// The watermark's mode on this thread, when set ([`set_mode`]).
     #[cfg(any(test, feature = "test-hooks"))]
     static MODE: Cell<Option<Mode>> = const { Cell::new(None) };
@@ -105,6 +142,50 @@ fn limit_of(input: u64) -> u64 {
         .saturating_add(WORK_FLOOR)
 }
 
+/// The watermark for `input` units read, in bytes of growth.
+fn watermark_of(input: u64, mode: Mode) -> u64 {
+    match mode {
+        Mode::Real => input
+            .saturating_mul(MEMORY_PER_INPUT)
+            .saturating_add(MEMORY_FLOOR),
+        Mode::Fixed(bytes) => bytes,
+        Mode::Off => u64::MAX,
+    }
+}
+
+/// The watermark's mode: [`Mode::Real`] in a shipped build. A test build
+/// may set it for its thread ([`set_mode`]), and a `test-hooks` build reads
+/// `CODEGRAPH_TEST_CPP_LANE_WATERMARK` (bytes, [`Mode::Fixed`]); this
+/// crate's own tests leave it off unless they set it.
+fn watermark_mode() -> Mode {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if let Some(mode) = MODE.get() {
+        return mode;
+    }
+    #[cfg(feature = "test-hooks")]
+    {
+        static FIXED: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        let fixed = FIXED.get_or_init(|| {
+            std::env::var("CODEGRAPH_TEST_CPP_LANE_WATERMARK")
+                .ok()
+                .and_then(|value| value.trim().parse().ok())
+        });
+        if let Some(bytes) = *fixed {
+            return Mode::Fixed(bytes);
+        }
+    }
+    if cfg!(test) { Mode::Off } else { Mode::Real }
+}
+
+/// The work between two readings of the memory in `mode`.
+fn probe_every(mode: Mode) -> u64 {
+    match mode {
+        Mode::Real => PROBE_EVERY,
+        Mode::Fixed(_) => 1,
+        Mode::Off => u64::MAX,
+    }
+}
+
 fn note_peak() {
     let input = INPUT.get().max(1);
     let ratio = WORK.get().saturating_mul(1000) / input;
@@ -113,26 +194,68 @@ fn note_peak() {
     }
 }
 
+/// Sets [`TRIP`] from the limit and the next reading.
+fn set_trip() {
+    TRIP.set(LIMIT.get().min(NEXT_PROBE.get()));
+}
+
 /// Counts `n` units of work, unwinding with [`Spent`] when they pass the
-/// limit inside [`within`].
+/// limit, or the process's memory the watermark, inside [`within`].
 #[inline]
 pub(crate) fn charge(n: usize) {
     let work = WORK
         .get()
         .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
     WORK.set(work);
-    if work > LIMIT.get() {
-        spend();
+    if work > TRIP.get() {
+        tripped(work);
     }
+}
+
+/// A charge past [`TRIP`]: past the limit, or a reading of the memory due.
+#[cold]
+#[inline(never)]
+fn tripped(work: u64) {
+    if work > LIMIT.get() {
+        spend(false);
+    }
+    let mode = watermark_mode();
+    let Base::At(base) = BASE.get() else {
+        NEXT_PROBE.set(u64::MAX);
+        set_trip();
+        return;
+    };
+    let Some(now) = memory::current() else {
+        BASE.set(Base::Unknown);
+        NEXT_PROBE.set(u64::MAX);
+        set_trip();
+        return;
+    };
+    let grown = now.saturating_sub(base);
+    let input = INPUT.get();
+    let (probes, most, per_unit) = GROWN.get();
+    GROWN.set((
+        probes.saturating_add(1),
+        most.max(grown),
+        per_unit.max(grown.saturating_mul(1000) / input.max(1)),
+    ));
+    if grown >= watermark_of(input, mode) {
+        spend(true);
+    }
+    NEXT_PROBE.set(work.saturating_add(probe_every(mode)));
+    set_trip();
 }
 
 #[cold]
 #[inline(never)]
-fn spend() -> ! {
+fn spend(by_memory: bool) -> ! {
     STATE.set(State::Spent);
+    BY_MEMORY.set(by_memory);
     let (lanes, _) = LANES.get();
     LANES.set((lanes, lanes));
     LIMIT.set(u64::MAX);
+    NEXT_PROBE.set(u64::MAX);
+    TRIP.set(u64::MAX);
     std::panic::resume_unwind(Box::new(Spent))
 }
 
@@ -148,6 +271,7 @@ pub(crate) fn read(n: usize) {
     INPUT.set(input);
     if STATE.get() == State::Armed {
         LIMIT.set(limit_of(input));
+        set_trip();
     }
 }
 
@@ -160,9 +284,9 @@ pub(crate) fn read_file(path: &str, bytes: usize) {
 }
 
 /// Runs `lane` with its work limited: [`Spent`] when the work passed the
-/// limit, now or in an earlier lane of the scope, which then runs no more.
-/// Outside a [`Scope`] the lane runs unlimited, and inside another lane as
-/// that one runs.
+/// limit, or the memory the watermark, now or in an earlier lane of the
+/// scope, which then runs no more. Outside a [`Scope`] the lane runs
+/// unlimited, and inside another lane as that one runs.
 pub(crate) fn within<T>(lane: impl FnOnce() -> T) -> Result<T, Spent> {
     match STATE.get() {
         State::Spent => return Err(Spent),
@@ -177,8 +301,24 @@ pub(crate) fn within<T>(lane: impl FnOnce() -> T) -> Result<T, Spent> {
     let (lanes, spent_in) = LANES.get();
     LANES.set((lanes + 1, spent_in));
     LIMIT.set(limit_of(INPUT.get()));
+    let mode = watermark_mode();
+    if mode == Mode::Off {
+        NEXT_PROBE.set(u64::MAX);
+    } else {
+        if BASE.get() == Base::Unread {
+            BASE.set(memory::current().map_or(Base::Unknown, Base::At));
+        }
+        NEXT_PROBE.set(if matches!(BASE.get(), Base::At(_)) {
+            WORK.get().saturating_add(probe_every(mode))
+        } else {
+            u64::MAX
+        });
+    }
+    set_trip();
     let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(lane));
     LIMIT.set(u64::MAX);
+    NEXT_PROBE.set(u64::MAX);
+    TRIP.set(u64::MAX);
     match ran {
         Ok(out) => {
             STATE.set(State::Open);
@@ -201,15 +341,21 @@ pub(crate) struct Summary {
     /// The most work for each unit read, in thousandths.
     pub(crate) peak: u64,
     pub(crate) spent: bool,
-    /// The lane whose work passed the limit, from 1 in the order they ran
-    /// (0: none did).
+    /// The lane whose work passed the limit, or whose memory the watermark,
+    /// from 1 in the order they ran (0: none did).
     pub(crate) spent_in: u32,
-    /// Whether the lanes stopped at the memory watermark.
-    #[cfg_attr(not(any(test, feature = "test-hooks")), allow(dead_code))]
+    /// Whether the lanes stopped at the watermark.
     pub(crate) by_memory: bool,
     /// The readings of the memory while the lanes ran.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) probes: u32,
+    /// The most the process had grown by at a reading, in bytes.
+    pub(crate) grown: u64,
+    /// The most it had grown by at a reading for each unit read then, in
+    /// thousandths of a byte.
+    pub(crate) grown_peak: u64,
+    /// The watermark for what was read in the end, in bytes (0: the memory
+    /// was not read).
+    pub(crate) watermark: u64,
 }
 
 /// One sync's lanes: the work counted from zero, what they read from what
@@ -223,19 +369,25 @@ impl Scope {
         WORK.set(0);
         INPUT.set(u64::try_from(rows).unwrap_or(u64::MAX));
         LIMIT.set(u64::MAX);
+        NEXT_PROBE.set(u64::MAX);
+        TRIP.set(u64::MAX);
         PEAK.set(0);
         LANES.set((0, 0));
+        BY_MEMORY.set(false);
+        BASE.set(Base::Unread);
+        GROWN.set((0, 0, 0));
         FILES.with(|files| files.borrow_mut().clear());
         Self(())
     }
 
-    /// Whether the work passed the limit.
+    /// Whether the work passed the limit, or the memory the watermark.
     pub(crate) fn spent(&self) -> bool {
         STATE.get() == State::Spent
     }
 
     pub(crate) fn summary(&self) -> Summary {
         note_peak();
+        let (probes, grown, grown_peak) = GROWN.get();
         let summary = Summary {
             work: WORK.get(),
             input: INPUT.get(),
@@ -243,8 +395,15 @@ impl Scope {
             peak: PEAK.get(),
             spent: self.spent(),
             spent_in: LANES.get().1,
-            by_memory: false,
-            probes: 0,
+            by_memory: BY_MEMORY.get(),
+            probes,
+            grown,
+            grown_peak,
+            watermark: if matches!(BASE.get(), Base::At(_)) {
+                watermark_of(INPUT.get(), watermark_mode())
+            } else {
+                0
+            },
         };
         #[cfg(any(test, feature = "test-hooks"))]
         LAST.set(Some(summary));
@@ -263,12 +422,16 @@ pub(crate) fn aside<T>(f: impl FnOnce() -> T) -> T {
         LIMIT.get(),
         PEAK.get(),
         LANES.get(),
+        NEXT_PROBE.get(),
+        TRIP.get(),
     );
     let files = FILES.with(|files| files.borrow().clone());
     if state != State::Idle {
         STATE.set(State::Open);
     }
     LIMIT.set(u64::MAX);
+    NEXT_PROBE.set(u64::MAX);
+    TRIP.set(u64::MAX);
     let out = f();
     STATE.set(state);
     WORK.set(kept.0);
@@ -276,6 +439,8 @@ pub(crate) fn aside<T>(f: impl FnOnce() -> T) -> T {
     LIMIT.set(kept.2);
     PEAK.set(kept.3);
     LANES.set(kept.4);
+    NEXT_PROBE.set(kept.5);
+    TRIP.set(kept.6);
     FILES.with(|now| *now.borrow_mut() = files);
     out
 }
@@ -284,12 +449,14 @@ impl Drop for Scope {
     fn drop(&mut self) {
         STATE.set(State::Idle);
         LIMIT.set(u64::MAX);
+        NEXT_PROBE.set(u64::MAX);
+        TRIP.set(u64::MAX);
         FILES.with(|files| files.borrow_mut().clear());
     }
 }
 
 /// Sets the watermark's mode for the lanes on this thread (`None`: the
-/// build's own).
+/// build's own, [`watermark_mode`]).
 #[cfg(any(test, feature = "test-hooks"))]
 pub(crate) fn set_mode(mode: Option<Mode>) {
     MODE.set(mode);
@@ -322,9 +489,122 @@ pub mod test_hooks {
 }
 
 /// The process's own memory.
-#[cfg(test)]
 pub(crate) mod memory {
-    /// The bytes of memory the process holds now (`None`: not read).
+    /// The bytes of memory the process holds now, as the system counts what
+    /// it has to keep for it: on Linux its resident pages less those shared
+    /// with files (`/proc/self/statm`), on macOS its physical footprint
+    /// (`proc_pid_rusage`), on Windows its private committed bytes
+    /// (`GetProcessMemoryInfo`). `None` where they can't be read.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn current() -> Option<u64> {
+        use std::os::unix::fs::FileExt as _;
+        thread_local! {
+            /// `/proc/self/statm`, opened once a thread and read again from
+            /// its start.
+            static STATM: std::cell::RefCell<Option<std::fs::File>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        let page = page_size()?;
+        let mut buffer = [0u8; 128];
+        let read = STATM.with(|statm| {
+            let mut statm = statm.borrow_mut();
+            if statm.is_none() {
+                *statm = std::fs::File::open("/proc/self/statm").ok();
+            }
+            let read = statm.as_ref()?.read_at(&mut buffer, 0).ok();
+            if read.is_none() {
+                *statm = None;
+            }
+            read
+        })?;
+        // size resident shared text lib data dt, in pages.
+        let mut fields = std::str::from_utf8(&buffer[..read])
+            .ok()?
+            .split_ascii_whitespace()
+            .map(|field| field.parse::<u64>().ok());
+        let resident = fields.nth(1)??;
+        let shared = fields.next()??;
+        Some(resident.saturating_sub(shared).saturating_mul(page))
+    }
+
+    /// The page size, from the auxiliary vector the kernel handed the
+    /// process (`AT_PAGESZ`), read once.
+    #[cfg(target_os = "linux")]
+    fn page_size() -> Option<u64> {
+        static PAGE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        *PAGE.get_or_init(|| {
+            const AT_PAGESZ: usize = 6;
+            const WORD: usize = std::mem::size_of::<usize>();
+            let auxv = std::fs::read("/proc/self/auxv").ok()?;
+            // (type, value) pairs of native words.
+            let words: Vec<usize> = auxv
+                .as_chunks::<WORD>()
+                .0
+                .iter()
+                .map(|word| usize::from_ne_bytes(*word))
+                .collect();
+            words
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .find(|pair| pair[0] == AT_PAGESZ)
+                .and_then(|pair| u64::try_from(pair[1]).ok())
+                .filter(|&page| page > 0)
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn current() -> Option<u64> {
+        let mut info = std::mem::MaybeUninit::<libc::rusage_info_v2>::zeroed();
+        // SAFETY: `info` is a writable buffer the size of the
+        // `RUSAGE_INFO_V2` flavor's record, which the call fills in; the
+        // process asks about itself.
+        let status = unsafe {
+            libc::proc_pid_rusage(
+                libc::getpid(),
+                libc::RUSAGE_INFO_V2,
+                info.as_mut_ptr().cast(),
+            )
+        };
+        // SAFETY: a zeroed record is a valid one, and the call filled it in.
+        (status == 0).then(|| unsafe { info.assume_init() }.ri_phys_footprint)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn current() -> Option<u64> {
+        /// `PROCESS_MEMORY_COUNTERS`.
+        #[repr(C)]
+        #[derive(Default)]
+        struct Counters {
+            cb: u32,
+            page_fault_count: u32,
+            peak_working_set_size: usize,
+            working_set_size: usize,
+            quota_peak_paged_pool_usage: usize,
+            quota_paged_pool_usage: usize,
+            quota_peak_non_paged_pool_usage: usize,
+            quota_non_paged_pool_usage: usize,
+            pagefile_usage: usize,
+            peak_pagefile_usage: usize,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> isize;
+            fn K32GetProcessMemoryInfo(process: isize, counters: *mut Counters, cb: u32) -> i32;
+        }
+        let size = u32::try_from(std::mem::size_of::<Counters>()).ok()?;
+        let mut counters = Counters {
+            cb: size,
+            ..Counters::default()
+        };
+        // SAFETY: the pseudo handle of the current process needs no closing,
+        // and `counters` is a writable PROCESS_MEMORY_COUNTERS of `size`
+        // bytes.
+        let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &raw mut counters, size) };
+        (ok != 0).then(|| u64::try_from(counters.pagefile_usage).unwrap_or(u64::MAX))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     pub(crate) fn current() -> Option<u64> {
         None
     }

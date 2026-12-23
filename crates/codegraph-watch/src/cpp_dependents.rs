@@ -68,7 +68,10 @@
 //!   header's same-stem sources; past it while the sync tells the sites of
 //!   the declared-type lane's files, each of those files whole. The lanes
 //!   send sites and files of those only, so the sync re-resolves what they
-//!   would and more, and a fresh index's answers come out.
+//!   would and more, and a fresh index's answers come out. Besides, whatever
+//!   the lanes count, the process's own memory is read while a lane runs,
+//!   and past a watermark in proportion to what the lanes read the sync goes
+//!   the same way ([`budget::MEMORY_PER_INPUT`], [`budget::MEMORY_FLOOR`]).
 //!
 //! The surfaces before the change come from one snapshot of the store taken
 //! before the sync first changes a C/C++ file, so a file changed earlier in
