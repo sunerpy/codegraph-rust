@@ -9479,6 +9479,71 @@ pub(crate) mod tests {
         assert!(unbalanced > 10_000, "{unbalanced} unbalanced");
     }
 
+    /// [`name_offsets`] and [`writes_path`] find a name where a search from
+    /// the left finds it, each match after the one before it, written whole:
+    /// over texts of many thousands of bytes, names that overlap themselves,
+    /// and characters outside ASCII.
+    #[test]
+    fn a_name_is_found_whole_where_a_search_from_the_left_finds_it() {
+        let code = [
+            "aa",
+            "a",
+            "Slice",
+            "SliceSlice",
+            "::",
+            "a::a",
+            "_",
+            "9",
+            " ",
+            "\n",
+            "\u{e9}",
+            "(",
+            "x",
+        ];
+        let needles = ["aa", "a", "Slice", "SliceS", "::", "a::a", "\u{e9}a", "ceS"];
+        let mut texts = RandomTexts(0x6a09_e667_f3bc_c908);
+        let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
+        let (mut found, mut long) = (0usize, 0usize);
+        for case in 0..2_000 {
+            let text = texts.text(&code, &NOISE, if case % 2 == 0 { 6_000 } else { 40 });
+            long += usize::from(text.len() > 8_192);
+            let bytes = text.as_bytes();
+            for needle in needles {
+                // From the left, each match after the one before it.
+                let mut matches = Vec::new();
+                let mut at = 0usize;
+                while at + needle.len() <= text.len() {
+                    if text.is_char_boundary(at) && text[at..].starts_with(needle) {
+                        matches.push(at);
+                        at += needle.len();
+                    } else {
+                        at += 1;
+                    }
+                }
+                let whole: Vec<usize> = matches
+                    .into_iter()
+                    .filter(|&at| {
+                        (at == 0 || !is_name(bytes[at - 1]))
+                            && bytes
+                                .get(at + needle.len())
+                                .is_none_or(|&byte| !is_name(byte))
+                    })
+                    .collect();
+                found += whole.len();
+                assert_eq!(
+                    name_offsets(&text, needle).collect::<Vec<_>>(),
+                    whole,
+                    "{needle:?} in {text:?}"
+                );
+                assert_eq!(writes_path(&text, needle), !whole.is_empty(), "{needle:?}");
+            }
+        }
+        assert!(
+            found > 100_000 && long > 500,
+            "{found} found, {long} long texts"
+        );
+    }
+
     /// [`TestText::balanced`] tells a text as its counts of each bracket and,
     /// when they disagree, its code ([`code_brackets_balance`]) do, over
     /// texts long and short.
