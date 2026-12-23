@@ -1879,6 +1879,8 @@ matrix! {
     python_module_global_class_reexport_switches,
     python_module_global_dotted_base_comes_under_an_outside_root,
     python_module_global_dotted_base_leaves_an_outside_root,
+    python_module_global_dotted_import_gains_an_alias,
+    python_module_global_dotted_import_loses_its_alias,
     python_module_global_base_comes_under_an_unread_import,
     python_module_global_base_leaves_an_unread_import,
     javascript_require_imports_an_added_module,

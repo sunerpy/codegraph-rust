@@ -674,6 +674,92 @@ fn pr2608_python_global_call_reads_a_dotted_base_under_the_root_a_dotted_import_
     }
 }
 
+/// `import a.b as c` binds only `c`, and `from a import b` only `b`: neither
+/// binds `a`. A dotted base under `a` (`logging.Handler` after `import
+/// logging.handlers as y`, after `import logging.handlers as handlers`,
+/// whose import mapping reads like that of `import logging.handlers`, or
+/// after `from logging import handlers`) has a root no import of its file
+/// binds, so it is read by its last name, as any base under such a root is:
+/// the call through an instance takes the project's one `Handler`. Python
+/// itself finds `logging` unbound there (`NameError` when the class
+/// statement runs); what is pinned is the last-name reading of a root no
+/// import binds, not a class Python would reach.
+#[test]
+fn pr2608_python_global_call_takes_the_namesake_under_a_root_no_import_binds() {
+    const HANDLE: &str = "Handler::handle@events/handler.py";
+    let heads = [
+        "import logging.handlers as y",
+        "import logging.handlers as handlers",
+        "from logging import handlers",
+    ];
+    let mut project = Project::new().file("events/__init__.py", "").file(
+        "events/handler.py",
+        "class Handler:\n    def handle(self, record):\n        return record\n",
+    );
+    for (at, head) in heads.iter().enumerate() {
+        project = project.file(
+            &format!("app/m{at}.py"),
+            &format!(
+                "{head}\n\n\nclass A{at}(logging.Handler):\n    pass\n\n\n_h = A{at}()\n\n\ndef go{at}(record):\n    _h.handle(record)\n"
+            ),
+        );
+    }
+    let project = project.index();
+    let graph = project.graph();
+    let unlinked: Vec<String> = heads
+        .iter()
+        .enumerate()
+        .filter_map(|(at, head)| {
+            let out = outgoing(graph, &id_of(graph, "function", &format!("go{at}")));
+            (!out.contains(&HANDLE.to_string())).then(|| format!("{head:?}: {out:?}"))
+        })
+        .collect();
+    assert!(unlinked.is_empty(), "{unlinked:#?}");
+}
+
+/// `import a.b` binds `a` and no other root, so a dotted base under another
+/// root is not read through it. `handlers.Handler` after `import os.path`,
+/// `import events.handler` and `handlers = events.handler` is the class of
+/// the module `handlers` names, the project's one `Handler`: read by its
+/// last name, the base reaches it, and the call through an instance takes
+/// its method. A base under a root nothing binds (`compat.Handler` after
+/// `import os.path`) is read by its last name as well and takes the same
+/// class.
+#[test]
+fn pr2608_python_global_call_reads_a_dotted_base_outside_the_root_a_dotted_import_binds() {
+    const HANDLE: &str = "Handler::handle@events/handler.py";
+    let cases = [
+        (
+            "import os.path\nimport events.handler\n\nhandlers = events.handler",
+            "handlers.Handler",
+        ),
+        ("import os.path", "compat.Handler"),
+    ];
+    let mut project = Project::new().file("events/__init__.py", "").file(
+        "events/handler.py",
+        "class Handler:\n    def handle(self, record):\n        return record\n",
+    );
+    for (at, (head, base)) in cases.iter().enumerate() {
+        project = project.file(
+            &format!("app/m{at}.py"),
+            &format!(
+                "{head}\n\n\nclass A{at}({base}):\n    pass\n\n\n_h = A{at}()\n\n\ndef go{at}(record):\n    _h.handle(record)\n"
+            ),
+        );
+    }
+    let project = project.index();
+    let graph = project.graph();
+    let unlinked: Vec<String> = cases
+        .iter()
+        .enumerate()
+        .filter_map(|(at, (head, base))| {
+            let out = outgoing(graph, &id_of(graph, "function", &format!("go{at}")));
+            (!out.contains(&HANDLE.to_string())).then(|| format!("{head:?} / {base}: {out:?}"))
+        })
+        .collect();
+    assert!(unlinked.is_empty(), "{unlinked:#?}");
+}
+
 /// A base whose name (or dotted root) an import binds is read through that
 /// import however the import is written: a later module of a comma list, a
 /// statement after `;`, an import indented under `try:`, `if` or a `def`,

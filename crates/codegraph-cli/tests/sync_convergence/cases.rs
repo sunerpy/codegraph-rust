@@ -4554,6 +4554,54 @@ pub fn python_module_global_dotted_base_leaves_an_outside_root() -> Case {
         .edge_after("function go", "calls", "method Handler::handle")
 }
 
+/// A class on `logging.Handler` under `import logging.handlers`, which
+/// binds `logging`: the base is outside the project.
+const PYTHON_UNALIASED_ROOT_BASE: &str =
+    "import logging.handlers\n\n\nclass AppHandler(logging.Handler):\n    pass\n";
+
+/// The same class under `import logging.handlers as y`, which binds only
+/// `y`: no import binds `logging`, so the base is read by its last name and
+/// is the project's one `Handler` (Python itself finds `logging` unbound).
+const PYTHON_ALIASED_ROOT_BASE: &str =
+    "import logging.handlers as y\n\n\nclass AppHandler(logging.Handler):\n    pass\n";
+
+/// The project's `Handler` and the module whose call goes through an
+/// instance of `applog.py`'s class.
+fn python_aliased_root_files(case: Case) -> Case {
+    case.file("events/__init__.py", "")
+        .file(
+            "events/handler.py",
+            "class Handler:\n    def handle(self, record):\n        return record\n",
+        )
+        .file(
+            "svc.py",
+            "from applog import AppHandler\n\n_h = AppHandler()\n\n\ndef emit(record):\n    _h.handle(record)\n",
+        )
+}
+
+/// Upstream #2608: only the import line of the instance's class changes,
+/// gaining an alias (`import logging.handlers as y`), so it no longer binds
+/// the root of the unchanged base `logging.Handler`; the call through the
+/// instance in the unchanged module takes the project namesake's method, as
+/// a fresh index does.
+pub fn python_module_global_dotted_import_gains_an_alias() -> Case {
+    python_aliased_root_files(Case::new(Change::EditHeritage, &[Language::Python]))
+        .file("applog.py", PYTHON_UNALIASED_ROOT_BASE)
+        .write("applog.py", PYTHON_ALIASED_ROOT_BASE)
+        .no_edge_before("function emit", "calls", "method Handler::handle")
+        .edge_after("function emit", "calls", "method Handler::handle")
+}
+
+/// The same edit the other way: the import loses its alias and binds the
+/// base's root, and the call loses the namesake's method.
+pub fn python_module_global_dotted_import_loses_its_alias() -> Case {
+    python_aliased_root_files(Case::new(Change::EditHeritage, &[Language::Python]))
+        .file("applog.py", PYTHON_ALIASED_ROOT_BASE)
+        .write("applog.py", PYTHON_UNALIASED_ROOT_BASE)
+        .edge_before("function emit", "calls", "method Handler::handle")
+        .no_edge_after("function emit", "calls", "method Handler::handle")
+}
+
 /// Four classes whose bases an import outside the project binds, written
 /// where the import mapping does not read it: a comma list's later module,
 /// an import indented under `try:`, a from-import after another on the same
