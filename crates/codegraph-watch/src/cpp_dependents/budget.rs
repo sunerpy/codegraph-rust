@@ -62,9 +62,13 @@ pub(crate) const MEMORY_FLOOR: u64 = 128 << 20;
 
 /// The work between two readings of the process's memory while a lane
 /// runs. A reading is a system call (about a microsecond on Linux), so at
-/// most one for 16,384 units of work; what a lane holds without counting it
+/// most one for 8,192 units of work; what a lane holds without counting it
 /// passes the watermark by what it builds between two readings at most.
-pub(crate) const PROBE_EVERY: u64 = 1 << 14;
+/// The declared-type lane without its count of what it keeps built up to
+/// 18,453 bytes for each unit of work between two readings on the musl
+/// release build: 151 MB in 8,192 units, where 16,384 let it pass by 302 MB
+/// and put the sync's peak past 500 MiB.
+pub(crate) const PROBE_EVERY: u64 = 1 << 13;
 
 /// The payload a lane unwinds with once its work passes the limit.
 #[derive(Debug)]
@@ -751,7 +755,8 @@ mod tests {
     /// (Linux musl with mimalloc, macOS arm64, Windows x64) and on a glibc
     /// build: the plan's edits on leveldb, redis, rocksdb and the C/C++
     /// goldens, and rocksdb's six new classes with 6, 12 and 24 names,
-    /// synced with every reading recorded (about 108,600 a build). Of each
+    /// synced with every reading recorded (read every 16,384 units, about
+    /// 108,600 readings a build). Of each
     /// build's readings these are the ones a watermark of so many bytes for
     /// each unit read plus a floor comes closest to, whatever the two are:
     /// (build, bytes grown since the first lane began, units read then).
