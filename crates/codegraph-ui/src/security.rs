@@ -169,7 +169,9 @@ fn url_host(name: &str) -> String {
 }
 
 /// `--host`: the address the viewer listens on. An IP literal (`::1` and
-/// `[::1]` both), or `localhost` for `127.0.0.1`; nothing is looked up.
+/// `[::1]` both), or `localhost` for `127.0.0.1`; nothing is looked up. An
+/// IPv4-mapped address (`::ffff:0.0.0.0`) is its IPv4 address, so the
+/// every-interface and loopback rules see what the socket binds.
 pub fn parse_host(raw: &str) -> Result<IpAddr, String> {
     let refused = || {
         format!(
@@ -180,16 +182,14 @@ pub fn parse_host(raw: &str) -> Result<IpAddr, String> {
     if trimmed.eq_ignore_ascii_case("localhost") {
         return Ok(IpAddr::V4(Ipv4Addr::LOCALHOST));
     }
-    if let Some(inner) = trimmed
+    let parsed = match trimmed
         .strip_prefix('[')
         .and_then(|rest| rest.strip_suffix(']'))
     {
-        return inner
-            .parse::<Ipv6Addr>()
-            .map(IpAddr::V6)
-            .map_err(|_| refused());
-    }
-    trimmed.parse::<IpAddr>().map_err(|_| refused())
+        Some(inner) => inner.parse::<Ipv6Addr>().map(IpAddr::V6),
+        None => trimmed.parse::<IpAddr>(),
+    };
+    parsed.map(|ip| ip.to_canonical()).map_err(|_| refused())
 }
 
 /// One `--allowed-host`: a name clients reach the viewer by, and the one port
