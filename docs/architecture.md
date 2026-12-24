@@ -1206,7 +1206,9 @@ went or names another type by its recorded declaration, a class-like type or
 enum that came or went under an alias's name, a class whose bases changed),
 compared with one snapshot of the store taken before the sync first changed a
 C or C++ file, sends every unchanged C or C++ file whose text mentions a
-touched name down the same lane, the names closed over the aliases whose
+touched name (one of its words, a word read as the resolver's Unicode `\w`
+reads one, or an ASCII run inside a word outside ASCII, as the resolver's ASCII
+readers read a name) down the same lane, the names closed over the aliases whose
 declarations mention them and over the classes deriving from a class whose
 bases changed, since an alias lookup reads those declarations by name across
 the project; a class-like type or enum that came or went under any name, with
@@ -1222,7 +1224,9 @@ it has a member of the reference's last name); and a member call
 through a receiver that a line mentioning it declares (the line read as
 receiver inference reads it, by the resolver's own line reading, a type's
 qualifiers read both as written and as its declarator pattern reads them, with
-no white space around their `::`s, a `::` that white space parts from the name
+no white space around their `::`s (on a line outside ASCII also by ASCII runs,
+as a range-`for` type is read, and as any when the path starts outside ASCII,
+which the declarator pattern reads from its first ASCII name character on), a `::` that white space parts from the name
 before it read both as global (past a keyword, `static ::ns::Slice`) and through
 that name, a variable right after `auto` taking its
 initializer's type rather than one,
