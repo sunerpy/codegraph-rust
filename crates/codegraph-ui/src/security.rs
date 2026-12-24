@@ -811,6 +811,12 @@ mod tests {
             ("[::1]", "::1"),
             (" 192.0.2.10 ", "192.0.2.10"),
             ("2001:DB8::1", "2001:db8::1"),
+            // An IPv4-mapped address is its IPv4 address: the wildcard and
+            // loopback rules then see what the socket really binds.
+            ("::ffff:0.0.0.0", "0.0.0.0"),
+            ("::ffff:127.0.0.1", "127.0.0.1"),
+            ("[::ffff:127.0.0.1]", "127.0.0.1"),
+            ("::FFFF:192.0.2.10", "192.0.2.10"),
         ] {
             assert_eq!(parse_host(raw).unwrap().to_string(), expected, "{raw}");
         }

@@ -369,6 +369,7 @@ mod tests {
             ("127.0.0.1", &[], &["'none'"], Auth::Loopback),
             ("::1", &[], &[], Auth::Loopback),
             ("127.0.0.2", &[], &[], Auth::Loopback),
+            ("::ffff:127.0.0.1", &[], &[], Auth::Loopback),
             ("127.0.0.1", &["viewer.test"], &[], Auth::Token),
             ("127.0.0.1", &["viewer.test:443"], &["'none'"], Auth::Token),
             ("127.0.0.1", &[], &["'self'"], Auth::Token),
@@ -387,17 +388,18 @@ mod tests {
 
     #[test]
     fn a_policy_that_cannot_be_served_says_why() {
-        let wildcard = NetworkPolicy {
-            host: ip("0.0.0.0"),
-            auth: Auth::Token,
-            ..NetworkPolicy::default()
-        };
-        assert!(
-            wildcard
-                .check()
-                .unwrap_err()
-                .starts_with("--host 0.0.0.0 listens on every interface; ")
-        );
+        for (given, named) in [("0.0.0.0", "0.0.0.0"), ("::ffff:0.0.0.0", "0.0.0.0")] {
+            let wildcard = NetworkPolicy {
+                host: ip(given),
+                auth: Auth::Token,
+                ..NetworkPolicy::default()
+            };
+            let refused = wildcard.check().unwrap_err();
+            assert!(
+                refused.starts_with(&format!("--host {named} listens on every interface; ")),
+                "{given}: {refused}"
+            );
+        }
         let tokenless = NetworkPolicy {
             host: ip("192.0.2.10"),
             ..NetworkPolicy::default()
@@ -447,6 +449,10 @@ mod tests {
         assert_eq!(
             viewer_urls(&policy("::1", &[]), 4747, Some("ab")),
             ["http://[::1]:4747/?token=ab"]
+        );
+        assert_eq!(
+            viewer_urls(&policy("::ffff:127.0.0.1", &[]), 4747, Some("ab")),
+            ["http://127.0.0.1:4747/?token=ab"]
         );
         assert_eq!(
             viewer_urls(

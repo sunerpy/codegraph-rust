@@ -735,6 +735,68 @@ fn refuses_to_listen_on_every_interface_without_an_allowed_host() {
     }
 }
 
+/// [`run_with`] for a command that should exit on its own: one still running
+/// after `limit`, such as a viewer serving where it should have refused, is
+/// killed and reported as `None`.
+fn run_within(args: &[&str], env: &[(&str, &str)], limit: Duration) -> Option<(i32, String)> {
+    let mut command = command(args, true);
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn codegraph");
+    let deadline = Instant::now() + limit;
+    while child.try_wait().expect("poll codegraph").is_none() {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let output = child.wait_with_output().expect("read codegraph");
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    Some((output.status.code().unwrap_or(-1), text))
+}
+
+/// The IPv4-mapped spelling of `0.0.0.0` listens on every IPv4 interface as
+/// well, so it is refused the same way, naming the address it would bind.
+#[test]
+fn refuses_the_ipv4_mapped_wildcard_without_an_allowed_host() {
+    let isolated = Isolated::new("mapped-wildcard");
+    let project = indexed_project_with("mapped-wildcard", &isolated.env(&[]));
+    let root = project.path.to_str().unwrap();
+    let (code, output) = run_within(
+        &[
+            "ui",
+            "--no-open",
+            "--port",
+            "0",
+            "--host",
+            "::ffff:0.0.0.0",
+            root,
+        ],
+        &isolated.env(&[]),
+        Duration::from_secs(15),
+    )
+    .expect("codegraph ui --host ::ffff:0.0.0.0 kept serving instead of refusing");
+    assert_eq!(code, 1, "{output}");
+    assert!(
+        output.contains(
+            "✗ --host 0.0.0.0 listens on every interface; name the host names clients use with \
+             --allowed-host (for example --allowed-host viewer.example or --allowed-host \
+             192.0.2.10:4747)."
+        ),
+        "{output}"
+    );
+    assert!(!output.contains("CodeGraph viewer"), "{output}");
+}
+
 /// Each new flag refuses what it cannot read with one plain sentence, and a
 /// frame source that could smuggle in another CSP directive is one of them.
 #[test]
