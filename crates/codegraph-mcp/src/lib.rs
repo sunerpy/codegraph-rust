@@ -54,5 +54,7 @@ pub use rmcp_handler::{
     serve_http_with_project_services, serve_stdio_rmcp, serve_stdio_rmcp_with_auto_init,
     serve_stdio_rmcp_with_project_services, tool_error_call_result,
 };
-pub use roots::{Pin, ServerRootResolution, pin_refusal, refusal_message, resolve_server_root};
+pub use roots::{
+    Pin, PinScope, ServerRootResolution, pin_refusal, refusal_message, resolve_server_root,
+};
 pub use server::{McpServer, RunUntilAdoption, initialize_result, initialize_result_for};

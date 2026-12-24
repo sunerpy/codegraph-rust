@@ -717,14 +717,14 @@ pub(crate) fn live_sync_failure_message(project_path: &Path, error: &anyhow::Err
 }
 
 /// The not-indexed answer to a call whose `projectPath` is `raw_project`.
-/// Without one, a server started with `--path` (`pinned`) does not tell the
-/// agent to pass one: it answers no `projectPath` when it has no project.
+/// A server started with `--path` (`pin`) does not tell the agent to pass
+/// one ([`pinned_not_indexed_message`]).
 pub(crate) fn not_indexed_message(
     raw_project: Option<&str>,
     search_from: Option<&Path>,
     candidates: &[PathBuf],
     scan_truncated: bool,
-    pinned: bool,
+    pin: Option<&Pin>,
 ) -> String {
     not_indexed_message_noting(
         raw_project,
@@ -732,7 +732,7 @@ pub(crate) fn not_indexed_message(
         candidates,
         scan_truncated,
         None,
-        pinned,
+        pin,
     )
 }
 
@@ -746,43 +746,87 @@ pub(crate) fn not_indexed_message_noting(
     candidates: &[PathBuf],
     scan_truncated: bool,
     note: Option<&str>,
-    pinned: bool,
+    pin: Option<&Pin>,
 ) -> String {
     let ask = match note {
         Some(note) => format!("{note} {ASK_BEFORE_INIT}"),
         None => ASK_BEFORE_INIT.to_string(),
     };
+    if let Some(pin) = pin {
+        return pinned_not_indexed_message(
+            pin,
+            raw_project,
+            search_from,
+            candidates,
+            scan_truncated,
+            &ask,
+        );
+    }
     if let Some(raw) = raw_project {
         return format!(
             "No indexed project found for projectPath {raw:?}. Pass an absolute path to an indexed project. {ask}"
         );
     }
-    let mut message = match (candidates.is_empty(), pinned) {
-        (true, false) => format!(
+    let mut message = if candidates.is_empty() {
+        format!(
             "No indexed project resolved. Pass a `projectPath` argument, or start the server with `--path <project>`. {ask}"
-        ),
-        (true, true) => {
-            format!("No indexed project resolved. {PINNED_ANSWERS_NO_PROJECT_PATH} {ask}")
-        }
-        (false, false) => {
-            let listed = format_subproject_candidates(search_from, candidates);
-            format!(
-                "No indexed project resolved. Indexed sub-projects were found below the server root: {listed}. Pass one as `projectPath`, or launch the server with `--path <project>`."
-            )
-        }
-        (false, true) => {
-            let listed = format_subproject_candidates(search_from, candidates);
-            format!(
-                "No indexed project resolved. Indexed sub-projects were found below the server root: {listed}. {PINNED_ANSWERS_NO_PROJECT_PATH}"
-            )
-        }
+        )
+    } else {
+        let listed = format_subproject_candidates(search_from, candidates);
+        format!(
+            "No indexed project resolved. Indexed sub-projects were found below the server root: {listed}. Pass one as `projectPath`, or launch the server with `--path <project>`."
+        )
     };
     if scan_truncated {
-        message.push_str(&format!(
-            " The search below the server root stopped after {SUBPROJECT_SCAN_MAX_VISITS} entries, so it may have missed indexed sub-projects and adopted none."
-        ));
+        message.push_str(&scan_stopped_note());
     }
     message
+}
+
+/// [`not_indexed_message_noting`] for a server started with `--path`
+/// (`pin`), which answers no `projectPath` outside its folder, so it asks
+/// for none. With indexed sub-projects below the folder it lists them and
+/// says so. Otherwise, at a folder CodeGraph may index, the session's one
+/// project is that folder, which has no index yet, and the answer asks
+/// [`ASK_BEFORE_INIT`] (`ask`) of it; at a folder CodeGraph never indexes it
+/// says the server answers no `projectPath` and asks the same.
+fn pinned_not_indexed_message(
+    pin: &Pin,
+    raw_project: Option<&str>,
+    search_from: Option<&Path>,
+    candidates: &[PathBuf],
+    scan_truncated: bool,
+    ask: &str,
+) -> String {
+    let first = match raw_project {
+        Some(raw) => format!("No indexed project found for projectPath {raw:?}."),
+        None => "No indexed project resolved.".to_string(),
+    };
+    let mut message = if !candidates.is_empty() {
+        let listed = format_subproject_candidates(search_from, candidates);
+        format!(
+            "{first} Indexed sub-projects were found below the server root: {listed}. {PINNED_ANSWERS_NO_PROJECT_PATH}"
+        )
+    } else if pin.indexable {
+        format!(
+            "{first} This server was started with --path and answers only for {}, which has no CodeGraph index yet. {ask}",
+            crate::auto_init::shown(&pin.folder)
+        )
+    } else {
+        format!("{first} {PINNED_ANSWERS_NO_PROJECT_PATH} {ask}")
+    };
+    if scan_truncated && raw_project.is_none() {
+        message.push_str(&scan_stopped_note());
+    }
+    message
+}
+
+/// What a not-indexed answer adds when the search for indexed sub-projects
+/// stopped early.
+fn scan_stopped_note() -> String {
+    format!(
+        " The search below the server root stopped after {SUBPROJECT_SCAN_MAX_VISITS} entries, so it may have missed indexed sub-projects and adopted none."
+    )
 }
 
 /// Pure classifier for an [`codegraph_core::IndexPaths::resolve`] outcome, split
@@ -1298,13 +1342,36 @@ const QUOTED_PROJECT_PATH_CHARS: usize = 200;
 /// without `projectPath` is served from it ([`pin_anchor`]): the root
 /// `--path` resolves to, the one indexed sub-project found below it, or the
 /// workspace root a session at a folder such as the home directory adopted.
-/// A session without one answers no `projectPath`.
+/// A session without one answers a `projectPath` only when it names the
+/// `--path` folder itself, and only when CodeGraph may index that folder
+/// ([`PinScope`]).
 #[derive(Debug, Clone)]
 pub struct Pin {
     /// The `--path` as given, made absolute.
     folder: PathBuf,
     /// Its real path, without a Windows verbatim prefix, read once.
     folder_canonical: Option<PathBuf>,
+    /// Whether CodeGraph may build an index in the `--path` folder
+    /// ([`root_guard::indexable_root_refusal`]), the folder automatic
+    /// initialization builds in: not the home directory, the filesystem
+    /// root, a folder above the home directory or a sensitive folder.
+    indexable: bool,
+}
+
+/// What a session pinned by `--path` answers for at one call
+/// ([`Pin::scope`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinScope<'a> {
+    /// The project a call without `projectPath` is served from, the anchor.
+    Project(&'a Path),
+    /// No project yet: the `--path` folder, one CodeGraph may index, has no
+    /// index at or above it and holds no indexed sub-project. The session
+    /// answers for that folder, and a `projectPath` naming the folder itself
+    /// gets the not-indexed answer, or its build, as a call without one does.
+    Unindexed,
+    /// No project: the `--path` folder holds indexed sub-projects without
+    /// being one project, or is a folder CodeGraph never indexes.
+    NoProject,
 }
 
 impl Pin {
@@ -1318,10 +1385,44 @@ impl Pin {
             .is_none()
             .then(|| canonical_form(&folder))
             .flatten();
+        let indexable = root_guard::indexable_root_refusal(&folder).is_none();
         Self {
             folder,
             folder_canonical,
+            indexable,
         }
+    }
+
+    /// What a session pinned by this `--path` answers for while its default
+    /// project is `default_project` and the search below the `--path` folder
+    /// found indexed sub-projects (`sub_projects`) or not.
+    pub(crate) fn scope<'a>(
+        &self,
+        default_project: Option<&'a Path>,
+        sub_projects: bool,
+    ) -> PinScope<'a> {
+        match pin_anchor(default_project) {
+            Some(anchor) => PinScope::Project(anchor),
+            None if self.indexable && !sub_projects => PinScope::Unindexed,
+            None => PinScope::NoProject,
+        }
+    }
+
+    /// Whether `raw`, read against the `--path` folder with `.` and `..`
+    /// folded, is that folder itself, as spelled or by its real path, and
+    /// CodeGraph may index it: the one `projectPath` a session with no
+    /// project answers as a call without one. A folder below it is not.
+    fn names_its_folder(&self, raw: &str) -> bool {
+        if !self.indexable {
+            return false;
+        }
+        let candidate = named_candidate(Path::new(raw), Some(&self.folder))
+            .unwrap_or_else(|| self.folder.clone());
+        same_path(&candidate, &self.folder)
+            || self
+                .folder_canonical
+                .as_deref()
+                .is_some_and(|real| same_path(&candidate, real))
     }
 
     /// The `--path` folder as given.
@@ -1373,22 +1474,25 @@ pub(crate) fn pin_anchor(default_project: Option<&Path>) -> Option<&Path> {
 }
 
 /// The refusal a session pinned by `pin` gives a `projectPath` of `raw` that
-/// does not name its project, `anchor`, or `None` when it may. Nothing is
-/// asked about the folder `raw` names: the check is lexical, so an indexed
-/// and an unindexed folder outside the project get the same text, which
-/// depends only on `anchor` (or `pin`'s folder) and `raw`.
+/// does not name what it answers for, `scope`, or `None` when it may.
+/// Nothing is asked about the folder `raw` names: the check is lexical, so an
+/// indexed and an unindexed folder outside the project get the same text,
+/// which depends only on `scope`, `pin`'s folder and `raw`.
 ///
 /// `raw` is made absolute against [`Pin::relative_base`], with `.` and `..`
-/// folded ([`named_candidate`]), and is allowed when it is the anchor or
-/// inside it, as spelled or by the anchor's real path, or inside the `--path`
-/// folder when that folder's real path is in the anchor's (a `--path` spelled
-/// through a link). A bare name, `proj`, is read against that folder too, so
-/// it always falls inside it; `../x/proj` does not. Without an anchor every
-/// `projectPath` is refused. Paths compare component by component: ASCII case
-/// is ignored on Windows, nothing else is.
-pub fn pin_refusal(pin: &Pin, anchor: Option<&Path>, raw: &str) -> Option<String> {
-    let Some(anchor) = anchor else {
-        return Some(pin_refusal_message(pin, None, raw));
+/// folded ([`named_candidate`]). With a project, the anchor, it is allowed
+/// when it is the anchor or inside it, as spelled or by the anchor's real
+/// path, or inside the `--path` folder when that folder's real path is in the
+/// anchor's (a `--path` spelled through a link). A bare name, `proj`, is read
+/// against that folder too, so it always falls inside it; `../x/proj` does
+/// not. Without a project only the `--path` folder itself is allowed, as
+/// spelled or by its real path and not a folder below it, when CodeGraph may
+/// index that folder: such a call goes on to the not-indexed answer, or to
+/// automatic initialization, which builds only there. Paths compare
+/// component by component: ASCII case is ignored on Windows, nothing else is.
+pub fn pin_refusal(pin: &Pin, scope: PinScope<'_>, raw: &str) -> Option<String> {
+    let PinScope::Project(anchor) = scope else {
+        return (!pin.names_its_folder(raw)).then(|| pin_refusal_message(pin, scope, raw));
     };
     let anchor_canonical = canonical_form(anchor);
     let base = pin.base_for(Some(anchor), anchor_canonical.as_deref());
@@ -1406,7 +1510,7 @@ pub fn pin_refusal(pin: &Pin, anchor: Option<&Path>, raw: &str) -> Option<String
     {
         return None;
     }
-    Some(pin_refusal_message(pin, Some(anchor), raw))
+    Some(pin_refusal_message(pin, scope, raw))
 }
 
 /// Whether a session pinned to `anchor` may answer a call whose `projectPath`
@@ -1417,19 +1521,27 @@ pub(crate) fn pin_admits(anchor: &Path, resolved_root: &Path) -> bool {
     crate::auto_init::same_directory(anchor, resolved_root)
 }
 
-/// The text of a pinned session's refusal of `raw`: with `anchor`, the
-/// project it answers for; without, its `--path` folder. `raw` is quoted
-/// escaped, at most its first [`QUOTED_PROJECT_PATH_CHARS`] characters.
-pub(crate) fn pin_refusal_message(pin: &Pin, anchor: Option<&Path>, raw: &str) -> String {
+/// The text of a pinned session's refusal of `raw`: with a project, the
+/// project it answers for; with none yet, its `--path` folder, which has no
+/// index yet; with none, that folder and that it has no project. `raw` is
+/// quoted escaped, at most its first [`QUOTED_PROJECT_PATH_CHARS`]
+/// characters.
+pub(crate) fn pin_refusal_message(pin: &Pin, scope: PinScope<'_>, raw: &str) -> String {
     let raw = quoted_project_path(raw);
-    match anchor {
-        Some(anchor) => {
+    match scope {
+        PinScope::Project(anchor) => {
             let anchor = crate::auto_init::shown(anchor);
             format!(
                 "This server was started with --path and answers only for {anchor}; projectPath {raw} names another project. Omit projectPath to query {anchor}, or start another server for that project."
             )
         }
-        None => format!(
+        PinScope::Unindexed => {
+            let folder = crate::auto_init::shown(&pin.folder);
+            format!(
+                "This server was started with --path and answers only for {folder}, which has no CodeGraph index yet; projectPath {raw} names another folder. Omit projectPath to query {folder}."
+            )
+        }
+        PinScope::NoProject => format!(
             "This server was started with --path {} and has no project to answer for; projectPath {raw} is not served. Start a server for that project instead.",
             crate::auto_init::shown(&pin.folder)
         ),
@@ -1488,6 +1600,12 @@ fn without_verbatim_prefix(path: &Path) -> PathBuf {
         }
     }
     path.to_path_buf()
+}
+
+/// Whether `left` and `right` are one path, component by component, as
+/// [`same_or_below`] compares them.
+fn same_path(left: &Path, right: &Path) -> bool {
+    same_or_below(left, right) && same_or_below(right, left)
 }
 
 /// Whether `candidate` is `prefix` or a path below it, component by
@@ -2745,10 +2863,10 @@ mod tests {
 
     #[test]
     fn a_truncated_scan_says_so_when_nothing_resolved() {
-        let message = not_indexed_message(None, None, &[], true, false);
+        let message = not_indexed_message(None, None, &[], true, None);
         assert!(message.contains("stopped after"), "{message}");
         assert!(
-            !not_indexed_message(None, None, &[], false, false).contains("stopped after"),
+            !not_indexed_message(None, None, &[], false, None).contains("stopped after"),
             "a complete scan says nothing about stopping"
         );
     }
@@ -2759,9 +2877,9 @@ mod tests {
     /// consent; the rest of each message stays as it was.
     #[test]
     fn not_indexed_messages_offer_init_only_with_the_users_consent() {
-        let explicit = not_indexed_message(Some("/no/such/project"), None, &[], false, false);
-        let unresolved = not_indexed_message(None, None, &[], false, false);
-        let truncated = not_indexed_message(None, None, &[], true, false);
+        let explicit = not_indexed_message(Some("/no/such/project"), None, &[], false, None);
+        let unresolved = not_indexed_message(None, None, &[], false, None);
+        let truncated = not_indexed_message(None, None, &[], true, None);
         for message in [&explicit, &unresolved, &truncated] {
             assert!(
                 message.contains("has no CodeGraph index yet, tell the user"),
@@ -2803,7 +2921,7 @@ mod tests {
         // With indexed sub-projects to choose from, the message names them and
         // does not bring up `codegraph init` at all.
         let base = Path::new("/workspace");
-        let listed = not_indexed_message(None, Some(base), &[base.join("service-a")], false, false);
+        let listed = not_indexed_message(None, Some(base), &[base.join("service-a")], false, None);
         assert!(!listed.contains("codegraph init"), "{listed}");
     }
 
@@ -2856,7 +2974,7 @@ mod tests {
             Some(base),
             &[base.join("service-b"), base.join("service-a")],
             false,
-            false,
+            None,
         );
         assert!(message.starts_with("No indexed project resolved."));
         assert!(message.contains("service-a, service-b"));
@@ -3847,7 +3965,7 @@ mod pin_tests {
     }
 
     fn refused(pin: &Pin, anchor: &Path, raw: &str) -> bool {
-        pin_refusal(pin, Some(anchor), raw).is_some()
+        pin_refusal(pin, PinScope::Project(anchor), raw).is_some()
     }
 
     #[test]
@@ -3864,7 +3982,11 @@ mod pin_tests {
             "src/..".to_string(),
             String::new(),
         ] {
-            assert_eq!(pin_refusal(&pin, Some(&anchor), &raw), None, "{raw:?}");
+            assert_eq!(
+                pin_refusal(&pin, PinScope::Project(&anchor), &raw),
+                None,
+                "{raw:?}"
+            );
         }
     }
 
@@ -3896,7 +4018,7 @@ mod pin_tests {
         let texts: Vec<String> = [shown_root("cg-pin-none/indexed"), "../plain".to_string()]
             .iter()
             .map(|raw| {
-                pin_refusal(&pin, Some(&anchor), raw)
+                pin_refusal(&pin, PinScope::Project(&anchor), raw)
                     .unwrap()
                     .replace(&format!("{raw:?}"), "<raw>")
             })
@@ -3911,17 +4033,74 @@ mod pin_tests {
         );
     }
 
+    /// A session with no project answers a `projectPath` only when it
+    /// names the `--path` folder itself, which CodeGraph may index: the
+    /// folder, `.`, the empty path and any spelling that folds to it. A
+    /// folder below it, its name and any other folder are refused, with the
+    /// text of a session whose folder has no index yet, or of one with no
+    /// project.
     #[test]
-    fn without_a_project_every_path_is_refused_naming_the_folder() {
+    fn without_a_project_only_the_folder_itself_is_admitted() {
         let folder = root("cg-pin-none/ws");
         let pin = Pin::new(folder.clone());
-        for raw in [shown_root("cg-pin-none/ws/a"), ".".to_string()] {
-            assert_eq!(
-                pin_refusal(&pin, None, &raw),
-                Some(format!(
-                    "This server was started with --path {} and has no project to answer for; projectPath {raw:?} is not served. Start a server for that project instead.",
-                    crate::auto_init::shown(&folder)
-                ))
+        assert_eq!(pin.scope(None, false), PinScope::Unindexed);
+        assert_eq!(pin.scope(None, true), PinScope::NoProject);
+        let shown = crate::auto_init::shown(&folder);
+        for scope in [PinScope::Unindexed, PinScope::NoProject] {
+            for raw in [
+                shown_root("cg-pin-none/ws"),
+                format!(
+                    "{}{}",
+                    shown_root("cg-pin-none/ws"),
+                    std::path::MAIN_SEPARATOR
+                ),
+                shown_root("cg-pin-none/ws/a/.."),
+                ".".to_string(),
+                String::new(),
+                "a/..".to_string(),
+                "../ws".to_string(),
+            ] {
+                assert_eq!(pin_refusal(&pin, scope, &raw), None, "{scope:?} {raw:?}");
+            }
+            for raw in [
+                shown_root("cg-pin-none/ws/a"),
+                shown_root("cg-pin-none"),
+                shown_root("cg-pin-none/other"),
+                "a".to_string(),
+                "ws".to_string(),
+                "..".to_string(),
+                "../other".to_string(),
+            ] {
+                let expected = match scope {
+                    PinScope::Unindexed => format!(
+                        "This server was started with --path and answers only for {shown}, which has no CodeGraph index yet; projectPath {raw:?} names another folder. Omit projectPath to query {shown}."
+                    ),
+                    _ => format!(
+                        "This server was started with --path {shown} and has no project to answer for; projectPath {raw:?} is not served. Start a server for that project instead."
+                    ),
+                };
+                assert_eq!(
+                    pin_refusal(&pin, scope, &raw),
+                    Some(expected),
+                    "{scope:?} {raw:?}"
+                );
+            }
+        }
+    }
+
+    /// A `--path` folder CodeGraph never indexes, such as the filesystem
+    /// root, is no project even with no index or sub-project in it: every
+    /// `projectPath` is refused, the folder itself included.
+    #[test]
+    fn a_folder_codegraph_never_indexes_admits_nothing() {
+        let folder = root("");
+        let pin = Pin::new(folder.clone());
+        assert_eq!(pin.scope(None, false), PinScope::NoProject);
+        for raw in [shown_root(""), ".".to_string(), String::new()] {
+            assert!(
+                pin_refusal(&pin, PinScope::NoProject, &raw)
+                    .is_some_and(|text| text.contains("has no project to answer for")),
+                "{raw:?}"
             );
         }
     }
@@ -3931,17 +4110,17 @@ mod pin_tests {
         let anchor = root("cg-pin-none/proj");
         let pin = Pin::new(anchor.clone());
         let fitting = format!("../{}", "é".repeat(197));
-        let text = pin_refusal(&pin, Some(&anchor), &fitting).unwrap();
+        let text = pin_refusal(&pin, PinScope::Project(&anchor), &fitting).unwrap();
         assert!(text.contains(&format!("{fitting:?} names")), "{text}");
         let long = format!("{fitting}xyz");
-        let text = pin_refusal(&pin, Some(&anchor), &long).unwrap();
+        let text = pin_refusal(&pin, PinScope::Project(&anchor), &long).unwrap();
         assert!(
             text.contains(&format!("{fitting:?}… names")) && !text.contains("xyz"),
             "{text}"
         );
         let quoted = format!("../{}", "\"\n".repeat(150));
         let head: String = quoted.chars().take(200).collect();
-        let text = pin_refusal(&pin, Some(&anchor), &quoted).unwrap();
+        let text = pin_refusal(&pin, PinScope::Project(&anchor), &quoted).unwrap();
         assert!(
             text.contains(&format!("{head:?}… names")),
             "escaped, then cut: {text}"
@@ -4016,6 +4195,34 @@ mod pin_tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// Without a project, the `--path` folder is admitted by its real path
+    /// too; a folder below either spelling is not.
+    #[cfg(unix)]
+    #[test]
+    fn without_a_project_the_folder_is_admitted_by_its_real_path() {
+        let base =
+            std::env::temp_dir().join(format!("cg-pin-unindexed-link-{}", std::process::id()));
+        let project = base.join("real").join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        let link = base.join("link");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&project, &link).unwrap();
+        let real = std::fs::canonicalize(&project).unwrap();
+        let pin = Pin::new(link.clone());
+        for raw in [&link, &real] {
+            let raw = raw.to_str().unwrap();
+            assert_eq!(pin_refusal(&pin, PinScope::Unindexed, raw), None, "{raw}");
+        }
+        for raw in [link.join("src"), real.join("src"), base.join("real")] {
+            let raw = raw.to_str().unwrap();
+            assert!(
+                pin_refusal(&pin, PinScope::Unindexed, raw).is_some(),
+                "{raw}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_ignores_ascii_case_only() {
@@ -4064,9 +4271,12 @@ mod pin_tests {
     fn pinned_sessions_do_not_ask_for_a_project_path() {
         let base = root("cg-pin-none/ws");
         let listed = [base.join("a"), base.join("b")];
+        let pin = Pin::new(base.clone());
+        let never_indexed = Pin::new(root(""));
         for message in [
-            not_indexed_message(None, Some(&base), &[], false, true),
-            not_indexed_message(None, Some(&base), &listed, false, true),
+            not_indexed_message(None, Some(&base), &[], false, Some(&never_indexed)),
+            not_indexed_message(None, Some(&base), &listed, false, Some(&pin)),
+            not_indexed_message(Some("."), Some(&base), &listed, false, Some(&pin)),
             subproject_candidates_notice(&base, &listed, true),
         ] {
             assert!(
@@ -4093,14 +4303,55 @@ mod pin_tests {
                 "{message}"
             );
         }
-        // The explicit answer and every unpinned one are unchanged.
+        // Every unpinned answer is unchanged.
         assert_eq!(
-            not_indexed_message(Some("x"), None, &[], false, true),
-            not_indexed_message(Some("x"), None, &[], false, false)
+            not_indexed_message(Some("x"), None, &[], false, None),
+            format!(
+                "No indexed project found for projectPath \"x\". Pass an absolute path to an indexed project. {ASK_BEFORE_INIT}"
+            )
         );
         assert!(
-            not_indexed_message(None, Some(&base), &listed, false, false)
+            not_indexed_message(None, Some(&base), &listed, false, None)
                 .contains("Pass one as `projectPath`")
         );
+    }
+
+    /// A session pinned to a folder CodeGraph may index, with no index and
+    /// no indexed sub-project, answers for that folder: its not-indexed
+    /// answers, with `projectPath` naming the folder or without one, name the
+    /// folder, keep the consent sentence, and say nothing a session with no
+    /// project says.
+    #[test]
+    fn an_unindexed_pinned_folder_is_the_project_its_answers_name() {
+        let base = root("cg-pin-none/proj");
+        let pin = Pin::new(base.clone());
+        let says = format!(
+            "This server was started with --path and answers only for {}, which has no CodeGraph index yet. {ASK_BEFORE_INIT}",
+            crate::auto_init::shown(&base)
+        );
+        assert_eq!(
+            not_indexed_message(None, Some(&base), &[], false, Some(&pin)),
+            format!("No indexed project resolved. {says}")
+        );
+        assert_eq!(
+            not_indexed_message(Some("."), Some(&base), &[], false, Some(&pin)),
+            format!("No indexed project found for projectPath \".\". {says}")
+        );
+        let noted =
+            not_indexed_message_noting(None, Some(&base), &[], true, Some("A note."), Some(&pin));
+        assert!(
+            noted.contains(
+                "no CodeGraph index yet. A note. If the project has no CodeGraph index yet"
+            ) && noted.contains("stopped after"),
+            "{noted}"
+        );
+        for message in [&says, &noted] {
+            assert!(
+                !message.contains(PINNED_ANSWERS_NO_PROJECT_PATH)
+                    && !message.contains("Start a server for that project")
+                    && !message.contains("`projectPath`"),
+                "{message}"
+            );
+        }
     }
 }

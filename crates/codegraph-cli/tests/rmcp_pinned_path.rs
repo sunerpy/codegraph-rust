@@ -955,6 +955,22 @@ fn a_workspace_with_several_projects_answers_no_project_path() {
             workspace.display()
         ),
     ));
+    // The workspace itself gets the not-indexed answer listing the
+    // projects below it.
+    let itself = session.search("amark", Some(text_of(&workspace)));
+    let text = result_text(&itself);
+    if !is_error(&itself)
+        || !text.starts_with("Error: No indexed project found for projectPath")
+        || !text.contains("a, b")
+        || !text
+            .contains("This server was started with --path, so it answers no projectPath either")
+        || text.contains("Pass ")
+    {
+        problems.push(format!(
+            "two children: projectPath naming the workspace did not get the not-indexed \
+             answer listing its projects:\n{itself}"
+        ));
+    }
     let stderr = session.close();
     if stderr.contains("Pass `projectPath` per call")
         || !stderr

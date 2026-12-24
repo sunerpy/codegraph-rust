@@ -26,7 +26,7 @@ use crate::protocol::{
     tool_call_arguments,
 };
 use crate::roots::{
-    Pin, ROOTS_LIST_REQUEST_ID, ServerRootDiscovery, WorkspaceRoots, db_path_for,
+    Pin, PinScope, ROOTS_LIST_REQUEST_ID, ServerRootDiscovery, WorkspaceRoots, db_path_for,
     default_refusal_notice, default_refused_message, format_tool_debug_line, has_indexed_default,
     not_indexed_message, pin_admits, pin_anchor, pin_refusal, pin_refusal_message, refusal_message,
     roots_list_request, subproject_candidates_notice,
@@ -693,7 +693,7 @@ impl McpServer {
                     self.root_discovery.search_from(),
                     self.root_discovery.known_candidates(),
                     self.root_discovery.scan_truncated(),
-                    self.pin.is_some(),
+                    self.pin.as_ref(),
                 );
                 let result = if raw_project.is_some() {
                     ToolResult::error(message)
@@ -828,9 +828,11 @@ impl McpServer {
     }
 
     /// The refusal a server pinned by `--path` gives a call whose
-    /// `projectPath`, `raw`, did not name its project: before resolution, by
-    /// the lexical check ([`pin_refusal`]); after it, when `resolved_root`,
-    /// the index that would answer, is not that project ([`pin_admits`]).
+    /// `projectPath`, `raw`, did not name what it answers for
+    /// ([`Pin::scope`]): before resolution, by the lexical check
+    /// ([`pin_refusal`]); after it, when `resolved_root`, the index that
+    /// would answer, is not that project ([`pin_admits`]), or the server has
+    /// none.
     fn pin_refusal_for(
         &self,
         raw: Option<&str>,
@@ -839,12 +841,15 @@ impl McpServer {
         let (Some(pin), Some(raw)) = (&self.pin, raw) else {
             return None;
         };
-        let anchor = pin_anchor(self.default_project.as_deref());
+        let scope = pin.scope(
+            self.default_project.as_deref(),
+            !self.root_discovery.known_candidates().is_empty(),
+        );
         let refusal = match resolved_root {
-            None => pin_refusal(pin, anchor, raw),
-            Some(root) => match anchor {
-                Some(anchor) if pin_admits(anchor, root) => None,
-                _ => Some(pin_refusal_message(pin, anchor, raw)),
+            None => pin_refusal(pin, scope, raw),
+            Some(root) => match scope {
+                PinScope::Project(anchor) if pin_admits(anchor, root) => None,
+                _ => Some(pin_refusal_message(pin, scope, raw)),
             },
         };
         refusal.map(ToolResult::error)
@@ -1566,7 +1571,7 @@ mod tests {
                     "Error: {}",
                     crate::roots::pin_refusal_message(
                         &Pin::new(pinned.path().to_path_buf()),
-                        Some(pinned.path()),
+                        PinScope::Project(pinned.path()),
                         raw
                     )
                 )),

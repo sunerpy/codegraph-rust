@@ -1477,11 +1477,33 @@ at most its first 200 characters, with `…` after the quotes when it is cut:
 
 `Error: This server was started with --path and answers only for <project>; projectPath "<path>" names another project. Omit projectPath to query <project>, or start another server for that project.`
 
-A session with no project answers no `projectPath`. That is a `--path` folder
-that has no usable index at or above it and does not hold exactly one indexed
-project, such as one holding several, a folder CodeGraph never opens as a
-project ([Sensitive folders](#sensitive-folders)), or a launch at the home
-directory that adopted no root:
+A `--path` folder with no usable index at or above it, below which the search
+for indexed sub-projects finds none, and which CodeGraph may index, is the
+session's project before it has an index. A `projectPath` naming that folder itself, as spelled or by its real
+path, with `.` and the empty path naming it too, gets what a call without
+`projectPath` gets: the not-indexed answer with its consent sentence, as an
+`isError` result like any explicit `projectPath` that resolves to no index, or,
+with [automatic initialization](#automatic-initialization-opt-in) on, the
+build.
+Once the folder is indexed, the session answers for it as for any project. A
+folder below it, its name alone and any other folder are refused, before
+anything is asked about them:
+
+`Error: This server was started with --path and answers only for <folder>, which has no CodeGraph index yet; projectPath "<path>" names another folder. Omit projectPath to query <folder>.`
+
+Its not-indexed answers, with or without `projectPath`, say
+`This server was started with --path and answers only for <folder>, which has no CodeGraph index yet.`
+and then the consent sentence, and ask for no `projectPath`.
+
+A session with no project answers no `projectPath`, except one naming the
+`--path` folder itself where CodeGraph may index it. That is a `--path` folder
+that has no usable index at or above it and below which the search finds
+several indexed projects, a folder CodeGraph never builds an index in (the
+home directory, the filesystem root, a folder above the home directory, or a
+[sensitive folder](#sensitive-folders)), or a launch at the home directory
+that adopted no root. A `projectPath` naming the folder with several indexed
+projects below it gets the not-indexed answer that lists them, as an `isError`
+result; any other is refused:
 
 `Error: This server was started with --path <folder> and has no project to answer for; projectPath "<path>" is not served. Start a server for that project instead.`
 
@@ -1790,10 +1812,14 @@ these hold:
   resolution describes, so `link/..` is refused, and nothing is built, when the
   folder above where `link` leads is a sensitive folder. A call about any other
   folder starts no build: not a parent, not a child, not another `projectPath`.
-  A server started with `--path` whose session has no project yet, with no
-  index at or above the launch folder, refuses every `projectPath`
-  ([A server started with `--path`](#a-server-started-with---path)), so there
-  only a call without one may start the build.
+  A server started with `--path` refuses a `projectPath` outside the folder it
+  answers for before this check
+  ([A server started with `--path`](#a-server-started-with---path)). While
+  that folder has no index yet, it admits only a `projectPath` naming the
+  launch folder itself, as spelled or by its real path, read against the
+  launch folder (`.`, the empty path, `<launch>/x/..`), so such a call, or one
+  without `projectPath`, may start the build; another spelling of the launch
+  folder, such as a link to it, is refused there.
 - **The client's roots allow it.** When the session asks the client for its
   roots with `roots/list` (source 4 above), a call about the launch folder
   first waits for the answer, at most 3 seconds in the whole session and no

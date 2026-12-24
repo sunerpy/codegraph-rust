@@ -49,9 +49,10 @@ use crate::opencode::tools_for_client;
 use crate::project_services::ProjectServiceBroker;
 use crate::protocol::ToolResult;
 use crate::roots::{
-    Pin, ServerRootDiscovery, WorkspaceRoots, db_exists_for, db_path_for, default_refused_message,
-    has_indexed_default, not_indexed_message_noting, pin_admits, pin_anchor, pin_refusal,
-    pin_refusal_message, refusal_message, reported_root_paths, subproject_candidates_notice,
+    Pin, PinScope, ServerRootDiscovery, WorkspaceRoots, db_exists_for, db_path_for,
+    default_refused_message, has_indexed_default, not_indexed_message_noting, pin_admits,
+    pin_anchor, pin_refusal, pin_refusal_message, refusal_message, reported_root_paths,
+    subproject_candidates_notice,
 };
 use crate::schemas;
 use crate::server_info::server_info;
@@ -661,11 +662,12 @@ impl CodeGraphHandler {
     }
 
     /// The refusal a session pinned by `--path` gives a call whose
-    /// `projectPath`, `raw`, did not name its project: before resolution, by
-    /// the lexical check ([`pin_refusal`]); after it, when `resolved_root`,
-    /// the index that would answer, is not the project the session answers
-    /// for ([`pin_admits`]). `None` in a session without a pin, for a call
-    /// without `projectPath`, and for a call that may go on.
+    /// `projectPath`, `raw`, did not name what it answers for
+    /// ([`Pin::scope`]): before resolution, by the lexical check
+    /// ([`pin_refusal`]); after it, when `resolved_root`, the index that
+    /// would answer, is not the project the session answers for
+    /// ([`pin_admits`]), or the session has none. `None` in a session without
+    /// a pin, for a call without `projectPath`, and for a call that may go on.
     fn pin_refusal_for(
         &self,
         raw: Option<&str>,
@@ -675,12 +677,12 @@ impl CodeGraphHandler {
         let (Some(pin), Some(raw)) = (&self.pin, raw) else {
             return None;
         };
-        let anchor = pin_anchor(default_project);
+        let scope = pin.scope(default_project, !self.discovery_snapshot().1.is_empty());
         let refusal = match resolved_root {
-            None => pin_refusal(pin, anchor, raw),
-            Some(root) => match anchor {
-                Some(anchor) if pin_admits(anchor, root) => None,
-                _ => Some(pin_refusal_message(pin, anchor, raw)),
+            None => pin_refusal(pin, scope, raw),
+            Some(root) => match scope {
+                PinScope::Project(anchor) if pin_admits(anchor, root) => None,
+                _ => Some(pin_refusal_message(pin, scope, raw)),
             },
         };
         refusal.map(ToolResult::error)
@@ -951,7 +953,7 @@ fn not_indexed_answer(
     raw_project: Option<&str>,
     discovery: &(Option<PathBuf>, Vec<PathBuf>, bool),
     note: Option<&str>,
-    pinned: bool,
+    pin: Option<&Pin>,
 ) -> ToolResult {
     let (search_from, candidates, truncated) = discovery;
     let message = not_indexed_message_noting(
@@ -960,7 +962,7 @@ fn not_indexed_answer(
         candidates,
         *truncated,
         note,
-        pinned,
+        pin,
     );
     answer_for(raw_project.is_some(), message)
 }
@@ -1398,7 +1400,7 @@ impl ServerHandler for CodeGraphHandler {
                     raw_project,
                     &self.discovery_snapshot(),
                     note.as_deref(),
-                    self.pinned(),
+                    self.pin.as_ref(),
                 );
                 return Ok(tool_result_to_call_result(&result).into());
             }
@@ -1461,7 +1463,7 @@ impl ServerHandler for CodeGraphHandler {
         // What a not-indexed answer lists, for a call about an index a failed
         // build of this session left.
         let discovery = auto_init.as_ref().map(|_| self.discovery_snapshot());
-        let pinned = self.pinned();
+        let pin = self.pin.clone();
         let join_future = tokio::task::spawn_blocking(move || {
             if let Some(session) = &auto_init {
                 // The index this session's build is writing is not read until
@@ -1482,7 +1484,12 @@ impl ServerHandler for CodeGraphHandler {
                     Some(Unfinished::Failed(note)) => {
                         let raw_project = args.get("projectPath").and_then(Value::as_str);
                         let discovery = discovery.unwrap_or_default();
-                        return not_indexed_answer(raw_project, &discovery, Some(&note), pinned);
+                        return not_indexed_answer(
+                            raw_project,
+                            &discovery,
+                            Some(&note),
+                            pin.as_ref(),
+                        );
                     }
                     None => {}
                 }
@@ -3208,6 +3215,33 @@ mod handler_tests {
             assert!(
                 text.starts_with("Error: This server was started with --path and answers only for"),
                 "{text}"
+            );
+        });
+    }
+
+    /// A pinned handler with no project yet lets a `projectPath` naming its
+    /// `--path` folder through the lexical check, and still refuses it once
+    /// it resolves to an index, here the one above the folder: that index is
+    /// not the session's project.
+    #[test]
+    fn a_pinned_handler_without_a_project_refuses_its_folder_resolved_to_an_index() {
+        rt().block_on(async {
+            let above = placeholder_indexed("pin-above");
+            let folder = above.path.join("plain");
+            std::fs::create_dir_all(&folder).unwrap();
+            let pin = Pin::new(folder.clone());
+            let raw = folder.to_str().unwrap();
+            assert_eq!(pin_refusal(&pin, PinScope::Unindexed, raw), None);
+            let handler =
+                CodeGraphHandler::new(Some(folder.clone())).pinned_by_path(Some(folder.clone()));
+            let (is_error, text) = call_text(handler, &folder).await;
+            assert_eq!(is_error, Some(true), "{text}");
+            assert_eq!(
+                text,
+                format!(
+                    "Error: {}",
+                    pin_refusal_message(&pin, PinScope::Unindexed, raw)
+                )
             );
         });
     }

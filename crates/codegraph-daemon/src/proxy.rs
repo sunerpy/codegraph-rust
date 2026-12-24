@@ -1056,7 +1056,13 @@ where
                 .and_then(|params| params.get("arguments"))
                 .and_then(|arguments| arguments.get("projectPath"))
                 .and_then(Value::as_str)
-                .and_then(|raw| codegraph_mcp::pin_refusal(pin.pin, Some(pin.anchor), raw)),
+                .and_then(|raw| {
+                    codegraph_mcp::pin_refusal(
+                        pin.pin,
+                        codegraph_mcp::PinScope::Project(pin.anchor),
+                        raw,
+                    )
+                }),
             _ => None,
         };
 
@@ -2162,7 +2168,8 @@ mod tests {
         );
         let refusal = |raw: &str| {
             codegraph_mcp::tool_error_call_result(
-                &codegraph_mcp::pin_refusal(&pin, Some(&anchor), raw).unwrap(),
+                &codegraph_mcp::pin_refusal(&pin, codegraph_mcp::PinScope::Project(&anchor), raw)
+                    .unwrap(),
             )
         };
         assert_eq!(to_host.len(), 3, "{to_host:#?}");
