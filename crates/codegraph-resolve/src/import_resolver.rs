@@ -201,8 +201,10 @@ pub fn resolve_import_path(
     language: Language,
     context: &dyn ResolutionContext,
 ) -> Option<String> {
+    // What still looks like a package may name a file through the importing
+    // app's own config (upstream #2649).
     if is_external_import(import_path, language, context) {
-        return None;
+        return resolve_from_own_config(import_path, from_file, language, context);
     }
 
     let project_root = context.get_project_root().to_string();
@@ -467,9 +469,12 @@ fn is_external_import_with(
             return true;
         }
         // Project-defined alias prefix → local (import-resolver.ts:149-154).
+        // A catch-all `"*"` has no prefix and matches `react` too: what it
+        // names is left to `resolve_from_own_config`, which keeps the app's
+        // packages out (upstream #2649).
         if let Some(aliases) = context.get_project_aliases().filter(|_| alias_prefixes) {
             for pat in &aliases.patterns {
-                if import_path.starts_with(&pat.prefix) {
+                if !pat.prefix.is_empty() && import_path.starts_with(&pat.prefix) {
                     return false;
                 }
             }
@@ -628,6 +633,90 @@ fn resolve_aliased_import(
     try_with_ext(import_path)
 }
 
+/// A bare specifier [`is_external_import`] takes for a package, resolved
+/// through the importing app's own tsconfig or jsconfig, the one nearest the
+/// file, else the root's, as tsc and a paths-aware bundler resolve it
+/// (upstream `resolveFromOwnConfig`, #2649, #2740): the most specific `paths`
+/// pattern it matches (a catch-all `"*": ["./src/*"]`, an alias only a nested
+/// app declares, a rooted `"/*": ["*"]`), then `baseUrl` (`"baseUrl": "src"`
+/// makes `layout/MainLayout` read `src/layout/MainLayout`).
+///
+/// Only an indexed file binds. A package the file's package.json or an
+/// enclosing one declares, a Node built-in or a runtime's virtual module
+/// never binds to a project module (`lodash` stays lodash beside a
+/// `src/lodash/`), only to a declaration file the project keeps for it, the
+/// package as tsc reads it: `legacy-widgets` under `"*": ["./typings/*"]` is
+/// `typings/legacy-widgets.d.ts`.
+fn resolve_from_own_config(
+    import_path: &str,
+    from_file: &str,
+    language: Language,
+    context: &dyn ResolutionContext,
+) -> Option<String> {
+    let candidates = own_config_candidates(import_path, from_file, language, context)?;
+    if crate::package_manifests::is_declared_outside_package(import_path, from_file, context) {
+        if !extension_resolution(language).contains(&".d.ts") {
+            return None;
+        }
+        return candidates
+            .iter()
+            .map(|candidate| format!("{candidate}.d.ts"))
+            .find(|declarations| context.is_indexed_file(declarations));
+    }
+    candidates
+        .iter()
+        .filter_map(|candidate| resolve_source_candidate(candidate, language, context))
+        .find(|hit| context.is_indexed_file(hit))
+}
+
+/// Where the importing app's own config reads a bare specifier from (see
+/// [`resolve_from_own_config`]), or `None` when it reads none. A rooted one,
+/// `/imports/ui/components/icon/component`, is a path: tsc maps it through
+/// `paths` (bigbluebutton's `"/*": ["*"]`) and never reads it from `baseUrl`;
+/// a protocol-relative `//host/x` and a scheme (`virtual:pwa-register`) name
+/// no project file.
+fn own_config_candidates(
+    import_path: &str,
+    from_file: &str,
+    language: Language,
+    context: &dyn ResolutionContext,
+) -> Option<Vec<String>> {
+    if !is_js_specifier_language(language)
+        || import_path.is_empty()
+        || import_path.starts_with("//")
+        || has_url_scheme(import_path)
+    {
+        return None;
+    }
+    let config = context
+        .get_nearest_aliases(from_file)
+        .or_else(|| context.get_project_aliases())?;
+    let project_root = context.get_project_root();
+    let candidates = if import_path.starts_with('/') {
+        apply_aliases(import_path, &config, project_root)
+    } else {
+        crate::path_aliases::alias_and_base_url_candidates(import_path, &config, project_root)
+    };
+    (!candidates.is_empty()).then_some(candidates)
+}
+
+/// Whether `specifier` starts with a URL scheme (`virtual:`, `node:`,
+/// `https:`): a letter, then letters, digits, `_`, `+`, `.` or `-`, then
+/// `:`.
+fn has_url_scheme(specifier: &str) -> bool {
+    let Some(colon) = specifier.find(':') else {
+        return false;
+    };
+    let scheme = &specifier[..colon];
+    scheme
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '.' | '-'))
+}
+
 /// Resolve a C/C++ include path by searching include directories
 /// (`resolveCppIncludePath`, `import-resolver.ts:510-530`).
 fn resolve_cpp_include_path(
@@ -675,6 +764,25 @@ pub fn is_js_path_import_ref(reference: &RefView) -> bool {
     reference.reference_kind == codegraph_core::types::EdgeKind::Imports
         && is_js_specifier_language(reference.language)
         && is_js_path_specifier(&reference.reference_name)
+}
+
+/// A JS/TS `imports` reference to the module of an import named by a bare
+/// specifier (upstream `isJsBareModuleRef`, #2649): `'config'` in `import {
+/// DEFAULT_THEME_MODE } from 'config'` under `"baseUrl": "src"`. Shaped like
+/// a package, it names a file only when [`resolve_import_path`] finds one
+/// (the app's `baseUrl` or catch-all `paths`, a workspace member); a real
+/// package stays unresolved. A name some import binds locally is that
+/// binding, not the module, and resolves as one.
+fn is_js_bare_module_ref(reference: &RefView, context: &dyn ResolutionContext) -> bool {
+    if reference.reference_kind != codegraph_core::types::EdgeKind::Imports
+        || !is_js_specifier_language(reference.language)
+        || is_js_path_specifier(&reference.reference_name)
+    {
+        return false;
+    }
+    let imports = context.get_import_mappings_shared(&reference.file_path, reference.language);
+    let name = reference.reference_name.as_str();
+    imports.iter().any(|m| m.source == name) && !imports.iter().any(|m| m.local_name == name)
 }
 
 /// A Nix import of a static relative path (upstream `isNixPathImportRef`,
@@ -2110,7 +2218,7 @@ pub fn resolve_via_import(
     // #2263 — a JS/TS module path (`import './polyfills'`, the module of
     // `import x from '../lib/a'`) names a FILE, found the way the runtime finds
     // it: extensions, `index` files, path aliases.
-    if is_js_path_import_ref(reference)
+    if (is_js_path_import_ref(reference) || is_js_bare_module_ref(reference, context))
         && let Some(file) = resolve_import_path(
             &reference.reference_name,
             &reference.file_path,
@@ -4732,6 +4840,7 @@ mod tests {
             project_root: "/proj".to_string(),
             project_aliases: Some(AliasMap {
                 base_url: "/proj".to_string(),
+                declares_base_url: false,
                 // In the loader's specificity order: longest prefix first.
                 patterns: vec![
                     alias("@lib/", true, "lib/*"),
@@ -4763,8 +4872,15 @@ mod tests {
             !is_bound_to_out_of_repo_module(&aliased, &ctx),
             "an alias that maps the import to an indexed file keeps it local"
         );
-        // Resolving an import still honors the catch-all's empty prefix.
-        assert!(!is_external_import("@mui/material", Language::Tsx, &ctx));
+        // Rewritten for upstream #2649: the catch-all's empty prefix no
+        // longer makes every package local; what it names is the app's own
+        // config's to read (`resolve_from_own_config`), and here it names no
+        // indexed file.
+        assert!(is_external_import("@mui/material", Language::Tsx, &ctx));
+        assert_eq!(
+            resolve_import_path("@mui/material", "src/App.tsx", Language::Tsx, &ctx),
+            None
+        );
     }
 
     /// Upstream #2437: an alias that lands on a file outside the index, such as
@@ -4775,6 +4891,7 @@ mod tests {
             project_root: "/proj".to_string(),
             project_aliases: Some(AliasMap {
                 base_url: "/proj".to_string(),
+                declares_base_url: false,
                 patterns: vec![alias("lit/format", false, "./node_modules/lit/format.js")],
             }),
             ..Default::default()
@@ -5695,6 +5812,7 @@ export default defaultTarget;
         let ctx = TestContext {
             project_aliases: Some(AliasMap {
                 base_url: String::new(),
+                declares_base_url: false,
                 patterns: vec![AliasPattern {
                     prefix: "@app/".to_string(),
                     suffix: String::new(),
@@ -5950,6 +6068,7 @@ export default defaultTarget;
                 existing_files: BTreeSet::from(["src/foo.ts".to_string()]),
                 project_aliases: Some(AliasMap {
                     base_url: "/proj".to_string(),
+                    declares_base_url: false,
                     patterns: vec![AliasPattern {
                         prefix: "@/".to_string(),
                         suffix: String::new(),
@@ -6106,6 +6225,7 @@ export default defaultTarget;
             existing_files: existing,
             project_aliases: Some(AliasMap {
                 base_url: "/proj".to_string(),
+                declares_base_url: false,
                 patterns: vec![AliasPattern {
                     prefix: "@lib/".to_string(),
                     suffix: String::new(),
@@ -6134,6 +6254,7 @@ export default defaultTarget;
                 .collect();
         let map = |base: &str, replacement: &str| AliasMap {
             base_url: base.to_string(),
+            declares_base_url: false,
             patterns: vec![alias("@/", true, replacement)],
         };
         let ctx = TestContext {

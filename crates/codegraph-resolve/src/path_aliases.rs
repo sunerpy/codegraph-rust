@@ -75,7 +75,8 @@ pub fn nearest_alias_walk(from_file: &str) -> Vec<&str> {
 /// The aliases `dir`, a directory below the project root, gives the files in
 /// and under it (upstream #2165): read the way the root's are, when the
 /// directory has a `tsconfig.json` or `jsconfig.json` and its configs
-/// declare `paths`. A directory with only a `tsconfig.base.json` has none.
+/// declare `paths` or a `baseUrl` (a nested Vite app's `"baseUrl": "src"`,
+/// upstream #2649). A directory with only a `tsconfig.base.json` has none.
 pub fn load_directory_aliases(dir: &Path) -> Option<AliasMap> {
     if !["tsconfig.json", "jsconfig.json"]
         .iter()
@@ -132,8 +133,13 @@ pub struct AliasPattern {
 pub struct AliasMap {
     /// Absolute path the `paths` patterns are rooted at.
     pub base_url: String,
+    /// Whether the config (or one it extends) sets `compilerOptions.baseUrl`
+    /// (upstream `declaresBaseUrl`, #2649). A non-relative specifier is then
+    /// also read from [`Self::base_url`], after `paths`, the way tsc reads
+    /// it; `paths` alone anchors only its own targets (TypeScript 4.1+).
+    pub declares_base_url: bool,
     /// Patterns ordered by specificity (longer prefix first, literal before
-    /// wildcard).
+    /// wildcard). Empty for a config that sets only `baseUrl`.
     pub patterns: Vec<AliasPattern>,
 }
 
@@ -408,8 +414,10 @@ fn split_wildcard(pattern: &str) -> (String, String, bool) {
 /// Load aliases for `project_root` (`loadProjectAliases`, `path-aliases.ts:145-200`).
 ///
 /// Returns `None` when no candidate config or inherited parent has usable
-/// `paths`. A nearer config replaces inherited `paths`; `baseUrl` is resolved
-/// relative to the file that declared it.
+/// `paths` or a `baseUrl`. A `baseUrl` with no `paths` still loads (upstream
+/// #2649): it alone makes `layout/MainLayout` name `src/layout/MainLayout`
+/// (CRA and Vite admin templates). A nearer config replaces inherited
+/// `paths`; `baseUrl` is resolved relative to the file that declared it.
 pub fn load_project_aliases(project_root: &str) -> Option<AliasMap> {
     let candidates = ["tsconfig.json", "jsconfig.json", "tsconfig.base.json"];
     let mut effective: Option<EffectiveOptions> = None;
@@ -430,14 +438,14 @@ pub fn load_project_aliases(project_root: &str) -> Option<AliasMap> {
         }
     }
     let effective = effective?;
+    let declares_base_url = effective.base_url.is_some();
     let base_url = effective
         .base_url
         .or(effective.paths_dir)
         .unwrap_or_else(|| string_path_to_posix(project_root));
-    let paths = effective.paths?;
 
     let mut patterns: Vec<AliasPattern> = Vec::new();
-    for (pattern, targets) in &paths {
+    for (pattern, targets) in effective.paths.iter().flatten() {
         let Some(targets) = targets.as_array() else {
             continue;
         };
@@ -457,7 +465,10 @@ pub fn load_project_aliases(project_root: &str) -> Option<AliasMap> {
             replacements: filtered,
         });
     }
-    if patterns.is_empty() {
+    // A `baseUrl` with no `paths` is still a map: the resolver reads a bare
+    // specifier from it, but only one that names a project file and no
+    // package the app depends on (`resolve_from_own_config`).
+    if patterns.is_empty() && !declares_base_url {
         return None;
     }
 
@@ -477,7 +488,11 @@ pub fn load_project_aliases(project_root: &str) -> Option<AliasMap> {
         std::cmp::Ordering::Equal
     });
 
-    Some(AliasMap { base_url, patterns })
+    Some(AliasMap {
+        base_url,
+        declares_base_url,
+        patterns,
+    })
 }
 
 /// Resolve an import path through an [`AliasMap`] (`applyAliases`,
@@ -533,6 +548,29 @@ pub fn apply_aliases(import_path: &str, aliases: &AliasMap, project_root: &str) 
         return out;
     }
     Vec::new()
+}
+
+/// Where a non-relative specifier can live under `aliases`, in the order tsc
+/// tries them (upstream `aliasAndBaseUrlCandidates`, #2649): the targets of
+/// the most specific pattern it matches, then the specifier read from
+/// `baseUrl` when the config declares one. Project-relative; a candidate
+/// that escapes the project is dropped (a folder named like `..generated`
+/// stays, upstream #3028).
+pub fn alias_and_base_url_candidates(
+    import_path: &str,
+    aliases: &AliasMap,
+    project_root: &str,
+) -> Vec<String> {
+    let mut out = apply_aliases(import_path, aliases, project_root);
+    if aliases.declares_base_url {
+        let project_root = string_path_to_posix(project_root);
+        let absolute = pathutil::resolve(&aliases.base_url, import_path);
+        let rel = pathutil::relative(&project_root, &absolute);
+        if !rel.is_empty() && rel != "." && rel != ".." && !rel.starts_with("../") {
+            out.push(rel);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1052,12 +1090,22 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
+    /// Rewritten for upstream #2649: a `baseUrl` with no `paths` key loads,
+    /// with no patterns; a config with neither loads nothing.
     #[test]
-    fn load_project_aliases_none_when_no_paths_key() {
+    fn load_project_aliases_reads_a_base_url_with_no_paths_key() {
         let root = temp_dir("nopaths");
         std::fs::write(
             root.join("tsconfig.json"),
             r#"{ "compilerOptions": { "baseUrl": "." } }"#,
+        )
+        .unwrap();
+        let map = load_project_aliases(root.to_str().unwrap()).expect("a baseUrl-only map");
+        assert!(map.declares_base_url);
+        assert!(map.patterns.is_empty());
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{ "compilerOptions": { "strict": true } }"#,
         )
         .unwrap();
         assert!(load_project_aliases(root.to_str().unwrap()).is_none());
@@ -1094,6 +1142,7 @@ mod tests {
     fn wildcard_map() -> AliasMap {
         AliasMap {
             base_url: "/proj/src".to_string(),
+            declares_base_url: false,
             patterns: vec![
                 AliasPattern {
                     prefix: "@app/".to_string(),
@@ -1139,6 +1188,7 @@ mod tests {
     fn apply_aliases_skips_rewrites_escaping_root() {
         let map = AliasMap {
             base_url: "/proj/src".to_string(),
+            declares_base_url: false,
             patterns: vec![AliasPattern {
                 prefix: "@up/".to_string(),
                 suffix: String::new(),
@@ -1154,6 +1204,7 @@ mod tests {
     fn apply_aliases_normalizes_windows_project_root_separators() {
         let map = AliasMap {
             base_url: "C:/repo".to_string(),
+            declares_base_url: false,
             patterns: vec![AliasPattern {
                 prefix: "@app/".to_string(),
                 suffix: String::new(),
@@ -1171,6 +1222,7 @@ mod tests {
     fn apply_aliases_suffix_must_match() {
         let map = AliasMap {
             base_url: "/proj".to_string(),
+            declares_base_url: false,
             patterns: vec![AliasPattern {
                 prefix: "a/".to_string(),
                 suffix: ".vue".to_string(),
@@ -1223,6 +1275,7 @@ mod tests {
     fn apply_aliases_falls_through_past_an_overlapping_wildcard() {
         let map = AliasMap {
             base_url: "/proj/src".to_string(),
+            declares_base_url: false,
             patterns: vec![
                 AliasPattern {
                     prefix: "@x/".to_string(),
@@ -1359,6 +1412,67 @@ mod tests {
             apply_aliases("@x/button/index", &map, project),
             vec!["src/lib/button/index"]
         );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// upstream `tsconfig-extends-aliases.test.ts`, "a baseUrl with no
+    /// paths" (`de3eb71d` #2649): the candidates a bare specifier is read
+    /// from, `paths` first, then `baseUrl` when one is declared, none that
+    /// leaves the project.
+    #[test]
+    fn alias_and_base_url_candidates_read_paths_then_a_declared_base_url() {
+        let root = temp_dir("candidates");
+        let project = root.to_str().unwrap().to_string();
+        let candidates = |import: &str| {
+            let map = load_project_aliases(&project).expect("aliases");
+            alias_and_base_url_candidates(import, &map, &project)
+        };
+        write_json(
+            root.join("jsconfig.json"),
+            serde_json::json!({ "compilerOptions": { "baseUrl": "src" } }),
+        );
+        assert_eq!(candidates("layout/MainLayout"), ["src/layout/MainLayout"]);
+        assert!(candidates("../../outside/x").is_empty());
+        std::fs::remove_file(root.join("jsconfig.json")).unwrap();
+
+        write_json(
+            root.join("config/tsconfig.base.json"),
+            serde_json::json!({ "compilerOptions": { "baseUrl": "../src" } }),
+        );
+        write_json(
+            root.join("tsconfig.json"),
+            serde_json::json!({ "extends": "./config/tsconfig.base.json" }),
+        );
+        assert!(load_project_aliases(&project).unwrap().declares_base_url);
+        assert_eq!(candidates("utils/format"), ["src/utils/format"]);
+
+        write_json(
+            root.join("tsconfig.json"),
+            serde_json::json!({ "compilerOptions": { "baseUrl": ".", "paths": { "shared/*": ["libs/shared/src/*"] } } }),
+        );
+        assert_eq!(
+            candidates("shared/date"),
+            ["libs/shared/src/date", "shared/date"]
+        );
+        assert_eq!(candidates("components/Button"), ["components/Button"]);
+
+        // mantis's `vite/jsconfig.json`: `paths` alone, anchored at the
+        // config's own directory, reads nothing else from it.
+        std::fs::remove_file(root.join("tsconfig.json")).unwrap();
+        write_json(
+            root.join("jsconfig.json"),
+            serde_json::json!({ "compilerOptions": { "paths": { "*": ["./src/*"] } } }),
+        );
+        assert!(!load_project_aliases(&project).unwrap().declares_base_url);
+        assert_eq!(
+            candidates("pages/auth/Register"),
+            ["src/pages/auth/Register"]
+        );
+        write_json(
+            root.join("jsconfig.json"),
+            serde_json::json!({ "compilerOptions": { "paths": { "@/*": ["./src/*"] } } }),
+        );
+        assert!(candidates("pages/auth/Register").is_empty());
         std::fs::remove_dir_all(&root).ok();
     }
 

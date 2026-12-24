@@ -557,9 +557,10 @@ fn pr2649_a_declared_react_import_never_lands_on_a_project_react_file() {
 /// configs' and not the order the directory lists them in.
 #[test]
 fn pr2649_a_directorys_tsconfig_is_read_before_its_jsconfig_in_either_layout() {
-    for (tsconfig_base, jsconfig_base, expected) in
-        [("a", "b", "app/a/util.js"), ("b", "a", "app/b/util.js")]
-    {
+    for (tsconfig_base, jsconfig_base, expected) in [
+        ("a", "b", "app/a/helpers.js"),
+        ("b", "a", "app/b/helpers.js"),
+    ] {
         let project = Project::new()
             .file("package.json", "{\"name\":\"root\"}")
             .file(
@@ -570,11 +571,17 @@ fn pr2649_a_directorys_tsconfig_is_read_before_its_jsconfig_in_either_layout() {
                 "app/jsconfig.json",
                 &format!("{{\"compilerOptions\":{{\"baseUrl\":\"{jsconfig_base}\"}}}}"),
             )
-            .file("app/a/util.js", "export function util() { return 'a'; }\n")
-            .file("app/b/util.js", "export function util() { return 'b'; }\n")
+            .file(
+                "app/a/helpers.js",
+                "export function util() { return 'a'; }\n",
+            )
+            .file(
+                "app/b/helpers.js",
+                "export function util() { return 'b'; }\n",
+            )
             .file(
                 "app/main.js",
-                "import { util } from 'util';\nexport function main() { return util(); }\n",
+                "import { util } from 'helpers';\nexport function main() { return util(); }\n",
             )
             .index();
         assert_eq!(
@@ -641,7 +648,12 @@ fn pr2740_a_rooted_import_maps_through_the_apps_own_paths() {
         graph.report()
     );
     assert_edge!(project, "function Timer" => calls => "function formatTime @bigbluebutton-html5/imports/utils/format.js", resolved_by = "import");
-    assert_no_edge!(project, "function Timer" => calls => "constant Icon @bigbluebutton-html5/imports/ui/components/audio/styles.js");
+    // Nothing in the namesake's file: what the rooted import binds.
+    let stray: Vec<String> = callees_of(graph, "function Timer")
+        .into_iter()
+        .filter(|callee| callee.ends_with("audio/styles.js"))
+        .collect();
+    assert_eq!(stray, Vec::<String>::new(), "{}", graph.report());
 }
 
 /// "never reads a rooted specifier from baseUrl, and leaves a

@@ -44782,8 +44782,11 @@ mod arkui {
     /// entry. Upstream asserts the `add -> addToCart` call, which this port
     /// already reaches through the property's type; what ohpm adds is the
     /// binding, by import through the entry's re-export. The module
-    /// reference names no path, so it stays unresolved, as upstream's
-    /// `isJsPathSpecifier` leaves a bare specifier (#2263).
+    /// reference names no path, but a bare module some import names is the
+    /// file `resolve_import_path` finds for it (upstream `isJsBareModuleRef`,
+    /// #2649): the member's entry. Before #2649 it stayed unresolved, as
+    /// `isJsPathSpecifier` leaves a bare specifier (#2263); this assertion is
+    /// rewritten for that contract.
     #[test]
     fn w724a1_ohpm_bare_import_resolves_to_the_members_entry() {
         let project = Project::new()
@@ -44810,9 +44813,10 @@ mod arkui {
             project,
             "method GoodsViewModel::add" => calls => "method CartRepository::addToCart"
         );
-        assert_unresolved!(
+        assert_edge!(
             project,
-            "file:feature/goods/src/main/ets/GoodsViewModel.ets" => imports => "data"
+            "file:feature/goods/src/main/ets/GoodsViewModel.ets" => imports => "file:core/data/Index.ets",
+            resolved_by = "import"
         );
     }
 
