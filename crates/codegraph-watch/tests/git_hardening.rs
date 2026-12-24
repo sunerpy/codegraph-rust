@@ -446,6 +446,10 @@ fn a_repository_fsmonitor_hook_never_runs() {
     }
 }
 
+/// Make a case's repository; the file whose stat it changes, or `None`, after
+/// [`skip`], when this git cannot run the case.
+type Setup = fn(&Repo) -> Option<&'static str>;
+
 /// A clean filter runs in `git status` for each marked file whose stat
 /// changed. A full build captures nothing (and the full inventory answers
 /// later) wherever a filter may be marked: a committed `.gitattributes`, one
@@ -453,7 +457,7 @@ fn a_repository_fsmonitor_hook_never_runs() {
 #[test]
 fn a_clean_filter_stops_the_capture_before_git_status() {
     let _hooks = hooks_guard();
-    let cases: [(&str, fn(&Repo) -> Option<&'static str>); 3] = [
+    let cases: [(&str, Setup); 3] = [
         ("a committed .gitattributes", |repo| {
             repo.write(".gitattributes", "* filter=evil\n");
             repo.write("src/a.ts", "export const a = 1;\n");
