@@ -35,7 +35,9 @@ holds it exclusively, or it is in a reserved range, which
 walk stops there. An explicit `--port` never moves, and its error names the
 platform's reason. `CODEGRAPH_BROWSER=<command>`
 picks the browser that opens, `CODEGRAPH_BROWSER=none` (or `0`, `false`, `off`)
-opens none. `Ctrl+C` or `SIGTERM` stops it: open streams end first, then the
+opens none. On Windows a command ending in `.cmd` or `.bat` runs as itself and
+gets the URL as one quoted argument, which a batch file reads with `%~1`; any
+other command runs through `cmd /c`. `Ctrl+C` or `SIGTERM` stops it: open streams end first, then the
 server drains.
 
 ## What it reads, and what it writes
