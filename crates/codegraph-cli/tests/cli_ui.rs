@@ -348,6 +348,53 @@ fn the_viewer_is_refused_unless_codegraph_ui_is_1() {
     assert!(!top.contains("Open the CodeGraph viewer"), "{top}");
 }
 
+/// The viewer ships: `ui`, its alias `web`, `help ui` and `ui --help` run with
+/// `CODEGRAPH_UI` unset, `0` or `1` alike, and the top-level help lists it.
+/// Earlier releases refused them unless `CODEGRAPH_UI=1`; the variable is now
+/// ignored, so every answer is the same whatever it says.
+#[test]
+fn the_viewer_runs_without_codegraph_ui_and_ignores_it() {
+    let mut problems = Vec::new();
+    let mut answers = Vec::new();
+    for setting in [None, Some("0"), Some("1")] {
+        let env: Vec<(&str, &str)> = setting.map(|v| ("CODEGRAPH_UI", v)).into_iter().collect();
+        let mut seen = Vec::new();
+        for (args, expected_code, needle) in [
+            (&["ui", "--help"][..], 0, "--no-open"),
+            (&["help", "ui"], 0, "--no-open"),
+            (&["help", "web"], 0, "--no-open"),
+            (
+                &["ui", "--port", "banana"],
+                1,
+                "--port must be a whole number",
+            ),
+            (
+                &["web", "--port", "banana"],
+                1,
+                "--port must be a whole number",
+            ),
+            (&["--help"], 0, "Open the CodeGraph viewer"),
+        ] {
+            let (code, output) = run_with(args, false, &env);
+            if code != expected_code
+                || !output.contains(needle)
+                || output.contains("is not in this release yet")
+            {
+                problems.push(format!(
+                    "CODEGRAPH_UI={setting:?} {args:?}: exit {code} (want {expected_code}, \
+                     output with {needle:?}): {output}"
+                ));
+            }
+            seen.push(output);
+        }
+        answers.push(seen);
+    }
+    if answers.windows(2).any(|pair| pair[0] != pair[1]) {
+        problems.push("CODEGRAPH_UI changed an answer".to_string());
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n---\n"));
+}
+
 /* ------------------------------------------------------------------- help -- */
 
 #[test]
