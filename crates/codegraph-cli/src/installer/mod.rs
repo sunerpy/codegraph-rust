@@ -47,6 +47,7 @@ fn context_from_env() -> Result<InstallContext> {
         hermes_home: std::env::var_os("HERMES_HOME").map(PathBuf::from),
         claude_config_dir: non_blank_path("CLAUDE_CONFIG_DIR"),
         codex_home: non_blank_path("CODEX_HOME"),
+        zuno_home: non_blank_path("ZUNO_HOME"),
     })
 }
 
@@ -1047,6 +1048,7 @@ mod tests {
             hermes_home: Some(base.join("hermes")),
             claude_config_dir: None,
             codex_home: None,
+            zuno_home: None,
         };
         (ctx, base)
     }

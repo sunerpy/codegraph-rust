@@ -328,6 +328,7 @@ mod tests {
             hermes_home: None,
             claude_config_dir: None,
             codex_home: None,
+            zuno_home: None,
         }
     }
 
@@ -355,6 +356,7 @@ mod tests {
                 hermes_home: None,
                 claude_config_dir: None,
                 codex_home: None,
+                zuno_home: None,
             };
             fs::create_dir_all(&ctx.cwd).unwrap();
             Self { base, ctx }
@@ -543,6 +545,7 @@ mod tests {
             hermes_home: None,
             claude_config_dir: None,
             codex_home: None,
+            zuno_home: None,
         };
         let legacy = legacy_windows_config_dir(&ctx).expect("distinct app_data yields legacy dir");
         assert!(legacy.ends_with("opencode"));
@@ -571,6 +574,7 @@ mod tests {
             hermes_home: None,
             claude_config_dir: None,
             codex_home: None,
+            zuno_home: None,
         };
         let legacy = legacy_windows_config_dir(&ctx).unwrap();
         fs::create_dir_all(&legacy).unwrap();

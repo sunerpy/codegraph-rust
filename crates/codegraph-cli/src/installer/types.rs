@@ -166,6 +166,8 @@ pub struct InstallContext {
     pub claude_config_dir: Option<PathBuf>,
     /// `$CODEX_HOME`, used only by global Codex user-layer paths.
     pub codex_home: Option<PathBuf>,
+    /// `$ZUNO_HOME`, used only by global Zuno paths.
+    pub zuno_home: Option<PathBuf>,
 }
 
 /// Ports `AgentTarget` (types.ts:73). `&self` is the frozen registry singleton.
@@ -362,6 +364,7 @@ mod tests {
             hermes_home: None,
             claude_config_dir: None,
             codex_home: None,
+            zuno_home: None,
         };
         (ctx, base)
     }
