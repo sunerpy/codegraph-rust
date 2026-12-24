@@ -498,8 +498,9 @@ fn lazy_fetch_possible(config: &BTreeMap<String, String>) -> bool {
 /// `info/attributes` files, `attr.tree` (any value: git 2.43 and later read
 /// the attributes from that tree), and every `.gitattributes` in the work
 /// tree, ignored or not, in a folder that holds a tracked file or one below
-/// it. A tracked path whose name is not UTF-8 counts too, as its folder
-/// cannot be named here ([`IndexFlags::lossy_paths`]).
+/// it, and every one in git's index, which git reads where the work tree no
+/// longer has it. A tracked path whose name is not UTF-8 counts too, as its
+/// folder cannot be named here ([`IndexFlags::lossy_paths`]).
 fn conversion_risk(
     root: &Path,
     repo: &Repo,
@@ -536,19 +537,22 @@ fn conversion_risk(
     {
         return Some(true);
     }
-    let attributes = git(
-        root,
-        &[
-            "ls-files",
-            "--full-name",
-            "-z",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-            "--",
-            ":(glob)**/.gitattributes",
-        ],
-    )?;
+    // `--cached` lists a `.gitattributes` the work tree no longer has, whose
+    // index copy git still reads. The glob is rooted at the project; one in a
+    // folder above it is asked about by its own path.
+    let above = ancestor_attributes_pathspecs(&repo.prefix);
+    let mut args = vec![
+        "ls-files",
+        "--full-name",
+        "-z",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+        "--",
+        ":(glob)**/.gitattributes",
+    ];
+    args.extend(above.iter().map(String::as_str));
+    let attributes = git(root, &args)?;
     if nul_fields(&attributes).next().is_some() {
         return Some(true);
     }
@@ -574,9 +578,9 @@ fn conversion_risk(
 }
 
 /// Whether a `.gitattributes` sits in a directory between the work-tree root
-/// and the project root: git applies it to the project's files, but a pathspec
-/// rooted at the project cannot list it. The project root itself and
-/// everything below are covered by the `ls-files` query.
+/// and the project root: git applies it to the project's files, and the
+/// `ls-files` query, which names it, leaves it out when git ignores it. The
+/// project root itself and everything below are covered by that query.
 fn ancestor_attributes_exist(repo: &Repo) -> bool {
     let top = Path::new(&repo.toplevel);
     let segments = repo
@@ -591,6 +595,26 @@ fn ancestor_attributes_exist(repo: &Repo) -> bool {
             .join(".gitattributes")
             .exists()
     })
+}
+
+/// A pathspec naming the `.gitattributes` of each folder above the project
+/// whose work-tree prefix is `prefix` (`a/b/`, or empty at the top level),
+/// the work-tree root included: `:(top,literal).gitattributes`,
+/// `:(top,literal)a/.gitattributes`.
+fn ancestor_attributes_pathspecs(prefix: &str) -> Vec<String> {
+    let segments = prefix
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect::<Vec<_>>();
+    (0..segments.len())
+        .map(|depth| {
+            let folder = segments[..depth]
+                .iter()
+                .map(|segment| format!("{segment}/"))
+                .collect::<String>();
+            format!(":(top,literal){folder}.gitattributes")
+        })
+        .collect()
 }
 
 /// Whether the attributes file git names for `var` (`GIT_ATTR_SYSTEM`,
@@ -1334,5 +1358,25 @@ mod hardening_tests {
             ["", "ok"]
         );
         assert!(parse_index_flags(b"", true).unwrap().submodules);
+    }
+
+    #[test]
+    fn every_folder_above_the_project_gets_an_attributes_pathspec() {
+        assert!(
+            ancestor_attributes_pathspecs("").is_empty(),
+            "the top level"
+        );
+        assert_eq!(
+            ancestor_attributes_pathspecs("app/"),
+            [":(top,literal).gitattributes"]
+        );
+        assert_eq!(
+            ancestor_attributes_pathspecs("a b/[c]/d/"),
+            [
+                ":(top,literal).gitattributes",
+                ":(top,literal)a b/.gitattributes",
+                ":(top,literal)a b/[c]/.gitattributes",
+            ]
+        );
     }
 }

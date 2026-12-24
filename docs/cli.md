@@ -120,9 +120,11 @@ whenever git might not see a change:
   source (`.gitattributes`, `info/attributes`, `attr.tree`, and the global and
   system attributes files git resolves, including `core.attributesFile`), or a
   case-insensitive or Unicode-precomposing name match (`core.ignorecase`, the
-  macOS and Windows default; `core.precomposeunicode`). A `.gitattributes` on
-  disk counts though git ignores it, when its folder or one below holds a tracked
-  file, as does any tracked path whose name is not UTF-8. On those systems the full
+  macOS and Windows default; `core.precomposeunicode`). A `.gitattributes` that
+  git's index holds, in the project or a folder above it, counts even once
+  deleted from disk: git then reads the index copy. One on disk counts
+  though git ignores it, when its folder or one below holds a tracked file, as
+  does any tracked path whose name is not UTF-8. On those systems the full
   inventory answers, and a full `index` or `sync` neither runs `git status`,
   which would run the clean filters those attributes may name, nor leaves a record;
 - a Shopify theme marker (`layout/theme.liquid`, `config/settings_schema.json`)
