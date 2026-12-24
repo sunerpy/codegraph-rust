@@ -151,6 +151,36 @@ fn pr2528_a_scoped_package_a_tsconfig_path_maps_links_the_module_file() {
     assert_no_edge!(project, "file:apps/web/src/search.ts" => imports => "function render");
 }
 
+/// A side-effect import binds no name, so only the scoped package's path
+/// reading links it: `import '@acme/polyfills'` links the file the tsconfig
+/// path names, as upstream's `isJsPathSpecifier` (#2528) reads it; the
+/// outside package `@testing-library/jest-dom` links nothing.
+#[test]
+fn pr2528_a_side_effect_import_of_a_mapped_scoped_package_links_the_module_file() {
+    let project = Project::new()
+        .file("package.json", "{\"name\":\"app\"}")
+        .file(
+            "tsconfig.json",
+            "{\"compilerOptions\":{\"baseUrl\":\".\",\"paths\":{\"@acme/polyfills\":[\"./packages/polyfills/src/index.ts\"]}}}",
+        )
+        .file("packages/polyfills/src/index.ts", "export const ready = true;\n")
+        // A namesake of the outside package's last segment.
+        .file("src/jest-dom.ts", "export const dom = 1;\n")
+        .file(
+            "apps/web/src/main.ts",
+            "import '@acme/polyfills';\nimport '@testing-library/jest-dom';\nexport const start = 1;\n",
+        )
+        .index();
+    let graph = project.graph();
+    assert_eq!(
+        module_files(graph, "apps/web/src/main.ts"),
+        ["packages/polyfills/src/index.ts"],
+        "{}",
+        graph.report()
+    );
+    assert_no_edge!(project, "file:apps/web/src/main.ts" => imports => "file:src/jest-dom.ts");
+}
+
 // ----- 986de95c (#2633): vue-module-imports.test.ts -----------------------
 
 const VUE_PACKAGE: &str = "{\"name\":\"app\",\"dependencies\":{\"vue\":\"^3\"}}";
